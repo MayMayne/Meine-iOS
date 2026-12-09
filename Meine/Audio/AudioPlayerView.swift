@@ -24,6 +24,8 @@ private enum AudioPlayerModal: String, Identifiable {
     case mixStudio
     case lyricImport
     case addToPlaylist
+    case googleDriveAuth
+    case googleDrivePreview
 
     var id: String { rawValue }
 }
@@ -460,6 +462,104 @@ struct AudioPlayerView: View {
                 shareBackdropSource = .customPhoto
             }
         }
+        .onChange(of: app.audioQueueRefreshVersion) { _, _ in
+            guard !app.activeAudioQueueEntries.isEmpty else { return }
+            let byID = Dictionary(app.activeAudioQueueEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            var updated = queueEntries
+            var changed = false
+            for i in updated.indices {
+                if let fresh = byID[updated[i].id], fresh.item.streamURL != updated[i].item.streamURL {
+                    updated[i] = fresh
+                    changed = true
+                }
+            }
+            if changed {
+                queueEntries = updated
+            }
+        }
+        .overlay(alignment: .top) {
+            if let errMsg = engine.lastPlaybackErrorMessage,
+               GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(errMsg),
+               let rawStream = current.streamURL,
+               let streamURL = MediaLocator.url(for: rawStream),
+               let fileID = DrivePublicResolver.extractFileID(from: streamURL) {
+                let _ = fileID
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                            .font(.subheadline)
+                        Text(errMsg)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+                        Spacer(minLength: 4)
+                        Button {
+                            engine.lastPlaybackErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            activeModal = .googleDriveAuth
+                        } label: {
+                            Label(
+                                GoogleDriveAuthSession.shared.hasSignedInSession ? "Đổi tài khoản Google" : "Đăng nhập Google",
+                                systemImage: "person.crop.circle.badge.checkmark"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.accentColor, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            engine.stop()
+                            activeModal = .googleDrivePreview
+                        } label: {
+                            Label("Mở Drive", systemImage: "play.rectangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(.white.opacity(0.20), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            engine.lastPlaybackErrorMessage = nil
+                            playCurrent(seek: max(0, engine.seconds))
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 30)
+                                .background(.white.opacity(0.16), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(.white.opacity(0.22), lineWidth: 1)
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 56)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .onDisappear {
             playTask?.cancel()
             artworkTask?.cancel()
@@ -539,6 +639,23 @@ struct AudioPlayerView: View {
                 }
             case .addToPlaylist:
                 AddToPlaylistSheet(sourceID: currentSourceID, item: current)
+            case .googleDriveAuth:
+                GoogleDriveSignInSheet {
+                    Task { @MainActor in
+                        engine.lastPlaybackErrorMessage = nil
+                        await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                        if let raw = current.streamURL, let u = MediaLocator.url(for: raw) {
+                            CloudMediaChunkBuffer.shared.invalidate(for: u)
+                            LocalMediaHeaderProxy.shared.evictDriveCaches(for: u)
+                        }
+                        playCurrent(seek: max(0, engine.seconds))
+                    }
+                }
+            case .googleDrivePreview:
+                let rawStr = current.streamURL ?? ""
+                let fid = MediaLocator.url(for: rawStr).flatMap { DrivePublicResolver.extractFileID(from: $0) } ?? ""
+                let rk = DrivePublicResolver.resourceKey(from: rawStr)
+                GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
             }
         }
         .sheet(item: $glossSheetText) { gloss in
@@ -7862,6 +7979,7 @@ final class AudioPlaybackEngine {
     var activeURLAsset: AVURLAsset?
     var isAutomixing = false
     var automixNextTitle: String?
+    var lastPlaybackErrorMessage: String? = nil
     private(set) var loadedItemID: String?
 
     var spatialMode: SpatialAudioMode = .normal
@@ -7915,6 +8033,7 @@ final class AudioPlaybackEngine {
 
     @ObservationIgnored var onTrackDidFinish: (() -> Void)?
     @ObservationIgnored var onHUDMessage: ((String) -> Void)?
+    @ObservationIgnored var onRefreshExpiredCloudItem: ((_ sourceIDKey: String, _ itemID: String, _ titleHint: String?) async -> CatalogItem?)?
     @ObservationIgnored private var activeDSPProcessor = MeineAudioDSPProcessor()
 
     @ObservationIgnored private var player: AVPlayer?
@@ -7943,7 +8062,9 @@ final class AudioPlaybackEngine {
     @ObservationIgnored private var remainingMirrors: [URL] = []
     @ObservationIgnored private var originalStreamURL: URL?
     @ObservationIgnored private var deferredSourceURL: URL?
-    @ObservationIgnored private var deferredRetryGeneration: UInt64?
+    @ObservationIgnored private var didAttemptDeferredRefresh = false
+    @ObservationIgnored private var didAttemptSourceRefresh = false
+    @ObservationIgnored private var didAttemptDriveAltEndpoint = false
     @ObservationIgnored private var currentLocalEngineURL: URL?
     @ObservationIgnored private var streamGeneration: UInt64 = 0
     @ObservationIgnored private var engineGeneration: UInt64 = 0
@@ -8500,6 +8621,10 @@ final class AudioPlaybackEngine {
             ? item.streamURL.flatMap(MediaLocator.url).map { CloudMediaChunkBuffer.canonicalKey(for: $0) }
             : nil
         stop(preservingStreamKey: preserveKey)
+        self.lastPlaybackErrorMessage = nil
+        self.didAttemptDeferredRefresh = false
+        self.didAttemptSourceRefresh = false
+        self.didAttemptDriveAltEndpoint = false
         self.loadedItemID = item.id
         self.hasActiveSession = true
         self.duck = 1.0
@@ -8555,6 +8680,7 @@ final class AudioPlaybackEngine {
                         PlaybackBandwidthGate.setActive(false)
                         self.isBuffering = false
                         self.playing = false
+                        self.lastPlaybackErrorMessage = err
                         self.log("STREAM_ERR", err)
                         self.onHUDMessage?(err)
                         return
@@ -8574,6 +8700,7 @@ final class AudioPlaybackEngine {
                         PlaybackBandwidthGate.setActive(false)
                         self.isBuffering = false
                         self.playing = false
+                        self.lastPlaybackErrorMessage = err
                         self.log("STREAM_ERR", err)
                         self.onHUDMessage?(err)
                         return
@@ -8844,6 +8971,7 @@ final class AudioPlaybackEngine {
                 switch st {
                 case .readyToPlay:
                     self.isBuffering = false
+                    self.lastPlaybackErrorMessage = nil
                     if self.streamPlaybackStartedAt == nil { self.streamPlaybackStartedAt = Date() }
                     self.log("STREAM", "AVPlayer readyToPlay")
                     let initialSeek = self.pendingSeekTarget ?? (seek > 0 ? seek : nil)
@@ -8890,6 +9018,7 @@ final class AudioPlaybackEngine {
                     PlaybackBandwidthGate.setActive(false)
                 } else if st == .playing {
                     self.isBuffering = false
+                    self.lastPlaybackErrorMessage = nil
                     self.stallRecoveryTask?.cancel()
                     self.stallRecoveryTask = nil
                     PlaybackBandwidthGate.setActive(false)
@@ -8946,9 +9075,23 @@ final class AudioPlaybackEngine {
 
     private func handleStreamFailure(failedURL: URL, error: Error? = nil, generation: UInt64) {
         guard streamGeneration == generation else { return }
+        // Preserve mid-track playback position BEFORE tearing down AVPlayer / VLC state
+        let seekSec = self.seconds > 2 ? self.seconds : self.lastSeek
         clearStreamPlayerAndObservers()
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            usingVLC = false
+            vlcPlayer?.stop()
+            vlcPlayer?.media = nil
+            vlcHasSeenOpening = false
+            vlcHasEverPlayed = false
+            vlcLoadStartedAt = nil
+        }
+        #endif
 
-        let rawOrig = CloudStreamResourceLoader.decodeOriginalURL(from: failedURL) ?? failedURL
+        let rawOrig = CloudStreamResourceLoader.decodeOriginalURL(from: failedURL)
+            ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: failedURL)
+            ?? failedURL
         // Extract structured cloudstream error if present
         var httpStatus: Int?
         var errorMessage: String?
@@ -8983,17 +9126,44 @@ final class AudioPlaybackEngine {
         let capturedStatus = httpStatus
         let capturedMessage = errorMessage
         let targetURL = originalStreamURL ?? rawOrig
-        let seekSec = lastSeek
         let bandsCopy = lastBands
         let bassCopy = lastBass
         let titleHint = lastTitle
         let badgeHint = lastBadge
         let srcKey = lastSourceIDKey
+        let itemID = loadedItemID
 
         deferredResolveTask?.cancel()
         deferredResolveTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrig) {
+
+            func restartStream(with resolvedURL: URL, badge: String?) async {
+                self.originalStreamURL = resolvedURL
+                #if canImport(VLCKitSPM)
+                if AudioFormatSupport.requiresExtendedDecoder(badge: badge, url: resolvedURL) {
+                    var vlcURL = resolvedURL
+                    let hdrs = CloudHTTPAuthRegistry.shared.headers(for: vlcURL)
+                    if LocalMediaHeaderProxy.needsRelay(for: vlcURL, headers: hdrs)
+                        || CloudMediaTypeSniffer.isCloudHost(vlcURL) {
+                        vlcURL = await LocalMediaHeaderProxy.shared.relayedURL(
+                            for: vlcURL,
+                            filenameHint: titleHint,
+                            badgeHint: badge,
+                            isAudio: true,
+                            useChunkBuffer: !HLSAdCleaner.isHLSURL(vlcURL)
+                        )
+                        guard !Task.isCancelled, self.streamGeneration == generation else { return }
+                    }
+                    self.startVLC(url: vlcURL, seek: seekSec, bands: bandsCopy, bass: bassCopy)
+                    return
+                }
+                #endif
+                self.startFastStreaming(url: resolvedURL, badge: badge, seek: seekSec)
+            }
+
+            let isGoogleDrive = DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig)
+                || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrig)
+            if isGoogleDrive {
                 CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
             }
             if let fid = DrivePublicResolver.extractFileID(from: rawOrig) {
@@ -9039,30 +9209,78 @@ final class AudioPlaybackEngine {
                         resolvedMirror = res.url
                     }
                 }
-                self.startFastStreaming(url: resolvedMirror, badge: badgeHint, seek: seekSec)
+                await restartStream(with: resolvedMirror, badge: badgeHint)
                 return
             }
 
-            if (capturedStatus == 401 || capturedStatus == 403),
-               self.deferredRetryGeneration != generation,
+            // 1-shot deferred cloud link refresh (OneDrive/SharePoint/Dropbox/pCloud/MediaFire/Gofile/Yandex/Alist)
+            if (capturedStatus == 401 || capturedStatus == 403 || capturedStatus == 410),
+               !self.didAttemptDeferredRefresh,
                let deferredURL = self.deferredSourceURL ?? (CloudDriveResolver.isDeferredCloudURL(targetURL) ? targetURL : nil) {
-                self.deferredRetryGeneration = generation
+                self.didAttemptDeferredRefresh = true
                 self.log("FAILOVER", "Refreshing expired deferred cloud URL (\(deferredURL.host ?? "cloud"))")
                 await CloudDriveResolver.invalidateDeferredURL(deferredURL)
-                let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(deferredURL, sourceIDKey: srcKey)
+                let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                    deferredURL,
+                    sourceIDKey: srcKey,
+                    forceRefresh: true
+                )
                 guard !Task.isCancelled, self.streamGeneration == generation else { return }
                 if refreshed.errorMessage == nil {
-                    self.startFastStreaming(url: refreshed.url, badge: badgeHint, seek: seekSec)
+                    await restartStream(with: refreshed.url, badge: badgeHint)
                     return
                 }
             }
 
-            if (capturedStatus == 401 || capturedStatus == 403 || capturedStatus == 429),
+            // 1-shot transparent source re-hydration for legacy pre-v5.23 expired OneDrive/SharePoint/Gofile/Yandex/Alist items
+            if (capturedStatus == 401 || capturedStatus == 403 || capturedStatus == 410),
+               !self.didAttemptSourceRefresh,
+               !isGoogleDrive,
+               let srcKey, !srcKey.isEmpty,
+               let itemID,
+               let refresher = self.onRefreshExpiredCloudItem {
+                self.didAttemptSourceRefresh = true
+                self.log("FAILOVER", "Auto-refreshing expired cloud source '\(srcKey)' for item '\(itemID)'")
+                if let freshItem = await refresher(srcKey, itemID, titleHint) {
+                    guard !Task.isCancelled, self.streamGeneration == generation else { return }
+                    if let rawFresh = freshItem.streamURL, let freshURL = MediaLocator.url(for: rawFresh) {
+                        var playableFresh = freshURL
+                        if CloudDriveResolver.isDeferredCloudURL(freshURL) {
+                            self.deferredSourceURL = freshURL
+                            let resolved = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                                freshURL,
+                                sourceIDKey: srcKey,
+                                forceRefresh: true
+                            )
+                            guard !Task.isCancelled, self.streamGeneration == generation else { return }
+                            if resolved.errorMessage == nil {
+                                playableFresh = resolved.url
+                            } else {
+                                let err = resolved.errorMessage!
+                                PlaybackBandwidthGate.setActive(false)
+                                self.isBuffering = false
+                                self.preparingLocalDSP = false
+                                self.playing = false
+                                self.lastPlaybackErrorMessage = err
+                                self.onHUDMessage?(err)
+                                return
+                            }
+                        }
+                        if playableFresh.absoluteString != rawOrig.absoluteString {
+                            await restartStream(with: playableFresh, badge: freshItem.badge ?? badgeHint)
+                            return
+                        }
+                    }
+                }
+            }
+
+            // 1-shot Google Drive alternate endpoint / signed-in session fallback
+            if (capturedStatus == 401 || capturedStatus == 403 || capturedStatus == 410 || capturedStatus == 429),
                !failedIsOAuth,
-               self.deferredRetryGeneration != generation,
-               (DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrig)) {
-                self.deferredRetryGeneration = generation
-                self.log("FAILOVER", "Retrying public Google Drive via alternate endpoint")
+               !self.didAttemptDriveAltEndpoint,
+               isGoogleDrive {
+                self.didAttemptDriveAltEndpoint = true
+                self.log("FAILOVER", "Retrying Google Drive via alternate endpoint / signed-in session")
                 let retried = await DrivePublicResolver.resolveDirectPlayableURL(
                     for: rawOrig,
                     filenameHint: titleHint,
@@ -9073,18 +9291,19 @@ final class AudioPlaybackEngine {
                 )
                 guard !Task.isCancelled, self.streamGeneration == generation else { return }
                 if retried.errorMessage == nil {
-                    self.startFastStreaming(url: retried.url, badge: badgeHint, seek: seekSec)
+                    await restartStream(with: retried.url, badge: badgeHint)
                     return
                 }
             }
 
-            if let status = capturedStatus, [401, 403, 404, 429].contains(status) {
+            if let status = capturedStatus, [401, 403, 404, 410, 429].contains(status) {
                 let msg = capturedMessage ?? "Không thể tải nhạc từ nguồn đám mây (HTTP \(status))."
                 self.log("FAILOVER_STOP", "HTTP \(status) terminal cloud error — skipping VLC fallback: \(msg)")
                 PlaybackBandwidthGate.setActive(false)
                 self.isBuffering = false
                 self.preparingLocalDSP = false
                 self.playing = false
+                self.lastPlaybackErrorMessage = msg
                 self.onHUDMessage?(msg)
                 return
             }
@@ -9099,6 +9318,7 @@ final class AudioPlaybackEngine {
                     PlaybackBandwidthGate.setActive(false)
                     self.isBuffering = false
                     self.playing = false
+                    self.lastPlaybackErrorMessage = err
                     self.onHUDMessage?(err)
                     return
                 }
@@ -9121,6 +9341,7 @@ final class AudioPlaybackEngine {
                     PlaybackBandwidthGate.setActive(false)
                     self.isBuffering = false
                     self.playing = false
+                    self.lastPlaybackErrorMessage = err
                     self.onHUDMessage?(err)
                     return
                 }
@@ -9140,11 +9361,13 @@ final class AudioPlaybackEngine {
             }
             self.startVLC(url: finalURL, seek: seekSec, bands: bandsCopy, bass: bassCopy)
             #else
+            let fallbackMsg = capturedMessage ?? "Không thể phát bài hát này từ nguồn đám mây."
             PlaybackBandwidthGate.setActive(false)
             self.isBuffering = false
             self.preparingLocalDSP = false
             self.playing = false
-            self.onHUDMessage?(capturedMessage ?? "Không thể phát bài hát này từ nguồn đám mây.")
+            self.lastPlaybackErrorMessage = fallbackMsg
+            self.onHUDMessage?(fallbackMsg)
             #endif
         }
     }
@@ -9172,13 +9395,51 @@ final class AudioPlaybackEngine {
         case .playing:
             vlcHasEverPlayed = true
             isBuffering = false
+            lastPlaybackErrorMessage = nil
             PlaybackBandwidthGate.setActive(false)
         case .error:
+            log("VLC_ERR", "VLCKit entered error state")
+            if let rawOrig = originalStreamURL,
+               let rec = CloudMediaChunkBuffer.shared.lastTerminalError(for: rawOrig) {
+                let isGoogleDrive = DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig)
+                    || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrig)
+                let canRetryDeferred = (rec.httpStatus == 401 || rec.httpStatus == 403 || rec.httpStatus == 410)
+                    && !didAttemptDeferredRefresh
+                    && (deferredSourceURL != nil || CloudDriveResolver.isDeferredCloudURL(rawOrig))
+                let canRetrySource = (rec.httpStatus == 401 || rec.httpStatus == 403 || rec.httpStatus == 410)
+                    && !didAttemptSourceRefresh
+                    && !isGoogleDrive
+                    && lastSourceIDKey != nil
+                    && loadedItemID != nil
+                    && onRefreshExpiredCloudItem != nil
+                let canRetryDriveAlt = (rec.httpStatus == 401 || rec.httpStatus == 403 || rec.httpStatus == 410 || rec.httpStatus == 429)
+                    && !didAttemptDriveAltEndpoint
+                    && isGoogleDrive
+                if canRetryDeferred || canRetrySource || canRetryDriveAlt {
+                    let err = NSError(
+                        domain: "app.meine.cloudstream",
+                        code: rec.httpStatus,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: rec.message,
+                            "httpStatus": rec.httpStatus
+                        ]
+                    )
+                    handleStreamFailure(failedURL: rawOrig, error: err, generation: streamGeneration)
+                    return
+                }
+                isBuffering = false
+                playing = false
+                PlaybackBandwidthGate.setActive(false)
+                lastPlaybackErrorMessage = rec.message
+                onHUDMessage?(rec.message)
+                return
+            }
             isBuffering = false
             playing = false
             PlaybackBandwidthGate.setActive(false)
-            log("VLC_ERR", "VLCKit entered error state")
-            onHUDMessage?("Không thể giải mã bài hát này từ nguồn đám mây.")
+            let msg = "Không thể giải mã bài hát này từ nguồn đám mây."
+            lastPlaybackErrorMessage = msg
+            onHUDMessage?(msg)
         case .stopping, .stopped:
             if playing {
                 let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 99
@@ -9376,7 +9637,10 @@ final class AudioPlaybackEngine {
         lastDeckBOffset = 0
         originalStreamURL = nil
         deferredSourceURL = nil
-        deferredRetryGeneration = nil
+        didAttemptDeferredRefresh = false
+        didAttemptSourceRefresh = false
+        didAttemptDriveAltEndpoint = false
+        lastPlaybackErrorMessage = nil
         loadedItemID = nil
         hasActiveSession = false
         isAutomixing = false

@@ -530,12 +530,14 @@ private enum SourceDetailModal: Identifiable {
     case webView(URL)
     case jsonEditor
     case apiPicker
+    case googleDriveAuth
 
     var id: String {
         switch self {
         case .webView(let u): return "web:\(u.absoluteString)"
         case .jsonEditor: return "jsonEditor"
         case .apiPicker: return "apiPicker"
+        case .googleDriveAuth: return "googleDriveAuth"
         }
     }
 }
@@ -852,6 +854,7 @@ struct SourceDetailManagementView: View {
     // WebView cookies inspection
     @State private var cookieCount = 0
     @State private var cookieDomains: [String] = []
+    @State private var googleDriveSignedIn = GoogleDriveAuthSession.shared.hasSignedInSession
 
     // Password dialog & 1-tap link swap dialog
     @State private var showPasswordAlert = false
@@ -926,6 +929,7 @@ struct SourceDetailManagementView: View {
                 loadFields(from: source)
                 didLoadFields = true
             }
+            googleDriveSignedIn = GoogleDriveAuthSession.shared.hasSignedInSession
             await refreshCookies()
         }
         .sheet(item: $activeModal) { modal in
@@ -947,6 +951,14 @@ struct SourceDetailManagementView: View {
                             loadFields(from: updated)
                             didLoadFields = true
                         }
+                    }
+                }
+            case .googleDriveAuth:
+                GoogleDriveSignInSheet {
+                    Task { @MainActor in
+                        googleDriveSignedIn = GoogleDriveAuthSession.shared.hasSignedInSession
+                        await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                        app.showHUD("Đã đăng nhập Google Drive — tăng hạn mức phát video & nhạc")
                     }
                 }
             }
@@ -1120,6 +1132,55 @@ struct SourceDetailManagementView: View {
                     app.clearCacheForSource(source.id)
                 } label: {
                     Label("Xóa bộ nhớ đệm chi tiết & ảnh", systemImage: "sparkles.rectangle.stack")
+                }
+            }
+
+            if source.upstreams.contains(where: { $0.kind == .googleDrivePublic }) {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: googleDriveSignedIn ? "checkmark.shield.fill" : "person.crop.circle.badge.exclamationmark")
+                            .foregroundStyle(googleDriveSignedIn ? .green : .orange)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(googleDriveSignedIn ? "Đã đăng nhập Google Drive" : "Chế độ ẩn danh")
+                                .font(.subheadline.weight(.semibold))
+                            Text(
+                                googleDriveSignedIn
+                                    ? "Phiên đăng nhập được lưu riêng trong Keychain để vượt giới hạn lượt tải 24 giờ."
+                                    : "Đăng nhập tài khoản Google để giảm tối đa lỗi giới hạn tải 24 giờ cho tệp lớn."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    Button {
+                        HapticTap.medium()
+                        activeModal = .googleDriveAuth
+                    } label: {
+                        Label(
+                            googleDriveSignedIn ? "Đổi tài khoản Google Drive" : "Đăng nhập Google Drive",
+                            systemImage: "person.crop.circle.badge.checkmark"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                    }
+
+                    if googleDriveSignedIn {
+                        Button(role: .destructive) {
+                            HapticTap.light()
+                            Task {
+                                await GoogleDriveWebDataStoreHelper.clearWebDataStoreAndSignOut()
+                                await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                                googleDriveSignedIn = false
+                                app.showHUD("Đã đăng xuất Google Drive")
+                            }
+                        } label: {
+                            Label("Đăng xuất Google Drive", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    }
+                } header: {
+                    Text("Tài khoản Google Drive")
                 }
             }
 

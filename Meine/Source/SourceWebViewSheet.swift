@@ -996,3 +996,328 @@ private struct SourceWKWebViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
+
+// MARK: - Dedicated Google Drive Sign-In & Preview Player Sheets (Isolated WKWebsiteDataStore)
+
+@MainActor
+enum GoogleDriveWebDataStoreHelper {
+    static let mobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    static let desktopSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+    static func dataStore() -> WKWebsiteDataStore {
+        WKWebsiteDataStore(forIdentifier: GoogleDriveAuthSession.webDataStoreUUID)
+    }
+
+    @discardableResult
+    static func syncCookiesToSession() async -> Bool {
+        let cookies = await dataStore().httpCookieStore.allCookies()
+        return GoogleDriveAuthSession.shared.syncFromWebViewCookies(cookies)
+    }
+
+    static func clearWebDataStoreAndSignOut() async {
+        GoogleDriveAuthSession.shared.signOut()
+        try? await WKWebsiteDataStore.remove(forIdentifier: GoogleDriveAuthSession.webDataStoreUUID)
+    }
+}
+
+@MainActor
+final class GoogleDriveWebController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    @Published var isLoading = false
+    @Published var estimatedProgress: Double = 0
+    @Published var currentURL: URL?
+    @Published var pageTitle: String = ""
+    @Published var useDesktopUA = false
+
+    weak var webView: WKWebView?
+    var onNavigationFinished: (@MainActor (URL?) -> Void)?
+    private var observations: [NSKeyValueObservation] = []
+
+    func attach(_ webView: WKWebView) {
+        self.webView = webView
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        observations.removeAll()
+        observations = [
+            webView.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.isLoading = view.isLoading
+                }
+            },
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.estimatedProgress = view.estimatedProgress
+                }
+            },
+            webView.observe(\.url, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.currentURL = view.url
+                }
+            },
+            webView.observe(\.title, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.pageTitle = view.title ?? ""
+                }
+            }
+        ]
+    }
+
+    func toggleDesktopUA() {
+        useDesktopUA.toggle()
+        webView?.customUserAgent = useDesktopUA
+            ? GoogleDriveWebDataStoreHelper.desktopSafariUA
+            : GoogleDriveWebDataStoreHelper.mobileSafariUA
+        webView?.reload()
+    }
+
+    func reload() { webView?.reload() }
+    func stopLoading() { webView?.stopLoading() }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else { return .cancel }
+        let scheme = url.scheme?.lowercased() ?? ""
+        return (scheme == "http" || scheme == "https" || scheme == "about") ? .allow : .cancel
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        currentURL = webView.url
+        onNavigationFinished?(webView.url)
+    }
+}
+
+private struct GoogleDriveWKWebViewRepresentable: UIViewRepresentable {
+    let initialURL: URL
+    let controller: GoogleDriveWebController
+    let enableInlinePlayback: Bool
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = GoogleDriveWebDataStoreHelper.dataStore()
+        cfg.allowsInlineMediaPlayback = enableInlinePlayback
+        cfg.allowsAirPlayForMediaPlayback = enableInlinePlayback
+        cfg.allowsPictureInPictureMediaPlayback = enableInlinePlayback
+        cfg.mediaTypesRequiringUserActionForPlayback = enableInlinePlayback ? [] : .all
+        let webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.customUserAgent = controller.useDesktopUA
+            ? GoogleDriveWebDataStoreHelper.desktopSafariUA
+            : GoogleDriveWebDataStoreHelper.mobileSafariUA
+        webView.allowsBackForwardNavigationGestures = true
+        webView.isOpaque = false
+        webView.backgroundColor = enableInlinePlayback ? .black : .systemBackground
+        controller.attach(webView)
+        webView.load(URLRequest(url: initialURL))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+/// Dedicated in-app Google Drive Sign-In sheet syncing cookies strictly to `GoogleDriveAuthSession.shared`
+/// (Keychain-persisted, process-isolated) so signed-in playback bypasses Google's 24h anonymous quota wall.
+struct GoogleDriveSignInSheet: View {
+    var onSignedIn: (@MainActor () -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @StateObject private var controller = GoogleDriveWebController()
+    @State private var didCompleteSignIn = false
+    @State private var statusBanner: String?
+
+    private static let loginURL = URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fdrive.google.com%2Fdrive%2Fmy-drive")!
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if controller.isLoading {
+                    ProgressView(value: max(0.08, controller.estimatedProgress))
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                }
+
+                if let statusBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundStyle(.green)
+                        Text(statusBanner)
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+                }
+
+                GoogleDriveWKWebViewRepresentable(
+                    initialURL: Self.loginURL,
+                    controller: controller,
+                    enableInlinePlayback: false
+                )
+                .ignoresSafeArea(edges: .bottom)
+            }
+            .navigationTitle("Đăng nhập Google Drive")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Xong") {
+                        Task {
+                            let ok = await GoogleDriveWebDataStoreHelper.syncCookiesToSession()
+                            if ok && !didCompleteSignIn {
+                                didCompleteSignIn = true
+                                onSignedIn?()
+                            }
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        controller.toggleDesktopUA()
+                    } label: {
+                        Image(systemName: controller.useDesktopUA ? "iphone" : "desktopcomputer")
+                    }
+                    .accessibilityLabel(controller.useDesktopUA ? "Dùng trình duyệt Mobile" : "Dùng trình duyệt Desktop")
+
+                    Button {
+                        openURL(controller.currentURL ?? Self.loginURL)
+                    } label: {
+                        Image(systemName: "safari")
+                    }
+                    .accessibilityLabel("Mở bằng Safari")
+                }
+            }
+            .onAppear {
+                controller.onNavigationFinished = { url in
+                    let host = (url?.host ?? "").lowercased()
+                    guard host == "drive.google.com" || host.hasSuffix(".drive.google.com") else { return }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        let signedIn = await GoogleDriveWebDataStoreHelper.syncCookiesToSession()
+                        if signedIn && !didCompleteSignIn {
+                            didCompleteSignIn = true
+                            statusBanner = "Đã đăng nhập Google Drive — đang phát lại..."
+                            onSignedIn?()
+                            try? await Task.sleep(nanoseconds: 650_000_000)
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                guard !didCompleteSignIn else { return }
+                let callback = onSignedIn
+                Task { @MainActor in
+                    let ok = await GoogleDriveWebDataStoreHelper.syncCookiesToSession()
+                    if ok { callback?() }
+                }
+            }
+        }
+    }
+}
+
+/// Embedded Google Drive `/file/d/<id>/preview` player sheet sharing the exact same isolated `WKWebsiteDataStore`
+/// as `GoogleDriveSignInSheet` — guaranteed 1-tap playback whenever Drive's direct `/download` quota is enforced.
+struct GoogleDrivePreviewPlayerSheet: View {
+    let fileID: String
+    let resourceKey: String?
+    let title: String
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @StateObject private var controller = GoogleDriveWebController()
+    @State private var showSignIn = false
+    @State private var isSignedIn = GoogleDriveAuthSession.shared.hasSignedInSession
+
+    private var previewURL: URL {
+        GoogleDriveAuthSession.previewURL(fileID: fileID, resourceKey: resourceKey)
+            ?? URL(string: "https://drive.google.com/file/d/\(fileID)/preview")!
+    }
+
+    private var externalViewURL: URL {
+        var comps = URLComponents(string: "https://drive.google.com/file/d/\(fileID)/view")
+        if let rk = resourceKey, !rk.isEmpty {
+            comps?.queryItems = [URLQueryItem(name: "resourcekey", value: rk)]
+        }
+        return comps?.url ?? previewURL
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if controller.isLoading {
+                    ProgressView(value: max(0.08, controller.estimatedProgress))
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                }
+
+                GoogleDriveWKWebViewRepresentable(
+                    initialURL: previewURL,
+                    controller: controller,
+                    enableInlinePlayback: true
+                )
+                .background(Color.black)
+                .ignoresSafeArea(edges: .bottom)
+            }
+            .navigationTitle(title.isEmpty ? "Trình phát Google Drive" : title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Xong") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showSignIn = true
+                    } label: {
+                        Image(systemName: isSignedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle.badge.plus")
+                            .foregroundStyle(isSignedIn ? .green : .primary)
+                    }
+                    .accessibilityLabel("Đăng nhập Google Drive")
+
+                    Button {
+                        controller.reload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("Tải lại")
+
+                    Button {
+                        openURL(externalViewURL)
+                    } label: {
+                        Image(systemName: "safari")
+                    }
+                    .accessibilityLabel("Mở bằng Safari / Drive")
+                }
+            }
+            .sheet(isPresented: $showSignIn) {
+                GoogleDriveSignInSheet {
+                    isSignedIn = GoogleDriveAuthSession.shared.hasSignedInSession
+                    controller.reload()
+                }
+            }
+        }
+    }
+}
+

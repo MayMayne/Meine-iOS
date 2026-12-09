@@ -623,9 +623,12 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
     private var probes: [UInt64: PendingProbe] = [:]
     private let delegateAdapter: DelegateAdapter
     private let publicDriveDelegateAdapter: DelegateAdapter
+    private let signedInDriveDelegateAdapter: DelegateAdapter
     private let session: URLSession
-    /// Isolated `.ephemeral` session for anonymous public Google Drive links (zero shared WebView Google cookie pollution!).
+    /// Isolated `.ephemeral` session (`tag: 1`) for anonymous public Google Drive links (zero shared WebView Google cookie pollution!).
     private let publicDriveSession: URLSession
+    /// Process-isolated signed-in Google Drive session (`tag: 2`) backed exclusively by `GoogleDriveAuthSession.shared.cookieStorage`.
+    private let signedInDriveSession: URLSession
 
     private static func probeKey(sessionTag: Int, taskID: Int) -> UInt64 {
         (UInt64(sessionTag) << 32) | UInt64(UInt32(bitPattern: Int32(truncatingIfNeeded: taskID)))
@@ -664,8 +667,27 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         pubQueue.qualityOfService = .userInitiated
         self.publicDriveDelegateAdapter = pubAdapter
         self.publicDriveSession = URLSession(configuration: pubCfg, delegate: pubAdapter, delegateQueue: pubQueue)
+
+        let signedAdapter = DelegateAdapter(tag: 2)
+        let signedCfg = URLSessionConfiguration.ephemeral
+        signedCfg.urlCache = nil
+        signedCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        signedCfg.httpCookieStorage = GoogleDriveAuthSession.shared.cookieStorage
+        signedCfg.httpShouldSetCookies = true
+        signedCfg.networkServiceType = .avStreaming
+        signedCfg.httpMaximumConnectionsPerHost = 2
+        signedCfg.timeoutIntervalForRequest = 15
+        signedCfg.timeoutIntervalForResource = 22
+        let signedQueue = OperationQueue()
+        signedQueue.name = "app.meine.cloud.prefix.signeddrive"
+        signedQueue.maxConcurrentOperationCount = 1
+        signedQueue.qualityOfService = .userInitiated
+        self.signedInDriveDelegateAdapter = signedAdapter
+        self.signedInDriveSession = URLSession(configuration: signedCfg, delegate: signedAdapter, delegateQueue: signedQueue)
+
         adapter.owner = self
         pubAdapter.owner = self
+        signedAdapter.owner = self
     }
 
     func resetPublicDriveCookies() {
@@ -682,7 +704,8 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         maxBinaryBytes: Int = 16_384,
         maxHTMLBytes: Int = 131_072,
         timeout: TimeInterval = 12,
-        sendRange: Bool = true
+        sendRange: Bool = true,
+        useSignedInSession: Bool = false
     ) async -> Result? {
         if Task.isCancelled { return nil }
         var req = URLRequest(url: url)
@@ -704,9 +727,19 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
             )
         }
 
-        let usePublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(url)
-        let sessionTag = usePublicDrive ? 1 : 0
-        let targetSession = usePublicDrive ? publicDriveSession : session
+        let isPublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(url)
+        let sessionTag: Int
+        let targetSession: URLSession
+        if isPublicDrive && useSignedInSession && GoogleDriveAuthSession.shared.hasSignedInSession {
+            sessionTag = 2
+            targetSession = signedInDriveSession
+        } else if isPublicDrive {
+            sessionTag = 1
+            targetSession = publicDriveSession
+        } else {
+            sessionTag = 0
+            targetSession = session
+        }
         let task = targetSession.dataTask(with: req)
         task.priority = URLSessionTask.highPriority
         let key = Self.probeKey(sessionTag: sessionTag, taskID: task.taskIdentifier)
@@ -751,6 +784,9 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        if sessionTag == 2 {
+            GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+        }
         let http = response as? HTTPURLResponse
         let ct = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let status = http?.statusCode ?? 0
@@ -1483,7 +1519,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var skipLeadingBytes: Int64 = 0
         var serverIgnoredRange = false
         var isUnknownLengthStream = false
+        var isContinuousStream = false
         var isTaskSuspended = false
+        var headersWatchdogWork: DispatchWorkItem?
         var liveBuffer = Data()
         var liveBufferStart: Int64
         var pendingDiskData = Data()
@@ -1534,6 +1572,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var filenameHint: String?
         var badgeHint: String?
         var profile: StreamProfile = .video
+        var useSignedInSession: Bool = false
         var contentLength: Int64?
         var detectedType: CloudMediaTypeSniffer.DetectedType?
         var hasConfirmedHeaders: Bool = false
@@ -1556,6 +1595,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var turboFetch: StrideFetch?
         var metadataFetches: [StrideFetch] = []
         var readers: [UInt64: ActiveReader] = [:]
+        var lastActiveReaderCursor: Int64 = 0
 
         // Demand gate & transport telemetry
         var demandPaused: Bool = false
@@ -1632,7 +1672,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         func trimRAM(maxAllowed: Int) {
             let readerPositions = readers.values.map(\.cursor)
             let minCursor = readerPositions.min() ?? 0
-            let protectEnd = minCursor.addingReportingOverflow(6 * 1_048_576).overflow ? Int64.max : (minCursor + 6 * 1_048_576)
+            let protectEnd = CloudMediaChunkBuffer.saturatingAdd(minCursor, 6 * 1_048_576)
 
             while totalRAMBytes > maxAllowed && !ramBlocks.isEmpty {
                 // Tier 1: Strictly behind active playback cursor (skipping byte-0 tiny head)
@@ -1714,6 +1754,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
 
         /// Computes the furthest contiguous byte `>= start` covered by RAM, disk extents, or active stride fetches.
+        /// For open-ended continuous streams, caps reported coverage at `writtenEnd` (suspended) or `writtenEnd + 2 MB` (flowing)
+        /// so forward seeks never deadlock believing the entire file up to `Int64.max` is already scheduled!
         func contiguousCoveredOrScheduledEnd(from start: Int64) -> Int64 {
             var spans: [(Int64, Int64)] = []
             spans.reserveCapacity(ramBlocks.count + diskExtentMap.extents.count + 6)
@@ -1727,7 +1769,14 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 spans.append((ex.logicalStart, ex.logicalEnd))
             }
             for f in allActiveFetches() where !f.cancelledExplicitly && !f.isHTML && f.responseStatus < 400 {
-                spans.append((f.startByte, f.expectedEndByte))
+                if f.isContinuousStream {
+                    let effectiveEnd = f.isTaskSuspended
+                        ? f.writtenEnd
+                        : min(f.expectedEndByte, CloudMediaChunkBuffer.saturatingAdd(max(f.writtenEnd, f.startByte), 2 * 1_048_576))
+                    spans.append((f.startByte, effectiveEnd))
+                } else {
+                    spans.append((f.startByte, f.expectedEndByte))
+                }
             }
             spans.sort { $0.0 < $1.0 }
             var cursor = start
@@ -1836,27 +1885,45 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     private var nextFetchID: UInt64 = 1
     private let callbackQueue = DispatchQueue(label: "app.meine.cloud.chunk.callbacks", qos: .userInitiated)
 
+    static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
+        let (sum, ovf) = a.addingReportingOverflow(b)
+        if ovf { return b >= 0 ? Int64.max : Int64.min }
+        return sum
+    }
+
     private let primaryDelegateAdapter: SessionDelegateAdapter
     private let turboDelegateAdapter: SessionDelegateAdapter
     private let publicDriveDelegateAdapter: SessionDelegateAdapter
+    private let signedInDriveDelegateAdapter: SessionDelegateAdapter
     /// Immutable primary + metadata session (HTTP/3 QUIC capable, shared cookie jar; initialized in `init()`, zero race!).
     private let primarySession: URLSession
     /// Isolated `.ephemeral` session (`tag: 2`) for anonymous public Google Drive links (zero shared WebView cookie pollution!).
     private let publicDriveSession: URLSession
+    /// Process-isolated signed-in Google Drive session (`tag: 3`) backed exclusively by `GoogleDriveAuthSession.shared.cookieStorage`.
+    private let signedInDriveSession: URLSession
     /// Independent second URLSession for True-Dual-Socket Adaptive Turbo Lane 1 (created strictly under `self.lock` on demand!).
     private var turboSessionStorage: URLSession?
 
-    private static func makeSession(name: String, delegate: URLSessionDataDelegate, ephemeral: Bool = false, maxConnections: Int = 6) -> URLSession {
+    private static func makeSession(
+        name: String,
+        delegate: URLSessionDataDelegate,
+        ephemeral: Bool = false,
+        cookieStorage: HTTPCookieStorage? = nil,
+        maxConnections: Int = 6,
+        requestTimeout: TimeInterval = 24
+    ) -> URLSession {
         let cfg = ephemeral ? URLSessionConfiguration.ephemeral : URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        if !ephemeral {
+        if let cookieStorage {
+            cfg.httpCookieStorage = cookieStorage
+        } else if !ephemeral {
             cfg.httpCookieStorage = HTTPCookieStorage.shared
         }
         cfg.httpShouldSetCookies = true
         cfg.networkServiceType = .avStreaming
         cfg.httpMaximumConnectionsPerHost = maxConnections
-        cfg.timeoutIntervalForRequest = 24
+        cfg.timeoutIntervalForRequest = requestTimeout
         cfg.timeoutIntervalForResource = 86_400
         cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
@@ -1882,19 +1949,31 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         let pAdapter = SessionDelegateAdapter(tag: 0)
         let tAdapter = SessionDelegateAdapter(tag: 1)
         let dAdapter = SessionDelegateAdapter(tag: 2)
+        let sAdapter = SessionDelegateAdapter(tag: 3)
         self.primaryDelegateAdapter = pAdapter
         self.turboDelegateAdapter = tAdapter
         self.publicDriveDelegateAdapter = dAdapter
+        self.signedInDriveDelegateAdapter = sAdapter
         self.primarySession = Self.makeSession(name: "app.meine.cloud.primary.net", delegate: pAdapter)
         self.publicDriveSession = Self.makeSession(
             name: "app.meine.cloud.publicdrive.net",
             delegate: dAdapter,
             ephemeral: true,
-            maxConnections: 2
+            maxConnections: 2,
+            requestTimeout: 60
+        )
+        self.signedInDriveSession = Self.makeSession(
+            name: "app.meine.cloud.signeddrive.net",
+            delegate: sAdapter,
+            ephemeral: true,
+            cookieStorage: GoogleDriveAuthSession.shared.cookieStorage,
+            maxConnections: 2,
+            requestTimeout: 60
         )
         pAdapter.owner = self
         tAdapter.owner = self
         dAdapter.owner = self
+        sAdapter.owner = self
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -1947,31 +2026,56 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         maxBinaryBytes: Int = 16_384,
         maxHTMLBytes: Int = 131_072,
         timeout: TimeInterval = 12,
-        sendRange: Bool = true
+        sendRange: Bool = true,
+        useSignedInSession: Bool = false
     ) async -> BoundedPrefixFetcher.Result? {
         await BoundedPrefixFetcher.shared.fetchPrefix(
             url: url,
             maxBinaryBytes: maxBinaryBytes,
             maxHTMLBytes: maxHTMLBytes,
             timeout: timeout,
-            sendRange: sendRange
+            sendRange: sendRange,
+            useSignedInSession: useSignedInSession
         )
     }
 
-    /// Direct Stride Promotion for active Play: probes `targetURL` on `primarySession` with a full initial stride (`4 MB` video / `2 MB` audio).
+    private func schedulePreHeadersWatchdog(streamKey: String, fetchID: UInt64, fetch: StrideFetch) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            var taskToCancel: URLSessionDataTask?
+            self.lock.lock()
+            if let state = self.streams[streamKey],
+               let pf = state.primaryFetch,
+               pf.id == fetchID,
+               !pf.headersConfirmed,
+               !pf.cancelledExplicitly {
+                pf.headersWatchdogWork = nil
+                taskToCancel = pf.task
+            }
+            self.lock.unlock()
+            taskToCancel?.cancel()
+        }
+        fetch.headersWatchdogWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(15), execute: work)
+    }
+
+    /// Direct Stride Promotion for active Play: probes `targetURL` with an open-ended `Range: bytes=0-` stream on Google Drive
+    /// (true 1-GET/movie streaming with TCP flow-control backpressure!) or a bounded stride (`4 MB` video / `2 MB` audio) on other hosts.
     /// - If the server returns HTML (virus-scan confirm) or HTTP >= 400: buffers up to `131 KB` and returns it cleanly without promoting.
     /// - If the server returns binary media (`200/206`): returns immediately once `>= 16 KB` arrive **while keeping the exact HTTP/3 QUIC stream open & flowing** into RAM + NVMe!
-    /// - Automatically cancels after 5s if no reader attaches (prevents leaked downloads when user cancels).
     func primePlayStream(
         originalURL: URL,
         targetURL: URL,
         filenameHint: String? = nil,
         badgeHint: String? = nil,
-        profile: StreamProfile = .video
+        profile: StreamProfile = .video,
+        useSignedInSession: Bool = false
     ) async -> BoundedPrefixFetcher.Result? {
         if Task.isCancelled { return nil }
         let key = Self.canonicalKey(for: originalURL)
         let strideSpan: Int64 = (profile == .audio) ? Self.audioInitialStride : Self.videoInitialStride
+        let isPublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
+        let useContinuous = isPublicDrive
         var tasksToCancel: [URLSessionDataTask] = []
         var needsDiskOpen = false
         var promotedFetchID: UInt64 = 0
@@ -1996,6 +2100,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     tasksToCancel: &tasksToCancel
                 )
                 state.profile = profile
+                state.useSignedInSession = useSignedInSession
                 if !state.diskOpened && !state.diskOpening {
                     state.diskOpening = true
                     needsDiskOpen = true
@@ -2003,6 +2108,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 // Cancel any stale primary fetch before starting fresh promoted play stride
                 if let old = state.primaryFetch {
                     old.cancelledExplicitly = true
+                    old.headersWatchdogWork?.cancel()
+                    old.headersWatchdogWork = nil
                     fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: old.sessionTag, taskID: old.taskID))
                     if let t = old.task {
                         if old.isTaskSuspended { t.resume(); old.isTaskSuspended = false }
@@ -2013,9 +2120,13 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
                 var req = URLRequest(url: targetURL)
                 req.httpMethod = "GET"
-                req.timeoutInterval = 18
+                req.timeoutInterval = useContinuous ? 60 : 18
                 req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                req.setValue("bytes=0-\(strideSpan - 1)", forHTTPHeaderField: "Range")
+                if useContinuous {
+                    req.setValue("bytes=0-", forHTTPHeaderField: "Range")
+                } else {
+                    req.setValue("bytes=0-\(strideSpan - 1)", forHTTPHeaderField: "Range")
+                }
                 if CloudMediaTypeSniffer.isGoogleHTTPSHost(targetURL) {
                     req.assumesHTTP3Capable = true
                 }
@@ -2030,23 +2141,34 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 let fid = nextFetchID
                 nextFetchID &+= 1
                 promotedFetchID = fid
+                let expectedEnd: Int64 = useContinuous ? (state.contentLength ?? Int64.max) : strideSpan
                 let fetch = StrideFetch(
                     id: fid,
                     streamKey: key,
                     lane: .primary,
                     startByte: 0,
-                    expectedEndByte: strideSpan,
+                    expectedEndByte: expectedEnd,
                     usedHotCDN: CloudMediaTypeSniffer.isEphemeralRedirectURL(targetURL),
                     retryCount: 0,
                     didRecoverDrive: false
                 )
+                fetch.isContinuousStream = useContinuous
                 fetch.isPromotedPlayFetch = true
                 fetch.primeMinBytes = 16_384
                 fetch.primeContinuation = cont
 
-                let usePublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
-                let sessionTag = usePublicDrive ? 2 : 0
-                let targetSession = usePublicDrive ? publicDriveSession : primarySession
+                let sessionTag: Int
+                let targetSession: URLSession
+                if isPublicDrive && useSignedInSession && GoogleDriveAuthSession.shared.hasSignedInSession {
+                    sessionTag = 3
+                    targetSession = signedInDriveSession
+                } else if isPublicDrive {
+                    sessionTag = 2
+                    targetSession = publicDriveSession
+                } else {
+                    sessionTag = 0
+                    targetSession = primarySession
+                }
                 let task = targetSession.dataTask(with: req)
                 task.priority = URLSessionTask.highPriority
                 fetch.task = task
@@ -2056,6 +2178,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 fetchesByKey[fetchLookupKey(sessionTag: sessionTag, taskID: task.taskIdentifier)] = fetch
                 expectedGen = state.readerGeneration
                 taskRef = task
+                if useContinuous {
+                    schedulePreHeadersWatchdog(streamKey: key, fetchID: fid, fetch: fetch)
+                }
                 lock.unlock()
 
                 for t in tasksToCancel { t.cancel() }
@@ -2073,6 +2198,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 pf.primeContinuation = nil
                 if state.readers.isEmpty {
                     pf.cancelledExplicitly = true
+                    pf.headersWatchdogWork?.cancel()
+                    pf.headersWatchdogWork = nil
                     self.fetchesByKey.removeValue(forKey: self.fetchLookupKey(sessionTag: pf.sessionTag, taskID: pf.taskID))
                     taskToCancel = pf.task
                     state.primaryFetch = nil
@@ -2083,10 +2210,11 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             contToResume?.resume(returning: nil)
         }
 
-        // Schedule 5s orphan-stride guard: if user backs out and no reader attaches, cancel promoted fetch!
+        // Schedule orphan-stride guard (15s for continuous Drive streams, 5s otherwise) if user backs out and no reader attaches.
         if result != nil && taskRef != nil {
             let genSnapshot = expectedGen
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in
+            let orphanDelay = useContinuous ? 15 : 5
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(orphanDelay)) { [weak self] in
                 self?.cleanupOrphanFetchesIfStillIdle(streamKey: key, expectedGeneration: genSnapshot)
             }
         }
@@ -2187,7 +2315,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         headData: Data?,
         filenameHint: String? = nil,
         badgeHint: String? = nil,
-        profile: StreamProfile = .video
+        profile: StreamProfile = .video,
+        useSignedInSession: Bool = false
     ) {
         let key = Self.canonicalKey(for: originalURL)
         var tasksToCancel: [URLSessionDataTask] = []
@@ -2205,6 +2334,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             tasksToCancel: &tasksToCancel
         )
         if profile == .audio { state.profile = .audio }
+        if useSignedInSession || CloudMediaTypeSniffer.isPublicGoogleDriveStream(resolvedURL) {
+            state.useSignedInSession = useSignedInSession
+        }
         if !CloudMediaTypeSniffer.isEphemeralRedirectURL(resolvedURL) {
             state.canonicalResolvedURL = resolvedURL
         }
@@ -2330,20 +2462,19 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
     }
 
-    /// Pre-warms lightweight 16 KB Drive confirmation & metadata (never steals multi-MB bandwidth during playback).
+    /// Pre-warms lightweight metadata for non-Drive hosts. Skips Google Drive to avoid burning 24h anonymous quota before Play.
     func prewarm(url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async {
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
               !PlaybackBandwidthGate.isActive else { return }
         if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
-            _ = await DrivePublicResolver.resolveDirectPlayableURL(
-                for: url,
-                filenameHint: filenameHint,
-                badgeHint: badgeHint
-            )
+            return
         }
+        _ = filenameHint
+        _ = badgeHint
     }
 
-    /// Cancellable deep pre-warm (`512 KB`–`1.5 MB` head + parallel `moov`/MKV `Cues` index) for Detail View & Next Episode auto-advance.
+    /// Cancellable deep pre-warm (`512 KB`–`1.5 MB` head + parallel `moov`/MKV `Cues` index) for non-Drive hosts.
+    /// Intentionally skips Google Drive URLs so opening a detail page or browsing never burns Google Drive's 24h download quota.
     func prewarmHead(
         url: URL,
         targetBytes: Int = 524_288,
@@ -2352,16 +2483,10 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         profile: StreamProfile = .video
     ) async {
         guard !Task.isCancelled, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
-        var effectiveURL = url
         if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
-            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
-                for: url,
-                filenameHint: filenameHint,
-                badgeHint: badgeHint
-            )
-            guard !Task.isCancelled, resolved.errorMessage == nil else { return }
-            effectiveURL = resolved.url
+            return
         }
+        let effectiveURL = url
         let cappedBytes = min(max(65_536, targetBytes), 2 * 1_048_576)
         if let snap = cachedSnapshot(for: url), snap.headPrefixBytes >= cappedBytes {
             return
@@ -2599,19 +2724,43 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     }
 
     func cancelReader(_ token: ReaderToken) {
-        var scheduleGraceCleanup: (key: String, generation: UInt64)? = nil
+        var scheduleGraceCleanup: (key: String, generation: UInt64, delayMs: Int)? = nil
+        var taskToSuspend: URLSessionDataTask? = nil
+        var diskWrites: [DiskWriteJob] = []
         lock.lock()
         if let state = streams[token.streamKey], let reader = state.readers.removeValue(forKey: token.readerID) {
+            if !reader.isContentInfoOnly && !isMetadataOrTailReader(reader, state: state) {
+                state.lastActiveReaderCursor = max(state.lastActiveReaderCursor, reader.cursor)
+            }
             reader.cancelled = true
             reader.finished = true
             if state.readers.isEmpty {
-                scheduleGraceCleanup = (key: token.streamKey, generation: state.readerGeneration)
+                let isContinuousPrimary = (state.primaryFetch?.isContinuousStream == true)
+                if isContinuousPrimary, let pf = state.primaryFetch, !pf.isTaskSuspended, let t = pf.task {
+                    let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                    let highW: Int64 = (state.profile == .audio)
+                        ? Self.audioHighWater
+                        : (isLowPower ? Self.videoLowPowerHighWater : Self.videoHighWater)
+                    if state.demandPaused || (pf.writtenEnd - state.lastActiveReaderCursor) > highW {
+                        flushFetchBuffersLocked(fetch: pf, state: state, flushIndex: true, diskWrites: &diskWrites)
+                        pf.isTaskSuspended = true
+                        taskToSuspend = t
+                    }
+                }
+                // Preserve Google Drive 1-GET continuous connection across AVPlayer's bursty loopback TCP closes (15s grace)!
+                scheduleGraceCleanup = (
+                    key: token.streamKey,
+                    generation: state.readerGeneration,
+                    delayMs: isContinuousPrimary ? 15_000 : 250
+                )
             }
         }
         lock.unlock()
 
+        enqueueDiskWrites(diskWrites)
+        taskToSuspend?.suspend()
         if let grace = scheduleGraceCleanup {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(grace.delayMs)) { [weak self] in
                 self?.cleanupOrphanFetchesIfStillIdle(streamKey: grace.key, expectedGeneration: grace.generation)
             }
         }
@@ -2766,6 +2915,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     ) {
         for f in state.allActiveFetches() {
             f.cancelledExplicitly = true
+            f.headersWatchdogWork?.cancel()
+            f.headersWatchdogWork = nil
             if let cont = f.primeContinuation {
                 f.primeContinuation = nil
                 droppedPrimes.append(cont)
@@ -3000,6 +3151,14 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
                 if !assembled.isEmpty {
                     reader.cursor = probeCursor
+                    if !reader.isContentInfoOnly && !isMetadataOrTailReader(reader, state: state) {
+                        state.lastActiveReaderCursor = probeCursor
+                        maybeResumeSuspendedContinuousPrimaryLocked(
+                            state: state,
+                            anchorCursor: probeCursor,
+                            tasksToResume: &tasksToResume
+                        )
+                    }
                     if reader.pullPaced { reader.pendingPullBytes = 0 }
                     let payload = assembled
                     let onData = reader.onData
@@ -3098,18 +3257,62 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             return false
         }
         if let primary = state.primaryFetch, abs(reader.startOffset - primary.writtenEnd) > 2 * 1_048_576 {
+            let primaryUpper = Self.saturatingAdd(primary.isContinuousStream ? primary.writtenEnd : primary.expectedEndByte, 2 * 1_048_576)
             let anotherReaderAnchorsPrimary = state.readers.values.contains { other in
                 other.id != reader.id
                     && !other.finished
                     && !other.cancelled
                     && other.cursor >= primary.startByte - 1_048_576
-                    && other.cursor <= primary.expectedEndByte + 2 * 1_048_576
+                    && other.cursor <= primaryUpper
             }
             if anotherReaderAnchorsPrimary {
                 return true
             }
         }
         return false
+    }
+
+    /// Computes the true playback anchor cursor for a primary continuous/unknown-length fetch,
+    /// ignoring tail metadata readers (`moov` / `Cues`) and preserving accuracy during brief reader gaps.
+    private func primaryAnchorCursorLocked(state: StreamState, fetch: StrideFetch) -> Int64 {
+        let lowerBound = max(Int64(0), fetch.startByte - 2 * 1_048_576)
+        let upperBound = Self.saturatingAdd(fetch.writtenEnd, 4 * 1_048_576)
+        var best: Int64? = nil
+        for reader in state.readers.values where !reader.finished && !reader.cancelled && !reader.isContentInfoOnly {
+            if isMetadataOrTailReader(reader, state: state) { continue }
+            if reader.cursor >= lowerBound && reader.cursor <= upperBound {
+                best = best.map { min($0, reader.cursor) } ?? reader.cursor
+            }
+        }
+        if let best { return best }
+        if state.lastActiveReaderCursor >= lowerBound && state.lastActiveReaderCursor <= upperBound {
+            return state.lastActiveReaderCursor
+        }
+        return fetch.startByte
+    }
+
+    /// Resumes a suspended continuous / unknown-length primary fetch as soon as playback drains below `lowWater`.
+    private func maybeResumeSuspendedContinuousPrimaryLocked(
+        state: StreamState,
+        anchorCursor: Int64,
+        tasksToResume: inout [URLSessionDataTask]
+    ) {
+        guard !state.demandPaused,
+              let pf = state.primaryFetch,
+              pf.isContinuousStream || pf.isUnknownLengthStream,
+              pf.isTaskSuspended,
+              let task = pf.task else { return }
+        let lowerBound = max(Int64(0), pf.startByte - 2 * 1_048_576)
+        let upperBound = Self.saturatingAdd(pf.writtenEnd, 4 * 1_048_576)
+        guard anchorCursor >= lowerBound && anchorCursor <= upperBound else { return }
+        let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let lowWater: Int64 = (state.profile == .audio)
+            ? Self.audioLowWater
+            : (isLowPower ? Self.videoLowPowerLowWater : Self.videoLowWater)
+        if (pf.writtenEnd - anchorCursor) < lowWater {
+            pf.isTaskSuspended = false
+            tasksToResume.append(task)
+        }
     }
 
     private func adaptiveVideoPrimaryStride(for state: StreamState) -> Int64 {
@@ -3158,17 +3361,31 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             return
         }
 
+        state.lastActiveReaderCursor = anchorCursor
+
+        // Always check continuous-stream resume BEFORE the 120ms fast-path throttle so suspended Drive tasks wake immediately!
+        maybeResumeSuspendedContinuousPrimaryLocked(
+            state: state,
+            anchorCursor: anchorCursor,
+            tasksToResume: &tasksToResume
+        )
+
         // Fast-path throttle: avoid O(N log N) span sorting on every 16 KB packet when primary + turbo are already saturated & aligned!
         let now = Date()
         if !force,
-           let activePrimary = state.primaryFetch,
-           anchorCursor >= activePrimary.startByte && anchorCursor <= activePrimary.expectedEndByte + 1_048_576,
-           now.timeIntervalSince(state.lastScheduleSortAt) < 0.12 {
-            return
+           let activePrimary = state.primaryFetch {
+            let fastWindowEnd = Self.saturatingAdd(
+                activePrimary.isContinuousStream ? activePrimary.writtenEnd : activePrimary.expectedEndByte,
+                activePrimary.isContinuousStream ? 4 * 1_048_576 : 1_048_576
+            )
+            if anchorCursor >= activePrimary.startByte && anchorCursor <= fastWindowEnd,
+               now.timeIntervalSince(state.lastScheduleSortAt) < 0.12 {
+                return
+            }
         }
         state.lastScheduleSortAt = now
 
-        // B) Primary playback cursor -> exact-offset adaptive stride + watermark!
+        // B) Primary playback cursor -> exact-offset adaptive stride (or continuous open-ended stream on Google Drive) + watermark!
         let isAudio = (state.profile == .audio)
         let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let lowWater = isAudio ? Self.audioLowWater : (isLowPower ? Self.videoLowPowerLowWater : Self.videoLowWater)
@@ -3177,9 +3394,15 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
         // Check if Lane 0 is stale (user seeked far away from Lane 0's active window!)
         if let activePrimary = state.primaryFetch {
-            let behindOrFar = (anchorCursor < activePrimary.startByte) || (anchorCursor > activePrimary.expectedEndByte + 1_048_576)
+            let activeUpper = Self.saturatingAdd(
+                activePrimary.isContinuousStream ? activePrimary.writtenEnd : activePrimary.expectedEndByte,
+                activePrimary.isContinuousStream ? 4 * 1_048_576 : 1_048_576
+            )
+            let behindOrFar = (anchorCursor < activePrimary.startByte) || (anchorCursor > activeUpper)
             if behindOrFar {
                 activePrimary.cancelledExplicitly = true
+                activePrimary.headersWatchdogWork?.cancel()
+                activePrimary.headersWatchdogWork = nil
                 fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: activePrimary.sessionTag, taskID: activePrimary.taskID))
                 if let t = activePrimary.task {
                     if activePrimary.isTaskSuspended { t.resume(); activePrimary.isTaskSuspended = false }
@@ -3188,6 +3411,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 state.primaryFetch = nil
                 if let activeTurbo = state.turboFetch {
                     activeTurbo.cancelledExplicitly = true
+                    activeTurbo.headersWatchdogWork?.cancel()
+                    activeTurbo.headersWatchdogWork = nil
                     fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: activeTurbo.sessionTag, taskID: activeTurbo.taskID))
                     if let t = activeTurbo.task {
                         if activeTurbo.isTaskSuspended { t.resume(); activeTurbo.isTaskSuspended = false }
@@ -3240,6 +3465,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
            !CloudMediaTypeSniffer.isLocalNetworkHost(state.canonicalResolvedURL),
            state.turboFetch == nil,
            let activePrimary = state.primaryFetch,
+           !activePrimary.isContinuousStream,
            let totalLen = state.contentLength,
            totalLen > 16 * 1_048_576,
            let flowStart = state.lane0FlowStartedAt,
@@ -3369,28 +3595,40 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         didRecoverDrive: Bool
     ) -> URLSessionDataTask? {
         guard spanBytes > 0 else { return nil }
-        let rawEnd: Int64
-        let (sum, ovf) = startByte.addingReportingOverflow(spanBytes)
-        if ovf { rawEnd = Int64.max } else { rawEnd = sum }
-
-        let expectedEnd: Int64
-        if let totalLen = state.contentLength, totalLen > 0 {
-            if startByte >= totalLen { return nil }
-            expectedEnd = min(rawEnd, totalLen)
-        } else {
-            expectedEnd = rawEnd
-        }
-        guard expectedEnd > startByte else { return nil }
-
         let hot = state.activeHotCDN()
         let targetURL = hot ?? state.canonicalResolvedURL
         let usedHot = (hot != nil)
+        let isPublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
+        let useContinuous = (lane == .primary) && isPublicDrive
+
+        let expectedEnd: Int64
+        if useContinuous {
+            if let totalLen = state.contentLength, totalLen > 0 {
+                if startByte >= totalLen { return nil }
+                expectedEnd = totalLen
+            } else {
+                expectedEnd = Int64.max
+            }
+        } else {
+            let rawEnd = Self.saturatingAdd(startByte, spanBytes)
+            if let totalLen = state.contentLength, totalLen > 0 {
+                if startByte >= totalLen { return nil }
+                expectedEnd = min(rawEnd, totalLen)
+            } else {
+                expectedEnd = rawEnd
+            }
+        }
+        guard expectedEnd > startByte else { return nil }
 
         var req = URLRequest(url: targetURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = 24
+        req.timeoutInterval = useContinuous ? 60 : 24
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        req.setValue("bytes=\(startByte)-\(expectedEnd - 1)", forHTTPHeaderField: "Range")
+        if useContinuous {
+            req.setValue("bytes=\(startByte)-", forHTTPHeaderField: "Range")
+        } else {
+            req.setValue("bytes=\(startByte)-\(expectedEnd - 1)", forHTTPHeaderField: "Range")
+        }
         if CloudMediaTypeSniffer.isGoogleHTTPSHost(targetURL) {
             req.assumesHTTP3Capable = true
         }
@@ -3414,10 +3652,13 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             retryCount: retryCount,
             didRecoverDrive: didRecoverDrive
         )
-        let usePublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
+        fetch.isContinuousStream = useContinuous
         let sessionTag: Int
         let targetSession: URLSession
-        if usePublicDrive {
+        if isPublicDrive && state.useSignedInSession && GoogleDriveAuthSession.shared.hasSignedInSession {
+            sessionTag = 3
+            targetSession = signedInDriveSession
+        } else if isPublicDrive {
             sessionTag = 2
             targetSession = publicDriveSession
         } else if lane == .turbo {
@@ -3443,6 +3684,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         case .metadata: state.metadataFetches.append(fetch)
         }
         fetchesByKey[fetchLookupKey(sessionTag: fetch.sessionTag, taskID: fetch.taskID)] = fetch
+        if useContinuous {
+            schedulePreHeadersWatchdog(streamKey: state.canonicalKey, fetchID: fid, fetch: fetch)
+        }
         return task
     }
 
@@ -3473,6 +3717,14 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             reader.diskReadInFlight = false
             if let data, !data.isEmpty, reader.cursor == job.expectedCursor {
                 reader.cursor += Int64(data.count)
+                if !reader.isContentInfoOnly && !isMetadataOrTailReader(reader, state: state) {
+                    state.lastActiveReaderCursor = reader.cursor
+                    maybeResumeSuspendedContinuousPrimaryLocked(
+                        state: state,
+                        anchorCursor: reader.cursor,
+                        tasksToResume: &tasksToResume
+                    )
+                }
                 if reader.pullPaced { reader.pendingPullBytes = 0 }
                 let onData = reader.onData
                 workItems.append((reader.dispatchQueue, { onData(data) }))
@@ -3632,6 +3884,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             return
         }
 
+        if sessionTag == 3 {
+            GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+        }
         let status = http.statusCode
         let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let disp = http.value(forHTTPHeaderField: "Content-Disposition")
@@ -3655,6 +3910,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             completionHandler(.cancel)
             return
         }
+
+        fetch.headersWatchdogWork?.cancel()
+        fetch.headersWatchdogWork = nil
 
         if fetch.cancelledExplicitly {
             shouldCancelTask = true
@@ -3686,7 +3944,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     fetch.skipLeadingBytes = fetch.startByte
                     fetch.serverIgnoredRange = true
                 } else if status == 200 && fetch.startByte == 0 {
-                    if let totalLen, totalLen > fetch.expectedEndByte {
+                    if let totalLen, totalLen > fetch.expectedEndByte && !fetch.isContinuousStream {
                         fetch.serverIgnoredRange = true
                     } else if totalLen == nil {
                         // Fix L6: HTTP 200 without Content-Length — stream dynamically with suspend/resume backpressure!
@@ -3783,8 +4041,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
 
         // Fix L6: For HTTP 200 unknown-length streams, dynamically grow expectedEndByte instead of discarding bytes at 4 MB!
-        if fetch.isUnknownLengthStream && fetch.writtenEnd + Int64(usable.count) > fetch.expectedEndByte {
-            fetch.expectedEndByte = fetch.writtenEnd + Int64(usable.count) + 4 * 1_048_576
+        if fetch.isUnknownLengthStream && Self.saturatingAdd(fetch.writtenEnd, Int64(usable.count)) > fetch.expectedEndByte {
+            fetch.expectedEndByte = Self.saturatingAdd(Self.saturatingAdd(fetch.writtenEnd, Int64(usable.count)), 4 * 1_048_576)
         }
 
         let remainingAllowance = max(Int64(0), fetch.expectedEndByte - fetch.writtenEnd)
@@ -3892,11 +4150,16 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 primeReady = (cont, BoundedPrefixFetcher.Result(data: prefixCopy, response: http))
             }
 
-            // Backpressure for unknown-length HTTP 200 streams when ahead of cursor > highWater
-            if fetch.isUnknownLengthStream && !fetch.isTaskSuspended {
-                let minCursor = state.readers.values.map(\.cursor).min() ?? 0
-                let highW: Int64 = (state.profile == .audio) ? Self.audioHighWater : Self.videoHighWater
-                if state.demandPaused || (fetch.writtenEnd - minCursor) > highW {
+            // TCP flow-control backpressure for continuous Google Drive & unknown-length HTTP 200 streams when ahead > highWater.
+            // Always flush liveBuffer + pendingDiskData BEFORE suspending so readers never stall on unflushed bytes!
+            if (fetch.isUnknownLengthStream || fetch.isContinuousStream) && !fetch.isTaskSuspended {
+                let anchor = primaryAnchorCursorLocked(state: state, fetch: fetch)
+                let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                let highW: Int64 = (state.profile == .audio)
+                    ? Self.audioHighWater
+                    : (isLowPower ? Self.videoLowPowerHighWater : Self.videoHighWater)
+                if state.demandPaused || (fetch.writtenEnd - anchor) > highW {
+                    flushFetchBuffersLocked(fetch: fetch, state: state, flushIndex: true, diskWrites: &diskWrites)
                     fetch.isTaskSuspended = true
                     shouldSuspendThisTask = true
                 }
@@ -3904,7 +4167,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
 
         // If server ignored Range (HTTP 200 full-file dump with known length) and we filled this bounded stride, cancel cleanly!
-        if fetch.serverIgnoredRange && !fetch.isUnknownLengthStream && fetch.writtenEnd >= fetch.expectedEndByte {
+        if fetch.serverIgnoredRange && !fetch.isUnknownLengthStream && !fetch.isContinuousStream && fetch.writtenEnd >= fetch.expectedEndByte {
             fetch.cancelledExplicitly = true
             shouldCancelThisTask = true
             detachFetchLocked(fetch, from: state)
@@ -3989,6 +4252,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             lock.unlock()
             return
         }
+        fetch.headersWatchdogWork?.cancel()
+        fetch.headersWatchdogWork = nil
         detachFetchLocked(fetch, from: state)
 
         // If this was a Direct Stride Promotion fetch whose caller is still awaiting headers/HTML/small-file EOF, resolve it NOW!
@@ -4036,6 +4301,51 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         let isOAuthGoogleAPI = (state.canonicalResolvedURL.host ?? "").lowercased() == "www.googleapis.com"
         let isGoogleDriveStream = DrivePublicResolver.isGoogleDriveDownloadURL(state.originalURL)
             || (state.originalURL.host?.lowercased().contains("googleusercontent.com") ?? false)
+
+        // 0) Continuous Google Drive stream idle-timeout or server clean-EOF after delivering bytes (e.g. paused >60s):
+        // Detach cleanly without failing readers and without eager-opening a new Drive GET until playback drains below lowWater!
+        let nsErr = error as NSError?
+        let isIdleOrServerDrop: Bool = {
+            if error == nil { return true }
+            guard nsErr?.domain == NSURLErrorDomain, let code = nsErr?.code else { return false }
+            return code == NSURLErrorTimedOut
+                || code == NSURLErrorNetworkConnectionLost
+                || code == NSURLErrorCannotParseResponse
+        }()
+        if fetch.isContinuousStream
+            && !isHTML
+            && (200..<300).contains(status)
+            && isIdleOrServerDrop
+            && (fetch.isTaskSuspended || fetch.writtenEnd > fetch.startByte) {
+            if state.detectedType == nil {
+                state.detectedType = fetch.sniffedType ?? CloudMediaTypeSniffer.infer(
+                    dataPrefix: state.headPrefixData.map { Data($0.prefix(384)) },
+                    serverContentType: fetch.responseContentType,
+                    contentDisposition: fetch.responseContentDisposition,
+                    filenameHint: state.filenameHint,
+                    badgeHint: state.badgeHint,
+                    upstreamURL: state.originalURL
+                ) ?? Self.fallbackDetectedType(for: state)
+            }
+            if state.contentLength == nil && error == nil && fetch.isUnknownLengthStream && fetch.writtenEnd > fetch.startByte {
+                state.contentLength = fetch.writtenEnd
+            }
+            pumpAllReadersLocked(
+                state: state,
+                callbacks: &workItems,
+                tasksToResume: &tasksToResume,
+                tasksToCancel: &tasksToCancel,
+                diskReads: &diskReads
+            )
+            dispatchCallbacksLocked(workItems)
+            lock.unlock()
+            if let pc = primeCompletion { pc.cont.resume(returning: pc.result) }
+            enqueueDiskWrites(diskWrites)
+            for t in tasksToCancel { t.cancel() }
+            for t in tasksToResume { t.resume() }
+            dispatchDiskReads(diskReads)
+            return
+        }
 
         // 1) Hot CDN URL expired (401/403/404/410/HTML/drop) -> clear hotCDNURL & immediately resume from exact `writtenEnd`!
         let hotFailed = fetch.usedHotCDN && (
@@ -4097,7 +4407,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         let isCancelledErr = (error as NSError?)?.domain == NSURLErrorDomain && (error as NSError?)?.code == NSURLErrorCancelled
         let isTruncatedEarly: Bool = {
             guard error == nil && !isHTML && (200..<300).contains(status) else { return false }
-            guard !fetch.isUnknownLengthStream else { return false }
+            guard !fetch.isUnknownLengthStream && !fetch.isContinuousStream else { return false }
             guard fetch.writtenEnd < fetch.expectedEndByte else { return false }
             if let totalLen = state.contentLength, fetch.writtenEnd >= totalLen { return false }
             return state.contentLength != nil && fetch.writtenEnd > fetch.startByte
@@ -4247,32 +4557,55 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         // Parse virus-scan confirm form BEFORE checking `servicelogin` (public Google pages include a Sign-In header link!).
         let confirmedFromHTML = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: rec.html, fallbackFileID: fid, resourceKey: rk)
 
-        if confirmedFromHTML == nil {
-            if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed") || lowerHTML.contains("quá nhiều người dùng") {
-                finishDriveRecoveryWithError(
-                    streamKey: rec.streamKey,
-                    code: 429,
-                    message: "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác."
-                )
+        let wasSignedIn: Bool = lock.withLock {
+            streams[rec.streamKey]?.useSignedInSession ?? false
+        }
+        let canFallbackToSignedIn = !wasSignedIn && GoogleDriveAuthSession.shared.hasSignedInSession
+
+        let isQuotaHTML = lowerHTML.contains("quota exceeded")
+            || lowerHTML.contains("too many users have viewed")
+            || lowerHTML.contains("quá nhiều người dùng")
+        let isLoginHTML = lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin")
+
+        if isQuotaHTML && !wasSignedIn, let fid {
+            GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
+        }
+
+        if confirmedFromHTML == nil && !canFallbackToSignedIn {
+            if isQuotaHTML {
+                let msg = DrivePublicResolver.classifyError(
+                    statusCode: 429,
+                    html: rec.html,
+                    finalHost: orig.host ?? "",
+                    isOAuth: false,
+                    usedSignedInSession: wasSignedIn
+                ) ?? "Tệp Google Drive đã vượt giới hạn lượt tải ẩn danh 24 giờ của Google. Hãy Đăng nhập Google hoặc Mở trình phát Drive để xem ngay."
+                finishDriveRecoveryWithError(streamKey: rec.streamKey, code: 429, message: msg)
                 return
             }
-            if lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
-                finishDriveRecoveryWithError(
-                    streamKey: rec.streamKey,
-                    code: 403,
-                    message: "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'."
-                )
+            if isLoginHTML {
+                let msg = DrivePublicResolver.classifyError(
+                    statusCode: 403,
+                    html: rec.html,
+                    finalHost: "accounts.google.com",
+                    isOAuth: false,
+                    usedSignedInSession: wasSignedIn
+                ) ?? "Tệp Google Drive yêu cầu quyền truy cập. Hãy Đăng nhập Google hoặc bật 'Bất kỳ ai có đường liên kết đều có thể xem'."
+                finishDriveRecoveryWithError(streamKey: rec.streamKey, code: 403, message: msg)
                 return
             }
         }
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            if rec.status == 401 || rec.status == 403 || rec.status == 410 || rec.status == 429 {
+            if !wasSignedIn && (rec.status == 401 || rec.status == 403 || rec.status == 410 || rec.status == 429) {
                 self.resetPublicDriveCookies()
             }
             var previousResolvedURL: URL? = nil
             self.lock.lock()
+            if canFallbackToSignedIn {
+                self.streams[rec.streamKey]?.useSignedInSession = true
+            }
             previousResolvedURL = self.streams[rec.streamKey]?.canonicalResolvedURL
             self.lock.unlock()
 
@@ -4292,7 +4625,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     for: cleanCanonical,
                     filenameHint: rec.filenameHint,
                     badgeHint: rec.badgeHint,
-                    alternateFromURL: (rec.status == 429 || rec.status == 401 || rec.status == 403) ? (previousResolvedURL ?? orig) : nil
+                    alternateFromURL: (!canFallbackToSignedIn && (rec.status == 429 || rec.status == 401 || rec.status == 403)) ? (previousResolvedURL ?? orig) : nil
                 )
                 resolvedError = refreshed.errorMessage
                 nextURL = refreshed.url
@@ -4315,6 +4648,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 return
             }
 
+            let signedInAfterResolve = await DrivePublicResolver.shouldUseSignedInSession(for: retryURL)
             var workItems: [(DispatchQueue, () -> Void)] = []
             var tasksToResume: [URLSessionDataTask] = []
             var tasksToCancel: [URLSessionDataTask] = []
@@ -4322,6 +4656,9 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
             self.lock.lock()
             if let state = self.streams[rec.streamKey] {
+                if signedInAfterResolve || canFallbackToSignedIn {
+                    state.useSignedInSession = true
+                }
                 if !CloudMediaTypeSniffer.isEphemeralRedirectURL(retryURL) {
                     state.canonicalResolvedURL = retryURL
                 }

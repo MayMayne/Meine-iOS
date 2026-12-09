@@ -1274,8 +1274,14 @@ actor AudioStreamCache {
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
 
+                let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
+                let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : session
+
                 do {
-                    let (tmpURL, response) = try await session.download(for: req)
+                    let (tmpURL, response) = try await activeSession.download(for: req)
+                    if useSignedInDrive {
+                        GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+                    }
                     defer { try? FileManager.default.removeItem(at: tmpURL) }
                     guard !Task.isCancelled else { return nil }
                     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

@@ -2323,7 +2323,8 @@ struct MangaReaderView: View {
         let lowerExt = initialURL.pathExtension.lowercased()
         let isArchiveOrPDF = ["cbz", "zip", "pdf"].contains(lowerExt)
         let isDrive = DrivePublicResolver.isGoogleDriveDownloadURL(initialURL)
-        guard isArchiveOrPDF || isDrive else { return nil }
+        let isDeferredCloud = CloudDriveResolver.isDeferredCloudURL(initialURL)
+        guard isArchiveOrPDF || isDrive || isDeferredCloud else { return nil }
 
         let fallbackExt = isArchiveOrPDF ? lowerExt : "cbz"
         let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -2340,11 +2341,19 @@ struct MangaReaderView: View {
         }
 
         var fetchURL = initialURL
-        if isDrive {
-            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: initialURL)
+        if isDeferredCloud {
+            let resolvedDeferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(initialURL)
+            guard resolvedDeferred.errorMessage == nil else { return nil }
+            fetchURL = resolvedDeferred.url
+        }
+        if DrivePublicResolver.isGoogleDriveDownloadURL(fetchURL) {
+            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: fetchURL)
             guard resolved.errorMessage == nil else { return nil }
             fetchURL = resolved.url
         }
+
+        let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: fetchURL)
+        let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : MeineNetwork.apiSession
 
         var req = URLRequest(url: fetchURL)
         req.timeoutInterval = 35
@@ -2352,9 +2361,27 @@ struct MangaReaderView: View {
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         }
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
+        guard var (data, resp) = try? await activeSession.data(for: req),
+              var http = resp as? HTTPURLResponse else {
+            return nil
+        }
+        if isDeferredCloud && (http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 410) {
+            let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(initialURL, forceRefresh: true)
+            if refreshed.errorMessage == nil {
+                var retryReq = URLRequest(url: refreshed.url)
+                retryReq.timeoutInterval = 35
+                CloudHTTPAuthRegistry.shared.apply(to: &retryReq)
+                if retryReq.value(forHTTPHeaderField: "User-Agent") == nil {
+                    retryReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                }
+                if let (retryData, retryResp) = try? await MeineNetwork.apiSession.data(for: retryReq),
+                   let retryHTTP = retryResp as? HTTPURLResponse {
+                    data = retryData
+                    http = retryHTTP
+                }
+            }
+        }
+        guard (200..<300).contains(http.statusCode),
               data.count > 256 else {
             return nil
         }

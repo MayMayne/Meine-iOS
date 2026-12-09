@@ -158,8 +158,11 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         self.onProgress = onProgress
     }
 
-    func perform(request: URLRequest) async throws -> (URL, URLResponse) {
-        let task = Self.sharedSession.downloadTask(with: request)
+    func perform(request: URLRequest, useSignedInDriveSession: Bool = false) async throws -> (URL, URLResponse) {
+        let targetSession = (useSignedInDriveSession && GoogleDriveAuthSession.shared.hasSignedInSession)
+            ? GoogleDriveAuthSession.shared.dataSession
+            : Self.sharedSession
+        let task = targetSession.downloadTask(with: request)
         task.delegate = self
 
         lock.withLock {
@@ -712,8 +715,12 @@ final class OfflineDownloadManager {
                                 self.activeJobs[key]?.progress = progress
                             }
                         }
+                        let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: effectiveCandidate)
                         do {
-                            let (tmpURL, resp) = try await delegate.perform(request: req)
+                            let (tmpURL, resp) = try await delegate.perform(request: req, useSignedInDriveSession: useSignedInDrive)
+                            if useSignedInDrive {
+                                GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+                            }
                             guard !Task.isCancelled, self.activeTokens[key] == jobToken else {
                                 try? FileManager.default.removeItem(at: tmpURL)
                                 return
@@ -779,7 +786,7 @@ final class OfflineDownloadManager {
                     savedLyricExt = lyricFormatExt
                 }
             } else if let lyricURLString, let lURL = MediaLocator.url(for: lyricURLString) {
-                if let data = await Self.fetchAuxiliaryData(from: lURL), !data.isEmpty {
+                if let data = await Self.fetchAuxiliaryData(from: lURL, sourceIDKey: sourceID.rawValue), !data.isEmpty {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     let lName = "\(hash).\(lyricFormatExt)"
                     let lDest = filesDir.appendingPathComponent(lName)
@@ -804,7 +811,7 @@ final class OfflineDownloadManager {
                 }.value
                 if wrote { savedSubtitleFile = sName }
             } else if let subtitleURLString, let sURL = MediaLocator.url(for: subtitleURLString) {
-                if let data = await Self.fetchAuxiliaryData(from: sURL), !data.isEmpty {
+                if let data = await Self.fetchAuxiliaryData(from: sURL, sourceIDKey: sourceID.rawValue), !data.isEmpty {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     let rawExt = sURL.pathExtension.lowercased()
                     let subExt = ["srt", "vtt", "ass", "ssa"].contains(rawExt) ? rawExt : "srt"
@@ -819,7 +826,7 @@ final class OfflineDownloadManager {
 
             var savedCoverFile: String?
             if let coverURLString, let cURL = MediaLocator.url(for: coverURLString) {
-                if let data = await Self.fetchAuxiliaryData(from: cURL), !data.isEmpty {
+                if let data = await Self.fetchAuxiliaryData(from: cURL, sourceIDKey: sourceID.rawValue), !data.isEmpty {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     let cName = "\(hash)_cover.jpg"
                     let cDest = filesDir.appendingPathComponent(cName)
@@ -1261,7 +1268,7 @@ final class OfflineDownloadManager {
         return text.hasPrefix("<!doctype html") || text.hasPrefix("<html")
     }
 
-    private nonisolated static func fetchAuxiliaryData(from url: URL) async -> Data? {
+    private nonisolated static func fetchAuxiliaryData(from url: URL, sourceIDKey: String? = nil) async -> Data? {
         if url.isFileURL {
             return await Task.detached(priority: .utility) {
                 let accessed = url.startAccessingSecurityScopedResource()
@@ -1269,23 +1276,47 @@ final class OfflineDownloadManager {
                 return try? Data(contentsOf: url)
             }.value
         }
-        var urls: [URL] = [url]
-        if let id = DrivePublicResolver.extractFileID(from: url) {
+        let isDeferredCloud = CloudDriveResolver.isDeferredCloudURL(url)
+        var effectiveURL = url
+        if isDeferredCloud {
+            let resolved = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sourceIDKey)
+            guard resolved.errorMessage == nil else { return nil }
+            effectiveURL = resolved.url
+        }
+        var urls: [URL] = [effectiveURL]
+        if let id = DrivePublicResolver.extractFileID(from: effectiveURL) {
             if let a = DrivePublicResolver.directDownload(fileID: id), !urls.contains(a) { urls.append(a) }
             if let b = DrivePublicResolver.legacyFallbackDownload(fileID: id), !urls.contains(b) { urls.append(b) }
         }
         for candidate in urls {
             guard !Task.isCancelled else { return nil }
+            let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
+            let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : MeineNetwork.apiSession
             var req = URLRequest(url: candidate)
             req.timeoutInterval = 15
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode),
-               !data.isEmpty,
-               !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
-                return data
+            if var (data, resp) = try? await activeSession.data(for: req),
+               var http = resp as? HTTPURLResponse {
+                if isDeferredCloud && (http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 410) {
+                    let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sourceIDKey, forceRefresh: true)
+                    if refreshed.errorMessage == nil {
+                        var retryReq = URLRequest(url: refreshed.url)
+                        retryReq.timeoutInterval = 15
+                        retryReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                        CloudHTTPAuthRegistry.shared.apply(to: &retryReq)
+                        if let (retryData, retryResp) = try? await MeineNetwork.apiSession.data(for: retryReq),
+                           let retryHTTP = retryResp as? HTTPURLResponse {
+                            data = retryData
+                            http = retryHTTP
+                        }
+                    }
+                }
+                if (200..<300).contains(http.statusCode),
+                   !data.isEmpty,
+                   !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
+                    return data
+                }
             }
         }
         return nil

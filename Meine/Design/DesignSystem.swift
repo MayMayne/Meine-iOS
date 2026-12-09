@@ -4730,20 +4730,44 @@ private actor CoverImageCoordinator {
             }
 
             if await self.isCurrentlyPrefetchOnly(memKey: memKey) && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) { return nil }
-            var req = URLRequest(url: url, timeoutInterval: 14)
-            req.cachePolicy = .returnCacheDataElseLoad
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
+            let isDeferredCloud = url.scheme?.lowercased() == "meine-cloud"
+            var effectiveURL = isDeferredCloud
+                ? (await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url)).url
+                : url
+            guard effectiveURL.scheme?.lowercased() == "http" || effectiveURL.scheme?.lowercased() == "https" else {
+                return nil
             }
-            if req.value(forHTTPHeaderField: "Referer") == nil,
-               let inferredRef = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
-                req.setValue(inferredRef, forHTTPHeaderField: "Referer")
+            func makeCoverRequest(for target: URL) -> URLRequest {
+                var req = URLRequest(url: target, timeoutInterval: 14)
+                req.cachePolicy = .returnCacheDataElseLoad
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                    req.setValue(LiveMangaSourceEngine.userAgent(for: target), forHTTPHeaderField: "User-Agent")
+                }
+                if req.value(forHTTPHeaderField: "Referer") == nil,
+                   let inferredRef = LiveMangaSourceEngine.inferredCDNReferer(for: target) {
+                    req.setValue(inferredRef, forHTTPHeaderField: "Referer")
+                }
+                return req
             }
 
-            guard let (data, resp) = try? await MeineNetwork.imageSession.data(for: req),
-                  let httpResp = resp as? HTTPURLResponse else {
+            var req = makeCoverRequest(for: effectiveURL)
+            guard var (data, resp) = try? await MeineNetwork.imageSession.data(for: req),
+                  var httpResp = resp as? HTTPURLResponse else {
                 return nil
+            }
+            if isDeferredCloud && (httpResp.statusCode == 401 || httpResp.statusCode == 403 || httpResp.statusCode == 410),
+               !Task.isCancelled {
+                let refreshed = (await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, forceRefresh: true)).url
+                if refreshed.scheme?.lowercased() == "http" || refreshed.scheme?.lowercased() == "https" {
+                    effectiveURL = refreshed
+                    req = makeCoverRequest(for: effectiveURL)
+                    if let (retryData, retryResp) = try? await MeineNetwork.imageSession.data(for: req),
+                       let retryHTTP = retryResp as? HTTPURLResponse {
+                        data = retryData
+                        httpResp = retryHTTP
+                    }
+                }
             }
             guard (200..<300).contains(httpResp.statusCode),
                   !data.isEmpty,
@@ -5842,7 +5866,7 @@ enum MediaLocator {
         }
         if lower.hasPrefix("meine-cloud://") {
             let host = URL(string: trimmed)?.host?.lowercased() ?? ""
-            if host == "dropbox" || host == "pcloud" || host == "mediafire" {
+            if CloudDriveResolver.supportedDeferredHosts.contains(host) {
                 return URL(string: trimmed)
             }
             return nil

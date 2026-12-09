@@ -2804,13 +2804,22 @@ enum RemoteNovelTextLoader {
 
     static func load(from url: URL, fallbackTitle: String) async -> LoadResult {
         var effectiveURL = url
-        if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
-            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: url, filenameHint: fallbackTitle)
+        let isDeferredCloud = CloudDriveResolver.isDeferredCloudURL(url)
+        if isDeferredCloud {
+            let resolvedDeferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url)
+            if resolvedDeferred.errorMessage != nil {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
+            effectiveURL = resolvedDeferred.url
+        }
+        if DrivePublicResolver.isGoogleDriveDownloadURL(effectiveURL) {
+            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: effectiveURL, filenameHint: fallbackTitle)
             if resolved.errorMessage != nil {
                 return LoadResult(chapters: [], cachedEPUBPath: nil)
             }
             effectiveURL = resolved.url
         }
+        let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: effectiveURL)
         return await Task.detached(priority: .userInitiated) {
             let key = StableHash.sha256Hex(of: url.absoluteString)
             let epubCacheURL = cacheDir.appendingPathComponent("\(key).epub")
@@ -2826,12 +2835,30 @@ enum RemoteNovelTextLoader {
                 return LoadResult(chapters: HeuristicChapterSplitter.split(cached), cachedEPUBPath: nil)
             }
 
+            let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : MeineNetwork.apiSession
             var req = URLRequest(url: effectiveURL)
             req.timeoutInterval = 25
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+            guard var (data, resp) = try? await activeSession.data(for: req) else {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
+            if isDeferredCloud,
+               let http = resp as? HTTPURLResponse,
+               (http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 410) {
+                let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, forceRefresh: true)
+                if refreshed.errorMessage == nil {
+                    var retryReq = URLRequest(url: refreshed.url)
+                    retryReq.timeoutInterval = 25
+                    retryReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                    CloudHTTPAuthRegistry.shared.apply(to: &retryReq)
+                    if let (retryData, retryResp) = try? await MeineNetwork.apiSession.data(for: retryReq) {
+                        data = retryData
+                        resp = retryResp
+                    }
+                }
+            }
+            guard (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                   !data.isEmpty else {
                 return LoadResult(chapters: [], cachedEPUBPath: nil)
             }

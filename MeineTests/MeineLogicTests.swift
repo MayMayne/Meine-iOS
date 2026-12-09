@@ -8557,5 +8557,203 @@ final class MeineLogicTests: XCTestCase {
         let manifestJSON = manifestOut.flatMap { $0.data(using: .utf8) }.flatMap { JSONValue.decodeFast(from: $0) }
         XCTAssertEqual(manifestJSON?["key"]?.string, "vaxtest")
     }
+
+    func testV524OneDriveAutoRefreshAndGoogleDriveContinuousSession() throws {
+        // 1) MediaLocator accepts ALL 7 supported deferred meine-cloud:// hosts and rejects unknown hosts
+        for host in ["onedrive", "dropbox", "pcloud", "mediafire", "gofile", "yandex", "alist"] {
+            let parsed = MediaLocator.url(for: "meine-cloud://\(host)?id=abc123")
+            XCTAssertNotNil(parsed, "MediaLocator must accept meine-cloud://\(host)")
+            XCTAssertEqual(parsed?.host, host)
+            XCTAssertTrue(CloudDriveResolver.isDeferredCloudURL(try XCTUnwrap(parsed)))
+        }
+        XCTAssertNil(MediaLocator.url(for: "meine-cloud://unknown?id=abc123"))
+
+        // 2) Pre-authenticated cloud download URL detection + same-origin redirect Authorization stripping
+        let odAPIURL = try XCTUnwrap(URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/drives/d1/items/i1/content"))
+        let odDownloadURL = try XCTUnwrap(URL(string: "https://my.microsoftpersonalcontent.com/personal/u/_layouts/15/download.aspx?tempauth=abc.def.ghi"))
+        let s3SignedURL = try XCTUnwrap(URL(string: "https://bucket.s3.amazonaws.com/track.flac?X-Amz-Signature=deadbeef"))
+        let azureSASURL = try XCTUnwrap(URL(string: "https://acct.blob.core.windows.net/media/song.mp3?sv=2023-01-03&sig=xyz"))
+        let live1drvURL = try XCTUnwrap(URL(string: "https://abc123.files.1drv.com/y4m_token/song.mp3"))
+
+        XCTAssertFalse(SafeRedirectDelegate.isPreAuthenticatedCloudDownloadURL(odAPIURL))
+        XCTAssertTrue(SafeRedirectDelegate.isPreAuthenticatedCloudDownloadURL(odDownloadURL))
+        XCTAssertTrue(SafeRedirectDelegate.isPreAuthenticatedCloudDownloadURL(s3SignedURL))
+        XCTAssertTrue(SafeRedirectDelegate.isPreAuthenticatedCloudDownloadURL(azureSASURL))
+        XCTAssertTrue(SafeRedirectDelegate.isPreAuthenticatedCloudDownloadURL(live1drvURL))
+
+        var origReq = URLRequest(url: odAPIURL)
+        origReq.setValue("Badger secret-badger-token", forHTTPHeaderField: "Authorization")
+        origReq.setValue("FedAuth=live-cookie", forHTTPHeaderField: "Cookie")
+        origReq.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+
+        var nextReq = URLRequest(url: odDownloadURL)
+        nextReq.setValue("Badger secret-badger-token", forHTTPHeaderField: "Authorization")
+        nextReq.setValue("FedAuth=live-cookie", forHTTPHeaderField: "Cookie")
+
+        let resp302 = try XCTUnwrap(HTTPURLResponse(
+            url: odAPIURL,
+            statusCode: 302,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Location": odDownloadURL.absoluteString]
+        ))
+        let dummySession = URLSession(configuration: .ephemeral)
+        let dummyTask = dummySession.dataTask(with: origReq)
+        var redirectedReq: URLRequest?
+        SafeRedirectDelegate.shared.urlSession(
+            dummySession,
+            task: dummyTask,
+            willPerformHTTPRedirection: resp302,
+            newRequest: nextReq
+        ) { result in
+            redirectedReq = result
+        }
+        XCTAssertNotNil(redirectedReq)
+        XCTAssertNil(redirectedReq?.value(forHTTPHeaderField: "Authorization"), "Same-origin redirect to download.aspx?tempauth= MUST strip Authorization")
+        XCTAssertEqual(redirectedReq?.value(forHTTPHeaderField: "Cookie"), "FedAuth=live-cookie", "Same-origin redirect must preserve SharePoint Cookie")
+        XCTAssertEqual(redirectedReq?.value(forHTTPHeaderField: "Range"), "bytes=0-65535", "Redirect must preserve Range header")
+
+        // 3) CloudHTTPAuthRegistry strips Bearer/Badger on pre-auth URLs and scopes OneDrive & Alist manifests safely
+        let testODHost = "v524test.sharepoint.com"
+        let testAlistHost = "alist-v524.example.com"
+        CloudHTTPAuthRegistry.shared.register(
+            host: testODHost,
+            headers: ["Authorization": "Badger leaked-token", "X-Custom": "keep-me"],
+            sourceID: "test-v524-od"
+        )
+        let odPreAuthHeaders = CloudHTTPAuthRegistry.shared.headers(
+            for: try XCTUnwrap(URL(string: "https://\(testODHost)/personal/u/_layouts/15/download.aspx?tempauth=tok"))
+        )
+        XCTAssertNil(odPreAuthHeaders["Authorization"], "Registry MUST strip Badger/Bearer on pre-authenticated download.aspx URLs")
+        XCTAssertEqual(odPreAuthHeaders["X-Custom"], "keep-me")
+
+        let odManifest = SourceManifest(
+            id: SourceID(rawValue: "test-v524-od-manifest"),
+            name: "OneDrive Test",
+            version: "1",
+            upstreams: [
+                UpstreamDescriptor(
+                    id: "u1",
+                    kind: .oneDrive,
+                    config: .object([
+                        "url": .string("https://\(testODHost)/personal/user/Documents"),
+                        "token": .string("od-secret-bearer")
+                    ])
+                )
+            ]
+        )
+        CloudHTTPAuthRegistry.shared.registerFromManifest(odManifest)
+        let scopedODAPIHeaders = CloudHTTPAuthRegistry.shared.headers(
+            for: try XCTUnwrap(URL(string: "https://\(testODHost)/_api/v2.0/drives/123/items/456/content"))
+        )
+        XCTAssertEqual(scopedODAPIHeaders["Authorization"], "Bearer od-secret-bearer")
+        let scopedODDownloadHeaders = CloudHTTPAuthRegistry.shared.headers(
+            for: try XCTUnwrap(URL(string: "https://\(testODHost)/_layouts/15/download.aspx?tempauth=tok"))
+        )
+        XCTAssertNil(scopedODDownloadHeaders["Authorization"])
+
+        let alistManifest = SourceManifest(
+            id: SourceID(rawValue: "test-v524-alist-manifest"),
+            name: "Alist Test",
+            version: "1",
+            upstreams: [
+                UpstreamDescriptor(
+                    id: "u2",
+                    kind: .alist,
+                    config: .object([
+                        "url": .string("https://\(testAlistHost)/dav"),
+                        "username": .string("admin"),
+                        "password": .string("secret")
+                    ])
+                )
+            ]
+        )
+        CloudHTTPAuthRegistry.shared.registerFromManifest(alistManifest)
+        let alistHeaders = CloudHTTPAuthRegistry.shared.headers(
+            for: try XCTUnwrap(URL(string: "https://\(testAlistHost)/d/music/song.flac"))
+        )
+        XCTAssertNil(alistHeaders["Authorization"], "Alist manifest MUST NOT synthesize HTTP Basic Auth headers")
+        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od")
+        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od-manifest")
+        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-alist-manifest")
+
+        // 4) OneDrive tempauth JWT expiry parsing (both 4-part v1e. with String exp and standard 3-part with Int exp)
+        func base64URL(_ s: String) -> String {
+            Data(s.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let jwt4Part = "v1e.\(base64URL("{\"alg\":\"HS256\"}")).\(base64URL("{\"exp\":\"1900000000\"}")).sigpart"
+        let url4Part = try XCTUnwrap(URL(string: "https://my.microsoftpersonalcontent.com/_layouts/15/download.aspx?tempauth=\(jwt4Part)"))
+        let parsed4 = CloudDriveResolver.parseOneDriveTempAuthExpiry(from: url4Part)
+        XCTAssertEqual(parsed4?.timeIntervalSince1970 ?? 0, 1_900_000_000, accuracy: 0.5)
+
+        let jwt3Part = "\(base64URL("{\"alg\":\"RS256\"}")).\(base64URL("{\"exp\":1950000000}")).sigpart"
+        let url3Part = try XCTUnwrap(URL(string: "https://contoso.sharepoint.com/_layouts/15/download.aspx?tempauth=\(jwt3Part)"))
+        let parsed3 = CloudDriveResolver.parseOneDriveTempAuthExpiry(from: url3Part)
+        XCTAssertEqual(parsed3?.timeIntervalSince1970 ?? 0, 1_950_000_000, accuracy: 0.5)
+
+        let noJWTURL = try XCTUnwrap(URL(string: "https://contoso.sharepoint.com/_layouts/15/download.aspx?UniqueId=123"))
+        XCTAssertNil(CloudDriveResolver.parseOneDriveTempAuthExpiry(from: noJWTURL))
+
+        // 5) GoogleDriveAuthSession strict cookie auth, quota memory, previewURL, and error detection
+        let authSession = GoogleDriveAuthSession.shared
+        authSession.signOut()
+        defer { authSession.signOut() }
+        XCTAssertFalse(authSession.hasSignedInSession)
+
+        func makeCookie(name: String, domain: String = ".google.com", expires: Date? = Date().addingTimeInterval(3600)) -> HTTPCookie {
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: "val-\(name)",
+                .domain: domain,
+                .path: "/",
+                .secure: "TRUE"
+            ]
+            if let expires { props[.expires] = expires }
+            return HTTPCookie(properties: props)!
+        }
+
+        // Tracking/consent cookies alone MUST NOT count as signed-in
+        XCTAssertFalse(authSession.syncFromWebViewCookies([makeCookie(name: "NID"), makeCookie(name: "SOCS")]))
+        XCTAssertFalse(authSession.hasSignedInSession)
+
+        // Expired SID + SAPISID MUST NOT count as signed-in
+        let past = Date().addingTimeInterval(-600)
+        XCTAssertFalse(authSession.syncFromWebViewCookies([
+            makeCookie(name: "SID", expires: past),
+            makeCookie(name: "SAPISID", expires: past)
+        ]))
+        XCTAssertFalse(authSession.hasSignedInSession)
+
+        // Valid SID + __Secure-1PSID on .google.com activates signed-in session
+        XCTAssertTrue(authSession.syncFromWebViewCookies([
+            makeCookie(name: "SID"),
+            makeCookie(name: "__Secure-1PSID")
+        ]))
+        XCTAssertTrue(authSession.hasSignedInSession)
+
+        authSession.markAnonymousQuotaHit(fileID: "file-quota-123")
+        XCTAssertTrue(authSession.didAnonymousHitQuota(fileID: "file-quota-123"))
+        XCTAssertFalse(authSession.didAnonymousHitQuota(fileID: "other-file"))
+
+        let preview = GoogleDriveAuthSession.previewURL(fileID: "1AbCdEfGhIj", resourceKey: "0-rkTest")
+        XCTAssertEqual(preview?.absoluteString, "https://drive.google.com/file/d/1AbCdEfGhIj/preview?resourcekey=0-rkTest")
+
+        XCTAssertTrue(GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(
+            "Tệp Google Drive này đang bị giới hạn lượt tải 24 giờ cho phiên ẩn danh."
+        ))
+        XCTAssertTrue(GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(
+            "Google Drive từ chối quyền truy cập (HTTP 403)."
+        ))
+        XCTAssertFalse(GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(
+            "Không thể tải tệp OneDrive (HTTP 401)."
+        ))
+
+        // 6) Overflow-safe saturatingAdd for open-ended Int64.max continuous Drive streaming
+        XCTAssertEqual(CloudMediaChunkBuffer.saturatingAdd(Int64.max, 2 * 1024 * 1024), Int64.max)
+        XCTAssertEqual(CloudMediaChunkBuffer.saturatingAdd(Int64.max - 10, 25), Int64.max)
+        XCTAssertEqual(CloudMediaChunkBuffer.saturatingAdd(1_048_576, 524_288), 1_572_864)
+    }
 }
 

@@ -33,7 +33,8 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
             && oldHost == newHost
             && Self.effectivePort(of: oldURL) == Self.effectivePort(of: newURL)
         let isDowngrade = (oldScheme == "https" && newScheme == "http")
-        if sameOrigin && !isDowngrade {
+        let isPreAuthDownload = Self.isPreAuthenticatedCloudDownloadURL(newURL)
+        if sameOrigin && !isDowngrade && !isPreAuthDownload {
             completionHandler(request)
             return
         }
@@ -66,11 +67,24 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
         sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
-        let keepCookie = !isDowngrade && Self.isTrustedSameProviderCDNRedirect(from: oldHost, to: newHost)
+        let keepCookie = !isDowngrade && (sameOrigin || Self.isTrustedSameProviderCDNRedirect(from: oldHost, to: newHost))
         if !keepCookie {
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
+    }
+
+    /// Detects pre-authenticated cloud download URLs (OneDrive `download.aspx?tempauth=`, S3/GCS/Azure SAS, Live CDN)
+    /// that reject any `Authorization: Bearer/Badger` header with HTTP 400/401 even on same-origin redirects.
+    static func isPreAuthenticatedCloudDownloadURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        let query = (url.query ?? "").lowercased()
+        if path.contains("download.aspx") || query.contains("tempauth=") { return true }
+        if query.contains("x-amz-signature=") || query.contains("x-goog-signature=") { return true }
+        if query.contains("sig=") && query.contains("sv=") { return true }
+        if host.hasSuffix(".files.1drv.com") || host.hasSuffix(".storage.live.com") { return true }
+        return false
     }
 
     static func isTrustedSameProviderCDNRedirect(from oldHost: String, to newHost: String) -> Bool {
@@ -154,6 +168,254 @@ enum MeineNetwork {
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
+}
+
+/// Process-isolated, Keychain-persisted Google Drive cookie session shared exclusively across signed-in
+/// Drive streaming, downloads, audio cache, and the dedicated in-app Google Drive `WKWebsiteDataStore`.
+/// Never touches `HTTPCookieStorage.shared` and never gets wiped by `resetPublicDriveCookies()`.
+final class GoogleDriveAuthSession: @unchecked Sendable {
+    static let shared = GoogleDriveAuthSession()
+
+    /// Dedicated iOS 17+ `WKWebsiteDataStore(forIdentifier:)` UUID shared ONLY between
+    /// `GoogleDriveSignInSheet` and `GoogleDrivePreviewPlayerSheet`.
+    static let webDataStoreUUID = UUID(uuidString: "5E8A1C7F-9A4B-4D2C-8F1E-6A3B2D4C5E6F")!
+
+    private static let keychainAccount = "gdrive.auth.cookies.v1"
+
+    private struct PersistedCookieDTO: Codable, Sendable {
+        let name: String
+        let value: String
+        let domain: String
+        let path: String
+        let expiresAt: Double?
+        let isSecure: Bool
+        let isHTTPOnly: Bool
+        let sameSitePolicy: String?
+    }
+
+    /// ONE process-private in-memory `HTTPCookieStorage` extracted from `URLSessionConfiguration.ephemeral`.
+    let cookieStorage: HTTPCookieStorage = {
+        let cfg = URLSessionConfiguration.ephemeral
+        return cfg.httpCookieStorage ?? HTTPCookieStorage.shared
+    }()
+
+    /// Shared `URLSession` backed by `cookieStorage` for signed-in Google Drive downloads, archives, novels, and audio cache.
+    let dataSession: URLSession
+
+    private let lock = NSLock()
+    private let persistQueue = DispatchQueue(label: "meine.gdrive.auth.persist", qos: .utility)
+    private var pendingPersistWork: DispatchWorkItem?
+    private var anonymousQuotaHits: [String: Date] = [:]
+
+    private init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = cookieStorage
+        cfg.httpShouldSetCookies = true
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 600
+        self.dataSession = URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+        hydrateFromKeychain()
+    }
+
+    private static func isGoogleAuthDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        return d == "google.com"
+            || d.hasSuffix(".google.com")
+            || d == "googleusercontent.com"
+            || d.hasSuffix(".googleusercontent.com")
+            || d == "googleapis.com"
+            || d.hasSuffix(".googleapis.com")
+    }
+
+    private func hydrateFromKeychain() {
+        guard let data = KeychainStore.get(account: Self.keychainAccount),
+              let dtos = try? JSONDecoder().decode([PersistedCookieDTO].self, from: data) else {
+            return
+        }
+        let now = Date()
+        for dto in dtos {
+            guard Self.isGoogleAuthDomain(dto.domain) else { continue }
+            if let exp = dto.expiresAt, Date(timeIntervalSince1970: exp) <= now {
+                continue
+            }
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: dto.name,
+                .value: dto.value,
+                .domain: dto.domain,
+                .path: dto.path
+            ]
+            if let exp = dto.expiresAt {
+                props[.expires] = Date(timeIntervalSince1970: exp)
+            }
+            if dto.isSecure {
+                props[.secure] = "TRUE"
+            }
+            if let ss = dto.sameSitePolicy, !ss.isEmpty {
+                props[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: ss)
+            }
+            if let cookie = HTTPCookie(properties: props) {
+                cookieStorage.setCookie(cookie)
+            }
+        }
+    }
+
+    private func writeCurrentCookiesToKeychain() {
+        let now = Date()
+        let cookies = cookieStorage.cookies ?? []
+        let dtos: [PersistedCookieDTO] = cookies.compactMap { c in
+            guard Self.isGoogleAuthDomain(c.domain) else { return nil }
+            if let exp = c.expiresDate, exp <= now { return nil }
+            return PersistedCookieDTO(
+                name: c.name,
+                value: c.value,
+                domain: c.domain,
+                path: c.path,
+                expiresAt: c.expiresDate?.timeIntervalSince1970,
+                isSecure: c.isSecure,
+                isHTTPOnly: c.isHTTPOnly,
+                sameSitePolicy: c.sameSitePolicy?.rawValue
+            )
+        }
+        if dtos.isEmpty {
+            KeychainStore.remove(account: Self.keychainAccount)
+            return
+        }
+        if let data = try? JSONEncoder().encode(dtos) {
+            KeychainStore.set(data, account: Self.keychainAccount)
+        }
+    }
+
+    /// Strict check: requires non-expired `SID` AND (`SAPISID` OR `__Secure-1PSID` OR `__Secure-3PSID`)
+    /// on `.google.com`. Never fooled by anonymous `NID`, `SOCS`, or `CONSENT` cookies.
+    var hasSignedInSession: Bool {
+        let now = Date()
+        let cookies = cookieStorage.cookies ?? []
+        var hasSID = false
+        var hasSecurePSIDOrSAPISID = false
+        for c in cookies {
+            let d = c.domain.lowercased()
+            guard d == ".google.com" || d == "google.com" || d.hasSuffix(".google.com") else { continue }
+            if let exp = c.expiresDate, exp <= now { continue }
+            guard !c.value.isEmpty else { continue }
+            if c.name == "SID" {
+                hasSID = true
+            } else if c.name == "SAPISID" || c.name == "__Secure-1PSID" || c.name == "__Secure-3PSID" {
+                hasSecurePSIDOrSAPISID = true
+            }
+        }
+        return hasSID && hasSecurePSIDOrSAPISID
+    }
+
+    /// Syncs cookies from `WKWebsiteDataStore.httpCookieStore` into the private `HTTPCookieStorage`
+    /// and persists them immediately to Keychain. Returns true when a valid signed-in session is detected.
+    @discardableResult
+    func syncFromWebViewCookies(_ cookies: [HTTPCookie]) -> Bool {
+        let now = Date()
+        let googleCookies = cookies.filter { c in
+            guard Self.isGoogleAuthDomain(c.domain) else { return false }
+            if let exp = c.expiresDate, exp <= now { return false }
+            return !c.value.isEmpty
+        }
+        for c in googleCookies {
+            cookieStorage.setCookie(c)
+        }
+        writeCurrentCookiesToKeychain()
+        let signedIn = hasSignedInSession
+        if signedIn {
+            Task {
+                await DrivePublicResolver.invalidateAllCachedDirectURLs()
+            }
+        }
+        return signedIn
+    }
+
+    /// Debounced Keychain persistence for rotated cookies (`__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `DRIVE_STREAM`, etc.)
+    /// updated natively by `URLSession` responses on signed-in Drive sessions.
+    func persistCurrentCookiesDebounced() {
+        persistQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingPersistWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.writeCurrentCookiesToKeychain()
+            }
+            self.pendingPersistWork = work
+            self.persistQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
+        }
+    }
+
+    /// Signs out of Google Drive in the app: clears private cookie storage, Keychain, quota hints, and cached direct URLs.
+    /// UI callers should also remove the dedicated `WKWebsiteDataStore(forIdentifier: webDataStoreUUID)`.
+    func signOut() {
+        persistQueue.sync {
+            pendingPersistWork?.cancel()
+            pendingPersistWork = nil
+        }
+        for c in cookieStorage.cookies ?? [] {
+            cookieStorage.deleteCookie(c)
+        }
+        KeychainStore.remove(account: Self.keychainAccount)
+        clearAnonymousQuotaHits()
+        Task {
+            await DrivePublicResolver.invalidateAllCachedDirectURLs()
+        }
+    }
+
+    func markAnonymousQuotaHit(fileID: String) {
+        guard !fileID.isEmpty else { return }
+        lock.lock()
+        let now = Date()
+        anonymousQuotaHits[fileID] = now.addingTimeInterval(30 * 60)
+        if anonymousQuotaHits.count > 256 {
+            anonymousQuotaHits = anonymousQuotaHits.filter { $0.value > now }
+        }
+        lock.unlock()
+    }
+
+    func didAnonymousHitQuota(fileID: String) -> Bool {
+        guard !fileID.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let exp = anonymousQuotaHits[fileID] else { return false }
+        if Date() >= exp {
+            anonymousQuotaHits.removeValue(forKey: fileID)
+            return false
+        }
+        return true
+    }
+
+    func clearAnonymousQuotaHits() {
+        lock.lock()
+        anonymousQuotaHits.removeAll()
+        lock.unlock()
+    }
+
+    /// Builds `https://drive.google.com/file/d/<fileID>/preview` preserving optional `?resourcekey=...`.
+    static func previewURL(fileID: String, resourceKey: String? = nil) -> URL? {
+        guard !fileID.isEmpty else { return nil }
+        var comps = URLComponents(string: "https://drive.google.com/file/d/\(fileID)/preview")
+        if let rk = resourceKey, !rk.isEmpty {
+            comps?.queryItems = [URLQueryItem(name: "resourcekey", value: rk)]
+        }
+        return comps?.url
+    }
+
+    /// Identifies Google Drive quota, 403/401 permission, or rate-limit messages where Sign-In or Drive Preview recovers playback.
+    static func isGoogleDriveQuotaOrAuthError(_ message: String?) -> Bool {
+        guard let raw = message?.lowercased(), !raw.isEmpty else { return false }
+        let mentionsDrive = raw.contains("google drive") || raw.contains("drive")
+        guard mentionsDrive else { return false }
+        return raw.contains("24 giờ")
+            || raw.contains("quota")
+            || raw.contains("giới hạn")
+            || raw.contains("quyền truy cập")
+            || raw.contains("401")
+            || raw.contains("403")
+            || raw.contains("429")
+            || raw.contains("đăng nhập")
+    }
 }
 
 struct CloudAuthCredentials: Codable, Sendable, Equatable {
@@ -332,17 +594,15 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             return [:]
         }
         let targetPath = Self.normalizePath(url.path)
-        let lowerPath = targetPath.lowercased()
-        let lowerQuery = (url.query ?? "").lowercased()
-        let stripBadgerAuth = lowerPath.contains("download.aspx") || lowerQuery.contains("tempauth=")
+        let stripPreAuthHeader = SafeRedirectDelegate.isPreAuthenticatedCloudDownloadURL(url)
         for entry in bucket {
             guard entry.scheme == scheme, entry.port == port else { continue }
             if entry.pathPrefix.isEmpty
                 || targetPath == entry.pathPrefix
                 || targetPath.hasPrefix(entry.pathPrefixWithSlash) {
                 var result = entry.headers
-                if stripBadgerAuth {
-                    for (k, v) in result where k.caseInsensitiveCompare("Authorization") == .orderedSame && v.lowercased().hasPrefix("badger ") {
+                if stripPreAuthHeader {
+                    for k in Array(result.keys) where k.caseInsensitiveCompare("Authorization") == .orderedSame {
                         result.removeValue(forKey: k)
                     }
                 }
@@ -506,7 +766,16 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         for up in source.upstreams where up.kind != .local {
             let scopedKey = up.config["authKeychainID"]?.string ?? "\(srcID)::\(up.id)"
             let creds = Self.resolveCredentials(from: up.config, fallbackKey: scopedKey, secondaryFallbackKey: srcID)
-            var hdrs = creds.resolvedHTTPHeaders(preferBearer: up.kind != .alist)
+            var hdrs: [String: String]
+            if up.kind == .alist {
+                // Alist uses raw JWT from `/api/auth/login` or explicit token — NEVER HTTP Basic auth from username/password!
+                hdrs = creds.customHeaders ?? [:]
+                if let tok = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty, hdrs["Authorization"] == nil {
+                    hdrs["Authorization"] = tok
+                }
+            } else {
+                hdrs = creds.resolvedHTTPHeaders(preferBearer: true)
+            }
             // Google Drive: NEVER send an API key (`AIza...`) as `Authorization: Bearer` to drive.google.com,
             // and ALWAYS register OAuth Bearer tokens on `https://www.googleapis.com` so Drive API v3 streams work after app restart!
             if up.kind == .googleDrivePublic {
@@ -518,6 +787,17 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
                     // NEVER leak OAuth Bearer onto `https://drive.google.com` or `drive.usercontent.google.com`!
                     hdrs.removeValue(forKey: "Authorization")
                 }
+            }
+            // OneDrive / SharePoint: register Bearer ONLY on Graph & `<origin>/_api/v2.0`, NEVER root host,
+            // so pre-authenticated `download.aspx?tempauth=` streams never get rejected with HTTP 401!
+            if up.kind == .oneDrive, let authVal = hdrs["Authorization"], !authVal.isEmpty {
+                register(urlPrefix: "https://graph.microsoft.com", headers: ["Authorization": authVal], sourceID: srcID)
+                if let shareRaw = up.config["url"]?.string ?? up.config["baseURL"]?.string,
+                   let shareURL = CloudDriveDetector.normalizedHTTPURL(from: shareRaw),
+                   let origin = Self.originString(of: shareURL) {
+                    register(urlPrefix: "\(origin)/_api/v2.0", headers: ["Authorization": authVal], sourceID: srcID)
+                }
+                hdrs.removeValue(forKey: "Authorization")
             }
             // Synthesize Nextcloud public share Basic Auth (`token:password`) on startup so cached streams never 401 after restart
             if up.kind == .nextcloudPublic, hdrs["Authorization"] == nil,
@@ -3212,12 +3492,13 @@ enum DrivePublicResolver {
         private struct Entry {
             let url: URL
             let contentType: String?
+            let useSignedInSession: Bool
             let expiresAt: Date
         }
         private var cache: [String: Entry] = [:]
         private var inFlight: [String: Task<(url: URL, contentType: String?, errorMessage: String?), Never>] = [:]
 
-        func get(for keys: [String]) -> (url: URL, contentType: String?)? {
+        func get(for keys: [String]) -> (url: URL, contentType: String?, useSignedInSession: Bool)? {
             let now = Date()
             for key in keys {
                 guard let hit = cache[key] else { continue }
@@ -3225,13 +3506,18 @@ enum DrivePublicResolver {
                     cache.removeValue(forKey: key)
                     continue
                 }
-                return (hit.url, hit.contentType)
+                return (hit.url, hit.contentType, hit.useSignedInSession)
             }
             return nil
         }
 
-        func set(_ url: URL, contentType: String? = nil, for keys: [String], ttl: TimeInterval = 600) {
-            let entry = Entry(url: url, contentType: contentType, expiresAt: Date().addingTimeInterval(ttl))
+        func set(_ url: URL, contentType: String? = nil, useSignedInSession: Bool = false, for keys: [String], ttl: TimeInterval = 600) {
+            let entry = Entry(
+                url: url,
+                contentType: contentType,
+                useSignedInSession: useSignedInSession,
+                expiresAt: Date().addingTimeInterval(ttl)
+            )
             for key in keys where !key.isEmpty {
                 cache[key] = entry
             }
@@ -3246,6 +3532,12 @@ enum DrivePublicResolver {
             if let t = inFlight.removeValue(forKey: key) {
                 t.cancel()
             }
+        }
+
+        func invalidateAll() {
+            cache.removeAll()
+            for (_, task) in inFlight { task.cancel() }
+            inFlight.removeAll()
         }
 
         func coalesce(
@@ -3271,23 +3563,32 @@ enum DrivePublicResolver {
         await DriveDirectURLCache.shared.invalidate(for: key)
     }
 
-    /// Lazily pre-warms ONLY lightweight 4 KB Drive confirm metadata (ZERO multi-MB chunk downloads)
-    /// for the first `limit` visible videos, yielding immediately whenever active video playback is running.
-    static func prewarmFirstItems(_ items: [CatalogItem], limit: Int = 2) async {
-        guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
-              !PlaybackBandwidthGate.isActive else { return }
-        var warmed = 0
-        for item in items {
-            if Task.isCancelled || PlaybackBandwidthGate.isActive || warmed >= limit { break }
-            guard item.kind == .cinema || item.kind == .shortFilm || item.kind == .shorts || item.kind == .music,
-                  let raw = item.streamURL,
-                  let url = URL(string: raw),
-                  isGoogleDriveDownloadURL(url) else {
-                continue
-            }
-            warmed += 1
-            _ = await resolveDirectPlayableURL(for: url, filenameHint: item.title, badgeHint: item.badge)
+    static func invalidateAllCachedDirectURLs() async {
+        await DriveDirectURLCache.shared.invalidateAll()
+    }
+
+    static func shouldUseSignedInSession(for url: URL) async -> Bool {
+        guard isGoogleDriveDownloadURL(url),
+              (url.host ?? "").lowercased() != "www.googleapis.com",
+              GoogleDriveAuthSession.shared.hasSignedInSession else {
+            return false
         }
+        let fileID = extractFileID(from: url)
+        let lookupKeys = [url.absoluteString, fileID.map { "gdrive:\($0)" }].compactMap { $0 }
+        if let hit = await DriveDirectURLCache.shared.get(for: lookupKeys), hit.useSignedInSession {
+            return true
+        }
+        if let fid = fileID, GoogleDriveAuthSession.shared.didAnonymousHitQuota(fileID: fid) {
+            return true
+        }
+        return false
+    }
+
+    /// Intentionally a no-op for Google Drive: speculative `/download` probes while scrolling catalogs
+    /// burn Google's anonymous 24-hour download quota before the user ever taps Play.
+    static func prewarmFirstItems(_ items: [CatalogItem], limit: Int = 2) async {
+        _ = items
+        _ = limit
     }
 
     static func folderID(from link: String) -> String? {
@@ -3536,7 +3837,7 @@ enum DrivePublicResolver {
         return URL(string: "https://drive.usercontent.google.com/download?id=\(fid)&export=download&confirm=t\(rkSuffix)")
     }
 
-    static func classifyError(statusCode: Int, html: String, finalHost: String, isOAuth: Bool) -> String? {
+    static func classifyError(statusCode: Int, html: String, finalHost: String, isOAuth: Bool, usedSignedInSession: Bool = false) -> String? {
         let lowerHTML = html.lowercased()
         let hostLow = finalHost.lowercased()
         if statusCode == 401 && isOAuth {
@@ -3546,19 +3847,25 @@ enum DrivePublicResolver {
             || lowerHTML.contains("too many users have viewed or downloaded")
             || lowerHTML.contains("too many users have viewed")
             || lowerHTML.contains("quá nhiều người dùng") {
-            return "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác."
+            if usedSignedInSession {
+                return "Tệp Google Drive này đang bị Google giới hạn lượt tải 24 giờ. Hãy bấm Mở trình phát Drive để xem ngay."
+            }
+            return "Tệp Google Drive đã vượt giới hạn lượt tải ẩn danh 24 giờ của Google. Hãy Đăng nhập Google hoặc Mở trình phát Drive để xem ngay."
         }
         if statusCode == 429 {
-            return "Google Drive đang tạm giới hạn tốc độ kết nối (HTTP 429). Hãy đợi vài giây rồi bấm Thử lại."
+            return "Google Drive đang tạm giới hạn tốc độ kết nối (HTTP 429). Hãy đợi vài giây rồi bấm Thử lại hoặc Đăng nhập Google."
         }
         if statusCode == 404 {
             return "Tệp Google Drive không tồn tại hoặc đã bị xoá (HTTP 404)."
         }
         if hostLow.contains("accounts.google.com") || lowerHTML.contains("servicelogin") || statusCode == 401 {
-            return "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'."
+            if usedSignedInSession {
+                return "Phiên đăng nhập Google Drive đã hết hạn hoặc tài khoản chưa được cấp quyền tệp này. Hãy đăng nhập lại Google."
+            }
+            return "Tệp Google Drive yêu cầu quyền truy cập. Hãy Đăng nhập Google hoặc bật 'Bất kỳ ai có đường liên kết đều có thể xem'."
         }
         if statusCode == 403 && !lowerHTML.contains("download-form") && !lowerHTML.contains("confirm=") {
-            return "Không có quyền truy cập tệp Google Drive (HTTP 403). Hãy kiểm tra quyền chia sẻ công khai hoặc giới hạn tải."
+            return "Không có quyền truy cập tệp Google Drive (HTTP 403). Hãy Đăng nhập Google hoặc Mở trình phát Drive."
         }
         return nil
     }
@@ -3580,7 +3887,8 @@ enum DrivePublicResolver {
         badgeHint: String?,
         playIntent: Bool,
         profile: CloudMediaChunkBuffer.StreamProfile,
-        sendRange: Bool = true
+        sendRange: Bool = true,
+        useSignedInSession: Bool = false
     ) async -> ConfirmProbeOutcome {
         let probed: BoundedPrefixFetcher.Result?
         if playIntent && sendRange {
@@ -3589,7 +3897,8 @@ enum DrivePublicResolver {
                 targetURL: confirmedURL,
                 filenameHint: filenameHint,
                 badgeHint: badgeHint,
-                profile: profile
+                profile: profile,
+                useSignedInSession: useSignedInSession
             )
         } else {
             probed = await CloudMediaChunkBuffer.shared.probePrefix(
@@ -3597,7 +3906,8 @@ enum DrivePublicResolver {
                 maxBinaryBytes: 16_384,
                 maxHTMLBytes: 131_072,
                 timeout: 10,
-                sendRange: sendRange
+                sendRange: sendRange,
+                useSignedInSession: useSignedInSession
             )
         }
         guard let probed else {
@@ -3630,14 +3940,16 @@ enum DrivePublicResolver {
             headData: data.count <= 16_384 ? data : Data(data.prefix(16_384)),
             filenameHint: filenameHint,
             badgeHint: badgeHint,
-            profile: profile
+            profile: profile,
+            useSignedInSession: useSignedInSession
         )
         let mime = sniffed?.mimeType ?? inferredMediaContentType(from: http)
         return ConfirmProbeOutcome(contentType: mime, statusCode: http.statusCode, html: "", finalHost: finalHost, ok: true)
     }
 
     /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (10-min actor cache),
-    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent prewarm + play calls with optional Direct Stride Promotion!
+    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent play calls with optional Direct Stride Promotion
+    /// and automatic anonymous -> signed-in GoogleDriveAuthSession fallback when anonymous 24h quota or auth walls are hit!
     static func resolveDirectPlayableURL(
         for url: URL,
         filenameHint: String? = nil,
@@ -3706,9 +4018,19 @@ enum DrivePublicResolver {
         let probeURL = alternateFromURL.flatMap { alternateDownloadURL(for: $0, fileID: fileID, resourceKey: rk) } ?? baseProbeURL
         let hintedCType = inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint)
         let isOAuthGoogleAPI = (probeURL.host ?? "").lowercased() == "www.googleapis.com"
+        let hasSignedIn = !isOAuthGoogleAPI && GoogleDriveAuthSession.shared.hasSignedInSession
+        let preferSignedInFirst = hasSignedIn && (fileID.map { GoogleDriveAuthSession.shared.didAnonymousHitQuota(fileID: $0) } ?? false)
 
         @Sendable
-        func seedAndCache(target: URL, probed: BoundedPrefixFetcher.Result) async -> (URL, String?) {
+        func isQuotaHTML(_ text: String) -> Bool {
+            let lower = text.lowercased()
+            return lower.contains("quota exceeded")
+                || lower.contains("too many users have viewed")
+                || lower.contains("quá nhiều người dùng")
+        }
+
+        @Sendable
+        func seedAndCache(target: URL, probed: BoundedPrefixFetcher.Result, signedIn: Bool) async -> (URL, String?) {
             let rawData = probed.data
             let http = probed.response
             let finalURL = http.url ?? target
@@ -3732,15 +4054,16 @@ enum DrivePublicResolver {
                 headData: rawData.count <= 16_384 ? rawData : Data(rawData.prefix(16_384)),
                 filenameHint: filenameHint,
                 badgeHint: badgeHint,
-                profile: profile
+                profile: profile,
+                useSignedInSession: signedIn
             )
             let storeKeys = [cacheKey, target.absoluteString, fileIDKey].compactMap { $0 }
-            await DriveDirectURLCache.shared.set(target, contentType: detectedCType, for: storeKeys)
+            await DriveDirectURLCache.shared.set(target, contentType: detectedCType, useSignedInSession: signedIn, for: storeKeys)
             return (target, detectedCType)
         }
 
         @Sendable
-        func tryCandidate(_ target: URL, allowNoRangeRetry: Bool) async -> (url: URL, contentType: String?, errorMessage: String?, terminal: Bool) {
+        func tryCandidate(_ target: URL, allowNoRangeRetry: Bool, signedIn: Bool) async -> (url: URL, contentType: String?, errorMessage: String?, terminal: Bool, hitQuotaOrAuth: Bool) {
             let probed: BoundedPrefixFetcher.Result?
             if playIntent {
                 probed = await CloudMediaChunkBuffer.shared.primePlayStream(
@@ -3748,7 +4071,8 @@ enum DrivePublicResolver {
                     targetURL: target,
                     filenameHint: filenameHint,
                     badgeHint: badgeHint,
-                    profile: profile
+                    profile: profile,
+                    useSignedInSession: signedIn
                 )
             } else {
                 probed = await CloudMediaChunkBuffer.shared.probePrefix(
@@ -3756,18 +4080,19 @@ enum DrivePublicResolver {
                     maxBinaryBytes: 16_384,
                     maxHTMLBytes: 131_072,
                     timeout: 12,
-                    sendRange: true
+                    sendRange: true,
+                    useSignedInSession: signedIn
                 )
             }
             guard let probed else {
-                return (target, hintedCType, nil, true)
+                return (target, hintedCType, nil, true, false)
             }
 
             let http = probed.response
             let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
-                let (savedURL, mime) = await seedAndCache(target: target, probed: probed)
-                return (savedURL, mime, nil, true)
+                let (savedURL, mime) = await seedAndCache(target: target, probed: probed, signedIn: signedIn)
+                return (savedURL, mime, nil, true, false)
             }
 
             let rawData = probed.data
@@ -3778,7 +4103,7 @@ enum DrivePublicResolver {
             let finalHost = (finalURL.host ?? "").lowercased()
 
             if http.statusCode == 401 && isOAuthGoogleAPI {
-                return (target, nil, classifyError(statusCode: 401, html: html, finalHost: finalHost, isOAuth: true), true)
+                return (target, nil, classifyError(statusCode: 401, html: html, finalHost: finalHost, isOAuth: true, usedSignedInSession: false), true, false)
             }
 
             // CRITICAL: Parse virus-scan confirm form FIRST before checking `servicelogin`.
@@ -3790,20 +4115,22 @@ enum DrivePublicResolver {
                     badgeHint: badgeHint,
                     playIntent: playIntent,
                     profile: profile,
-                    sendRange: true
+                    sendRange: true,
+                    useSignedInSession: signedIn
                 )
                 if cRes.ok {
                     let confirmedCType = cRes.contentType ?? hintedCType
                     let storeKeys = [cacheKey, confirmed.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
-                    await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: storeKeys)
-                    return (confirmed, confirmedCType, nil, true)
+                    await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, useSignedInSession: signedIn, for: storeKeys)
+                    return (confirmed, confirmedCType, nil, true, false)
                 }
                 if [429, 401, 403].contains(cRes.statusCode) {
-                    let isQuotaPage = cRes.html.lowercased().contains("quota exceeded")
-                        || cRes.html.lowercased().contains("too many users have viewed")
-                        || cRes.html.lowercased().contains("quá nhiều người dùng")
+                    let isQuotaPage = isQuotaHTML(cRes.html)
+                    if isQuotaPage, !signedIn, let fid = fileID {
+                        GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
+                    }
                     if !isQuotaPage {
-                        CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+                        if !signedIn { CloudMediaChunkBuffer.shared.resetPublicDriveCookies() }
                         let cRes2 = await probeConfirmedAndSeedBuffer(
                             originalURL: url,
                             confirmedURL: confirmed,
@@ -3811,52 +4138,68 @@ enum DrivePublicResolver {
                             badgeHint: badgeHint,
                             playIntent: false,
                             profile: profile,
-                            sendRange: false
+                            sendRange: false,
+                            useSignedInSession: signedIn
                         )
                         if cRes2.ok {
                             let confirmedCType = cRes2.contentType ?? hintedCType
                             let storeKeys = [cacheKey, confirmed.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
-                            await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: storeKeys)
-                            return (confirmed, confirmedCType, nil, true)
+                            await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, useSignedInSession: signedIn, for: storeKeys)
+                            return (confirmed, confirmedCType, nil, true, false)
                         }
                         let st = cRes2.statusCode > 0 ? cRes2.statusCode : cRes.statusCode
+                        let mergedHTML = cRes2.html.isEmpty ? cRes.html : cRes2.html
+                        let mergedHost = cRes2.finalHost.isEmpty ? cRes.finalHost : cRes2.finalHost
+                        if isQuotaHTML(mergedHTML), !signedIn, let fid = fileID {
+                            GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
+                        }
                         let errMsg = classifyError(
                             statusCode: st,
-                            html: cRes2.html.isEmpty ? cRes.html : cRes2.html,
-                            finalHost: cRes2.finalHost.isEmpty ? cRes.finalHost : cRes2.finalHost,
-                            isOAuth: false
+                            html: mergedHTML,
+                            finalHost: mergedHost,
+                            isOAuth: false,
+                            usedSignedInSession: signedIn
                         )
-                        return (confirmed, nil, errMsg, false)
+                        return (confirmed, nil, errMsg, false, true)
                     }
-                    let errMsg = classifyError(statusCode: cRes.statusCode, html: cRes.html, finalHost: cRes.finalHost, isOAuth: false)
-                    return (confirmed, nil, errMsg, true)
+                    let errMsg = classifyError(statusCode: cRes.statusCode, html: cRes.html, finalHost: cRes.finalHost, isOAuth: false, usedSignedInSession: signedIn)
+                    return (confirmed, nil, errMsg, true, true)
                 }
             }
 
-            let isExplicitQuota = lowerHTML.contains("quota exceeded")
-                || lowerHTML.contains("too many users have viewed")
-                || lowerHTML.contains("quá nhiều người dùng")
+            let isExplicitQuota = isQuotaHTML(html)
             if isExplicitQuota {
-                return (target, nil, classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: false), true)
+                if !signedIn, let fid = fileID {
+                    GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
+                }
+                return (target, nil, classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: false, usedSignedInSession: signedIn), true, true)
             }
 
+            let isAuthOrQuotaStatus = [401, 403, 429].contains(http.statusCode)
+                || finalHost.contains("accounts.google.com")
+                || lowerHTML.contains("servicelogin")
+
             if allowNoRangeRetry && !isOAuthGoogleAPI && [401, 403, 429].contains(http.statusCode) {
-                CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+                if !signedIn { CloudMediaChunkBuffer.shared.resetPublicDriveCookies() }
                 if let noRangeProbed = await CloudMediaChunkBuffer.shared.probePrefix(
                     url: target,
                     maxBinaryBytes: 16_384,
                     maxHTMLBytes: 131_072,
                     timeout: 12,
-                    sendRange: false
+                    sendRange: false,
+                    useSignedInSession: signedIn
                 ) {
                     let nrHTTP = noRangeProbed.response
                     let nrCT = (nrHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                     if (200..<300).contains(nrHTTP.statusCode), !nrCT.contains("text/html") {
-                        let (savedURL, mime) = await seedAndCache(target: target, probed: noRangeProbed)
-                        return (savedURL, mime, nil, true)
+                        let (savedURL, mime) = await seedAndCache(target: target, probed: noRangeProbed, signedIn: signedIn)
+                        return (savedURL, mime, nil, true, false)
                     }
                     let nrHTML = String(data: noRangeProbed.data.prefix(131_072), encoding: .utf8) ?? ""
                     let nrHost = (nrHTTP.url?.host ?? finalHost).lowercased()
+                    if isQuotaHTML(nrHTML), !signedIn, let fid = fileID {
+                        GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
+                    }
                     if let confirmed2 = parseConfirmDownloadURL(fromHTML: nrHTML, fallbackFileID: fileID, resourceKey: rk) {
                         let cRes = await probeConfirmedAndSeedBuffer(
                             originalURL: url,
@@ -3865,36 +4208,63 @@ enum DrivePublicResolver {
                             badgeHint: badgeHint,
                             playIntent: false,
                             profile: profile,
-                            sendRange: false
+                            sendRange: false,
+                            useSignedInSession: signedIn
                         )
                         if cRes.ok {
                             let confirmedCType = cRes.contentType ?? hintedCType
                             let storeKeys = [cacheKey, confirmed2.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
-                            await DriveDirectURLCache.shared.set(confirmed2, contentType: confirmedCType, for: storeKeys)
-                            return (confirmed2, confirmedCType, nil, true)
+                            await DriveDirectURLCache.shared.set(confirmed2, contentType: confirmedCType, useSignedInSession: signedIn, for: storeKeys)
+                            return (confirmed2, confirmedCType, nil, true, false)
                         }
                     }
-                    let nrErr = classifyError(statusCode: nrHTTP.statusCode, html: nrHTML, finalHost: nrHost, isOAuth: false)
-                    return (target, nil, nrErr, false)
+                    let nrErr = classifyError(statusCode: nrHTTP.statusCode, html: nrHTML, finalHost: nrHost, isOAuth: false, usedSignedInSession: signedIn)
+                    return (target, nil, nrErr, false, true)
                 }
             }
 
-            let err = classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: isOAuthGoogleAPI)
-            return (target, hintedCType, err, http.statusCode == 404)
+            let err = classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: isOAuthGoogleAPI, usedSignedInSession: signedIn)
+            return (target, hintedCType, err, http.statusCode == 404, isAuthOrQuotaStatus)
         }
 
-        let first = await tryCandidate(probeURL, allowNoRangeRetry: true)
+        let first = await tryCandidate(probeURL, allowNoRangeRetry: true, signedIn: preferSignedInFirst)
         if first.errorMessage == nil {
             return (first.url, first.contentType ?? hintedCType, nil)
         }
+
+        // Seamless anonymous -> signed-in fallback whenever anonymous quota/401/403 hits and the user signed in!
+        if !preferSignedInFirst && hasSignedIn && first.hitQuotaOrAuth {
+            let signedInFirst = await tryCandidate(probeURL, allowNoRangeRetry: true, signedIn: true)
+            if signedInFirst.errorMessage == nil {
+                return (signedInFirst.url, signedInFirst.contentType ?? hintedCType, nil)
+            }
+            if !signedInFirst.terminal,
+               let altURL = alternateDownloadURL(for: probeURL, fileID: fileID, resourceKey: rk),
+               altURL != probeURL {
+                let signedInAlt = await tryCandidate(altURL, allowNoRangeRetry: true, signedIn: true)
+                if signedInAlt.errorMessage == nil {
+                    return (signedInAlt.url, signedInAlt.contentType ?? hintedCType, nil)
+                }
+                return (signedInAlt.url, nil, signedInAlt.errorMessage ?? signedInFirst.errorMessage)
+            }
+            return (signedInFirst.url, nil, signedInFirst.errorMessage ?? first.errorMessage)
+        }
+
         if !first.terminal,
            !isOAuthGoogleAPI,
            let altURL = alternateDownloadURL(for: probeURL, fileID: fileID, resourceKey: rk),
            altURL != probeURL {
-            CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
-            let second = await tryCandidate(altURL, allowNoRangeRetry: true)
+            if !preferSignedInFirst { CloudMediaChunkBuffer.shared.resetPublicDriveCookies() }
+            let second = await tryCandidate(altURL, allowNoRangeRetry: true, signedIn: preferSignedInFirst)
             if second.errorMessage == nil {
                 return (second.url, second.contentType ?? hintedCType, nil)
+            }
+            if !preferSignedInFirst && hasSignedIn && second.hitQuotaOrAuth {
+                let signedInAlt = await tryCandidate(altURL, allowNoRangeRetry: true, signedIn: true)
+                if signedInAlt.errorMessage == nil {
+                    return (signedInAlt.url, signedInAlt.contentType ?? hintedCType, nil)
+                }
+                return (signedInAlt.url, nil, signedInAlt.errorMessage ?? second.errorMessage)
             }
             return (second.url, nil, second.errorMessage ?? first.errorMessage)
         }
@@ -4784,10 +5154,19 @@ private actor GofileWebsiteTokenCache {
 
 /// Pure-Foundation universal cloud folder & storage resolver for all 13 cloud providers.
 enum CloudDriveResolver {
+    static let supportedDeferredHosts: Set<String> = [
+        "onedrive", "dropbox", "pcloud", "mediafire", "gofile", "yandex", "alist"
+    ]
+
     private static let defaultUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let hrefRegex = try? NSRegularExpression(pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))[^>]*>(.*?)</a>"#)
     private static let dropboxFileURLRegex = try? NSRegularExpression(pattern: #"https://www\.dropbox\.com/(?:scl/fi|s|sh)/[^"'\s<>\\]+"#)
     private static let mediaFireDirectRegex = try? NSRegularExpression(pattern: #"https?://download\d*\.mediafire\.com/[^"'\s<>\\]+"#, options: [.caseInsensitive])
+    private static let strictQueryAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
 
     static func htmlContainsDirectMediaLinks(_ html: String) -> Bool {
         guard let regex = hrefRegex else { return false }
@@ -4841,6 +5220,7 @@ enum CloudDriveResolver {
         private var cache: [String: Entry] = [:]
         private var invalidatedKeys: Set<String> = []
         private var dropboxTokens: [String: String] = [:]
+        private var inFlight: [String: Task<(url: URL, errorMessage: String?), Never>] = [:]
 
         func setDropboxToken(_ token: String, forKey key: String) {
             dropboxTokens[key] = token
@@ -4876,6 +5256,114 @@ enum CloudDriveResolver {
                 cache = cache.filter { $0.value.expiresAt > now }
             }
         }
+
+        func coalesce(
+            key: String,
+            forceNew: Bool = false,
+            operation: @escaping @Sendable () async -> (url: URL, errorMessage: String?)
+        ) async -> (url: URL, errorMessage: String?) {
+            if !forceNew, let existing = inFlight[key] {
+                return await existing.value
+            }
+            let task = Task(priority: .userInitiated) {
+                await operation()
+            }
+            inFlight[key] = task
+            let result = await task.value
+            if inFlight[key] == task {
+                inFlight.removeValue(forKey: key)
+            }
+            return result
+        }
+    }
+
+    private actor OneDriveShareProbeCache {
+        static let shared = OneDriveShareProbeCache()
+        struct ProbeResult: Sendable {
+            let finalURL: URL
+            let html: String?
+            let cookieHeader: String?
+            let expiresAt: Date
+        }
+        private var cache: [String: ProbeResult] = [:]
+
+        func get(for key: String) -> ProbeResult? {
+            guard let hit = cache[key] else { return nil }
+            if Date() >= hit.expiresAt {
+                cache.removeValue(forKey: key)
+                return nil
+            }
+            return hit
+        }
+
+        func set(_ result: ProbeResult, for key: String) {
+            cache[key] = result
+            if cache.count > 64 {
+                let now = Date()
+                cache = cache.filter { $0.value.expiresAt > now }
+            }
+        }
+
+        func invalidate(for key: String) {
+            cache.removeValue(forKey: key)
+        }
+    }
+
+    private actor GofileGuestTokenCache {
+        static let shared = GofileGuestTokenCache()
+        private var token: String?
+        private var expiresAt: Date = .distantPast
+
+        func validToken(forceRefresh: Bool = false) async -> String? {
+            if !forceRefresh, let token, !token.isEmpty, Date() < expiresAt {
+                return token
+            }
+            guard let accURL = URL(string: "https://api.gofile.io/accounts") else { return nil }
+            var req = URLRequest(url: accURL)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 12
+            req.setValue(CloudDriveResolver.defaultUA, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  let tok = json["data"]?["token"]?.string, !tok.isEmpty else {
+                return nil
+            }
+            self.token = tok
+            self.expiresAt = Date().addingTimeInterval(20 * 60)
+            return tok
+        }
+
+        func invalidate() {
+            token = nil
+            expiresAt = .distantPast
+        }
+    }
+
+    private actor AlistJWTCache {
+        static let shared = AlistJWTCache()
+        private struct Entry {
+            let token: String
+            let expiresAt: Date
+        }
+        private var cache: [String: Entry] = [:]
+
+        func validToken(origin: String, username: String, password: String, forceRefresh: Bool = false) async -> String? {
+            let key = "\(origin.lowercased())|\(username)"
+            if !forceRefresh, let hit = cache[key], Date() < hit.expiresAt {
+                return hit.token
+            }
+            guard let fresh = await CloudDriveResolver.fetchAlistJWT(origin: origin, username: username, password: password),
+                  !fresh.isEmpty else {
+                return nil
+            }
+            cache[key] = Entry(token: fresh, expiresAt: Date().addingTimeInterval(45 * 60))
+            return fresh
+        }
+
+        func invalidate(origin: String, username: String) {
+            cache.removeValue(forKey: "\(origin.lowercased())|\(username)")
+        }
     }
 
     static func cacheDropboxToken(_ token: String, sourceIDKey: String?) async {
@@ -4885,6 +5373,13 @@ enum CloudDriveResolver {
 
     static func invalidateDeferredURL(_ url: URL) async {
         await DeferredCloudURLCache.shared.invalidate(for: url.absoluteString)
+        if url.scheme?.lowercased() == "meine-cloud",
+           url.host?.lowercased() == "onedrive",
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let shareEnc = comps.queryItems?.first(where: { $0.name == "share" })?.value,
+           let shareURL = decodeBase64URLString(shareEnc) {
+            await OneDriveShareProbeCache.shared.invalidate(for: shareURL)
+        }
     }
 
     static func isDeferredCloudURLString(_ raw: String) -> Bool {
@@ -4895,62 +5390,208 @@ enum CloudDriveResolver {
         url.scheme?.lowercased() == "meine-cloud"
     }
 
-    /// Resolves deferred cloud links (`meine-cloud://dropbox|pcloud|mediafire|onedrive`) lazily at play or download time.
-    static func resolveDeferredPlayableURLIfNeeded(_ url: URL, sourceIDKey: String? = nil) async -> (url: URL, errorMessage: String?) {
+    /// Parses Microsoft OneDrive/SharePoint `tempauth=` JWT expiry (`exp` as Int, Double, or numeric String),
+    /// handling both standard 3-part JWTs and Microsoft's 4-part `v1e.<header>.<payload>.<sig>` format.
+    static func parseOneDriveTempAuthExpiry(from url: URL) -> Date? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let rawToken = comps.queryItems?.first(where: { $0.name.lowercased() == "tempauth" })?.value,
+              !rawToken.isEmpty else {
+            return nil
+        }
+        let parts = rawToken.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let payloadPart: String
+        if parts.count == 4 && parts[0].lowercased().hasPrefix("v") {
+            payloadPart = parts[2]
+        } else if parts.count >= 2 {
+            payloadPart = parts[1]
+        } else {
+            return nil
+        }
+        var b64 = payloadPart.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: b64),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let expVal = obj["exp"] else {
+            return nil
+        }
+        let expSeconds: Double?
+        if let n = expVal as? Double {
+            expSeconds = n
+        } else if let i = expVal as? Int {
+            expSeconds = Double(i)
+        } else if let s = expVal as? String {
+            expSeconds = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            expSeconds = nil
+        }
+        guard let expSeconds, expSeconds > 1_000_000_000 else { return nil }
+        return Date(timeIntervalSince1970: expSeconds)
+    }
+
+    /// Validates whether a cached OneDrive/SharePoint direct download URL can still be safely streamed without HTTP 401.
+    private static func isFreshReusableOneDriveDownloadURL(_ url: URL, mintedAtTimestamp tsSec: Double?) -> (valid: Bool, ttl: TimeInterval) {
+        let lowerPath = url.path.lowercased()
+        // Never reuse raw `/_api/v2.0/.../content` or `/content` endpoints from persisted catalogs:
+        // they require an ephemeral Badger token or session cookie that is gone after restart!
+        if lowerPath.contains("/_api/v2.0/") || lowerPath.hasSuffix("/content") {
+            return (false, 0)
+        }
+        let now = Date()
+        let lowerQuery = (url.query ?? "").lowercased()
+        if lowerQuery.contains("tempauth=") {
+            if let exp = parseOneDriveTempAuthExpiry(from: url) {
+                let remaining = exp.timeIntervalSince(now)
+                if remaining > 120 {
+                    return (true, min(max(60, remaining - 120), 2700))
+                }
+                return (false, 0)
+            }
+            if let tsSec {
+                let age = now.timeIntervalSince1970 - tsSec
+                if age >= 0 && age < 1800 {
+                    return (true, max(60, 1800 - age))
+                }
+            }
+            return (false, 0)
+        }
+        // SharePoint download URLs without `tempauth=` rely on session `FedAuth`/`rtFa` cookies,
+        // which iOS wipes on app kill. Re-probe cleanly if those cookies are absent!
+        if (url.host ?? "").lowercased().hasSuffix(".sharepoint.com") {
+            let cookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
+            let hasLiveSPCookie = cookies.contains { c in
+                let n = c.name.lowercased()
+                guard n == "fedauth" || n == "rtfa" else { return false }
+                if let exp = c.expiresDate, exp <= now { return false }
+                return !c.value.isEmpty
+            }
+            guard hasLiveSPCookie else { return (false, 0) }
+        }
+        if let tsSec {
+            let age = now.timeIntervalSince1970 - tsSec
+            if age >= 0 && age < 1800 {
+                return (true, max(60, 1800 - age))
+            }
+        }
+        return (false, 0)
+    }
+
+    private static func alistSignExpiry(from sign: String) -> Date? {
+        guard let colon = sign.lastIndex(of: ":") else { return nil }
+        let suffix = String(sign[sign.index(after: colon)...])
+        guard let epoch = Double(suffix), epoch > 0 else { return nil }
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    /// Resolves deferred cloud links (`meine-cloud://onedrive|dropbox|pcloud|mediafire|gofile|yandex|alist`) lazily at play or download time.
+    static func resolveDeferredPlayableURLIfNeeded(
+        _ url: URL,
+        sourceIDKey: String? = nil,
+        forceRefresh: Bool = false
+    ) async -> (url: URL, errorMessage: String?) {
         guard isDeferredCloudURL(url),
               let host = url.host?.lowercased(),
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return (url, nil)
         }
         let cacheKey = url.absoluteString
-        if let cached = await DeferredCloudURLCache.shared.get(for: cacheKey) {
+        if forceRefresh {
+            await invalidateDeferredURL(url)
+        } else if let cached = await DeferredCloudURLCache.shared.get(for: cacheKey) {
             return (cached, nil)
         }
-        let items = comps.queryItems ?? []
-        func q(_ name: String) -> String? { items.first(where: { $0.name == name })?.value }
-        func dec64(_ raw: String) -> String? {
-            var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            let rem = b64.count % 4
-            if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
-            guard let d = Data(base64Encoded: b64) else { return nil }
-            return String(data: d, encoding: .utf8)
+        let queryItems = comps.queryItems ?? []
+        return await DeferredCloudURLCache.shared.coalesce(key: cacheKey, forceNew: forceRefresh) {
+            if !forceRefresh, let cached = await DeferredCloudURLCache.shared.get(for: cacheKey) {
+                return (cached, nil)
+            }
+            return await resolveDeferredPlayableURLUncached(
+                url: url,
+                host: host,
+                queryItems: queryItems,
+                cacheKey: cacheKey,
+                sourceIDKey: sourceIDKey,
+                forceRefresh: forceRefresh
+            )
+        }
+    }
+
+    private static func resolveDeferredPlayableURLUncached(
+        url: URL,
+        host: String,
+        queryItems: [URLQueryItem],
+        cacheKey: String,
+        sourceIDKey: String?,
+        forceRefresh: Bool
+    ) async -> (url: URL, errorMessage: String?) {
+        func q(_ name: String) -> String? { queryItems.first(where: { $0.name == name })?.value }
+        func dec64(_ raw: String) -> String? { decodeBase64URLString(raw) }
+        func resolveScopedCreds() -> CloudAuthCredentials {
+            if let ak = q("ak").flatMap(dec64), !ak.isEmpty,
+               let scoped = CloudHTTPAuthRegistry.loadCredentials(forKey: ak), !scoped.isEmpty {
+                return scoped
+            }
+            if let src = sourceIDKey, !src.isEmpty,
+               let fallback = CloudHTTPAuthRegistry.loadCredentials(forKey: src), !fallback.isEmpty {
+                return fallback
+            }
+            return CloudAuthCredentials()
         }
 
         switch host {
         case "onedrive":
-            let wasInvalidated = await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey)
+            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
             if !wasInvalidated,
                let dlEnc = q("dl"),
                let dlRaw = dec64(dlEnc),
-               let dlURL = URL(string: dlRaw),
-               let tsSec = q("ts").flatMap(Double.init) {
-                let age = Date().timeIntervalSince1970 - tsSec
-                if age >= 0 && age < 2700 {
-                    let ttl = max(60, 2700 - age)
-                    await DeferredCloudURLCache.shared.set(dlURL, for: cacheKey, ttl: ttl)
+               let dlURL = URL(string: dlRaw) {
+                let tsSec = q("ts").flatMap(Double.init)
+                let check = isFreshReusableOneDriveDownloadURL(dlURL, mintedAtTimestamp: tsSec)
+                if check.valid {
+                    await DeferredCloudURLCache.shared.set(dlURL, for: cacheKey, ttl: check.ttl)
                     return (dlURL, nil)
                 }
             }
             guard let shareEnc = q("share"),
-                  let shareURL = dec64(shareEnc),
-                  let itemID = q("item"), !itemID.isEmpty else {
+                  let shareURL = dec64(shareEnc) else {
                 return (url, "Liên kết OneDrive không hợp lệ.")
             }
-            let driveID = q("drive")
-            let creds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey ?? "")
-                ?? CloudAuthCredentials()
-            if let fresh = await fetchOneDriveFreshDownloadURL(shareURLString: shareURL, itemID: itemID, driveID: driveID, creds: creds) {
-                await DeferredCloudURLCache.shared.set(fresh, for: cacheKey, ttl: 2700)
+            let itemID = q("item64").flatMap(dec64) ?? q("item") ?? ""
+            let filenameHint = q("fn").flatMap(dec64)
+            guard !itemID.isEmpty || (filenameHint?.isEmpty == false) else {
+                return (url, "Liên kết OneDrive không hợp lệ.")
+            }
+            let driveID = q("drive64").flatMap(dec64) ?? q("drive")
+            let creds = resolveScopedCreds()
+            if wasInvalidated {
+                await OneDriveShareProbeCache.shared.invalidate(for: shareURL)
+            }
+            if let fresh = await fetchOneDriveFreshDownloadURL(
+                shareURLString: shareURL,
+                itemID: itemID,
+                driveID: driveID,
+                filenameHint: filenameHint,
+                creds: creds,
+                sourceIDKey: sourceIDKey,
+                bypassProbeCache: wasInvalidated
+            ) {
+                let smartTTL: TimeInterval
+                if let exp = parseOneDriveTempAuthExpiry(from: fresh) {
+                    smartTTL = min(max(120, exp.timeIntervalSinceNow - 120), 2700)
+                } else {
+                    smartTTL = 1800
+                }
+                await DeferredCloudURLCache.shared.set(fresh, for: cacheKey, ttl: smartTTL)
                 return (fresh, nil)
             }
-            return (url, "Liên kết OneDrive đã hết hạn (401/403). Hãy bấm Quét lại nguồn hoặc thử lại.")
+            return (url, "Liên kết OneDrive/SharePoint đã hết hạn (401/403). Hãy kiểm tra quyền chia sẻ hoặc bấm Quét lại nguồn.")
 
         case "pcloud":
             guard let apiHost = q("host"),
                   let codeRaw = q("code"),
                   let fid = q("fid"),
-                  let codeEnc = codeRaw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                  let dlURL = URL(string: "https://\(apiHost)/getpublinkdownload?code=\(codeEnc)&fileid=\(fid)\(q("pass").flatMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }.map { "&linkpassword=\($0)" } ?? "")") else {
+                  let codeEnc = codeRaw.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed),
+                  let dlURL = URL(string: "https://\(apiHost)/getpublinkdownload?code=\(codeEnc)&fileid=\(fid)\(q("pass").flatMap { $0.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) }.map { "&linkpassword=\($0)" } ?? "")") else {
                 return (url, "Liên kết pCloud không hợp lệ.")
             }
             guard let (d, r) = try? await MeineNetwork.apiSession.data(from: dlURL),
@@ -4981,7 +5622,9 @@ enum CloudDriveResolver {
                 return (url, "Liên kết Dropbox không hợp lệ.")
             }
             let srcKey = q("src").flatMap(dec64) ?? sourceIDKey ?? "default"
+            let akKey = q("ak").flatMap(dec64)
             let token = await DeferredCloudURLCache.shared.dropboxToken(forKey: srcKey)
+                ?? akKey.flatMap { CloudHTTPAuthRegistry.loadCredentials(forKey: $0)?.token }
                 ?? CloudHTTPAuthRegistry.loadCredentials(forKey: srcKey)?.token
                 ?? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey ?? "")?.token
             guard let token, !token.isEmpty else {
@@ -5002,6 +5645,188 @@ enum CloudDriveResolver {
             }
             await DeferredCloudURLCache.shared.set(resolved, for: cacheKey, ttl: 3600)
             return (resolved, nil)
+
+        case "gofile":
+            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            guard let folderID = q("folder"), !folderID.isEmpty,
+                  let itemID = q("item"), !itemID.isEmpty else {
+                return (url, "Liên kết Gofile không hợp lệ.")
+            }
+            let creds = resolveScopedCreds()
+            var authTok = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if authTok.isEmpty {
+                authTok = await GofileGuestTokenCache.shared.validToken(forceRefresh: wasInvalidated) ?? ""
+            }
+            guard !authTok.isEmpty else {
+                return (url, "Không lấy được phiên truy cập Gofile.")
+            }
+            if !wasInvalidated,
+               let dlRaw = q("dl").flatMap(dec64),
+               let dlURL = URL(string: dlRaw),
+               let tsSec = q("ts").flatMap(Double.init) {
+                let age = Date().timeIntervalSince1970 - tsSec
+                if age >= 0 && age < 900 {
+                    if let h = dlURL.host {
+                        CloudHTTPAuthRegistry.shared.register(host: h, headers: ["Cookie": "accountToken=\(authTok)"], sourceID: sourceIDKey)
+                    }
+                    CloudHTTPAuthRegistry.shared.register(host: "gofile.io", headers: ["Cookie": "accountToken=\(authTok)"], sourceID: sourceIDKey)
+                    await DeferredCloudURLCache.shared.set(dlURL, for: cacheKey, ttl: max(60, 900 - age))
+                    return (dlURL, nil)
+                }
+            }
+            let wt = await GofileWebsiteTokenCache.shared.currentToken()
+            var endpoint = "https://api.gofile.io/contents/\(folderID)?wt=\(wt)"
+            if let p = creds.password, !p.isEmpty {
+                endpoint += "&password=\(StableHash.sha256Hex(of: p))"
+            }
+            guard let reqURL = URL(string: endpoint) else {
+                return (url, "Liên kết Gofile không hợp lệ.")
+            }
+            var req = URLRequest(url: reqURL)
+            req.timeoutInterval = 12
+            req.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
+            req.setValue(wt, forHTTPHeaderField: "X-Website-Token")
+            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data) else {
+                if creds.token?.isEmpty != false {
+                    await GofileGuestTokenCache.shared.invalidate()
+                }
+                return (url, "Không làm mới được liên kết Gofile (link có thể đã hết hạn).")
+            }
+            var foundLink: String?
+            if let obj = json["data"]?["children"]?.object, let node = obj[itemID] {
+                foundLink = node["link"]?.string
+            } else if let arr = json["data"]?["children"]?.array,
+                      let node = arr.first(where: { $0["id"]?.string == itemID }) {
+                foundLink = node["link"]?.string
+            }
+            guard let foundLink, !foundLink.isEmpty, let resolved = URL(string: foundLink) else {
+                return (url, "Tệp Gofile không còn tồn tại trong thư mục.")
+            }
+            if let h = resolved.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: ["Cookie": "accountToken=\(authTok)"], sourceID: sourceIDKey)
+            }
+            CloudHTTPAuthRegistry.shared.register(host: "gofile.io", headers: ["Cookie": "accountToken=\(authTok)"], sourceID: sourceIDKey)
+            await DeferredCloudURLCache.shared.set(resolved, for: cacheKey, ttl: 900)
+            return (resolved, nil)
+
+        case "yandex":
+            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            if !wasInvalidated,
+               let dlRaw = q("dl").flatMap(dec64),
+               let dlURL = URL(string: dlRaw),
+               let tsSec = q("ts").flatMap(Double.init) {
+                let age = Date().timeIntervalSince1970 - tsSec
+                if age >= 0 && age < 1200 {
+                    await DeferredCloudURLCache.shared.set(dlURL, for: cacheKey, ttl: max(60, 1200 - age))
+                    return (dlURL, nil)
+                }
+            }
+            guard let publicKey = q("key").flatMap(dec64), !publicKey.isEmpty,
+                  var apiComps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/public/resources/download") else {
+                return (url, "Liên kết Yandex Disk không hợp lệ.")
+            }
+            var qItems = [URLQueryItem(name: "public_key", value: publicKey)]
+            if let path = q("path").flatMap(dec64), !path.isEmpty {
+                qItems.append(URLQueryItem(name: "path", value: path))
+            }
+            apiComps.queryItems = qItems
+            guard let reqURL = apiComps.url else {
+                return (url, "Liên kết Yandex Disk không hợp lệ.")
+            }
+            var req = URLRequest(url: reqURL)
+            req.timeoutInterval = 12
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  let href = json["href"]?.string,
+                  let resolved = URL(string: href) else {
+                return (url, "Không làm mới được liên kết tải Yandex Disk.")
+            }
+            await DeferredCloudURLCache.shared.set(resolved, for: cacheKey, ttl: 1200)
+            return (resolved, nil)
+
+        case "alist":
+            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            if !wasInvalidated,
+               let rawStr = q("raw").flatMap(dec64),
+               let rawURL = URL(string: rawStr),
+               let tsSec = q("ts").flatMap(Double.init) {
+                let age = Date().timeIntervalSince1970 - tsSec
+                if age >= 0 && age < 900 {
+                    let signExpired: Bool = {
+                        guard let sc = URLComponents(url: rawURL, resolvingAgainstBaseURL: false),
+                              let s = sc.queryItems?.first(where: { $0.name == "sign" })?.value,
+                              let exp = alistSignExpiry(from: s) else {
+                            return false
+                        }
+                        return exp.timeIntervalSinceNow <= 90
+                    }()
+                    if !signExpired {
+                        await DeferredCloudURLCache.shared.set(rawURL, for: cacheKey, ttl: max(60, 900 - age))
+                        return (rawURL, nil)
+                    }
+                }
+            }
+            guard let origin = q("origin").flatMap(dec64), !origin.isEmpty,
+                  let path = q("path").flatMap(dec64), !path.isEmpty,
+                  let getAPI = URL(string: "\(origin)/api/fs/get") else {
+                return (url, "Liên kết Alist không hợp lệ.")
+            }
+            let creds = resolveScopedCreds()
+            var authHeaders: [String: String] = creds.customHeaders ?? [:]
+            if let tok = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+                authHeaders["Authorization"] = tok
+            } else if let u = creds.username?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty,
+                      let p = creds.password, !p.isEmpty {
+                if let jwt = await AlistJWTCache.shared.validToken(origin: origin, username: u, password: p, forceRefresh: wasInvalidated) {
+                    authHeaders["Authorization"] = jwt
+                }
+            }
+            var req = URLRequest(url: getAPI)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 12
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+            for (k, v) in authHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                "path": path,
+                "password": creds.password ?? ""
+            ])
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  json["code"]?.int == 200,
+                  let dataObj = json["data"] else {
+                if let u = creds.username, !u.isEmpty {
+                    await AlistJWTCache.shared.invalidate(origin: origin, username: u)
+                }
+                return (url, "Không làm mới được liên kết từ máy chủ Alist/OpenList.")
+            }
+            if let rawURLStr = dataObj["raw_url"]?.string, !rawURLStr.isEmpty,
+               let resolved = URL(string: rawURLStr) {
+                await DeferredCloudURLCache.shared.set(resolved, for: cacheKey, ttl: 900)
+                return (resolved, nil)
+            }
+            let encodedPath = path.split(separator: "/")
+                .compactMap { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) }
+                .joined(separator: "/")
+            var directStr = "\(origin)/d/\(encodedPath)"
+            if let sign = dataObj["sign"]?.string, !sign.isEmpty,
+               let encSign = sign.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) {
+                directStr += "?sign=\(encSign)"
+            }
+            if let resolved = URL(string: directStr) {
+                if !authHeaders.isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(urlPrefix: origin, headers: authHeaders, sourceID: sourceIDKey)
+                }
+                await DeferredCloudURLCache.shared.set(resolved, for: cacheKey, ttl: 900)
+                return (resolved, nil)
+            }
+            return (url, "Không tạo được liên kết phát từ Alist/OpenList.")
 
         default:
             return (url, nil)
@@ -5031,9 +5856,12 @@ enum CloudDriveResolver {
             return (nil, [], unsupported)
         }
 
-        let scopedFallback = (sourceIDKey?.isEmpty == false && upstreamIDKey?.isEmpty == false)
-            ? "\(sourceIDKey!)::\(upstreamIDKey!)"
-            : sourceIDKey
+        let explicitKeychainID = config["authKeychainID"]?.string
+        let scopedFallback = (explicitKeychainID?.isEmpty == false)
+            ? explicitKeychainID
+            : ((sourceIDKey?.isEmpty == false && upstreamIDKey?.isEmpty == false)
+                ? "\(sourceIDKey!)::\(upstreamIDKey!)"
+                : sourceIDKey)
         let creds = CloudHTTPAuthRegistry.resolveCredentials(
             from: config,
             fallbackKey: scopedFallback,
@@ -5065,7 +5893,13 @@ enum CloudDriveResolver {
 
         case .oneDrive:
             let prefix = seriesPrefix(kind: .oneDrive, canonicalKey: rawURL)
-            let entries = await fetchOneDriveEntries(shareURLString: rawURL, creds: creds, maxDepth: maxDepth) { partialEntries in
+            let entries = await fetchOneDriveEntries(
+                shareURLString: rawURL,
+                creds: creds,
+                sourceIDKey: sourceIDKey,
+                authKeychainKey: scopedFallback,
+                maxDepth: maxDepth
+            ) { partialEntries in
                 guard let onBatch, !partialEntries.isEmpty else { return }
                 let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: "OneDrive")
                 if !grouped.isEmpty { await onBatch(grouped) }
@@ -5076,7 +5910,7 @@ enum CloudDriveResolver {
 
         case .dropbox:
             let prefix = seriesPrefix(kind: .dropbox, canonicalKey: rawURL)
-            let entries = await fetchDropboxEntries(urlString: rawURL, creds: creds, sourceIDKey: sourceIDKey, maxDepth: maxDepth) { partialEntries in
+            let entries = await fetchDropboxEntries(urlString: rawURL, creds: creds, sourceIDKey: scopedFallback ?? sourceIDKey, maxDepth: maxDepth) { partialEntries in
                 guard let onBatch, !partialEntries.isEmpty else { return }
                 let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: "Dropbox")
                 if !grouped.isEmpty { await onBatch(grouped) }
@@ -5131,7 +5965,14 @@ enum CloudDriveResolver {
             guard let baseURL = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else { return (nil, [], "URL Alist/OpenList không hợp lệ.") }
             let prefix = seriesPrefix(kind: .alist, canonicalKey: baseURL.absoluteString)
             let label = baseURL.host ?? "Alist"
-            let entries = await fetchAlistEntries(url: baseURL, explicitPath: explicitSubpath, creds: creds, maxDepth: maxDepth) { partialEntries in
+            let entries = await fetchAlistEntries(
+                url: baseURL,
+                explicitPath: explicitSubpath,
+                creds: creds,
+                sourceIDKey: sourceIDKey,
+                authKeychainKey: scopedFallback,
+                maxDepth: maxDepth
+            ) { partialEntries in
                 guard let onBatch, !partialEntries.isEmpty else { return }
                 let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: label)
                 if !grouped.isEmpty { await onBatch(grouped) }
@@ -5189,7 +6030,13 @@ enum CloudDriveResolver {
         case .gofile:
             guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else { return (nil, [], "URL Gofile không hợp lệ.") }
             let prefix = seriesPrefix(kind: .gofile, canonicalKey: url.absoluteString)
-            let entries = await fetchGofileEntries(url: url, creds: creds, maxDepth: maxDepth) { partialEntries in
+            let entries = await fetchGofileEntries(
+                url: url,
+                creds: creds,
+                sourceIDKey: sourceIDKey,
+                authKeychainKey: scopedFallback,
+                maxDepth: maxDepth
+            ) { partialEntries in
                 guard let onBatch, !partialEntries.isEmpty else { return }
                 let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: "Gofile")
                 if !grouped.isEmpty { await onBatch(grouped) }
@@ -5361,8 +6208,8 @@ enum CloudDriveResolver {
         private var token: String?
         private var expiresAt: Date = .distantPast
 
-        func validToken() async -> String? {
-            if let token, Date() < expiresAt { return token }
+        func validToken(forceRefresh: Bool = false) async -> String? {
+            if !forceRefresh, let token, Date() < expiresAt { return token }
             guard let url = URL(string: "https://api-badgerp.svc.ms/v1.0/token") else { return nil }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
@@ -5379,13 +6226,22 @@ enum CloudDriveResolver {
             self.expiresAt = Date().addingTimeInterval(45 * 60)
             return fresh
         }
+
+        func invalidate() {
+            token = nil
+            expiresAt = .distantPast
+        }
     }
 
-    private static func fetchOneDriveBadgerToken() async -> String? {
-        await OneDriveBadgerTokenCache.shared.validToken()
+    private static func fetchOneDriveBadgerToken(forceRefresh: Bool = false) async -> String? {
+        await OneDriveBadgerTokenCache.shared.validToken(forceRefresh: forceRefresh)
     }
 
-    private static func probeOneDriveSharePage(_ url: URL) async -> (finalURL: URL, html: String?, cookieHeader: String?) {
+    private static func probeOneDriveSharePage(_ url: URL, cacheKey: String? = nil, bypassCache: Bool = false) async -> (finalURL: URL, html: String?, cookieHeader: String?) {
+        let key = cacheKey ?? url.absoluteString
+        if !bypassCache, let cached = await OneDriveShareProbeCache.shared.get(for: key) {
+            return (cached.finalURL, cached.html, cached.cookieHeader)
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 12
@@ -5408,6 +6264,15 @@ enum CloudDriveResolver {
         }
         let cookieHeader: String? = cookieMap.isEmpty ? nil : cookieMap.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         let snippet = data.count <= 1_500_000 ? String(data: data, encoding: .utf8) : String(data: data.prefix(512_000), encoding: .utf8)
+        await OneDriveShareProbeCache.shared.set(
+            OneDriveShareProbeCache.ProbeResult(
+                finalURL: finalURL,
+                html: snippet,
+                cookieHeader: cookieHeader,
+                expiresAt: Date().addingTimeInterval(15 * 60)
+            ),
+            for: key
+        )
         return (finalURL, snippet, cookieHeader)
     }
 
@@ -5422,35 +6287,92 @@ enum CloudDriveResolver {
         shareURLString: String,
         itemID: String,
         driveID: String?,
-        creds: CloudAuthCredentials
+        filenameHint: String? = nil,
+        creds: CloudAuthCredentials,
+        sourceIDKey: String? = nil,
+        bypassProbeCache: Bool = false
     ) async -> URL? {
         let userHeaders = creds.resolvedHTTPHeaders()
         let hasUserBearer = userHeaders["Authorization"] != nil
-        let shareTok = encodeOneDriveShareToken(shareURLString)
-        let badgerToken: String? = hasUserBearer ? nil : await fetchOneDriveBadgerToken()
 
-        var candidates: [(url: URL, auth: String?, prefer: Bool)] = []
-        if hasUserBearer {
-            if let driveID, !driveID.isEmpty,
-               let u = URL(string: "https://graph.microsoft.com/v1.0/drives/\(driveID)/items/\(itemID)") {
-                candidates.append((u, userHeaders["Authorization"], true))
-            }
-            if let u = URL(string: "https://graph.microsoft.com/v1.0/shares/\(shareTok)/items/\(itemID)") {
-                candidates.append((u, userHeaders["Authorization"], true))
-            }
+        async let probeTask: (finalURL: URL, html: String?, cookieHeader: String?)? = {
+            guard let initialURL = CloudDriveDetector.normalizedHTTPURL(from: shareURLString) else { return nil }
+            return await probeOneDriveSharePage(initialURL, cacheKey: shareURLString, bypassCache: bypassProbeCache)
+        }()
+        async let badgerTask: String? = hasUserBearer ? nil : fetchOneDriveBadgerToken(forceRefresh: bypassProbeCache)
+
+        let probe = await probeTask
+        let canonicalURL = probe?.finalURL ?? CloudDriveDetector.normalizedHTTPURL(from: shareURLString)
+        let canonicalHost = (canonicalURL?.host ?? "").lowercased()
+        let probeCookie = probe?.cookieHeader
+        let badgerToken: String? = (hasUserBearer || canonicalHost.hasSuffix(".sharepoint.com")) ? nil : await badgerTask
+
+        var candidateTokens: [String] = []
+        func appendTok(_ tok: String) {
+            if !tok.isEmpty && !candidateTokens.contains(tok) { candidateTokens.append(tok) }
         }
-        if let badgerToken, !badgerToken.isEmpty {
-            if let driveID, !driveID.isEmpty,
-               let u = URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/drives/\(driveID)/items/\(itemID)") {
-                candidates.append((u, "Badger \(badgerToken)", true))
-            }
-            if let u = URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/\(shareTok)/items/\(itemID)") {
-                candidates.append((u, "Badger \(badgerToken)", true))
-            }
+        if let canonicalStr = canonicalURL?.absoluteString {
+            appendTok(encodeOneDriveShareToken(canonicalStr))
         }
-        if let driveID, !driveID.isEmpty,
-           let u = URL(string: "https://api.onedrive.com/v1.0/drives/\(driveID)/items/\(itemID)") {
-            candidates.append((u, hasUserBearer ? userHeaders["Authorization"] : nil, false))
+        appendTok(encodeOneDriveShareToken(shareURLString))
+        if let canonicalURL,
+           let comps = URLComponents(url: canonicalURL, resolvingAgainstBaseURL: false),
+           let redeem = comps.queryItems?.first(where: { $0.name.lowercased() == "redeem" })?.value,
+           !redeem.isEmpty {
+            if let decodedURL = decodeBase64URLString(redeem), decodedURL.hasPrefix("http") {
+                appendTok(encodeOneDriveShareToken(decodedURL))
+            }
+            appendTok("u!\(redeem.trimmingCharacters(in: CharacterSet(charactersIn: "=")))")
+        }
+
+        let encItem = itemID.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) ?? itemID
+        let encDrive = driveID?.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed)
+
+        var candidates: [(url: URL, auth: String?, cookie: String?, prefer: Bool, mode: OneDriveAuthMode)] = []
+        if !itemID.isEmpty {
+            if hasUserBearer {
+                if let encDrive, !encDrive.isEmpty,
+                   let u = URL(string: "https://graph.microsoft.com/v1.0/drives/\(encDrive)/items/\(encItem)") {
+                    candidates.append((u, userHeaders["Authorization"], nil, true, .graphV1))
+                }
+                for tok in candidateTokens.prefix(2) {
+                    if let u = URL(string: "https://graph.microsoft.com/v1.0/shares/\(tok)/items/\(encItem)") {
+                        candidates.append((u, userHeaders["Authorization"], nil, true, .graphV1))
+                    }
+                }
+            }
+            if canonicalHost.hasSuffix(".sharepoint.com") {
+                let spBase = "https://\(canonicalHost)/_api/v2.0"
+                if let encDrive, !encDrive.isEmpty,
+                   let u = URL(string: "\(spBase)/drives/\(encDrive)/items/\(encItem)") {
+                    candidates.append((u, nil, probeCookie, true, .sharePoint))
+                }
+                for tok in candidateTokens.prefix(2) {
+                    if let u = URL(string: "\(spBase)/shares/\(tok)/items/\(encItem)") {
+                        candidates.append((u, nil, probeCookie, true, .sharePoint))
+                    }
+                }
+            }
+            if let badgerToken, !badgerToken.isEmpty {
+                if let encDrive, !encDrive.isEmpty,
+                   let u = URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/drives/\(encDrive)/items/\(encItem)") {
+                    candidates.append((u, "Badger \(badgerToken)", nil, true, .badgerV2))
+                }
+                for tok in candidateTokens.prefix(2) {
+                    if let u = URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/\(tok)/items/\(encItem)") {
+                        candidates.append((u, "Badger \(badgerToken)", nil, true, .badgerV2))
+                    }
+                }
+            }
+            if let encDrive, !encDrive.isEmpty,
+               let u = URL(string: "https://api.onedrive.com/v1.0/drives/\(encDrive)/items/\(encItem)") {
+                candidates.append((u, hasUserBearer ? userHeaders["Authorization"] : nil, nil, false, .legacyV1))
+            }
+            for tok in candidateTokens.prefix(2) {
+                if let u = URL(string: "https://api.onedrive.com/v1.0/shares/\(tok)/items/\(encItem)") {
+                    candidates.append((u, hasUserBearer ? userHeaders["Authorization"] : nil, nil, false, .legacyV1))
+                }
+            }
         }
 
         for cand in candidates {
@@ -5462,29 +6384,48 @@ enum CloudDriveResolver {
             if let auth = cand.auth, req.value(forHTTPHeaderField: "Authorization") == nil {
                 req.setValue(auth, forHTTPHeaderField: "Authorization")
             }
+            if let cookie = cand.cookie, req.value(forHTTPHeaderField: "Cookie") == nil {
+                req.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
             if cand.prefer {
                 req.setValue("autoredeem", forHTTPHeaderField: "Prefer")
             }
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let http = resp as? HTTPURLResponse else { continue }
+            if (http.statusCode == 401 || http.statusCode == 403), cand.mode == .badgerV2 {
+                await OneDriveBadgerTokenCache.shared.invalidate()
+                continue
+            }
+            guard (200..<300).contains(http.statusCode),
                   let json = JSONValue.decodeFast(from: data),
                   let freshDL = json["@content.downloadUrl"]?.string ?? json["@microsoft.graph.downloadUrl"]?.string,
                   let resolved = URL(string: freshDL) else { continue }
             return resolved
         }
 
-        let entries = await fetchOneDriveEntries(shareURLString: shareURLString, creds: creds, maxDepth: 6)
-        if let match = entries.first(where: { $0.id == "od-\(itemID)" }) {
+        let entries = await fetchOneDriveEntries(
+            shareURLString: shareURLString,
+            creds: creds,
+            sourceIDKey: sourceIDKey,
+            authKeychainKey: nil,
+            maxDepth: 4,
+            bypassProbeCache: bypassProbeCache
+        )
+        let matchedEntry: MediaFolderGrouper.RemoteFileEntry? = {
+            if !itemID.isEmpty, let byID = entries.first(where: { $0.id == "od-\(itemID)" }) {
+                return byID
+            }
+            if let hint = filenameHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hint.isEmpty {
+                return entries.first(where: { $0.filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == hint })
+            }
+            return nil
+        }()
+        if let match = matchedEntry {
             if let comps = URLComponents(string: match.url),
-               let dlEnc = comps.queryItems?.first(where: { $0.name == "dl" })?.value {
-                var b64 = dlEnc.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-                let rem = b64.count % 4
-                if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
-                if let d = Data(base64Encoded: b64),
-                   let dlRaw = String(data: d, encoding: .utf8),
-                   let resolved = URL(string: dlRaw) {
-                    return resolved
-                }
+               let dlEnc = comps.queryItems?.first(where: { $0.name == "dl" })?.value,
+               let dlRaw = decodeBase64URLString(dlEnc),
+               let resolved = URL(string: dlRaw) {
+                return resolved
             }
             if let direct = URL(string: match.url), direct.scheme?.hasPrefix("http") == true {
                 return direct
@@ -5496,7 +6437,10 @@ enum CloudDriveResolver {
     private static func fetchOneDriveEntries(
         shareURLString: String,
         creds: CloudAuthCredentials,
+        sourceIDKey: String? = nil,
+        authKeychainKey: String? = nil,
         maxDepth: Int,
+        bypassProbeCache: Bool = false,
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
         guard let initialURL = CloudDriveDetector.normalizedHTTPURL(from: shareURLString) else { return [] }
@@ -5504,8 +6448,8 @@ enum CloudDriveResolver {
         let hasUserBearer = userHeaders["Authorization"] != nil
 
         // Probe share page & warm cached Badger token concurrently!
-        async let probeTask = probeOneDriveSharePage(initialURL)
-        async let badgerTask: String? = hasUserBearer ? nil : fetchOneDriveBadgerToken()
+        async let probeTask = probeOneDriveSharePage(initialURL, cacheKey: shareURLString, bypassCache: bypassProbeCache)
+        async let badgerTask: String? = hasUserBearer ? nil : fetchOneDriveBadgerToken(forceRefresh: bypassProbeCache)
         let probe = await probeTask
         let canonicalURL = probe.finalURL
         let canonicalString = canonicalURL.absoluteString
@@ -5729,7 +6673,7 @@ enum CloudDriveResolver {
             if let auth = contentHeaders["Authorization"] { regHeaders["Authorization"] = auth }
             if let cookie = contentHeaders["Cookie"] { regHeaders["Cookie"] = cookie }
             if !regHeaders.isEmpty {
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: activeBase, headers: regHeaders)
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: activeBase, headers: regHeaders, sourceID: sourceIDKey)
             }
         }
 
@@ -5760,36 +6704,36 @@ enum CloudDriveResolver {
                 }
                 return
             }
-            var dl = node["@content.downloadUrl"]?.string
+            let directSignedDL = node["@content.downloadUrl"]?.string
                 ?? node["@microsoft.graph.downloadUrl"]?.string
-            if (dl == nil || dl?.isEmpty == true), !activeBase.isEmpty, !itemID.isEmpty {
-                if let dID = nodeDriveID, !dID.isEmpty {
-                    dl = "\(activeBase)/drives/\(dID)/items/\(itemID)/content"
-                } else {
-                    dl = "\(activeBase)/shares/\(activeTok)/items/\(itemID)/content"
-                }
+            guard !name.isEmpty, !itemID.isEmpty else { return }
+            var qItems: [String] = [
+                "share=\(encodeDeferredBase64(shareURLString))",
+                "item64=\(encodeDeferredBase64(itemID))",
+                "fn=\(encodeDeferredBase64(name))"
+            ]
+            if let dID = nodeDriveID, !dID.isEmpty {
+                qItems.append("drive64=\(encodeDeferredBase64(dID))")
             }
-            if let dl, !name.isEmpty, !dl.isEmpty {
-                var qItems: [String] = [
-                    "share=\(encodeDeferredBase64(shareURLString))",
-                    "item=\(itemID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? itemID)"
-                ]
-                if let dID = nodeDriveID, !dID.isEmpty,
-                   let dEnc = dID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                    qItems.append("drive=\(dEnc)")
-                }
-                qItems.append("dl=\(encodeDeferredBase64(dl))")
+            if let ak = authKeychainKey, !ak.isEmpty {
+                qItems.append("ak=\(encodeDeferredBase64(ak))")
+            }
+            // Only embed true pre-signed download URLs (never `/_api/v2.0/.../content` which breaks after restart).
+            if let directSignedDL, !directSignedDL.isEmpty,
+               !directSignedDL.lowercased().contains("/_api/v2.0/"),
+               !directSignedDL.lowercased().hasSuffix("/content") {
+                qItems.append("dl=\(encodeDeferredBase64(directSignedDL))")
                 qItems.append("ts=\(Int(Date().timeIntervalSince1970))")
-                let deferredOneDriveURL = "meine-cloud://onedrive?\(qItems.joined(separator: "&"))"
-                entries.append(MediaFolderGrouper.RemoteFileEntry(
-                    id: "od-\(itemID)",
-                    filename: name,
-                    url: deferredOneDriveURL,
-                    mirrorURL: nil,
-                    subfolder: subfolderPath,
-                    thumbnailURL: extractThumb(node)
-                ))
             }
+            let deferredOneDriveURL = "meine-cloud://onedrive?\(qItems.joined(separator: "&"))"
+            entries.append(MediaFolderGrouper.RemoteFileEntry(
+                id: "od-\(itemID)",
+                filename: name,
+                url: deferredOneDriveURL,
+                mirrorURL: nil,
+                subfolder: subfolderPath,
+                thumbnailURL: extractThumb(node)
+            ))
         }
 
         let initialChildren = explicitRootChildren ?? rootJSON["children"]?.array
@@ -5819,7 +6763,7 @@ enum CloudDriveResolver {
         let modeCopy = activeMode
         let legacyAuthSuffix: String = (modeCopy == .legacyV1)
             ? (queryAuthKey.flatMap { ak in
-                ak.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).map { "&authkey=\($0)" }
+                ak.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed).map { "&authkey=\($0)" }
             } ?? "")
             : ""
         var scannedFolders = 0
@@ -5896,8 +6840,9 @@ enum CloudDriveResolver {
                 .replacingOccurrences(of: "\\/", with: "/")
                 .replacingOccurrences(of: "\\u0026", with: "&")
             guard !name.isEmpty, !rawURL.isEmpty, seen.insert(rawURL).inserted else { continue }
+            let stableKey = "\(canonicalURL.absoluteString)|\(name)"
             out.append(MediaFolderGrouper.RemoteFileEntry(
-                id: "od-html-\(StableHash.sha256Hex(of: rawURL).prefix(12))",
+                id: "od-html-\(StableHash.sha256Hex(of: stableKey).prefix(12))",
                 filename: name,
                 url: rawURL,
                 mirrorURL: nil
@@ -6497,6 +7442,8 @@ enum CloudDriveResolver {
         url: URL,
         explicitPath: String?,
         creds: CloudAuthCredentials,
+        sourceIDKey: String? = nil,
+        authKeychainKey: String? = nil,
         maxDepth: Int,
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
@@ -6504,15 +7451,18 @@ enum CloudDriveResolver {
         let origin = url.port.map { "\(scheme)://\(host):\($0)" } ?? "\(scheme)://\(host)"
         guard let listAPI = URL(string: "\(origin)/api/fs/list") else { return [] }
 
-        var authHeaders = creds.resolvedHTTPHeaders(preferBearer: false)
-        // If user entered Alist username + password without a token, exchange for JWT!
-        if (creds.token ?? "").isEmpty,
-           let u = creds.username?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty,
-           let p = creds.password, !p.isEmpty,
-           let jwt = await fetchAlistJWT(origin: origin, username: u, password: p) {
+        // Alist uses raw JWT from `/api/auth/login` or explicit token — NEVER HTTP Basic auth!
+        var authHeaders: [String: String] = creds.customHeaders ?? [:]
+        if let tok = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            authHeaders["Authorization"] = tok
+        } else if let u = creds.username?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty,
+                  let p = creds.password, !p.isEmpty,
+                  let jwt = await AlistJWTCache.shared.validToken(origin: origin, username: u, password: p) {
             authHeaders["Authorization"] = jwt
         }
-        if !authHeaders.isEmpty { registerOriginAuth(for: url, headers: authHeaders) }
+        if !authHeaders.isEmpty {
+            CloudHTTPAuthRegistry.shared.register(urlPrefix: origin, headers: authHeaders, sourceID: sourceIDKey)
+        }
 
         let rootPath: String = {
             if let explicitPath, !explicitPath.isEmpty { return explicitPath.hasPrefix("/") ? explicitPath : "/\(explicitPath)" }
@@ -6525,6 +7475,9 @@ enum CloudDriveResolver {
 
         let resolvedHeaders = authHeaders
         let folderPassword = creds.password ?? ""
+        let requiresDeferredRefresh = !folderPassword.isEmpty || !resolvedHeaders.isEmpty
+        let akEncoded = authKeychainKey.flatMap { $0.isEmpty ? nil : encodeDeferredBase64($0) }
+        let originEncoded = encodeDeferredBase64(origin)
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
         var visited = Set<String>([rootPath])
         var frontier: [(path: String, subfolder: String?)] = [(rootPath, nil)]
@@ -6576,17 +7529,37 @@ enum CloudDriveResolver {
                                         .compactMap { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) }
                                         .joined(separator: "/")
                                     var fileURLString = "\(origin)/d/\(encodedPath)"
-                                    if let sign = row["sign"]?.string, !sign.isEmpty,
-                                       let encSign = sign.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                                        fileURLString += "?sign=\(encSign)"
+                                    var hasExpiringSign = false
+                                    if let sign = row["sign"]?.string, !sign.isEmpty {
+                                        if alistSignExpiry(from: sign) != nil {
+                                            hasExpiringSign = true
+                                        }
+                                        if let encSign = sign.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) {
+                                            fileURLString += "?sign=\(encSign)"
+                                        }
                                     }
-                                    let mirror = row["raw_url"]?.string
+                                    let rawURL = row["raw_url"]?.string
+                                    let hasRawURL = rawURL?.isEmpty == false
                                     let thumb = row["thumb"]?.string
+                                    let primaryDirect = hasRawURL ? rawURL! : fileURLString
+                                    let finalPlayURL: String
+                                    if hasRawURL || hasExpiringSign || requiresDeferredRefresh {
+                                        var qParts = [
+                                            "origin=\(originEncoded)",
+                                            "path=\(encodeDeferredBase64(fullPath))",
+                                            "raw=\(encodeDeferredBase64(primaryDirect))",
+                                            "ts=\(Int(Date().timeIntervalSince1970))"
+                                        ]
+                                        if let akEncoded { qParts.append("ak=\(akEncoded)") }
+                                        finalPlayURL = "meine-cloud://alist?\(qParts.joined(separator: "&"))"
+                                    } else {
+                                        finalPlayURL = fileURLString
+                                    }
                                     dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
                                         id: String(StableHash.sha256Hex(of: fullPath).prefix(16)),
                                         filename: name,
-                                        url: (mirror?.isEmpty == false) ? mirror! : fileURLString,
-                                        mirrorURL: (mirror?.isEmpty == false) ? fileURLString : nil,
+                                        url: finalPlayURL,
+                                        mirrorURL: hasRawURL ? fileURLString : nil,
                                         subfolder: dir.subfolder,
                                         thumbnailURL: (thumb?.isEmpty == false) ? thumb : nil
                                     ))
@@ -7030,6 +8003,8 @@ enum CloudDriveResolver {
     private static func fetchGofileEntries(
         url: URL,
         creds: CloudAuthCredentials,
+        sourceIDKey: String? = nil,
+        authKeychainKey: String? = nil,
         maxDepth: Int,
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
@@ -7040,27 +8015,19 @@ enum CloudDriveResolver {
         async let liveWT = GofileWebsiteTokenCache.shared.currentToken()
 
         var token = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if token.isEmpty, let accURL = URL(string: "https://api.gofile.io/accounts") {
-            var req = URLRequest(url: accURL)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 12
-            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let json = JSONValue.decodeFast(from: data),
-               let tok = json["data"]?["token"]?.string {
-                token = tok
-            }
+        if token.isEmpty {
+            token = await GofileGuestTokenCache.shared.validToken() ?? ""
         }
         let wt = await liveWT
         guard !token.isEmpty else { return [] }
-        CloudHTTPAuthRegistry.shared.register(host: "gofile.io", headers: ["Cookie": "accountToken=\(token)"])
+        CloudHTTPAuthRegistry.shared.register(host: "gofile.io", headers: ["Cookie": "accountToken=\(token)"], sourceID: sourceIDKey)
 
         let passwordHash: String? = {
             guard let p = creds.password, !p.isEmpty else { return nil }
             return StableHash.sha256Hex(of: p)
         }()
         let authTok = token
+        let akEncoded = authKeychainKey.flatMap { $0.isEmpty ? nil : encodeDeferredBase64($0) }
 
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
         var visited = Set<String>([contentID])
@@ -7102,6 +8069,7 @@ enum CloudDriveResolver {
 
                             var localFiles: [MediaFolderGrouper.RemoteFileEntry] = []
                             var localSubs: [(String, String?)] = []
+                            let mintedAt = Int(Date().timeIntervalSince1970)
                             for (childID, node) in childNodes {
                                 let type = node["type"]?.string ?? ""
                                 let name = node["name"]?.string ?? ""
@@ -7110,13 +8078,21 @@ enum CloudDriveResolver {
                                     localSubs.append((childID, nextSub))
                                 } else if type == "file", let link = node["link"]?.string, !link.isEmpty, !name.isEmpty {
                                     if let linkHost = URL(string: link)?.host {
-                                        CloudHTTPAuthRegistry.shared.register(host: linkHost, headers: ["Cookie": "accountToken=\(authTok)"])
+                                        CloudHTTPAuthRegistry.shared.register(host: linkHost, headers: ["Cookie": "accountToken=\(authTok)"], sourceID: sourceIDKey)
                                     }
+                                    var qParts = [
+                                        "folder=\(folder.id.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) ?? folder.id)",
+                                        "item=\(childID.addingPercentEncoding(withAllowedCharacters: strictQueryAllowed) ?? childID)",
+                                        "dl=\(encodeDeferredBase64(link))",
+                                        "ts=\(mintedAt)"
+                                    ]
+                                    if let akEncoded { qParts.append("ak=\(akEncoded)") }
+                                    let deferredGofileURL = "meine-cloud://gofile?\(qParts.joined(separator: "&"))"
                                     let thumb = node["thumbnail"]?.string
                                     localFiles.append(MediaFolderGrouper.RemoteFileEntry(
                                         id: "gofile-\(childID)",
                                         filename: name,
-                                        url: link,
+                                        url: deferredGofileURL,
                                         mirrorURL: nil,
                                         subfolder: folder.subfolder,
                                         thumbnailURL: (thumb?.isEmpty == false) ? thumb : nil
@@ -7154,7 +8130,8 @@ enum CloudDriveResolver {
         maxDepth: Int,
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
-        guard let encodedKey = shareURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return [] }
+        let publicKeyRaw = shareURL.absoluteString
+        let encodedPublicKey64 = encodeDeferredBase64(publicKeyRaw)
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
         var visited = Set<String>([""])
         var frontier: [(path: String, subfolder: String?)] = [("", nil)]
@@ -7180,11 +8157,17 @@ enum CloudDriveResolver {
                             var pageGuard = 0
                             while pageGuard < 5 {
                                 pageGuard += 1
-                                var apiStr = "https://cloud-api.yandex.net/v1/disk/public/resources?public_key=\(encodedKey)&limit=\(pageSize)&offset=\(offset)"
-                                if !dir.path.isEmpty, let ep = dir.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                                    apiStr += "&path=\(ep)"
+                                guard var comps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/public/resources") else { break }
+                                var qItems: [URLQueryItem] = [
+                                    URLQueryItem(name: "public_key", value: publicKeyRaw),
+                                    URLQueryItem(name: "limit", value: String(pageSize)),
+                                    URLQueryItem(name: "offset", value: String(offset))
+                                ]
+                                if !dir.path.isEmpty {
+                                    qItems.append(URLQueryItem(name: "path", value: dir.path))
                                 }
-                                guard let reqURL = URL(string: apiStr) else { break }
+                                comps.queryItems = qItems
+                                guard let reqURL = comps.url else { break }
                                 var req = URLRequest(url: reqURL)
                                 req.timeoutInterval = 12
                                 req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -7192,11 +8175,15 @@ enum CloudDriveResolver {
                                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                                       let json = JSONValue.decodeFast(from: data) else { break }
 
+                                let mintedAt = Int(Date().timeIntervalSince1970)
                                 if json["type"]?.string == "file", let fileURL = json["file"]?.string, let name = json["name"]?.string {
+                                    // Single-file public Yandex share: omit `path` query item when calling `/resources/download`
+                                    let deferredYandexURL = "meine-cloud://yandex?key=\(encodedPublicKey64)&dl=\(encodeDeferredBase64(fileURL))&ts=\(mintedAt)"
+                                    let stableID = String(StableHash.sha256Hex(of: "\(publicKeyRaw)|\(name)").prefix(16))
                                     dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
-                                        id: String(StableHash.sha256Hex(of: fileURL).prefix(16)),
+                                        id: stableID,
                                         filename: name,
-                                        url: fileURL,
+                                        url: deferredYandexURL,
                                         mirrorURL: nil,
                                         subfolder: dir.subfolder,
                                         thumbnailURL: json["preview"]?.string
@@ -7213,10 +8200,12 @@ enum CloudDriveResolver {
                                         let nextSub = dir.subfolder.map { "\($0)/\(name)" } ?? name
                                         dirSubs.append((childPath, nextSub))
                                     } else if type == "file", let fileURL = item["file"]?.string, !fileURL.isEmpty {
+                                        let itemPath = item["path"]?.string ?? (dir.path.isEmpty ? "/\(name)" : "\(dir.path)/\(name)")
+                                        let deferredYandexURL = "meine-cloud://yandex?key=\(encodedPublicKey64)&path=\(encodeDeferredBase64(itemPath))&dl=\(encodeDeferredBase64(fileURL))&ts=\(mintedAt)"
                                         dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
                                             id: String(StableHash.sha256Hex(of: "\(dir.path)/\(name)").prefix(16)),
                                             filename: name,
-                                            url: fileURL,
+                                            url: deferredYandexURL,
                                             mirrorURL: nil,
                                             subfolder: dir.subfolder,
                                             thumbnailURL: item["preview"]?.string

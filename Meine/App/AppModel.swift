@@ -461,6 +461,9 @@ final class AppModel {
     var activeAudioQueue: [CatalogItem] = []
     var activeAudioQueueEntries: [AudioQueueEntry] = []
     var activeAudioQueueIndex: Int = 0
+    var audioQueueRefreshVersion: Int = 0
+    @ObservationIgnored private var activeSourceUpdateTasks: [String: Task<SourceUpdateOutcome, Never>] = [:]
+    @ObservationIgnored private var autoUpgradedLegacyCloudSourceIDs: Set<String> = []
     var activeAudioRepeatMode: RepeatMode = .off
     var activeAudioShuffle: Bool = false
     var audioBands: [Float] = Array(repeating: 0, count: 10)
@@ -1233,6 +1236,10 @@ final class AppModel {
             self.audioEngine.shouldAdvance = false
             self.advanceBackgroundAudio()
         }
+        audioEngine.onRefreshExpiredCloudItem = { [weak self] sourceIDKey, itemID, titleHint in
+            guard let self else { return nil }
+            return await self.refreshExpiredCloudItem(sourceIDKey: sourceIDKey, itemID: itemID, titleHint: titleHint)
+        }
         downloads.activeLinkedProfileProvider = { [weak self] in
             self?.activeLinkedStorageProfile
         }
@@ -1255,6 +1262,76 @@ final class AppModel {
                 }
             }
         }
+    }
+
+    /// Re-hydrates an expiring cloud source on demand (e.g. legacy pre-v5.23 OneDrive/SharePoint/Gofile/Yandex/Alist link returning HTTP 401/403/410),
+    /// syncs ALL matching tracks in the active audio queue, bumps `audioQueueRefreshVersion`, and returns the fresh `CatalogItem`.
+    func refreshExpiredCloudItem(
+        sourceIDKey: String,
+        itemID: String,
+        titleHint: String? = nil
+    ) async -> CatalogItem? {
+        let sid = SourceID(rawValue: sourceIDKey)
+        guard source(byID: sid) != nil else { return nil }
+        let outcome = await updateSource(sid, showFeedback: false)
+        guard outcome.succeeded || outcome.itemCount > 0,
+              let refreshedSource = source(byID: sid) else {
+            return nil
+        }
+
+        let byID = Dictionary(refreshedSource.catalog.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var byTitleKind: [String: [CatalogItem]] = [:]
+        for it in refreshedSource.catalog {
+            let k = "\(it.kind.rawValue)|\(it.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            byTitleKind[k, default: []].append(it)
+        }
+
+        func matchFresh(for old: CatalogItem) -> CatalogItem? {
+            if let direct = byID[old.id] { return direct }
+            let k = "\(old.kind.rawValue)|\(old.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            if let matches = byTitleKind[k], matches.count == 1 {
+                return matches[0]
+            }
+            return nil
+        }
+
+        var anyQueueUpdated = false
+        if !activeAudioQueueEntries.isEmpty {
+            for i in activeAudioQueueEntries.indices where activeAudioQueueEntries[i].sourceID == sid {
+                if let fresh = matchFresh(for: activeAudioQueueEntries[i].item) {
+                    activeAudioQueueEntries[i].item = fresh
+                    anyQueueUpdated = true
+                }
+            }
+        }
+        if !activeAudioQueue.isEmpty && activeAudioSourceID == sid {
+            for i in activeAudioQueue.indices {
+                if let fresh = matchFresh(for: activeAudioQueue[i]) {
+                    activeAudioQueue[i] = fresh
+                    anyQueueUpdated = true
+                }
+            }
+        }
+        if let active = activeAudioItem, activeAudioSourceID == sid, let fresh = matchFresh(for: active) {
+            activeAudioItem = fresh
+            anyQueueUpdated = true
+        }
+        if anyQueueUpdated {
+            audioQueueRefreshVersion &+= 1
+        }
+
+        if let direct = byID[itemID] {
+            return direct
+        }
+        if let hint = titleHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hint.isEmpty {
+            let matches = refreshedSource.catalog.filter {
+                $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == hint
+            }
+            if matches.count == 1 {
+                return matches[0]
+            }
+        }
+        return nil
     }
 
     // MARK: - Linked Download Storage Vault Management
@@ -2143,8 +2220,19 @@ final class AppModel {
     private nonisolated static func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
         guard !existing.isEmpty else { return incoming }
         let byID = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var byTitleKind: [String: [CatalogItem]] = [:]
+        for item in existing {
+            let key = "\(item.kind.rawValue)|\(item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            byTitleKind[key, default: []].append(item)
+        }
         return incoming.map { item in
-            guard let old = byID[item.id] else { return item }
+            let old: CatalogItem? = {
+                if let direct = byID[item.id] { return direct }
+                let key = "\(item.kind.rawValue)|\(item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+                if let matches = byTitleKind[key], matches.count == 1 { return matches[0] }
+                return nil
+            }()
+            guard let old else { return item }
             var copy = item
             if copy.coverURL == nil, AudioMetadataHarvester.artworkFileExists(for: old.coverURL) {
                 copy.coverURL = old.coverURL
@@ -3638,6 +3726,22 @@ final class AppModel {
     /// and updates its per-source health record without touching unrelated sources.
     @discardableResult
     func updateSource(_ sourceID: SourceID, showFeedback: Bool = true) async -> SourceUpdateOutcome {
+        let key = sourceID.rawValue
+        if let existingTask = activeSourceUpdateTasks[key] {
+            return await existingTask.value
+        }
+        let task = Task<SourceUpdateOutcome, Never> { @MainActor [weak self] in
+            guard let self else {
+                return SourceUpdateOutcome(sourceID: sourceID, succeeded: false, itemCount: 0, delta: 0, latencyMs: 0, message: "Nguồn không khả dụng.")
+            }
+            defer { self.activeSourceUpdateTasks.removeValue(forKey: key) }
+            return await self.performUpdateSource(sourceID, showFeedback: showFeedback)
+        }
+        activeSourceUpdateTasks[key] = task
+        return await task.value
+    }
+
+    private func performUpdateSource(_ sourceID: SourceID, showFeedback: Bool) async -> SourceUpdateOutcome {
         guard let initialIdx = sources.firstIndex(where: { $0.id == sourceID }) else {
             return SourceUpdateOutcome(sourceID: sourceID, succeeded: false, itemCount: 0, delta: 0, latencyMs: 0, message: "Không tìm thấy nguồn.")
         }
@@ -3702,6 +3806,9 @@ final class AppModel {
             fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
             fresh.catalog = preserveHarvestedMetadata(incoming: fresh.catalog, existing: current.catalog)
             if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
+                let live = sources[idx]
+                if fresh.design == nil { fresh.design = live.design }
+                fresh.passwordProtected = live.passwordProtected
                 invalidateSourceCaches(for: sourceID)
                 sources[idx] = fresh
                 current = fresh
@@ -3710,6 +3817,7 @@ final class AppModel {
 
         // 3) Rehydrate all dynamic upstreams cleanly honoring per-source / global NSFW preference
         var anyUpstreamError: String? = nil
+        var didReplaceCatalog = false
         if !current.upstreams.isEmpty {
             let snapshot = current
             let includeNSFW = effectiveShowNSFW(for: sourceID)
@@ -3718,18 +3826,33 @@ final class AppModel {
                 let outcome = await UpstreamRunner.hydrateWithDiagnostics(snapshot, includeNSFW: includeNSFW)
                 return (outcome.manifest, outcome.errorMessage)
             }.value
-            if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
-                var merged = res.0
-                merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[idx].catalog)
-                invalidateSourceCaches(for: sourceID)
-                sources[idx] = merged
-                current = merged
-            }
             anyUpstreamError = res.1
+            if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
+                let live = sources[idx]
+                let failedAndEmpty = (res.1 != nil && res.0.catalog.isEmpty && !live.catalog.isEmpty)
+                if !failedAndEmpty {
+                    var merged = res.0
+                    // Preserve user edits to live metadata made while async hydration ran
+                    merged.name = live.name
+                    merged.tagline = live.tagline
+                    merged.accentHex = live.accentHex
+                    merged.passwordProtected = live.passwordProtected
+                    merged.design = live.design ?? merged.design
+                    merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: live.catalog)
+                    invalidateSourceCaches(for: sourceID)
+                    sources[idx] = merged
+                    current = merged
+                    didReplaceCatalog = true
+                } else {
+                    current = live
+                }
+            }
         }
 
-        // Reset browse cache for this source (and all of its per-site tabs) so Popular/Latest/Genres refetch fresh pages
-        clearBrowseStates(for: sourceID)
+        // Reset browse cache only when catalog actually refreshed cleanly (never clear on failed offline retry!)
+        if didReplaceCatalog || anyUpstreamError == nil {
+            clearBrowseStates(for: sourceID)
+        }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let finalCount = current.catalog.count
         let delta = finalCount - prevCount
@@ -3759,6 +3882,56 @@ final class AppModel {
         }()
         if showFeedback { showHUD(msg) }
         return SourceUpdateOutcome(sourceID: sourceID, succeeded: anyUpstreamError == nil, itemCount: finalCount, delta: delta, latencyMs: ms, message: msg)
+    }
+
+    /// Background startup migration (runs strictly AFTER Phase 2a split-catalog load finishes):
+    /// Silently upgrades any persisted cloud source whose `UpstreamKind.hasExpiringDownloadURLs == true`
+    /// and still stores raw `http(s)://` `streamURL`s (e.g. pre-v5.23 OneDrive/SharePoint `tempauth=` URLs)
+    /// into self-healing `meine-cloud://` deferred URLs without requiring a manual rescan!
+    func upgradeLegacyExpiringCloudSourcesIfNeeded() async {
+        let now = Date()
+        var targets: [SourceID] = []
+        for src in sources {
+            let sid = src.id.rawValue
+            guard !autoUpgradedLegacyCloudSourceIDs.contains(sid) else { continue }
+            guard !pendingSplitCatalogIDs.contains(sid) else { continue }
+            let rec = sourceRuntimeByID[sid]
+            if rec?.isPaused == true { continue }
+            if (rec?.consecutiveFailures ?? 0) >= 3 { continue }
+            if let last = rec?.lastCheckedAt, now.timeIntervalSince(last) < 600 { continue }
+            guard src.upstreams.contains(where: { $0.enabled && $0.kind.hasExpiringDownloadURLs }) else { continue }
+            // Inspect ONLY `item.streamURL` (never `coverURL`!) so already-migrated sources never re-trigger.
+            let hasLegacyRawExpiringStream = src.catalog.contains { item in
+                guard let raw = item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !raw.isEmpty else { return false }
+                let lower = raw.lowercased()
+                return (lower.hasPrefix("http://") || lower.hasPrefix("https://"))
+                    && !CloudDriveResolver.isDeferredCloudURLString(lower)
+            }
+            if hasLegacyRawExpiringStream {
+                autoUpgradedLegacyCloudSourceIDs.insert(sid)
+                targets.append(src.id)
+            }
+        }
+        guard !targets.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            var idx = 0
+            let maxConcurrent = 2
+            func launchNext() {
+                guard idx < targets.count else { return }
+                let targetID = targets[idx]
+                idx += 1
+                group.addTask { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = await self.updateSource(targetID, showFeedback: false)
+                }
+            }
+            for _ in 0..<min(maxConcurrent, targets.count) { launchNext() }
+            for await _ in group {
+                launchNext()
+            }
+        }
     }
 
     func updateAllSources() async {
@@ -5804,6 +5977,11 @@ final class AppModel {
                         await self.rehydrateSource(active.id, force: false)
                     }
                 }
+                await self.upgradeLegacyExpiringCloudSourcesIfNeeded()
+            }
+        } else {
+            Task(priority: .utility) { [weak self] in
+                await self?.upgradeLegacyExpiringCloudSourcesIfNeeded()
             }
         }
 

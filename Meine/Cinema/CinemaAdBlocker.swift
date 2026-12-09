@@ -2290,6 +2290,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         case 401: statusLine = "401 Unauthorized"
                         case 403: statusLine = "403 Forbidden"
                         case 404: statusLine = "404 Not Found"
+                        case 410: statusLine = "410 Gone"
                         case 429: statusLine = "429 Too Many Requests"
                         default: statusLine = "502 Bad Gateway"
                         }

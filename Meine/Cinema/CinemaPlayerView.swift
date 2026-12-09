@@ -55,7 +55,7 @@ struct CinemaPlayerView: View {
     @State private var colorTintEnabled = false
 
     private enum CinemaModal: String, Identifiable {
-        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, subtitleEditor, channels, reverseImageSearch
+        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, subtitleEditor, channels, reverseImageSearch, googleDriveAuth, googleDrivePreview
         var id: String { rawValue }
     }
 
@@ -152,6 +152,7 @@ struct CinemaPlayerView: View {
     @State private var channelDrawerQuery = ""
     @State private var selectedChannelGroup = "Tất cả"
     @State private var liveFailoverAttempts = 0
+    @State private var sourceRefreshAttemptedItemID: String? = nil
     @State private var tickCounters = CinemaTickCounters()
     @State private var quickSeekDebounceTask: Task<Void, Never>? = nil
     @State private var zapDebounceTask: Task<Void, Never>? = nil
@@ -394,7 +395,52 @@ struct CinemaPlayerView: View {
                 app.cinemaSession.isFullscreenPresented = false
                 dismiss()
             }
+        case .googleDriveAuth:
+            GoogleDriveSignInSheet {
+                Task { @MainActor in
+                    await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                    if let raw = activeItem.streamURL, let rawURL = MediaLocator.url(for: raw) {
+                        CloudMediaChunkBuffer.shared.invalidate(for: rawURL)
+                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawURL)
+                    }
+                    if let cur = playURL {
+                        CloudMediaChunkBuffer.shared.invalidate(for: cur)
+                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: cur)
+                    }
+                    let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                    boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                }
+            }
+        case .googleDrivePreview:
+            if let driveInfo = activeGoogleDriveFileIdentity {
+                GoogleDrivePreviewPlayerSheet(
+                    fileID: driveInfo.fileID,
+                    resourceKey: driveInfo.resourceKey,
+                    title: activeItem.title
+                )
+            } else {
+                ContentUnavailableView("Không tìm thấy tệp Google Drive", systemImage: "exclamationmark.triangle")
+            }
         }
+    }
+
+    private var activeGoogleDriveFileIdentity: (fileID: String, resourceKey: String?)? {
+        let candidates: [URL] = [
+            activeItem.streamURL.flatMap(MediaLocator.url),
+            cachedResolvedPlayURL,
+            playURL
+        ].compactMap { $0 }
+        for url in candidates {
+            let raw = LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
+                ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
+                ?? url
+            if let fid = DrivePublicResolver.extractFileID(from: raw) {
+                let rk = URLComponents(url: raw, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name.lowercased() == "resourcekey" })?.value
+                return (fid, rk)
+            }
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -475,6 +521,94 @@ struct CinemaPlayerView: View {
     // MARK: - Video Stage (True Edge-to-Edge Full-Screen Fill + Real-Time Color Grading + Banner Edge Matte Mask)
 
     @ViewBuilder
+    private func cinemaErrorRecoveryActions(showVLCFallback: Bool) -> some View {
+        let isDriveQuotaOrAuth = activeGoogleDriveFileIdentity != nil
+            && GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(playbackErrorMessage)
+        if isDriveQuotaOrAuth {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.selection()
+                        presentModal(.googleDriveAuth)
+                    } label: {
+                        Label(
+                            GoogleDriveAuthSession.shared.hasSignedInSession ? "Đổi tài khoản Google" : "Đăng nhập Google",
+                            systemImage: "person.crop.circle.badge.checkmark"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(hudCyan, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        HapticTap.selection()
+                        host.stopAll()
+                        presentModal(.googleDrivePreview)
+                    } label: {
+                        Label("Mở trình phát Drive", systemImage: "play.rectangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    HapticTap.selection()
+                    let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                    boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                } label: {
+                    Label("Thử lại", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.white, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        } else {
+            HStack(spacing: 10) {
+                Button {
+                    HapticTap.selection()
+                    let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                    boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                } label: {
+                    Label("Thử lại", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.white, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if showVLCFallback {
+                    Button {
+                        HapticTap.selection()
+                        let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                        engineMode = host.usingVLC ? .videoToolbox : .ffmpegVLC
+                        boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                    } label: {
+                        Label(host.usingVLC ? "Dùng Mặc định" : "Dùng Mở rộng (VLC)", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func videoStage(in fullSize: CGSize) -> some View {
         let colorPreset = effectiveColorPreset
         if playURL == nil {
@@ -501,19 +635,9 @@ struct CinemaPlayerView: View {
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.68))
                         .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
                     if playbackErrorMessage != nil {
-                        Button {
-                            HapticTap.selection()
-                            boot(for: activeItem, forceReload: true)
-                        } label: {
-                            Label("Thử lại", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .background(Color.white, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
+                        cinemaErrorRecoveryActions(showVLCFallback: false)
                     }
                 }
             }
@@ -548,37 +672,8 @@ struct CinemaPlayerView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
-                            .frame(maxWidth: 340)
-                        HStack(spacing: 10) {
-                            Button {
-                                HapticTap.selection()
-                                let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
-                            } label: {
-                                Label("Thử lại", systemImage: "arrow.clockwise")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.black)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(Color.white, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                HapticTap.selection()
-                                let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                                engineMode = host.usingVLC ? .videoToolbox : .ffmpegVLC
-                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
-                            } label: {
-                                Label(host.usingVLC ? "Dùng Mặc định" : "Dùng Mở rộng (VLC)", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(Color.white.opacity(0.22), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                            .frame(maxWidth: 360)
+                        cinemaErrorRecoveryActions(showVLCFallback: true)
                     }
                     .padding(20)
                     .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -4124,6 +4219,9 @@ struct CinemaPlayerView: View {
         autoDetectedSkipMarkers = nil
         playbackErrorMessage = nil
         activeMirrorIndex = 0
+        if sourceRefreshAttemptedItemID != target.id {
+            sourceRefreshAttemptedItemID = nil
+        }
         let resumedExisting = !forceReload && app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: target)
         if forceReload {
             _ = app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: target)
@@ -4218,9 +4316,10 @@ struct CinemaPlayerView: View {
         let targetID = target.id
         let offlineSubURL = app.downloads.localSubtitleURL(sourceID: sourceID, itemID: target.id)
         let resolvedSubURL = offlineSubURL ?? target.subtitleURL.flatMap(MediaLocator.url)
+        let srcKeyForSub = sourceID.rawValue
         if cues.isEmpty, let subURL = resolvedSubURL {
             Task {
-                if let decoded = await Self.fetchSubtitleText(from: subURL) {
+                if let decoded = await Self.fetchSubtitleText(from: subURL, sourceIDKey: srcKeyForSub) {
                     let parsed = SubtitleParser.parse(decoded)
                     if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen {
                         cues = parsed
@@ -4334,8 +4433,9 @@ struct CinemaPlayerView: View {
                    target.subtitleURL == nil,
                    let subStr = resolvedEp.subtitleURL,
                    let epSubURL = MediaLocator.url(for: subStr) {
+                    let epSrcKey = sourceID.rawValue
                     Task {
-                        if let decoded = await Self.fetchSubtitleText(from: epSubURL) {
+                        if let decoded = await Self.fetchSubtitleText(from: epSubURL, sourceIDKey: epSrcKey) {
                             let parsed = SubtitleParser.parse(decoded)
                             if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen {
                                 cues = parsed
@@ -4766,7 +4866,7 @@ struct CinemaPlayerView: View {
         return (bestStatus, bestMessage, isLoopbackConnRefused)
     }
 
-    private static func fetchSubtitleText(from url: URL) async -> String? {
+    private static func fetchSubtitleText(from url: URL, sourceIDKey: String? = nil) async -> String? {
         if url.isFileURL {
             _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
             guard let data = try? Data(contentsOf: url) else { return nil }
@@ -4778,27 +4878,76 @@ struct CinemaPlayerView: View {
            !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return decoded
         }
-        var candidates: [URL] = [url]
-        if url.absoluteString.contains("drive.usercontent.google.com"),
-           let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+
+        let isDeferred = CloudDriveResolver.isDeferredCloudURL(url)
+        var effectiveURL = url
+        if isDeferred {
+            let resolved = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sourceIDKey)
+            guard resolved.errorMessage == nil else { return nil }
+            effectiveURL = resolved.url
+        }
+
+        func fetchOnce(candidate: URL) async -> (decoded: String, raw: Data, status: Int)? {
+            let isDrive = DrivePublicResolver.isGoogleDriveDownloadURL(candidate)
+                || CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate)
+            let signedInFlag = isDrive ? await DrivePublicResolver.shouldUseSignedInSession(for: candidate) : false
+            let useSignedIn = isDrive && (signedInFlag || GoogleDriveAuthSession.shared.hasSignedInSession)
+            let sessions: [URLSession] = useSignedIn
+                ? [GoogleDriveAuthSession.shared.dataSession, MeineNetwork.apiSession]
+                : [MeineNetwork.apiSession]
+            var lastStatus = 0
+            for session in sessions {
+                var req = URLRequest(url: candidate)
+                req.timeoutInterval = 18
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                if let (data, resp) = try? await session.data(for: req),
+                   let http = resp as? HTTPURLResponse {
+                    lastStatus = http.statusCode
+                    if (200..<300).contains(http.statusCode),
+                       !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false),
+                       let decoded = TextEncodingDecoder.decode(data) {
+                        let lower = decoded.prefix(200).lowercased()
+                        if !lower.contains("<!doctype html") && !lower.contains("<html") {
+                            return (decoded, data, http.statusCode)
+                        }
+                    }
+                }
+            }
+            return lastStatus > 0 ? ("", Data(), lastStatus) : nil
+        }
+
+        var candidates: [URL] = [effectiveURL]
+        if effectiveURL.absoluteString.contains("drive.usercontent.google.com"),
+           let id = URLComponents(url: effectiveURL, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
            let fallback = DrivePublicResolver.legacyFallbackDownload(fileID: id) {
             candidates.append(fallback)
         }
+        var sawAuthExpiry = false
         for candidate in candidates {
-            var req = URLRequest(url: candidate)
-            req.timeoutInterval = 18
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode),
-               !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false),
-               let decoded = TextEncodingDecoder.decode(data) {
-                let lower = decoded.prefix(200).lowercased()
-                if !lower.contains("<!doctype html") && !lower.contains("<html") {
-                    try? await LRUDiskCache.shared.put(key: cacheKey, data: data)
-                    return decoded
+            if let res = await fetchOnce(candidate: candidate) {
+                if !res.raw.isEmpty {
+                    try? await LRUDiskCache.shared.put(key: cacheKey, data: res.raw)
+                    return res.decoded
                 }
+                if res.status == 401 || res.status == 403 || res.status == 410 {
+                    sawAuthExpiry = true
+                }
+            }
+        }
+
+        if isDeferred && sawAuthExpiry {
+            await CloudDriveResolver.invalidateDeferredURL(url)
+            let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                url,
+                sourceIDKey: sourceIDKey,
+                forceRefresh: true
+            )
+            if refreshed.errorMessage == nil,
+               let res = await fetchOnce(candidate: refreshed.url),
+               !res.raw.isEmpty {
+                try? await LRUDiskCache.shared.put(key: cacheKey, data: res.raw)
+                return res.decoded
             }
         }
         return nil
@@ -4965,19 +5114,30 @@ struct CinemaPlayerView: View {
 
             if !isResolvingStream, (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
                 let failGen = bootGeneration
-                let unwrapped: (httpStatus: Int?, message: String?, isLoopbackConnRefused: Bool) = avFailed
-                    ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem)
-                    : (httpStatus: nil, message: nil, isLoopbackConnRefused: false)
-                let avHTTPStatus = unwrapped.httpStatus
-                let avMsg = unwrapped.message
-                let avMsgLower = (avMsg ?? "").lowercased()
-                let isTerminalHTTP = avHTTPStatus.map { [401, 403, 404, 429].contains($0) } ?? false
-                let isQuotaMsg = avMsgLower.contains("giới hạn") || avMsgLower.contains("quota")
                 let rawOrigURL = LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
                     ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
                     ?? url
+                var unwrapped: (httpStatus: Int?, message: String?, isLoopbackConnRefused: Bool) = avFailed
+                    ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem)
+                    : (httpStatus: nil, message: nil, isLoopbackConnRefused: false)
+                if unwrapped.httpStatus == nil,
+                   let recorded = CloudMediaChunkBuffer.shared.lastTerminalError(for: rawOrigURL) {
+                    unwrapped = (recorded.httpStatus, recorded.message, false)
+                }
+                let avHTTPStatus = unwrapped.httpStatus
+                let avMsg = unwrapped.message
+                let avMsgLower = (avMsg ?? "").lowercased()
+                let isTerminalHTTP = avHTTPStatus.map { [401, 403, 404, 410, 429].contains($0) } ?? false
+                let isCloudExpiryHTTP = avHTTPStatus.map { [401, 403, 410].contains($0) } ?? false
+                let isQuotaMsg = avMsgLower.contains("giới hạn") || avMsgLower.contains("quota")
+                let isGoogleDriveURL = !rawOrigURL.isFileURL && (
+                    DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrigURL)
+                )
+                let rawItemDeferredURL: URL? = activeItem.streamURL
+                    .flatMap(MediaLocator.url)
+                    .flatMap { CloudDriveResolver.isDeferredCloudURL($0) ? $0 : nil }
                 let isCloudDriveURL = !rawOrigURL.isFileURL && (
-                    DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isCloudHost(rawOrigURL)
+                    isGoogleDriveURL || CloudMediaTypeSniffer.isCloudHost(rawOrigURL) || rawItemDeferredURL != nil
                 )
                 let isExtendedContainer = CinemaFormatSupport.requiresExtendedDecoder(
                     rawOrigURL,
@@ -5011,6 +5171,149 @@ struct CinemaPlayerView: View {
                         host.seek(to: resumeSec, tolerance: CMTime(seconds: 1.0, preferredTimescale: 600))
                     }
                     host.play()
+                    continue
+                }
+
+                // Engine-mode-independent Cloud Auth/Expiry Recovery (runs for BOTH AVPlayer & VLCKit BEFORE terminal stop!)
+                if !isLiveChannel && isCloudExpiryHTTP {
+                    let resumeSec = clock.seconds
+                    if let deferredURL = rawItemDeferredURL, liveFailoverAttempts == 0 {
+                        liveFailoverAttempts += 1
+                        CloudMediaChunkBuffer.shared.invalidate(for: rawOrigURL)
+                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawOrigURL)
+                        await CloudDriveResolver.invalidateDeferredURL(deferredURL)
+                        let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                            deferredURL,
+                            sourceIDKey: sourceID.rawValue,
+                            forceRefresh: true
+                        )
+                        guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                        if refreshed.errorMessage == nil {
+                            let freshURL = refreshed.url
+                            let useVLC: Bool = {
+                                switch engineMode {
+                                case .ffmpegVLC: return true
+                                case .videoToolbox: return false
+                                case .auto:
+                                    return host.usingVLC || CinemaFormatSupport.requiresExtendedDecoder(
+                                        freshURL,
+                                        badge: activeItem.badge,
+                                        contentType: cachedResolvedContentType
+                                    )
+                                }
+                            }()
+                            let readyURL: URL
+                            if useVLC {
+                                let prep = await prepareVLCURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                                if let err = prep.errorMessage {
+                                    PlaybackBandwidthGate.setActive(false)
+                                    playbackErrorMessage = err
+                                    host.stopAll()
+                                    continue
+                                }
+                                readyURL = prep.url
+                            } else if !HLSAdCleaner.isHLSURL(freshURL) && CloudStreamResourceLoader.shouldUseResourceLoader(for: freshURL, isLive: false, isHLS: false) {
+                                readyURL = await prepareCinemaAVURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                            } else {
+                                readyURL = freshURL
+                            }
+                            cachedResolvedPlayURLItemID = activeItem.id
+                            cachedResolvedPlayURL = freshURL
+                            host.load(
+                                url: readyURL,
+                                preferVLC: useVLC,
+                                isLive: false,
+                                badge: activeItem.badge,
+                                contentType: cachedResolvedContentType,
+                                isDriveStream: true,
+                                startTime: nil
+                            )
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            if resumeSec > 1 { host.seek(to: resumeSec) }
+                            host.play()
+                            app.showHUD("Đang làm mới liên kết đám mây…")
+                            continue
+                        }
+                    }
+
+                    // 1-shot transparent source re-hydration for legacy pre-v5.23 expired OneDrive/SharePoint/Gofile/Yandex/Alist links
+                    if !isGoogleDriveURL && sourceRefreshAttemptedItemID != activeItem.id {
+                        sourceRefreshAttemptedItemID = activeItem.id
+                        CloudMediaChunkBuffer.shared.invalidate(for: rawOrigURL)
+                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawOrigURL)
+                        app.showHUD("Liên kết đám mây đã hết hạn — đang tự làm mới nguồn…")
+                        if let freshItem = await app.refreshExpiredCloudItem(
+                            sourceIDKey: sourceID.rawValue,
+                            itemID: activeItem.id,
+                            titleHint: activeItem.title
+                        ) {
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                            cachedResolvedPlayURL = nil
+                            cachedResolvedPlayURLItemID = nil
+                            cachedResolvedContentType = nil
+                            activeItem = freshItem
+                            boot(for: freshItem, resumeAt: resumeSec > 1 ? resumeSec : nil, forceReload: true)
+                            continue
+                        }
+                    }
+                }
+
+                // Terminal HTTP 401/403/404/410/429 or Google Drive quota wall (BOTH AVPlayer & VLCKit, ALL engine modes!)
+                if !isLiveChannel && (isTerminalHTTP || isQuotaMsg) {
+                    if avHTTPStatus == 401,
+                       let rawMirror = activeItem.mirrors.dropFirst(activeMirrorIndex).first,
+                       let mirrorURL = MediaLocator.url(for: rawMirror) {
+                        activeMirrorIndex += 1
+                        let resumeSec = clock.seconds
+                        var resolvedMirror = mirrorURL
+                        var mirrorCType = cachedResolvedContentType
+                        if CloudDriveResolver.isDeferredCloudURL(mirrorURL) {
+                            let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(mirrorURL, sourceIDKey: sourceID.rawValue)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                            if d.errorMessage == nil {
+                                resolvedMirror = d.url
+                            }
+                        }
+                        if DrivePublicResolver.isGoogleDriveDownloadURL(resolvedMirror) {
+                            let dRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                                for: resolvedMirror,
+                                filenameHint: activeItem.title,
+                                badgeHint: activeItem.badge,
+                                playIntent: true,
+                                profile: .video
+                            )
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                            if dRes.errorMessage == nil {
+                                resolvedMirror = dRes.url
+                                mirrorCType = dRes.contentType ?? mirrorCType
+                            }
+                        }
+                        let useVLC = CinemaFormatSupport.requiresExtendedDecoder(resolvedMirror, badge: activeItem.badge, contentType: mirrorCType)
+                        let readyMirror: URL
+                        if useVLC {
+                            let prep = await prepareVLCURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                            readyMirror = prep.url
+                        } else if !HLSAdCleaner.isHLSURL(resolvedMirror) && CloudStreamResourceLoader.shouldUseResourceLoader(for: resolvedMirror, isLive: false, isHLS: false) {
+                            readyMirror = await prepareCinemaAVURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                        } else {
+                            readyMirror = resolvedMirror
+                        }
+                        cachedResolvedPlayURLItemID = activeItem.id
+                        cachedResolvedPlayURL = resolvedMirror
+                        host.load(url: readyMirror, preferVLC: useVLC, isLive: false, badge: activeItem.badge, contentType: mirrorCType, isDriveStream: isCloudDriveURL)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        if resumeSec > 1 { host.seek(to: resumeSec) }
+                        host.play()
+                        app.showHUD("Token hết hạn — đang chuyển sang đường truyền công khai…")
+                        continue
+                    }
+                    PlaybackBandwidthGate.setActive(false)
+                    playbackErrorMessage = avMsg ?? "Không thể truy cập video đám mây (HTTP \(avHTTPStatus ?? 403))."
+                    host.stopAll()
                     continue
                 }
 
@@ -5101,59 +5404,10 @@ struct CinemaPlayerView: View {
                     // VOD / Google Drive Recovery (STRICT 2-STEP, ZERO PING-PONG):
                     // Step 1: Evict stale Drive/hotCDN caches and retry ONCE on the SAME optimal engine (no player flipping!)
                     // Step 2: Single clean fallback ONLY if the alternate engine can genuinely decode this container!
-                    if avFailed && (isTerminalHTTP || isQuotaMsg) {
-                        if avHTTPStatus == 401,
-                           let rawMirror = activeItem.mirrors.dropFirst(activeMirrorIndex).first,
-                           let mirrorURL = MediaLocator.url(for: rawMirror) {
-                            activeMirrorIndex += 1
-                            let resumeSec = clock.seconds
-                            var resolvedMirror = mirrorURL
-                            var mirrorCType = cachedResolvedContentType
-                            if DrivePublicResolver.isGoogleDriveDownloadURL(mirrorURL) {
-                                let dRes = await DrivePublicResolver.resolveDirectPlayableURL(
-                                    for: mirrorURL,
-                                    filenameHint: activeItem.title,
-                                    badgeHint: activeItem.badge,
-                                    playIntent: true,
-                                    profile: .video
-                                )
-                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
-                                if dRes.errorMessage == nil {
-                                    resolvedMirror = dRes.url
-                                    mirrorCType = dRes.contentType ?? mirrorCType
-                                }
-                            }
-                            let useVLC = CinemaFormatSupport.requiresExtendedDecoder(resolvedMirror, badge: activeItem.badge, contentType: mirrorCType)
-                            let readyMirror: URL
-                            if useVLC {
-                                let prep = await prepareVLCURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
-                                readyMirror = prep.url
-                            } else if !HLSAdCleaner.isHLSURL(resolvedMirror) && CloudStreamResourceLoader.shouldUseResourceLoader(for: resolvedMirror, isLive: false, isHLS: false) {
-                                readyMirror = await prepareCinemaAVURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
-                            } else {
-                                readyMirror = resolvedMirror
-                            }
-                            cachedResolvedPlayURLItemID = activeItem.id
-                            cachedResolvedPlayURL = resolvedMirror
-                            host.load(url: readyMirror, preferVLC: useVLC, isLive: false, badge: activeItem.badge, contentType: mirrorCType, isDriveStream: isCloudDriveURL)
-                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                            if resumeSec > 1 { host.seek(to: resumeSec) }
-                            host.play()
-                            app.showHUD("Token hết hạn — đang chuyển sang đường truyền công khai…")
-                            continue
-                        }
-                        PlaybackBandwidthGate.setActive(false)
-                        playbackErrorMessage = avMsg ?? "Không thể truy cập video đám mây (HTTP \(avHTTPStatus ?? 403))."
-                        host.stopAll()
-                        continue
-                    }
-
                     if liveFailoverAttempts == 1 && isCloudDriveURL {
                         let resumeSec = clock.seconds
                         let stayOnVLC = host.usingVLC
-                        if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrigURL) {
+                        if isGoogleDriveURL {
                             CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
                             await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrigURL.absoluteString)
                             if let fid = DrivePublicResolver.extractFileID(from: rawOrigURL) {
@@ -5166,9 +5420,13 @@ struct CinemaPlayerView: View {
                         }
                         var freshURL = rawOrigURL
                         var freshCType = cachedResolvedContentType
-                        if CloudDriveResolver.isDeferredCloudURL(freshURL) {
-                            await CloudDriveResolver.invalidateDeferredURL(freshURL)
-                            let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(freshURL, sourceIDKey: sourceID.rawValue)
+                        if let deferredURL = rawItemDeferredURL {
+                            await CloudDriveResolver.invalidateDeferredURL(deferredURL)
+                            let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                                deferredURL,
+                                sourceIDKey: sourceID.rawValue,
+                                forceRefresh: true
+                            )
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = d.errorMessage {
                                 PlaybackBandwidthGate.setActive(false)
@@ -5307,8 +5565,14 @@ struct CinemaPlayerView: View {
                     }
                 } else {
                     PlaybackBandwidthGate.setActive(false)
-                    if let detail = avMsg, !detail.isEmpty, avFailed {
-                        playbackErrorMessage = "Trình phát mặc định không mở được luồng (\(detail)). Thử chuyển sang trình phát Mở rộng (VLC)."
+                    if let detail = avMsg, !detail.isEmpty {
+                        if isTerminalHTTP || isQuotaMsg {
+                            playbackErrorMessage = detail
+                        } else if avFailed {
+                            playbackErrorMessage = "Trình phát mặc định không mở được luồng (\(detail)). Thử chuyển sang trình phát Mở rộng (VLC)."
+                        } else {
+                            playbackErrorMessage = detail
+                        }
                     } else if vlcFailed {
                         playbackErrorMessage = "Không thể phát luồng video này. Hãy kiểm tra kết nối hoặc chạm Thử lại."
                     } else {
