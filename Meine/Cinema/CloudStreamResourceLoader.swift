@@ -648,7 +648,6 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         opQueue.qualityOfService = .userInitiated
         self.delegateAdapter = adapter
         self.session = URLSession(configuration: cfg, delegate: adapter, delegateQueue: opQueue)
-        adapter.owner = self
 
         let pubAdapter = DelegateAdapter(tag: 1)
         let pubCfg = URLSessionConfiguration.ephemeral
@@ -665,6 +664,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         pubQueue.qualityOfService = .userInitiated
         self.publicDriveDelegateAdapter = pubAdapter
         self.publicDriveSession = URLSession(configuration: pubCfg, delegate: pubAdapter, delegateQueue: pubQueue)
+        adapter.owner = self
         pubAdapter.owner = self
     }
 
