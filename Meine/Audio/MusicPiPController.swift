@@ -208,7 +208,7 @@ private final class MusicPiPDelegateProxy: NSObject, AVPictureInPictureControlle
     func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         skipByInterval skipInterval: CMTime,
-        completionHandler: @escaping () -> Void
+        completion completionHandler: @escaping () -> Void
     ) {
         let delta = skipInterval.seconds
         if delta.isFinite && abs(delta) > 0.01 {
