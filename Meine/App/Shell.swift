@@ -3030,7 +3030,7 @@ struct HomeView: View {
         let item = work.primaryItem
         let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let cover = work.coverURL ?? item.coverURL
-        let badge = work.displayBadge ?? item.badge
+        let badge = work.countBadge ?? work.badge ?? item.badge
         let radius = app.theme.cardCornerRadius
         let pillShape = app.theme.pillShape()
 

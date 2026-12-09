@@ -2304,7 +2304,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     ) {
         let sliceSize = 262_144
 
-        func buildHeaderBlob(totalLen: Int64?, detected: CloudMediaTypeSniffer.DetectedType) -> (data: Data, is416: Bool) {
+        @Sendable func buildHeaderBlob(totalLen: Int64?, detected: CloudMediaTypeSniffer.DetectedType) -> (data: Data, is416: Bool) {
             if isHead {
                 let acceptRanges = (totalLen ?? 0) > 0 ? "bytes" : "none"
                 var h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: \(acceptRanges)\r\n"
