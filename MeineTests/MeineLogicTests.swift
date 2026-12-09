@@ -243,8 +243,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(ep.episode, 14)
     }
 
+    @MainActor
     func testShortsPoolCountIsOne() {
-        XCTAssertEqual(ShortsPlayerPool.shared.count, 1)
+        let poolCount = ShortsPlayerPool.shared.count
+        XCTAssertEqual(poolCount, 1)
         XCTAssertEqual(ShortsPreloader.cacheKey("abc"), "shorts:abc")
         XCTAssertEqual(ShortsPreloader.byteBudget, 2_000_000)
     }
