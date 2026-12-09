@@ -8615,6 +8615,11 @@ final class MeineLogicTests: XCTestCase {
         // 3) CloudHTTPAuthRegistry strips Bearer/Badger on pre-auth URLs and scopes OneDrive & Alist manifests safely
         let testODHost = "v524test.sharepoint.com"
         let testAlistHost = "alist-v524.example.com"
+        defer {
+            CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od")
+            CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od-manifest")
+            CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-alist-manifest")
+        }
         CloudHTTPAuthRegistry.shared.register(
             host: testODHost,
             headers: ["Authorization": "Badger leaked-token", "X-Custom": "keep-me"],
@@ -8625,6 +8630,7 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertNil(odPreAuthHeaders["Authorization"], "Registry MUST strip Badger/Bearer on pre-authenticated download.aspx URLs")
         XCTAssertEqual(odPreAuthHeaders["X-Custom"], "keep-me")
+        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od")
 
         let odManifest = SourceManifest(
             id: SourceID(rawValue: "test-v524-od-manifest"),
@@ -8672,9 +8678,6 @@ final class MeineLogicTests: XCTestCase {
             for: try XCTUnwrap(URL(string: "https://\(testAlistHost)/d/music/song.flac"))
         )
         XCTAssertNil(alistHeaders["Authorization"], "Alist manifest MUST NOT synthesize HTTP Basic Auth headers")
-        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od")
-        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-od-manifest")
-        CloudHTTPAuthRegistry.shared.clear(forSourceID: "test-v524-alist-manifest")
 
         // 4) OneDrive tempauth JWT expiry parsing (both 4-part v1e. with String exp and standard 3-part with Int exp)
         func base64URL(_ s: String) -> String {

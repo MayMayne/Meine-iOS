@@ -5540,7 +5540,8 @@ enum CloudDriveResolver {
 
         switch host {
         case "onedrive":
-            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            let invalidatedFromCache = await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey)
+            let wasInvalidated = forceRefresh || invalidatedFromCache
             if !wasInvalidated,
                let dlEnc = q("dl"),
                let dlRaw = dec64(dlEnc),
@@ -5647,7 +5648,8 @@ enum CloudDriveResolver {
             return (resolved, nil)
 
         case "gofile":
-            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            let invalidatedFromCache = await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey)
+            let wasInvalidated = forceRefresh || invalidatedFromCache
             guard let folderID = q("folder"), !folderID.isEmpty,
                   let itemID = q("item"), !itemID.isEmpty else {
                 return (url, "Liên kết Gofile không hợp lệ.")
@@ -5713,7 +5715,8 @@ enum CloudDriveResolver {
             return (resolved, nil)
 
         case "yandex":
-            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            let invalidatedFromCache = await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey)
+            let wasInvalidated = forceRefresh || invalidatedFromCache
             if !wasInvalidated,
                let dlRaw = q("dl").flatMap(dec64),
                let dlURL = URL(string: dlRaw),
@@ -5750,7 +5753,8 @@ enum CloudDriveResolver {
             return (resolved, nil)
 
         case "alist":
-            let wasInvalidated = forceRefresh || (await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey))
+            let invalidatedFromCache = await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey)
+            let wasInvalidated = forceRefresh || invalidatedFromCache
             if !wasInvalidated,
                let rawStr = q("raw").flatMap(dec64),
                let rawURL = URL(string: rawStr),
