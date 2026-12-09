@@ -1607,8 +1607,13 @@ enum LyricParser {
         guard !trimmed.isEmpty else {
             return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
         }
-        let headLower = trimmed.prefix(220).lowercased()
-        if headLower.contains("<!doctype html") || headLower.contains("<html") || headLower.contains("<head>") {
+        let headLower = trimmed.prefix(260).lowercased()
+        let isTTMLDocument = headLower.contains("<tt ")
+            || headLower.contains("<tt>")
+            || headLower.contains("<tt\n")
+            || headLower.contains("<tt\r")
+            || headLower.contains("http://www.w3.org/ns/ttml")
+        if !isTTMLDocument && (headLower.contains("<!doctype html") || headLower.contains("<html") || headLower.contains("<head>")) {
             return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
         }
 
