@@ -328,7 +328,7 @@ enum VaxRepoParser {
 
 // MARK: - JavaScriptCore ES5 Runtime Bridge (Synchronous `httpRequest` / `fetchAll` / CryptoKit)
 
-private struct VaxHTTPReqSpec: Sendable {
+struct VaxHTTPReqSpec: Sendable {
     let url: String
     let method: String
     let headers: [String: String]
