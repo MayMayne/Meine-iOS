@@ -3834,8 +3834,6 @@ final class AppModel {
                     var merged = res.0
                     // Preserve user edits to live metadata made while async hydration ran
                     merged.name = live.name
-                    merged.tagline = live.tagline
-                    merged.accentHex = live.accentHex
                     merged.passwordProtected = live.passwordProtected
                     merged.design = live.design ?? merged.design
                     merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: live.catalog)

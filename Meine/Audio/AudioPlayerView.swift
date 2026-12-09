@@ -9137,6 +9137,7 @@ final class AudioPlaybackEngine {
         deferredResolveTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
+            @MainActor
             func restartStream(with resolvedURL: URL, badge: String?) async {
                 self.originalStreamURL = resolvedURL
                 #if canImport(VLCKitSPM)
