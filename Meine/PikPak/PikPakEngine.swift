@@ -8,7 +8,7 @@ struct PikPakQuotaInfo: Sendable, Equatable {
     var remainingBytes: Int64 { max(0, limitBytes - usageBytes) }
 }
 
-struct PikPakMediaStream: Sendable, Equatable {
+struct PikPakMediaStream: Sendable, Hashable {
     var label: String
     var url: String
     var width: Int

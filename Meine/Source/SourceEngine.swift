@@ -1445,22 +1445,6 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         self.isPersonal = isPersonal
     }
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(SourceID.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Nguồn"
-        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1"
-        updateURL = try c.decodeIfPresent(URL.self, forKey: .updateURL)
-        etag = try c.decodeIfPresent(String.self, forKey: .etag)
-        passwordProtected = try c.decodeIfPresent(Bool.self, forKey: .passwordProtected) ?? false
-        design = try c.decodeIfPresent(SourceDesignTheme.self, forKey: .design)
-        upstreams = try c.decodeIfPresent([UpstreamDescriptor].self, forKey: .upstreams) ?? []
-        mirrors = try c.decodeIfPresent([URL].self, forKey: .mirrors) ?? []
-        home = try c.decodeIfPresent(SDUINode.self, forKey: .home)
-        catalog = try c.decodeIfPresent([CatalogItem].self, forKey: .catalog) ?? []
-        isPersonal = try c.decodeIfPresent(Bool.self, forKey: .isPersonal) ?? false
-    }
-
     /// Returns only enabled upstreams honoring NSFW preference.
     func activeUpstreams(includeNSFW: Bool) -> [UpstreamDescriptor] {
         upstreams.filter { $0.enabled && (includeNSFW || !$0.isNSFW) }
@@ -1505,7 +1489,7 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, title, version, updateURL, etag, passwordProtected, design, upstreams, api, mirrors, home, catalog, items
+        case id, name, title, version, updateURL, etag, passwordProtected, design, upstreams, api, mirrors, home, catalog, items, isPersonal
     }
 
     init(from decoder: Decoder) throws {
@@ -1585,6 +1569,7 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         } else {
             catalog = []
         }
+        isPersonal = (try? c.decodeIfPresent(Bool.self, forKey: .isPersonal)) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1600,6 +1585,9 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         try c.encode(mirrors, forKey: .mirrors)
         try c.encodeIfPresent(home, forKey: .home)
         try c.encode(catalog, forKey: .catalog)
+        if isPersonal {
+            try c.encode(isPersonal, forKey: .isPersonal)
+        }
     }
 }
 
