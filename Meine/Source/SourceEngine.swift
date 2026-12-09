@@ -4486,14 +4486,18 @@ actor DrivePlaybackResolver {
         for entry in rawProg {
             guard let urlStr = entry["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                   let streamURL = URL(string: urlStr) else { continue }
-            let itag = entry["itag"]?.int ?? 0
             let meta = entry["transcodeMetadata"]
+            let itag = entry["itag"]?.int
+                ?? meta?["itag"]?.int
+                ?? URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "itag" })?.value.flatMap(Int.init)
+                ?? 0
             let mime = (meta?["mimeType"]?.string ?? "video/mp4").lowercased()
             // Native AVPlayer requires MP4/H.264+AAC muxed streams
             guard mime.contains("mp4") || mime.contains("quicktime") else { continue }
             let width = meta?["width"]?.int ?? 0
             let height = meta?["height"]?.int ?? Self.inferredHeight(forItag: itag)
-            let fps = meta?["videoFps"]?.int ?? 30
+            let fps = meta?["videoFps"]?.int ?? meta?["fps"]?.int ?? 30
             let clen = Int64(meta?["contentLength"]?.string ?? "") ?? Int64(meta?["contentLength"]?.double ?? 0)
 
             if let expEpoch = URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?
@@ -4554,12 +4558,12 @@ actor DrivePlaybackResolver {
 
         guard !parsedOptions.isEmpty else { return nil }
 
-        let title = json["mediaMetadata"]?["title"]?.string
+        let title = json["mediaMetadata"]?["title"]?.string ?? json["metadata"]?["title"]?.string
         let durationSeconds: Double? = {
-            if let durStr = json["mediaMetadata"]?["duration"]?.string {
+            if let durStr = json["mediaMetadata"]?["duration"]?.string ?? json["metadata"]?["durationSeconds"]?.string {
                 return Double(durStr.replacingOccurrences(of: "s", with: ""))
             }
-            return json["mediaMetadata"]?["duration"]?.double
+            return json["mediaMetadata"]?["duration"]?.double ?? json["metadata"]?["durationSeconds"]?.double
         }()
         let timedTextBaseURL = json["timedTextDetails"]?["timedTextBaseUrl"]?.string.flatMap { URL(string: $0) }
         let maxCacheTTL = now.addingTimeInterval(2.5 * 3600)
@@ -13537,7 +13541,7 @@ enum SourceDiskSnapshotStore {
     }
 
     static func remove(namespace: String, key: String) {
-        ioQueue.async {
+        ioQueue.sync {
             guard let url = fileURL(namespace: namespace, key: key, createDir: false) else { return }
             try? FileManager.default.removeItem(at: url)
         }

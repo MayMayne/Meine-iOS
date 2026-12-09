@@ -3775,13 +3775,14 @@ final class MeineLogicTests: XCTestCase {
     // MARK: - Meine v5.2 Unit Tests (11 Cloud Drives, WCAG Contrast, CompiledPath, Local Folder Diagnostics, Auth Registry)
 
     func testV52UniversalCloudDriveDetectorAliasesAndResolvers() throws {
-        // 1) All 13 Cloud Storage providers registered and decodable from user-friendly aliases
-        XCTAssertEqual(UpstreamKind.cloudStorageKinds.count, 13)
+        // 1) All 14 Cloud Storage providers (including PikPak in v5.25) registered and decodable from user-friendly aliases
+        XCTAssertEqual(UpstreamKind.cloudStorageKinds.count, 14)
         let aliasPairs: [(String, UpstreamKind)] = [
             ("gdrive", .googleDrivePublic),
             ("onedrive", .oneDrive),
             ("sharepoint", .oneDrive),
             ("dropbox", .dropbox),
+            ("pikpak", .pikpak),
             ("webdav", .webdav),
             ("nas", .webdav),
             ("nextcloud", .nextcloudPublic),
