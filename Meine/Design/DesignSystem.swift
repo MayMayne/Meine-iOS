@@ -3615,7 +3615,7 @@ struct MeineAppearanceStudioView: View {
         case .templateDefault: return !studio.hasCustomStyling
         case .tactilePaper: return studio.textureOverride == .paperTooth && studio.clampedTextureIntensity > 1.2
         case .sculpted3D: return studio.textureOverride == .matteClay && studio.clampedElevationIntensity > 1.25
-        case .minimalFlat: return studio.textureOverride == .none && studio.clampedElevationIntensity < 0.05
+        case .minimalFlat: return studio.textureOverride == MaterialTextureKind.none && studio.clampedElevationIntensity < 0.05
         }
     }
 

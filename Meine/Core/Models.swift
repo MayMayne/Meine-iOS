@@ -473,7 +473,7 @@ struct UIStudioConfig: Codable, Equatable, Sendable {
             elevationIntensity = 1.40
             borderStrength = 1.10
         case .minimalFlat:
-            textureOverride = .none
+            textureOverride = MaterialTextureKind.none
             textureIntensity = 0.0
             cornerRadiusScale = 0.90
             elevationIntensity = 0.0

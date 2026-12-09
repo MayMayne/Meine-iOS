@@ -120,7 +120,7 @@ struct NovelReaderView: View {
                     let isDarkPaper = app.theme.isDarkHSBCanvas
                     let paperCol = app.theme.backgroundColor
                     let activeTex = app.theme.effectiveCanvasTexture
-                    let showPaperGrain = (app.theme.uiTemplate == .minimalInk && app.theme.uiStudio.textureOverride != .none)
+                    let showPaperGrain = (app.theme.uiTemplate == .minimalInk && app.theme.uiStudio.textureOverride != MaterialTextureKind.none)
                         || activeTex == .paperTooth
                         || activeTex == .risograph
                     if showPaperGrain && !ProcessInfo.processInfo.isLowPowerModeEnabled {

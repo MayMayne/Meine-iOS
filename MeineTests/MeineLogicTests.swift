@@ -9040,7 +9040,7 @@ final class MeineLogicTests: XCTestCase {
 
         let unknownEnumsJSON = Data(#"{"textureOverride":"futureVelvet","fontDesignOverride":"comicSans","homeCardLayout":"masonry99","textureIntensity":9.9,"cornerRadiusScale":0.1}"#.utf8)
         let resilientConfig = try JSONDecoder().decode(UIStudioConfig.self, from: unknownEnumsJSON)
-        XCTAssertEqual(resilientConfig.textureOverride, .none)
+        XCTAssertEqual(resilientConfig.textureOverride, MaterialTextureKind.none)
         XCTAssertEqual(resilientConfig.fontDesignOverride, .templateDefault)
         XCTAssertEqual(resilientConfig.homeCardLayout, .grid)
         XCTAssertEqual(resilientConfig.textureIntensity, 1.6, accuracy: 0.001)
@@ -9051,7 +9051,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(recipeConfig.textureOverride, .paperTooth)
         XCTAssertGreaterThan(recipeConfig.textureIntensity, 1.2)
         recipeConfig.applyRecipe(.minimalFlat)
-        XCTAssertEqual(recipeConfig.textureOverride, .none)
+        XCTAssertEqual(recipeConfig.textureOverride, MaterialTextureKind.none)
         XCTAssertEqual(recipeConfig.elevationIntensity, 0.0, accuracy: 0.001)
 
         let bentoDecoded = try JSONDecoder().decode(MergedHomeTemplate.self, from: Data(#""bento""#.utf8))
