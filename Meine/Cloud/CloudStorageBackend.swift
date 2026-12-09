@@ -432,8 +432,8 @@ actor CloudStorageRouter {
 
     // MARK: - Resolve Playable Stream URL
 
-    func resolveStream(item: CloudStorageItem, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> CloudStorageStreamTicket {
-        try await resolveStream(remotePath: item.path, extraID: item.extraID, suggestedName: item.name, profile: profile, secret: secret)
+    func resolveStream(item: CloudStorageItem, profile: LinkedStorageProfile, secret: LinkedStorageSecret?, forceRefresh: Bool = false) async throws -> CloudStorageStreamTicket {
+        try await resolveStream(remotePath: item.path, extraID: item.extraID, suggestedName: item.name, profile: profile, secret: secret, forceRefresh: forceRefresh)
     }
 
     func resolveStream(
@@ -441,7 +441,8 @@ actor CloudStorageRouter {
         extraID: String? = nil,
         suggestedName: String? = nil,
         profile: LinkedStorageProfile,
-        secret: LinkedStorageSecret?
+        secret: LinkedStorageSecret?,
+        forceRefresh: Bool = false
     ) async throws -> CloudStorageStreamTicket {
         switch profile.kind {
         case .localDocuments:
@@ -469,13 +470,13 @@ actor CloudStorageRouter {
 
         case .pikpak:
             let fid = (extraID?.isEmpty == false ? extraID : nil) ?? remotePath
-            let resolved = try await PikPakEngine.shared.resolvePlayableStream(fileID: fid)
+            let resolved = try await PikPakEngine.shared.resolvePlayableStream(fileID: fid, forceRefresh: forceRefresh)
             return CloudStorageStreamTicket(url: resolved.url, headers: resolved.headers, suggestedFilename: suggestedName ?? resolved.item?.name, expiresAt: Date().addingTimeInterval(45 * 60))
 
         case .googleDrive:
             let fid = (extraID?.isEmpty == false ? extraID : nil) ?? remotePath
-            let token = try await validOAuthAccessToken(profile: profile, secret: secret)
-            guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(fid)?alt=media&supportsAllDrives=true") else {
+            let token = try await validOAuthAccessToken(profile: profile, secret: secret, forceRefresh: forceRefresh)
+            guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(fid)?alt=media&supportsAllDrives=true&acknowledgeAbuse=true") else {
                 throw LinkedStorageExporter.ExportError.invalidEndpoint(fid)
             }
             let headers = ["Authorization": "Bearer \(token)"]

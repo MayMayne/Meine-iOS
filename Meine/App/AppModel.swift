@@ -5929,6 +5929,7 @@ final class AppModel {
             if let go = blob.glassOpacity { theme.glassOpacity = min(max(go, 0.0), 1.0) }
             if let gf = blob.glassFrost { theme.glassFrost = gf }
             theme.glassTintHex = blob.glassTintHex
+            if let studio = blob.uiStudio { theme.uiStudio = studio }
             if let markers = blob.seriesSkipMarkers { seriesSkipMarkers = markers }
             if let cam = blob.cinemaAudioMode { cinemaAudioMode = cam }
             if let cvb = blob.cinemaVolumeBoost { cinemaVolumeBoost = min(max(cvb, 1.0), 2.0) }
@@ -6491,7 +6492,8 @@ final class AppModel {
             favoriteLiveChannelIDs: Array(favoriteLiveChannelIDs),
             offlineTTSVoiceID: offlineTTSVoiceID,
             activeUpstreamIDsBySource: activeUpstreamIDsBySource,
-            savedMihonRepos: savedMihonRepos
+            savedMihonRepos: savedMihonRepos,
+            uiStudio: theme.uiStudio
         )
 
         let dir = supportDir()
@@ -6594,7 +6596,16 @@ final class AppModel {
             cloudSecrets: exportedCloudSecrets,
             linkedStorageProfiles: linkedStorageProfiles.isEmpty ? nil : linkedStorageProfiles,
             linkedStorageSecrets: exportedStorageSecrets,
-            activeLinkedStorageID: activeLinkedStorageID
+            activeLinkedStorageID: activeLinkedStorageID,
+            themeSnapshot: ThemeBackupSnapshot(
+                uiTemplateRaw: theme.uiTemplate.rawValue,
+                metallicFinishRaw: theme.metallicFinish.rawValue,
+                homeBackdropModeRaw: theme.homeBackdropMode.rawValue,
+                glassOpacity: theme.clampedGlassOpacity,
+                glassFrostRaw: theme.glassFrost.rawValue,
+                glassTintHex: theme.glassTintHex,
+                uiStudio: theme.uiStudio
+            )
         )
         return try BackupCodec.export(payload: payload, pin: pin)
     }
@@ -6672,6 +6683,15 @@ final class AppModel {
         CloudDriveResolver.syncLinkedProfiles(linkedStorageProfiles)
         if let rules = payload.phoneticRules { phoneticRules = rules }
         theme.background = HSBColor(baseHex: payload.themeHex, saturation: payload.saturation, brightness: payload.brightness)
+        if let snap = payload.themeSnapshot {
+            if let tpl = AppUIStyleTemplate(rawValue: snap.uiTemplateRaw) { theme.uiTemplate = tpl }
+            if let metal = MetallicFinish(rawValue: snap.metallicFinishRaw) { theme.metallicFinish = metal }
+            if let hb = HomeBackdropMode(rawValue: snap.homeBackdropModeRaw) { theme.homeBackdropMode = hb }
+            theme.glassOpacity = min(max(snap.glassOpacity, 0.0), 1.0)
+            if let gf = GlassFrostLevel(rawValue: snap.glassFrostRaw) { theme.glassFrost = gf }
+            theme.glassTintHex = snap.glassTintHex
+            theme.uiStudio = snap.uiStudio
+        }
         if payload.includeSecrets {
             if !payload.apiKeyNote.isEmpty {
                 aiConfig.apiKey = payload.apiKeyNote
@@ -6865,6 +6885,7 @@ struct LibraryBlob: Codable, Sendable {
     var offlineTTSVoiceID: String?
     var activeUpstreamIDsBySource: [String: [String]]?
     var savedMihonRepos: [SavedMihonRepo]?
+    var uiStudio: UIStudioConfig?
 }
 
 struct SavedMihonRepo: Codable, Identifiable, Hashable, Sendable {

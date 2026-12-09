@@ -142,162 +142,12 @@ struct SettingsRootView: View {
 }
 
 private struct AppearanceMaterialSettingsView: View {
-    @Environment(AppModel.self) private var app
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
-        @Bindable var theme = app.theme
-        List {
-            Section("Xem trước chất liệu trực tiếp") {
-                ZStack {
-                    let previewScene = ZStack {
-                        app.theme.cardShape()
-                            .fill(
-                                LinearGradient(
-                                    colors: theme.isDarkCanvas
-                                        ? [Color(hex: "#0A1428"), Color(hex: "#161130"), Color(hex: "#081C24")]
-                                        : [Color(hex: "#7DD3FC"), Color(hex: "#FDE68A"), Color(hex: "#C4B5FD")],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Circle()
-                            .fill(Color(hex: "#38BDF8").opacity(0.68))
-                            .frame(width: 78, height: 78)
-                            .offset(x: -95, y: -16)
-                        Circle()
-                            .fill(Color(hex: "#F472B6").opacity(0.60))
-                            .frame(width: 70, height: 70)
-                            .offset(x: 96, y: 18)
-                    }
-                    .frame(height: 104)
-                    .clipShape(app.theme.cardShape())
-
-                    previewScene
-
-                    let lensRadius = app.theme.controlCornerRadius
-                    let previewCardContent = HStack(spacing: 12) {
-                        app.theme.controlShape()
-                            .fill(app.theme.filledAccentColor)
-                            .frame(width: 40, height: 40)
-                            .overlay(
-                                Image(systemName: theme.uiTemplate.symbol)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(app.theme.filledAccentInkColor)
-                            )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(theme.uiTemplate.title)
-                                .font(.system(.subheadline, design: theme.displayFontDesign).weight(.bold))
-                                .foregroundStyle(theme.inkColor)
-                            Text("\(theme.uiTemplate.tagline) · \(theme.glassFrost.title)")
-                                .font(.caption2)
-                                .foregroundStyle(theme.secondaryInkColor)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-
-                    if theme.uiTemplate == .liquidGlass {
-                        previewCardContent
-                            .background {
-                                previewScene
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .meineLiquidGlassLens(
-                                        cornerRadius: lensRadius,
-                                        bendStrength: Float(12.5 * (1.0 - theme.clampedGlassOpacity * 0.35)),
-                                        chromaSplit: theme.glassFrost == .clear ? 0.24 : 0.16,
-                                        isDark: theme.isDarkCanvas
-                                    )
-                                    .overlay(
-                                        theme.resolvedGlassTintColor(isDark: theme.isDarkCanvas)
-                                            .opacity(min(0.24, theme.clampedGlassOpacity * 0.22))
-                                    )
-                                    .clipShape(app.theme.cardShape(cornerRadiusOverride: lensRadius))
-                            }
-                            .shadow(color: Color.black.opacity(theme.isDarkCanvas ? 0.30 : 0.10), radius: 12, y: 5)
-                            .padding(.horizontal, 14)
-                    } else {
-                        previewCardContent
-                            .meineSurface(.card, cornerRadius: lensRadius, border: app.theme.hairlineBorderColor)
-                            .padding(.horizontal, 14)
-                    }
-                }
-                .listRowInsets(EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10))
-                .listRowBackground(Color.clear)
-            }
-
-            Section("Phong cách chất liệu") {
-                ForEach(AppUIStyleTemplate.allCases) { tpl in
-                    let isSelected = theme.uiTemplate == tpl
-                    Button {
-                        HapticTap.forTemplate(tpl)
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                            app.theme.applyUITemplate(tpl)
-                        }
-                        app.persistSoon()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: tpl.symbol)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isSelected ? app.theme.filledAccentColor : .secondary)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(tpl.title)
-                                    .font(.body.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(app.theme.inkColor)
-                                Text(tpl.tagline)
-                                    .font(.caption)
-                                    .foregroundStyle(app.theme.secondaryInkColor)
-                            }
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                            }
-                        }
-                    }
-                }
-            }
-            .meineGlassListRow()
-
-            Section("Bề mặt kính (Liquid Glass)") {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Độ đục kính")
-                        Spacer()
-                        Text("\(Int((theme.clampedGlassOpacity * 100).rounded()))%")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(
-                        value: $theme.glassOpacity,
-                        in: 0.0...1.0,
-                        onEditingChanged: { editing in
-                            if !editing { app.persistSoon() }
-                        }
-                    )
-                    .tint(app.theme.filledAccentColor)
-                }
-
-                Picker("Độ nhám kính", selection: $theme.glassFrost) {
-                    ForEach(GlassFrostLevel.allCases) { level in
-                        Text(level.title).tag(level)
-                    }
-                }
-                .onChange(of: theme.glassFrost) { _, _ in app.persistSoon() }
-
-                Picker("Chất liệu nền ánh kim", selection: $theme.metallicFinish) {
-                    ForEach(MetallicFinish.allCases) { fin in
-                        Text(fin.title).tag(fin)
-                    }
-                }
-                .onChange(of: theme.metallicFinish) { _, _ in app.persistSoon() }
-            }
-            .meineGlassListRow()
+        ScrollView {
+            MeineAppearanceStudioView(showTitleHeader: false)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
         }
-        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
@@ -446,13 +296,15 @@ struct SourceManagerView: View {
                                 } label: {
                                     if isUpdating {
                                         ProgressView().controlSize(.small)
-                                            .frame(width: 34, height: 34)
+                                            .frame(width: 44, height: 44)
                                     } else {
                                         Image(systemName: "arrow.clockwise")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(app.theme.filledAccentColor)
-                                            .frame(width: 34, height: 34)
+                                            .frame(width: 36, height: 36)
                                             .background(app.theme.filledAccentColor.opacity(0.12), in: Circle())
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
                                     }
                                 }
                                 .buttonStyle(.borderless)
@@ -490,17 +342,23 @@ struct SourceManagerView: View {
                                     Task { _ = await app.rescanLocalSource(SourceID(rawValue: sid)) }
                                 } label: {
                                     Image(systemName: "arrow.clockwise")
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .foregroundStyle(app.theme.filledAccentColor)
+                                .accessibilityLabel("Quét lại \(bm.name)")
                             }
                             Button(role: .destructive) {
                                 app.deleteLocalBookmark(bm.id)
                             } label: {
                                 Image(systemName: "trash")
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.red)
+                            .accessibilityLabel("Gỡ \(bm.name)")
                         }
                     }
                 }
@@ -1269,9 +1127,11 @@ struct SourceDetailManagementView: View {
                                     Text("Đổi link")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(app.theme.filledAccentColor)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: app.theme.pillShape())
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -1284,6 +1144,8 @@ struct SourceDetailManagementView: View {
                                 Image(systemName: "trash")
                                     .font(.subheadline)
                                     .foregroundStyle(.red)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Xoá \(up.displayTitle)")

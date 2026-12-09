@@ -85,8 +85,13 @@ final class CinemaSessionManager {
     var miniCorner: MiniPlayerCorner = .bottomTrailing
     /// Fast-start transcoded Google Drive progressive streams (`*.c.drive.google.com/videoplayback`) cached per item so MiniPlayer & quality menu persist seamlessly.
     var driveFastPlaybackByItemID: [String: DrivePlaybackResult] = [:]
-    /// Per-item user Drive quality override: `nil` = Smart Auto, `-1` = Raw Original file, `> 0` = explicit Drive `itag` (37/22/59/18).
+    /// Per-item user Drive quality override: `nil` = Smart Auto, `-1` = Raw Original file, `> 0` = explicit Drive `itag` (37/22/59/18/999).
     var selectedDriveQualityTagByItemID: [String: Int] = [:]
+    /// Series-scoped Drive quality preference (e.g. if user picks Raw MKV once on Episode 1 for softsubs, Episodes 2-24 inherit `-1` automatically!).
+    var selectedDriveQualityTagBySeriesKey: [String: Int] = [:]
+    /// Tracks series keys that already received the one-time Drive Fast Stream MKV softsub hint.
+    @ObservationIgnored var shownDriveMKVHintSeriesKeys: Set<String> = []
+    @ObservationIgnored private var vlcWasPlayingBeforeBackground: Bool = false
 
     @ObservationIgnored var pendingSeekTarget: Double? = nil
     @ObservationIgnored var pendingSeekDeadline: Date? = nil
@@ -127,7 +132,7 @@ final class CinemaSessionManager {
         let sameItem = (activeItem?.id == item.id && activeSourceID == sourceID)
         let isHealthyActive: Bool = {
             if host.usingVLC {
-                return !host.vlcErrorOccurred && host.vlcPlayer.media != nil
+                return !host.vlcErrorOccurred && host.hasVLCMediaLoaded
             }
             if let cur = host.player.currentItem {
                 return cur.status != .failed && cur.error == nil
@@ -297,13 +302,52 @@ final class CinemaSessionManager {
         #if canImport(VLCKitSPM)
         guard host.usingVLC else { return }
         if phase == .background {
-            // Detach VLC drawable before iOS suspends GPU command queues in background
-            host.vlcPlayer.drawable = nil
+            vlcWasPlayingBeforeBackground = host.isPlaying
+            // Detach VLC drawable cleanly (resets `vlcDrawableAttached = false`) before iOS suspends GPU queues
+            host.detachVLCDrawable()
             if host.isPlaying && !isPiPActive {
                 host.pause()
             }
         } else if phase == .active, activeItem != nil {
             host.attachVLCDrawable(vlcDrawableView)
+            // If iOS suspended LocalMediaHeaderProxy's NWListener while in background, rebind VLC's 127.0.0.1 relay cleanly
+            if let vlcURL = host.vlcPlayer.media?.url,
+               (vlcURL.host == "127.0.0.1" || vlcURL.host == "localhost"),
+               vlcURL.path.hasPrefix("/relay"),
+               let oldPort = vlcURL.port,
+               oldPort != Int(LocalMediaHeaderProxy.shared.currentListeningPort()),
+               let upstream = LocalMediaHeaderProxy.decodeUpstreamURL(from: vlcURL) {
+                let expectedItemID = activeItem?.id
+                let wasLive = host.isLoadedURLLive
+                let resumeSec = max(host.currentSeconds(), clock.seconds)
+                let shouldResumePlay = vlcWasPlayingBeforeBackground
+                let titleHint = activeItem?.title
+                let badgeHint = activeItem?.badge
+                let isDrive = host.isLoadedURLDriveStream
+                let useCB = vlcURL.query?.contains("cb=1") ?? false
+                Task { @MainActor [weak self] in
+                    guard let self, self.host.usingVLC, self.activeItem?.id == expectedItemID else { return }
+                    let rebound = await LocalMediaHeaderProxy.shared.relayedURL(
+                        for: upstream,
+                        filenameHint: titleHint,
+                        badgeHint: badgeHint,
+                        useChunkBuffer: useCB
+                    )
+                    guard self.host.usingVLC, self.activeItem?.id == expectedItemID else { return }
+                    self.host.load(
+                        url: rebound,
+                        preferVLC: true,
+                        isLive: wasLive,
+                        badge: badgeHint,
+                        isDriveStream: isDrive,
+                        startTime: (!wasLive && resumeSec > 0.5) ? resumeSec : nil
+                    )
+                    self.host.attachVLCDrawable(self.vlcDrawableView)
+                    if shouldResumePlay {
+                        self.host.play()
+                    }
+                }
+            }
         }
         #endif
     }
@@ -451,13 +495,20 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PersistentVideoHostUIView, context: Context) {
+        let vlcDrawableDetached: Bool = {
+            #if canImport(VLCKitSPM)
+            return useVLC && ((session.vlcDrawableView.superview !== uiView) || ((session.host.vlcPlayer.drawable as? UIView) !== session.vlcDrawableView))
+            #else
+            return false
+            #endif
+        }()
         let surfaceChanged = (uiView.session !== session)
             || (uiView.useVLC != useVLC)
             || (uiView.aspectMode != aspectMode)
             || (abs(uiView.videoSize.width - videoSize.width) > 0.5)
             || (abs(uiView.videoSize.height - videoSize.height) > 0.5)
             || (!useVLC && session.playerLayer.superlayer !== uiView.layer)
-            || (useVLC && session.vlcDrawableView.superview !== uiView)
+            || vlcDrawableDetached
         guard surfaceChanged else { return }
         uiView.session = session
         uiView.useVLC = useVLC

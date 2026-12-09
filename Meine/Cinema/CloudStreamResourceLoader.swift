@@ -278,10 +278,18 @@ enum CloudMediaTypeSniffer {
     static func isDriveTranscodedVideoPlaybackURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased()
         let path = url.path.lowercased()
-        if host.hasSuffix(".c.drive.google.com") || host.hasSuffix(".googlevideo.com") {
+        if host.hasSuffix(".c.drive.google.com")
+            || host.hasSuffix(".googlevideo.com")
+            || host.contains("workspacevideo") {
             return true
         }
-        if (host.contains("google.com") || host.contains("googleusercontent.com")) && path.contains("/videoplayback") {
+        let isRawDrivePath = path.hasPrefix("/file/d/")
+            || path == "/uc"
+            || path == "/download"
+            || path.hasPrefix("/drive/v3/files/")
+        if !isRawDrivePath
+            && (host.contains("google.com") || host.contains("googleusercontent.com"))
+            && (path.contains("/videoplayback") || path.contains("/hls") || path.hasSuffix(".m3u8")) {
             return true
         }
         return false
@@ -3455,9 +3463,52 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         if let end = reader.endOffset, reader.startOffset == 0, (end - reader.startOffset) <= 16 {
             return true
         }
+
+        // Open-ended (`endOffset == nil`) reader handling (VLCKit 4 libvlc HTTP ALWAYS sends `Range: bytes=<offset>-`):
+        // 1) Genuine user seek (even to the last 6 MB outro!) ALWAYS owns `.primary`!
+        // 2) Any open-ended reader that has already consumed >= 2 MB is proven sequential playback -> auto-promote to `.primary`!
+        // 3) Otherwise, tail `Cues`/`Attachments`/`moov` probes near EOF or startup forward jumps route to bounded `.metadata`
+        //    so VLC never cancels & restarts `primaryFetch` 5-8 times during MKV open!
+        if reader.endOffset == nil {
+            if let seekAt = state.lastSeekInitiatedAt, Date().timeIntervalSince(seekAt) < 2.5 {
+                return false
+            }
+            if (reader.cursor - reader.startOffset) >= 2 * 1_048_576 {
+                return false
+            }
+            if let pinned = state.pinnedTailIndexRange,
+               reader.startOffset >= pinned.lowerBound && reader.startOffset < pinned.upperBound {
+                let isPlaybackNearEOF = state.contentLength.map { totalLen in
+                    state.lastActiveReaderCursor >= max(Int64(0), totalLen - 12 * 1_048_576)
+                } ?? false
+                if !isPlaybackNearEOF {
+                    return true
+                }
+            }
+            if let totalLen = state.contentLength {
+                let tailWindow: Int64 = (state.profile == .audio) ? 524_288 : min(6 * 1_048_576, max(524_288, totalLen / 8))
+                let isPlaybackNearEOF = state.lastActiveReaderCursor >= max(Int64(0), totalLen - tailWindow - 6 * 1_048_576)
+                if totalLen > tailWindow * 2, reader.startOffset >= totalLen - tailWindow, !isPlaybackNearEOF {
+                    return true
+                }
+            }
+            if let primary = state.primaryFetch,
+               primary.startByte == 0,
+               state.lastActiveReaderCursor < 2 * 1_048_576,
+               reader.startOffset > primary.writtenEnd + 2 * 1_048_576 {
+                return true
+            }
+            return false
+        }
+
         guard let end = reader.endOffset else { return false }
         let span = end - reader.startOffset
         guard span > 0 && span <= 4 * 1_048_576 else { return false }
+
+        // Check genuine user-seek grace FIRST so outro seeks own `.primary` cleanly
+        if let seekAt = state.lastSeekInitiatedAt, Date().timeIntervalSince(seekAt) < 2.5 {
+            return false
+        }
 
         // Tail index detection (`moov` / ID3v1 / MKV `Cues`): ONLY treat as metadata when playback is NOT already near EOF!
         if let totalLen = state.contentLength {
@@ -3470,12 +3521,6 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             }
         }
 
-        // CRITICAL SEEK FIX: Only treat a bounded jump away from `primaryFetch` as `.metadata` when
-        // (a) we are NOT inside a 2.5s user-seek grace window, AND
-        // (b) ANOTHER active reader is genuinely reading near `primaryFetch` OR this is a tiny `<= 512 KB` probe!
-        if let seekAt = state.lastSeekInitiatedAt, Date().timeIntervalSince(seekAt) < 2.5 {
-            return false
-        }
         if let primary = state.primaryFetch, abs(reader.startOffset - primary.writtenEnd) > 2 * 1_048_576 {
             let primaryUpper = Self.saturatingAdd(primary.isContinuousStream ? primary.writtenEnd : primary.expectedEndByte, Self.continuousForwardWindow)
             let anotherReaderAnchorsPrimary = state.readers.values.contains { other in
@@ -3566,10 +3611,26 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             maybeScheduleContainerIndexPrefetchLocked(state: state, headBytes: head, tasksToResume: &tasksToResume)
         }
 
-        // A) Metadata / Tail `moov` / 2-byte probe -> route to dedicated Metadata Lane (never cancels or thrashes Lane 0!)
+        // A) Metadata / Tail `moov` / MKV `Cues` / 2-byte probe -> route to dedicated Metadata Lane (never cancels or thrashes Lane 0!)
         if isMetadataOrTailReader(reader, state: state) {
             let needStart = state.contiguousCoveredOrScheduledEnd(from: anchorCursor)
-            let reqEnd = reader.endOffset ?? (needStart + 262_144)
+            let reqEnd: Int64
+            let maxSpan: Int64
+            if let explicitEnd = reader.endOffset {
+                reqEnd = explicitEnd
+                maxSpan = 4 * 1_048_576
+            } else if let totalLen = state.contentLength, totalLen - needStart <= 6 * 1_048_576 {
+                // Single bounded GET straight to EOF for open-ended VLC tail reads (zero 262 KB fragmentation!)
+                reqEnd = totalLen
+                maxSpan = 6 * 1_048_576
+            } else if let pinned = state.pinnedTailIndexRange, needStart >= pinned.lowerBound && needStart < pinned.upperBound {
+                reqEnd = pinned.upperBound
+                maxSpan = 6 * 1_048_576
+            } else {
+                // Startup forward jump: fetch 2 MB chunk matching the auto-promotion boundary cleanly
+                reqEnd = needStart + 2 * 1_048_576
+                maxSpan = 2 * 1_048_576
+            }
             let clampedEnd = state.contentLength.map { min(reqEnd, $0) } ?? reqEnd
             if needStart < clampedEnd && state.metadataFetches.count < 2 {
                 let desiredSpan = max(clampedEnd - needStart, (needStart == 0 ? 65_536 : 0))
@@ -3577,7 +3638,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     state: state,
                     lane: .metadata,
                     startByte: needStart,
-                    spanBytes: min(desiredSpan, 4 * 1_048_576),
+                    spanBytes: min(desiredSpan, maxSpan),
                     retryCount: 0,
                     didRecoverDrive: false
                 ) {
@@ -4713,7 +4774,24 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 state.lastTerminalError = TerminalErrorRecord(httpStatus: effStatus, message: msg, recordedAt: Date())
                 err = NSError(domain: "app.meine.cloudstream", code: effStatus, userInfo: [NSLocalizedDescriptionKey: msg, "httpStatus": effStatus])
             } else {
-                err = error ?? NSError(domain: "app.meine.cloudstream", code: -1)
+                let transportErr = error ?? NSError(domain: "app.meine.cloudstream", code: -1)
+                let nsErr = transportErr as NSError
+                let isCancelledErr = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+                if fetch.lane != .turbo && !isCancelledErr {
+                    let hasFreshHTTPError: Bool = {
+                        guard let prev = state.lastTerminalError else { return false }
+                        let isAuthOrQuota = [401, 403, 429].contains(prev.httpStatus)
+                        return isAuthOrQuota && Date().timeIntervalSince(prev.recordedAt) < 120
+                    }()
+                    if !hasFreshHTTPError {
+                        state.lastTerminalError = TerminalErrorRecord(
+                            httpStatus: nsErr.code <= 0 ? nsErr.code : -1,
+                            message: nsErr.localizedDescription,
+                            recordedAt: Date()
+                        )
+                    }
+                }
+                err = transportErr
             }
             if fetch.lane != .turbo {
                 failBlockedReadersLocked(state: state, fetch: fetch, error: err, callbacks: &workItems)

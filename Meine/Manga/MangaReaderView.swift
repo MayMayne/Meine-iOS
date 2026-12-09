@@ -309,9 +309,11 @@ struct MangaReaderView: View {
                                 }
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .frame(minHeight: 34)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 38)
                                 .meinePlayerGlassCapsule(tone: .pill, interactive: true)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .padding(.leading, max(insets.leading, 14) + 6)
@@ -1818,8 +1820,10 @@ struct MangaReaderView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                     .padding(.horizontal, 13)
-                                    .frame(minHeight: 34)
-                                    .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
+                                    .frame(minHeight: 38)
+                                    .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: app.theme.pillShape())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -1842,11 +1846,13 @@ struct MangaReaderView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                     .padding(.horizontal, 14)
-                                    .frame(minHeight: 36)
+                                    .frame(minHeight: 38)
                                     .background(
                                         selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                        in: Capsule()
+                                        in: app.theme.pillShape()
                                     )
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -1875,10 +1881,10 @@ struct MangaReaderView: View {
                             Text(shortTitle)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(
                                     selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    in: app.theme.controlShape()
                                 )
                         }
                         .buttonStyle(.plain)

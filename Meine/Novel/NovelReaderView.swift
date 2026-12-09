@@ -14,6 +14,8 @@ struct NovelReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var chapters: [TextChapter] = []
     @State private var chapterIndex = 0
@@ -115,23 +117,38 @@ struct NovelReaderView: View {
             let bPad = max(hw.bottom, 10)
             ZStack(alignment: .top) {
                 Group {
-                    if app.theme.uiTemplate == .minimalInk && !ProcessInfo.processInfo.isLowPowerModeEnabled {
-                        let paperCol = app.theme.backgroundColor
-                        let fiberCol = app.effectiveCanvasIsDark ? Color.white.opacity(0.45) : Color(hex: "#6B5E4C")
-                        Rectangle()
-                            .fill(paperCol)
-                            .visualEffect { content, proxy in
-                                content.colorEffect(
-                                    ShaderLibrary.meinePaperGrain(
-                                        .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
-                                        .color(paperCol),
-                                        .color(fiberCol)
-                                    )
+                    let isDarkPaper = app.theme.isDarkHSBCanvas
+                    let paperCol = app.theme.backgroundColor
+                    let activeTex = app.theme.effectiveCanvasTexture
+                    let showPaperGrain = (app.theme.uiTemplate == .minimalInk && app.theme.uiStudio.textureOverride != .none)
+                        || activeTex == .paperTooth
+                        || activeTex == .risograph
+                    if showPaperGrain && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                        let grainKind: MaterialTextureKind = (activeTex == .risograph) ? .risograph : .paperTooth
+                        let highContrast = (colorSchemeContrast == .increased) || reduceTransparency
+                        let computedAlpha = app.theme.effectiveTextureAlpha(
+                            for: grainKind,
+                            isHighContrast: highContrast,
+                            isCanvas: true
+                        )
+                        let grainAlpha = computedAlpha > 0.004
+                            ? max(computedAlpha, highContrast ? 0.025 : (isDarkPaper ? 0.045 : 0.085))
+                            : 0.0
+                        if grainAlpha > 0.004 {
+                            ZStack {
+                                paperCol
+                                MaterialTextureOverlay(
+                                    kind: grainKind,
+                                    isDark: isDarkPaper,
+                                    opacity: grainAlpha
                                 )
                             }
                             .drawingGroup(opaque: true)
+                        } else {
+                            paperCol
+                        }
                     } else {
-                        app.theme.backgroundColor
+                        paperCol
                     }
                 }
                 .ignoresSafeArea()
@@ -837,8 +854,8 @@ struct NovelReaderView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(app.theme.filledAccentInkColor)
                             .padding(.horizontal, 16)
-                            .frame(minHeight: 40)
-                            .background(app.theme.filledAccentColor, in: Capsule())
+                            .frame(minHeight: 44)
+                            .background(app.theme.filledAccentColor, in: app.theme.pillShape())
                     }
                     .buttonStyle(.plain)
                 }

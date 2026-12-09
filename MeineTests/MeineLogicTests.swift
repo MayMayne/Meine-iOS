@@ -3099,8 +3099,8 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV40AppUIStyleTemplatesAndSemanticTokens() throws {
-        // 1) All 10 iconic full-app UI paradigms + safe fallback & legacy softNordic -> minimalInk decode migration
-        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 10)
+        // 1) All 13 iconic full-app UI paradigms + safe fallback & legacy softNordic -> minimalInk decode migration
+        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 13)
         let fallback = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""futureTemplate""#.utf8))
         XCTAssertEqual(fallback, .liquidGlass)
         let migrated = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""softNordic""#.utf8))
@@ -3702,12 +3702,12 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV51TenIconicUIStylesFastJSONAndZeroCopySourceDecode() throws {
-        // 1) All 10 iconic styles: 4 Light + 6 Dark with unique titles & non-empty SteppedDecoRectangle geometry
+        // 1) All 13 iconic styles: 6 Light + 7 Dark with unique titles & non-empty SteppedDecoRectangle geometry
         let lightTemplates = AppUIStyleTemplate.allCases.filter { !$0.forcesDarkCanvas }
         let darkTemplates = AppUIStyleTemplate.allCases.filter { $0.forcesDarkCanvas }
-        XCTAssertEqual(lightTemplates.count, 4)
-        XCTAssertEqual(darkTemplates.count, 6)
-        XCTAssertEqual(Set(AppUIStyleTemplate.allCases.map(\.title)).count, 10)
+        XCTAssertEqual(lightTemplates.count, 6)
+        XCTAssertEqual(darkTemplates.count, 7)
+        XCTAssertEqual(Set(AppUIStyleTemplate.allCases.map(\.title)).count, 13)
 
         let theme = ThemeStore()
         for tpl in [AppUIStyleTemplate.frutigerAero, .neoBrutal, .artDeco, .retroCRT] {
@@ -8897,14 +8897,25 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(parsedDrive.bestProgressive?.itag, 37, "Highest quality progressive transcode (1080p) must be sorted first")
         XCTAssertEqual(parsedDrive.bestHDProgressive?.qualityBadge, "1080p")
 
-        // Smart Auto Policy: MP4 prefers Fast Stream 1080p; sub-less MKV stays Raw; MKV WITH external subtitle prefers Fast Stream!
+        // Option A Smart Auto Policy (v5.26): Fast Stream 1080p is default for ALL Drive videos (MP4 & MKV);
+        // opting into `preferRawForEmbeddedSubContainers: true` preserves Raw MKV when no external subtitle is attached!
         XCTAssertEqual(
             parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mp4", badgeHint: "MP4", hasExternalSubtitles: false)?.itag,
             37
         )
+        XCTAssertEqual(
+            parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mkv", badgeHint: "MKV", hasExternalSubtitles: false)?.itag,
+            37,
+            "v5.26 Option A: Drive MKV defaults to fast-start CDN MP4/HLS so playback & AVPlayer Default work immediately"
+        )
         XCTAssertNil(
-            parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mkv", badgeHint: "MKV", hasExternalSubtitles: false),
-            "Sub-less MKV must preserve Raw original first so embedded ASS/SRT + dual audio tracks stay intact"
+            parsedDrive.preferredAutoOption(
+                filenameHint: "Episode 01.mkv",
+                badgeHint: "MKV",
+                hasExternalSubtitles: false,
+                preferRawForEmbeddedSubContainers: true
+            ),
+            "Explicit Raw MKV opt-in must bypass fast stream so embedded ASS/SRT + dual audio tracks play in VLC"
         )
         XCTAssertEqual(
             parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mkv", badgeHint: "MKV", hasExternalSubtitles: true)?.itag,
@@ -8927,6 +8938,177 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(DrivePublicResolver.isQuotaExceededHTML("<html><body>Rất tiếc, hiện tại bạn không thể xem hoặc tải tệp này xuống. Quá nhiều người dùng đã xem hoặc tải tệp này xuống gần đây.</body></html>"))
         XCTAssertFalse(DrivePublicResolver.isQuotaExceededHTML("<html><body>Normal page</body></html>"))
     }
+
+    // MARK: - Meine v5.26 Comprehensive Suite (Drive Cloud Fast Stream + Tactile UI Material Atlas & 13 Worlds)
+
+    @MainActor
+    func testV526ComprehensiveSuite() throws {
+        // 1) Track 1: Tier-2 `get_video_info` parser + `DRIVE_STREAM` cookie propagation + HLS fallback
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let expTs = Int(now.timeIntervalSince1970) + 7200
+        let url18 = "https://rr2---sn-test.c.drive.google.com/videoplayback?expire=\(expTs)&itag=18&id=abc"
+        let url37 = "https://rr2---sn-test.c.drive.google.com/videoplayback?expire=\(expTs)&itag=37&id=abc"
+        let enc18 = url18.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? url18
+        let enc37 = url37.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? url37
+        let infoBody = "status=ok&title=Anime+Ep+01.mkv&length_seconds=1420&fmt_stream_map=18|\(enc18),37|\(enc37)"
+
+        let parsedInfo = try XCTUnwrap(
+            DrivePlaybackResolver.parseGetVideoInfoBody(
+                infoBody,
+                fileID: "1TestFileID1234567890",
+                requiredCookieHeader: "DRIVE_STREAM=secret_token_xyz",
+                now: now
+            )
+        )
+        XCTAssertEqual(parsedInfo.options.count, 2)
+        XCTAssertEqual(parsedInfo.bestFastOption?.itag, 37)
+        XCTAssertEqual(parsedInfo.bestFastOption?.requiredCookieHeader, "DRIVE_STREAM=secret_token_xyz")
+        XCTAssertEqual(parsedInfo.title, "Anime Ep 01.mkv")
+
+        // Failed get_video_info status returns nil cleanly
+        XCTAssertNil(
+            DrivePlaybackResolver.parseGetVideoInfoBody(
+                "status=fail&reason=You+do+not+have+permission",
+                fileID: "1TestFileID1234567890",
+                requiredCookieHeader: nil,
+                now: now
+            )
+        )
+
+        // Google Workspace / HLS transcoded video playback URLs recognized cleanly,
+        // while raw Drive file URLs whose file ID happens to contain "hls" MUST NEVER false-match!
+        let wsURL = try XCTUnwrap(URL(string: "https://workspacevideo-pa.googleapis.com/v1/drive/media/abc/master.m3u8"))
+        XCTAssertTrue(CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(wsURL))
+        let rawDriveWithHLSInID = try XCTUnwrap(URL(string: "https://drive.google.com/file/d/1abchlsXYZ987654321/view"))
+        XCTAssertFalse(CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(rawDriveWithHLSInID))
+        XCTAssertEqual(DrivePublicResolver.extractFileID(from: rawDriveWithHLSInID), "1abchlsXYZ987654321")
+
+        // 2) Track 1: SAPISIDHASH header generation from authenticated Google cookie jar
+        let authSession = GoogleDriveAuthSession.shared
+        authSession.signOut()
+        defer { authSession.signOut() }
+        XCTAssertNil(authSession.sapisidAuthorizationHeader())
+
+        let futureExp = Date().addingTimeInterval(3600)
+        func makeGoogleCookie(_ name: String, value: String) -> HTTPCookie {
+            HTTPCookie(properties: [
+                .name: name,
+                .value: value,
+                .domain: ".google.com",
+                .path: "/",
+                .secure: "TRUE",
+                .expires: futureExp
+            ])!
+        }
+        XCTAssertTrue(authSession.syncFromWebViewCookies([
+            makeGoogleCookie("SID", value: "sid_test_123"),
+            makeGoogleCookie("SAPISID", value: "sapisid_test_456")
+        ]))
+        let sapisidAuth = try XCTUnwrap(authSession.sapisidAuthorizationHeader(origin: "https://drive.google.com"))
+        XCTAssertTrue(sapisidAuth.hasPrefix("SAPISIDHASH "))
+        let parts = sapisidAuth.replacingOccurrences(of: "SAPISIDHASH ", with: "").split(separator: "_")
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[1].count, 40, "SAPISIDHASH digest must be 40-char lowercase SHA-1 hex")
+
+        // 3) Track 2: All 13 tactile UI worlds (6 Light + 7 Dark) & signature textures
+        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 13)
+        XCTAssertEqual(AppUIStyleTemplate.allCases.filter { !$0.forcesDarkCanvas }.count, 6)
+        XCTAssertEqual(AppUIStyleTemplate.allCases.filter { $0.forcesDarkCanvas }.count, 7)
+        XCTAssertEqual(Set(AppUIStyleTemplate.allCases.map(\.title)).count, 13)
+        XCTAssertEqual(AppUIStyleTemplate.minimalInk.signatureTexture, .paperTooth)
+        XCTAssertEqual(AppUIStyleTemplate.claymorphism.signatureTexture, .matteClay)
+        XCTAssertEqual(AppUIStyleTemplate.soft3DRealism.signatureTexture, .matteClay)
+        XCTAssertEqual(AppUIStyleTemplate.darkElevation.signatureTexture, .matteCarbon)
+
+        // 4) Track 2: Procedural MaterialTextureAtlas generates valid seamless premultiplied tiles for all 8 textures
+        XCTAssertNil(MaterialTextureAtlas.shared.tile(for: .none, isDark: false))
+        XCTAssertNil(MaterialTextureAtlas.shared.tile(for: .none, isDark: true))
+        for kind in MaterialTextureKind.allCases where kind != .none {
+            let lightTile = try XCTUnwrap(MaterialTextureAtlas.shared.tile(for: kind, isDark: false), "Missing light tile for \(kind.rawValue)")
+            let darkTile = try XCTUnwrap(MaterialTextureAtlas.shared.tile(for: kind, isDark: true), "Missing dark tile for \(kind.rawValue)")
+            XCTAssertGreaterThan(lightTile.size.width, 0)
+            XCTAssertGreaterThan(darkTile.size.width, 0)
+            let lightAlpha = lightTile.cgImage?.alphaInfo
+            let darkAlpha = darkTile.cgImage?.alphaInfo
+            XCTAssertTrue(lightAlpha == .premultipliedLast || lightAlpha == .premultipliedFirst, "Expected premultiplied alpha, got \(String(describing: lightAlpha))")
+            XCTAssertTrue(darkAlpha == .premultipliedLast || darkAlpha == .premultipliedFirst, "Expected premultiplied alpha, got \(String(describing: darkAlpha))")
+        }
+
+        // 5) Track 2: UIStudioConfig backward-compatible decoding, unknown enum resilience, recipes & Bento template
+        let emptyConfig = try JSONDecoder().decode(UIStudioConfig.self, from: Data("{}".utf8))
+        XCTAssertEqual(emptyConfig, UIStudioConfig.standard)
+
+        let unknownEnumsJSON = Data(#"{"textureOverride":"futureVelvet","fontDesignOverride":"comicSans","homeCardLayout":"masonry99","textureIntensity":9.9,"cornerRadiusScale":0.1}"#.utf8)
+        let resilientConfig = try JSONDecoder().decode(UIStudioConfig.self, from: unknownEnumsJSON)
+        XCTAssertEqual(resilientConfig.textureOverride, .none)
+        XCTAssertEqual(resilientConfig.fontDesignOverride, .templateDefault)
+        XCTAssertEqual(resilientConfig.homeCardLayout, .grid)
+        XCTAssertEqual(resilientConfig.textureIntensity, 1.6, accuracy: 0.001)
+        XCTAssertEqual(resilientConfig.cornerRadiusScale, 0.5, accuracy: 0.001)
+
+        var recipeConfig = UIStudioConfig.standard
+        recipeConfig.applyRecipe(.tactilePaper)
+        XCTAssertEqual(recipeConfig.textureOverride, .paperTooth)
+        XCTAssertGreaterThan(recipeConfig.textureIntensity, 1.2)
+        recipeConfig.applyRecipe(.minimalFlat)
+        XCTAssertEqual(recipeConfig.textureOverride, .none)
+        XCTAssertEqual(recipeConfig.elevationIntensity, 0.0, accuracy: 0.001)
+
+        let bentoDecoded = try JSONDecoder().decode(MergedHomeTemplate.self, from: Data(#""bento""#.utf8))
+        XCTAssertEqual(bentoDecoded, .bento)
+        let mergedFallback = try JSONDecoder().decode(MergedHomeTemplate.self, from: Data(#""unknownTemplate""#.utf8))
+        XCTAssertEqual(mergedFallback, .shelf)
+
+        // 6) Track 2: Dynamic WCAG contrast ink on custom accents + ThemeBackupSnapshot round-trip via BackupCodec
+        let theme = ThemeStore()
+        theme.applyUITemplate(.claymorphism)
+        XCTAssertEqual(theme.uiTemplate, .claymorphism)
+        XCTAssertFalse(theme.isDarkCanvas)
+
+        theme.uiStudio.customAccentHex = "#FFE500"
+        let yellowInkHex = Color.contrastingInk(forHex: "#FFE500")
+        let indigoInkHex = Color.contrastingInk(forHex: "#1E1B4B")
+        XCTAssertNotEqual(
+            UIColor(yellowInkHex).resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)),
+            UIColor(indigoInkHex).resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)),
+            "Bright yellow and deep indigo custom accents MUST compute opposite WCAG contrasting inks"
+        )
+
+        let snapshot = ThemeBackupSnapshot(
+            uiTemplateRaw: AppUIStyleTemplate.darkElevation.rawValue,
+            metallicFinishRaw: MetallicFinish.none.rawValue,
+            homeBackdropModeRaw: HomeBackdropMode.solidHSB.rawValue,
+            glassOpacity: 0.35,
+            glassFrostRaw: GlassFrostLevel.regular.rawValue,
+            glassTintHex: nil,
+            uiStudio: UIStudioConfig(
+                textureOverride: .paperTooth,
+                textureIntensity: 1.25,
+                cornerRadiusScale: 1.1,
+                elevationIntensity: 1.2,
+                borderStrength: 1.15,
+                customAccentHex: "#3B82F6",
+                fontDesignOverride: .rounded,
+                homeCardLayout: .bento
+            )
+        )
+        let backupPayload = MeineBackupPayload(
+            schema: BackupCodec.schema,
+            sources: [],
+            progress: [],
+            contexts: [],
+            themeHex: "#12151C",
+            saturation: 0.25,
+            brightness: 0.12,
+            includeSecrets: false,
+            apiKeyNote: "",
+            themeSnapshot: snapshot
+        )
+        let exportedBackup = try BackupCodec.export(payload: backupPayload, pin: "246810")
+        let restoredBackup = try BackupCodec.restore(data: exportedBackup, pin: "246810")
+        XCTAssertEqual(restoredBackup.themeSnapshot, snapshot)
+    }
 }
+
 
 

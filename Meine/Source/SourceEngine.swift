@@ -336,9 +336,37 @@ final class GoogleDriveAuthSession: @unchecked Sendable {
         if signedIn {
             Task {
                 await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                await DrivePlaybackResolver.shared.invalidateAll()
             }
         }
         return signedIn
+    }
+
+    /// Generates `SAPISIDHASH <epoch>_<sha1>` header for signed-in Google API requests (`workspacevideo` etc.).
+    /// NOTE: `origin` MUST NOT include a trailing slash (e.g. `https://drive.google.com`).
+    func sapisidAuthorizationHeader(origin: String = "https://drive.google.com") -> String? {
+        let now = Date()
+        let cookies = cookieStorage.cookies ?? []
+        var sapisidValue: String? = nil
+        for c in cookies {
+            let d = c.domain.lowercased()
+            guard d == ".google.com" || d == "google.com" || d.hasSuffix(".google.com") else { continue }
+            if let exp = c.expiresDate, exp <= now { continue }
+            guard !c.value.isEmpty else { continue }
+            if c.name == "SAPISID" {
+                sapisidValue = c.value
+                break
+            } else if c.name == "__Secure-3PAPISID" && sapisidValue == nil {
+                sapisidValue = c.value
+            }
+        }
+        guard let sapisid = sapisidValue else { return nil }
+        let ts = Int(now.timeIntervalSince1970)
+        let cleanOrigin = origin.hasSuffix("/") ? String(origin.dropLast()) : origin
+        let payload = "\(ts) \(sapisid) \(cleanOrigin)"
+        let digest = Insecure.SHA1.hash(data: Data(payload.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "SAPISIDHASH \(ts)_\(hex)"
     }
 
     /// Debounced Keychain persistence for rotated cookies (`__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `DRIVE_STREAM`, etc.)
@@ -369,6 +397,7 @@ final class GoogleDriveAuthSession: @unchecked Sendable {
         clearAnonymousQuotaHits()
         Task {
             await DrivePublicResolver.invalidateAllCachedDirectURLs()
+            await DrivePlaybackResolver.shared.invalidateAll()
         }
     }
 
@@ -4287,6 +4316,8 @@ struct DrivePlaybackOption: Identifiable, Hashable, Sendable {
     var contentLength: Int64
     var mimeType: String
     var isHLS: Bool = false
+    /// Optional `DRIVE_STREAM=<val>` cookie required ONLY for Tier-2 signed-in `get_video_info` URLs (`workspacevideo` URLs are always cookie-free!).
+    var requiredCookieHeader: String? = nil
 
     var qualityBadge: String {
         if isHLS { return "HLS Tự động" }
@@ -4317,22 +4348,38 @@ struct DrivePlaybackResult: Sendable, Equatable {
         options.first(where: { !$0.isHLS && $0.height >= 700 })
     }
 
-    /// Smart Auto Policy:
-    /// - Prefer Fast Stream (`>= 720p`) automatically for MP4/MOV/M4V OR when external subtitles are already attached.
-    /// - Preserve Raw MKV/WebM first when NO external subtitle exists so embedded ASS/SRT + multi-audio tracks work out of the box
-    ///   (while keeping Fast Stream 1 tap away in the quality menu AND using it automatically if Raw hits 24h quota!).
-    func preferredAutoOption(filenameHint: String?, badgeHint: String?, hasExternalSubtitles: Bool) -> DrivePlaybackOption? {
-        guard let hd = bestHDProgressive else { return nil }
-        let lowerName = (filenameHint ?? title ?? "").lowercased()
-        let lowerBadge = (badgeHint ?? "").lowercased()
-        let isEmbeddedSubContainer = lowerName.hasSuffix(".mkv")
-            || lowerName.hasSuffix(".webm")
-            || lowerBadge.contains("mkv")
-            || lowerBadge.contains("webm")
-        if isEmbeddedSubContainer && !hasExternalSubtitles {
-            return nil
+    var hlsOption: DrivePlaybackOption? {
+        options.first(where: { $0.isHLS })
+    }
+
+    /// Best native AVPlayer-playable fast stream (prefers highest progressive MP4, falls back to HLS).
+    var bestFastOption: DrivePlaybackOption? {
+        bestProgressive ?? hlsOption
+    }
+
+    /// Consensus Option A Smart Auto Policy:
+    /// - Prefer Google Drive's fast-start CDN MP4/HLS (`AVPlayer` hardware decode, zero 24h `/download` quota walls, <0.8s start,
+    ///   PiP & AirPlay support) for ALL Google Drive videos (both MP4 and MKV!), unless the user explicitly selected `Bản gốc (Raw · VLC)`
+    ///   (either on this episode or persisted for this series!).
+    func preferredAutoOption(
+        filenameHint: String?,
+        badgeHint: String?,
+        hasExternalSubtitles: Bool,
+        preferRawForEmbeddedSubContainers: Bool = false
+    ) -> DrivePlaybackOption? {
+        guard let fast = bestFastOption else { return nil }
+        if preferRawForEmbeddedSubContainers && !hasExternalSubtitles {
+            let lowerName = (filenameHint ?? title ?? "").lowercased()
+            let lowerBadge = (badgeHint ?? "").lowercased()
+            let isEmbeddedSubContainer = lowerName.hasSuffix(".mkv")
+                || lowerName.hasSuffix(".webm")
+                || lowerBadge.contains("mkv")
+                || lowerBadge.contains("webm")
+            if isEmbeddedSubContainer {
+                return nil
+            }
         }
-        return hd
+        return fast
     }
 }
 
@@ -4340,6 +4387,7 @@ actor DrivePlaybackResolver {
     static let shared = DrivePlaybackResolver()
 
     private static let defaultPublicWebKey = "AIzaSyDVQw45DwoYh632gvsP5vPDqEKvb-Ywnb8"
+    private static let fullSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     private let session: URLSession
     private var activeWebKey: String = DrivePlaybackResolver.defaultPublicWebKey
@@ -4350,8 +4398,8 @@ actor DrivePlaybackResolver {
 
     private init() {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 3.5
-        cfg.timeoutIntervalForResource = 5.0
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 6.5
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
         cfg.urlCache = nil
@@ -4363,9 +4411,15 @@ actor DrivePlaybackResolver {
         negativeCache.removeValue(forKey: fileID)
     }
 
+    func invalidateAll() {
+        positiveCache.removeAll()
+        negativeCache.removeAll()
+    }
+
     func resolveFastVideoStreams(
         fileID: String,
         resourceKey: String? = nil,
+        oauthBearerToken: String? = nil,
         forceRefresh: Bool = false
     ) async -> DrivePlaybackResult? {
         let cleanID = fileID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4388,7 +4442,11 @@ actor DrivePlaybackResolver {
         }
 
         let task = Task<DrivePlaybackResult?, Never> { [self] in
-            await self.fetchPlaybackUncached(fileID: cleanID, resourceKey: resourceKey)
+            await self.fetchPlaybackCascade(
+                fileID: cleanID,
+                resourceKey: resourceKey,
+                oauthBearerToken: oauthBearerToken
+            )
         }
         inFlight[cleanID] = task
         let result = await task.value
@@ -4402,37 +4460,159 @@ actor DrivePlaybackResolver {
                 let now = Date()
                 positiveCache = positiveCache.filter { $0.value.expiresAt > now }
             }
-        } else {
-            negativeCache[cleanID] = Date().addingTimeInterval(300)
         }
         return result
     }
 
-    private func fetchPlaybackUncached(fileID: String, resourceKey: String?) async -> DrivePlaybackResult? {
+    private func recordNegative(fileID: String, ttlSeconds: TimeInterval) {
+        negativeCache[fileID] = Date().addingTimeInterval(ttlSeconds)
+    }
+
+    /// Auth cascade bounded to 6.5s total wall-clock:
+    /// 1) Signed-in `GoogleDriveAuthSession` (`SAPISIDHASH` + cookies) on `workspacevideo` (handles private/shared files!)
+    /// 2) Anonymous cookie-free `workspacevideo` (always retried if signed-in Account A hit 401/403 on a public link!)
+    /// 3) Linked OAuth `Bearer` token fallback (without first-party key collision) if provided
+    /// 4) Tier-2 signed-in `drive.google.com/get_video_info` fallback preserving `DRIVE_STREAM` cookie
+    private func fetchPlaybackCascade(
+        fileID: String,
+        resourceKey: String?,
+        oauthBearerToken: String?
+    ) async -> DrivePlaybackResult? {
+        let deadline = Date().addingTimeInterval(6.5)
+        var sawPermanentNotTranscoded = false
+        var sawAuthFailure = false
+
+        // Step 1: Signed-in GoogleDriveAuthSession (`SAPISIDHASH` + cookies)
+        if GoogleDriveAuthSession.shared.hasSignedInSession,
+           let sapisidAuth = GoogleDriveAuthSession.shared.sapisidAuthorizationHeader(origin: "https://drive.google.com"),
+           Date() < deadline {
+            let outcome = await requestWorkspaceVideo(
+                fileID: fileID,
+                resourceKey: resourceKey,
+                authMode: .signedInSAPISID(sapisidAuth),
+                deadline: deadline
+            )
+            if let res = outcome.result { return res }
+            if outcome.notTranscoded { sawPermanentNotTranscoded = true }
+            if outcome.authError { sawAuthFailure = true }
+        }
+
+        // Step 2: Anonymous cookie-free `workspacevideo` (always works for public files!)
+        if Date() < deadline {
+            let outcome = await requestWorkspaceVideo(
+                fileID: fileID,
+                resourceKey: resourceKey,
+                authMode: .anonymous,
+                deadline: deadline
+            )
+            if let res = outcome.result { return res }
+            if outcome.notTranscoded { sawPermanentNotTranscoded = true }
+            if outcome.authError { sawAuthFailure = true }
+        }
+
+        // Step 3: Linked OAuth Bearer token (only if Steps 1 & 2 failed and we hold a valid OAuth token)
+        if let bearer = oauthBearerToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bearer.isEmpty,
+           Date() < deadline {
+            let outcome = await requestWorkspaceVideo(
+                fileID: fileID,
+                resourceKey: resourceKey,
+                authMode: .oauthBearer(bearer),
+                deadline: deadline
+            )
+            if let res = outcome.result { return res }
+            if outcome.notTranscoded { sawPermanentNotTranscoded = true }
+            if outcome.authError { sawAuthFailure = true }
+        }
+
+        // Step 4: Tier-2 signed-in `get_video_info` fallback (extracts `DRIVE_STREAM` cookie so `videoplayback` never 403s!)
+        if GoogleDriveAuthSession.shared.hasSignedInSession,
+           !sawPermanentNotTranscoded,
+           Date() < deadline {
+            if let fallback = await fetchSignedInGetVideoInfo(fileID: fileID, resourceKey: resourceKey, deadline: deadline) {
+                return fallback
+            }
+        }
+
+        // Split negative cache TTL so transient mobile timeouts never poison playback for 5 minutes!
+        if sawPermanentNotTranscoded {
+            recordNegative(fileID: fileID, ttlSeconds: 180)
+        } else if sawAuthFailure {
+            recordNegative(fileID: fileID, ttlSeconds: 30)
+        } else {
+            recordNegative(fileID: fileID, ttlSeconds: 20)
+        }
+        return nil
+    }
+
+    private enum WorkspaceAuthMode {
+        case anonymous
+        case signedInSAPISID(String)
+        case oauthBearer(String)
+    }
+
+    private func requestWorkspaceVideo(
+        fileID: String,
+        resourceKey: String?,
+        authMode: WorkspaceAuthMode,
+        deadline: Date
+    ) async -> (result: DrivePlaybackResult?, notTranscoded: Bool, authError: Bool) {
         var keyToUse = activeWebKey
         for attempt in 0..<2 {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.6 else { return (nil, false, false) }
             guard var comps = URLComponents(string: "https://content-workspacevideo-pa.googleapis.com/v1/drive/media/\(fileID)/playback") else {
-                return nil
+                return (nil, false, false)
             }
-            comps.queryItems = [URLQueryItem(name: "key", value: keyToUse)]
-            guard let reqURL = comps.url else { return nil }
+            switch authMode {
+            case .anonymous, .signedInSAPISID:
+                comps.queryItems = [URLQueryItem(name: "key", value: keyToUse)]
+            case .oauthBearer:
+                comps.queryItems = nil
+            }
+            guard let reqURL = comps.url else { return (nil, false, false) }
             var req = URLRequest(url: reqURL)
-            req.timeoutInterval = 3.5
+            req.timeoutInterval = min(4.5, max(1.0, remaining))
+            req.setValue("https://drive.google.com", forHTTPHeaderField: "Origin")
             req.setValue("https://drive.google.com/", forHTTPHeaderField: "Referer")
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.fullSafariUA, forHTTPHeaderField: "User-Agent")
             if let rk = resourceKey, !rk.isEmpty {
                 req.setValue("\(fileID)/\(rk)", forHTTPHeaderField: "X-Goog-Drive-Resource-Keys")
             }
 
-            guard let (data, resp) = try? await session.data(for: req),
+            let runnerSession: URLSession
+            switch authMode {
+            case .anonymous:
+                runnerSession = session
+            case .signedInSAPISID(let sapisidAuth):
+                req.setValue("https://drive.google.com", forHTTPHeaderField: "X-Origin")
+                req.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+                req.setValue(sapisidAuth, forHTTPHeaderField: "Authorization")
+                runnerSession = GoogleDriveAuthSession.shared.dataSession
+            case .oauthBearer(let bearer):
+                req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+                runnerSession = session
+            }
+
+            guard let (data, resp) = try? await runnerSession.data(for: req),
                   let http = resp as? HTTPURLResponse else {
-                return nil
+                return (nil, false, false)
             }
             if (200..<300).contains(http.statusCode) {
-                return Self.parsePlaybackJSON(data, fileID: fileID)
+                if let parsed = Self.parsePlaybackJSON(data, fileID: fileID) {
+                    return (parsed, false, false)
+                }
+                // 200 OK with empty transcodes -> freshly uploaded or >5GB non-transcoded Drive file
+                return (nil, true, false)
             }
-            // If Google ever rotated the public Drive viewer API key, attempt one scoped dynamic refresh per 30 minutes
+            if http.statusCode == 404 {
+                // Google Drive hides private/unauthorized files with HTTP 404 on workspacevideo;
+                // only HTTP 200 with empty transcodes proves permanent non-transcoded status, so let Tier-2 get_video_info run!
+                return (nil, false, true)
+            }
+            // If Google rotated the public Drive viewer API key, attempt one scoped dynamic refresh per 30 minutes
             if attempt == 0,
+               case .anonymous = authMode,
                (http.statusCode == 400 || http.statusCode == 403),
                Date().timeIntervalSince(lastKeyRefreshAttempt) >= 1800,
                let bodyStr = String(data: data.prefix(512), encoding: .utf8),
@@ -4444,9 +4624,135 @@ actor DrivePlaybackResolver {
                     continue
                 }
             }
+            return (nil, false, http.statusCode == 401 || http.statusCode == 403)
+        }
+        return (nil, false, false)
+    }
+
+    /// Tier-2 signed-in fallback: `drive.google.com/get_video_info?docid=<id>` preserving `DRIVE_STREAM` cookie
+    /// onto every returned `DrivePlaybackOption.requiredCookieHeader` so `AVPlayer` never receives HTTP 403.
+    private func fetchSignedInGetVideoInfo(
+        fileID: String,
+        resourceKey: String?,
+        deadline: Date
+    ) async -> DrivePlaybackResult? {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0.8 else { return nil }
+        var comps = URLComponents(string: "https://drive.google.com/get_video_info")
+        var qItems = [URLQueryItem(name: "docid", value: fileID)]
+        if let rk = resourceKey, !rk.isEmpty {
+            qItems.append(URLQueryItem(name: "resourcekey", value: rk))
+        }
+        comps?.queryItems = qItems
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = min(4.0, remaining)
+        req.setValue("https://drive.google.com/", forHTTPHeaderField: "Referer")
+        req.setValue(Self.fullSafariUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await GoogleDriveAuthSession.shared.dataSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let body = String(data: data, encoding: .utf8),
+              !body.isEmpty else {
             return nil
         }
-        return nil
+
+        // Extract `DRIVE_STREAM` cookie from Set-Cookie response headers or GoogleDriveAuthSession cookie jar
+        var driveStreamCookie: String? = nil
+        if let hdrFields = http.allHeaderFields as? [String: String], let respURL = http.url {
+            let respCookies = HTTPCookie.cookies(withResponseHeaderFields: hdrFields, for: respURL)
+            if let ds = respCookies.first(where: { $0.name == "DRIVE_STREAM" && !$0.value.isEmpty }) {
+                driveStreamCookie = "DRIVE_STREAM=\(ds.value)"
+            }
+        }
+        if driveStreamCookie == nil,
+           let stored = GoogleDriveAuthSession.shared.cookieStorage.cookies?.first(where: { $0.name == "DRIVE_STREAM" && !$0.value.isEmpty }) {
+            driveStreamCookie = "DRIVE_STREAM=\(stored.value)"
+        }
+        guard let requiredCookie = driveStreamCookie else { return nil }
+        return Self.parseGetVideoInfoBody(body, fileID: fileID, requiredCookieHeader: requiredCookie)
+    }
+
+    nonisolated static func parseGetVideoInfoBody(
+        _ body: String,
+        fileID: String,
+        requiredCookieHeader: String?,
+        now: Date = Date()
+    ) -> DrivePlaybackResult? {
+        var params: [String: String] = [:]
+        for pair in body.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+            let v = String(kv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[1])
+            params[k] = v
+        }
+        guard params["status"]?.lowercased() == "ok" else { return nil }
+        let rawMap = params["fmt_stream_map"] ?? params["url_encoded_fmt_stream_map"] ?? ""
+        guard !rawMap.isEmpty else { return nil }
+
+        var options: [DrivePlaybackOption] = []
+        var earliestExpire: Date? = nil
+        let allowedItags: Set<Int> = [37, 22, 59, 18]
+
+        for entry in rawMap.split(separator: ",") {
+            let pieces = entry.split(separator: "|", maxSplits: 1)
+            let itag: Int
+            let streamURLStr: String
+            if pieces.count == 2, let parsedItag = Int(pieces[0]) {
+                itag = parsedItag
+                streamURLStr = String(pieces[1])
+            } else {
+                // url_encoded_fmt_stream_map format (`itag=22&url=https%3A...`)
+                var sub: [String: String] = [:]
+                for sp in entry.split(separator: "&") {
+                    let skv = sp.split(separator: "=", maxSplits: 1)
+                    if skv.count == 2 {
+                        sub[String(skv[0])] = String(skv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(skv[1])
+                    }
+                }
+                guard let sItag = sub["itag"].flatMap(Int.init), let sURL = sub["url"] else { continue }
+                itag = sItag
+                streamURLStr = sURL
+            }
+            guard allowedItags.contains(itag), let streamURL = URL(string: streamURLStr) else { continue }
+            let height = Self.inferredHeight(forItag: itag)
+            let width = height == 1080 ? 1920 : (height == 720 ? 1280 : (height == 480 ? 854 : 640))
+            if let expEpoch = URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "expire" })?.value.flatMap(Double.init),
+               expEpoch > 1_000_000_000 {
+                let safeExp = Date(timeIntervalSince1970: expEpoch).addingTimeInterval(-300)
+                if earliestExpire == nil || safeExp < earliestExpire! {
+                    earliestExpire = safeExp
+                }
+            }
+            options.append(
+                DrivePlaybackOption(
+                    itag: itag,
+                    label: "Drive \(height)p (Nhanh)",
+                    url: streamURL,
+                    width: width,
+                    height: height,
+                    fps: 30,
+                    contentLength: 0,
+                    mimeType: "video/mp4",
+                    isHLS: false,
+                    requiredCookieHeader: requiredCookieHeader
+                )
+            )
+        }
+        guard !options.isEmpty else { return nil }
+        options.sort { $0.height > $1.height }
+        let maxTTL = now.addingTimeInterval(2.0 * 3600)
+        return DrivePlaybackResult(
+            fileID: fileID,
+            title: params["title"],
+            durationSeconds: params["length_seconds"].flatMap(Double.init),
+            options: options,
+            hlsManifestURL: nil,
+            timedTextBaseURL: nil,
+            expiresAt: min(earliestExpire ?? maxTTL, maxTTL)
+        )
     }
 
     private func discoverFreshViewerKey(fileID: String) async -> String? {
@@ -6174,7 +6480,8 @@ enum CloudDriveResolver {
                     extraID: parsed.extraID,
                     suggestedName: parsed.name,
                     profile: profile,
-                    secret: secret
+                    secret: secret,
+                    forceRefresh: forceRefresh
                 )
                 if !ticket.headers.isEmpty {
                     CloudHTTPAuthRegistry.shared.register(

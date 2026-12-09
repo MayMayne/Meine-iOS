@@ -450,7 +450,7 @@ private struct MeineFloatingTabBar: View {
         let tpl = app.theme.uiTemplate
         let dark = colorScheme == .dark
         let accent = app.theme.filledAccentColor
-        let activeShape = tpl.pillShape()
+        let activeShape = app.theme.pillShape()
         let inactiveInk: Color = dark ? Color.white.opacity(0.66) : Color(hex: "#1C1E26").opacity(0.62)
         let brutalStroke: Color = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
         let crtAmber: Color = dark ? Color(hex: "#FFB000") : Color(hex: "#995A00")
@@ -460,7 +460,7 @@ private struct MeineFloatingTabBar: View {
                 ForEach(items, id: \.tag) { item in
                     let isSelected = selection == item.tag
                     Button {
-                        HapticTap.selection()
+                        HapticTap.forTemplate(tpl)
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
                             tabBarChrome.resetScroll()
                             selection = item.tag
@@ -483,16 +483,16 @@ private struct MeineFloatingTabBar: View {
                                 .foregroundStyle(isSelected ? activeInk : inactiveInk)
                                 .frame(width: 24, height: 22)
                             Text(item.title)
-                                .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
+                                .font(.system(.caption2, design: app.theme.effectiveLabelFontDesign).weight(isSelected ? .bold : .medium))
                                 .foregroundStyle(isSelected ? activeInk : inactiveInk)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.80)
 
-                            if tpl == .hiFiStudio {
+                            if tpl == .hiFiStudio || tpl == .darkElevation {
                                 Circle()
                                     .fill(isSelected ? accent : Color.clear)
                                     .frame(width: 4, height: 4)
-                                    .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
+                                    .shadow(color: (isSelected && tpl == .hiFiStudio) ? accent.opacity(0.85) : .clear, radius: 3)
                             } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
                                 Rectangle()
                                     .fill(isSelected ? activeInk : Color.clear)
@@ -533,6 +533,57 @@ private struct MeineFloatingTabBar: View {
                                             .overlay(activeShape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.55 : 0.65), lineWidth: 1.0))
                                     case .liquidGlass:
                                         liquidGlassActiveTabPill(activeShape: activeShape, accent: accent, dark: dark)
+                                    case .claymorphism:
+                                        activeShape.fill(
+                                            LinearGradient(
+                                                colors: [
+                                                    accent.opacity(dark ? 0.30 : 0.22),
+                                                    accent.opacity(dark ? 0.18 : 0.12)
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .overlay(
+                                            activeShape.strokeBorder(
+                                                LinearGradient(
+                                                    colors: [Color.white.opacity(dark ? 0.24 : 0.82), accent.opacity(0.22)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1.2
+                                            )
+                                        )
+                                        .shadow(color: accent.opacity(dark ? 0.26 : 0.18), radius: 6, y: 3)
+                                    case .soft3DRealism:
+                                        activeShape.fill(
+                                            LinearGradient(
+                                                colors: dark
+                                                    ? [Color.white.opacity(0.18), Color.white.opacity(0.08)]
+                                                    : [Color.white, Color(hex: "#E8ECF6")],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .overlay(
+                                            activeShape.strokeBorder(
+                                                LinearGradient(
+                                                    colors: [Color.white.opacity(dark ? 0.32 : 0.92), Color.black.opacity(dark ? 0.32 : 0.08)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 1.0
+                                            )
+                                        )
+                                        .shadow(color: Color.black.opacity(dark ? 0.35 : 0.10), radius: 6, y: 3)
+                                    case .darkElevation:
+                                        activeShape.fill(dark ? Color(hex: "#252B3B") : Color(hex: "#E6EBF5"))
+                                            .overlay(
+                                                activeShape.strokeBorder(
+                                                    dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                                    lineWidth: 0.75
+                                                )
+                                            )
                                     case .cinemaOLED:
                                         activeShape.fill(Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.14))
                                     case .hiFiStudio:
@@ -550,9 +601,14 @@ private struct MeineFloatingTabBar: View {
                                             activeShape.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.0)
                                         )
                                     case .neoBrutal:
-                                        activeShape.fill(Color(hex: "#FFE500"))
-                                            .overlay(activeShape.strokeBorder(brutalStroke, lineWidth: 2))
-                                            .shadow(color: brutalStroke, radius: 0, x: 2, y: 2)
+                                        ZStack {
+                                            activeShape
+                                                .fill(brutalStroke)
+                                                .offset(x: 2, y: 2)
+                                            activeShape
+                                                .fill(Color(hex: "#FFE500"))
+                                                .overlay(activeShape.strokeBorder(brutalStroke, lineWidth: 2))
+                                        }
                                     case .artDeco:
                                         activeShape.fill(Color(hex: "#D4AF37").opacity(dark ? 0.18 : 0.14))
                                             .overlay(activeShape.strokeBorder(Color(hex: "#D4AF37").opacity(0.70), lineWidth: 1.0))
@@ -814,7 +870,6 @@ struct HomeView: View {
     @State private var visibleSiteLimit = 8
     @State private var mergedKindFilter: MediaKind? = nil
     @State private var refreshingSourceID: SourceID?
-    @State private var homeWallpaperItem: PhotosPickerItem?
     @State private var homePath = NavigationPath()
     @State private var viewportWidth: CGFloat = {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
@@ -1172,44 +1227,8 @@ struct HomeView: View {
                     app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: nextSet)
                 }
             }
-            .onChange(of: homeWallpaperItem) { _, picked in
-                guard let picked else { return }
-                homeWallpaperItem = nil
-                Task {
-                    if let rawData = try? await picked.loadTransferable(type: Data.self) {
-                        let processed = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                            guard let (jpg, img) = Self.downsampleWallpaper(rawData) else { return nil }
-                            HomeWallpaperStore.saveWallpaperData(jpg)
-                            return img
-                        }.value
-                        if let img = processed {
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                app.theme.homeWallpaperImage = img
-                                app.theme.homeBackdropMode = .personalPhoto
-                            }
-                            app.persistSoon()
-                            app.showHUD("Đã đặt ảnh nền trang chủ")
-                        }
-                    }
-                }
-            }
         }
         .toolbar(.hidden, for: .tabBar)
-    }
-
-    private nonisolated static func downsampleWallpaper(_ data: Data, maxPixel: CGFloat = 1920) -> (Data, UIImage)? {
-        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) else { return nil }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-        let img = UIImage(cgImage: cg)
-        guard let jpg = img.jpegData(compressionQuality: 0.85) else { return nil }
-        return (jpg, img)
     }
 
     // MARK: - Independent Source Switcher vs User-Opted Merged Mode
@@ -1542,6 +1561,8 @@ struct HomeView: View {
                             .padding(.horizontal, 12)
                             .frame(minHeight: 36)
                             .background(accent, in: app.theme.pillShape())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1570,6 +1591,8 @@ struct HomeView: View {
                                 app.theme.pillShape()
                                     .strokeBorder(picked ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7)
                             )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1716,7 +1739,7 @@ struct HomeView: View {
                                                 .font(.caption2.weight(.bold))
                                                 .foregroundStyle(accent)
                                         }
-                                        .frame(minHeight: 40)
+                                        .frame(minHeight: 44)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -1731,6 +1754,8 @@ struct HomeView: View {
                                                 .foregroundStyle(.primary)
                                                 .frame(width: 36, height: 36)
                                                 .background(app.theme.chipUnselectedFill, in: Circle())
+                                                .frame(width: 44, height: 44)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityLabel("Mở web \(site.displayTitle)")
@@ -1757,6 +1782,8 @@ struct HomeView: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(loadingKeiyoushiRepo)
@@ -1822,7 +1849,7 @@ struct HomeView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
                             .background(accent.opacity(0.12), in: app.theme.pillShape())
                     }
                     .buttonStyle(.plain)
@@ -1919,7 +1946,8 @@ struct HomeView: View {
                                         }
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(accent)
-                                        .frame(minHeight: 36)
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -1962,7 +1990,7 @@ struct HomeView: View {
                                                 }
                                             }
                                         }
-                                        .padding(.vertical, 2)
+                                        .padding(.vertical, 5)
                                     }
                                 }
                             }
@@ -2111,6 +2139,8 @@ struct HomeView: View {
                                     .frame(minHeight: 38)
                                     .background(picked ? accent : app.theme.chipUnselectedFill, in: pillShape)
                                     .overlay(pillShape.strokeBorder(picked ? accent.opacity(0.65) : app.theme.chipBorderColor, lineWidth: 0.7))
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -2130,6 +2160,8 @@ struct HomeView: View {
                                     .frame(minHeight: 38)
                                     .background(app.theme.chipUnselectedFill, in: pillShape)
                                     .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -2155,6 +2187,8 @@ struct HomeView: View {
                             .frame(minHeight: 38)
                             .background(accent.opacity(0.13), in: pillShape)
                             .overlay(pillShape.strokeBorder(accent.opacity(0.42), lineWidth: 0.8))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(loadingKeiyoushiRepo)
@@ -2286,6 +2320,8 @@ struct HomeView: View {
                                     .padding(.horizontal, 10)
                                     .frame(minHeight: 36)
                                     .background(app.theme.chipUnselectedFill, in: pillShape)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -2307,6 +2343,8 @@ struct HomeView: View {
                                     .padding(.horizontal, 10)
                                     .frame(minHeight: 36)
                                     .background(accent, in: pillShape)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -2323,6 +2361,8 @@ struct HomeView: View {
                                     .padding(.horizontal, 10)
                                     .frame(minHeight: 36)
                                     .background(accent.opacity(0.14), in: pillShape)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -2344,6 +2384,8 @@ struct HomeView: View {
                                 .frame(minHeight: 36)
                                 .background(app.theme.chipUnselectedFill, in: pillShape)
                                 .overlay(pillShape.strokeBorder(accent.opacity(0.5), lineWidth: 0.7))
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -2622,6 +2664,26 @@ struct HomeView: View {
                 Label("Tìm kiếm bằng hình ảnh", systemImage: "camera.viewfinder")
             }
 
+            Menu {
+                ForEach(HomeCardLayoutMode.allCases) { mode in
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            app.theme.uiStudio.homeCardLayout = mode
+                        }
+                        app.persistSoon()
+                    } label: {
+                        if app.theme.uiStudio.homeCardLayout == mode {
+                            Label(mode.title, systemImage: "checkmark")
+                        } else {
+                            Label(mode.title, systemImage: mode.symbol)
+                        }
+                    }
+                }
+            } label: {
+                Label("Bố cục trang chủ", systemImage: app.theme.uiStudio.homeCardLayout.symbol)
+            }
+
             Button {
                 HapticTap.light()
                 activeSheet = .theme
@@ -2782,7 +2844,7 @@ struct HomeView: View {
                         .buttonStyle(TactileCardButtonStyle())
                     }
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 5)
             }
         }
     }
@@ -2936,6 +2998,118 @@ struct HomeView: View {
         .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
     }
 
+    private struct WorkBentoChunk: Identifiable {
+        let id: String
+        let startIndex: Int
+        let works: [CatalogWork]
+    }
+
+    private static func chunkBentoWorks(_ works: [CatalogWork]) -> [WorkBentoChunk] {
+        var out: [WorkBentoChunk] = []
+        out.reserveCapacity((works.count + 4) / 5)
+        var i = 0
+        while i < works.count {
+            let end = min(works.count, i + 5)
+            let slice = Array(works[i..<end])
+            if let first = slice.first {
+                out.append(WorkBentoChunk(id: first.id, startIndex: i, works: slice))
+            }
+            i = end
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private func bentoCardTile(
+        source: SourceManifest,
+        work: CatalogWork,
+        height: CGFloat,
+        isHero: Bool,
+        sourceBadge: String? = nil
+    ) -> some View {
+        let item = work.primaryItem
+        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let cover = work.coverURL ?? item.coverURL
+        let badge = work.displayBadge ?? item.badge
+        let radius = app.theme.cardCornerRadius
+        let pillShape = app.theme.pillShape()
+
+        NavigationLink(value: Route.entry(for: work)) {
+            ZStack(alignment: .bottomLeading) {
+                Color.clear
+                    .overlay {
+                        if let cover, !cover.isEmpty {
+                            CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: isHero ? 520 : 340)
+                        } else {
+                            LinearGradient(
+                                colors: [accent.opacity(0.65), Color(hex: "#141824")],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .overlay {
+                                Image(systemName: item.symbol)
+                                    .font(.system(size: isHero ? 32 : 22, weight: .light))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                        }
+                    }
+                    .clipped()
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.25),
+                        .init(color: Color.black.opacity(0.45), location: 0.62),
+                        .init(color: Color.black.opacity(0.88), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                VStack(alignment: .leading, spacing: isHero ? 5 : 3) {
+                    if let sourceBadge, !sourceBadge.isEmpty {
+                        Text(sourceBadge)
+                            .font(.system(.caption2, design: app.theme.effectiveLabelFontDesign).weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.45), in: pillShape)
+                    }
+                    Text(work.title)
+                        .font(.system(isHero ? .subheadline : .caption, design: app.theme.effectiveDisplayFontDesign).weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(isHero ? 2 : 2)
+                        .multilineTextAlignment(.leading)
+                    if isHero, !work.subtitle.isEmpty {
+                        Text(work.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.80))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(isHero ? 12 : 9)
+            }
+            .overlay(alignment: .topLeading) {
+                if let badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(.caption2, design: app.theme.effectiveLabelFontDesign).weight(.bold))
+                        .foregroundStyle(source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.92), in: pillShape)
+                        .padding(isHero ? 10 : 7)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .meineMediaFrame(cornerRadius: radius)
+        }
+        .buttonStyle(TactileCardButtonStyle())
+        .contextMenu {
+            trackContextMenu(sourceID: source.id, item: item)
+        }
+    }
+
+    @ViewBuilder
     private func sourceWorkGrid(
         source: SourceManifest,
         works: [CatalogWork],
@@ -2943,28 +3117,123 @@ struct HomeView: View {
         onPrefetchIndex: ((Int, Int) -> Void)? = nil,
         onNearEnd: (() -> Void)? = nil
     ) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
-            ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                NavigationLink(value: Route.entry(for: work)) {
-                    MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, sourceNameBadge: nil, workOverride: work)
-                }
-                .buttonStyle(TactileCardButtonStyle())
-                .contextMenu {
-                    trackContextMenu(sourceID: source.id, item: work.primaryItem)
-                }
-                .onAppear {
-                    if idx % 8 == 0 {
-                        let end = min(works.count, idx + 14)
-                        if idx + 1 < end {
-                            let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
-                            CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+        let layoutMode = app.theme.uiStudio.homeCardLayout
+        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        switch layoutMode {
+        case .bento:
+            let chunks = Self.chunkBentoWorks(works)
+            LazyVStack(spacing: 12) {
+                ForEach(Array(chunks.enumerated()), id: \.element.id) { cIdx, chunk in
+                    let items = chunk.works
+                    let flipHero = (cIdx % 2 == 1)
+                    let lastIdx = chunk.startIndex + items.count - 1
+                    Group {
+                        if items.count >= 3 {
+                            HStack(alignment: .top, spacing: 12) {
+                                if !flipHero {
+                                    bentoCardTile(source: source, work: items[0], height: 248, isHero: true)
+                                        .frame(maxWidth: .infinity)
+                                }
+                                VStack(spacing: 12) {
+                                    bentoCardTile(source: source, work: items[1], height: 118, isHero: false)
+                                    bentoCardTile(source: source, work: items[2], height: 118, isHero: false)
+                                }
+                                .frame(maxWidth: .infinity)
+                                if flipHero {
+                                    bentoCardTile(source: source, work: items[0], height: 248, isHero: true)
+                                        .frame(maxWidth: .infinity)
+                                }
+                            }
+                            if items.count == 5 {
+                                HStack(spacing: 12) {
+                                    bentoCardTile(source: source, work: items[3], height: 168, isHero: false)
+                                        .frame(maxWidth: .infinity)
+                                    bentoCardTile(source: source, work: items[4], height: 168, isHero: false)
+                                        .frame(maxWidth: .infinity)
+                                }
+                            } else if items.count == 4 {
+                                bentoCardTile(source: source, work: items[3], height: 164, isHero: true)
+                            }
+                        } else if items.count == 2 {
+                            HStack(spacing: 12) {
+                                bentoCardTile(source: source, work: items[0], height: 176, isHero: false)
+                                    .frame(maxWidth: .infinity)
+                                bentoCardTile(source: source, work: items[1], height: 176, isHero: false)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        } else if let only = items.first {
+                            bentoCardTile(source: source, work: only, height: 184, isHero: true)
                         }
                     }
-                    if let onPrefetchIndex {
-                        onPrefetchIndex(idx, works.count)
+                    .onAppear {
+                        let prefetchStart = lastIdx + 1
+                        let prefetchEnd = min(works.count, prefetchStart + 10)
+                        if prefetchStart < prefetchEnd {
+                            let nextCovers = works[prefetchStart..<prefetchEnd].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
+                            CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 380)
+                        }
+                        if let onPrefetchIndex {
+                            onPrefetchIndex(lastIdx, works.count)
+                        }
+                        if let onNearEnd, works.count >= 4, lastIdx >= max(0, works.count - 8) {
+                            onNearEnd()
+                        }
                     }
-                    if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
-                        onNearEnd()
+                }
+            }
+
+        case .compact:
+            LazyVStack(spacing: 9) {
+                ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
+                    NavigationLink(value: Route.entry(for: work)) {
+                        TrackRowView(
+                            index: idx + 1,
+                            sourceID: source.id,
+                            item: work.primaryItem,
+                            accent: accent,
+                            sourceNameBadge: nil,
+                            workOverride: work
+                        )
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                    .contextMenu {
+                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                    }
+                    .onAppear {
+                        if let onPrefetchIndex {
+                            onPrefetchIndex(idx, works.count)
+                        }
+                        if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
+                            onNearEnd()
+                        }
+                    }
+                }
+            }
+
+        case .grid:
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
+                ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
+                    NavigationLink(value: Route.entry(for: work)) {
+                        MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, sourceNameBadge: nil, workOverride: work)
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .contextMenu {
+                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                    }
+                    .onAppear {
+                        if idx % 8 == 0 {
+                            let end = min(works.count, idx + 14)
+                            if idx + 1 < end {
+                                let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
+                                CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+                            }
+                        }
+                        if let onPrefetchIndex {
+                            onPrefetchIndex(idx, works.count)
+                        }
+                        if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
+                            onNearEnd()
+                        }
                     }
                 }
             }
@@ -3194,7 +3463,91 @@ struct HomeView: View {
             }
             .id("editorial-\(mergedKindFilter?.rawValue ?? "all")")
             .padding(.bottom, 16)
+
+        case .bento:
+            let chunks = Self.chunkBentoEntries(mergedEntries)
+            LazyVStack(spacing: 12) {
+                ForEach(Array(chunks.enumerated()), id: \.element.id) { cIdx, chunk in
+                    let items = chunk.items
+                    let flipHero = (cIdx % 2 == 1)
+                    if items.count >= 3 {
+                        HStack(alignment: .top, spacing: 12) {
+                            if !flipHero {
+                                mergedBentoTile(entry: items[0], height: 248, isHero: true)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            VStack(spacing: 12) {
+                                mergedBentoTile(entry: items[1], height: 118, isHero: false)
+                                mergedBentoTile(entry: items[2], height: 118, isHero: false)
+                            }
+                            .frame(maxWidth: .infinity)
+                            if flipHero {
+                                mergedBentoTile(entry: items[0], height: 248, isHero: true)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        if items.count == 5 {
+                            HStack(spacing: 12) {
+                                mergedBentoTile(entry: items[3], height: 168, isHero: false)
+                                    .frame(maxWidth: .infinity)
+                                mergedBentoTile(entry: items[4], height: 168, isHero: false)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        } else if items.count == 4 {
+                            mergedBentoTile(entry: items[3], height: 164, isHero: true)
+                        }
+                    } else if items.count == 2 {
+                        HStack(spacing: 12) {
+                            mergedBentoTile(entry: items[0], height: 176, isHero: false)
+                                .frame(maxWidth: .infinity)
+                            mergedBentoTile(entry: items[1], height: 176, isHero: false)
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else if let only = items.first {
+                        mergedBentoTile(entry: only, height: 184, isHero: true)
+                    }
+                }
+            }
+            .id("bento-\(mergedKindFilter?.rawValue ?? "all")")
+            .padding(.bottom, 16)
         }
+    }
+
+    private struct MergedBentoChunk: Identifiable {
+        let id: String
+        let items: [(key: String, idx: Int, source: SourceManifest, work: CatalogWork)]
+    }
+
+    private static func chunkBentoEntries(
+        _ entries: [(key: String, idx: Int, source: SourceManifest, work: CatalogWork)]
+    ) -> [MergedBentoChunk] {
+        var out: [MergedBentoChunk] = []
+        out.reserveCapacity((entries.count + 4) / 5)
+        var i = 0
+        while i < entries.count {
+            let end = min(entries.count, i + 5)
+            let slice = Array(entries[i..<end])
+            if let first = slice.first {
+                out.append(MergedBentoChunk(id: first.key, items: slice))
+            }
+            i = end
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private func mergedBentoTile(
+        entry: (key: String, idx: Int, source: SourceManifest, work: CatalogWork),
+        height: CGFloat,
+        isHero: Bool
+    ) -> some View {
+        bentoCardTile(
+            source: entry.source,
+            work: entry.work,
+            height: height,
+            isHero: isHero,
+            sourceBadge: entry.source.name
+        )
     }
 
     private func mergedKindPill(_ kind: MediaKind?, _ title: String) -> some View {
@@ -3256,401 +3609,7 @@ struct HomeView: View {
     // MARK: - Home Screen Backdrop (Matrix / Hollow / Aurora / Personal Photo / Metallic) & UI Glass Tuning
 
     private var homeThemeDrawer: some View {
-        @Bindable var theme = app.theme
-        let effectPalettes = AudioEffectPalette.allCases.filter { $0 != .albumAuto }
-
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("Giao diện")
-                    .font(.headline)
-                Spacer()
-                Button("Mặc định") {
-                    HapticTap.selection()
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                        theme.applyUITemplate(.liquidGlass)
-                    }
-                    app.persistSoon()
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(app.theme.filledAccentColor)
-                .frame(minHeight: 44)
-            }
-
-            // 0) Cohesive Full-App UI Style Templates (10 Unified Iconic Styles)
-            AppUITemplatePickerView()
-
-            Divider()
-
-            // 1) Home Backdrop Mode Picker
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Nền trang chủ")
-                    .font(.subheadline.weight(.semibold))
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(HomeBackdropMode.allCases) { mode in
-                            let on = theme.homeBackdropMode == mode
-                            MeineChoiceChip(title: mode.title, systemImage: mode.symbol, isSelected: on) {
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                    theme.homeBackdropMode = mode
-                                }
-                                app.persistSoon()
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            // Contextual backdrop controls
-            switch theme.homeBackdropMode {
-            case .metallicSilk:
-                if theme.uiTemplate == .liquidGlass || theme.uiTemplate == .minimalInk {
-                    MetallicFinishPickerView(selection: $theme.metallicFinish) {
-                        app.persistSoon()
-                    }
-                    if theme.metallicFinish == .none {
-                        HSBColorMatrixView(color: $theme.background) {
-                            app.persistSoon()
-                        }
-                    }
-                } else {
-                    Label("Nền chuẩn \(theme.uiTemplate.title)", systemImage: theme.uiTemplate.symbol)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                }
-
-            case .matrixRain, .hollowGradient, .auroraHalo:
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Tông màu hiệu ứng")
-                        .font(.subheadline.weight(.semibold))
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(effectPalettes) { pal in
-                                let picked = theme.homeEffectPalette == pal
-                                Button {
-                                    HapticTap.selection()
-                                    theme.homeEffectPalette = pal
-                                    app.persistSoon()
-                                } label: {
-                                    HStack(spacing: 7) {
-                                        Circle()
-                                            .fill(
-                                                LinearGradient(
-                                                    colors: [Color(hex: pal.primaryHex), Color(hex: pal.secondaryHex)],
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                )
-                                            )
-                                            .frame(width: 16, height: 16)
-                                        Text(pal.title)
-                                            .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(picked ? .bold : .medium))
-                                            .foregroundStyle(picked ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 44)
-                                    .background(
-                                        picked ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                        in: app.theme.pillShape()
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-
-            case .personalPhoto:
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 10) {
-                        PhotosPicker(selection: $homeWallpaperItem, matching: .images) {
-                            Label(
-                                theme.homeWallpaperImage == nil ? "Chọn ảnh nền" : "Đổi ảnh nền",
-                                systemImage: "photo.badge.plus"
-                            )
-                            .font(.system(.subheadline, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(app.theme.filledAccentColor, in: app.theme.controlShape())
-                        }
-                        .buttonStyle(.plain)
-
-                        if theme.homeWallpaperImage != nil {
-                            Button {
-                                HapticTap.light()
-                                HomeWallpaperStore.clearWallpaper()
-                                theme.homeWallpaperImage = nil
-                                theme.homeBackdropMode = .metallicSilk
-                                app.persistSoon()
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(MeineButtonStyle(.destructive, fullWidth: false, compact: true))
-                            .accessibilityLabel("Xoá ảnh nền")
-                        }
-                    }
-
-                    if let wp = theme.homeWallpaperImage {
-                        let previewBlur = CGFloat(theme.clampedHomeWallpaperBlur)
-                        let previewImg = theme.homeWallpaperBlurredImage ?? wp
-                        Color.clear
-                            .frame(height: 92)
-                            .overlay {
-                                Image(uiImage: previewImg)
-                                    .resizable()
-                                    .scaledToFill()
-                            }
-                            .clipShape(app.theme.cardShape(cornerRadiusOverride: 16))
-                            .overlay(
-                                app.theme.cardShape(cornerRadiusOverride: 16)
-                                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.8)
-                            )
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Độ mờ ảnh nền")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(previewBlur < 0.5 ? "Rõ nét" : "\(Int(previewBlur.rounded())) pt")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                            }
-                            Slider(
-                                value: $theme.homeWallpaperBlur,
-                                in: 0...32,
-                                step: 1,
-                                onEditingChanged: { editing in
-                                    if !editing { app.persistSoon() }
-                                }
-                            )
-                            .tint(app.theme.filledAccentColor)
-                            .accessibilityLabel("Độ mờ ảnh nền toàn ứng dụng")
-                        }
-                    }
-                }
-
-            case .solidHSB:
-                HSBColorMatrixView(color: $theme.background) {
-                    app.persistSoon()
-                }
-            }
-
-            Divider()
-
-            // 2) UI Frosted Glass Opacity, Frost Strength & Custom Glass Tint Color
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Bề mặt kính")
-                    .font(.subheadline.weight(.semibold))
-
-                ZStack {
-                    let previewScene = Group {
-                        if theme.homeBackdropMode == .personalPhoto, let wp = theme.homeWallpaperImage {
-                            let previewImg = theme.homeWallpaperBlurredImage ?? wp
-                            Color.clear
-                                .frame(height: 92)
-                                .overlay {
-                                    Image(uiImage: previewImg)
-                                        .resizable()
-                                        .scaledToFill()
-                                }
-                                .clipShape(app.theme.cardShape())
-                        } else {
-                            ZStack {
-                                app.theme.cardShape()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: theme.isDarkCanvas
-                                                ? [Color(hex: "#0A1428"), Color(hex: "#161130"), Color(hex: "#081C24")]
-                                                : [Color(hex: "#7DD3FC"), Color(hex: "#FDE68A"), Color(hex: "#C4B5FD")],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                                Circle()
-                                    .fill(Color(hex: "#38BDF8").opacity(theme.isDarkCanvas ? 0.65 : 0.72))
-                                    .frame(width: 72, height: 72)
-                                    .offset(x: -92, y: -16)
-                                Circle()
-                                    .fill(Color(hex: "#F472B6").opacity(theme.isDarkCanvas ? 0.55 : 0.65))
-                                    .frame(width: 66, height: 66)
-                                    .offset(x: 96, y: 18)
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(Color(hex: "#A78BFA").opacity(theme.isDarkCanvas ? 0.48 : 0.58))
-                                    .frame(width: 110, height: 22)
-                                    .rotationEffect(.degrees(-12))
-                            }
-                            .frame(height: 92)
-                            .clipShape(app.theme.cardShape())
-                        }
-                    }
-
-                    previewScene
-
-                    // Live optical refraction lens card (`meineLiquidGlassLens` without double-stacking `.meineSurface`)
-                    let lensRadius = app.theme.controlCornerRadius
-                    let previewCardContent = HStack(spacing: 11) {
-                        app.theme.controlShape()
-                            .fill(LinearGradient(colors: [app.theme.filledAccentColor, app.theme.primaryColor], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .frame(width: 40, height: 40)
-                            .overlay(Image(systemName: "sparkles").font(.subheadline.weight(.bold)).foregroundStyle(app.theme.filledAccentInkColor))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(theme.uiTemplate.title)
-                                .font(.system(.caption, design: theme.displayFontDesign).weight(.bold))
-                                .foregroundStyle(theme.inkColor)
-                            Text("\(Int((theme.clampedGlassOpacity * 100).rounded()))% · \(theme.glassFrost.title)")
-                                .font(.caption2)
-                                .foregroundStyle(theme.secondaryInkColor)
-                        }
-                        Spacer()
-                        Image(systemName: "play.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(theme.inkColor)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-
-                    if theme.uiTemplate == .liquidGlass {
-                        previewCardContent
-                            .background {
-                                previewScene
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .meineLiquidGlassLens(
-                                        cornerRadius: lensRadius,
-                                        bendStrength: Float(12.5 * (1.0 - theme.clampedGlassOpacity * 0.35)),
-                                        chromaSplit: theme.glassFrost == .clear ? 0.24 : 0.16,
-                                        isDark: theme.isDarkCanvas
-                                    )
-                                    .overlay(
-                                        theme.resolvedGlassTintColor(isDark: theme.isDarkCanvas)
-                                            .opacity(min(0.24, theme.clampedGlassOpacity * 0.22))
-                                    )
-                                    .clipShape(app.theme.cardShape(cornerRadiusOverride: lensRadius))
-                            }
-                            .shadow(color: Color.black.opacity(theme.isDarkCanvas ? 0.30 : 0.10), radius: 12, y: 5)
-                            .padding(.horizontal, 14)
-                    } else {
-                        previewCardContent
-                            .meineSurface(.card, cornerRadius: lensRadius, border: app.theme.hairlineBorderColor)
-                            .padding(.horizontal, 14)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Độ đục")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int((theme.clampedGlassOpacity * 100).rounded()))%")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                    }
-                    Slider(
-                        value: $theme.glassOpacity,
-                        in: 0.0...1.0,
-                        onEditingChanged: { editing in
-                            if !editing { app.persistSoon() }
-                        }
-                    )
-                    .tint(app.theme.filledAccentColor)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Độ nhám")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 6) {
-                        ForEach(GlassFrostLevel.allCases) { level in
-                            let on = theme.glassFrost == level
-                            Button {
-                                HapticTap.selection()
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                    theme.glassFrost = level
-                                }
-                                app.persistSoon()
-                            } label: {
-                                Text(level.title)
-                                    .font(.caption.weight(on ? .bold : .medium))
-                                    .foregroundStyle(on ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(
-                                        on ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(on ? .isSelected : [])
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Màu kính")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        ColorPicker(
-                            "Màu kính",
-                            selection: Binding(
-                                get: {
-                                    if let hex = theme.glassTintHex, !hex.isEmpty {
-                                        return Color(hex: hex)
-                                    }
-                                    return theme.isDarkCanvas ? Color(hex: "#0D121B") : Color.white
-                                },
-                                set: { newColor in
-                                    theme.glassTintHex = newColor.toHexString()
-                                    app.scheduleDebouncedPersist()
-                                }
-                            ),
-                            supportsOpacity: false
-                        )
-                        .labelsHidden()
-                        .accessibilityLabel("Chọn màu kính")
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(GlassTintPreset.allCases) { preset in
-                                let selected = (preset.hex == nil && (theme.glassTintHex == nil || theme.glassTintHex?.isEmpty == true))
-                                    || (preset.hex != nil && theme.glassTintHex?.caseInsensitiveCompare(preset.hex!) == .orderedSame)
-                                Button {
-                                    HapticTap.selection()
-                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                        theme.glassTintHex = preset.hex
-                                    }
-                                    app.persistSoon()
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .fill(
-                                                preset == .auto
-                                                ? AnyShapeStyle(AngularGradient(colors: [.white, app.theme.filledAccentColor, Color(hex: "#0F131C"), .white], center: .center))
-                                                : AnyShapeStyle(Color(hex: preset.swatchHex))
-                                            )
-                                            .frame(width: 16, height: 16)
-                                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.7))
-                                        Text(preset.title)
-                                            .font(.caption2.weight(selected ? .bold : .medium))
-                                            .lineLimit(1)
-                                    }
-                                    .foregroundStyle(selected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 44)
-                                    .background(
-                                        selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                        in: Capsule()
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        MeineAppearanceStudioView(showTitleHeader: true)
     }
 
     @ViewBuilder
@@ -5140,7 +5099,7 @@ struct MediaCard: View {
                     } else if isEditorial {
                         cardShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
                     } else if customSurface != nil && !isMinimal {
-                        cardShape.strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth)
+                        cardShape.strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.effectiveBorderWidth)
                     }
                 }
                 .modifier(ConditionalGlassCard(enabled: !isMinimal && !isOutlined && !isEditorial && customSurface == nil, cornerRadius: radius, border: app.theme.hairlineBorderColor))
@@ -6620,14 +6579,15 @@ struct VaultView: View {
             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { filterKind = kind }
         } label: {
             Text(title)
-                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
+                .font(.system(.caption, design: app.theme.effectiveLabelFontDesign).weight(on ? .bold : .medium))
                 .foregroundStyle(on ? app.theme.filledAccentInkColor : .primary)
                 .lineLimit(1)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .background(on ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: pillShape)
                 .overlay(pillShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: on ? 0 : 0.65))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -7293,7 +7253,12 @@ struct RecentsView: View {
             List {
                 ForEach(recentList, id: \.ref) { snapshot in
                     if let item = app.item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue) {
-                        NavigationLink(value: Route.item(snapshot.ref.sourceID.rawValue, item.id)) {
+                        ZStack {
+                            NavigationLink(value: Route.item(snapshot.ref.sourceID.rawValue, item.id)) {
+                                EmptyView()
+                            }
+                            .opacity(0)
+
                             HStack(spacing: 12) {
                                 let cover = app.downloads.localCoverURL(sourceID: snapshot.ref.sourceID, itemID: item.id)?.absoluteString ?? item.coverURL
                                 let shape = app.theme.controlShape()
@@ -7324,13 +7289,18 @@ struct RecentsView: View {
                                             .tint(app.theme.filledAccentColor)
                                     }
                                 }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
                             }
-                            .padding(.vertical, 6)
-                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 12)
                             .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                         }
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                         .swipeActions(edge: .trailing) {
                             Button("Xóa", role: .destructive) {
                                 app.removeProgress(for: snapshot.ref)

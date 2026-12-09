@@ -2306,7 +2306,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
         func buildHeaderBlob(totalLen: Int64?, detected: CloudMediaTypeSniffer.DetectedType) -> (data: Data, is416: Bool) {
             if isHead {
-                var h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: bytes\r\n"
+                let acceptRanges = (totalLen ?? 0) > 0 ? "bytes" : "none"
+                var h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: \(acceptRanges)\r\n"
                 if let totalLen, totalLen > 0 { h += "Content-Length: \(totalLen)\r\n" }
                 h += "Connection: close\r\n\r\n"
                 return (Data(h.utf8), false)
@@ -2331,7 +2332,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 let h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: bytes\r\nContent-Length: \(totalLen)\r\nConnection: close\r\n\r\n"
                 return (Data(h.utf8), false)
             }
-            let h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            // Unknown-length stream (RFC 9110 §14.4 compliant for libvlc 4):
+            if reqStart > 0 {
+                if let endEx = reqEndExclusive, endEx > reqStart {
+                    let bodyLen = endEx - reqStart
+                    let h = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(reqStart)-\(endEx - 1)/*\r\nContent-Length: \(bodyLen)\r\nConnection: close\r\n\r\n"
+                    return (Data(h.utf8), false)
+                }
+                // Never mislabel non-zero byte offset as `200 OK` (corrupts demuxer!)
+                let h = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */*\r\nConnection: close\r\n\r\n"
+                return (Data(h.utf8), true)
+            }
+            let h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"
             return (Data(h.utf8), false)
         }
 
@@ -2349,13 +2361,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             onMetadata: { [weak self] totalLen, detected in
                 let built = buildHeaderBlob(totalLen: totalLen, detected: detected)
                 let isTerminalHeader = isHead || built.is416
-                let shouldSend: Bool = box.lock.withLock {
-                    guard !box.closed && !box.headersSent else { return false }
+                let terminalAction: (shouldSend: Bool, cancelTok: CloudMediaChunkBuffer.ReaderToken?) = box.lock.withLock {
+                    guard !box.closed && !box.headersSent else { return (false, nil) }
                     box.headersSent = true
-                    if isTerminalHeader { box.closed = true }
-                    return true
+                    if isTerminalHeader {
+                        box.closed = true
+                        let tok = box.token
+                        box.token = nil
+                        return (true, tok)
+                    }
+                    return (true, nil)
                 }
-                guard shouldSend else { return }
+                if let cancelTok = terminalAction.cancelTok {
+                    CloudMediaChunkBuffer.shared.cancelReader(cancelTok)
+                }
+                guard terminalAction.shouldSend else { return }
                 if isTerminalHeader {
                     conn.send(content: built.data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
                         self?.unregisterPullBox(id: box.id)
@@ -2392,11 +2412,29 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 guard !stateCheck.closed else { return }
                 var payload = slice
                 if stateCheck.needsFallbackHeaders {
-                    let fallbackType = CloudMediaTypeSniffer.infer(filenameHint: filenameHint, badgeHint: badgeHint, upstreamURL: upstream)
+                    let snap = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream)
+                    let fallbackType = snap?.detectedType
+                        ?? CloudMediaTypeSniffer.infer(filenameHint: filenameHint, badgeHint: badgeHint, upstreamURL: upstream)
                         ?? (profile == .audio
                             ? CloudMediaTypeSniffer.DetectedType(mimeType: "audio/mp4", uti: "public.mpeg-4-audio", fileExtension: "m4a")
                             : CloudMediaTypeSniffer.DetectedType(mimeType: "video/mp4", uti: "public.mpeg-4", fileExtension: "mp4"))
-                    let built = buildHeaderBlob(totalLen: nil, detected: fallbackType)
+                    let built = buildHeaderBlob(totalLen: snap?.contentLength, detected: fallbackType)
+                    if built.is416 {
+                        let cancelTok: CloudMediaChunkBuffer.ReaderToken? = box.lock.withLock {
+                            box.closed = true
+                            let tok = box.token
+                            box.token = nil
+                            return tok
+                        }
+                        if let cancelTok {
+                            CloudMediaChunkBuffer.shared.cancelReader(cancelTok)
+                        }
+                        conn.send(content: built.data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                            self?.unregisterPullBox(id: box.id)
+                            conn.cancel()
+                        })
+                        return
+                    }
                     payload = built.data + slice
                 }
                 conn.send(content: payload, completion: .contentProcessed { [weak self] err in

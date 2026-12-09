@@ -543,6 +543,7 @@ struct MeineBackupPayload: Codable, Equatable {
     var linkedStorageProfiles: [LinkedStorageProfile]?
     var linkedStorageSecrets: [String: LinkedStorageSecret]?
     var activeLinkedStorageID: String?
+    var themeSnapshot: ThemeBackupSnapshot?
 
     init(
         schema: String,
@@ -561,7 +562,8 @@ struct MeineBackupPayload: Codable, Equatable {
         cloudSecrets: [String: CloudAuthCredentials]? = nil,
         linkedStorageProfiles: [LinkedStorageProfile]? = nil,
         linkedStorageSecrets: [String: LinkedStorageSecret]? = nil,
-        activeLinkedStorageID: String? = nil
+        activeLinkedStorageID: String? = nil,
+        themeSnapshot: ThemeBackupSnapshot? = nil
     ) {
         self.schema = schema
         self.sources = sources
@@ -580,6 +582,7 @@ struct MeineBackupPayload: Codable, Equatable {
         self.linkedStorageProfiles = linkedStorageProfiles
         self.linkedStorageSecrets = linkedStorageSecrets
         self.activeLinkedStorageID = activeLinkedStorageID
+        self.themeSnapshot = themeSnapshot
     }
 }
 

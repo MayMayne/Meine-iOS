@@ -543,17 +543,22 @@ struct AudioPlayerView: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
-                                .background(.white.opacity(0.16), in: Circle())
+                                .frame(width: 36, height: 36)
+                                .background(.white.opacity(0.20), in: Circle())
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.black.opacity(0.78))
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(.white.opacity(0.22), lineWidth: 1)
+                        .stroke(.white.opacity(0.24), lineWidth: 1)
                 )
                 .padding(.horizontal, 14)
                 .padding(.top, 56)
@@ -574,10 +579,12 @@ struct AudioPlayerView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(.white.opacity(0.75))
-                                .frame(width: 26, height: 26)
+                                .foregroundStyle(.white.opacity(0.85))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Đóng thông báo lỗi")
                     }
                     HStack(spacing: 8) {
                         Button {
@@ -587,19 +594,22 @@ struct AudioPlayerView: View {
                         } label: {
                             Label("Thử phát lại", systemImage: "arrow.clockwise")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color.accentColor, in: Capsule())
+                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(app.theme.filledAccentColor, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.black.opacity(0.80))
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(.white.opacity(0.22), lineWidth: 1)
+                        .stroke(.white.opacity(0.24), lineWidth: 1)
                 )
                 .padding(.horizontal, 14)
                 .padding(.top, 56)
@@ -1053,7 +1063,8 @@ struct AudioPlayerView: View {
     }
 
     private var landscapeTopBar: some View {
-        HStack(spacing: 10) {
+        let glassTint: Color? = isLightStageBackdrop ? .white : nil
+        return HStack(spacing: 10) {
             Button {
                 HapticTap.light()
                 persist()
@@ -1062,9 +1073,8 @@ struct AudioPlayerView: View {
                 Image(systemName: "chevron.down")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.36), in: Circle())
-                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
+                    .frame(width: 44, height: 44)
+                    .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Thu gọn trình phát")
@@ -1075,9 +1085,8 @@ struct AudioPlayerView: View {
                 Image(systemName: "rectangle.portrait.rotate")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.36), in: Circle())
-                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
+                    .frame(width: 44, height: 44)
+                    .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Xoay dọc lại")
@@ -1119,10 +1128,9 @@ struct AudioPlayerView: View {
                         .opacity(0.75)
                 }
                 .foregroundStyle(stageInk)
-                .padding(.horizontal, 13)
-                .frame(height: 40)
-                .background(Color.black.opacity(0.36), in: Capsule())
-                .overlay(Capsule().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: glassTint)
             }
             .accessibilityLabel("Đổi mẫu phát toàn màn hình ngang")
 
@@ -1136,9 +1144,8 @@ struct AudioPlayerView: View {
                 Image(systemName: "text.quote")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.36), in: Circle())
-                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
+                    .frame(width: 44, height: 44)
+                    .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Chia sẻ thiệp lời bài hát")
@@ -1150,9 +1157,8 @@ struct AudioPlayerView: View {
                 Image(systemName: "sparkles")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.36), in: Circle())
-                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
+                    .frame(width: 44, height: 44)
+                    .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Tuỳ chỉnh bìa, nền và mẫu phát")

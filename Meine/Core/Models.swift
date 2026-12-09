@@ -173,6 +173,7 @@ enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     case catalog
     case gallery
     case editorial
+    case bento
 
     var id: String { rawValue }
 
@@ -182,6 +183,7 @@ enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .catalog: return "Danh mục nhanh"
         case .gallery: return "Lưới bìa"
         case .editorial: return "Tạp chí"
+        case .bento: return "Bento"
         }
     }
 
@@ -191,6 +193,7 @@ enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .catalog: return "Danh sách gọn nhẹ"
         case .gallery: return "Lưới ảnh trực quan"
         case .editorial: return "Thẻ nổi & chữ Serif"
+        case .bento: return "Lưới thẻ bất đối xứng"
         }
     }
 
@@ -200,8 +203,294 @@ enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .catalog: return "list.bullet.rectangle"
         case .gallery: return "square.grid.2x2"
         case .editorial: return "sparkles.rectangle.stack"
+        case .bento: return "rectangle.3.group.fill"
         }
     }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = MergedHomeTemplate(rawValue: raw) ?? .shelf
+    }
+}
+
+/// Tactile micro-surface texture families baked procedurally as seamless toroidal `@2x` premultiplied RGBA tiles
+/// (composited via `.sourceOver` — zero `.blendMode` / zero offscreen blur stalls at 120Hz).
+enum MaterialTextureKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case paperTooth
+    case matteClay
+    case microFrost
+    case brushedMetal
+    case risograph
+    case linenFoil
+    case crtPhosphor
+    case matteCarbon
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "Trơn mịn"
+        case .paperTooth: return "Giấy Washi nhám"
+        case .matteClay: return "Đất sét mịn"
+        case .microFrost: return "Kính mờ vi tinh"
+        case .brushedMetal: return "Kim loại phay"
+        case .risograph: return "Giấy in Risograph"
+        case .linenFoil: return "Vải lanh & nhũ"
+        case .crtPhosphor: return "Phosphor CRT"
+        case .matteCarbon: return "Carbon mờ"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .none: return "Không vân bề mặt"
+        case .paperTooth: return "Thớ sợi bông & hạt giấy nhám"
+        case .matteClay: return "Hạt gốm đất sét mềm ấm"
+        case .microFrost: return "Hạt sương quang học mịn"
+        case .brushedMetal: return "Xước nhôm ngang tinh tế"
+        case .risograph: return "Hạt mực in zine thủ công"
+        case .linenFoil: return "Dệt chéo vải lanh sang trọng"
+        case .crtPhosphor: return "Lưới điểm ảnh màn ống cổ điển"
+        case .matteCarbon: return "Hạt đen mờ chống chói OLED"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .none: return "circle.slash"
+        case .paperTooth: return "doc.richtext"
+        case .matteClay: return "oval.inset.filled"
+        case .microFrost: return "sparkles"
+        case .brushedMetal: return "line.3.horizontal"
+        case .risograph: return "circle.dotted"
+        case .linenFoil: return "square.grid.3x3"
+        case .crtPhosphor: return "tv"
+        case .matteCarbon: return "aqi.low"
+        }
+    }
+
+    /// WCAG readability alpha cap so surface texture remains tactile without lowering text legibility.
+    var maxPeakAlpha: Double {
+        switch self {
+        case .none: return 0.0
+        case .paperTooth, .matteClay, .matteCarbon, .linenFoil: return 0.14
+        case .brushedMetal: return 0.12
+        case .microFrost, .risograph, .crtPhosphor: return 0.10
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = MaterialTextureKind(rawValue: raw) ?? .none
+    }
+}
+
+enum HomeCardLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case grid
+    case bento
+    case compact
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .grid: return "Lưới"
+        case .bento: return "Bento"
+        case .compact: return "Gọn"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .grid: return "square.grid.2x2"
+        case .bento: return "rectangle.3.group"
+        case .compact: return "list.bullet"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = HomeCardLayoutMode(rawValue: raw) ?? .grid
+    }
+}
+
+enum FontDesignOverride: String, Codable, CaseIterable, Identifiable, Sendable {
+    case templateDefault
+    case sans
+    case rounded
+    case serif
+    case mono
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .templateDefault: return "Theo mẫu"
+        case .sans: return "Hiện đại"
+        case .rounded: return "Bo tròn"
+        case .serif: return "Cổ điển"
+        case .mono: return "Kỹ thuật"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = FontDesignOverride(rawValue: raw) ?? .templateDefault
+    }
+}
+
+enum UIStudioRecipe: String, CaseIterable, Identifiable, Sendable {
+    case templateDefault
+    case tactilePaper
+    case sculpted3D
+    case minimalFlat
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .templateDefault: return "Mặc định mẫu"
+        case .tactilePaper: return "Giấy nhám rõ"
+        case .sculpted3D: return "Nổi khối 3D"
+        case .minimalFlat: return "Phẳng tối giản"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .templateDefault: return "wand.and.stars"
+        case .tactilePaper: return "doc.plaintext"
+        case .sculpted3D: return "cube.transparent"
+        case .minimalFlat: return "square"
+        }
+    }
+}
+
+/// Persistent Custom UI Studio configuration layered cleanly on top of any of the 13 `AppUIStyleTemplate` design worlds.
+struct UIStudioConfig: Codable, Equatable, Sendable {
+    /// `nil` inherits the active template's signature material texture; `.none` explicitly disables surface grain.
+    var textureOverride: MaterialTextureKind?
+    /// Multiplier for tactile grain strength (`0.0` off .. `1.6` pronounced; default `1.0`).
+    var textureIntensity: Double
+    /// Global geometry radius multiplier (`0.5` sharp .. `1.4` soft; default `1.0`).
+    var cornerRadiusScale: Double
+    /// Shadow & 3D depth multiplier (`0.0` flat .. `1.5` deep sculpted; default `1.0`).
+    var elevationIntensity: Double
+    /// Card & control stroke width multiplier (`0.5` hairline .. `1.5` crisp bold; default `1.0`).
+    var borderStrength: Double
+    /// Optional custom accent hex overriding template accent (automatically WCAG-contrast matched for ink).
+    var customAccentHex: String?
+    /// Optional typography family override (`.templateDefault` keeps the template's authentic font pairing).
+    var fontDesignOverride: FontDesignOverride
+    /// Home catalog feed presentation (`.grid`, `.bento`, or `.compact`).
+    var homeCardLayout: HomeCardLayoutMode
+
+    static let standard = UIStudioConfig()
+
+    init(
+        textureOverride: MaterialTextureKind? = nil,
+        textureIntensity: Double = 1.0,
+        cornerRadiusScale: Double = 1.0,
+        elevationIntensity: Double = 1.0,
+        borderStrength: Double = 1.0,
+        customAccentHex: String? = nil,
+        fontDesignOverride: FontDesignOverride = .templateDefault,
+        homeCardLayout: HomeCardLayoutMode = .grid
+    ) {
+        self.textureOverride = textureOverride
+        self.textureIntensity = min(max(textureIntensity, 0.0), 1.6)
+        self.cornerRadiusScale = min(max(cornerRadiusScale, 0.5), 1.4)
+        self.elevationIntensity = min(max(elevationIntensity, 0.0), 1.5)
+        self.borderStrength = min(max(borderStrength, 0.5), 1.5)
+        let cleanHex = customAccentHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.customAccentHex = (cleanHex?.isEmpty == false) ? cleanHex : nil
+        self.fontDesignOverride = fontDesignOverride
+        self.homeCardLayout = homeCardLayout
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let texOverride = try c.decodeIfPresent(MaterialTextureKind.self, forKey: .textureOverride)
+        let texIntensity = try c.decodeIfPresent(Double.self, forKey: .textureIntensity) ?? 1.0
+        let radiusScale = try c.decodeIfPresent(Double.self, forKey: .cornerRadiusScale) ?? 1.0
+        let elev = try c.decodeIfPresent(Double.self, forKey: .elevationIntensity) ?? 1.0
+        let border = try c.decodeIfPresent(Double.self, forKey: .borderStrength) ?? 1.0
+        let accent = try c.decodeIfPresent(String.self, forKey: .customAccentHex)
+        let font = try c.decodeIfPresent(FontDesignOverride.self, forKey: .fontDesignOverride) ?? .templateDefault
+        let layout = try c.decodeIfPresent(HomeCardLayoutMode.self, forKey: .homeCardLayout) ?? .grid
+        self.init(
+            textureOverride: texOverride,
+            textureIntensity: texIntensity,
+            cornerRadiusScale: radiusScale,
+            elevationIntensity: elev,
+            borderStrength: border,
+            customAccentHex: accent,
+            fontDesignOverride: font,
+            homeCardLayout: layout
+        )
+    }
+
+    var clampedTextureIntensity: Double { min(max(textureIntensity, 0.0), 1.6) }
+    var clampedCornerRadiusScale: Double { min(max(cornerRadiusScale, 0.5), 1.4) }
+    var clampedElevationIntensity: Double { min(max(elevationIntensity, 0.0), 1.5) }
+    var clampedBorderStrength: Double { min(max(borderStrength, 0.5), 1.5) }
+
+    var hasCustomStyling: Bool {
+        textureOverride != nil
+            || abs(clampedTextureIntensity - 1.0) > 0.02
+            || abs(clampedCornerRadiusScale - 1.0) > 0.02
+            || abs(clampedElevationIntensity - 1.0) > 0.02
+            || abs(clampedBorderStrength - 1.0) > 0.02
+            || (customAccentHex?.isEmpty == false)
+            || fontDesignOverride != .templateDefault
+    }
+
+    mutating func resetVisualOverrides() {
+        textureOverride = nil
+        textureIntensity = 1.0
+        cornerRadiusScale = 1.0
+        elevationIntensity = 1.0
+        borderStrength = 1.0
+        customAccentHex = nil
+        fontDesignOverride = .templateDefault
+    }
+
+    mutating func applyRecipe(_ recipe: UIStudioRecipe) {
+        switch recipe {
+        case .templateDefault:
+            resetVisualOverrides()
+        case .tactilePaper:
+            textureOverride = .paperTooth
+            textureIntensity = 1.35
+            cornerRadiusScale = 0.85
+            elevationIntensity = 0.65
+            borderStrength = 1.15
+        case .sculpted3D:
+            textureOverride = .matteClay
+            textureIntensity = 1.10
+            cornerRadiusScale = 1.20
+            elevationIntensity = 1.40
+            borderStrength = 1.10
+        case .minimalFlat:
+            textureOverride = .none
+            textureIntensity = 0.0
+            cornerRadiusScale = 0.90
+            elevationIntensity = 0.0
+            borderStrength = 0.75
+        }
+    }
+}
+
+/// Optional UI theme snapshot persisted inside encrypted `.meinebackup` files.
+struct ThemeBackupSnapshot: Codable, Equatable, Sendable {
+    var uiTemplateRaw: String
+    var metallicFinishRaw: String
+    var homeBackdropModeRaw: String
+    var glassOpacity: Double
+    var glassFrostRaw: String
+    var glassTintHex: String?
+    var uiStudio: UIStudioConfig
 }
 
 struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {

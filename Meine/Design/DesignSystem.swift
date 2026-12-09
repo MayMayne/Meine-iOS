@@ -4,6 +4,7 @@ import CoreImage.CIFilterBuiltins
 import ImageIO
 import LocalAuthentication
 import Observation
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -438,10 +439,353 @@ struct DecoCornerOrnaments: View {
     }
 }
 
-// MARK: - Unified App-Wide Iconic UI Style Templates (10 Radically Distinct Design Worlds)
+// MARK: - Toroidal Tactile Material Texture Atlas (Premultiplied-Alpha @2x Tiles, .sourceOver Only, 120Hz Zero-Jank)
+
+/// Procedural seamless toroidal `@2x` surface texture generator & bounded memory cache.
+/// All tiles use premultiplied RGBA (`CGImageAlphaInfo.premultipliedLast`) and composite via `.sourceOver`
+/// (zero `.blendMode`, zero `.shadow(.inner)`, zero per-frame Metal/CI work).
+@MainActor
+final class MaterialTextureAtlas {
+    static let shared = MaterialTextureAtlas()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 6
+        c.totalCostLimit = 2 * 1024 * 1024
+        return c
+    }()
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.purgeCache()
+            }
+        }
+    }
+
+    func purgeCache() {
+        cache.removeAllObjects()
+    }
+
+    func tile(for kind: MaterialTextureKind, isDark: Bool) -> UIImage? {
+        guard kind != .none else { return nil }
+        let key = "\(kind.rawValue)_\(isDark ? "d" : "l")" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        guard let baked = Self.bakeToroidalTile(kind: kind, isDark: isDark) else { return nil }
+        let prepared = baked.preparingForDisplay() ?? baked
+        let byteCost = Int(prepared.size.width * prepared.scale * prepared.size.height * prepared.scale * 4)
+        cache.setObject(prepared, forKey: key, cost: max(1, byteCost))
+        return prepared
+    }
+
+    private struct FastRNG {
+        var state: UInt64
+        init(seed: UInt64) { self.state = seed == 0 ? 0x9E3779B97F4A7C15 : seed }
+        mutating func next() -> UInt64 {
+            state ^= state >> 12
+            state ^= state << 25
+            state ^= state >> 27
+            return state &* 2685821657736338717
+        }
+        mutating func nextUnit() -> Double {
+            Double(next() >> 11) / Double(1 << 53)
+        }
+    }
+
+    private static func periodicNoiseGrid(size: Int, rng: inout FastRNG) -> [Double] {
+        var arr = [Double](repeating: 0, count: size * size)
+        for i in 0..<arr.count { arr[i] = rng.nextUnit() }
+        return arr
+    }
+
+    private static func samplePeriodic(_ grid: [Double], gridSize: Int, u: Double, v: Double) -> Double {
+        let fx = u * Double(gridSize)
+        let fy = v * Double(gridSize)
+        let x0 = Int(floor(fx)) % gridSize
+        let y0 = Int(floor(fy)) % gridSize
+        let x1 = (x0 + 1) % gridSize
+        let y1 = (y0 + 1) % gridSize
+        let tx = fx - floor(fx)
+        let ty = fy - floor(fy)
+        let sx = tx * tx * (3.0 - 2.0 * tx)
+        let sy = ty * ty * (3.0 - 2.0 * ty)
+        let c00 = grid[y0 * gridSize + x0]
+        let c10 = grid[y0 * gridSize + x1]
+        let c01 = grid[y1 * gridSize + x0]
+        let c11 = grid[y1 * gridSize + x1]
+        let top = c00 + (c10 - c00) * sx
+        let bot = c01 + (c11 - c01) * sx
+        return top + (bot - top) * sy
+    }
+
+    private static func writePremultiplied(
+        into buf: UnsafeMutablePointer<UInt8>,
+        offset: Int,
+        r: Double, g: Double, b: Double, a: Double
+    ) {
+        let ca = min(max(a, 0.0), 1.0)
+        guard ca > 0.002 else { return }
+        let existingA = Double(buf[offset + 3]) / 255.0
+        let outA = ca + existingA * (1.0 - ca)
+        guard outA > 0.0001 else { return }
+        let existR = Double(buf[offset]) / 255.0
+        let existG = Double(buf[offset + 1]) / 255.0
+        let existB = Double(buf[offset + 2]) / 255.0
+        let outPR = min(max(r * ca + existR * (1.0 - ca), 0.0), 1.0)
+        let outPG = min(max(g * ca + existG * (1.0 - ca), 0.0), 1.0)
+        let outPB = min(max(b * ca + existB * (1.0 - ca), 0.0), 1.0)
+        buf[offset] = UInt8((outPR * 255.0).rounded())
+        buf[offset + 1] = UInt8((outPG * 255.0).rounded())
+        buf[offset + 2] = UInt8((outPB * 255.0).rounded())
+        buf[offset + 3] = UInt8((min(max(outA, 0.0), 1.0) * 255.0).rounded())
+    }
+
+    private static func bakeToroidalTile(kind: MaterialTextureKind, isDark: Bool) -> UIImage? {
+        let n = 192
+        let bytesPerRow = n * 4
+        var pixels = [UInt8](repeating: 0, count: n * bytesPerRow)
+        let seedBase: UInt64 = {
+            switch kind {
+            case .none: return 1
+            case .paperTooth: return 0x5041_5045_5201
+            case .matteClay: return 0x434C_4159_0002
+            case .microFrost: return 0x4652_4F53_5403
+            case .brushedMetal: return 0x4D45_5441_4C04
+            case .risograph: return 0x5249_534F_0005
+            case .linenFoil: return 0x4C49_4E45_4E06
+            case .crtPhosphor: return 0x4352_5450_0007
+            case .matteCarbon: return 0x4341_5242_4F08
+            }
+        }()
+        var rng = FastRNG(seed: seedBase ^ (isDark ? 0xA5A5_5A5A : 0x1357_2468))
+
+        let coarse = periodicNoiseGrid(size: 24, rng: &rng)
+        let medium = periodicNoiseGrid(size: 48, rng: &rng)
+        let fine = periodicNoiseGrid(size: 96, rng: &rng)
+        var rowStreaks = [Double](repeating: 0, count: n)
+        for y in 0..<n { rowStreaks[y] = rng.nextUnit() }
+
+        pixels.withUnsafeMutableBufferPointer { rawBuf in
+            guard let ptr = rawBuf.baseAddress else { return }
+            let invN = 1.0 / Double(n)
+
+            for y in 0..<n {
+                let v = Double(y) * invN
+                for x in 0..<n {
+                    let u = Double(x) * invN
+                    let off = (y * n + x) * 4
+
+                    switch kind {
+                    case .none:
+                        break
+
+                    case .paperTooth:
+                        let n1 = samplePeriodic(coarse, gridSize: 24, u: u, v: v)
+                        let n2 = samplePeriodic(medium, gridSize: 48, u: u, v: v)
+                        let n3 = samplePeriodic(fine, gridSize: 96, u: u, v: v)
+                        let grit = rng.nextUnit()
+                        let h = n1 * 0.36 + n2 * 0.34 + n3 * 0.22 + grit * 0.08
+                        if isDark {
+                            if h > 0.56 {
+                                let strength = min(1.0, (h - 0.56) * 2.1)
+                                writePremultiplied(into: ptr, offset: off, r: 0.847, g: 0.831, b: 0.800, a: strength * 0.58)
+                            } else if h < 0.43 {
+                                let strength = min(1.0, (0.43 - h) * 2.3)
+                                writePremultiplied(into: ptr, offset: off, r: 0.0, g: 0.0, b: 0.0, a: strength * 0.88)
+                            }
+                        } else {
+                            if h < 0.47 {
+                                let strength = min(1.0, (0.47 - h) * 2.2)
+                                writePremultiplied(into: ptr, offset: off, r: 0.420, g: 0.357, b: 0.271, a: strength * 0.72)
+                            } else if h > 0.57 {
+                                let strength = min(1.0, (h - 0.57) * 2.1)
+                                writePremultiplied(into: ptr, offset: off, r: 1.0, g: 1.0, b: 1.0, a: strength * 0.82)
+                            }
+                        }
+
+                    case .matteClay:
+                        let n1 = samplePeriodic(coarse, gridSize: 24, u: u, v: v)
+                        let n2 = samplePeriodic(fine, gridSize: 96, u: u, v: v)
+                        let speck = rng.nextUnit()
+                        let vClay = n1 * 0.45 + n2 * 0.35 + speck * 0.20
+                        if vClay < 0.44 {
+                            let s = (0.44 - vClay) * 2.0
+                            if isDark {
+                                writePremultiplied(into: ptr, offset: off, r: 0.04, g: 0.02, b: 0.06, a: s * 0.72)
+                            } else {
+                                writePremultiplied(into: ptr, offset: off, r: 0.49, g: 0.38, b: 0.31, a: s * 0.52)
+                            }
+                        } else if vClay > 0.58 {
+                            let s = (vClay - 0.58) * 1.9
+                            writePremultiplied(into: ptr, offset: off, r: 1.0, g: 0.98, b: 0.95, a: s * (isDark ? 0.38 : 0.65))
+                        }
+
+                    case .microFrost:
+                        let n3 = samplePeriodic(fine, gridSize: 96, u: u, v: v)
+                        let spark = rng.nextUnit()
+                        let frost = n3 * 0.42 + spark * 0.58
+                        if frost > 0.62 {
+                            let s = (frost - 0.62) * 2.4
+                            writePremultiplied(into: ptr, offset: off, r: 1.0, g: 1.0, b: 1.0, a: s * (isDark ? 0.65 : 0.85))
+                        } else if frost < 0.34 {
+                            let s = (0.34 - frost) * 2.1
+                            writePremultiplied(into: ptr, offset: off, r: 0.12, g: 0.18, b: 0.28, a: s * (isDark ? 0.55 : 0.32))
+                        }
+
+                    case .brushedMetal:
+                        let streak = rowStreaks[y]
+                        let xWave = samplePeriodic(coarse, gridSize: 24, u: u * 0.5, v: v)
+                        let shimmer = streak * 0.68 + xWave * 0.24 + rng.nextUnit() * 0.08
+                        if shimmer > 0.55 {
+                            let s = (shimmer - 0.55) * 2.0
+                            writePremultiplied(into: ptr, offset: off, r: 1.0, g: 1.0, b: 1.0, a: s * (isDark ? 0.62 : 0.78))
+                        } else if shimmer < 0.44 {
+                            let s = (0.44 - shimmer) * 2.0
+                            writePremultiplied(into: ptr, offset: off, r: 0.04, g: 0.05, b: 0.08, a: s * (isDark ? 0.78 : 0.42))
+                        }
+
+                    case .risograph:
+                        let cellX = Double(x % 6) - 2.5
+                        let cellY = Double(y % 6) - 2.5
+                        let dist = sqrt(cellX * cellX + cellY * cellY)
+                        let speck = rng.nextUnit()
+                        if dist < 1.35 && speck > 0.28 {
+                            if isDark {
+                                writePremultiplied(into: ptr, offset: off, r: 1.0, g: 0.96, b: 0.86, a: 0.48)
+                            } else {
+                                writePremultiplied(into: ptr, offset: off, r: 0.10, g: 0.09, b: 0.08, a: 0.55)
+                            }
+                        } else if speck > 0.72 {
+                            writePremultiplied(into: ptr, offset: off, r: isDark ? 0.95 : 0.45, g: isDark ? 0.90 : 0.36, b: isDark ? 0.75 : 0.25, a: 0.30)
+                        }
+
+                    case .linenFoil:
+                        let warp = (x % 4 == 0)
+                        let weft = (y % 4 == 0)
+                        let jitter = samplePeriodic(medium, gridSize: 48, u: u, v: v)
+                        if warp != weft {
+                            if isDark {
+                                writePremultiplied(into: ptr, offset: off, r: 0.92, g: 0.82, b: 0.54, a: 0.38 + jitter * 0.26)
+                            } else {
+                                writePremultiplied(into: ptr, offset: off, r: 0.52, g: 0.45, b: 0.32, a: 0.34 + jitter * 0.24)
+                            }
+                        } else if warp && weft {
+                            writePremultiplied(into: ptr, offset: off, r: 1.0, g: 0.97, b: 0.88, a: 0.42)
+                        }
+
+                    case .crtPhosphor:
+                        let scanRow = y % 3
+                        let triad = x % 3
+                        if scanRow == 0 {
+                            writePremultiplied(into: ptr, offset: off, r: 0.0, g: 0.0, b: 0.0, a: isDark ? 0.85 : 0.42)
+                        } else if triad == 0 {
+                            writePremultiplied(into: ptr, offset: off, r: 1.0, g: 0.82, b: 0.36, a: isDark ? 0.36 : 0.20)
+                        } else if triad == 1 {
+                            writePremultiplied(into: ptr, offset: off, r: 0.38, g: 0.92, b: 1.0, a: isDark ? 0.26 : 0.16)
+                        }
+
+                    case .matteCarbon:
+                        let n3 = samplePeriodic(fine, gridSize: 96, u: u, v: v)
+                        let gNoise = rng.nextUnit()
+                        let cVal = n3 * 0.38 + gNoise * 0.62
+                        if cVal > 0.60 {
+                            let s = (cVal - 0.60) * 2.2
+                            writePremultiplied(into: ptr, offset: off, r: 0.88, g: 0.90, b: 0.96, a: s * (isDark ? 0.45 : 0.55))
+                        } else if cVal < 0.38 {
+                            let s = (0.38 - cVal) * 2.2
+                            writePremultiplied(into: ptr, offset: off, r: 0.0, g: 0.0, b: 0.0, a: s * (isDark ? 0.76 : 0.40))
+                        }
+                    }
+                }
+            }
+
+            // Toroidal wrapped organic cellulose pulp fibers for `.paperTooth`
+            if kind == .paperTooth {
+                let fiberCount = 42
+                for _ in 0..<fiberCount {
+                    var fx = rng.nextUnit() * Double(n)
+                    var fy = rng.nextUnit() * Double(n)
+                    var angle = rng.nextUnit() * .pi * 2.0
+                    let steps = 4 + Int(rng.nextUnit() * 6.0)
+                    let isLightFiber = rng.nextUnit() > 0.55
+                    for _ in 0..<steps {
+                        let px = ((Int(fx.rounded()) % n) + n) % n
+                        let py = ((Int(fy.rounded()) % n) + n) % n
+                        let off = (py * n + px) * 4
+                        if isDark {
+                            if isLightFiber {
+                                writePremultiplied(into: ptr, offset: off, r: 0.86, g: 0.84, b: 0.80, a: 0.42)
+                            } else {
+                                writePremultiplied(into: ptr, offset: off, r: 0.0, g: 0.0, b: 0.0, a: 0.55)
+                            }
+                        } else {
+                            if isLightFiber {
+                                writePremultiplied(into: ptr, offset: off, r: 1.0, g: 1.0, b: 1.0, a: 0.65)
+                            } else {
+                                writePremultiplied(into: ptr, offset: off, r: 0.478, g: 0.416, b: 0.325, a: 0.56)
+                            }
+                        }
+                        angle += (rng.nextUnit() - 0.5) * 0.45
+                        fx += cos(angle)
+                        fy += sin(angle)
+                    }
+                }
+            }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let cg = CGImage(
+                  width: n,
+                  height: n,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return UIImage(cgImage: cg, scale: 2.0, orientation: .up)
+    }
+}
+
+/// 120Hz zero-jank tiled surface grain overlay composited via standard `.sourceOver` (zero `.blendMode`).
+struct MaterialTextureOverlay: View {
+    let kind: MaterialTextureKind
+    let isDark: Bool
+    let opacity: Double
+
+    var body: some View {
+        let clamped = min(max(opacity, 0.0), 0.22)
+        if clamped > 0.003, let img = MaterialTextureAtlas.shared.tile(for: kind, isDark: isDark) {
+            Image(uiImage: img)
+                .resizable(resizingMode: .tile)
+                .opacity(clamped)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+// MARK: - Unified App-Wide Iconic UI Style Templates (13 Radically Distinct Tactile Design Worlds)
 
 enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     case liquidGlass
+    case claymorphism
+    case soft3DRealism
+    case darkElevation
     case cyberpunk
     case y3kChrome
     case frutigerAero
@@ -456,7 +800,10 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .liquidGlass: return "Kính lỏng"
+        case .liquidGlass: return "Kính lỏng 2.0"
+        case .claymorphism: return "Đất sét Mềm"
+        case .soft3DRealism: return "3D Mềm Thực tế"
+        case .darkElevation: return "Tối Phân tầng"
         case .cyberpunk: return "Cyberpunk"
         case .y3kChrome: return "Y3K Chrome"
         case .frutigerAero: return "Frutiger Aero"
@@ -464,22 +811,25 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .artDeco: return "Art Deco"
         case .retroCRT: return "Amber CRT"
         case .cinemaOLED: return "Rạp OLED"
-        case .minimalInk: return "Giấy Tối giản"
+        case .minimalInk: return "Giấy Nhám Washi"
         case .hiFiStudio: return "Studio Hi-Fi"
         }
     }
 
     var tagline: String {
         switch self {
-        case .liquidGlass: return "Trong suốt · Phản xạ kính"
+        case .liquidGlass: return "Kính mờ vi tinh · Khúc xạ"
+        case .claymorphism: return "Đất sét phồng · Ánh mềm"
+        case .soft3DRealism: return "Khối 3D mờ · Ánh sáng studio"
+        case .darkElevation: return "OLED phân tầng · Viền sáng"
         case .cyberpunk: return "Gai góc · Lạnh lùng"
         case .y3kChrome: return "Kim loại · Ánh kim"
         case .frutigerAero: return "Bong bóng · Kính xanh 2007"
-        case .neoBrutal: return "Viền đen · Bóng cứng"
-        case .artDeco: return "Hình học · Hoàng kim"
+        case .neoBrutal: return "Viền đen · Giấy in zine"
+        case .artDeco: return "Hình học · Vải lanh vàng"
         case .retroCRT: return "Phosphor · Màn hình ống"
         case .cinemaOLED: return "Đen thuần · Viền vàng"
-        case .minimalInk: return "Sắc nét · Tối giản"
+        case .minimalInk: return "Giấy bông nhám · Mực in"
         case .hiFiStudio: return "Nhôm phay · Đèn LED"
         }
     }
@@ -487,6 +837,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     var symbol: String {
         switch self {
         case .liquidGlass: return "sparkles.rectangle.stack"
+        case .claymorphism: return "oval.inset.filled"
+        case .soft3DRealism: return "cube.fill"
+        case .darkElevation: return "square.3.layers.3d.down.right"
         case .cyberpunk: return "hexagon.fill"
         case .y3kChrome: return "drop.halffull"
         case .frutigerAero: return "bubbles.and.sparkles.fill"
@@ -499,9 +852,26 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Signature tactile micro-surface texture for each design world.
+    var signatureTexture: MaterialTextureKind {
+        switch self {
+        case .minimalInk: return .paperTooth
+        case .claymorphism, .soft3DRealism: return .matteClay
+        case .liquidGlass, .frutigerAero: return .microFrost
+        case .hiFiStudio, .y3kChrome: return .brushedMetal
+        case .neoBrutal: return .risograph
+        case .artDeco: return .linenFoil
+        case .retroCRT, .cyberpunk: return .crtPhosphor
+        case .darkElevation, .cinemaOLED: return .matteCarbon
+        }
+    }
+
     var cardCornerRadius: CGFloat {
         switch self {
         case .liquidGlass: return 20
+        case .claymorphism: return 26
+        case .soft3DRealism: return 20
+        case .darkElevation: return 16
         case .cyberpunk: return 12
         case .y3kChrome: return 26
         case .frutigerAero: return 24
@@ -517,6 +887,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     var controlCornerRadius: CGFloat {
         switch self {
         case .liquidGlass: return 14
+        case .claymorphism: return 18
+        case .soft3DRealism: return 13
+        case .darkElevation: return 11
         case .cyberpunk: return 7
         case .y3kChrome: return 22
         case .frutigerAero: return 20
@@ -531,9 +904,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var displayFontDesign: Font.Design {
         switch self {
-        case .liquidGlass, .hiFiStudio, .neoBrutal: return .default
+        case .liquidGlass, .soft3DRealism, .darkElevation, .hiFiStudio, .neoBrutal: return .default
         case .cyberpunk, .retroCRT: return .monospaced
-        case .y3kChrome, .frutigerAero: return .rounded
+        case .claymorphism, .y3kChrome, .frutigerAero: return .rounded
         case .cinemaOLED, .minimalInk, .artDeco: return .serif
         }
     }
@@ -541,24 +914,26 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     var labelFontDesign: Font.Design {
         switch self {
         case .cyberpunk, .retroCRT, .neoBrutal: return .monospaced
-        case .y3kChrome, .frutigerAero: return .rounded
-        case .liquidGlass, .cinemaOLED, .minimalInk, .hiFiStudio, .artDeco: return .default
+        case .claymorphism, .y3kChrome, .frutigerAero: return .rounded
+        case .liquidGlass, .soft3DRealism, .darkElevation, .cinemaOLED, .minimalInk, .hiFiStudio, .artDeco: return .default
         }
     }
 
     var forcesDarkCanvas: Bool {
         switch self {
-        case .cyberpunk, .y3kChrome, .artDeco, .retroCRT, .cinemaOLED, .hiFiStudio: return true
-        case .liquidGlass, .frutigerAero, .neoBrutal, .minimalInk: return false
+        case .darkElevation, .cyberpunk, .y3kChrome, .artDeco, .retroCRT, .cinemaOLED, .hiFiStudio: return true
+        case .liquidGlass, .claymorphism, .soft3DRealism, .frutigerAero, .neoBrutal, .minimalInk: return false
         }
     }
 
     var usesGlassMaterial: Bool {
         switch self {
         case .liquidGlass, .cyberpunk, .y3kChrome, .frutigerAero: return true
-        case .neoBrutal, .artDeco, .retroCRT, .cinemaOLED, .minimalInk, .hiFiStudio: return false
+        case .claymorphism, .soft3DRealism, .darkElevation, .neoBrutal, .artDeco, .retroCRT, .cinemaOLED, .minimalInk, .hiFiStudio: return false
         }
     }
+
+    var isTranslucentGlassWorld: Bool { usesGlassMaterial }
 
     var usesChamferedGeometry: Bool {
         self == .cyberpunk
@@ -567,6 +942,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     var borderWidth: CGFloat {
         switch self {
         case .liquidGlass: return 0.75
+        case .claymorphism: return 1.5
+        case .soft3DRealism: return 1.0
+        case .darkElevation: return 0.9
         case .cyberpunk: return 1.0
         case .y3kChrome: return 1.35
         case .frutigerAero: return 1.1
@@ -587,6 +965,12 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .artDeco:
             let step = cornerRadiusOverride.map { min(max($0 * 0.45, 6), 12) } ?? 10
             return MeineThemeShape(kind: .steppedDeco(step))
+        case .claymorphism:
+            return MeineThemeShape(kind: .continuous(cornerRadiusOverride ?? 26))
+        case .soft3DRealism:
+            return MeineThemeShape(kind: .continuous(cornerRadiusOverride ?? 20))
+        case .darkElevation:
+            return MeineThemeShape(kind: .continuous(cornerRadiusOverride ?? 16))
         case .y3kChrome:
             return MeineThemeShape(kind: .continuous(cornerRadiusOverride ?? 26))
         case .frutigerAero:
@@ -610,6 +994,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .cyberpunk: return MeineThemeShape(kind: .chamfered(7))
         case .artDeco: return MeineThemeShape(kind: .steppedDeco(6))
+        case .claymorphism: return MeineThemeShape(kind: .continuous(18))
+        case .soft3DRealism: return MeineThemeShape(kind: .continuous(13))
+        case .darkElevation: return MeineThemeShape(kind: .continuous(11))
         case .y3kChrome, .frutigerAero: return MeineThemeShape(kind: .capsule)
         case .neoBrutal: return MeineThemeShape(kind: .continuous(2))
         case .retroCRT: return MeineThemeShape(kind: .continuous(3))
@@ -628,7 +1015,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .retroCRT: return MeineThemeShape(kind: .continuous(3))
         case .minimalInk: return MeineThemeShape(kind: .continuous(4))
         case .hiFiStudio: return MeineThemeShape(kind: .continuous(6))
-        case .liquidGlass, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
+        case .soft3DRealism: return MeineThemeShape(kind: .continuous(12))
+        case .darkElevation: return MeineThemeShape(kind: .continuous(10))
+        case .liquidGlass, .claymorphism, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
         }
     }
 
@@ -640,13 +1029,18 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .retroCRT: return MeineThemeShape(kind: .continuous(6))
         case .minimalInk: return MeineThemeShape(kind: .continuous(10))
         case .hiFiStudio: return MeineThemeShape(kind: .continuous(14))
-        case .liquidGlass, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
+        case .soft3DRealism: return MeineThemeShape(kind: .continuous(20))
+        case .darkElevation: return MeineThemeShape(kind: .continuous(18))
+        case .liquidGlass, .claymorphism, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
         }
     }
 
     var previewSwatches: [String] {
         switch self {
         case .liquidGlass: return ["#EEF2F8", "#D7E4F2", "#177A94"]
+        case .claymorphism: return ["#F2EAE1", "#FFFBF6", "#D95D39"]
+        case .soft3DRealism: return ["#E9ECF1", "#F7F9FC", "#3B5BDB"]
+        case .darkElevation: return ["#0E1015", "#1E222E", "#818CF8"]
         case .cyberpunk: return ["#04070E", "#0C1829", "#00F0FF"]
         case .y3kChrome: return ["#0E111A", "#2C3548", "#E2E8F0"]
         case .frutigerAero: return ["#DDF4FF", "#7AD8FF", "#0077B6"]
@@ -654,7 +1048,7 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .artDeco: return ["#061412", "#122B27", "#D4AF37"]
         case .retroCRT: return ["#0B0804", "#241907", "#FFB000"]
         case .cinemaOLED: return ["#000000", "#11131A", "#E5C478"]
-        case .minimalInk: return ["#F7F5F0", "#EAE6DE", "#141518"]
+        case .minimalInk: return ["#F7F4ED", "#EAE4D7", "#141518"]
         case .hiFiStudio: return ["#12141B", "#232836", "#FF6B2B"]
         }
     }
@@ -662,6 +1056,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     var preferredAccentLightHex: String {
         switch self {
         case .liquidGlass: return "177A94"
+        case .claymorphism: return "C94F2E"
+        case .soft3DRealism: return "3B5BDB"
+        case .darkElevation: return "4F46E5"
         case .cyberpunk: return "006D7E"
         case .y3kChrome: return "3B465E"
         case .frutigerAero: return "0077B6"
@@ -677,6 +1074,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     var preferredAccentDarkHex: String {
         switch self {
         case .liquidGlass: return "7DD3FC"
+        case .claymorphism: return "F08C6E"
+        case .soft3DRealism: return "748FFC"
+        case .darkElevation: return "818CF8"
         case .cyberpunk: return "00F0FF"
         case .y3kChrome: return "E2E8F0"
         case .frutigerAero: return "38BDF8"
@@ -777,6 +1177,7 @@ final class ThemeStore {
     var glassOpacity: Double { didSet { if abs(glassOpacity - oldValue) > 0.005 { rebuildCachedColors() } } }
     var glassFrost: GlassFrostLevel
     var glassTintHex: String? { didSet { if glassTintHex != oldValue { rebuildCachedColors() } } }
+    var uiStudio: UIStudioConfig { didSet { if uiStudio != oldValue { rebuildCachedColors() } } }
     var fontScale: Double
     var customFontName: String
     var lyricFontName: String
@@ -805,17 +1206,13 @@ final class ThemeStore {
             ? UIColor(red: 0.98, green: 0.42, blue: 0.42, alpha: 1.0)
             : UIColor(red: 0.80, green: 0.18, blue: 0.20, alpha: 1.0)
     })
-    private static let sharedFilledAccentInkColor = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0x07 / 255.0, green: 0x0B / 255.0, blue: 0x12 / 255.0, alpha: 1.0)
-            : .white
-    })
 
     // Single tracked revision token keeps all cached Color getters 100% reactive with O(1) observation overhead.
     private var colorCacheRevision: UInt64 = 0
     @ObservationIgnored private var _cachedInkColor: Color = .primary
     @ObservationIgnored private var _cachedSecondaryInkColor: Color = .secondary
     @ObservationIgnored private var _cachedFilledAccentColor: Color = Color(hex: "#177A94")
+    @ObservationIgnored private var _cachedFilledAccentInkColor: Color = .white
     @ObservationIgnored private var _cachedHairlineBorderColor: Color = .primary.opacity(0.08)
     @ObservationIgnored private var _cachedElevatedSurfaceColor: Color = .white
     @ObservationIgnored private var _cachedChipUnselectedFill: Color = .primary.opacity(0.06)
@@ -833,6 +1230,7 @@ final class ThemeStore {
         glassOpacity: Double = 0.58,
         glassFrost: GlassFrostLevel = .ultraThin,
         glassTintHex: String? = nil,
+        uiStudio: UIStudioConfig = .standard,
         fontScale: Double = 18,
         customFontName: String = "system-serif",
         lyricFontName: String = "system-sans"
@@ -846,16 +1244,18 @@ final class ThemeStore {
         self.glassOpacity = min(max(glassOpacity, 0.0), 1.0)
         self.glassFrost = glassFrost
         self.glassTintHex = glassTintHex
+        self.uiStudio = uiStudio
         self.fontScale = fontScale
         self.customFontName = customFontName
         self.lyricFontName = lyricFontName
         rebuildCachedColors()
     }
 
-    /// Applies one of the 10 iconic full-app design paradigms — transforming geometry, materials, ambient backdrop, typography & controls cohesively.
+    /// Applies one of the 13 iconic full-app design paradigms — transforming geometry, materials, texture, ambient backdrop, typography & controls cohesively.
     func applyUITemplate(_ template: AppUIStyleTemplate) {
         uiTemplate = template
         glassTintHex = nil
+        uiStudio.resetVisualOverrides()
         switch template {
         case .liquidGlass:
             metallicFinish = .none
@@ -863,6 +1263,24 @@ final class ThemeStore {
             background = .snowWhite
             glassOpacity = 0.58
             glassFrost = .ultraThin
+        case .claymorphism:
+            metallicFinish = .none
+            homeBackdropMode = .metallicSilk
+            background = HSBColor(baseHex: "#F2EAE1", saturation: 0.07, brightness: 0.95)
+            glassOpacity = 1.0
+            glassFrost = .clear
+        case .soft3DRealism:
+            metallicFinish = .none
+            homeBackdropMode = .metallicSilk
+            background = HSBColor(baseHex: "#E9ECF1", saturation: 0.03, brightness: 0.94)
+            glassOpacity = 1.0
+            glassFrost = .clear
+        case .darkElevation:
+            metallicFinish = .none
+            homeBackdropMode = .metallicSilk
+            background = HSBColor(baseHex: "#0E1015", saturation: 0.32, brightness: 0.08)
+            glassOpacity = 1.0
+            glassFrost = .clear
         case .cyberpunk:
             metallicFinish = .liquidSilver
             homeBackdropMode = .metallicSilk
@@ -908,8 +1326,8 @@ final class ThemeStore {
         case .minimalInk:
             metallicFinish = .none
             homeBackdropMode = .metallicSilk
-            background = HSBColor(baseHex: "#F7F5F0", saturation: 0.03, brightness: 0.97)
-            glassOpacity = 0.96
+            background = HSBColor(baseHex: "#F7F4ED", saturation: 0.04, brightness: 0.97)
+            glassOpacity = 0.98
             glassFrost = .clear
         case .hiFiStudio:
             metallicFinish = .none
@@ -924,19 +1342,124 @@ final class ThemeStore {
     var clampedGlassOpacity: Double { min(max(glassOpacity, 0.0), 1.0) }
     var clampedHomeWallpaperBlur: Double { min(max(homeWallpaperBlur, 0.0), 32.0) }
 
-    func cardShape(cornerRadiusOverride: CGFloat? = nil) -> MeineThemeShape {
-        uiTemplate.cardShape(cornerRadiusOverride: cornerRadiusOverride)
+    /// Active surface texture honoring explicit user override (`.none` disables grain; `nil` inherits template signature).
+    var effectiveCanvasTexture: MaterialTextureKind {
+        uiStudio.textureOverride ?? uiTemplate.signatureTexture
     }
 
-    func controlShape() -> MeineThemeShape { uiTemplate.controlShape() }
-    func pillShape() -> MeineThemeShape { uiTemplate.pillShape() }
-    func playOrbShape() -> MeineThemeShape { uiTemplate.playOrbShape() }
+    /// Anti-Moiré split: opaque worlds render card texture on all cards; translucent glass worlds apply micro-frost
+    /// strictly on `.card` & `.floatingChrome` (avoiding beating against canvas grain during 120Hz scroll flings).
+    func effectiveSurfaceTexture(for role: MeineSurfaceRole) -> MaterialTextureKind {
+        let base = effectiveCanvasTexture
+        guard base != .none else { return .none }
+        if uiTemplate.isTranslucentGlassWorld && uiStudio.textureOverride == nil && role == .scrollCard {
+            return .none
+        }
+        return base
+    }
+
+    /// WCAG-clamped texture opacity factoring user intensity slider & iOS Increase Contrast / Reduce Transparency.
+    func effectiveTextureAlpha(for kind: MaterialTextureKind, isHighContrast: Bool, isCanvas: Bool = false) -> Double {
+        guard kind != .none else { return 0.0 }
+        let userIntensity = uiStudio.clampedTextureIntensity
+        guard userIntensity > 0.01 else { return 0.0 }
+        let baseFactor: Double = {
+            if isCanvas {
+                return uiTemplate.isTranslucentGlassWorld ? 0.45 : 0.92
+            }
+            return uiTemplate == .minimalInk ? 0.95 : 0.78
+        }()
+        var alpha = min(kind.maxPeakAlpha * 1.15, kind.maxPeakAlpha * baseFactor * userIntensity)
+        if isHighContrast {
+            alpha *= 0.5
+        }
+        return min(max(alpha, 0.0), 0.16)
+    }
+
+    private var radiusScale: CGFloat { CGFloat(uiStudio.clampedCornerRadiusScale) }
+
+    private func scaledShape(_ base: MeineThemeShape) -> MeineThemeShape {
+        let s = radiusScale
+        guard abs(s - 1.0) > 0.02 else { return base }
+        switch base.kind {
+        case .capsule:
+            return s < 0.72 ? MeineThemeShape(kind: .continuous(max(8, 22 * s))) : base
+        case .continuous(let r):
+            return MeineThemeShape(kind: .continuous(min(max(r * s, 2), 34)))
+        case .chamfered(let c):
+            return MeineThemeShape(kind: .chamfered(min(max(c * s, 4), 18)))
+        case .steppedDeco(let step):
+            return MeineThemeShape(kind: .steppedDeco(min(max(step * s, 4), 15)))
+        }
+    }
+
+    func cardShape(cornerRadiusOverride: CGFloat? = nil) -> MeineThemeShape {
+        scaledShape(uiTemplate.cardShape(cornerRadiusOverride: cornerRadiusOverride))
+    }
+
+    func controlShape() -> MeineThemeShape { scaledShape(uiTemplate.controlShape()) }
+    func pillShape() -> MeineThemeShape { scaledShape(uiTemplate.pillShape()) }
+    func playOrbShape() -> MeineThemeShape { scaledShape(uiTemplate.playOrbShape()) }
+
+    func surfaceShape(for role: MeineSurfaceRole, cornerRadiusOverride: CGFloat? = nil) -> MeineThemeShape {
+        switch role {
+        case .capsule:
+            return pillShape()
+        case .floatingChrome:
+            let base: MeineThemeShape = {
+                switch uiTemplate {
+                case .cyberpunk: return MeineThemeShape(kind: .chamfered(10))
+                case .artDeco: return MeineThemeShape(kind: .steppedDeco(8))
+                case .neoBrutal: return MeineThemeShape(kind: .continuous(3))
+                case .retroCRT: return MeineThemeShape(kind: .continuous(4))
+                case .minimalInk: return MeineThemeShape(kind: .continuous(5))
+                case .hiFiStudio: return MeineThemeShape(kind: .continuous(10))
+                case .soft3DRealism: return MeineThemeShape(kind: .continuous(18))
+                case .darkElevation: return MeineThemeShape(kind: .continuous(16))
+                case .liquidGlass, .claymorphism, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
+                }
+            }()
+            return scaledShape(base)
+        case .card, .scrollCard:
+            return cardShape(cornerRadiusOverride: cornerRadiusOverride)
+        }
+    }
+
+    var effectiveBorderWidth: CGFloat {
+        max(0.5, uiTemplate.borderWidth * CGFloat(uiStudio.clampedBorderStrength))
+    }
+
+    var effectiveDisplayFontDesign: Font.Design {
+        switch uiStudio.fontDesignOverride {
+        case .templateDefault: return uiTemplate.displayFontDesign
+        case .sans: return .default
+        case .rounded: return .rounded
+        case .serif: return .serif
+        case .mono: return .monospaced
+        }
+    }
+
+    var effectiveLabelFontDesign: Font.Design {
+        switch uiStudio.fontDesignOverride {
+        case .templateDefault: return uiTemplate.labelFontDesign
+        case .sans: return .default
+        case .rounded: return .rounded
+        case .serif: return .serif
+        case .mono: return .monospaced
+        }
+    }
 
     func resolvedGlassTintColor(isDark: Bool) -> Color {
         if let hex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
             return Color(hex: hex)
         }
         switch uiTemplate {
+        case .claymorphism:
+            return isDark ? Color(hex: "#282231") : Color(hex: "#FBF6F0")
+        case .soft3DRealism:
+            return isDark ? Color(hex: "#222631") : Color(hex: "#F5F7FB")
+        case .darkElevation:
+            return isDark ? Color(hex: "#1B1F2B") : Color(hex: "#F2F4F8")
         case .cyberpunk:
             return isDark ? Color(hex: "#070D17") : Color(hex: "#EDF6FA")
         case .y3kChrome:
@@ -954,7 +1477,7 @@ final class ThemeStore {
         case .hiFiStudio:
             return isDark ? Color(hex: "#181B24") : Color(hex: "#F2F3F5")
         case .minimalInk:
-            return isDark ? Color(hex: "#17181D") : Color(hex: "#FFFFFF")
+            return isDark ? Color(hex: "#1A1B21") : Color(hex: "#FCF9F2")
         case .liquidGlass:
             return isDark ? Color(hex: "#0D121B") : Color.white
         }
@@ -988,25 +1511,31 @@ final class ThemeStore {
     }
 
     var isDarkCanvas: Bool { ink == .light }
-    var cornerSmall: CGFloat { uiTemplate.controlCornerRadius }
-    var cornerLarge: CGFloat { min(uiTemplate.cardCornerRadius + 6, 30) }
-    var corner: CGFloat { uiTemplate.cardCornerRadius }
-    var cardCornerRadius: CGFloat { uiTemplate.cardCornerRadius }
-    var controlCornerRadius: CGFloat { uiTemplate.controlCornerRadius }
-    var displayFontDesign: Font.Design { uiTemplate.displayFontDesign }
+    var cornerSmall: CGFloat { controlCornerRadius }
+    var cornerLarge: CGFloat { min(cardCornerRadius + 6, 34) }
+    var corner: CGFloat { cardCornerRadius }
+    var cardCornerRadius: CGFloat { min(max(uiTemplate.cardCornerRadius * radiusScale, 2), 34) }
+    var controlCornerRadius: CGFloat { min(max(uiTemplate.controlCornerRadius * radiusScale, 2), 26) }
+    var displayFontDesign: Font.Design { effectiveDisplayFontDesign }
     var defaultPrimaryHex: String { "8ECAE6" }
     var defaultActiveHex: String { "219EBC" }
 
-    /// Light-canvas high-contrast accent (>= 4.8:1 behind white pill labels), harmonized with active UI template.
+    /// Light-canvas high-contrast accent, honoring explicit `UIStudioConfig.customAccentHex` when set.
     var lightFilledAccentHex: String {
+        if let custom = uiStudio.customAccentHex, !custom.isEmpty {
+            return custom
+        }
         if uiTemplate != .liquidGlass {
             return uiTemplate.preferredAccentLightHex
         }
         return metallicFinish == .none ? "177A94" : metallicFinish.accentHex
     }
 
-    /// Dark-canvas / dark-sheet luminous accent (>= 7:1 contrast on dark surfaces), harmonized with active UI template.
+    /// Dark-canvas luminous accent, honoring explicit `UIStudioConfig.customAccentHex` when set.
     var darkFilledAccentHex: String {
+        if let custom = uiStudio.customAccentHex, !custom.isEmpty {
+            return custom
+        }
         if homeBackdropMode == .matrixRain {
             return homeEffectPalette == .albumAuto ? "4ADE80" : homeEffectPalette.tertiaryHex
         }
@@ -1024,14 +1553,14 @@ final class ThemeStore {
         isDarkCanvas ? darkFilledAccentHex : lightFilledAccentHex
     }
 
-    /// Optimal high-contrast text/icon color rendered ON TOP of `filledAccentColor` backgrounds.
-    var filledAccentInkColor: Color { Self.sharedFilledAccentInkColor }
+    /// Optimal WCAG 2.1 contrasting ink rendered ON TOP of `filledAccentColor` backgrounds (reactive to custom accents!).
+    var filledAccentInkColor: Color { _ = colorCacheRevision; return _cachedFilledAccentInkColor }
     var backgroundColor: Color { _ = colorCacheRevision; return _cachedBackgroundColor }
     var elevatedSurfaceColor: Color { _ = colorCacheRevision; return _cachedElevatedSurfaceColor }
     var chipUnselectedFill: Color { _ = colorCacheRevision; return _cachedChipUnselectedFill }
     var chipUnselectedInk: Color { _ = colorCacheRevision; return _cachedInkColor }
     var chipSelectedFill: Color { _ = colorCacheRevision; return _cachedFilledAccentColor }
-    var chipSelectedInk: Color { Self.sharedFilledAccentInkColor }
+    var chipSelectedInk: Color { _ = colorCacheRevision; return _cachedFilledAccentInkColor }
     var chipBorderColor: Color { _ = colorCacheRevision; return _cachedChipBorderColor }
     var surfaceCardFill: Color { _ = colorCacheRevision; return _cachedSurfaceCardFill }
     var successColor: Color { Self.sharedSuccessColor }
@@ -1072,10 +1601,22 @@ final class ThemeStore {
         let bgRGB = background.resolvedRGB()
         _cachedBackgroundColor = Color(red: bgRGB.r, green: bgRGB.g, blue: bgRGB.b)
 
-        // Template-tinted trait-aware primary & secondary ink (gives CRT amber, Art Deco champagne, Cyberpunk ice-white, Aero ocean ink!)
+        // Template-tinted trait-aware primary & secondary ink
         let inkUI = UIColor { traits in
             let dark = traits.userInterfaceStyle == .dark
             switch tpl {
+            case .claymorphism:
+                return dark
+                    ? UIColor(red: 0xF8 / 255.0, green: 0xF2 / 255.0, blue: 0xEB / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x2B / 255.0, green: 0x23 / 255.0, blue: 0x1F / 255.0, alpha: 1.0)
+            case .soft3DRealism:
+                return dark
+                    ? UIColor(red: 0xF2 / 255.0, green: 0xF4 / 255.0, blue: 0xF9 / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x1A / 255.0, green: 0x20 / 255.0, blue: 0x2E / 255.0, alpha: 1.0)
+            case .darkElevation:
+                return dark
+                    ? UIColor(red: 0xF1 / 255.0, green: 0xF4 / 255.0, blue: 0xFB / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x14 / 255.0, green: 0x17 / 255.0, blue: 0x22 / 255.0, alpha: 1.0)
             case .retroCRT:
                 return dark
                     ? UIColor(red: 1.00, green: 0.88, blue: 0.60, alpha: 1.0)
@@ -1107,14 +1648,24 @@ final class ThemeStore {
             if tpl == .retroCRT && traits.userInterfaceStyle == .dark {
                 return UIColor(red: 0xD4 / 255.0, green: 0x9A / 255.0, blue: 0x2A / 255.0, alpha: 0.92)
             }
+            if tpl == .darkElevation && traits.userInterfaceStyle == .dark {
+                return UIColor(red: 0xA1 / 255.0, green: 0xAA / 255.0, blue: 0xBF / 255.0, alpha: 1.0)
+            }
             return inkUI.resolvedColor(with: traits).withAlphaComponent(0.74)
         })
 
-        let lightRGB = HexColor.parse(lightFilledAccentHex)
-        let darkRGB = HexColor.parse(darkFilledAccentHex)
+        let lightHex = lightFilledAccentHex
+        let darkHex = darkFilledAccentHex
+        let lightRGB = HexColor.parse(lightHex)
+        let darkRGB = HexColor.parse(darkHex)
         _cachedFilledAccentColor = Color(uiColor: UIColor { traits in
             let rgb = traits.userInterfaceStyle == .dark ? darkRGB : lightRGB
             return UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
+        })
+        let lightInkUI = UIColor(Color.contrastingInk(forHex: lightHex))
+        let darkInkUI = UIColor(Color.contrastingInk(forHex: darkHex))
+        _cachedFilledAccentInkColor = Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? darkInkUI : lightInkUI
         })
 
         _cachedHairlineBorderColor = Color(uiColor: UIColor { traits in
@@ -1132,6 +1683,12 @@ final class ThemeStore {
             _cachedElevatedSurfaceColor = Color(uiColor: UIColor { traits in
                 let dark = traits.userInterfaceStyle == .dark
                 switch tpl {
+                case .claymorphism:
+                    return dark ? UIColor(red: 0x2A/255, green: 0x23/255, blue: 0x34/255, alpha: 1.0) : UIColor(red: 0xFB/255, green: 0xF5/255, blue: 0xEE/255, alpha: 1.0)
+                case .soft3DRealism:
+                    return dark ? UIColor(red: 0x23/255, green: 0x27/255, blue: 0x33/255, alpha: 1.0) : UIColor(red: 0xF4/255, green: 0xF6/255, blue: 0xFA/255, alpha: 1.0)
+                case .darkElevation:
+                    return dark ? UIColor(red: 0x1E/255, green: 0x22/255, blue: 0x2E/255, alpha: 1.0) : UIColor(red: 0xF0/255, green: 0xF3/255, blue: 0xF8/255, alpha: 1.0)
                 case .cyberpunk:
                     return dark ? UIColor(red: 0x09/255, green: 0x12/255, blue: 0x1F/255, alpha: 0.94) : UIColor(red: 0xEA/255, green: 0xF3/255, blue: 0xF8/255, alpha: 1.0)
                 case .y3kChrome:
@@ -1149,7 +1706,7 @@ final class ThemeStore {
                 case .hiFiStudio:
                     return dark ? UIColor(red: 0x1B/255, green: 0x1F/255, blue: 0x29/255, alpha: 1.0) : UIColor(red: 0xEA/255, green: 0xEC/255, blue: 0xEF/255, alpha: 1.0)
                 case .minimalInk:
-                    return dark ? UIColor(red: 0x18/255, green: 0x19/255, blue: 0x1E/255, alpha: 1.0) : UIColor(red: 0xF2/255, green: 0xF0/255, blue: 0xEB/255, alpha: 1.0)
+                    return dark ? UIColor(red: 0x19/255, green: 0x1A/255, blue: 0x20/255, alpha: 1.0) : UIColor(red: 0xF9/255, green: 0xF6/255, blue: 0xEE/255, alpha: 1.0)
                 case .liquidGlass:
                     if dark { return UIColor(white: 1.0, alpha: 0.08 + alpha * 0.20) }
                     if metallic { return UIColor(white: 1.0, alpha: 0.14 + alpha * 0.68) }
@@ -1161,6 +1718,9 @@ final class ThemeStore {
         _cachedChipUnselectedFill = Color(uiColor: UIColor { traits in
             let dark = traits.userInterfaceStyle == .dark
             switch tpl {
+            case .claymorphism: return dark ? UIColor(red: 0.20, green: 0.17, blue: 0.24, alpha: 1.0) : UIColor(red: 0.96, green: 0.93, blue: 0.89, alpha: 1.0)
+            case .soft3DRealism: return dark ? UIColor(red: 0.12, green: 0.14, blue: 0.19, alpha: 1.0) : UIColor(red: 0.89, green: 0.91, blue: 0.95, alpha: 1.0)
+            case .darkElevation: return dark ? UIColor(red: 0.13, green: 0.15, blue: 0.20, alpha: 1.0) : UIColor(red: 0.91, green: 0.93, blue: 0.96, alpha: 1.0)
             case .cyberpunk: return dark ? UIColor(red: 0.05, green: 0.10, blue: 0.17, alpha: 0.90) : UIColor(red: 0.89, green: 0.95, blue: 0.98, alpha: 1.0)
             case .y3kChrome: return dark ? UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 0.88) : UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1.0)
             case .frutigerAero: return dark ? UIColor(red: 0.08, green: 0.22, blue: 0.34, alpha: 0.86) : UIColor(red: 0.88, green: 0.97, blue: 1.0, alpha: 0.88)
@@ -1169,7 +1729,7 @@ final class ThemeStore {
             case .retroCRT: return dark ? UIColor(red: 0.12, green: 0.085, blue: 0.025, alpha: 1.0) : UIColor(red: 0.97, green: 0.93, blue: 0.84, alpha: 1.0)
             case .cinemaOLED: return dark ? UIColor(red: 0.11, green: 0.12, blue: 0.16, alpha: 1.0) : UIColor(white: 0.0, alpha: 0.06)
             case .hiFiStudio: return dark ? UIColor(red: 0.14, green: 0.155, blue: 0.20, alpha: 1.0) : UIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
-            case .minimalInk: return dark ? UIColor(white: 1.0, alpha: 0.10) : UIColor(white: 0.0, alpha: 0.045)
+            case .minimalInk: return dark ? UIColor(white: 1.0, alpha: 0.10) : UIColor(red: 0.94, green: 0.92, blue: 0.87, alpha: 1.0)
             case .liquidGlass: return dark ? UIColor(white: 1.0, alpha: 0.12) : UIColor(white: 0.0, alpha: 0.06)
             }
         })
@@ -1177,13 +1737,17 @@ final class ThemeStore {
         _cachedChipBorderColor = Color(uiColor: UIColor { traits in
             let dark = traits.userInterfaceStyle == .dark
             switch tpl {
+            case .claymorphism: return dark ? UIColor(white: 1.0, alpha: 0.18) : UIColor(red: 0.78, green: 0.70, blue: 0.62, alpha: 0.36)
+            case .soft3DRealism: return dark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(red: 0.15, green: 0.20, blue: 0.30, alpha: 0.12)
+            case .darkElevation: return dark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 0.0, alpha: 0.10)
             case .cyberpunk: return dark ? UIColor(red: 0.0, green: 0.94, blue: 1.0, alpha: 0.36) : UIColor(red: 0.0, green: 0.43, blue: 0.50, alpha: 0.26)
             case .y3kChrome: return dark ? UIColor(red: 0.82, green: 0.88, blue: 0.98, alpha: 0.34) : UIColor(red: 0.30, green: 0.36, blue: 0.48, alpha: 0.20)
             case .frutigerAero: return dark ? UIColor(red: 0.40, green: 0.85, blue: 1.0, alpha: 0.40) : UIColor(red: 0.0, green: 0.52, blue: 0.78, alpha: 0.30)
             case .neoBrutal: return dark ? UIColor(red: 0.98, green: 0.95, blue: 0.88, alpha: 0.88) : UIColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 0.94)
             case .artDeco: return dark ? UIColor(red: 0.86, green: 0.72, blue: 0.34, alpha: 0.46) : UIColor(red: 0.56, green: 0.42, blue: 0.08, alpha: 0.30)
             case .retroCRT: return dark ? UIColor(red: 1.0, green: 0.69, blue: 0.0, alpha: 0.44) : UIColor(red: 0.63, green: 0.36, blue: 0.0, alpha: 0.30)
-            case .minimalInk, .hiFiStudio: return dark ? UIColor(white: 1.0, alpha: 0.20) : UIColor(white: 0.0, alpha: 0.14)
+            case .minimalInk: return dark ? UIColor(white: 1.0, alpha: 0.19) : UIColor(red: 0.35, green: 0.30, blue: 0.24, alpha: 0.22)
+            case .hiFiStudio: return dark ? UIColor(white: 1.0, alpha: 0.20) : UIColor(white: 0.0, alpha: 0.14)
             case .cinemaOLED: return dark ? UIColor(red: 0.90, green: 0.77, blue: 0.47, alpha: 0.26) : UIColor(white: 0.0, alpha: 0.08)
             case .liquidGlass: return dark ? UIColor(white: 1.0, alpha: 0.16) : UIColor(white: 0.0, alpha: 0.08)
             }
@@ -1192,6 +1756,9 @@ final class ThemeStore {
         _cachedSurfaceCardFill = Color(uiColor: UIColor { traits in
             let dark = traits.userInterfaceStyle == .dark
             switch tpl {
+            case .claymorphism: return dark ? UIColor(red: 0.165, green: 0.14, blue: 0.20, alpha: 1.0) : UIColor(red: 0.99, green: 0.97, blue: 0.94, alpha: 1.0)
+            case .soft3DRealism: return dark ? UIColor(red: 0.14, green: 0.155, blue: 0.20, alpha: 1.0) : UIColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
+            case .darkElevation: return dark ? UIColor(red: 0.095, green: 0.105, blue: 0.145, alpha: 1.0) : UIColor(red: 0.95, green: 0.96, blue: 0.98, alpha: 1.0)
             case .cyberpunk: return dark ? UIColor(red: 0.04, green: 0.075, blue: 0.13, alpha: 0.90) : UIColor(red: 0.93, green: 0.97, blue: 0.99, alpha: 1.0)
             case .y3kChrome: return dark ? UIColor(red: 0.10, green: 0.13, blue: 0.19, alpha: 0.88) : UIColor(red: 0.94, green: 0.955, blue: 0.98, alpha: 1.0)
             case .frutigerAero: return dark ? UIColor(red: 0.06, green: 0.17, blue: 0.27, alpha: 0.84) : UIColor(red: 0.95, green: 0.99, blue: 1.0, alpha: 0.88)
@@ -1200,7 +1767,7 @@ final class ThemeStore {
             case .retroCRT: return dark ? UIColor(red: 0.085, green: 0.06, blue: 0.02, alpha: 0.95) : UIColor(red: 0.99, green: 0.96, blue: 0.90, alpha: 1.0)
             case .cinemaOLED: return dark ? UIColor(red: 0.06, green: 0.065, blue: 0.09, alpha: 1.0) : UIColor(white: 0.0, alpha: 0.045)
             case .hiFiStudio: return dark ? UIColor(red: 0.11, green: 0.125, blue: 0.16, alpha: 1.0) : UIColor(red: 0.95, green: 0.955, blue: 0.965, alpha: 1.0)
-            case .minimalInk: return dark ? UIColor(white: 1.0, alpha: 0.07) : UIColor.white
+            case .minimalInk: return dark ? UIColor(red: 0.105, green: 0.11, blue: 0.13, alpha: 1.0) : UIColor(red: 0.99, green: 0.976, blue: 0.949, alpha: 1.0)
             case .liquidGlass: return dark ? UIColor(white: 1.0, alpha: 0.09) : UIColor(white: 0.0, alpha: 0.045)
             }
         })
@@ -1264,25 +1831,33 @@ final class ThemeStore {
     }
 }
 
-// MARK: - Haptics
+// MARK: - Haptics (Cached MainActor Generators — Zero Per-Tap Allocations)
 
+@MainActor
 enum HapticTap {
-    static func light() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func selection() { UISelectionFeedbackGenerator().selectionChanged() }
-    static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
-    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+    private static let lightGen = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumGen = UIImpactFeedbackGenerator(style: .medium)
+    private static let softGen = UIImpactFeedbackGenerator(style: .soft)
+    private static let rigidGen = UIImpactFeedbackGenerator(style: .rigid)
+    private static let selectionGen = UISelectionFeedbackGenerator()
+    private static let notificationGen = UINotificationFeedbackGenerator()
+
+    static func light() { lightGen.impactOccurred() }
+    static func selection() { selectionGen.selectionChanged() }
+    static func medium() { mediumGen.impactOccurred() }
+    static func success() { notificationGen.notificationOccurred(.success) }
+    static func warning() { notificationGen.notificationOccurred(.warning) }
 
     static func forTemplate(_ template: AppUIStyleTemplate) {
         switch template {
-        case .liquidGlass, .frutigerAero:
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        case .liquidGlass, .claymorphism, .frutigerAero:
+            softGen.impactOccurred()
         case .neoBrutal, .hiFiStudio, .cyberpunk:
-            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
-        case .minimalInk, .cinemaOLED:
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            rigidGen.impactOccurred()
+        case .minimalInk, .soft3DRealism, .darkElevation, .cinemaOLED:
+            lightGen.impactOccurred()
         case .artDeco, .retroCRT, .y3kChrome:
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            mediumGen.impactOccurred()
         }
     }
 }
@@ -1482,10 +2057,12 @@ struct MetallicSilkBackdropView: View {
 }
 
 /// Full-bleed adaptive Home & App Canvas rendered with zero-clock static Metal shaders & optical light fields (0% idle CPU).
-/// Delegates heavy shader layers to an `Equatable` `StaticCanvasBackdropLayer` with `.drawingGroup(opaque: true)` so
-/// scrolling or unrelated AppModel updates never re-evaluate or re-rasterize full-screen Metal backdrops.
+/// Delegates heavy shader layers & tactile canvas textures to an `Equatable` `StaticCanvasBackdropLayer` with `.drawingGroup(opaque: true)`
+/// so scrolling or unrelated AppModel updates never re-evaluate or re-rasterize full-screen Metal/texture backdrops.
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var animated: Bool = false
 
     private var activeSourceBgHex: String? {
@@ -1496,6 +2073,9 @@ struct MetallicCanvasBackground: View {
     var body: some View {
         let dark = app.effectiveCanvasIsDark
         let wallpaper = app.theme.homeWallpaperBlurredImage ?? app.theme.homeWallpaperImage
+        let highContrast = (colorSchemeContrast == .increased) || reduceTransparency
+        let canvasTex = app.theme.effectiveCanvasTexture
+        let canvasTexAlpha = app.theme.effectiveTextureAlpha(for: canvasTex, isHighContrast: highContrast, isCanvas: true)
         StaticCanvasBackdropLayer(
             backdropMode: app.theme.homeBackdropMode,
             uiTemplate: app.theme.uiTemplate,
@@ -1510,7 +2090,9 @@ struct MetallicCanvasBackground: View {
             isDarkHSBCanvas: app.theme.isDarkHSBCanvas,
             wallpaperID: wallpaper.map { ObjectIdentifier($0) },
             wallpaper: wallpaper,
-            allowShader: !ProcessInfo.processInfo.isLowPowerModeEnabled
+            allowShader: !ProcessInfo.processInfo.isLowPowerModeEnabled,
+            textureKind: canvasTex,
+            textureAlphaBucket: Int((canvasTexAlpha * 1000).rounded())
         )
         .equatable()
         .allowsHitTesting(false)
@@ -1532,6 +2114,8 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
     let wallpaperID: ObjectIdentifier?
     let wallpaper: UIImage?
     let allowShader: Bool
+    let textureKind: MaterialTextureKind
+    let textureAlphaBucket: Int
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.backdropMode == rhs.backdropMode
@@ -1546,6 +2130,8 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             && lhs.isDarkHSBCanvas == rhs.isDarkHSBCanvas
             && lhs.wallpaperID == rhs.wallpaperID
             && lhs.allowShader == rhs.allowShader
+            && lhs.textureKind == rhs.textureKind
+            && lhs.textureAlphaBucket == rhs.textureAlphaBucket
     }
 
     private var paletteTri: (Color, Color, Color) {
@@ -1556,6 +2142,55 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
     private var templateSignatureStaticBackdrop: some View {
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
         switch uiTemplate {
+        case .claymorphism:
+            ZStack {
+                LinearGradient(
+                    colors: dark
+                        ? [srcColor ?? Color(hex: "#1E1924"), Color(hex: "#16121C")]
+                        : [srcColor ?? Color(hex: "#F2EAE1"), Color(hex: "#E8DDD1")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                RadialGradient(
+                    colors: dark
+                        ? [Color(hex: "#F08C6E").opacity(0.10), Color.clear]
+                        : [Color(hex: "#FFF8F0").opacity(0.55), Color.clear],
+                    center: UnitPoint(x: 0.16, y: 0.10),
+                    startRadius: 16,
+                    endRadius: 420
+                )
+            }
+            .ignoresSafeArea()
+        case .soft3DRealism:
+            ZStack {
+                LinearGradient(
+                    colors: dark
+                        ? [srcColor ?? Color(hex: "#1A1D24"), Color(hex: "#13161C")]
+                        : [srcColor ?? Color(hex: "#EBEEF4"), Color(hex: "#DFE4ED")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                RadialGradient(
+                    colors: dark
+                        ? [Color(hex: "#748FFC").opacity(0.08), Color.clear]
+                        : [Color.white.opacity(0.42), Color.clear],
+                    center: UnitPoint(x: 0.20, y: 0.08),
+                    startRadius: 20,
+                    endRadius: 380
+                )
+            }
+            .ignoresSafeArea()
+        case .darkElevation:
+            ZStack {
+                (dark ? (srcColor ?? Color(hex: "#0E1015")) : (srcColor ?? Color(hex: "#ECEFF4")))
+                RadialGradient(
+                    colors: [Color(hex: "#818CF8").opacity(dark ? 0.10 : 0.08), Color.clear],
+                    center: UnitPoint(x: 0.22, y: 0.06),
+                    startRadius: 20,
+                    endRadius: 420
+                )
+            }
+            .ignoresSafeArea()
         case .cinemaOLED:
             ZStack {
                 (dark ? (srcColor ?? Color.black) : (srcColor ?? Color(hex: "#F6F5F1")))
@@ -1583,7 +2218,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1596,8 +2230,8 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             }
             .ignoresSafeArea()
         case .minimalInk:
-            let paperCol = dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0"))
-            let fiberCol = dark ? Color.white.opacity(0.45) : Color(hex: "#6B5E4C")
+            let paperCol = dark ? (srcColor ?? Color(hex: "#141518")) : (srcColor ?? Color(hex: "#F7F4ED"))
+            let fiberCol = dark ? Color(hex: "#D8D4CC").opacity(0.45) : Color(hex: "#6B5B45")
             Group {
                 if allowShader {
                     Rectangle()
@@ -1611,7 +2245,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     paperCol
                 }
@@ -1632,7 +2265,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1660,7 +2292,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1691,7 +2322,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1721,7 +2351,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     paper
                 }
@@ -1743,7 +2372,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     ZStack {
                         LinearGradient(
@@ -1779,7 +2407,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     ZStack {
                         (dark ? (srcColor ?? Color(hex: "#0B0804")) : (srcColor ?? Color(hex: "#FBF3E0")))
@@ -1794,7 +2421,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             }
             .ignoresSafeArea()
         case .liquidGlass:
-            // Sculpted zero-clock optical caustic light field on an opaque RGB base cached via `.drawingGroup(opaque: true)`!
             ZStack {
                 if let srcColor {
                     srcColor
@@ -1817,7 +2443,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                 )
                             )
                         }
-                        .drawingGroup(opaque: true)
                 } else {
                     if dark {
                         LinearGradient(
@@ -1864,7 +2489,8 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
 
     var body: some View {
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
-        Group {
+        let texAlpha = Double(textureAlphaBucket) / 1000.0
+        ZStack {
             switch backdropMode {
             case .solidHSB:
                 if let srcColor {
@@ -1898,7 +2524,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                             .ignoresSafeArea()
                         }
                     }
-                    .drawingGroup(opaque: true)
                 } else {
                     templateSignatureStaticBackdrop
                 }
@@ -1920,7 +2545,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                     )
                                 )
                             }
-                            .drawingGroup(opaque: true)
                     } else {
                         LinearGradient(
                             colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
@@ -1948,7 +2572,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                     )
                                 )
                             }
-                            .drawingGroup(opaque: true)
                     } else {
                         ZStack {
                             Color(hex: "#05070E")
@@ -1980,7 +2603,6 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                                     )
                                 )
                             }
-                            .drawingGroup(opaque: true)
                     } else {
                         LinearGradient(
                             colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
@@ -2016,7 +2638,15 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                 }
                 .ignoresSafeArea()
             }
+
+            // Composite toroidal canvas grain ONCE before `.drawingGroup(opaque: true)` (0% per-frame GPU cost!)
+            if texAlpha > 0.004 && textureKind != .none && backdropMode != .personalPhoto {
+                MaterialTextureOverlay(kind: textureKind, isDark: dark, opacity: texAlpha)
+                    .ignoresSafeArea()
+            }
         }
+        .drawingGroup(opaque: true)
+        .ignoresSafeArea()
     }
 }
 
@@ -2092,22 +2722,54 @@ struct MetallicFinishPickerView: View {
     }
 }
 
-/// Rich live-geometry 10-paradigm UI Style Picker — each card previews the real silhouette, material, border & tagline of its design world.
+/// Rich live-geometry 13-paradigm UI Style Picker with Light/Dark filtering — each card previews the real silhouette, texture, border & tagline of its design world.
 struct AppUITemplatePickerView: View {
+    enum PolarityFilter: String, CaseIterable, Identifiable {
+        case all = "Tất cả"
+        case light = "Sáng"
+        case dark = "Tối"
+        var id: String { rawValue }
+    }
+
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var showHeader: Bool = true
+    var showFilterTabs: Bool = true
     var onSelect: ((AppUIStyleTemplate) -> Void)? = nil
+
+    @State private var filter: PolarityFilter = .all
+
+    private var filteredTemplates: [AppUIStyleTemplate] {
+        switch filter {
+        case .all: return AppUIStyleTemplate.allCases
+        case .light: return AppUIStyleTemplate.allCases.filter { !$0.forcesDarkCanvas }
+        case .dark: return AppUIStyleTemplate.allCases.filter { $0.forcesDarkCanvas }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if showHeader {
-                Text("Phong cách giao diện")
-                    .font(.subheadline.weight(.semibold))
+            if showHeader || showFilterTabs {
+                HStack(spacing: 10) {
+                    if showHeader {
+                        Text("Phong cách giao diện")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Spacer(minLength: 4)
+                    if showFilterTabs {
+                        Picker("Bộ lọc sáng tối", selection: $filter) {
+                            ForEach(PolarityFilter.allCases) { f in
+                                Text(f.rawValue).tag(f)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 186)
+                    }
+                }
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
-                    ForEach(AppUIStyleTemplate.allCases) { tpl in
+                    ForEach(filteredTemplates) { tpl in
                         let picked = app.theme.uiTemplate == tpl
                         Button {
                             HapticTap.forTemplate(tpl)
@@ -2148,7 +2810,7 @@ struct AppUITemplatePickerView: View {
                         .accessibilityAddTraits(picked ? .isSelected : [])
                     }
                 }
-                .padding(.vertical, 3)
+                .padding(.vertical, 4)
             }
         }
     }
@@ -2159,6 +2821,9 @@ struct AppUITemplatePickerView: View {
         let accent = Color(hex: tpl.forcesDarkCanvas ? tpl.preferredAccentDarkHex : tpl.preferredAccentLightHex)
         let cardFill: Color = {
             switch tpl {
+            case .claymorphism: return Color(hex: "#FFF9F2")
+            case .soft3DRealism: return Color(hex: "#F6F8FC")
+            case .darkElevation: return Color(hex: "#1E222E")
             case .cyberpunk: return Color(hex: "#0A1526").opacity(0.92)
             case .y3kChrome: return Color(hex: "#263042").opacity(0.92)
             case .frutigerAero: return Color.white.opacity(0.82)
@@ -2167,7 +2832,7 @@ struct AppUITemplatePickerView: View {
             case .retroCRT: return Color(hex: "#181105")
             case .cinemaOLED: return Color(hex: "#101218")
             case .hiFiStudio: return Color(hex: "#202430")
-            case .minimalInk: return Color.white
+            case .minimalInk: return Color(hex: "#FCF9F2")
             case .liquidGlass: return Color.white.opacity(0.76)
             }
         }()
@@ -2175,6 +2840,21 @@ struct AppUITemplatePickerView: View {
         ZStack {
             // 1. Paradigm signature miniature backdrop
             switch tpl {
+            case .claymorphism:
+                ZStack {
+                    LinearGradient(colors: [Color(hex: "#F2EAE1"), Color(hex: "#E5D8CB")], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    Circle()
+                        .fill(Color(hex: "#E06D53").opacity(0.18))
+                        .frame(width: 44, height: 44)
+                        .offset(x: 42, y: -22)
+                }
+            case .soft3DRealism:
+                LinearGradient(colors: [Color(hex: "#ECEFF5"), Color(hex: "#DCE2EC")], startPoint: .topLeading, endPoint: .bottomTrailing)
+            case .darkElevation:
+                ZStack {
+                    Color(hex: "#0E1015")
+                    RadialGradient(colors: [Color(hex: "#818CF8").opacity(0.24), .clear], center: .topLeading, startRadius: 4, endRadius: 80)
+                }
             case .cyberpunk:
                 ZStack {
                     LinearGradient(colors: [Color(hex: "#030710"), Color(hex: "#081424")], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -2226,21 +2906,25 @@ struct AppUITemplatePickerView: View {
             case .hiFiStudio:
                 LinearGradient(colors: [Color(hex: "#20242E"), Color(hex: "#12141B"), Color(hex: "#0B0D12")], startPoint: .top, endPoint: .bottom)
             case .minimalInk:
-                Color(hex: "#F7F5F0")
+                ZStack {
+                    Color(hex: "#F7F4ED")
+                    MaterialTextureOverlay(kind: .paperTooth, isDark: false, opacity: 0.14)
+                }
             case .liquidGlass:
                 LinearGradient(colors: [Color(hex: "#E8F0FA"), Color(hex: "#D2E2F4"), Color(hex: "#EEF3FA")], startPoint: .topLeading, endPoint: .bottomTrailing)
             }
 
             // 2. Miniature UI anatomy (Card + CTA + TabBar sliver in paradigm's true geometry)
+            let miniCardShape = tpl.cardShape(cornerRadiusOverride: tpl == .cyberpunk ? 6 : (tpl == .neoBrutal ? 2 : (tpl == .claymorphism ? 12 : 8)))
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: tpl == .minimalInk || tpl == .neoBrutal ? 2 : (tpl == .cyberpunk || tpl == .retroCRT ? 2 : 5), style: .continuous)
-                        .fill(accent.opacity(tpl == .y3kChrome ? 0.90 : 0.92))
+                    RoundedRectangle(cornerRadius: tpl == .minimalInk || tpl == .neoBrutal ? 2 : (tpl == .cyberpunk || tpl == .retroCRT ? 2 : (tpl == .claymorphism ? 7 : 5)), style: .continuous)
+                        .fill(accent.opacity(tpl == .y3kChrome ? 0.90 : 0.94))
                         .frame(width: 22, height: 22)
                         .overlay(
                             Image(systemName: tpl.symbol)
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(tpl.forcesDarkCanvas ? Color(hex: "#070B12") : .white)
+                                .foregroundStyle(Color.contrastingInk(forHex: tpl.forcesDarkCanvas ? tpl.preferredAccentDarkHex : tpl.preferredAccentLightHex))
                         )
                     VStack(alignment: .leading, spacing: 3) {
                         Capsule()
@@ -2255,24 +2939,24 @@ struct AppUITemplatePickerView: View {
                         Circle()
                             .fill(Color(hex: "#FF6B2B"))
                             .frame(width: 5, height: 5)
-                            .shadow(color: Color(hex: "#FF6B2B").opacity(0.8), radius: 2)
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .background(cardFill, in: tpl.cardShape(cornerRadiusOverride: tpl == .cyberpunk ? 6 : (tpl == .neoBrutal ? 2 : 8)))
+                .background {
+                    ZStack {
+                        if tpl == .neoBrutal {
+                            miniCardShape.fill(Color(hex: "#141518")).offset(x: 2.5, y: 2.5)
+                        }
+                        miniCardShape.fill(cardFill)
+                    }
+                }
                 .overlay(
-                    tpl.cardShape(cornerRadiusOverride: tpl == .cyberpunk ? 6 : (tpl == .neoBrutal ? 2 : 8))
+                    miniCardShape
                         .strokeBorder(
                             miniatureCardBorder(for: tpl),
-                            lineWidth: tpl == .neoBrutal ? 1.5 : 0.75
+                            lineWidth: tpl == .neoBrutal ? 1.5 : (tpl == .claymorphism ? 1.4 : 0.75)
                         )
-                )
-                .shadow(
-                    color: tpl == .neoBrutal ? Color(hex: "#141518") : .clear,
-                    radius: 0,
-                    x: tpl == .neoBrutal ? 2.5 : 0,
-                    y: tpl == .neoBrutal ? 2.5 : 0
                 )
 
                 // Mini CTA + floating bar sliver
@@ -2321,6 +3005,16 @@ struct AppUITemplatePickerView: View {
                 shape.strokeBorder(Color(hex: "#141518"), lineWidth: picked ? 2.4 : 1.6)
             } else if tpl == .retroCRT {
                 shape.strokeBorder(Color(hex: "#FFB000").opacity(picked ? 0.95 : 0.50), lineWidth: picked ? 1.9 : 1.0)
+            } else if tpl == .claymorphism {
+                shape.strokeBorder(
+                    picked ? app.theme.filledAccentColor : Color.white.opacity(0.85),
+                    lineWidth: picked ? 2.2 : 1.6
+                )
+            } else if tpl == .darkElevation {
+                shape.strokeBorder(
+                    picked ? app.theme.filledAccentColor : Color.white.opacity(0.18),
+                    lineWidth: picked ? 2.0 : 0.9
+                )
             } else {
                 shape.strokeBorder(
                     picked ? app.theme.filledAccentColor : (tpl == .cinemaOLED ? Color(hex: "#E5C478").opacity(0.40) : Color.primary.opacity(0.16)),
@@ -2332,6 +3026,9 @@ struct AppUITemplatePickerView: View {
 
     private func miniatureCardBorder(for tpl: AppUIStyleTemplate) -> Color {
         switch tpl {
+        case .claymorphism: return Color.white.opacity(0.90)
+        case .soft3DRealism: return Color.black.opacity(0.12)
+        case .darkElevation: return Color.white.opacity(0.18)
         case .cyberpunk: return Color(hex: "#00F0FF").opacity(0.50)
         case .y3kChrome: return Color.white.opacity(0.45)
         case .neoBrutal: return Color(hex: "#141518")
@@ -2339,9 +3036,634 @@ struct AppUITemplatePickerView: View {
         case .retroCRT: return Color(hex: "#FFB000").opacity(0.60)
         case .frutigerAero: return Color(hex: "#0077B6").opacity(0.35)
         case .cinemaOLED: return Color(hex: "#E5C478").opacity(0.40)
-        case .minimalInk: return Color.black.opacity(0.16)
+        case .minimalInk: return Color(hex: "#5A4E3F").opacity(0.22)
         case .hiFiStudio, .liquidGlass: return Color.white.opacity(0.22)
         }
+    }
+}
+
+/// Unified progressive-disclosure Custom UI Studio shared across Settings and the Home Quick Appearance Drawer.
+/// Top layer exposes Live Preview, 13-World Carousel, 3-Segment Layout (`Lưới | Bento | Gọn`) & 4 1-Tap Recipes;
+/// fine-grained material, geometry, accent, typography & backdrop controls live in 3 clean collapsible DisclosureGroups.
+struct MeineAppearanceStudioView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var showTitleHeader: Bool = true
+
+    @State private var expandMaterial = false
+    @State private var expandGeometry = false
+    @State private var expandAccentFont = false
+    @State private var wallpaperItem: PhotosPickerItem? = nil
+    @State private var accentPickerColor: Color = Color(hex: "#177A94")
+
+    private let curatedAccentHexes: [(name: String, hex: String)] = [
+        ("Ngọc bích", "#177A94"),
+        ("Đất nung", "#D95D39"),
+        ("Cobalt 3D", "#3B5BDB"),
+        ("Tím sáng", "#818CF8"),
+        ("Vàng gốm", "#C98A1C"),
+        ("Đỏ Zine", "#E63946"),
+        ("Xanh rêu", "#2D6A4F"),
+        ("Hồng san hô", "#E05A88")
+    ]
+
+    private var effectPalettes: [AudioEffectPalette] {
+        AudioEffectPalette.allCases.filter { $0 != .albumAuto }
+    }
+
+    var body: some View {
+        @Bindable var theme = app.theme
+        VStack(alignment: .leading, spacing: 18) {
+            if showTitleHeader {
+                studioTitleHeader(theme: theme)
+            }
+
+            livePreviewCard(theme: theme)
+            AppUITemplatePickerView(showHeader: true, showFilterTabs: true)
+            homeLayoutSection(theme: theme)
+            quickRecipesSection(theme: theme)
+
+            Divider()
+
+            DisclosureGroup(isExpanded: $expandMaterial) {
+                materialDisclosureContent(theme: theme)
+                    .padding(.top, 10)
+            } label: {
+                Label("Chất liệu, Vân & Nền", systemImage: "square.on.square.intersection.dashed")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.inkColor)
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .tint(theme.filledAccentColor)
+
+            DisclosureGroup(isExpanded: $expandGeometry) {
+                geometryDisclosureContent(theme: theme)
+                    .padding(.top, 10)
+            } label: {
+                Label("Hình khối & Chiều sâu", systemImage: "cube")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.inkColor)
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .tint(theme.filledAccentColor)
+
+            DisclosureGroup(isExpanded: $expandAccentFont) {
+                accentFontDisclosureContent(theme: theme)
+                    .padding(.top, 10)
+            } label: {
+                Label("Màu nhấn & Kiểu chữ", systemImage: "paintpalette")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.inkColor)
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .tint(theme.filledAccentColor)
+        }
+        .onAppear {
+            accentPickerColor = Color(hex: app.theme.uiStudio.customAccentHex ?? app.theme.defaultFilledAccentHex)
+        }
+        .onChange(of: wallpaperItem) { _, picked in
+            guard let picked else { return }
+            Task {
+                if let data = try? await picked.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    HomeWallpaperStore.saveWallpaperData(data)
+                    let prepared = img.preparingForDisplay() ?? img
+                    await MainActor.run {
+                        app.theme.homeWallpaperImage = prepared
+                        app.theme.homeBackdropMode = .personalPhoto
+                        app.persistSoon()
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func studioTitleHeader(theme: ThemeStore) -> some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Studio Giao diện")
+                    .font(.system(.headline, design: theme.effectiveDisplayFontDesign).weight(.bold))
+                Text("\(theme.uiTemplate.title) · \(theme.effectiveCanvasTexture.title)")
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryInkColor)
+            }
+            Spacer()
+            if theme.uiStudio.hasCustomStyling || theme.glassTintHex != nil {
+                Button("Mặc định mẫu") {
+                    HapticTap.forTemplate(theme.uiTemplate)
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        theme.uiStudio.resetVisualOverrides()
+                        theme.glassTintHex = nil
+                    }
+                    app.persistSoon()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.filledAccentColor)
+                .frame(minHeight: 44)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func homeLayoutSection(theme: ThemeStore) -> some View {
+        @Bindable var bindableTheme = theme
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Bố cục trang chủ")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(theme.uiStudio.homeCardLayout == .bento ? "Thẻ nổi bất đối xứng" : (theme.uiStudio.homeCardLayout == .compact ? "Danh sách gọn" : "Lưới bìa tiêu chuẩn"))
+                    .font(.caption2)
+                    .foregroundStyle(theme.secondaryInkColor)
+            }
+            Picker("Bố cục trang chủ", selection: $bindableTheme.uiStudio.homeCardLayout) {
+                ForEach(HomeCardLayoutMode.allCases) { mode in
+                    Label(mode.title, systemImage: mode.symbol).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: theme.uiStudio.homeCardLayout) { _, _ in
+                HapticTap.selection()
+                app.persistSoon()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quickRecipesSection(theme: ThemeStore) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Gợi ý tinh chỉnh nhanh")
+                .font(.subheadline.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(UIStudioRecipe.allCases) { recipe in
+                        let active = isRecipeActive(recipe, studio: theme.uiStudio)
+                        MeineChoiceChip(title: recipe.title, systemImage: recipe.symbol, isSelected: active) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                theme.uiStudio.applyRecipe(recipe)
+                            }
+                            app.persistSoon()
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func materialDisclosureContent(theme: ThemeStore) -> some View {
+        @Bindable var bindableTheme = theme
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Vân chất liệu bề mặt")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryInkColor)
+                    Spacer()
+                    Text(theme.effectiveCanvasTexture.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.filledAccentColor)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        MeineChoiceChip(
+                            title: "Theo mẫu",
+                            systemImage: "sparkles",
+                            isSelected: theme.uiStudio.textureOverride == nil
+                        ) {
+                            theme.uiStudio.textureOverride = nil
+                            app.persistSoon()
+                        }
+                        ForEach(MaterialTextureKind.allCases) { kind in
+                            MeineChoiceChip(
+                                title: kind.title,
+                                systemImage: kind.symbol,
+                                isSelected: theme.uiStudio.textureOverride == kind
+                            ) {
+                                theme.uiStudio.textureOverride = kind
+                                if kind != .none && theme.uiStudio.textureIntensity < 0.1 {
+                                    theme.uiStudio.textureIntensity = 1.0
+                                }
+                                app.persistSoon()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Độ nhám / rõ vân")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryInkColor)
+                    Spacer()
+                    Text("\(Int((theme.uiStudio.clampedTextureIntensity * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(theme.filledAccentColor)
+                }
+                Slider(
+                    value: $bindableTheme.uiStudio.textureIntensity,
+                    in: 0.0...1.6,
+                    step: 0.05,
+                    onEditingChanged: { editing in if !editing { app.persistSoon() } }
+                )
+                .tint(theme.filledAccentColor)
+            }
+
+            Divider()
+
+            backdropModeControls(theme: theme)
+
+            if theme.uiTemplate.usesGlassMaterial {
+                Divider()
+                glassMaterialControls(theme: theme)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func backdropModeControls(theme: ThemeStore) -> some View {
+        @Bindable var bindableTheme = theme
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Nền trang chủ")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.secondaryInkColor)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(HomeBackdropMode.allCases) { mode in
+                        MeineChoiceChip(
+                            title: mode.title,
+                            systemImage: mode.symbol,
+                            isSelected: theme.homeBackdropMode == mode
+                        ) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                theme.homeBackdropMode = mode
+                            }
+                            app.persistSoon()
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            switch theme.homeBackdropMode {
+            case .metallicSilk:
+                if theme.uiTemplate == .liquidGlass || theme.uiTemplate == .minimalInk {
+                    MetallicFinishPickerView(selection: $bindableTheme.metallicFinish) {
+                        app.persistSoon()
+                    }
+                    if theme.metallicFinish == .none {
+                        HSBColorMatrixView(color: $bindableTheme.background) {
+                            app.persistSoon()
+                        }
+                    }
+                }
+            case .matrixRain, .hollowGradient, .auroraHalo:
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(effectPalettes) { pal in
+                            let picked = theme.homeEffectPalette == pal
+                            Button {
+                                HapticTap.selection()
+                                theme.homeEffectPalette = pal
+                                app.persistSoon()
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(LinearGradient(colors: [Color(hex: pal.primaryHex), Color(hex: pal.secondaryHex)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .frame(width: 16, height: 16)
+                                    Text(pal.title)
+                                        .font(.system(.caption, design: theme.effectiveLabelFontDesign).weight(picked ? .bold : .medium))
+                                        .foregroundStyle(picked ? theme.chipSelectedInk : theme.chipUnselectedInk)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(picked ? theme.chipSelectedFill : theme.chipUnselectedFill, in: theme.pillShape())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            case .personalPhoto:
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        PhotosPicker(selection: $wallpaperItem, matching: .images) {
+                            Label(theme.homeWallpaperImage == nil ? "Chọn ảnh nền" : "Đổi ảnh nền", systemImage: "photo.badge.plus")
+                                .font(.system(.subheadline, design: theme.effectiveLabelFontDesign).weight(.semibold))
+                                .foregroundStyle(theme.filledAccentInkColor)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(theme.filledAccentColor, in: theme.controlShape())
+                        }
+                        .buttonStyle(.plain)
+
+                        if theme.homeWallpaperImage != nil {
+                            Button {
+                                HapticTap.light()
+                                HomeWallpaperStore.clearWallpaper()
+                                theme.homeWallpaperImage = nil
+                                theme.homeBackdropMode = .metallicSilk
+                                app.persistSoon()
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(MeineButtonStyle(.destructive, fullWidth: false, compact: true))
+                            .accessibilityLabel("Xoá ảnh nền")
+                        }
+                    }
+                    if theme.homeWallpaperImage != nil {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Độ mờ ảnh nền")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.secondaryInkColor)
+                                Spacer()
+                                Text(theme.clampedHomeWallpaperBlur < 0.5 ? "Rõ nét" : "\(Int(theme.clampedHomeWallpaperBlur.rounded())) pt")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(theme.filledAccentColor)
+                            }
+                            Slider(
+                                value: $bindableTheme.homeWallpaperBlur,
+                                in: 0...32,
+                                step: 1,
+                                onEditingChanged: { editing in if !editing { app.persistSoon() } }
+                            )
+                            .tint(theme.filledAccentColor)
+                        }
+                    }
+                }
+            case .solidHSB:
+                HSBColorMatrixView(color: $bindableTheme.background) {
+                    app.persistSoon()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func glassMaterialControls(theme: ThemeStore) -> some View {
+        @Bindable var bindableTheme = theme
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Độ đục kính")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.secondaryInkColor)
+                Spacer()
+                Text("\(Int((theme.clampedGlassOpacity * 100).rounded()))%")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(theme.filledAccentColor)
+            }
+            Slider(
+                value: $bindableTheme.glassOpacity,
+                in: 0.0...1.0,
+                onEditingChanged: { editing in if !editing { app.persistSoon() } }
+            )
+            .tint(theme.filledAccentColor)
+
+            Picker("Độ mờ sương kính", selection: $bindableTheme.glassFrost) {
+                ForEach(GlassFrostLevel.allCases) { level in
+                    Text(level.title).tag(level)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: theme.glassFrost) { _, _ in app.persistSoon() }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(GlassTintPreset.allCases) { preset in
+                        let picked = theme.glassTintHex == preset.hex
+                        Button {
+                            HapticTap.selection()
+                            theme.glassTintHex = preset.hex
+                            app.persistSoon()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(hex: preset.swatchHex))
+                                    .frame(width: 14, height: 14)
+                                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.6))
+                                Text(preset.title)
+                                    .font(.caption.weight(picked ? .bold : .medium))
+                                    .foregroundStyle(picked ? theme.chipSelectedInk : theme.chipUnselectedInk)
+                            }
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 44)
+                            .background(picked ? theme.chipSelectedFill : theme.chipUnselectedFill, in: theme.pillShape())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func geometryDisclosureContent(theme: ThemeStore) -> some View {
+        @Bindable var bindableTheme = theme
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Độ bo góc")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryInkColor)
+                    Spacer()
+                    Text("\(Int((theme.uiStudio.clampedCornerRadiusScale * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(theme.filledAccentColor)
+                }
+                Slider(
+                    value: $bindableTheme.uiStudio.cornerRadiusScale,
+                    in: 0.5...1.4,
+                    step: 0.05,
+                    onEditingChanged: { editing in if !editing { app.persistSoon() } }
+                )
+                .tint(theme.filledAccentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Chiều sâu & Bóng nổi")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryInkColor)
+                    Spacer()
+                    Text("\(Int((theme.uiStudio.clampedElevationIntensity * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(theme.filledAccentColor)
+                }
+                Slider(
+                    value: $bindableTheme.uiStudio.elevationIntensity,
+                    in: 0.0...1.5,
+                    step: 0.05,
+                    onEditingChanged: { editing in if !editing { app.persistSoon() } }
+                )
+                .tint(theme.filledAccentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Độ đậm đường viền")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryInkColor)
+                    Spacer()
+                    Text("\(Int((theme.uiStudio.clampedBorderStrength * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(theme.filledAccentColor)
+                }
+                Slider(
+                    value: $bindableTheme.uiStudio.borderStrength,
+                    in: 0.5...1.5,
+                    step: 0.05,
+                    onEditingChanged: { editing in if !editing { app.persistSoon() } }
+                )
+                .tint(theme.filledAccentColor)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func accentFontDisclosureContent(theme: ThemeStore) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Màu nhấn chủ đạo")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryInkColor)
+                    Spacer()
+                    if theme.uiStudio.customAccentHex != nil {
+                        Button("Theo mẫu") {
+                            HapticTap.selection()
+                            theme.uiStudio.customAccentHex = nil
+                            app.persistSoon()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.filledAccentColor)
+                        .frame(minHeight: 44)
+                    }
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(curatedAccentHexes, id: \.hex) { swatch in
+                            let selected = theme.uiStudio.customAccentHex?.caseInsensitiveCompare(swatch.hex) == .orderedSame
+                            Button {
+                                HapticTap.selection()
+                                theme.uiStudio.customAccentHex = swatch.hex
+                                accentPickerColor = Color(hex: swatch.hex)
+                                app.persistSoon()
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: swatch.hex))
+                                    .frame(width: 32, height: 32)
+                                    .overlay {
+                                        if selected {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(Color.contrastingInk(forHex: swatch.hex))
+                                        }
+                                    }
+                                    .overlay(
+                                        Circle().strokeBorder(selected ? theme.inkColor : Color.primary.opacity(0.18), lineWidth: selected ? 2.2 : 0.8)
+                                    )
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(swatch.name)
+                        }
+                    }
+                }
+
+                ColorPicker("Màu nhấn tuỳ chỉnh", selection: $accentPickerColor, supportsOpacity: false)
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .onChange(of: accentPickerColor) { _, newColor in
+                        let hex = newColor.toHexString()
+                        if theme.uiStudio.customAccentHex?.caseInsensitiveCompare(hex) != .orderedSame {
+                            theme.uiStudio.customAccentHex = hex
+                            app.persistSoon()
+                        }
+                    }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Kiểu chữ giao diện")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.secondaryInkColor)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(FontDesignOverride.allCases) { opt in
+                            MeineChoiceChip(
+                                title: opt.title,
+                                isSelected: theme.uiStudio.fontDesignOverride == opt
+                            ) {
+                                theme.uiStudio.fontDesignOverride = opt
+                                app.persistSoon()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func isRecipeActive(_ recipe: UIStudioRecipe, studio: UIStudioConfig) -> Bool {
+        switch recipe {
+        case .templateDefault: return !studio.hasCustomStyling
+        case .tactilePaper: return studio.textureOverride == .paperTooth && studio.clampedTextureIntensity > 1.2
+        case .sculpted3D: return studio.textureOverride == .matteClay && studio.clampedElevationIntensity > 1.25
+        case .minimalFlat: return studio.textureOverride == .none && studio.clampedElevationIntensity < 0.05
+        }
+    }
+
+    @ViewBuilder
+    private func livePreviewCard(theme: ThemeStore) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                theme.controlShape()
+                    .fill(theme.filledAccentColor)
+                    .frame(width: 44, height: 44)
+                    .overlay(
+                        Image(systemName: theme.uiTemplate.symbol)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(theme.filledAccentInkColor)
+                    )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(theme.uiTemplate.title)
+                        .font(.system(.subheadline, design: theme.effectiveDisplayFontDesign).weight(.bold))
+                        .foregroundStyle(theme.inkColor)
+                    Text("\(theme.effectiveCanvasTexture.title) · Bo \(Int((theme.uiStudio.clampedCornerRadiusScale * 100).rounded()))% · Nổi \(Int((theme.uiStudio.clampedElevationIntensity * 100).rounded()))%")
+                        .font(.system(.caption2, design: theme.effectiveLabelFontDesign))
+                        .foregroundStyle(theme.secondaryInkColor)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 8) {
+                Text("Xem ngay")
+                    .font(.system(.caption, design: theme.effectiveLabelFontDesign).weight(.semibold))
+                    .foregroundStyle(theme.filledAccentInkColor)
+                    .padding(.horizontal, 13)
+                    .frame(height: 32)
+                    .background(theme.filledAccentColor, in: theme.controlShape())
+
+                Text(theme.uiStudio.homeCardLayout.title)
+                    .font(.system(.caption, design: theme.effectiveLabelFontDesign).weight(.medium))
+                    .foregroundStyle(theme.chipUnselectedInk)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(theme.chipUnselectedFill, in: theme.pillShape())
+                    .overlay(theme.pillShape().strokeBorder(theme.chipBorderColor, lineWidth: theme.effectiveBorderWidth))
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .meineSurface(.card, cornerRadius: theme.cardCornerRadius, border: theme.hairlineBorderColor)
     }
 }
 
@@ -2353,7 +3675,7 @@ enum MeineButtonRole: Sendable, Equatable {
     case destructive
 }
 
-/// Single cohesive ButtonStyle that structurally morphs across all 10 `AppUIStyleTemplate` paradigms
+/// Single cohesive ButtonStyle that structurally morphs across all 13 `AppUIStyleTemplate` paradigms
 /// with guaranteed 44pt touch targets, single-line scaling, and `accessibilityReduceMotion`.
 struct MeineButtonStyle: ButtonStyle {
     @Environment(AppModel.self) private var app: AppModel?
@@ -2384,8 +3706,11 @@ struct MeineButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let dark = colorScheme == .dark
-        let shape = tpl.controlShape()
-        let borderWidth = tpl.borderWidth
+        let shape = app?.theme.controlShape() ?? tpl.controlShape()
+        let borderWidth = app?.theme.effectiveBorderWidth ?? tpl.borderWidth
+        let labelFont = app?.theme.effectiveLabelFontDesign ?? tpl.labelFontDesign
+        let elevMult = app?.theme.uiStudio.clampedElevationIntensity ?? 1.0
+        let hasCustomAccent = app?.theme.uiStudio.customAccentHex != nil
         let primaryFill = app?.theme.filledAccentColor ?? Color(hex: "#177A94")
         let primaryInk = app?.theme.filledAccentInkColor ?? .white
         let neutralFill = app?.theme.chipUnselectedFill ?? Color.primary.opacity(0.06)
@@ -2397,6 +3722,7 @@ struct MeineButtonStyle: ButtonStyle {
             if let customInk { return customInk }
             switch role {
             case .primary:
+                if hasCustomAccent { return primaryInk }
                 if tpl == .frutigerAero { return .white }
                 if tpl == .artDeco || ((tpl == .y3kChrome || tpl == .retroCRT) && dark) { return Color(hex: "#090D16") }
                 return primaryInk
@@ -2412,6 +3738,7 @@ struct MeineButtonStyle: ButtonStyle {
             if let customFill { return AnyShapeStyle(customFill) }
             switch role {
             case .primary:
+                if hasCustomAccent { return AnyShapeStyle(primaryFill) }
                 if tpl == .y3kChrome {
                     return AnyShapeStyle(
                         LinearGradient(
@@ -2454,6 +3781,28 @@ struct MeineButtonStyle: ButtonStyle {
                 }
                 return AnyShapeStyle(primaryFill)
             case .secondary:
+                if tpl == .claymorphism {
+                    return AnyShapeStyle(
+                        LinearGradient(
+                            colors: dark
+                                ? [Color(hex: "#332B3E"), Color(hex: "#251F2E")]
+                                : [Color(hex: "#FFFBF6"), Color(hex: "#EFE5DA")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                }
+                if tpl == .soft3DRealism {
+                    return AnyShapeStyle(
+                        LinearGradient(
+                            colors: dark
+                                ? [Color(hex: "#292E3B"), Color(hex: "#1E222C")]
+                                : [Color(hex: "#FAFBFD"), Color(hex: "#E8ECF3")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
                 if tpl == .y3kChrome && dark {
                     return AnyShapeStyle(
                         LinearGradient(
@@ -2481,9 +3830,10 @@ struct MeineButtonStyle: ButtonStyle {
         }()
 
         let brutalPress = tpl == .neoBrutal && configuration.isPressed && !reduceMotion
+        let brutalInk = dark ? Color(hex: "#FFF8E7").opacity(0.85) : Color(hex: "#141518")
 
         configuration.label
-            .font(.system(compact ? .caption : .subheadline, design: tpl.labelFontDesign).weight(.semibold))
+            .font(.system(compact ? .caption : .subheadline, design: labelFont).weight(.semibold))
             .lineLimit(1)
             .minimumScaleFactor(0.82)
             .foregroundStyle(ink)
@@ -2491,8 +3841,20 @@ struct MeineButtonStyle: ButtonStyle {
             .frame(minWidth: 44, maxWidth: fullWidth ? .infinity : nil, minHeight: compact ? 40 : 44)
             .background {
                 ZStack {
+                    if tpl == .neoBrutal && elevMult > 0.05 {
+                        let dx = CGFloat(brutalPress ? 0.0 : 3.0 * min(elevMult, 1.35))
+                        shape.fill(brutalInk).offset(x: dx, y: dx)
+                    }
                     shape.fill(backgroundStyle)
-                    if tpl == .frutigerAero && (role == .primary || role == .secondary) {
+                    if tpl == .claymorphism && (role == .primary || role == .secondary) {
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(role == .primary ? 0.28 : (dark ? 0.14 : 0.72)), .clear],
+                                startPoint: .topLeading,
+                                endPoint: .center
+                            )
+                        )
+                    } else if tpl == .frutigerAero && (role == .primary || role == .secondary) {
                         shape.fill(
                             LinearGradient(
                                 colors: [Color.white.opacity(role == .primary ? 0.22 : 0.45), .clear],
@@ -2518,8 +3880,45 @@ struct MeineButtonStyle: ButtonStyle {
             .overlay {
                 if role == .destructive {
                     shape.strokeBorder(destructive.opacity(0.32), lineWidth: borderWidth)
+                } else if tpl == .claymorphism {
+                    ZStack {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(role == .primary ? 0.46 : (dark ? 0.24 : 0.90)), .clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.6
+                        )
+                        shape.inset(by: 1.0).strokeBorder(
+                            LinearGradient(
+                                colors: [.clear, Color.black.opacity(role == .primary ? 0.20 : (dark ? 0.42 : 0.10))],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.8
+                        )
+                    }
+                } else if tpl == .soft3DRealism {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(role == .primary ? 0.38 : (dark ? 0.22 : 0.92)), Color.black.opacity(dark ? 0.42 : 0.14)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: borderWidth
+                    )
+                } else if tpl == .darkElevation {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(role == .primary ? 0.36 : 0.18), Color.white.opacity(0.03)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: borderWidth
+                    )
                 } else if tpl == .neoBrutal {
-                    shape.strokeBorder(dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518"), lineWidth: 1.8)
+                    shape.strokeBorder(dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518"), lineWidth: max(1.6, borderWidth))
                 } else if tpl == .y3kChrome {
                     shape.strokeBorder(
                         LinearGradient(
@@ -2529,16 +3928,16 @@ struct MeineButtonStyle: ButtonStyle {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: role == .primary ? 1.25 : 1.0
+                        lineWidth: role == .primary ? 1.25 : borderWidth
                     )
                 } else if tpl == .artDeco {
-                    shape.strokeBorder(Color(hex: "#F5D67B").opacity(role == .primary ? 0.70 : 0.45), lineWidth: 1.05)
+                    shape.strokeBorder(Color(hex: "#F5D67B").opacity(role == .primary ? 0.70 : 0.45), lineWidth: borderWidth)
                 } else if tpl == .retroCRT {
-                    shape.strokeBorder(Color(hex: "#FFB000").opacity(role == .primary ? 0.85 : 0.46), lineWidth: 1.05)
+                    shape.strokeBorder(Color(hex: "#FFB000").opacity(role == .primary ? 0.85 : 0.46), lineWidth: borderWidth)
                 } else if tpl == .cyberpunk {
                     shape.strokeBorder(
                         role == .primary ? Color.white.opacity(0.45) : neutralBorder,
-                        lineWidth: 1.0
+                        lineWidth: borderWidth
                     )
                 } else if tpl == .hiFiStudio && role != .primary {
                     shape.strokeBorder(
@@ -2547,7 +3946,7 @@ struct MeineButtonStyle: ButtonStyle {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 1.05
+                        lineWidth: borderWidth
                     )
                 } else if tpl == .liquidGlass {
                     shape.strokeBorder(
@@ -2558,24 +3957,26 @@ struct MeineButtonStyle: ButtonStyle {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.85
+                        lineWidth: max(0.8, borderWidth)
                     )
                 } else if role != .primary {
                     shape.strokeBorder(neutralBorder, lineWidth: borderWidth)
                 }
             }
             .meineOptionalShadow(
-                color: tpl == .neoBrutal
-                    ? (dark ? Color(hex: "#FFF8E7").opacity(0.85) : Color(hex: "#141518"))
-                    : ((tpl == .cyberpunk && role == .primary && dark) ? Color(hex: "#00F0FF").opacity(0.24)
-                        : ((tpl == .retroCRT && role == .primary && dark) ? Color(hex: "#FFB000").opacity(0.28) : nil)),
-                radius: tpl == .neoBrutal ? 0 : 8,
-                x: tpl == .neoBrutal ? (brutalPress ? 0 : 3) : 0,
-                y: tpl == .neoBrutal ? (brutalPress ? 0 : 3) : 2
+                color: elevMult <= 0.04 ? nil : (
+                    (tpl == .cyberpunk && role == .primary && dark) ? Color(hex: "#00F0FF").opacity(0.24 * elevMult)
+                    : ((tpl == .retroCRT && role == .primary && dark) ? Color(hex: "#FFB000").opacity(0.28 * elevMult)
+                    : ((tpl == .claymorphism && role == .primary) ? primaryFill.opacity(0.28 * elevMult) : nil))
+                ),
+                radius: CGFloat(8.0 * elevMult),
+                x: 0,
+                y: CGFloat(3.0 * elevMult)
             )
+            .offset(x: brutalPress ? 2 : 0, y: brutalPress ? 2 : 0)
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
-            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.97 : 1.0))
+            .scaleEffect(reduceMotion || tpl == .neoBrutal ? 1.0 : (configuration.isPressed ? 0.97 : 1.0))
             .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.45)
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
     }
@@ -2596,62 +3997,88 @@ struct MeinePlayerControlStyle: ButtonStyle {
     var accent: Color = Color(hex: "#7DD3FC")
     var size: CGFloat = 68
 
-    private func primaryPlayShadowColor(for tpl: AppUIStyleTemplate) -> Color {
+    private func primaryPlayShadowColor(for tpl: AppUIStyleTemplate) -> Color? {
         switch tpl {
         case .cyberpunk: return Color(hex: "#00F0FF").opacity(0.32)
         case .retroCRT: return Color(hex: "#FFB000").opacity(0.35)
-        case .neoBrutal: return Color(hex: "#141518")
+        case .neoBrutal: return nil
         case .y3kChrome: return Color.white.opacity(0.24)
+        case .claymorphism: return Color(hex: "#D95D39").opacity(0.32)
+        case .soft3DRealism: return Color(hex: "#3B5BDB").opacity(0.28)
+        case .darkElevation: return Color(hex: "#818CF8").opacity(0.28)
         default: return Color.black.opacity(0.22)
         }
     }
 
     func makeBody(configuration: Configuration) -> some View {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
-        let shape = role == .primaryPlay ? tpl.playOrbShape() : tpl.pillShape()
+        let shape = role == .primaryPlay ? (app?.theme.playOrbShape() ?? tpl.playOrbShape()) : (app?.theme.pillShape() ?? tpl.pillShape())
 
         Group {
             if role == .primaryPlay {
                 configuration.label
                     .foregroundStyle(
-                        (tpl == .cyberpunk || tpl == .y3kChrome || tpl == .cinemaOLED || tpl == .artDeco || tpl == .retroCRT)
+                        (tpl == .cyberpunk || tpl == .y3kChrome || tpl == .cinemaOLED || tpl == .artDeco || tpl == .retroCRT || tpl == .darkElevation)
                             ? Color(hex: "#070B12")
-                            : (tpl == .liquidGlass ? stageInk : (tpl == .frutigerAero || tpl == .neoBrutal ? .white : stageInverseInk))
+                            : (tpl == .liquidGlass ? stageInk : (tpl == .frutigerAero || tpl == .neoBrutal || tpl == .claymorphism || tpl == .soft3DRealism ? .white : stageInverseInk))
                     )
                     .frame(width: size, height: size)
                     .background {
-                        switch tpl {
-                        case .cyberpunk:
-                            shape.fill(LinearGradient(colors: [Color(hex: "#3AF8FF"), Color(hex: "#00D6EB")], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        case .y3kChrome:
-                            shape.fill(LinearGradient(colors: [.white, Color(hex: "#CBD5E1"), Color(hex: "#94A3B8")], startPoint: .top, endPoint: .bottom))
-                        case .frutigerAero:
-                            shape.fill(LinearGradient(colors: [Color(hex: "#0077B6"), Color(hex: "#004E89")], startPoint: .top, endPoint: .bottom))
-                        case .neoBrutal:
-                            shape.fill(Color(hex: "#E63946"))
-                        case .artDeco:
-                            shape.fill(LinearGradient(colors: [Color(hex: "#F5D67B"), Color(hex: "#D4AF37")], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        case .retroCRT:
-                            shape.fill(Color(hex: "#FFB000"))
-                        case .cinemaOLED:
-                            shape.fill(Color(hex: "#E5C478"))
-                        case .liquidGlass:
-                            ZStack {
-                                shape.fill(stageInk.opacity(0.22))
-                                shape.fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.46), Color.white.opacity(0.08), Color.clear],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
+                        ZStack {
+                            if tpl == .neoBrutal {
+                                shape.fill(Color(hex: "#141518")).offset(x: 3, y: 3)
                             }
-                        case .hiFiStudio, .minimalInk:
-                            shape.fill(stageInk)
+                            switch tpl {
+                            case .claymorphism:
+                                shape.fill(LinearGradient(colors: [Color(hex: "#EA7856"), Color(hex: "#D95D39")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            case .soft3DRealism:
+                                shape.fill(LinearGradient(colors: [Color(hex: "#5C7CFA"), Color(hex: "#3B5BDB")], startPoint: .top, endPoint: .bottom))
+                            case .darkElevation:
+                                shape.fill(LinearGradient(colors: [Color(hex: "#A5B4FC"), Color(hex: "#818CF8")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            case .cyberpunk:
+                                shape.fill(LinearGradient(colors: [Color(hex: "#3AF8FF"), Color(hex: "#00D6EB")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            case .y3kChrome:
+                                shape.fill(LinearGradient(colors: [.white, Color(hex: "#CBD5E1"), Color(hex: "#94A3B8")], startPoint: .top, endPoint: .bottom))
+                            case .frutigerAero:
+                                shape.fill(LinearGradient(colors: [Color(hex: "#0077B6"), Color(hex: "#004E89")], startPoint: .top, endPoint: .bottom))
+                            case .neoBrutal:
+                                shape.fill(Color(hex: "#E63946"))
+                            case .artDeco:
+                                shape.fill(LinearGradient(colors: [Color(hex: "#F5D67B"), Color(hex: "#D4AF37")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            case .retroCRT:
+                                shape.fill(Color(hex: "#FFB000"))
+                            case .cinemaOLED:
+                                shape.fill(Color(hex: "#E5C478"))
+                            case .liquidGlass:
+                                ZStack {
+                                    shape.fill(stageInk.opacity(0.22))
+                                    shape.fill(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.46), Color.white.opacity(0.08), Color.clear],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                                }
+                            case .hiFiStudio, .minimalInk:
+                                shape.fill(stageInk)
+                            }
                         }
                     }
                     .overlay {
                         switch tpl {
+                        case .claymorphism:
+                            shape.strokeBorder(
+                                LinearGradient(colors: [.white.opacity(0.60), .clear, .black.opacity(0.18)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 2.0
+                            )
+                        case .soft3DRealism:
+                            shape.strokeBorder(
+                                LinearGradient(colors: [.white.opacity(0.50), .black.opacity(0.25)], startPoint: .top, endPoint: .bottom),
+                                lineWidth: 1.2
+                            )
+                        case .darkElevation:
+                            shape.strokeBorder(Color.white.opacity(0.38), lineWidth: 1.0)
                         case .cyberpunk:
                             shape.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.2)
                         case .y3kChrome:
@@ -2683,9 +4110,9 @@ struct MeinePlayerControlStyle: ButtonStyle {
                     }
                     .meineOptionalShadow(
                         color: tpl == .minimalInk ? nil : primaryPlayShadowColor(for: tpl),
-                        radius: tpl == .neoBrutal ? 0 : 12,
-                        x: tpl == .neoBrutal ? 3 : 0,
-                        y: tpl == .neoBrutal ? 3 : 4
+                        radius: 12,
+                        x: 0,
+                        y: 4
                     )
             } else {
                 configuration.label
@@ -2712,7 +4139,7 @@ struct MeinePlayerControlStyle: ButtonStyle {
     }
 }
 
-/// Unified semantic choice chip honoring active `AppUIStyleTemplate` geometry, borders & Hi-Fi LED status pip.
+/// Unified semantic choice chip honoring active `AppUIStyleTemplate` geometry, borders, textures & Hi-Fi LED status pip.
 struct MeineChoiceChip: View {
     @Environment(AppModel.self) private var app
     @Environment(\.colorScheme) private var colorScheme
@@ -2724,7 +4151,10 @@ struct MeineChoiceChip: View {
 
     var body: some View {
         let tpl = app.theme.uiTemplate
-        let shape = tpl.pillShape()
+        let shape = app.theme.pillShape()
+        let borderW = app.theme.effectiveBorderWidth
+        let labelFont = app.theme.effectiveLabelFontDesign
+        let elevMult = app.theme.uiStudio.clampedElevationIntensity
         let dark = colorScheme == .dark
         let brutalStroke = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
         Button {
@@ -2742,7 +4172,7 @@ struct MeineChoiceChip: View {
                         .font(.caption.weight(.semibold))
                 }
                 Text(title)
-                    .font(.system(.caption, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
+                    .font(.system(.caption, design: labelFont).weight(isSelected ? .bold : .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
             }
@@ -2750,31 +4180,46 @@ struct MeineChoiceChip: View {
             .padding(.horizontal, 13)
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
             .background {
-                if tpl == .liquidGlass {
-                    if isSelected {
-                        ZStack {
-                            shape.fill(app.theme.chipSelectedFill)
+                ZStack {
+                    if tpl == .neoBrutal && elevMult > 0.05 {
+                        shape.fill(brutalStroke.opacity(dark ? 0.85 : 1.0)).offset(x: 2, y: 2)
+                    }
+                    if tpl == .liquidGlass {
+                        if isSelected {
+                            ZStack {
+                                shape.fill(app.theme.chipSelectedFill)
+                                shape.fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.32), Color.white.opacity(0.05), Color.clear],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                            }
+                        } else {
                             shape.fill(
                                 LinearGradient(
-                                    colors: [Color.white.opacity(0.32), Color.white.opacity(0.05), Color.clear],
+                                    colors: dark
+                                        ? [Color.white.opacity(0.13), Color.white.opacity(0.05)]
+                                        : [Color.white.opacity(0.62), Color.white.opacity(0.36)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
                             )
                         }
-                    } else {
+                    } else if tpl == .soft3DRealism && !isSelected {
                         shape.fill(
                             LinearGradient(
                                 colors: dark
-                                    ? [Color.white.opacity(0.13), Color.white.opacity(0.05)]
-                                    : [Color.white.opacity(0.62), Color.white.opacity(0.36)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                                    ? [Color(hex: "#151820"), Color(hex: "#1F2430")]
+                                    : [Color(hex: "#DDE2EC"), Color(hex: "#ECEFF6")],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
                         )
+                    } else {
+                        shape.fill(isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill)
                     }
-                } else {
-                    shape.fill(isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill)
                 }
             }
             .overlay {
@@ -2791,22 +4236,51 @@ struct MeineChoiceChip: View {
                         ),
                         lineWidth: isSelected ? 1.0 : 0.85
                     )
+                } else if tpl == .claymorphism {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(isSelected ? 0.45 : (dark ? 0.22 : 0.88)), Color.black.opacity(dark ? 0.35 : 0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.4
+                    )
+                } else if tpl == .soft3DRealism {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: isSelected
+                                ? [Color.white.opacity(0.45), Color.black.opacity(0.20)]
+                                : [Color.black.opacity(dark ? 0.45 : 0.14), Color.white.opacity(dark ? 0.16 : 0.80)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: borderW
+                    )
+                } else if tpl == .darkElevation {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(isSelected ? 0.35 : 0.16), Color.white.opacity(0.03)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: borderW
+                    )
                 } else {
                     shape.strokeBorder(
                         isSelected
                             ? (tpl == .y3kChrome ? Color.white.opacity(0.55) : (tpl == .neoBrutal ? brutalStroke : Color.clear))
                             : (tpl == .neoBrutal ? brutalStroke : app.theme.chipBorderColor),
-                        lineWidth: tpl.borderWidth
+                        lineWidth: borderW
                     )
                 }
             }
             .meineOptionalShadow(
-                color: tpl == .neoBrutal
-                    ? brutalStroke.opacity(dark ? 0.85 : 1.0)
-                    : (tpl == .liquidGlass && isSelected ? app.theme.filledAccentColor.opacity(dark ? 0.28 : 0.20) : nil),
-                radius: tpl == .neoBrutal ? 0 : 6,
-                x: tpl == .neoBrutal ? 2 : 0,
-                y: tpl == .neoBrutal ? 2 : 2
+                color: (tpl == .liquidGlass && isSelected && elevMult > 0.04)
+                    ? app.theme.filledAccentColor.opacity((dark ? 0.28 : 0.20) * elevMult)
+                    : nil,
+                radius: 6,
+                x: 0,
+                y: 2
             )
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -2818,6 +4292,7 @@ struct MeineChoiceChip: View {
 
 /// Unified semantic action button (primary / secondary / destructive) backed by `MeineButtonStyle`.
 struct MeineActionButton: View {
+    @Environment(AppModel.self) private var app: AppModel?
     var title: String
     var systemImage: String? = nil
     var prominent: Bool = false
@@ -2828,7 +4303,7 @@ struct MeineActionButton: View {
     var body: some View {
         let role: MeineButtonRole = destructive ? .destructive : (prominent ? .primary : .secondary)
         Button {
-            HapticTap.light()
+            HapticTap.forTemplate(app?.theme.uiTemplate ?? .liquidGlass)
             action()
         } label: {
             HStack(spacing: 6) {
@@ -3395,6 +4870,8 @@ enum MeineSurfaceRole: Sendable {
 private struct MeineSurfaceModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var role: MeineSurfaceRole
     var cornerRadius: CGFloat
     var border: Color
@@ -3414,10 +4891,8 @@ private struct MeineSurfaceModifier: ViewModifier {
         if hasCustomTint {
             g = g.tint(baseTint.opacity(min(0.30, 0.08 + opacity * 0.22)))
         } else if minBackdropOpacity > 0.35 {
-            // Only apply ultra-light legibility tint when caller explicitly asks for scrim over bright artwork
             g = g.tint(baseTint.opacity(dark ? 0.10 : 0.08))
         }
-        // Otherwise stay PURE untinted native iOS 26 Liquid Glass so hardware optical refraction shines!
         if interactive {
             g = g.interactive()
         }
@@ -3436,45 +4911,34 @@ private struct MeineSurfaceModifier: ViewModifier {
         let baseTint: Color = app?.theme.resolvedGlassTintColor(isDark: dark)
             ?? (dark ? Color(hex: "#0D1526") : Color.white)
         let isScrollFast = (role == .scrollCard)
+        let borderMult = CGFloat(app?.theme.uiStudio.clampedBorderStrength ?? 1.0)
+        let elevMult = app?.theme.uiStudio.clampedElevationIntensity ?? 1.0
+        let highContrast = (colorSchemeContrast == .increased) || reduceTransparency
+        let surfaceTexture = app?.theme.effectiveSurfaceTexture(for: role) ?? .none
+        let textureAlpha = app?.theme.effectiveTextureAlpha(for: surfaceTexture, isHighContrast: highContrast) ?? 0.0
         let effectiveCut: CGFloat = {
             if role == .floatingChrome { return 10 }
             return cornerRadius == 22 ? 12 : min(max(cornerRadius * 0.55, 7), 14)
         }()
 
-        let shape: MeineThemeShape = {
-            switch role {
-            case .capsule:
-                return tpl.pillShape()
-            case .floatingChrome:
-                switch tpl {
-                case .cyberpunk: return MeineThemeShape(kind: .chamfered(10))
-                case .artDeco: return MeineThemeShape(kind: .steppedDeco(8))
-                case .neoBrutal: return MeineThemeShape(kind: .continuous(3))
-                case .retroCRT: return MeineThemeShape(kind: .continuous(4))
-                case .minimalInk: return MeineThemeShape(kind: .continuous(5))
-                case .hiFiStudio: return MeineThemeShape(kind: .continuous(10))
-                case .liquidGlass, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
-                }
-            case .card, .scrollCard:
-                return tpl.cardShape(cornerRadiusOverride: cornerRadius == 22 ? nil : cornerRadius)
-            }
-        }()
-
-        let sdfCornerRadius: CGFloat = {
-            switch shape.kind {
-            case .capsule: return 999
-            case .continuous(let r): return r
-            case .chamfered(let c): return c
-            case .steppedDeco(let s): return s
-            }
-        }()
+        let shape: MeineThemeShape = app?.theme.surfaceShape(
+            for: role,
+            cornerRadiusOverride: cornerRadius == 22 ? nil : cornerRadius
+        ) ?? tpl.cardShape(cornerRadiusOverride: cornerRadius == 22 ? nil : cornerRadius)
 
         // True iOS 26 Liquid Glass fast-path for floating & interactive Liquid Glass chrome (no double-glass stacking!)
-        let useNativeIOS26Glass = (tpl == .liquidGlass) && !isScrollFast && (frost != .clear || minBackdropOpacity > 0 || userOpacity >= 0.08)
+        let useNativeIOS26Glass = (tpl == .liquidGlass) && !isScrollFast && !reduceTransparency && (frost != .clear || minBackdropOpacity > 0 || userOpacity >= 0.08)
 
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), useNativeIOS26Glass {
             content
+                .overlay {
+                    if textureAlpha > 0.004 && surfaceTexture != .none {
+                        MaterialTextureOverlay(kind: surfaceTexture, isDark: dark, opacity: textureAlpha)
+                            .clipShape(shape)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .glassEffect(
                     resolvedNativeSurfaceGlass(
                         frost: frost,
@@ -3499,7 +4963,10 @@ private struct MeineSurfaceModifier: ViewModifier {
                 isScrollFast: isScrollFast,
                 effectiveCut: effectiveCut,
                 shape: shape,
-                sdfCornerRadius: sdfCornerRadius
+                borderMult: borderMult,
+                elevMult: elevMult,
+                surfaceTexture: surfaceTexture,
+                textureAlpha: textureAlpha
             )
         }
         #else
@@ -3515,7 +4982,10 @@ private struct MeineSurfaceModifier: ViewModifier {
             isScrollFast: isScrollFast,
             effectiveCut: effectiveCut,
             shape: shape,
-            sdfCornerRadius: sdfCornerRadius
+            borderMult: borderMult,
+            elevMult: elevMult,
+            surfaceTexture: surfaceTexture,
+            textureAlpha: textureAlpha
         )
         #endif
     }
@@ -3533,10 +5003,13 @@ private struct MeineSurfaceModifier: ViewModifier {
         isScrollFast: Bool,
         effectiveCut: CGFloat,
         shape: MeineThemeShape,
-        sdfCornerRadius: CGFloat
+        borderMult: CGFloat,
+        elevMult: Double,
+        surfaceTexture: MaterialTextureKind,
+        textureAlpha: Double
     ) -> some View {
         // On iOS 18-25, reserve live `CABackdropLayer` blur strictly for `.floatingChrome` & `.capsule`;
-        // `.card` and `.scrollCard` use our luminous 120Hz Crystal Bevel + Top Meniscus Glaze!
+        // `.card` and `.scrollCard` use 120Hz tactile fills, crystal bevels & toroidal `.sourceOver` textures!
         let usesBackdropBlurRole = (role == .floatingChrome || role == .capsule)
         let usesCrystalCardPath = (tpl == .liquidGlass && !usesBackdropBlurRole)
 
@@ -3545,28 +5018,28 @@ private struct MeineSurfaceModifier: ViewModifier {
                 if usesCrystalCardPath {
                     if hasCustomTint { return min(0.46, 0.16 + opacity * 0.28) }
                     return dark
-                        ? min(0.50, 0.24 + opacity * 0.24)
-                        : min(0.68, 0.36 + opacity * 0.30)
+                        ? min(0.54, 0.26 + opacity * 0.24)
+                        : min(0.72, 0.40 + opacity * 0.30)
                 }
                 if userOpacity <= 0.01 && minBackdropOpacity <= 0.01 { return 0.0 }
                 if hasCustomTint { return min(0.28, 0.08 + userOpacity * 0.22) }
                 let baseGlassTint = dark ? (0.06 + userOpacity * 0.10) : (0.08 + userOpacity * 0.10)
-                return min(dark ? 0.16 : 0.18, max(minBackdropOpacity > 0 ? 0.10 : 0.04, baseGlassTint))
+                return min(dark ? 0.18 : 0.20, max(minBackdropOpacity > 0 ? 0.10 : 0.04, baseGlassTint))
             }
             if minBackdropOpacity > 0 {
-                return max(minBackdropOpacity, opacity * (dark ? 0.86 : 0.92))
+                return max(minBackdropOpacity, opacity * (dark ? 0.88 : 0.94))
             }
             if !hasCustomTint {
                 switch tpl {
+                case .claymorphism, .soft3DRealism, .darkElevation, .neoBrutal: return 1.0
                 case .cyberpunk: return dark ? (0.76 + opacity * 0.20) : (0.86 + opacity * 0.12)
                 case .y3kChrome: return dark ? (0.74 + opacity * 0.22) : (0.82 + opacity * 0.14)
                 case .frutigerAero: return dark ? (0.72 + opacity * 0.20) : (0.74 + opacity * 0.20)
-                case .neoBrutal: return 1.0
                 case .artDeco: return 0.88 + opacity * 0.10
                 case .retroCRT: return 0.90 + opacity * 0.08
-                case .cinemaOLED: return 0.84 + opacity * 0.14
-                case .minimalInk: return 0.94 + opacity * 0.06
-                case .hiFiStudio: return 0.88 + opacity * 0.10
+                case .cinemaOLED: return 0.86 + opacity * 0.14
+                case .minimalInk: return 0.96 + opacity * 0.04
+                case .hiFiStudio: return 0.90 + opacity * 0.10
                 case .liquidGlass: break
                 }
             }
@@ -3575,7 +5048,7 @@ private struct MeineSurfaceModifier: ViewModifier {
         }()
 
         let materialAlpha: Double = {
-            if isScrollFast || !usesBackdropBlurRole { return 0.0 }
+            if isScrollFast || !usesBackdropBlurRole || reduceTransparency { return 0.0 }
             guard tpl.usesGlassMaterial else { return 0.0 }
             if minBackdropOpacity > 0 { return max(0.88, opacity) }
             guard frost.material != nil || tpl == .liquidGlass, userOpacity >= 0.06 else { return 0.0 }
@@ -3583,26 +5056,46 @@ private struct MeineSurfaceModifier: ViewModifier {
         }()
 
         let resolvedPrimaryShadowColor: Color? = {
-            if isScrollFast { return nil }
-            if tpl == .neoBrutal {
-                return dark ? Color(hex: "#FFF8E7").opacity(0.88) : Color(hex: "#141518")
-            }
-            if tpl == .minimalInk || tpl == .cinemaOLED { return nil }
+            if isScrollFast || elevMult <= 0.04 { return nil }
+            if tpl == .neoBrutal || tpl == .minimalInk || tpl == .cinemaOLED { return nil }
             if tpl == .liquidGlass {
                 return usesBackdropBlurRole
-                    ? Color.black.opacity(dark ? 0.30 : 0.10)
-                    : Color.black.opacity(dark ? 0.18 : 0.06)
+                    ? Color.black.opacity((dark ? 0.30 : 0.10) * min(elevMult, 1.4))
+                    : Color.black.opacity((dark ? 0.18 : 0.06) * min(elevMult, 1.4))
             }
-            return surfaceShadowColor(for: tpl, dark: dark)
+            return surfaceShadowColor(for: tpl, dark: dark, elevMult: elevMult)
         }()
-        let shadowRadius: CGFloat = (tpl == .neoBrutal) ? 0 : (tpl == .liquidGlass ? (usesBackdropBlurRole ? 14 : 8) : 10)
-        let contactShadowCol: Color? = (usesBackdropBlurRole && tpl == .liquidGlass)
-            ? Color.black.opacity(dark ? 0.20 : 0.05)
+        let shadowRadius: CGFloat = {
+            switch tpl {
+            case .claymorphism: return CGFloat(14.0 * elevMult)
+            case .soft3DRealism: return CGFloat(12.0 * elevMult)
+            case .darkElevation: return CGFloat(10.0 * elevMult)
+            case .liquidGlass: return CGFloat((usesBackdropBlurRole ? 14.0 : 8.0) * elevMult)
+            default: return CGFloat(10.0 * elevMult)
+            }
+        }()
+        let shadowYOffset: CGFloat = {
+            switch tpl {
+            case .claymorphism: return CGFloat(6.0 * elevMult)
+            case .soft3DRealism: return CGFloat(5.0 * elevMult)
+            default: return shadowRadius > 0 ? CGFloat(5.0 * elevMult) : 0
+            }
+        }()
+        let contactShadowCol: Color? = (usesBackdropBlurRole && tpl == .liquidGlass && elevMult > 0.05)
+            ? Color.black.opacity((dark ? 0.20 : 0.05) * min(elevMult, 1.3))
             : nil
+        let brutalInk = dark ? Color(hex: "#FFF8E7").opacity(0.88) : Color(hex: "#141518")
 
         content
             .background {
                 ZStack {
+                    if tpl == .neoBrutal && elevMult > 0.05 {
+                        let dx = CGFloat((isScrollFast ? 3.0 : 4.0) * min(elevMult, 1.35))
+                        shape
+                            .fill(brutalInk)
+                            .offset(x: dx, y: dx)
+                    }
+
                     if tpl == .liquidGlass && usesBackdropBlurRole && materialAlpha > 0.01 {
                         MeineOpticalBackdropView(
                             blurFraction: minBackdropOpacity > 0 ? max(frost.opticalBlurFraction, 0.38) : frost.opticalBlurFraction,
@@ -3617,327 +5110,561 @@ private struct MeineSurfaceModifier: ViewModifier {
                             .fill(mat)
                             .opacity(materialAlpha)
                     }
-                    // Paradigm-distinct tactile base material construction
-                    if tpl == .y3kChrome && !hasCustomTint {
-                        shape.fill(
-                            LinearGradient(
-                                stops: dark
-                                    ? [
-                                        .init(color: Color(hex: "#3A4760").opacity(fillAlpha), location: 0.0),
-                                        .init(color: Color(hex: "#19202F").opacity(fillAlpha), location: 0.36),
-                                        .init(color: Color(hex: "#0D111A").opacity(fillAlpha), location: 0.52),
-                                        .init(color: Color(hex: "#273146").opacity(fillAlpha), location: 0.78),
-                                        .init(color: Color(hex: "#161C29").opacity(fillAlpha), location: 1.0)
-                                    ]
-                                    : [
-                                        .init(color: Color.white.opacity(fillAlpha), location: 0.0),
-                                        .init(color: Color(hex: "#D5DEE9").opacity(fillAlpha), location: 0.44),
-                                        .init(color: Color(hex: "#C2CEDE").opacity(fillAlpha), location: 0.52),
-                                        .init(color: Color(hex: "#EEF3F9").opacity(fillAlpha), location: 0.85),
-                                        .init(color: Color(hex: "#DDE6F2").opacity(fillAlpha), location: 1.0)
-                                    ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(dark ? 0.26 : 0.72), Color.clear],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                    } else if tpl == .frutigerAero && !hasCustomTint {
-                        shape.fill(
-                            LinearGradient(
-                                colors: dark
-                                    ? [Color(hex: "#144363").opacity(fillAlpha), Color(hex: "#082236").opacity(fillAlpha), Color(hex: "#0A363D").opacity(fillAlpha)]
-                                    : [Color.white.opacity(fillAlpha), Color(hex: "#DCF4FF").opacity(fillAlpha), Color(hex: "#C5F5E6").opacity(fillAlpha * 0.92)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        AeroGlossMeniscusShape()
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(dark ? 0.28 : 0.82), Color.white.opacity(dark ? 0.08 : 0.24)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
+
+                    surfaceBaseMaterial(
+                        tpl: tpl,
+                        shape: shape,
+                        dark: dark,
+                        hasCustomTint: hasCustomTint,
+                        baseTint: baseTint,
+                        fillAlpha: fillAlpha,
+                        usesCrystalCardPath: usesCrystalCardPath,
+                        isScrollFast: isScrollFast
+                    )
+
+                    if textureAlpha > 0.004 && surfaceTexture != .none {
+                        MaterialTextureOverlay(kind: surfaceTexture, isDark: dark, opacity: textureAlpha)
                             .clipShape(shape)
-                    } else if tpl == .artDeco && !hasCustomTint {
-                        shape.fill(
-                            LinearGradient(
-                                colors: dark
-                                    ? [Color(hex: "#102E28").opacity(fillAlpha), Color(hex: "#071815").opacity(fillAlpha)]
-                                    : [Color(hex: "#FDF9EE").opacity(fillAlpha), Color(hex: "#F2E9D2").opacity(fillAlpha)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    } else if tpl == .hiFiStudio && !hasCustomTint {
-                        shape.fill(
-                            LinearGradient(
-                                stops: dark
-                                    ? [
-                                        .init(color: Color(hex: "#262B38").opacity(fillAlpha), location: 0.0),
-                                        .init(color: Color(hex: "#191C26").opacity(fillAlpha), location: 0.45),
-                                        .init(color: Color(hex: "#11141C").opacity(fillAlpha), location: 1.0)
-                                    ]
-                                    : [
-                                        .init(color: Color(hex: "#F4F5F7").opacity(fillAlpha), location: 0.0),
-                                        .init(color: Color(hex: "#E5E8EE").opacity(fillAlpha), location: 0.55),
-                                        .init(color: Color(hex: "#DCE0E8").opacity(fillAlpha), location: 1.0)
-                                    ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                    } else if tpl == .retroCRT && !hasCustomTint {
-                        shape.fill(baseTint.opacity(fillAlpha))
-                        if !isScrollFast {
-                            TactileScanlineOverlay(color: Color(hex: "#FFB000").opacity(dark ? 0.075 : 0.045), spacing: 3.0)
-                                .clipShape(shape)
-                        }
-                    } else if tpl == .cyberpunk && !hasCustomTint {
-                        shape.fill(baseTint.opacity(fillAlpha))
-                        if !isScrollFast {
-                            TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
-                                .clipShape(shape)
-                        }
-                    } else if usesCrystalCardPath && !hasCustomTint {
-                        // 120Hz Luminous Crystal Glass Card: translucent caustic-friendly body + top meniscus glaze!
-                        shape.fill(
-                            LinearGradient(
-                                colors: dark
-                                    ? [
-                                        Color(hex: "#152138").opacity(fillAlpha * 1.05),
-                                        Color(hex: "#0D1526").opacity(fillAlpha * 0.85)
-                                    ]
-                                    : [
-                                        Color.white.opacity(min(0.74, fillAlpha * 1.12)),
-                                        Color(hex: "#F0F6FE").opacity(max(0.28, fillAlpha * 0.72))
-                                    ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        shape.fill(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: Color.white.opacity(dark ? 0.14 : 0.48), location: 0.0),
-                                    .init(color: Color.white.opacity(dark ? 0.03 : 0.10), location: 0.34),
-                                    .init(color: Color.clear, location: 1.0)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    } else if fillAlpha > 0.005 {
-                        shape.fill(baseTint.opacity(fillAlpha))
-                        if tpl == .liquidGlass && !hasCustomTint {
-                            shape.fill(
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: Color.white.opacity(dark ? 0.18 : 0.42), location: 0.0),
-                                        .init(color: Color.white.opacity(dark ? 0.03 : 0.08), location: 0.34),
-                                        .init(color: Color.clear, location: 1.0)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        }
                     }
                 }
             }
             .overlay {
-                if tpl == .cyberpunk {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [Color(hex: "#00F0FF").opacity(dark ? 0.62 : 0.45), Color(hex: "#38BDF8").opacity(0.24), Color(hex: "#00F0FF").opacity(0.46)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.05
-                    )
-                    if !isScrollFast && (role == .card || role == .floatingChrome) {
-                        CyberCornerBrackets(
-                            color: Color(hex: "#00F0FF").opacity(dark ? 0.88 : 0.65),
-                            cut: effectiveCut,
-                            legLength: role == .floatingChrome ? 7 : 9,
-                            lineWidth: 1.3
-                        )
-                    }
-                } else if tpl == .y3kChrome {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(dark ? 0.72 : 0.85),
-                                Color(hex: "#67E8F9").opacity(dark ? 0.56 : 0.34),
-                                Color(hex: "#E879F9").opacity(dark ? 0.44 : 0.26),
-                                Color(hex: "#A5B4FC").opacity(dark ? 0.52 : 0.30),
-                                Color.white.opacity(dark ? 0.58 : 0.72)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.35
-                    )
-                } else if tpl == .frutigerAero {
-                    ZStack {
-                        shape.inset(by: 1.2)
-                            .strokeBorder(Color.white.opacity(dark ? 0.24 : 0.72), lineWidth: 0.85)
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(dark ? 0.65 : 0.95), Color(hex: "#38BDF8").opacity(0.62), Color(hex: "#10B981").opacity(0.42)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1.25
-                        )
-                    }
-                } else if tpl == .neoBrutal {
-                    shape.strokeBorder(
-                        dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518"),
-                        lineWidth: 2.2
-                    )
-                } else if tpl == .artDeco {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [Color(hex: "#F5D67B").opacity(0.82), Color(hex: "#A68022").opacity(0.45), Color(hex: "#D4AF37").opacity(0.72)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.2
-                    )
-                    if role == .card || role == .floatingChrome {
-                        DecoDoubleFrameOverlay(color: Color(hex: "#F5D67B").opacity(dark ? 0.72 : 0.58), step: role == .floatingChrome ? 6 : 8)
-                    }
-                } else if tpl == .retroCRT {
-                    shape.strokeBorder(
-                        Color(hex: "#FFB000").opacity(dark ? 0.56 : 0.42),
-                        lineWidth: 1.15
-                    )
-                } else if tpl == .cinemaOLED {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [Color(hex: "#E5C478").opacity(dark ? 0.42 : 0.24), Color.clear, Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.12)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.85
-                    )
-                } else if tpl == .hiFiStudio {
-                    ZStack {
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(dark ? 0.28 : 0.85), Color.black.opacity(dark ? 0.62 : 0.22)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1.25
-                        )
-                        if role == .card || role == .floatingChrome {
-                            HiFiCornerRivetsOverlay(color: dark ? Color.white.opacity(0.24) : Color.black.opacity(0.20))
-                        }
-                    }
-                } else if tpl == .minimalInk {
-                    shape.strokeBorder(
-                        dark ? Color.white.opacity(0.20) : Color.black.opacity(0.16),
-                        lineWidth: 1.0
-                    )
-                } else if tpl == .liquidGlass && !hasCustomTint {
-                    // 120Hz 2-Stroke 3D Crystal Bevel Rim (chromatic Fresnel outer edge + inset TIR depth crease; 0 SDF shaders!)
-                    MeineCrystalBevelOverlay(
-                        shape: shape,
-                        isDark: dark,
-                        chromatic: !isScrollFast
-                    )
-                } else {
-                    // Custom tinted glass border
-                    let topEdge: Color = hasCustomTint
-                        ? baseTint.opacity(0.34 + userOpacity * 0.36)
-                        : (dark ? Color.white.opacity(0.30) : Color.white.opacity(0.92))
-                    let midEdge: Color = hasCustomTint
-                        ? border.opacity(0.36)
-                        : (dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
-                    let botEdge: Color = hasCustomTint
-                        ? baseTint.opacity(0.22)
-                        : (dark ? Color.white.opacity(0.16) : Color.white.opacity(0.56))
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [topEdge, midEdge, botEdge],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: hasCustomTint ? 1.0 : 0.85
-                    )
-                }
+                surfaceBorderOverlay(
+                    tpl: tpl,
+                    shape: shape,
+                    dark: dark,
+                    hasCustomTint: hasCustomTint,
+                    baseTint: baseTint,
+                    userOpacity: userOpacity,
+                    borderMult: borderMult,
+                    elevMult: elevMult,
+                    isScrollFast: isScrollFast,
+                    effectiveCut: effectiveCut
+                )
             }
             .meineOptionalShadow(color: contactShadowCol, radius: 2, x: 0, y: 1)
             .meineOptionalShadow(
                 color: resolvedPrimaryShadowColor,
                 radius: shadowRadius,
-                x: tpl == .neoBrutal ? 4.0 : 0,
-                y: tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 5 : 0)
+                x: 0,
+                y: shadowYOffset
             )
     }
 
-    private func surfaceShadowColor(for tpl: AppUIStyleTemplate, dark: Bool) -> Color? {
+    @ViewBuilder
+    private func surfaceBaseMaterial(
+        tpl: AppUIStyleTemplate,
+        shape: MeineThemeShape,
+        dark: Bool,
+        hasCustomTint: Bool,
+        baseTint: Color,
+        fillAlpha: Double,
+        usesCrystalCardPath: Bool,
+        isScrollFast: Bool
+    ) -> some View {
+        if hasCustomTint {
+            if fillAlpha > 0.005 {
+                shape.fill(baseTint.opacity(fillAlpha))
+            }
+        } else {
+            switch tpl {
+            case .claymorphism:
+                shape.fill(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color(hex: "#2E2738"), Color(hex: "#231D2B")]
+                            : [Color(hex: "#FFFBF6"), Color(hex: "#F3EAE1")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                shape.fill(
+                    RadialGradient(
+                        colors: [
+                            Color.white.opacity(dark ? 0.13 : 0.72),
+                            Color.white.opacity(dark ? 0.02 : 0.14),
+                            Color.clear
+                        ],
+                        center: UnitPoint(x: 0.18, y: 0.12),
+                        startRadius: 2,
+                        endRadius: 150
+                    )
+                )
+            case .soft3DRealism:
+                shape.fill(
+                    LinearGradient(
+                        stops: dark
+                            ? [
+                                .init(color: Color(hex: "#272C38"), location: 0.0),
+                                .init(color: Color(hex: "#20242F"), location: 0.55),
+                                .init(color: Color(hex: "#191D26"), location: 1.0)
+                            ]
+                            : [
+                                .init(color: Color(hex: "#FBFCFF"), location: 0.0),
+                                .init(color: Color(hex: "#F2F4F9"), location: 0.52),
+                                .init(color: Color(hex: "#E8ECF4"), location: 1.0)
+                            ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            case .darkElevation:
+                let elevFill: Color = {
+                    if !dark { return Color(hex: "#F2F4F8") }
+                    switch role {
+                    case .scrollCard: return Color(hex: "#161922")
+                    case .card: return Color(hex: "#1B1F2B")
+                    case .floatingChrome: return Color(hex: "#222736")
+                    case .capsule: return Color(hex: "#262B3A")
+                    }
+                }()
+                shape.fill(elevFill)
+            case .minimalInk:
+                shape.fill(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color(hex: "#1B1C22"), Color(hex: "#16171C")]
+                            : [Color(hex: "#FCF9F2"), Color(hex: "#F6F1E6")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            case .y3kChrome:
+                shape.fill(
+                    LinearGradient(
+                        stops: dark
+                            ? [
+                                .init(color: Color(hex: "#3A4760").opacity(fillAlpha), location: 0.0),
+                                .init(color: Color(hex: "#19202F").opacity(fillAlpha), location: 0.36),
+                                .init(color: Color(hex: "#0D111A").opacity(fillAlpha), location: 0.52),
+                                .init(color: Color(hex: "#273146").opacity(fillAlpha), location: 0.78),
+                                .init(color: Color(hex: "#161C29").opacity(fillAlpha), location: 1.0)
+                            ]
+                            : [
+                                .init(color: Color.white.opacity(fillAlpha), location: 0.0),
+                                .init(color: Color(hex: "#D5DEE9").opacity(fillAlpha), location: 0.44),
+                                .init(color: Color(hex: "#C2CEDE").opacity(fillAlpha), location: 0.52),
+                                .init(color: Color(hex: "#EEF3F9").opacity(fillAlpha), location: 0.85),
+                                .init(color: Color(hex: "#DDE6F2").opacity(fillAlpha), location: 1.0)
+                            ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                shape.fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(dark ? 0.26 : 0.72), Color.clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+            case .frutigerAero:
+                shape.fill(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color(hex: "#144363").opacity(fillAlpha), Color(hex: "#082236").opacity(fillAlpha), Color(hex: "#0A363D").opacity(fillAlpha)]
+                            : [Color.white.opacity(fillAlpha), Color(hex: "#DCF4FF").opacity(fillAlpha), Color(hex: "#C5F5E6").opacity(fillAlpha * 0.92)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                AeroGlossMeniscusShape()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(dark ? 0.28 : 0.82), Color.white.opacity(dark ? 0.08 : 0.24)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .clipShape(shape)
+            case .artDeco:
+                shape.fill(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color(hex: "#102E28").opacity(fillAlpha), Color(hex: "#071815").opacity(fillAlpha)]
+                            : [Color(hex: "#FDF9EE").opacity(fillAlpha), Color(hex: "#F2E9D2").opacity(fillAlpha)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            case .hiFiStudio:
+                shape.fill(
+                    LinearGradient(
+                        stops: dark
+                            ? [
+                                .init(color: Color(hex: "#262B38").opacity(fillAlpha), location: 0.0),
+                                .init(color: Color(hex: "#191C26").opacity(fillAlpha), location: 0.45),
+                                .init(color: Color(hex: "#11141C").opacity(fillAlpha), location: 1.0)
+                            ]
+                            : [
+                                .init(color: Color(hex: "#F4F5F7").opacity(fillAlpha), location: 0.0),
+                                .init(color: Color(hex: "#E5E8EE").opacity(fillAlpha), location: 0.55),
+                                .init(color: Color(hex: "#DCE0E8").opacity(fillAlpha), location: 1.0)
+                            ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            case .retroCRT:
+                shape.fill(baseTint.opacity(fillAlpha))
+                if !isScrollFast {
+                    TactileScanlineOverlay(color: Color(hex: "#FFB000").opacity(dark ? 0.075 : 0.045), spacing: 3.0)
+                        .clipShape(shape)
+                }
+            case .cyberpunk:
+                shape.fill(baseTint.opacity(fillAlpha))
+                if !isScrollFast {
+                    TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
+                        .clipShape(shape)
+                }
+            case .liquidGlass:
+                if usesCrystalCardPath {
+                    shape.fill(
+                        LinearGradient(
+                            colors: dark
+                                ? [
+                                    Color(hex: "#16233B").opacity(fillAlpha * 1.05),
+                                    Color(hex: "#0D1526").opacity(fillAlpha * 0.85)
+                                ]
+                                : [
+                                    Color.white.opacity(min(0.76, fillAlpha * 1.12)),
+                                    Color(hex: "#EEF5FE").opacity(max(0.30, fillAlpha * 0.74))
+                                ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(dark ? 0.16 : 0.54), location: 0.0),
+                                .init(color: Color(hex: "#BAE6FD").opacity(dark ? 0.05 : 0.14), location: 0.28),
+                                .init(color: Color.clear, location: 1.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                } else if fillAlpha > 0.005 {
+                    shape.fill(baseTint.opacity(fillAlpha))
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(dark ? 0.18 : 0.44), location: 0.0),
+                                .init(color: Color.white.opacity(dark ? 0.03 : 0.08), location: 0.34),
+                                .init(color: Color.clear, location: 1.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                }
+            case .neoBrutal, .cinemaOLED:
+                if fillAlpha > 0.005 {
+                    shape.fill(baseTint.opacity(fillAlpha))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func surfaceBorderOverlay(
+        tpl: AppUIStyleTemplate,
+        shape: MeineThemeShape,
+        dark: Bool,
+        hasCustomTint: Bool,
+        baseTint: Color,
+        userOpacity: Double,
+        borderMult: CGFloat,
+        elevMult: Double,
+        isScrollFast: Bool,
+        effectiveCut: CGFloat
+    ) -> some View {
         switch tpl {
-        case .neoBrutal:
-            return dark ? Color(hex: "#FFF8E7").opacity(0.88) : Color(hex: "#141518")
+        case .claymorphism:
+            ZStack {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(dark ? 0.26 : 0.92),
+                            Color.white.opacity(dark ? 0.06 : 0.26),
+                            Color.clear
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 2.2 * borderMult
+                )
+                shape.inset(by: 1.2).strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.clear,
+                            (dark ? Color.black.opacity(0.45) : Color(hex: "#D5C3B3").opacity(0.55))
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: (isScrollFast ? 2.4 : 2.8) * borderMult
+                )
+            }
+        case .soft3DRealism:
+            ZStack {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(dark ? 0.24 : 0.95),
+                            Color.white.opacity(dark ? 0.05 : 0.24),
+                            Color.black.opacity(dark ? 0.42 : 0.13)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.2 * borderMult
+                )
+                if isScrollFast && elevMult > 0.05 {
+                    shape.inset(by: 0.6).strokeBorder(
+                        LinearGradient(
+                            colors: [Color.clear, Color.black.opacity(dark ? 0.30 : 0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.0
+                    )
+                }
+            }
+        case .darkElevation:
+            shape.strokeBorder(
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.white.opacity(dark ? 0.19 : 0.85), location: 0.0),
+                        .init(color: Color.white.opacity(dark ? 0.07 : 0.20), location: 0.35),
+                        .init(color: Color.white.opacity(dark ? 0.03 : 0.06), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.95 * borderMult
+            )
         case .cyberpunk:
-            return dark ? Color(hex: "#00F0FF").opacity(0.12) : nil
-        case .retroCRT:
-            return dark ? Color(hex: "#FFB000").opacity(0.14) : nil
-        case .frutigerAero:
-            return Color(hex: "#0077B6").opacity(dark ? 0.18 : 0.12)
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color(hex: "#00F0FF").opacity(dark ? 0.62 : 0.45), Color(hex: "#38BDF8").opacity(0.24), Color(hex: "#00F0FF").opacity(0.46)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.05 * borderMult
+            )
+            if !isScrollFast && (role == .card || role == .floatingChrome) {
+                CyberCornerBrackets(
+                    color: Color(hex: "#00F0FF").opacity(dark ? 0.88 : 0.65),
+                    cut: effectiveCut,
+                    legLength: role == .floatingChrome ? 7 : 9,
+                    lineWidth: 1.3 * borderMult
+                )
+            }
         case .y3kChrome:
-            return dark ? Color(hex: "#A5B4FC").opacity(0.14) : nil
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(dark ? 0.72 : 0.85),
+                        Color(hex: "#67E8F9").opacity(dark ? 0.56 : 0.34),
+                        Color(hex: "#E879F9").opacity(dark ? 0.44 : 0.26),
+                        Color(hex: "#A5B4FC").opacity(dark ? 0.52 : 0.30),
+                        Color.white.opacity(dark ? 0.58 : 0.72)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.35 * borderMult
+            )
+        case .frutigerAero:
+            ZStack {
+                shape.inset(by: 1.2)
+                    .strokeBorder(Color.white.opacity(dark ? 0.24 : 0.72), lineWidth: 0.85 * borderMult)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(dark ? 0.65 : 0.95), Color(hex: "#38BDF8").opacity(0.62), Color(hex: "#10B981").opacity(0.42)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1.25 * borderMult
+                )
+            }
+        case .neoBrutal:
+            shape.strokeBorder(
+                dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518"),
+                lineWidth: 2.2 * borderMult
+            )
+        case .artDeco:
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color(hex: "#F5D67B").opacity(0.82), Color(hex: "#A68022").opacity(0.45), Color(hex: "#D4AF37").opacity(0.72)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.2 * borderMult
+            )
+            if role == .card || role == .floatingChrome {
+                DecoDoubleFrameOverlay(color: Color(hex: "#F5D67B").opacity(dark ? 0.72 : 0.58), step: role == .floatingChrome ? 6 : 8)
+            }
+        case .retroCRT:
+            shape.strokeBorder(
+                Color(hex: "#FFB000").opacity(dark ? 0.56 : 0.42),
+                lineWidth: 1.15 * borderMult
+            )
+        case .cinemaOLED:
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color(hex: "#E5C478").opacity(dark ? 0.42 : 0.24), Color.clear, Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.12)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.85 * borderMult
+            )
+        case .hiFiStudio:
+            ZStack {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(dark ? 0.28 : 0.85), Color.black.opacity(dark ? 0.62 : 0.22)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1.25 * borderMult
+                )
+                if role == .card || role == .floatingChrome {
+                    HiFiCornerRivetsOverlay(color: dark ? Color.white.opacity(0.24) : Color.black.opacity(0.20))
+                }
+            }
+        case .minimalInk:
+            ZStack {
+                shape.strokeBorder(
+                    dark ? Color.white.opacity(0.19) : Color(hex: "#5A4E3F").opacity(0.20),
+                    lineWidth: 1.0 * borderMult
+                )
+                shape.inset(by: 0.8).strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(dark ? 0.08 : 0.70), Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.6
+                )
+            }
         case .liquidGlass:
-            return Color.black.opacity(dark ? 0.30 : 0.10)
+            if !hasCustomTint {
+                MeineCrystalBevelOverlay(
+                    shape: shape,
+                    isDark: dark,
+                    chromatic: !isScrollFast
+                )
+            } else {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            baseTint.opacity(0.34 + userOpacity * 0.36),
+                            border.opacity(0.36),
+                            baseTint.opacity(0.22)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0 * borderMult
+                )
+            }
+        }
+    }
+
+    private func surfaceShadowColor(for tpl: AppUIStyleTemplate, dark: Bool, elevMult: Double) -> Color? {
+        let m = min(max(elevMult, 0.0), 1.5)
+        switch tpl {
+        case .claymorphism:
+            return (dark ? Color.black : Color(hex: "#7A6352")).opacity((dark ? 0.38 : 0.17) * m)
+        case .soft3DRealism:
+            return Color(hex: "#162032").opacity((dark ? 0.42 : 0.13) * m)
+        case .darkElevation:
+            return Color.black.opacity((dark ? 0.46 : 0.08) * m)
+        case .cyberpunk:
+            return dark ? Color(hex: "#00F0FF").opacity(0.12 * m) : nil
+        case .retroCRT:
+            return dark ? Color(hex: "#FFB000").opacity(0.14 * m) : nil
+        case .frutigerAero:
+            return Color(hex: "#0077B6").opacity((dark ? 0.18 : 0.12) * m)
+        case .y3kChrome:
+            return dark ? Color(hex: "#A5B4FC").opacity(0.14 * m) : nil
+        case .liquidGlass:
+            return Color.black.opacity((dark ? 0.30 : 0.10) * m)
         default:
             return nil
         }
     }
 }
 
-/// Translucent Liquid Glass list-row background helper so grouped Settings/Picker rows harmonize
-/// with the optical canvas instead of rendering opaque UIKit white/gray boxes.
+/// Unified 13-world list-row background helper so grouped Settings & Picker rows harmonize
+/// seamlessly with every tactile material paradigm (Paper tooth, Matte clay, Dark elevation, Frosted glass, etc.).
 private struct MeineGlassListRowModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let dark = colorScheme == .dark
         let userOpacity = app?.theme.clampedGlassOpacity ?? 0.58
-        if tpl == .liquidGlass {
-            content
-                .listRowBackground(
+        let highContrast = (colorSchemeContrast == .increased) || reduceTransparency
+        let rowTex = app?.theme.effectiveSurfaceTexture(for: .card) ?? .none
+        let rowTexAlpha = (app?.theme.effectiveTextureAlpha(for: rowTex, isHighContrast: highContrast) ?? 0.0) * 0.85
+
+        content
+            .listRowBackground(
+                ZStack {
+                    switch tpl {
+                    case .liquidGlass:
+                        Rectangle()
+                            .fill(
+                                dark
+                                    ? Color(hex: "#121C30").opacity(min(0.54, 0.28 + userOpacity * 0.24))
+                                    : Color.white.opacity(min(0.68, 0.38 + userOpacity * 0.28))
+                            )
+                    case .minimalInk:
+                        Rectangle()
+                            .fill(dark ? Color(hex: "#1A1B21") : Color(hex: "#FBF8F0"))
+                    case .claymorphism:
+                        Rectangle()
+                            .fill(dark ? Color(hex: "#272130") : Color(hex: "#FAF5EE"))
+                    case .soft3DRealism:
+                        Rectangle()
+                            .fill(dark ? Color(hex: "#222631") : Color(hex: "#F6F8FC"))
+                    case .darkElevation:
+                        Rectangle()
+                            .fill(dark ? Color(hex: "#161922") : Color(hex: "#F2F4F8"))
+                    case .neoBrutal:
+                        Rectangle()
+                            .fill(dark ? Color(hex: "#1A1917") : Color.white)
+                    default:
+                        Rectangle()
+                            .fill(app?.theme.surfaceCardFill ?? (dark ? Color(hex: "#141822") : Color.white))
+                    }
+
+                    if rowTexAlpha > 0.004 && rowTex != .none {
+                        MaterialTextureOverlay(kind: rowTex, isDark: dark, opacity: rowTexAlpha)
+                    }
+                }
+                .overlay(alignment: .top) {
                     Rectangle()
                         .fill(
-                            dark
-                                ? Color(hex: "#121C30").opacity(min(0.54, 0.28 + userOpacity * 0.24))
-                                : Color.white.opacity(min(0.68, 0.38 + userOpacity * 0.28))
+                            tpl == .darkElevation
+                                ? Color.white.opacity(dark ? 0.10 : 0.45)
+                                : Color.white.opacity(dark ? 0.07 : 0.42)
                         )
-                        .overlay(alignment: .top) {
-                            Rectangle()
-                                .fill(Color.white.opacity(dark ? 0.08 : 0.42))
-                                .frame(height: 0.5)
-                        }
-                )
-        } else {
-            content
-        }
+                        .frame(height: 0.5)
+                }
+            )
     }
 }
 
 /// Lightweight 120Hz media-frame modifier for Hero banners, Poster cards, Bento tiles, and Shorts clips
-/// so full-bleed artwork adopts the active paradigm's physical silhouette & tactile frame (never uniform stock RoundedRectangle).
+/// so full-bleed artwork adopts the active paradigm's physical silhouette & tactile frame.
 private struct MeineMediaFrameModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.colorScheme) private var colorScheme
@@ -3946,15 +5673,56 @@ private struct MeineMediaFrameModifier: ViewModifier {
     func body(content: Content) -> some View {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let dark = colorScheme == .dark
-        let shape = tpl.cardShape(cornerRadiusOverride: cornerRadius)
+        let shape = app?.theme.cardShape(cornerRadiusOverride: cornerRadius) ?? tpl.cardShape(cornerRadiusOverride: cornerRadius)
+        let borderMult = CGFloat(app?.theme.uiStudio.clampedBorderStrength ?? 1.0)
+        let elevMult = app?.theme.uiStudio.clampedElevationIntensity ?? 1.0
         let brutalStroke = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
 
         content
             .clipShape(shape)
+            .background {
+                if tpl == .neoBrutal && elevMult > 0.05 {
+                    let dx = CGFloat(3.5 * min(elevMult, 1.35))
+                    shape
+                        .fill(brutalStroke.opacity(dark ? 0.88 : 1.0))
+                        .offset(x: dx, y: dx)
+                }
+            }
             .overlay {
                 switch tpl {
+                case .claymorphism:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(dark ? 0.28 : 0.88),
+                                Color.clear,
+                                (dark ? Color.black.opacity(0.38) : Color(hex: "#CBB8A6").opacity(0.45))
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.8 * borderMult
+                    )
+                case .soft3DRealism:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(dark ? 0.24 : 0.88), Color.black.opacity(dark ? 0.42 : 0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.15 * borderMult
+                    )
+                case .darkElevation:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(dark ? 0.18 : 0.65), Color.white.opacity(dark ? 0.04 : 0.12)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.9 * borderMult
+                    )
                 case .cyberpunk:
-                    shape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.56 : 0.42), lineWidth: 1.0)
+                    shape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.56 : 0.42), lineWidth: 1.0 * borderMult)
                 case .y3kChrome:
                     shape.strokeBorder(
                         LinearGradient(
@@ -3962,7 +5730,7 @@ private struct MeineMediaFrameModifier: ViewModifier {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.2
+                        lineWidth: 1.2 * borderMult
                     )
                 case .frutigerAero:
                     shape.strokeBorder(
@@ -3971,10 +5739,10 @@ private struct MeineMediaFrameModifier: ViewModifier {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 1.15
+                        lineWidth: 1.15 * borderMult
                     )
                 case .neoBrutal:
-                    shape.strokeBorder(brutalStroke, lineWidth: 2.2)
+                    shape.strokeBorder(brutalStroke, lineWidth: 2.2 * borderMult)
                 case .artDeco:
                     shape.strokeBorder(
                         LinearGradient(
@@ -3982,10 +5750,10 @@ private struct MeineMediaFrameModifier: ViewModifier {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.15
+                        lineWidth: 1.15 * borderMult
                     )
                 case .retroCRT:
-                    shape.strokeBorder(Color(hex: "#FFB000").opacity(0.52), lineWidth: 1.1)
+                    shape.strokeBorder(Color(hex: "#FFB000").opacity(0.52), lineWidth: 1.1 * borderMult)
                 case .hiFiStudio:
                     shape.strokeBorder(
                         LinearGradient(
@@ -3993,31 +5761,25 @@ private struct MeineMediaFrameModifier: ViewModifier {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 1.1
+                        lineWidth: 1.1 * borderMult
                     )
                 case .cinemaOLED:
-                    shape.strokeBorder(Color(hex: "#E5C478").opacity(dark ? 0.24 : 0.14), lineWidth: 0.75)
+                    shape.strokeBorder(Color(hex: "#E5C478").opacity(dark ? 0.24 : 0.14), lineWidth: 0.75 * borderMult)
                 case .minimalInk:
-                    shape.strokeBorder(dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14), lineWidth: 0.9)
+                    shape.strokeBorder(dark ? Color.white.opacity(0.18) : Color(hex: "#5A4E3F").opacity(0.20), lineWidth: 0.95 * borderMult)
                 case .liquidGlass:
                     shape.strokeBorder(
                         LinearGradient(
                             colors: dark
-                                ? [Color.white.opacity(0.32), Color.white.opacity(0.06), Color.white.opacity(0.16)]
-                                : [Color.white.opacity(0.86), Color.black.opacity(0.05), Color.white.opacity(0.52)],
+                                ? [Color.white.opacity(0.34), Color.white.opacity(0.06), Color.white.opacity(0.16)]
+                                : [Color.white.opacity(0.88), Color.black.opacity(0.05), Color.white.opacity(0.52)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.9
+                        lineWidth: 0.9 * borderMult
                     )
                 }
             }
-            .meineOptionalShadow(
-                color: tpl == .neoBrutal ? brutalStroke.opacity(dark ? 0.85 : 1.0) : nil,
-                radius: 0,
-                x: 3.5,
-                y: 3.5
-            )
     }
 }
 

@@ -360,18 +360,29 @@ struct WorkDetailView: View {
                     Text(waitingForDetail
                         ? (work.kind == .manga || work.kind == .novel ? "Đang tải chương…" : "Đang tải tập…")
                         : (isUnhydratedDetailPlaceholder && detailLoadFailed ? "Thử tải lại tập" : actionLabel))
-                        .font(.subheadline.weight(.semibold))
+                        .font(.system(.subheadline, design: app.theme.effectiveLabelFontDesign).weight(.semibold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(sourceAccentInk)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background {
+                    let tpl = app.theme.uiTemplate
+                    let brutalStroke: Color = app.effectiveCanvasIsDark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
                     ZStack {
+                        if tpl == .neoBrutal {
+                            controlShape
+                                .fill(brutalStroke)
+                                .offset(x: 3, y: 3)
+                        }
                         controlShape.fill(sourceAccent)
-                        if app.theme.uiTemplate == .liquidGlass {
+                        if tpl == .liquidGlass || tpl == .soft3DRealism || tpl == .claymorphism {
                             controlShape.fill(
                                 LinearGradient(
-                                    colors: [Color.white.opacity(0.30), Color.white.opacity(0.04), Color.clear],
+                                    colors: [
+                                        Color.white.opacity(tpl == .claymorphism ? 0.34 : 0.28),
+                                        Color.white.opacity(0.04),
+                                        Color.black.opacity(tpl == .soft3DRealism ? 0.14 : (tpl == .claymorphism ? 0.10 : 0.0))
+                                    ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
@@ -380,17 +391,32 @@ struct WorkDetailView: View {
                     }
                 }
                 .overlay {
-                    if app.theme.uiTemplate == .liquidGlass {
+                    let tpl = app.theme.uiTemplate
+                    if tpl == .neoBrutal {
+                        let brutalStroke: Color = app.effectiveCanvasIsDark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
+                        controlShape.strokeBorder(brutalStroke, lineWidth: max(2.0, app.theme.effectiveBorderWidth))
+                    } else if tpl == .liquidGlass || tpl == .soft3DRealism || tpl == .claymorphism || tpl == .darkElevation {
                         controlShape.strokeBorder(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.60), Color.white.opacity(0.10), Color.white.opacity(0.28)],
+                                colors: [
+                                    Color.white.opacity(tpl == .darkElevation ? 0.28 : 0.62),
+                                    Color.white.opacity(0.08),
+                                    Color.white.opacity(tpl == .darkElevation ? 0.06 : 0.24)
+                                ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: 0.95
+                            lineWidth: tpl == .claymorphism ? 1.25 : 0.95
                         )
                     }
                 }
+                .shadow(
+                    color: (app.theme.uiTemplate == .claymorphism || app.theme.uiTemplate == .soft3DRealism)
+                        ? sourceAccent.opacity(app.effectiveCanvasIsDark ? 0.32 : 0.28)
+                        : .clear,
+                    radius: app.theme.uiTemplate == .claymorphism ? 10 : 8,
+                    y: app.theme.uiTemplate == .claymorphism ? 5 : 4
+                )
             }
             .disabled(waitingForDetail)
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
