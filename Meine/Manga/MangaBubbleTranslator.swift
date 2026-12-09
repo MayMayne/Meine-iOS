@@ -296,72 +296,115 @@ struct MangaPageAnalysisBuffer: Sendable {
         return abs(lx1 - lx0) + abs(ly1 - ly0)
     }
 
-    /// Returns `true` if a strong separating barrier (dark outline on light bubbles, bright gutter on dark bubbles) separates two pixel-space rects.
+    /// Returns `true` if a crisp collinear separating border (1–3px dark ink box/bubble wall on light background, or bright gutter on dark background)
+    /// separates two pixel-space rects, using 5 wide-spaced parallel rays across the overlap span so real borders pass 100% while protruding descenders/accents never false-trigger.
     func hasDarkBarrier(between a: CGRect, and b: CGRect, pageSize: CGSize) -> Bool {
         guard pageSize.width > 0, pageSize.height > 0 else { return false }
         let sx = Double(width) / Double(pageSize.width)
         let sy = Double(height) / Double(pageSize.height)
 
-        let ax = Double(min(max(b.midX, a.minX), a.maxX)) * sx
-        let ay = Double(min(max(b.midY, a.minY), a.maxY)) * sy
-        let bx = Double(min(max(a.midX, b.minX), b.maxX)) * sx
-        let by = Double(min(max(a.midY, b.minY), b.maxY)) * sy
-        let dx = bx - ax
-        let dy = by - ay
-        let dist = hypot(dx, dy)
-        guard dist >= 3.0 else { return false }
+        let ax0 = Double(a.minX) * sx, ax1 = Double(a.maxX) * sx
+        let ay0 = Double(a.minY) * sy, ay1 = Double(a.maxY) * sy
+        let bx0 = Double(b.minX) * sx, bx1 = Double(b.maxX) * sx
+        let by0 = Double(b.minY) * sy, by1 = Double(b.maxY) * sy
 
-        let steps = min(48, max(8, Int(dist)))
-        let nx = -dy / dist
-        let ny = dx / dist
+        let xOv0 = max(ax0, bx0), xOv1 = min(ax1, bx1)
+        let yOv0 = max(ay0, by0), yOv1 = min(ay1, by1)
+        let vGap = max(0.0, max(ay0 - by1, by0 - ay1))
+        let hGap = max(0.0, max(ax0 - bx1, bx0 - ax1))
 
-        var endpointSamples: [Double] = []
-        endpointSamples.reserveCapacity(4)
-        for t in [0.08, 0.92] {
-            for offset in [-2.0, 2.0] {
-                let x = Int((ax + dx * t + nx * offset).rounded())
-                let y = Int((ay + dy * t + ny * offset).rounded())
-                endpointSamples.append(lumaAt(x: x, y: y))
+        // Build 5 parallel rays spanning the shared axis between the two boxes
+        var rays: [(x0: Double, y0: Double, x1: Double, y1: Double)] = []
+        if vGap >= hGap && vGap >= 1.5 {
+            let span0 = (xOv1 > xOv0 + 2.0) ? xOv0 + (xOv1 - xOv0) * 0.12 : Double(min(a.midX, b.midX)) * sx
+            let span1 = (xOv1 > xOv0 + 2.0) ? xOv1 - (xOv1 - xOv0) * 0.12 : Double(max(a.midX, b.midX)) * sx
+            let topY = min(ay1, by1)
+            let botY = max(ay0, by0)
+            for k in 0..<5 {
+                let frac = Double(k) / 4.0
+                let x = span0 + (span1 - span0) * frac
+                rays.append((x, topY, x, botY))
             }
+        } else if hGap >= 1.5 {
+            let span0 = (yOv1 > yOv0 + 2.0) ? yOv0 + (yOv1 - yOv0) * 0.12 : Double(min(a.midY, b.midY)) * sy
+            let span1 = (yOv1 > yOv0 + 2.0) ? yOv1 - (yOv1 - yOv0) * 0.12 : Double(max(a.midY, b.midY)) * sy
+            let leftX = min(ax1, bx1)
+            let rightX = max(ax0, bx0)
+            for k in 0..<5 {
+                let frac = Double(k) / 4.0
+                let y = span0 + (span1 - span0) * frac
+                rays.append((leftX, y, rightX, y))
+            }
+        } else {
+            return false
         }
-        endpointSamples.sort()
-        let bgLuma = endpointSamples[endpointSamples.count / 2]
-        let isDarkBubble = bgLuma < 0.42
 
-        let startStep = Int((Double(steps) * 0.12).rounded())
-        let endStep = max(startStep, Int((Double(steps) * 0.88).rounded()))
-        var barrierHits = 0
-        for offset in [-2.0, 0.0, 2.0] {
-            var minLuma = 1.0
-            var maxLuma = 0.0
-            var barrierRun = 0
-            var maxBarrierRun = 0
+        let gapLen = max(vGap, hGap)
+        guard gapLen >= 1.5 else { return false }
+
+        // Estimate local background polarity near endpoints of the middle ray
+        let midRay = rays[2]
+        let mdx = midRay.x1 - midRay.x0
+        let mdy = midRay.y1 - midRay.y0
+        var endSamples: [Double] = []
+        endSamples.reserveCapacity(10)
+        for ray in rays {
+            endSamples.append(lumaAt(x: Int(ray.x0.rounded()), y: Int(ray.y0.rounded())))
+            endSamples.append(lumaAt(x: Int(ray.x1.rounded()), y: Int(ray.y1.rounded())))
+        }
+        endSamples.sort()
+        let bgLuma = endSamples[endSamples.count / 2]
+        let isDarkBg = bgLuma < 0.42
+
+        let steps = min(56, max(6, Int(ceil(hypot(mdx, mdy) * 1.5))))
+        let marginFrac = gapLen >= 6.0 ? 0.08 : 0.04
+        let startStep = max(1, Int((Double(steps) * marginFrac).rounded()))
+        let endStep = min(steps - 1, max(startStep, Int((Double(steps) * (1.0 - marginFrac)).rounded())))
+
+        var hitTs: [Double] = []
+        hitTs.reserveCapacity(5)
+        for ray in rays {
+            let rdx = ray.x1 - ray.x0
+            let rdy = ray.y1 - ray.y0
+            var minL = 1.0
+            var maxL = 0.0
+            var strongestT: Double? = nil
+            var strongestScore = 0.0
             for s in startStep...endStep {
-                let t = Double(s) / Double(steps)
-                let x = Int((ax + dx * t + nx * offset).rounded())
-                let y = Int((ay + dy * t + ny * offset).rounded())
+                let t = Double(s) / Double(max(1, steps))
+                let x = Int((ray.x0 + rdx * t).rounded())
+                let y = Int((ray.y0 + rdy * t).rounded())
                 let l = lumaAt(x: x, y: y)
-                minLuma = min(minLuma, l)
-                maxLuma = max(maxLuma, l)
-                let isBarrierPixel = isDarkBubble ? (l > 0.72) : (l < 0.26)
-                if isBarrierPixel {
-                    barrierRun += 1
-                    maxBarrierRun = max(maxBarrierRun, barrierRun)
-                } else {
-                    barrierRun = 0
+                minL = min(minL, l)
+                maxL = max(maxL, l)
+                let isBarrierPx = isDarkBg
+                    ? (l > max(0.56, bgLuma + 0.30))
+                    : (l < min(0.46, bgLuma - 0.30))
+                if isBarrierPx {
+                    let score = isDarkBg ? (l - bgLuma) : (bgLuma - l)
+                    if score > strongestScore {
+                        strongestScore = score
+                        strongestT = t
+                    }
                 }
             }
-            if maxBarrierRun >= 2 && (maxLuma - minLuma) > 0.36 {
-                barrierHits += 1
+            if let t = strongestT, (maxL - minL) > 0.32 {
+                hitTs.append(t)
             }
         }
-        return barrierHits >= 2
+
+        // Straight black/white border walls hit >= 4 of 5 wide-spaced rays at collinear t!
+        // Isolated descenders/accents hit at most 1–2 rays or scatter in t.
+        guard hitTs.count >= 4 else { return false }
+        let minT = hitTs.min() ?? 0
+        let maxT = hitTs.max() ?? 1
+        return (maxT - minT) <= 0.28
     }
 }
 
 /// Balloon-first connected-component segmenter modeled on BallonsTranslator / manga-image-translator / koharu.
 /// Identifies enclosed speech balloons, detects open-art leaks, links OCR lines inside the same balloon,
-/// and computes a 10-slice interior safe width contour + optical centroid.
+/// and computes a 10-slice interior safe width contour + tail-free optical centroid.
 enum MangaBalloonSegmenter {
     struct SegmentedBalloonInfo: Sendable {
         var isEnclosedBalloon: Bool
@@ -408,10 +451,10 @@ enum MangaBalloonSegmenter {
         }
 
         for rPx in pxRects {
-            let x0 = max(0, Int(floor(Double(rPx.minX) * sx)))
-            let y0 = max(0, Int(floor(Double(rPx.minY) * sy)))
-            let x1 = min(bw - 1, Int(ceil(Double(rPx.maxX) * sx)))
-            let y1 = min(bh - 1, Int(ceil(Double(rPx.maxY) * sy)))
+            let x0 = max(0, min(bw - 1, Int(floor(Double(rPx.minX) * sx))))
+            let y0 = max(0, min(bh - 1, Int(floor(Double(rPx.minY) * sy))))
+            let x1 = max(x0, min(bw - 1, Int(ceil(Double(rPx.maxX) * sx))))
+            let y1 = max(y0, min(bh - 1, Int(ceil(Double(rPx.maxY) * sy))))
             let rw = max(1, x1 - x0 + 1)
             let rh = max(1, y1 - y0 + 1)
             let normFallback = CGRect(
@@ -421,13 +464,13 @@ enum MangaBalloonSegmenter {
                 height: CGFloat(rPx.height / imageSize.height)
             )
 
-            // Fast reuse check: if this block's surrounding pixels already lie inside an enclosed component
+            // Fast reuse check strictly INSIDE [x0, x1] × [y0, y1] (NO ±2px overshoot across thin 1px box walls!)
             var ownerCounts: [Int: Int] = [:]
             var probeTotal = 0
             let stepX = max(1, rw / 5)
             let stepY = max(1, rh / 4)
-            for py in stride(from: max(0, y0 - 2), through: min(bh - 1, y1 + 2), by: stepY) {
-                for px in stride(from: max(0, x0 - 2), through: min(bw - 1, x1 + 2), by: stepX) {
+            for py in stride(from: y0, through: y1, by: stepY) {
+                for px in stride(from: x0, through: x1, by: stepX) {
                     probeTotal += 1
                     let oid = ownerComponentGrid[py * bw + px]
                     if oid >= 0 {
@@ -437,20 +480,19 @@ enum MangaBalloonSegmenter {
             }
             if let (existingID, hitCount) = ownerCounts.max(by: { $0.value < $1.value }),
                probeTotal > 0,
-               Double(hitCount) / Double(probeTotal) >= 0.40,
+               Double(hitCount) / Double(probeTotal) >= 0.55,
                var existingInfo = infoByComponentID[existingID] {
                 existingInfo.interiorBoundsNorm = existingInfo.interiorBoundsNorm.union(normFallback)
                 results.append(existingInfo)
                 continue
             }
 
-            // Estimate background tint along perimeter ring first, fallback to interior
-            let ringPad = max(1, min(3, min(rw, rh) / 5))
+            // Estimate background tint from interior + tight 1px ring (prevents tight narration boxes from sampling dark exterior artwork!)
             var ringSamples: [(UInt8, UInt8, UInt8)] = []
             ringSamples.reserveCapacity((rw + rh + 8) * 4)
-            for py in max(0, y0 - ringPad)...min(bh - 1, y1 + ringPad) {
-                for px in max(0, x0 - ringPad)...min(bw - 1, x1 + ringPad) {
-                    if px >= x0 && px <= x1 && py >= y0 && py <= y1 { continue }
+            for py in max(0, y0 - 1)...min(bh - 1, y1 + 1) {
+                for px in max(0, x0 - 1)...min(bw - 1, x1 + 1) {
+                    if px > x0 + 1 && px < x1 - 1 && py > y0 + 1 && py < y1 - 1 { continue }
                     ringSamples.append(buffer.rgb8At(x: px, y: py))
                 }
             }
@@ -472,7 +514,7 @@ enum MangaBalloonSegmenter {
             let expY1 = min(bh - 1, y1 + expandY)
             let roiW = max(1, expX1 - expX0 + 1)
             let roiH = max(1, expY1 - expY0 + 1)
-            let maxFill = max(4800, Int(Double(bw * bh) * 0.45))
+            let maxFill = max(4800, Int(Double(bw * bh) * 0.42))
 
             @inline(__always)
             func matchesBalloonBg(_ gx: Int, _ gy: Int) -> Bool {
@@ -483,12 +525,12 @@ enum MangaBalloonSegmenter {
                 let d2 = dr * dr + dg * dg + db * db
                 if bgLuma > 0.50 {
                     let l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
-                    if l < 0.34 || d2 > 0.055 { return false }
-                    if d2 > 0.028 && buffer.edgeGradientAt(x: gx, y: gy) > 0.42 { return false }
+                    if l < 0.34 || d2 > 0.052 { return false }
+                    if d2 > 0.024 && buffer.edgeGradientAt(x: gx, y: gy) > 0.38 { return false }
                     return true
                 } else {
-                    if d2 > 0.048 { return false }
-                    if d2 > 0.028 && buffer.edgeGradientAt(x: gx, y: gy) > 0.42 { return false }
+                    if d2 > 0.044 { return false }
+                    if d2 > 0.024 && buffer.edgeGradientAt(x: gx, y: gy) > 0.38 { return false }
                     return true
                 }
             }
@@ -497,9 +539,9 @@ enum MangaBalloonSegmenter {
             var queue: [(Int, Int)] = []
             queue.reserveCapacity(min(maxFill, roiW * roiH / 3))
 
-            // Seed clean background pixels inside & along OCR rect so ink strokes inside the balloon never block interior flood
-            for gy in max(expY0, y0 - 1)...min(expY1, y1 + 1) {
-                for gx in max(expX0, x0 - 1)...min(expX1, x1 + 1) {
+            // Seed strictly INSIDE [x0, x1] × [y0, y1] so thin shared borders between overlapping boxes are NEVER jumped!
+            for gy in y0...y1 {
+                for gx in x0...x1 {
                     if matchesBalloonBg(gx, gy) {
                         let idx = (gy - expY0) * roiW + (gx - expX0)
                         if !visited[idx] {
@@ -509,19 +551,34 @@ enum MangaBalloonSegmenter {
                     }
                 }
             }
+            // Fallback to low-gradient ±1px perimeter ONLY if bold tight letters filled 100% of [x0, x1]
+            if queue.count < 4 {
+                for gy in max(expY0, y0 - 1)...min(expY1, y1 + 1) {
+                    for gx in max(expX0, x0 - 1)...min(expX1, x1 + 1) {
+                        if matchesBalloonBg(gx, gy) && buffer.edgeGradientAt(x: gx, y: gy) < 0.25 {
+                            let idx = (gy - expY0) * roiW + (gx - expX0)
+                            if !visited[idx] {
+                                visited[idx] = true
+                                queue.append((gx, gy))
+                            }
+                        }
+                    }
+                }
+            }
 
             var head = 0
             var touchedL = false, touchedR = false, touchedT = false, touchedB = false
             var edgeHits = 0
             var minFX = x0, maxFX = x1, minFY = y0, maxFY = y1
-            var sumX = 0, sumY = 0
+            var perimTotal = 0
+            var perimStrong = 0
+            var interiorGradSum = 0.0
+            var interiorSmoothSamples = 0
 
             while head < queue.count {
                 if queue.count >= maxFill { break }
                 let (cx, cy) = queue[head]
                 head += 1
-                sumX += cx
-                sumY += cy
                 if cx < minFX { minFX = cx }
                 if cx > maxFX { maxFX = cx }
                 if cy < minFY { minFY = cy }
@@ -531,36 +588,73 @@ enum MangaBalloonSegmenter {
                 if cy == expY0 { touchedT = true; edgeHits += 1 }
                 if cy == expY1 { touchedB = true; edgeHits += 1 }
 
+                // Track non-text background smoothness to reject noisy textured artwork patches
+                if !(cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1) && (head % 5 == 0) {
+                    interiorGradSum += buffer.edgeGradientAt(x: cx, y: cy)
+                    interiorSmoothSamples += 1
+                }
+
+                var isBoundary = false
+                var maxRejectLumaDelta = 0.0
                 if cx > expX0 {
                     let nx = cx - 1
                     let idx = (cy - expY0) * roiW + (nx - expX0)
-                    if !visited[idx] && matchesBalloonBg(nx, cy) {
-                        visited[idx] = true
-                        queue.append((nx, cy))
+                    if !visited[idx] {
+                        if matchesBalloonBg(nx, cy) {
+                            visited[idx] = true
+                            queue.append((nx, cy))
+                        } else {
+                            isBoundary = true
+                            maxRejectLumaDelta = max(maxRejectLumaDelta, abs(buffer.lumaAt(x: nx, y: cy) - bgLuma))
+                        }
                     }
                 }
                 if cx < expX1 {
                     let nx = cx + 1
                     let idx = (cy - expY0) * roiW + (nx - expX0)
-                    if !visited[idx] && matchesBalloonBg(nx, cy) {
-                        visited[idx] = true
-                        queue.append((nx, cy))
+                    if !visited[idx] {
+                        if matchesBalloonBg(nx, cy) {
+                            visited[idx] = true
+                            queue.append((nx, cy))
+                        } else {
+                            isBoundary = true
+                            maxRejectLumaDelta = max(maxRejectLumaDelta, abs(buffer.lumaAt(x: nx, y: cy) - bgLuma))
+                        }
                     }
                 }
                 if cy > expY0 {
                     let ny = cy - 1
                     let idx = (ny - expY0) * roiW + (cx - expX0)
-                    if !visited[idx] && matchesBalloonBg(cx, ny) {
-                        visited[idx] = true
-                        queue.append((cx, ny))
+                    if !visited[idx] {
+                        if matchesBalloonBg(cx, ny) {
+                            visited[idx] = true
+                            queue.append((cx, ny))
+                        } else {
+                            isBoundary = true
+                            maxRejectLumaDelta = max(maxRejectLumaDelta, abs(buffer.lumaAt(x: cx, y: ny) - bgLuma))
+                        }
                     }
                 }
                 if cy < expY1 {
                     let ny = cy + 1
                     let idx = (ny - expY0) * roiW + (cx - expX0)
-                    if !visited[idx] && matchesBalloonBg(cx, ny) {
-                        visited[idx] = true
-                        queue.append((cx, ny))
+                    if !visited[idx] {
+                        if matchesBalloonBg(cx, ny) {
+                            visited[idx] = true
+                            queue.append((cx, ny))
+                        } else {
+                            isBoundary = true
+                            maxRejectLumaDelta = max(maxRejectLumaDelta, abs(buffer.lumaAt(x: cx, y: ny) - bgLuma))
+                        }
+                    }
+                }
+
+                // Sample polarity-aware outer perimeter contrast (excluding pixels touching interior text strokes)
+                if isBoundary && !(cx >= x0 - 1 && cx <= x1 + 1 && cy >= y0 - 1 && cy <= y1 + 1) {
+                    perimTotal += 1
+                    let g = buffer.edgeGradientAt(x: cx, y: cy)
+                    if g > 0.24 || maxRejectLumaDelta > 0.16 {
+                        perimStrong += 1
                     }
                 }
             }
@@ -568,7 +662,11 @@ enum MangaBalloonSegmenter {
             let touchedSides = (touchedL ? 1 : 0) + (touchedR ? 1 : 0) + (touchedT ? 1 : 0) + (touchedB ? 1 : 0)
             let leakedRatio = Double(edgeHits) / Double(max(1, 2 * (roiW + roiH)))
             let minValidArea = max(20, (rw * rh) / 4)
-            let leaked = (queue.count >= maxFill) || touchedSides >= 3 || leakedRatio > 0.24
+            let avgInteriorGrad = interiorSmoothSamples > 8 ? (interiorGradSum / Double(interiorSmoothSamples)) : 0.0
+            let perimContrastRatio = perimTotal >= 12 ? (Double(perimStrong) / Double(perimTotal)) : 1.0
+            let leaked = (queue.count >= maxFill) || touchedSides >= 3 || leakedRatio > 0.22
+                || avgInteriorGrad > 0.22
+                || (perimTotal >= 18 && perimContrastRatio < 0.36)
 
             if leaked || queue.count < minValidArea || maxFX <= minFX || maxFY <= minFY {
                 results.append(SegmentedBalloonInfo(
@@ -581,15 +679,10 @@ enum MangaBalloonSegmenter {
                 continue
             }
 
-            let compID = nextCompID
-            nextCompID += 1
-            for (fx, fy) in queue {
-                ownerComponentGrid[fy * bw + fx] = compID
-            }
-
-            // Build tail-filtered row chords & 10-slice horizontal contour profile
+            // Build tail-filtered row chords & check hole-filled solidity (rejects jagged hair/foliage/face patches!)
             var rowSpans: [(y: Int, left: Int, right: Int)] = []
             var maxChordW = 0
+            var chordAreaSum = 0
             rowSpans.reserveCapacity(maxFY - minFY + 1)
             for y in minFY...maxFY {
                 let rowBase = (y - expY0) * roiW
@@ -610,8 +703,28 @@ enum MangaBalloonSegmenter {
                 if let l = rl, let r = rr, r > l {
                     let chord = r - l + 1
                     if chord > maxChordW { maxChordW = chord }
+                    chordAreaSum += chord
                     rowSpans.append((y, l, r))
                 }
+            }
+
+            let bboxArea = max(1, (maxFX - minFX + 1) * (maxFY - minFY + 1))
+            let filledSolidity = Double(chordAreaSum) / Double(bboxArea)
+            if filledSolidity < 0.42 {
+                results.append(SegmentedBalloonInfo(
+                    isEnclosedBalloon: false,
+                    componentID: nil,
+                    interiorBoundsNorm: normFallback,
+                    contourWidths: nil,
+                    opticalCenterNorm: nil
+                ))
+                continue
+            }
+
+            let compID = nextCompID
+            nextCompID += 1
+            for (fx, fy) in queue {
+                ownerComponentGrid[fy * bw + fx] = compID
             }
 
             let minBodyChord = max(4, Int(Double(maxChordW) * 0.34))
@@ -623,7 +736,6 @@ enum MangaBalloonSegmenter {
             let bodyMaxX = activeRows.map(\.right).max() ?? maxFX
             let fullWidthPx = max(1, bodyMaxX - bodyMinX + 1)
 
-            // Sample 10 evenly spaced Y-slices inset by 3px per side (safe padding inside dark outline)
             let safeInsetPx = max(2, min(5, Int(Double(fullWidthPx) * 0.05)))
             var slices: [Double] = []
             slices.reserveCapacity(10)
@@ -638,11 +750,22 @@ enum MangaBalloonSegmenter {
                 }
             }
 
+            // Compute tail-free optical centroid strictly from `activeRows` (NEVER skewed by speech bubble tail!)
+            var bodyWeightedX = 0.0
+            var bodyWeightedY = 0.0
+            var bodyWeightSum = 0.0
+            for row in activeRows {
+                let wRow = Double(row.right - row.left + 1)
+                bodyWeightedX += Double(row.left + row.right) * 0.5 * wRow
+                bodyWeightedY += Double(row.y) * wRow
+                bodyWeightSum += wRow
+            }
+            let rawCenterX = (bodyWeightSum > 0 ? (bodyWeightedX / bodyWeightSum) : Double(bodyMinX + bodyMaxX) * 0.5) / Double(bw)
+            let rawCenterY = (bodyWeightSum > 0 ? (bodyWeightedY / bodyWeightSum) : Double(bodyMinY + bodyMaxY) * 0.5) / Double(bh)
+
             let trimY = activeRows.count / 12
             let safeStartY = activeRows.isEmpty ? minFY : activeRows[min(trimY, activeRows.count - 1)].y
             let safeEndY = activeRows.isEmpty ? maxFY : activeRows[max(0, activeRows.count - 1 - trimY)].y
-            let rawCenterX = (Double(sumX) / Double(max(1, queue.count))) / Double(bw)
-            let rawCenterY = (Double(sumY) / Double(max(1, queue.count))) / Double(bh)
 
             let interiorBounds = CGRect(
                 x: CGFloat(min(bodyMinX + safeInsetPx, bodyMaxX)) / CGFloat(bw),
@@ -767,16 +890,37 @@ enum MangaBubbleClusterer {
             }
         }
 
+        // Helper to estimate local background luma around a pixel rect (used to guard enclosed-vs-nil merges)
+        func localCornerBgLum(_ pxRect: CGRect) -> Double? {
+            guard let buf = buffer else { return nil }
+            let sx = Double(buf.width) / Double(imgW)
+            let sy = Double(buf.height) / Double(imgH)
+            let x0 = Int((Double(pxRect.minX) * sx).rounded())
+            let x1 = Int((Double(pxRect.maxX) * sx).rounded())
+            let y0 = Int((Double(pxRect.minY) * sy).rounded())
+            let y1 = Int((Double(pxRect.maxY) * sy).rounded())
+            var samples = [
+                buf.lumaAt(x: x0, y: y0),
+                buf.lumaAt(x: x1, y: y0),
+                buf.lumaAt(x: x0, y: y1),
+                buf.lumaAt(x: x1, y: y1)
+            ]
+            samples.sort()
+            return (samples[1] + samples[2]) * 0.5
+        }
+
         for i in 0..<marked.count {
             let a = marked[i].px
             let aVert = marked[i].isVertical
             let aOrphan = !aVert && marked[i].text.count <= 2
-            let aComp = (i < segLabels.count) ? segLabels[i].componentID : nil
+            let aSeg = (i < segLabels.count) ? segLabels[i] : nil
+            let aComp = aSeg?.componentID
             for j in (i + 1)..<marked.count {
                 let b = marked[j].px
                 let bVert = marked[j].isVertical
                 let bOrphan = !bVert && marked[j].text.count <= 2
-                let bComp = (j < segLabels.count) ? segLabels[j].componentID : nil
+                let bSeg = (j < segLabels.count) ? segLabels[j] : nil
+                let bComp = bSeg?.componentID
 
                 // Exact Balloon Component Match: blocks sharing one enclosed speech balloon merge automatically!
                 if let cA = aComp, let cB = bComp {
@@ -792,23 +936,51 @@ enum MangaBubbleClusterer {
                     }
                 }
 
+                // Enclosed-vs-unsegmented guard: never merge a floating/outside block into an enclosed balloon
+                // UNLESS its center lies strictly inside the balloon's interior bounds with matching background luma & no barrier.
+                if (aComp != nil) != (bComp != nil) {
+                    let enclosedBounds = (aComp != nil ? aSeg?.interiorBoundsNorm : bSeg?.interiorBoundsNorm)
+                    let otherNorm = (aComp != nil ? marked[j].norm : marked[i].norm)
+                    let otherCenter = CGPoint(x: otherNorm.midX, y: otherNorm.midY)
+                    guard let interior = enclosedBounds, interior.contains(otherCenter) else {
+                        continue
+                    }
+                    if let lumA = localCornerBgLum(a), let lumB = localCornerBgLum(b), abs(lumA - lumB) >= 0.16 {
+                        continue
+                    }
+                }
+
                 let hGap = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
                 let vGap = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
                 let xOverlap = max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
                 let yOverlap = max(0, min(a.maxY, b.maxY) - max(a.minY, b.minY))
 
-                let lineH = max(min(a.height, b.height), imgW * 0.015)
+                let refLineH = max((a.height + b.height) * 0.5, imgW * 0.015)
                 let colW = max(min(a.width, b.width), imgW * 0.016)
+                let bothFloating = (buffer != nil && !segLabels.isEmpty && aComp == nil && bComp == nil)
+                let hRatio = max(a.height, 1.0) / max(b.height, 1.0)
 
-                // Horizontal lines stacked inside a speech bubble (in pixel coordinates!)
-                let stackMatch = (!aVert && !bVert)
-                    && ((xOverlap > 0 && vGap <= lineH * 1.65)
-                        || (vGap <= lineH * 1.25 && hGap <= min(a.width, b.width) * 0.35))
-                    && abs(a.midX - b.midX) <= max(a.width, b.width) * 0.78
+                // Horizontal lines stacked inside a speech bubble (tight geometry prevents adjacent narration boxes merging)
+                let enclosedStackMatch = (!aVert && !bVert)
+                    && vGap <= refLineH * 1.25
+                    && abs(a.midX - b.midX) <= max(a.width, b.width) * 0.58
+                    && (xOverlap >= min(a.width, b.width) * 0.28
+                        || (vGap <= refLineH * 0.85 && hGap <= min(a.width, b.width) * 0.25))
+
+                // Floating multi-line dialogue stacked directly over artwork (keeps left-aligned or centered multi-line French/English sentences unified!)
+                let floatingStackMatch = bothFloating
+                    && (!aVert && !bVert)
+                    && vGap <= refLineH * 1.45
+                    && xOverlap > 0
+                    && hRatio >= 0.52 && hRatio <= 1.90
+                    && (abs(a.midX - b.midX) <= max(a.width, b.width) * 0.72
+                        || abs(a.minX - b.minX) <= refLineH * 0.90)
+
+                let stackMatch = enclosedStackMatch || floatingStackMatch
 
                 // Side-by-side fragments on the same horizontal line
                 let sameLineMatch = (!aVert && !bVert)
-                    && hGap <= lineH * 1.35
+                    && hGap <= refLineH * 1.35
                     && yOverlap >= min(a.height, b.height) * 0.48
 
                 // Vertical Japanese/Chinese columns side-by-side inside one tall speech bubble
@@ -833,8 +1005,14 @@ enum MangaBubbleClusterer {
                     && yOverlap >= min(a.height, b.height) * 0.40
 
                 if stackMatch || sameLineMatch || verticalColumnMatch || verticalContinuationMatch || orphanBridgeMatch || furiganaLink {
-                    // Prevent merging across black panel gutters or separating outlines
-                    if !furiganaLink, let buf = buffer, buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
+                    // Tightly stacked floating artwork lines skip dark-artwork barrier checks so hair/lineart doesn't shatter one sentence;
+                    // all enclosed/panel/wide-gap pairs run strict collinear 5-ray barrier checks!
+                    let skipBarrierForTightFloating = floatingStackMatch
+                        && vGap <= refLineH * 1.15
+                        && xOverlap >= min(a.width, b.width) * 0.25
+                    if !furiganaLink && !skipBarrierForTightFloating,
+                       let buf = buffer,
+                       buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
                         continue
                     }
                     // Guard against runaway transitive cluster spanning > 72% of page width
@@ -890,11 +1068,10 @@ enum MangaBubbleClusterer {
                 }
             }
 
-            let joined = ordered
-                .map(\.text)
-                .filter { !$0.isEmpty }
-                .joined(separator: isVertical ? "" : " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let joined = MangaTranslatorV2.joinLinesDeHyphenated(
+                ordered.map(\.text),
+                isVertical: isVertical
+            )
             guard !joined.isEmpty else { continue }
 
             let avgCharPx = contentItems.reduce(0.0) { acc, item in
@@ -1633,11 +1810,12 @@ enum OriginalFontStyleAnalyzer {
         bgB: Double,
         fgDark: Bool,
         shape: MangaBubbleShape,
-        relativeScale: Double
+        relativeScale: Double,
+        isEnclosedBalloon: Bool? = nil
     ) -> FontVisualProfile {
-        let fallbackWeight: FontWeightClass = relativeScale >= 1.35 ? .heavy : (relativeScale <= 0.82 ? .light : .regular)
+        let fallbackWeight: FontWeightClass = relativeScale >= 1.38 ? .heavy : (relativeScale <= 0.82 ? .light : .regular)
         let fallbackStyle: FontStrokeStyle = {
-            if shape == .floating || shape == .spiky || relativeScale >= 1.35 { return .brush }
+            if shape == .spiky || relativeScale >= 1.38 { return .brush }
             if shape == .rectBox { return .serif }
             if !fgDark { return .horror }
             return .handwritten
@@ -1649,7 +1827,7 @@ enum OriginalFontStyleAnalyzer {
                 weight: fallbackWeight,
                 isItalic: false,
                 isCondensed: false,
-                isAllCaps: shape == .floating || relativeScale >= 1.25,
+                isAllCaps: shape == .spiky || relativeScale >= 1.32,
                 inkColorHex: fgDark ? "#111318" : "#F7F8FA",
                 hasOutline: shape == .floating
             )
@@ -1667,7 +1845,7 @@ enum OriginalFontStyleAnalyzer {
                 weight: fallbackWeight,
                 isItalic: false,
                 isCondensed: false,
-                isAllCaps: shape == .floating || relativeScale >= 1.25,
+                isAllCaps: shape == .spiky || relativeScale >= 1.32,
                 inkColorHex: fgDark ? "#111318" : "#F7F8FA",
                 hasOutline: shape == .floating
             )
@@ -1740,9 +1918,9 @@ enum OriginalFontStyleAnalyzer {
                 weight: fallbackWeight,
                 isItalic: false,
                 isCondensed: false,
-                isAllCaps: shape == .floating || relativeScale >= 1.25,
+                isAllCaps: shape == .spiky || relativeScale >= 1.32,
                 inkColorHex: fgDark ? "#111318" : "#F7F8FA",
-                hasOutline: outlineHits >= 4
+                hasOutline: shape == .floating || outlineHits >= 4
             )
         }
 
@@ -1765,10 +1943,10 @@ enum OriginalFontStyleAnalyzer {
         }()
         let isItalic = slantShear > 0.14
         let roughness = Double(roughTransitions) / Double(max(1, inkCount))
-        let hasOutline = shape == .floating ? (outlineHits >= 3) : (outlineHits >= 6)
+        let hasOutline = shape == .floating ? true : (outlineHits >= 6)
 
         let style: FontStrokeStyle = {
-            if shape == .floating || shape == .spiky || (relativeScale >= 1.40 && weight == .heavy) {
+            if shape == .spiky || (relativeScale >= 1.38 && weight == .heavy) {
                 return .brush
             }
             if !fgDark && (weight == .heavy || roughness > 0.34) {
@@ -1788,7 +1966,7 @@ enum OriginalFontStyleAnalyzer {
         let coreCount = max(4, Int(ceil(Double(candidates.count) * 0.35)))
         let core = candidates.prefix(coreCount)
 
-        // 5-bit correlated RGB histogram mode prioritizing vivid chromatic ink clusters (>= 12% of core ink)
+        // 5-bit correlated RGB histogram mode — only accept chromatic ink on enclosed balloons where >= 55% of core pixels are chromatic (prevents artwork skin/hair bleeding into floating text ink!)
         struct Bucket {
             var count: Int = 0
             var sumR: Int = 0
@@ -1797,7 +1975,22 @@ enum OriginalFontStyleAnalyzer {
         }
         var buckets: [Int: Bucket] = [:]
         buckets.reserveCapacity(32)
+        var totalChromatic = 0
+        var totalAchromatic = 0
         for p in core {
+            let pr = Double(p.r) / 255.0
+            let pg = Double(p.g) / 255.0
+            let pb = Double(p.b) / 255.0
+            let pMax = max(pr, max(pg, pb))
+            let pMin = min(pr, min(pg, pb))
+            let pChroma = pMax - pMin
+            let pSat = pMax > 0.05 ? (pChroma / pMax) : 0
+            if pSat > 0.24 && pChroma > 0.14 {
+                totalChromatic += 1
+            } else {
+                totalAchromatic += 1
+            }
+
             let key = ((Int(p.r) >> 3) << 10) | ((Int(p.g) >> 3) << 5) | (Int(p.b) >> 3)
             var b = buckets[key] ?? Bucket()
             b.count += 1
@@ -1807,14 +2000,15 @@ enum OriginalFontStyleAnalyzer {
             buckets[key] = b
         }
 
+        let allowChromatic = (isEnclosedBalloon ?? (shape != .floating)) && shape != .floating
         var bestOverall: Bucket?
         var bestChromatic: Bucket?
-        let minChromaticCount = max(3, Int(Double(coreCount) * 0.12))
+        let minChromaticCount = max(3, Int(Double(coreCount) * 0.18))
         for b in buckets.values {
             if bestOverall == nil || b.count > bestOverall!.count {
                 bestOverall = b
             }
-            if b.count >= minChromaticCount {
+            if allowChromatic && b.count >= minChromaticCount {
                 let mr = Double(b.sumR) / Double(b.count) / 255.0
                 let mg = Double(b.sumG) / Double(b.count) / 255.0
                 let mb = Double(b.sumB) / Double(b.count) / 255.0
@@ -1830,8 +2024,16 @@ enum OriginalFontStyleAnalyzer {
             }
         }
 
-        let chosen = bestChromatic ?? bestOverall
+        let useChromatic = allowChromatic
+            && bestChromatic != nil
+            && totalChromatic * 100 >= coreCount * 55
+            && totalChromatic > totalAchromatic
+        let chosen = useChromatic ? bestChromatic : bestOverall
         let hex: String = {
+            // Floating text over artwork always uses crisp high-contrast black/white ink + comic outline
+            if !allowChromatic {
+                return fgDark ? "#111318" : "#F7F8FA"
+            }
             guard let chosen, chosen.count > 0 else {
                 return fgDark ? "#111318" : "#F7F8FA"
             }
@@ -1843,9 +2045,10 @@ enum OriginalFontStyleAnalyzer {
             let sat = maxC > 0.05 ? ((maxC - minC) / maxC) : 0
             let lum = RelativeLuminance.value(r: r, g: g, b: b)
             // Snap clean near-achromatic ink to crisp black or crisp white (avoids muddy gray anti-aliasing)
-            if sat < 0.14 && (maxC - minC) < 0.10 {
-                if lum < 0.28 { return "#111318" }
-                if lum > 0.78 { return "#F7F8FA" }
+            if !useChromatic || (sat < 0.16 && (maxC - minC) < 0.12) {
+                if lum < 0.34 { return "#111318" }
+                if lum > 0.72 { return "#F7F8FA" }
+                return fgDark ? "#111318" : "#F7F8FA"
             }
             let r8 = Int((min(1, max(0, r)) * 255.0).rounded())
             let g8 = Int((min(1, max(0, g)) * 255.0).rounded())
@@ -1858,7 +2061,7 @@ enum OriginalFontStyleAnalyzer {
             weight: weight,
             isItalic: isItalic,
             isCondensed: Double(boxW) < Double(boxH) * 0.55 && shape == .oval,
-            isAllCaps: shape == .floating || shape == .spiky || relativeScale >= 1.25,
+            isAllCaps: shape == .spiky || relativeScale >= 1.32,
             inkColorHex: hex,
             hasOutline: hasOutline
         )
@@ -1975,6 +2178,7 @@ enum MangaBubbleColorSampler {
         let dom = dominantCorrelatedRGB(from: ringSamples.isEmpty ? [(250, 250, 250)] : ringSamples)
         let topDom = dominantCorrelatedRGB(from: topSamples.isEmpty ? ringSamples : topSamples)
         let botDom = dominantCorrelatedRGB(from: botSamples.isEmpty ? ringSamples : botSamples)
+        let domLuma = 0.2126 * dom.r + 0.7152 * dom.g + 0.0722 * dom.b
 
         // Compute color consistency (confidence) around the bubble perimeter
         var matchCount = 0
@@ -2007,10 +2211,19 @@ enum MangaBubbleColorSampler {
         func matchesBg(_ gx: Int, _ gy: Int) -> Bool {
             let c = buffer.rgbAt(x: gx, y: gy)
             let d2 = (c.r - dom.r) * (c.r - dom.r) + (c.g - dom.g) * (c.g - dom.g) + (c.b - dom.b) * (c.b - dom.b)
-            return d2 < 0.032
+            if domLuma > 0.50 {
+                let l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+                if l < 0.34 || d2 > 0.036 { return false }
+                if d2 > 0.018 && buffer.edgeGradientAt(x: gx, y: gy) > 0.36 { return false }
+                return true
+            } else {
+                if d2 > 0.032 { return false }
+                if d2 > 0.018 && buffer.edgeGradientAt(x: gx, y: gy) > 0.36 { return false }
+                return true
+            }
         }
 
-        // Seed from matching pixels along the OCR box border
+        // Seed from matching pixels along the OCR box interior border
         for y in y0...y1 {
             for x in [x0, x1] {
                 if matchesBg(x, y) {
@@ -2190,13 +2403,29 @@ enum MangaBubbleColorSampler {
                 expanded = shifted.intersection(segRect)
             }
 
+            // Strictly intersect expanded text box with segmented interior bounds for BOTH vertical and horizontal enclosed balloons!
+            var wasWallClipped = false
+            if let interior = cluster.interiorBounds {
+                let clipped = expanded.intersection(interior)
+                if !clipped.isNull && clipped.width > 0.01 && clipped.height > 0.01 {
+                    wasWallClipped = (clipped.width < expanded.width * 0.99 || clipped.height < expanded.height * 0.99)
+                    expanded = clipped
+                }
+            }
+
             let minAcceptW: CGFloat = (shape == .oval || shape == .cloud) ? 0.72 : 0.85
             let maxExpandW: CGFloat = cluster.isVertical ? min(r.width * 4.5, 0.38) : (r.width * 2.8)
-            if let interior = cluster.interiorBounds, cluster.isVertical {
-                expanded = expanded.intersection(interior)
-            }
-            if expanded.width >= r.width * minAcceptW && expanded.width <= max(maxExpandW, r.width) && expanded.height >= r.height * 0.75 {
+            let origArea = max(0.00001, r.width * r.height)
+            let expArea = expanded.width * expanded.height
+            let areaAcceptable = wasWallClipped || (expArea >= origArea * 0.92)
+            if areaAcceptable && expanded.width >= r.width * minAcceptW && expanded.width <= max(maxExpandW, r.width) && expanded.height >= r.height * 0.75 {
                 textRect = (shape == .oval || shape == .cloud || shape == .roundedRect) ? expanded : expanded.union(r)
+                if let interior = cluster.interiorBounds {
+                    let finalClip = textRect.intersection(interior)
+                    if !finalClip.isNull && finalClip.width >= r.width * 0.65 && finalClip.height >= r.height * 0.65 {
+                        textRect = finalClip
+                    }
+                }
                 maskRect = r
             }
         }
@@ -2218,6 +2447,7 @@ enum MangaBubbleColorSampler {
             ? (RelativeLuminance.value(r: topDom.r, g: topDom.g, b: topDom.b) + RelativeLuminance.value(r: botDom.r, g: botDom.g, b: botDom.b)) * 0.5
             : RelativeLuminance.value(r: finalR, g: finalG, b: finalB)
         let fgDark = effectiveLum > 0.36
+        let effectiveEnclosed = cluster.isEnclosedBalloon ?? (shape != .floating)
         let origFont = OriginalFontStyleAnalyzer.analyze(
             in: buffer,
             rect: r,
@@ -2226,7 +2456,8 @@ enum MangaBubbleColorSampler {
             bgB: useGrad ? topDom.b : finalB,
             fgDark: fgDark,
             shape: shape,
-            relativeScale: cluster.relativeScale
+            relativeScale: cluster.relativeScale,
+            isEnclosedBalloon: effectiveEnclosed
         )
         let fgRGB = OriginalFontStyleAnalyzer.parseHexRGB(origFont.inkColorHex)
 
@@ -2234,7 +2465,13 @@ enum MangaBubbleColorSampler {
             ? samplePerLineBackgroundHexes(in: buffer, lineRects: cluster.lineRects)
             : nil
 
-        let effectiveEnclosed = cluster.isEnclosedBalloon ?? (shape != .floating)
+        // Clamp optical center strictly inside interiorBounds (or textRect) so tail-heavy balloons never pull text outside walls
+        let clampedOC: CGPoint? = cluster.opticalCenter.map { oc in
+            let bounds = cluster.interiorBounds ?? textRect
+            let cx = min(max(oc.x, bounds.minX + bounds.width * 0.15), bounds.maxX - bounds.width * 0.15)
+            let cy = min(max(oc.y, bounds.minY + bounds.height * 0.15), bounds.maxY - bounds.height * 0.15)
+            return CGPoint(x: cx, y: cy)
+        }
 
         return MangaBubbleAppearance(
             maskRect: maskRect,
@@ -2253,8 +2490,8 @@ enum MangaBubbleColorSampler {
             lineBgHexes: lineBgHexes,
             isEnclosedBalloon: effectiveEnclosed,
             contourWidths: cluster.contourWidths,
-            opticalCenterX: cluster.opticalCenter.map { Double($0.x) },
-            opticalCenterY: cluster.opticalCenter.map { Double($0.y) },
+            opticalCenterX: clampedOC.map { Double($0.x) },
+            opticalCenterY: clampedOC.map { Double($0.y) },
             fgR: fgRGB?.r,
             fgG: fgRGB?.g,
             fgB: fgRGB?.b
@@ -2367,13 +2604,11 @@ enum MangaBubbleStyleClassifier {
             )
         }
 
-        // Shout / Combat scream (avoid over-triggering on casual short sentences ending with a single "!")
+        // Shout / Combat scream (only true spiky shouts, doubled exclamation, or clearly large exclamation — never casual single "!" dialogue!)
         if shape == .spiky
-            || relativeScale >= 1.32
             || trans.contains("!!")
-            || trans.contains("?!")
-            || trans.contains("!?")
-            || (trans.count <= 14 && trans.hasSuffix("!") && relativeScale >= 1.15) {
+            || ((trans.contains("?!") || trans.contains("!?")) && relativeScale >= 1.12)
+            || (relativeScale >= 1.55 && (trans.hasSuffix("!") || orig.hasSuffix("!") || orig.hasSuffix("！"))) {
             return ClassifiedStyle(
                 role: .shout,
                 emphasis: .boldUppercase,
@@ -2400,9 +2635,11 @@ enum MangaBubbleStyleClassifier {
             )
         }
 
-        // Thought / Whisper
-        if (orig.hasPrefix("(") && orig.hasSuffix(")")) || (orig.hasPrefix("（") && orig.hasSuffix("）"))
-            || trans.hasPrefix("...") || trans.hasPrefix("…") || relativeScale <= 0.80 {
+        // Thought / Whisper (cloud balloons, explicit parentheses, or genuinely tiny whispered text — never ordinary small dialogue!)
+        if shape == .cloud
+            || (orig.hasPrefix("(") && orig.hasSuffix(")"))
+            || (orig.hasPrefix("（") && orig.hasSuffix("）"))
+            || (relativeScale <= 0.68 && shape != .rectBox) {
             return ClassifiedStyle(
                 role: .thought,
                 emphasis: .italic,
@@ -2413,7 +2650,7 @@ enum MangaBubbleStyleClassifier {
         }
 
         // Narration / Editorial square box
-        if shape == .rectBox || (trans.count > 75 && !trans.contains("!") && !trans.contains("?")) {
+        if shape == .rectBox || (shape == .roundedRect && trans.count > 75 && !trans.contains("!") && !trans.contains("?")) {
             return ClassifiedStyle(
                 role: .narration,
                 emphasis: .normal,
@@ -3219,7 +3456,9 @@ actor MangaBubbleTranslationEngine {
         storyContext: StoryAIContext? = nil,
         customFontHints: [(id: String, role: String, name: String)] = [],
         aiConfig: AIGatewayConfig?,
-        colabOCRServerURL: String = ""
+        colabOCRServerURL: String = "",
+        maskStyle: MangaMaskStyle = .tightTextFit,
+        maskBorderPaddingPx: Double = 1.5
     ) async throws -> [TranslatedBubble] {
         let modelID = (backend == .aiGateway) ? (aiConfig?.model ?? "") : ""
         let ctxDigest = Self.contextDigest(for: storyContext)
@@ -3279,8 +3518,8 @@ actor MangaBubbleTranslationEngine {
                             cgImage: cgImage,
                             ocrRect: item.appearance.ocrRect,
                             lineRects: item.cluster.lineRects,
-                            style: .tightTextFit,
-                            paddingPx: 1.5,
+                            style: maskStyle,
+                            paddingPx: maskBorderPaddingPx,
                             isEnclosedBalloon: enclosed,
                             bgR: item.appearance.bgR,
                             bgG: item.appearance.bgG,
@@ -3296,8 +3535,8 @@ actor MangaBubbleTranslationEngine {
                                 patchRect: patch.patchRect,
                                 pageKey: pageKey,
                                 bubbleID: "\(key)-\(idx)",
-                                style: .tightTextFit,
-                                paddingPx: 1.5
+                                style: maskStyle,
+                                paddingPx: maskBorderPaddingPx
                             )
                         }
                         mapped.append((item.cluster, item.appearance, pRect))
@@ -3891,6 +4130,8 @@ actor MangaBubbleTranslationEngine {
         customFontHints: [(id: String, role: String, name: String)] = [],
         aiConfig: AIGatewayConfig?,
         colabOCRServerURL: String = "",
+        maskStyle: MangaMaskStyle = .tightTextFit,
+        maskBorderPaddingPx: Double = 1.5,
         onProgress: @escaping @Sendable (MangaTurboBatchProgress) -> Void
     ) async -> MangaTurboBatchProgress {
         let startTime = Date()
@@ -4009,8 +4250,8 @@ actor MangaBubbleTranslationEngine {
                             cgImage: job.cgImage,
                             ocrRect: item.appearance.ocrRect,
                             lineRects: item.cluster.lineRects,
-                            style: .tightTextFit,
-                            paddingPx: 1.5,
+                            style: maskStyle,
+                            paddingPx: maskBorderPaddingPx,
                             isEnclosedBalloon: enclosed,
                             bgR: item.appearance.bgR,
                             bgG: item.appearance.bgG,
@@ -4026,8 +4267,8 @@ actor MangaBubbleTranslationEngine {
                                 patchRect: patch.patchRect,
                                 pageKey: job.pageKey,
                                 bubbleID: "\(job.cacheKey)-\(bIdx)",
-                                style: .tightTextFit,
-                                paddingPx: 1.5
+                                style: maskStyle,
+                                paddingPx: maskBorderPaddingPx
                             )
                         }
                         mapped.append(TurboDetectedBubble(cluster: item.cluster, appearance: item.appearance, patchRect: pRect))
@@ -4355,11 +4596,11 @@ actor MangaBubbleTranslationEngine {
         modelID: String,
         contextDigest: String = "none"
     ) -> String {
-        StableHash.sha256Hex(of: "mb10|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        StableHash.sha256Hex(of: "mb12|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
-    /// Detects the dominant manga script (Japanese/Korean/Chinese/English/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
-    /// Compares MAX counts so 4 false Katakana misreads NEVER lock a 150-Hangul Korean webtoon to `.ja`!
+    /// Detects the dominant manga script (Japanese/Korean/Chinese/Latin/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
+    /// Compares majority counts with full Unicode Latin ranges so 4 stray Katakana SFX chars NEVER lock a French/English/Korean page to `.ja`!
     nonisolated static func detectDominantScript(from blocks: [MangaBubbleOCRBlock]) -> MangaSourceLanguage? {
         var jpKana = 0
         var koHangul = 0
@@ -4373,20 +4614,30 @@ actor MangaBubbleTranslationEngine {
                 else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) { koHangul += 1 }
                 else if (0x4E00...0x9FFF).contains(v) { han += 1 }
                 else if (0x0400...0x04FF).contains(v) { cyrillic += 1 }
-                else if (0x0041...0x007A).contains(v) { latin += 1 }
+                else if (0x0041...0x005A).contains(v)
+                    || (0x0061...0x007A).contains(v)
+                    || (0x00C0...0x024F).contains(v)
+                    || (0x1E00...0x1EFF).contains(v) {
+                    latin += 1
+                }
             }
         }
+        let cjkTotal = jpKana + koHangul + han
+        // Majority-Latin page (English/French/Spanish/German/etc.) even if a few Katakana SFX leaked through!
+        if latin >= 10 && latin > cjkTotal * 3 && latin > cyrillic * 3 {
+            return .en
+        }
         // Pick the TRUE dominant CJK script by comparing counts rather than fixed priority order
-        if koHangul >= 4 && koHangul > jpKana {
+        if koHangul >= 4 && koHangul > jpKana && koHangul * 2 >= latin {
             return .ko
         }
-        if jpKana >= 4 && jpKana >= koHangul {
+        if jpKana >= 4 && jpKana >= koHangul && (jpKana + han) * 2 >= latin {
             return .ja
         }
-        if han >= 6 && jpKana < 3 && koHangul < 3 {
+        if han >= 6 && jpKana < 3 && koHangul < 3 && han * 2 >= latin {
             return .zh
         }
-        if cyrillic >= 6 && jpKana == 0 && koHangul == 0 && han == 0 {
+        if cyrillic >= 6 && cyrillic > cjkTotal * 2 && cyrillic > latin * 2 {
             return .ru
         }
         if latin >= 16 && jpKana == 0 && koHangul == 0 && han == 0 && cyrillic == 0 {
@@ -4750,17 +5001,17 @@ struct MangaBubbleOverlayView: View {
         let textH = max(18, bubble.textRect.height * h)
         let targetMidX: CGFloat = {
             if let ocx = bubble.opticalCenterX, bubble.isEnclosedBalloon ?? (bubble.shape != .floating) {
-                let minAllowed = bubble.textRect.minX + bubble.textRect.width * 0.25
-                let maxAllowed = bubble.textRect.maxX - bubble.textRect.width * 0.25
-                return (bubble.textRect.midX * 0.55) + (min(max(CGFloat(ocx), minAllowed), maxAllowed) * 0.45)
+                let minAllowed = bubble.textRect.minX + bubble.textRect.width * 0.30
+                let maxAllowed = bubble.textRect.maxX - bubble.textRect.width * 0.30
+                return (bubble.textRect.midX * 0.75) + (min(max(CGFloat(ocx), minAllowed), maxAllowed) * 0.25)
             }
             return bubble.textRect.midX
         }()
         let targetMidY: CGFloat = {
             if let ocy = bubble.opticalCenterY, bubble.isEnclosedBalloon ?? (bubble.shape != .floating) {
-                let minAllowed = bubble.textRect.minY + bubble.textRect.height * 0.25
-                let maxAllowed = bubble.textRect.maxY - bubble.textRect.height * 0.25
-                return (bubble.textRect.midY * 0.55) + (min(max(CGFloat(ocy), minAllowed), maxAllowed) * 0.45)
+                let minAllowed = bubble.textRect.minY + bubble.textRect.height * 0.30
+                let maxAllowed = bubble.textRect.maxY - bubble.textRect.height * 0.30
+                return (bubble.textRect.midY * 0.75) + (min(max(CGFloat(ocy), minAllowed), maxAllowed) * 0.25)
             }
             return bubble.textRect.midY
         }()
@@ -4793,7 +5044,8 @@ struct MangaBubbleOverlayView: View {
             outlineColor: colors.outline,
             outlineStyle: effectiveOutline,
             shape: bubble.shape,
-            targetFontSize: desiredPt
+            targetFontSize: desiredPt,
+            maxBoxSize: CGSize(width: max(32, w - 8), height: max(18, h - 8))
         )
         .position(x: textCenterX, y: textCenterY)
         .contentShape(Rectangle())
@@ -4874,6 +5126,8 @@ struct MangaBubbleOverlayView: View {
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
+    /// Role-First Consistency: guarantees every bubble of the same role uses one cohesive manga font family across the chapter
+    /// instead of switching fonts randomly per-bubble from noisy OCR pixel density.
     private func resolveFontRecord(for bubble: TranslatedBubble) -> CustomFontRecord? {
         if !settings.autoSelectRoleFonts {
             if let overridePS = settings.singleOverrideFontPSName, !overridePS.isEmpty {
@@ -4887,9 +5141,8 @@ struct MangaBubbleOverlayView: View {
         if let rolePS = settings.assignedFontPSName(for: bubble.role), let matched = lookupFontRecord(psName: rolePS) {
             return matched
         }
-        if let origProfile = bubble.originalFontProfile,
-           let visuallyMatched = CustomFontManager.matchBestFont(for: origProfile, role: bubble.role, customFonts: customFonts) {
-            return visuallyMatched
+        if let userRoleFont = customFonts.first(where: { $0.supportsVietnamese && $0.suggestedRole == bubble.role }) {
+            return userRoleFont
         }
         return CustomFontManager.defaultBundledComicFont(for: bubble.role)
     }
@@ -5007,8 +5260,8 @@ struct MangaBubbleOverlayView: View {
             ink = Self.huePreservingReadableInk(
                 inkRGB: sampledInk,
                 bgRGB: (r1, g1, b1),
-                preferDark: bubble.fgDark,
-                invertAchromatic: smartInvert
+                preferDark: darkInk,
+                invertAchromatic: false
             )
         } else {
             ink = darkInk

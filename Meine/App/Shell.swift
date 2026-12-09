@@ -1,3 +1,4 @@
+import AVKit
 import BackgroundTasks
 import ImageIO
 import PhotosUI
@@ -176,6 +177,7 @@ struct RootTabView: View {
     var body: some View {
         @Bindable var app = app
         @Bindable var cinemaSession = app.cinemaSession
+        @Bindable var shortsPool = ShortsPlayerPool.shared
         @Bindable var pikpakVerifier = PikPakVerificationCoordinator.shared
         ZStack {
             MetallicCanvasBackground()
@@ -205,6 +207,17 @@ struct RootTabView: View {
         .background {
             BackgroundAudioTickerHost()
             ClipboardAlertHost()
+            // Permanent non-interactive window anchors keep Cinema, Shorts & Music/Lyrics PiP layers attached to UIWindow!
+            ZStack {
+                CinemaPiPAnchorView(session: app.cinemaSession)
+                    .frame(width: 16, height: 9)
+                ShortsPiPAnchorView(pool: shortsPool)
+                    .frame(width: 9, height: 16)
+                MusicPiPAnchorView(controller: app.musicPiP)
+                    .frame(width: 16, height: 9)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .onChange(of: tab) { _, next in
             if app.activeRootTab != next {
@@ -221,6 +234,9 @@ struct RootTabView: View {
             guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
             if app.cinemaSession.isFullscreenPresented {
                 app.cinemaSession.isFullscreenPresented = false
+            }
+            if shortsPool.isFullscreenRestorePresented {
+                shortsPool.isFullscreenRestorePresented = false
             }
             if app.presentMiniPlayer {
                 app.presentMiniPlayer = false
@@ -251,7 +267,21 @@ struct RootTabView: View {
         .fullScreenCover(isPresented: $cinemaSession.isFullscreenPresented) {
             if let sid = app.cinemaSession.activeSourceID, let item = app.cinemaSession.activeItem {
                 NavigationStack {
-                    CinemaPlayerView(sourceID: sid, item: item)
+                    CinemaPlayerView(sourceID: sid, item: item, isFullScreenCover: true)
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $shortsPool.isFullscreenRestorePresented) {
+            if let sid = shortsPool.activeSourceID,
+               let first = shortsPool.activeFeedItems.first {
+                NavigationStack {
+                    ShortsFeedView(
+                        sourceID: sid,
+                        items: shortsPool.activeFeedItems,
+                        startID: shortsPool.activeItemID ?? first.id,
+                        initialLockedSeriesTitle: shortsPool.activeLockedSeriesTitle,
+                        isFullScreenCover: true
+                    )
                 }
             }
         }
@@ -703,9 +733,41 @@ private struct MiniBarProgressLine: View {
     }
 }
 
+private struct MiniBarLiveLyricSubtitle: View {
+    @Environment(AppModel.self) private var app
+    var fallbackText: String
+
+    var body: some View {
+        if app.audioEngine.playing && app.activeLyrics.isSynced {
+            TimelineView(.periodic(from: .now, by: 0.45)) { _ in
+                let idx = app.activeLyrics.activeLineIndex(at: app.audioEngine.effectiveAudioSeconds)
+                let liveLine = app.activeLyrics.line(at: idx)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayed = (liveLine?.isEmpty == false) ? liveLine! : fallbackText
+                Text(displayed)
+                    .font(.caption2.weight(liveLine?.isEmpty == false ? .medium : .regular))
+                    .foregroundStyle(liveLine?.isEmpty == false ? app.theme.filledAccentColor : Color.secondary)
+                    .lineLimit(1)
+            }
+        } else {
+            Text(fallbackText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
 struct NowPlayingMiniBarSlot: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func stopMusicPlayback() {
+        app.musicPiP.stopPiPIfActive()
+        app.audioEngine.stop()
+        app.activeLyrics.reset()
+        app.activeAudioItem = nil
+        app.activeAudioArtwork = nil
+    }
 
     var body: some View {
         if !app.isInMediaPlayer, !app.presentMiniPlayer, !app.cinemaSession.isMiniPlayerActive,
@@ -716,6 +778,7 @@ struct NowPlayingMiniBarSlot: View {
             let coverURL = offlineCover ?? track.coverURL
             let palette = ArtworkColorExtractor.deterministicPalette(for: track.title + track.id)
             let coverShape = app.theme.controlShape()
+            let fallbackSub = app.audioEngine.isBuffering ? "Đang tải…" : (track.artist ?? track.subtitle)
 
             VStack(spacing: 0) {
                 HStack(spacing: 11) {
@@ -771,10 +834,7 @@ struct NowPlayingMiniBarSlot: View {
                                     .font(.system(.footnote, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                Text(app.audioEngine.isBuffering ? "Đang tải…" : (track.artist ?? track.subtitle))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                MiniBarLiveLyricSubtitle(fallbackText: fallbackSub)
                             }
                             Spacer(minLength: 4)
                         }
@@ -783,16 +843,25 @@ struct NowPlayingMiniBarSlot: View {
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                     .accessibilityLabel("Mở trình phát nhạc \(track.title)")
 
+                    if AVPictureInPictureController.isPictureInPictureSupported() {
+                        IconButton(
+                            systemName: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter",
+                            tooltip: app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc & lời",
+                            isActive: app.musicPiP.isPiPActive
+                        ) {
+                            app.toggleMusicPiP(widget: nil)
+                        }
+                    }
+
                     IconButton(
                         systemName: app.audioEngine.playing ? "pause.fill" : "play.fill",
                         tooltip: app.audioEngine.playing ? "Tạm dừng" : "Tiếp tục"
                     ) {
+                        if !app.audioEngine.playing {
+                            AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                        }
                         app.audioEngine.toggle()
-                    }
-                    IconButton(systemName: "xmark", tooltip: "Tắt nhạc") {
-                        app.audioEngine.stop()
-                        app.activeAudioItem = nil
-                        app.activeAudioArtwork = nil
+                        app.publishBackgroundNowPlaying()
                     }
                 }
                 .padding(.leading, 8)
@@ -806,6 +875,34 @@ struct NowPlayingMiniBarSlot: View {
             }
             .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
             .padding(.horizontal, 14)
+            .contextMenu {
+                if AVPictureInPictureController.isPictureInPictureSupported() {
+                    Button {
+                        app.toggleMusicPiP(widget: nil)
+                    } label: {
+                        Label(app.musicPiP.isPiPActive ? "Tắt PiP nhạc" : "Bật PiP nhạc nổi", systemImage: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter")
+                    }
+                }
+                Button {
+                    app.playNextAudioTrack()
+                } label: {
+                    Label("Bài tiếp theo", systemImage: "forward.end.fill")
+                }
+                Button(role: .destructive) {
+                    stopMusicPlayback()
+                } label: {
+                    Label("Tắt nhạc", systemImage: "xmark.circle")
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 36, coordinateSpace: .local)
+                    .onEnded { value in
+                        if value.translation.width < -90 && abs(value.translation.height) < 42 {
+                            HapticTap.light()
+                            stopMusicPlayback()
+                        }
+                    }
+            )
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
     }
@@ -828,6 +925,7 @@ private enum HomeSheet: Identifiable {
     case liveTVHub
     case reverseImageSearch
     case personalSourceEditor(SourceID)
+    case musicWidgetStudio(MusicWidgetConfig?)
 
     var id: String {
         switch self {
@@ -845,6 +943,7 @@ private enum HomeSheet: Identifiable {
         case .liveTVHub: return "liveTVHub"
         case .reverseImageSearch: return "reverseImageSearch"
         case .personalSourceEditor(let sid): return "personalEdit-\(sid.rawValue)"
+        case .musicWidgetStudio(let cfg): return "musicWidgetStudio-\(cfg?.id ?? "new")"
         }
     }
 }
@@ -1023,6 +1122,8 @@ struct HomeView: View {
             ReverseImageSearchView()
         case .personalSourceEditor(let sid):
             PersonalSourceBuilderSheet(existingSourceID: sid)
+        case .musicWidgetStudio(let editing):
+            MusicWidgetStudioSheet(editingWidget: editing)
         }
     }
 
@@ -1599,6 +1700,25 @@ struct HomeView: View {
                 }
             }
             .padding(.bottom, 14)
+        }
+
+        // Customizable Music Widgets Shelf (Loại 1: Thẻ nhạc CD/Vinyl/Cassette/DAP · Loại 2: Lời đồng bộ) — flat on canvas, zero nested cards!
+        let isMusicSourceShelf = isMusicFocused
+            || source.upstreams.contains(where: { $0.kind == .meineMusic })
+            || selectedCategory == "Nhạc"
+        if isMusicSourceShelf {
+            let fallbackTrack = musicItems.first
+                ?? browseState.items.first(where: { $0.kind == .music })
+                ?? scopedAllWorks.first(where: { $0.kind == .music })?.primaryItem
+            MusicWidgetHomeShelfView(
+                fallbackSourceID: source.id,
+                fallbackItem: fallbackTrack,
+                accent: accent,
+                onOpenStudio: { editing in
+                    activeSheet = .musicWidgetStudio(editing)
+                }
+            )
+            .padding(.bottom, 16)
         }
 
         // 1-tap TikTok-style continuous vertical Shorts feed launcher whenever Shorts items exist!

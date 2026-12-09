@@ -2326,12 +2326,15 @@ actor LXAudioResolverPool {
 
     private var health: [String: HealthRecord] = [:]
 
-    /// Default verified LX resolvers bundled via GitHub raw URLs as automatic fallback when user only installed NetEase/Deezer!
+    /// Default verified LX resolvers hosted under `sources/meine/music/` as automatic fallback when user only installed NetEase/Deezer!
     private static let builtInFallbackResolvers: [ResolverDescriptor] = [
-        ResolverDescriptor(key: "lx_changqing", name: "LX · ChangQing", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_changqing.js", platforms: ["wy", "tx", "kw", "mg"]),
-        ResolverDescriptor(key: "lx_xinghai", name: "LX · XingHai", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_xinghai.js", platforms: ["wy", "tx", "kw", "mg"]),
-        ResolverDescriptor(key: "lx_flower", name: "LX · Flower", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_flower.js", platforms: ["wy", "tx", "kw", "mg"]),
-        ResolverDescriptor(key: "lx_feichangdao", name: "LX · FeiChangDao", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_feichangdao.js", platforms: ["kw"])
+        ResolverDescriptor(key: "lx_hyw", name: "LX · HYW (320k)", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_hyw.js", platforms: ["wy", "tx", "kw"]),
+        ResolverDescriptor(key: "lx_fish", name: "LX · Fish", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_fish.js", platforms: ["wy", "tx", "mg"]),
+        ResolverDescriptor(key: "lx_jiexiang", name: "LX · JieXiang", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_jiexiang.js", platforms: ["tx", "kw"]),
+        ResolverDescriptor(key: "lx_suyin", name: "LX · SuYin (320k)", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_suyin.js", platforms: ["kw"]),
+        ResolverDescriptor(key: "lx_feichangdao", name: "LX · FeiChangDao", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_feichangdao.js", platforms: ["kw"]),
+        ResolverDescriptor(key: "lx_helloworld", name: "LX · HelloWorld", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_helloworld.js", platforms: ["tx", "mg"]),
+        ResolverDescriptor(key: "lx_xinglan", name: "LX · XingLan", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_xinglan.js", platforms: ["tx", "kw"])
     ]
 
     func resolve(
@@ -3775,7 +3778,7 @@ enum MeineMusicUpstreamEngine {
         }
 
         // Stage 2 (Conditional): Only if Stage 1 yielded NO word-synced candidate -> query lrc.red TTML + KuGou KRC + top 3 installed MusicFree lyrics plugins!
-        let hasWordSynced = stage1.contains(\.isWordSynced)
+        let hasWordSynced = stage1.contains(where: \.isWordSynced)
         if !hasWordSynced {
             let lyricsPlugins = installedUpstreams.filter { u in
                 guard u.enabled && u.kind == .meineMusic else { return false }

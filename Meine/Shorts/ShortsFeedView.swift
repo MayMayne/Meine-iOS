@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Observation
 import SwiftUI
 import UIKit
@@ -8,6 +9,7 @@ struct ShortsFeedView: View {
     var items: [CatalogItem]
     var startID: String
     var initialLockedSeriesTitle: String? = nil
+    var isFullScreenCover: Bool = false
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -48,6 +50,8 @@ struct ShortsFeedView: View {
     @State private var lastTapTime: Date = .distantPast
     @State private var lastHold2xEndedAt: Date = .distantPast
     @State private var singleTapTask: Task<Void, Never>?
+    @State private var backgroundPauseTask: Task<Void, Never>?
+    @State private var navToken = UUID()
     @State private var activeModal: ShortsModal?
     @State private var commentDraft = ""
     private struct ResolvedShortStream {
@@ -76,12 +80,14 @@ struct ShortsFeedView: View {
         sourceID: SourceID,
         items: [CatalogItem],
         startID: String,
-        initialLockedSeriesTitle: String? = nil
+        initialLockedSeriesTitle: String? = nil,
+        isFullScreenCover: Bool = false
     ) {
         self.sourceID = sourceID
         self.items = items
         self.startID = startID
         self.initialLockedSeriesTitle = initialLockedSeriesTitle
+        self.isFullScreenCover = isFullScreenCover
         self._feedItems = State(initialValue: items)
         self._lockedSeriesTitle = State(initialValue: initialLockedSeriesTitle)
     }
@@ -164,6 +170,7 @@ struct ShortsFeedView: View {
         }
         .onChange(of: lockedSeriesTitle) { _, locked in
             pool.autoLoop = !(autoScrollNext || locked != nil)
+            pool.recordFeedContext(sourceID: sourceID, items: feedItems, activeID: activeID, lockedSeriesTitle: locked)
         }
         .onChange(of: cleanMode) { _, clean in
             if app.shortsDefaults.cleanMode != clean {
@@ -185,21 +192,41 @@ struct ShortsFeedView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || phase == .inactive {
+            if phase == .active {
+                backgroundPauseTask?.cancel()
+                backgroundPauseTask = nil
+            } else if phase == .background {
                 if let activeID { persist(activeID) }
-                pool.pause()
+                // Give iOS automatic inline PiP 400ms to engage before pausing non-PiP background playback!
+                backgroundPauseTask?.cancel()
+                backgroundPauseTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard !Task.isCancelled else { return }
+                    if !pool.isPiPActive && !pool.pendingPiPStart && UIApplication.shared.applicationState == .background {
+                        pool.pause()
+                    }
+                }
             }
         }
         .onDisappear {
             singleTapTask?.cancel()
+            backgroundPauseTask?.cancel()
+            backgroundPauseTask = nil
             resolveTask?.cancel()
             preResolveTask?.cancel()
             playbackClockState.clearScrub()
+            if !isFullScreenCover && pool.activeNavigationToken == navToken {
+                pool.activeNavigationToken = nil
+            }
             pool.onPlayToEnd = nil
             pool.autoLoop = true
             pool.setRate(1.0)
             if let activeID { persist(activeID) }
-            pool.pause()
+            let keepPiP = pool.isPiPActive || pool.pendingPiPStart || pool.isFullscreenRestorePresented
+            if !keepPiP {
+                pool.setInlineAutoPiPEnabled(false)
+                pool.pause()
+            }
         }
         .onChange(of: activeID) { old, new in
             singleTapTask?.cancel()
@@ -207,6 +234,7 @@ struct ShortsFeedView: View {
             heartBursts.removeAll()
             pool.setRate(1.0)
             if let old, old != new { persist(old) }
+            pool.recordFeedContext(sourceID: sourceID, items: feedItems, activeID: new, lockedSeriesTitle: lockedSeriesTitle)
             if let new, old != new {
                 let shouldResume = !skipNextResumeOnAttach
                 skipNextResumeOnAttach = false
@@ -226,7 +254,7 @@ struct ShortsFeedView: View {
         }
     }
 
-    // MARK: - Top Floating Controls (TikTok Feed Mode + Auto-Scroll + Series Playlist)
+    // MARK: - Top Floating Controls (TikTok Feed Mode + System PiP + Auto-Scroll + Series Playlist)
 
     private func topBar(safeTop: CGFloat, insets: EdgeInsets, isLandscape: Bool) -> some View {
         let currentIndex = feedItems.firstIndex(where: { $0.id == activeID }) ?? 0
@@ -294,6 +322,24 @@ struct ShortsFeedView: View {
                         }
 
                         Spacer(minLength: 4)
+
+                        if AVPictureInPictureController.isPictureInPictureSupported() {
+                            IconButton(
+                                systemName: pool.isPiPActive ? "pip.exit" : "pip.enter",
+                                tooltip: pool.isPiPActive ? "Tắt cửa sổ PiP" : "Xem dạng cửa sổ nổi (PiP)",
+                                isActive: pool.isPiPActive,
+                                hierarchical: false,
+                                activeColor: feedAccent
+                            ) {
+                                let started = pool.togglePiP()
+                                if !started && pool.pendingPiPStart {
+                                    app.showHUD("Đang bật cửa sổ PiP…")
+                                } else if !started && !pool.isPiPActive && !pool.hasLoadedItem() {
+                                    app.showHUD("Đang tải luồng video ngắn…")
+                                }
+                            }
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true)
+                        }
 
                         IconButton(
                             systemName: autoScrollNext ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle",
@@ -1389,6 +1435,9 @@ struct ShortsFeedView: View {
     }
 
     private func boot() {
+        if !isFullScreenCover {
+            pool.activeNavigationToken = navToken
+        }
         autoScrollNext = app.shortsDefaults.autoScrollNext
         cleanMode = app.shortsDefaults.cleanMode
         pool.autoLoop = !(autoScrollNext || lockedSeriesTitle != nil)
@@ -1396,8 +1445,15 @@ struct ShortsFeedView: View {
             advanceToNextShort()
         }
         let target = feedItems.contains(where: { $0.id == startID }) ? startID : (feedItems.first?.id ?? "")
+        let resumingLivePiP = (pool.activeItemID == target && pool.hasLoadedItem() && (pool.isPiPActive || pool.isPlaying()))
         activeID = target
-        Task { await AudioSessionCoordinator.shared.request(.videoExclusive) }
+        pool.recordFeedContext(sourceID: sourceID, items: feedItems, activeID: target, lockedSeriesTitle: lockedSeriesTitle)
+        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
+        if resumingLivePiP {
+            pool.configurePiPIfNeeded(autoStartFromInline: true)
+            preloadNeighbors(of: target)
+            return
+        }
         attach(target, resume: true)
     }
 
@@ -1410,7 +1466,9 @@ struct ShortsFeedView: View {
         playbackClockState.duration = 0
 
         guard let item = feedItems.first(where: { $0.id == id }) else {
-            pool.attach(url: nil)
+            if !pool.isPiPActive {
+                pool.attach(url: nil)
+            }
             return
         }
 
@@ -1430,12 +1488,16 @@ struct ShortsFeedView: View {
         }
 
         guard isResolvableShort(item) else {
-            pool.attach(url: nil)
+            if !pool.isPiPActive {
+                pool.attach(url: nil)
+            }
             return
         }
 
-        // Detach previous audio immediately while resolving this Meine/deferred Short!
-        pool.attach(url: nil)
+        // Detach previous audio immediately while resolving this Meine/deferred Short (unless PiP is still transitioning)!
+        if !pool.isPiPActive {
+            pool.attach(url: nil)
+        }
         resolutionStatusByID[id] = .resolving
         resolveTask = Task { @MainActor in
             guard let resolved = await resolveConcreteStream(for: item, updateSeriesCache: true, allowWebViewSniff: true) else {
@@ -1525,7 +1587,7 @@ struct ShortsFeedView: View {
                 return nil
             }
             if allowWebViewSniff {
-                await AudioSessionCoordinator.shared.request(.videoExclusive)
+                AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
             }
             if !resolvedVax.headers.isEmpty {
                 if let hostName = upstreamURL.host {

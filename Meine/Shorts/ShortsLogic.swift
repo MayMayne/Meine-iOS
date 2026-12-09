@@ -1,31 +1,109 @@
 import AVFoundation
+import AVKit
 import Foundation
+import Observation
+import SwiftUI
 import UIKit
 
+private final class ShortsPiPDelegateProxy: NSObject, AVPictureInPictureControllerDelegate {
+    weak var pool: ShortsPlayerPool?
+
+    init(pool: ShortsPlayerPool) {
+        self.pool = pool
+    }
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.pool?.handlePiPWillStart()
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.pool?.handlePiPDidStop()
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        Task { @MainActor [weak self] in
+            self?.pool?.handlePiPFailedToStart()
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        MainActor.assumeIsolated {
+            if let pool {
+                pool.handlePiPRestoreUI(completion: completionHandler)
+            } else {
+                completionHandler(false)
+            }
+        }
+    }
+}
+
 /// Single-Player Pool for Vertical 9:16 Shorts (Section 8.3):
-/// Strictly maintains ONE active AVPlayer instance while adjacent slots show lightweight posters
-/// and stream their initial 2 MB (moov atom + initial I-Frames) from local disk cache.
+/// Strictly maintains ONE active AVPlayer + reparentable AVPlayerLayer with full System PiP support
+/// while adjacent slots show lightweight posters and stream their initial 2 MB from local disk cache.
 @MainActor
+@Observable
 final class ShortsPlayerPool {
     static let shared = ShortsPlayerPool()
 
-    private var player: AVPlayer
-    private var activeLoader: ShortsCachingResourceLoader?
-    private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
-    private var endObserver: NSObjectProtocol?
-    private var preferredRate: Float = 1.0
-    private var attachGeneration: UInt64 = 0
-    private weak var boundCanvas: ShortsPlayerCanvas?
-    private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
-    private var aspectTask: Task<Void, Never>?
-    var autoLoop: Bool = true
-    var onPlayToEnd: (() -> Void)?
+    @ObservationIgnored private var player: AVPlayer
+    @ObservationIgnored let playerLayer: AVPlayerLayer
+    @ObservationIgnored let pipAnchorView: UIView = {
+        let v = UIView(frame: CGRect(x: 0, y: 0, width: 9, height: 16))
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        v.alpha = 0.015
+        return v
+    }()
+
+    var isPiPActive: Bool = false
+    var isPiPPossible: Bool = false
+    var pendingPiPStart: Bool = false
+    var isFullscreenRestorePresented: Bool = false
+    var activeSourceID: SourceID? = nil
+    var activeFeedItems: [CatalogItem] = []
+    var activeItemID: String? = nil
+    var activeLockedSeriesTitle: String? = nil
+
+    @ObservationIgnored var activeNavigationToken: UUID? = nil
+    @ObservationIgnored private var activeLoader: ShortsCachingResourceLoader?
+    @ObservationIgnored private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
+    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
+    @ObservationIgnored private var pipController: AVPictureInPictureController?
+    @ObservationIgnored private var pipDelegateProxy: ShortsPiPDelegateProxy?
+    @ObservationIgnored private var pipPossibleObs: NSKeyValueObservation?
+    @ObservationIgnored private var pipActiveObs: NSKeyValueObservation?
+    @ObservationIgnored private var pendingPiPStartDeadline: Date?
+    @ObservationIgnored private var pendingPiPRestoreCompletion: ((Bool) -> Void)?
+    @ObservationIgnored private var preferredRate: Float = 1.0
+    @ObservationIgnored private var attachGeneration: UInt64 = 0
+    @ObservationIgnored private weak var boundCanvas: ShortsPlayerCanvas?
+    @ObservationIgnored private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
+    @ObservationIgnored private var aspectTask: Task<Void, Never>?
+    @ObservationIgnored var autoLoop: Bool = true
+    @ObservationIgnored var onPlayToEnd: (() -> Void)?
     var count: Int { 1 }
 
     init() {
-        player = AVPlayer()
-        player.actionAtItemEnd = .none
-        player.automaticallyWaitsToMinimizeStalling = true
+        let av = AVPlayer()
+        av.actionAtItemEnd = .none
+        av.automaticallyWaitsToMinimizeStalling = true
+        player = av
+        let layer = AVPlayerLayer(player: av)
+        layer.videoGravity = .resizeAspectFill
+        layer.backgroundColor = UIColor.black.cgColor
+        playerLayer = layer
+
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
@@ -36,7 +114,7 @@ final class ShortsPlayerPool {
                 guard let self,
                       let finishedItem,
                       finishedItem === self.player.currentItem else { return }
-                if self.autoLoop {
+                if self.autoLoop || self.isPiPActive {
                     self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
                     self.player.play()
                     if abs(self.preferredRate - 1.0) > 0.01 {
@@ -47,11 +125,30 @@ final class ShortsPlayerPool {
                 }
             }
         }
+
+        policyObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("meine.audio.policy"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let owner = note.userInfo?["owner"] as? String
+            let token = note.userInfo?["policy"] as? String
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if owner != "shorts" && (token == "videoExclusive" || token == "music" || token == "ttsSolo") {
+                    self.stopPiPIfActive()
+                    self.pause()
+                }
+            }
+        }
     }
 
     deinit {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let policyObserver {
+            NotificationCenter.default.removeObserver(policyObserver)
         }
     }
 
@@ -73,16 +170,195 @@ final class ShortsPlayerPool {
         player.timeControlStatus == .waitingToPlayAtSpecifiedRate
     }
 
+    func hasLoadedItem() -> Bool {
+        player.currentItem != nil
+    }
+
+    func recordFeedContext(
+        sourceID: SourceID,
+        items: [CatalogItem],
+        activeID: String?,
+        lockedSeriesTitle: String?
+    ) {
+        activeSourceID = sourceID
+        activeFeedItems = items
+        activeItemID = activeID
+        activeLockedSeriesTitle = lockedSeriesTitle
+    }
+
     func bind(_ canvas: ShortsPlayerCanvas, videoGravity: AVLayerVideoGravity = .resizeAspectFill) {
         boundCanvas = canvas
         preferredGravity = videoGravity
-        if canvas.playerLayer.player !== player {
-            canvas.playerLayer.player = player
-        }
-        if canvas.playerLayer.videoGravity != videoGravity {
-            canvas.playerLayer.videoGravity = videoGravity
-        }
+        canvas.pool = self
+        canvas.videoGravity = videoGravity
         canvas.backgroundColor = .black
+        if playerLayer.player !== player {
+            playerLayer.player = player
+        }
+        if playerLayer.superlayer !== canvas.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.removeFromSuperlayer()
+            playerLayer.frame = canvas.bounds
+            canvas.layer.addSublayer(playerLayer)
+            CATransaction.commit()
+        }
+        if playerLayer.videoGravity != videoGravity {
+            playerLayer.videoGravity = videoGravity
+        }
+        if canvas.window != nil {
+            configurePiPIfNeeded(autoStartFromInline: isPlaying())
+            completePendingPiPRestoreIfNeeded()
+        }
+    }
+
+    func reparentPlayerLayerToAnchorIfNeeded() {
+        guard pipAnchorView.window != nil else { return }
+        if playerLayer.superlayer !== pipAnchorView.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.removeFromSuperlayer()
+            playerLayer.frame = pipAnchorView.bounds
+            pipAnchorView.layer.addSublayer(playerLayer)
+            CATransaction.commit()
+        }
+    }
+
+    func configurePiPIfNeeded(autoStartFromInline: Bool) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            isPiPPossible = false
+            return
+        }
+        if playerLayer.superlayer == nil && pipAnchorView.window != nil {
+            reparentPlayerLayerToAnchorIfNeeded()
+        }
+        guard playerLayer.superlayer != nil else { return }
+
+        if pipController == nil {
+            guard let pip = AVPictureInPictureController(playerLayer: playerLayer) else { return }
+            pip.canStartPictureInPictureAutomaticallyFromInline = autoStartFromInline && isPlaying()
+            let proxy = ShortsPiPDelegateProxy(pool: self)
+            pip.delegate = proxy
+            pipDelegateProxy = proxy
+            pipController = pip
+            isPiPPossible = pip.isPictureInPicturePossible
+            isPiPActive = pip.isPictureInPictureActive
+
+            pipPossibleObs = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, change in
+                let possible = change.newValue ?? false
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPiPPossible = possible
+                    if possible && self.pendingPiPStart {
+                        if let deadline = self.pendingPiPStartDeadline, Date() <= deadline {
+                            self.pendingPiPStart = false
+                            self.pendingPiPStartDeadline = nil
+                            if let p = self.pipController, !p.isPictureInPictureActive, p.isPictureInPicturePossible {
+                                p.startPictureInPicture()
+                            }
+                        } else {
+                            self.pendingPiPStart = false
+                            self.pendingPiPStartDeadline = nil
+                        }
+                    }
+                }
+            }
+            pipActiveObs = pip.observe(\.isPictureInPictureActive, options: [.initial, .new]) { [weak self] _, change in
+                let active = change.newValue ?? false
+                Task { @MainActor [weak self] in
+                    self?.isPiPActive = active
+                }
+            }
+        } else {
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = autoStartFromInline && (player.currentItem != nil) && (isPlaying() || player.rate > 0)
+        }
+    }
+
+    @discardableResult
+    func togglePiP() -> Bool {
+        guard AVPictureInPictureController.isPictureInPictureSupported(), player.currentItem != nil else {
+            return false
+        }
+        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
+        configurePiPIfNeeded(autoStartFromInline: true)
+        guard let pip = pipController else {
+            pendingPiPStart = true
+            pendingPiPStartDeadline = Date().addingTimeInterval(4.0)
+            return false
+        }
+        if pip.isPictureInPictureActive {
+            pendingPiPStart = false
+            pendingPiPStartDeadline = nil
+            pip.stopPictureInPicture()
+            return false
+        } else if pip.isPictureInPicturePossible {
+            pendingPiPStart = false
+            pendingPiPStartDeadline = nil
+            pip.startPictureInPicture()
+            return true
+        } else {
+            pendingPiPStart = true
+            pendingPiPStartDeadline = Date().addingTimeInterval(4.0)
+            return false
+        }
+    }
+
+    func stopPiPIfActive() {
+        pendingPiPStart = false
+        pendingPiPStartDeadline = nil
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+        if let pip = pipController, pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        }
+        isPiPActive = false
+    }
+
+    func setInlineAutoPiPEnabled(_ enabled: Bool) {
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled && (player.currentItem != nil)
+    }
+
+    fileprivate func handlePiPWillStart() {
+        isPiPActive = true
+        pendingPiPStart = false
+        pendingPiPStartDeadline = nil
+    }
+
+    fileprivate func handlePiPDidStop() {
+        isPiPActive = false
+    }
+
+    fileprivate func handlePiPFailedToStart() {
+        isPiPActive = false
+        pendingPiPStart = false
+        pendingPiPStartDeadline = nil
+    }
+
+    fileprivate func handlePiPRestoreUI(completion: @escaping (Bool) -> Void) {
+        guard activeSourceID != nil, !activeFeedItems.isEmpty else {
+            completion(false)
+            return
+        }
+        if activeNavigationToken != nil || isFullscreenRestorePresented {
+            completion(true)
+            return
+        }
+        if let stale = pendingPiPRestoreCompletion {
+            pendingPiPRestoreCompletion = nil
+            stale(false)
+        }
+        pendingPiPRestoreCompletion = completion
+        isFullscreenRestorePresented = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.completePendingPiPRestoreIfNeeded()
+            }
+        }
+    }
+
+    func completePendingPiPRestoreIfNeeded() {
+        guard let done = pendingPiPRestoreCompletion else { return }
+        pendingPiPRestoreCompletion = nil
+        done(true)
     }
 
     func attach(url: URL?, upstreamURL: URL? = nil, cacheKey: String? = nil) {
@@ -93,9 +369,11 @@ final class ShortsPlayerPool {
         preferredRate = 1.0
 
         guard let url else {
+            if isPiPActive { return }
             player.replaceCurrentItem(with: nil)
             activeLoader?.cancelAll()
             activeLoader = nil
+            setInlineAutoPiPEnabled(false)
             return
         }
 
@@ -162,24 +440,29 @@ final class ShortsPlayerPool {
             let transformed = rawSize.applying(transform)
             let w = abs(transformed.width)
             let h = abs(transformed.height)
-            guard w > 1, h > 1, let canvas = self.boundCanvas else { return }
+            guard w > 1, h > 1 else { return }
             let targetGravity: AVLayerVideoGravity = (w > h * 1.05) ? .resizeAspect : self.preferredGravity
-            if canvas.playerLayer.videoGravity != targetGravity {
-                canvas.playerLayer.videoGravity = targetGravity
+            if self.playerLayer.videoGravity != targetGravity {
+                self.playerLayer.videoGravity = targetGravity
             }
         }
     }
 
     func play() {
+        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
         player.play()
         if abs(preferredRate - 1.0) > 0.01 {
             player.rate = preferredRate
         }
+        configurePiPIfNeeded(autoStartFromInline: true)
     }
 
     func pause() {
         preferredRate = 1.0
         player.pause()
+        if !isPiPActive {
+            setInlineAutoPiPEnabled(false)
+        }
     }
 
     func setRate(_ rate: Float) {
@@ -417,9 +700,69 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     }
 }
 
+struct ShortsPiPAnchorView: UIViewRepresentable {
+    var pool: ShortsPlayerPool = .shared
+
+    func makeUIView(context: Context) -> UIView {
+        pool.pipAnchorView
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if pool.hasLoadedItem() {
+            pool.configurePiPIfNeeded(autoStartFromInline: pool.isPlaying())
+        }
+    }
+}
+
 final class ShortsPlayerCanvas: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { (layer as? AVPlayerLayer) ?? AVPlayerLayer() }
+    weak var pool: ShortsPlayerPool?
+    var videoGravity: AVLayerVideoGravity = .resizeAspectFill
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        backgroundColor = .black
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        clipsToBounds = true
+        backgroundColor = .black
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil, let pool,
+           pool.playerLayer.superlayer === self.layer,
+           (pool.isPiPActive || pool.pendingPiPStart) {
+            pool.reparentPlayerLayerToAnchorIfNeeded()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, let pool else { return }
+        if pool.playerLayer.superlayer !== self.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            pool.playerLayer.removeFromSuperlayer()
+            pool.playerLayer.frame = bounds
+            self.layer.addSublayer(pool.playerLayer)
+            CATransaction.commit()
+        }
+        pool.configurePiPIfNeeded(autoStartFromInline: pool.isPlaying())
+        pool.completePendingPiPRestoreIfNeeded()
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let pool, pool.playerLayer.superlayer === self.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pool.playerLayer.frame = bounds
+        CATransaction.commit()
+    }
 }
 
 // MARK: - TikTok-Style Continuous Shorts Feed & Series Playlist Builder

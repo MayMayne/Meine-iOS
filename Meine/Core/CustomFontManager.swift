@@ -76,7 +76,7 @@ enum CustomFontManager {
             displayName: "Artists Alley Comic",
             role: .dialogue,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .regular, isCondensed: true, isAllCaps: true)
         ),
         // Shout (Hét · Hành động)
         BundledComicFontSpec(
@@ -93,20 +93,20 @@ enum CustomFontManager {
             packTag: "UEE",
             visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isCondensed: true, isAllCaps: true)
         ),
-        // Thought / Whisper (Suy nghĩ · Thì thầm)
-        BundledComicFontSpec(
-            fileName: "ComicThought_NeetsHand.ttf",
-            displayName: "Neets Hand",
-            role: .thought,
-            packTag: "SJ",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: true)
-        ),
+        // Thought / Whisper (Suy nghĩ · Thì thầm) — Casino Hand first (clean mixed-case readability)
         BundledComicFontSpec(
             fileName: "ComicThought_CasinoHand.ttf",
             displayName: "Casino Hand",
             role: .thought,
             packTag: "SJ",
             visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicThought_NeetsHand.ttf",
+            displayName: "Neets Hand",
+            role: .thought,
+            packTag: "SJ",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: true)
         ),
         // Narration (Dẫn chuyện · Khung vuông) — Fleche first (true mixed-case Vietnamese)
         BundledComicFontSpec(
@@ -121,7 +121,7 @@ enum CustomFontManager {
             displayName: "Amsterdam Editorial",
             role: .narration,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular, isCondensed: true, isAllCaps: true)
         ),
         // Horror (Kinh dị · Đe doạ)
         BundledComicFontSpec(
@@ -709,11 +709,19 @@ enum CustomFontManager {
         emphasis: MangaTextEmphasis = .normal,
         role: MangaFontRole = .dialogue
     ) -> Font {
-        let clamped = max(5.5, min(size, 52.0))
+        let clamped = max(4.5, min(size, 52.0))
         if let ps = postScriptName, !ps.isEmpty, let ui = resolveCustomUIFont(postScriptName: ps, size: clamped) {
-            if emphasis == .italic,
-               let italicDesc = ui.fontDescriptor.withSymbolicTraits(ui.fontDescriptor.symbolicTraits.union(.traitItalic)) {
-                return Font(UIFont(descriptor: italicDesc, size: clamped))
+            var traits = ui.fontDescriptor.symbolicTraits
+            var changed = false
+            if emphasis == .italic {
+                traits.insert(.traitItalic)
+                changed = true
+            } else if emphasis == .bold || emphasis == .boldUppercase {
+                traits.insert(.traitBold)
+                changed = true
+            }
+            if changed, let desc = ui.fontDescriptor.withSymbolicTraits(traits) {
+                return Font(UIFont(descriptor: desc, size: clamped))
             }
             return Font(ui)
         }
@@ -737,9 +745,18 @@ enum CustomFontManager {
         emphasis: MangaTextEmphasis = .normal,
         role: MangaFontRole = .dialogue
     ) -> UIFont {
-        let clamped = max(5.5, min(size, 52.0))
+        let clamped = max(4.5, min(size, 52.0))
         if let ps = postScriptName, !ps.isEmpty, let custom = resolveCustomUIFont(postScriptName: ps, size: clamped) {
-            if emphasis == .italic, let desc = custom.fontDescriptor.withSymbolicTraits(custom.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+            var traits = custom.fontDescriptor.symbolicTraits
+            var changed = false
+            if emphasis == .italic {
+                traits.insert(.traitItalic)
+                changed = true
+            } else if emphasis == .bold || emphasis == .boldUppercase {
+                traits.insert(.traitBold)
+                changed = true
+            }
+            if changed, let desc = custom.fontDescriptor.withSymbolicTraits(traits) {
                 return UIFont(descriptor: desc, size: clamped)
             }
             return custom

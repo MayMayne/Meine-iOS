@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import CoreImage
 import ImageIO
 import MediaPlayer
@@ -26,6 +27,7 @@ private enum AudioPlayerModal: String, Identifiable {
     case addToPlaylist
     case googleDriveAuth
     case googleDrivePreview
+    case widgetStudio
 
     var id: String { rawValue }
 }
@@ -368,7 +370,7 @@ struct AudioPlayerView: View {
             boot()
         }
         .task { await playbackPollLoop() }
-        .task(id: backdropBlurCacheKey) {
+        .task(id: "\(backdropBlurCacheKey)|\(scenePhase == .active ? 1 : 0)") {
             let key = backdropBlurCacheKey
             let radius = effectiveBackdropBlurRadius
             guard radius >= 0.5, let sourceImage = displayedBackdropImage else {
@@ -381,6 +383,8 @@ struct AudioPlayerView: View {
                 preblurredBackdropKey = key
                 return
             }
+            // Never submit GPU Metal CIContext blur work while backgrounded (prevents iOS PiP background GPU crash!)
+            guard scenePhase == .active else { return }
             let blurred = await Task.detached(priority: .userInitiated) {
                 AudioBlurredBackdropCache.shared.blur(sourceImage, radius: radius, key: key)
             }.value
@@ -388,11 +392,28 @@ struct AudioPlayerView: View {
             preblurredBackdrop = blurred
             preblurredBackdropKey = key
         }
+        .onChange(of: parsedLines) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: lyricSyncMode) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: aiTranslatedLines) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: showAITranslation) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: lyricTimeOffset) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: resolvedMusicQuality) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: backdropLuminance) { _, _ in syncActiveLyricsToApp() }
+        .onChange(of: app.activeAudioItem?.id) { _, newID in
+            guard let newID, newID != current.id else { return }
+            if let idx = queueEntries.firstIndex(where: { $0.item.id == newID }) {
+                queueIndex = idx
+                loadArtworkAndColors(for: current)
+                loadLyricsAndMetadata(for: current)
+                updateNowPlaying()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive { persist() }
         }
         .onChange(of: engine.playing) { _, nowPlaying in
             if !nowPlaying { vinylClock.pause() }
+            app.syncMusicPiPSnapshot()
         }
         .onChange(of: customCoverItem) { _, picked in
             guard let picked else { return }
@@ -715,6 +736,8 @@ struct AudioPlayerView: View {
                 let fid = MediaLocator.url(for: rawStr).flatMap { DrivePublicResolver.extractFileID(from: $0) } ?? ""
                 let rk = DrivePublicResolver.resourceKey(from: rawStr)
                 GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
+            case .widgetStudio:
+                MusicWidgetStudioSheet(editingWidget: app.activePiPMusicWidget())
             }
         }
         .sheet(item: $glossSheetText) { gloss in
@@ -774,6 +797,14 @@ struct AudioPlayerView: View {
                 let nextSleep = computeSleepLeft(now: now)
                 if nextSleep != sleepLeftText {
                     sleepLeftText = nextSleep
+                }
+                if app.musicPiP.isPiPActive {
+                    app.musicPiP.updatePlaybackState(
+                        isPlaying: engine.playing,
+                        seconds: engine.effectiveAudioSeconds,
+                        duration: engine.duration,
+                        rate: Double(engine.effectiveVarispeedRate)
+                    )
                 }
             }
             if engine.needsAutoFallbackUpgrade && dspCacheTask == nil {
@@ -2458,6 +2489,24 @@ struct AudioPlayerView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Thu gọn trình phát")
 
+                    if AVPictureInPictureController.isPictureInPictureSupported() {
+                        Button {
+                            HapticTap.light()
+                            syncActiveLyricsToApp()
+                            app.toggleMusicPiP(widget: nil)
+                        } label: {
+                            Image(systemName: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(app.musicPiP.isPiPActive ? Color(hex: app.theme.darkFilledAccentHex) : stageInk)
+                                .frame(width: 40, height: 40)
+                                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc & lời")
+                    }
+
                     Spacer(minLength: 4)
 
                     Button {
@@ -2501,6 +2550,12 @@ struct AudioPlayerView: View {
                             }
                         }
                         Section("Hiển thị & Lời") {
+                            Button {
+                                syncActiveLyricsToApp()
+                                activeModal = .widgetStudio
+                            } label: {
+                                Label("Widget & PiP tùy chỉnh", systemImage: "square.grid.2x2")
+                            }
                             Button {
                                 activeModal = .style
                             } label: {
@@ -5977,7 +6032,25 @@ struct AudioPlayerView: View {
             app.activeAudioQueueEntries = queueEntries
             app.activeAudioQueue = queue
             app.activeAudioQueueIndex = queueIndex
-            Task { await AudioSessionCoordinator.shared.request(.music) }
+            AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+            if app.activeLyrics.trackID == current.id {
+                if !app.activeLyrics.lines.isEmpty && parsedLines.isEmpty {
+                    parsedLines = app.activeLyrics.lines
+                    lyricSyncMode = app.activeLyrics.syncMode
+                    lyricFormat = app.activeLyrics.format
+                    aiTranslatedLines = app.activeLyrics.aiTranslations
+                    syncTrackedActiveLine()
+                }
+                if !app.activeLyrics.artworkPalette.isEmpty {
+                    meshColors = app.activeLyrics.artworkPalette
+                    backdropLuminance = app.activeLyrics.artworkLuminance
+                }
+                if resolvedMusicQuality == nil {
+                    resolvedMusicQuality = app.activeLyrics.resolvedQuality
+                    resolvedMusicProvider = app.activeLyrics.resolvedProvider
+                    resolvedMusicIsPreview = app.activeLyrics.resolvedIsPreview
+                }
+            }
             if shouldForceResume && !engine.playing {
                 engine.resume()
             }
@@ -5991,7 +6064,7 @@ struct AudioPlayerView: View {
             return
         }
 
-        Task { await AudioSessionCoordinator.shared.request(.music) }
+        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
         let seekTo = restoreProgress()
         playCurrent(seek: seekTo)
     }
@@ -7435,40 +7508,34 @@ struct AudioPlayerView: View {
     }
 
     private func configureRemoteCommands() {
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.pauseCommand.isEnabled = true
-        center.nextTrackCommand.isEnabled = true
-        center.previousTrackCommand.isEnabled = true
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.nextTrackCommand.removeTarget(nil)
-        center.previousTrackCommand.removeTarget(nil)
-        center.changePlaybackPositionCommand.removeTarget(nil)
+        app.installGlobalMusicRemoteCommands()
+    }
 
-        center.playCommand.addTarget { _ in
-            Task { @MainActor in engine.resume(); updateNowPlaying() }
-            return .success
-        }
-        center.pauseCommand.addTarget { _ in
-            Task { @MainActor in engine.pause(); updateNowPlaying() }
-            return .success
-        }
-        center.nextTrackCommand.addTarget { _ in
-            Task { @MainActor in advance(automatic: false) }
-            return .success
-        }
-        center.previousTrackCommand.addTarget { _ in
-            Task { @MainActor in skip(-1) }
-            return .success
-        }
-        center.changePlaybackPositionCommand.addTarget { event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            let pos = posEvent.positionTime
-            Task { @MainActor in seekTrack(to: pos) }
-            return .success
-        }
+    private func syncActiveLyricsToApp() {
+        let track = current
+        app.activeLyrics.update(
+            trackID: track.id,
+            title: embeddedTitle ?? track.title,
+            artist: embeddedArtist ?? track.artist ?? track.subtitle,
+            lines: parsedLines,
+            syncMode: lyricSyncMode,
+            format: lyricFormat,
+            aiTranslations: aiTranslatedLines,
+            showAITranslation: showAITranslation,
+            timeOffset: lyricTimeOffset
+        )
+        app.activeLyrics.updateVisuals(
+            trackID: track.id,
+            palette: meshColors,
+            luminance: backdropLuminance
+        )
+        app.activeLyrics.updateStreamMetadata(
+            trackID: track.id,
+            quality: resolvedMusicQuality,
+            provider: resolvedMusicProvider,
+            isPreview: resolvedMusicIsPreview
+        )
+        app.syncMusicPiPSnapshot()
     }
 
     private func updateNowPlaying() {
@@ -7483,6 +7550,7 @@ struct AudioPlayerView: View {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        app.syncMusicPiPSnapshot()
     }
 
     private func rebuildOrder() {
@@ -9856,6 +9924,7 @@ final class AudioPlaybackEngine {
     }
 
     func resume() {
+        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
         refreshOutputLatencyCache()
         #if canImport(VLCKitSPM)
         if usingVLC {

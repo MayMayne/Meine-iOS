@@ -1369,7 +1369,7 @@ enum MangaSourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable,
         case .ja: return ["ja-JP", "en-US"]
         case .ko: return ["ko-KR", "en-US"]
         case .zh: return ["zh-Hans", "zh-Hant", "en-US"]
-        case .en: return ["en-US"]
+        case .en: return ["en-US", "fr-FR", "es-ES", "de-DE", "pt-BR", "it-IT"]
         case .ru: return ["ru-RU", "en-US"]
         }
     }

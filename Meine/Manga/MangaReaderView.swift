@@ -2545,6 +2545,8 @@ struct MangaReaderView: View {
         let crop = autoCrop
         let ctx = activeMangaContext
         let colabURL = app.mangaTranslationSettings.colabOCRServerURL
+        let maskStyle = app.mangaTranslationSettings.maskStyle
+        let maskPadPx = app.mangaTranslationSettings.maskBorderPaddingPx
         let pageCount = chapter.pageCount
         let fontHints: [(id: String, role: String, name: String)] = app.customFonts
             .filter { $0.supportsVietnamese }
@@ -2589,6 +2591,8 @@ struct MangaReaderView: View {
                     customFontHints: fontHints,
                     aiConfig: freshAICfg,
                     colabOCRServerURL: colabURL,
+                    maskStyle: maskStyle,
+                    maskBorderPaddingPx: maskPadPx,
                     onProgress: { _ in }
                 )
             }.value
@@ -2613,6 +2617,8 @@ struct MangaReaderView: View {
         let crop = autoCrop
         let ctx = activeMangaContext
         let colabURL = app.mangaTranslationSettings.colabOCRServerURL
+        let maskStyle = app.mangaTranslationSettings.maskStyle
+        let maskPadPx = app.mangaTranslationSettings.maskBorderPaddingPx
         let startIdx = pageIndex
         let fontHints: [(id: String, role: String, name: String)] = app.customFonts
             .filter { $0.supportsVietnamese }
@@ -2706,6 +2712,8 @@ struct MangaReaderView: View {
                         customFontHints: fontHints,
                         aiConfig: freshAICfg,
                         colabOCRServerURL: colabURL,
+                        maskStyle: maskStyle,
+                        maskBorderPaddingPx: maskPadPx,
                         onProgress: { waveProg in
                             let overallDone = min(totalCount, baseCompleted + waveProg.completedPages)
                             let overallHits = baseHits + waveProg.cacheHits
@@ -3273,7 +3281,9 @@ private struct MangaCachedPageView: View {
                     storyContext: storyContext,
                     customFontHints: fontHints,
                     aiConfig: effectiveAIConfig,
-                    colabOCRServerURL: translationSettings.colabOCRServerURL
+                    colabOCRServerURL: translationSettings.colabOCRServerURL,
+                    maskStyle: translationSettings.maskStyle,
+                    maskBorderPaddingPx: translationSettings.maskBorderPaddingPx
                 )
                 guard !Task.isCancelled else { return }
                 bubbles = translated

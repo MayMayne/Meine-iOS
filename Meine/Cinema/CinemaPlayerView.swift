@@ -13,6 +13,7 @@ import VLCKitSPM
 struct CinemaPlayerView: View {
     var sourceID: SourceID
     var item: CatalogItem
+    var isFullScreenCover: Bool = false
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -137,6 +138,8 @@ struct CinemaPlayerView: View {
     @State private var openSubResults: [OpenSubtitleHit] = []
     @State private var openSubSearching = false
     private var pipWanted: Bool { app.cinemaSession.isPiPActive }
+    @State private var navInstanceToken = UUID()
+    @State private var pendingPiPAfterSheetDismiss = false
     @State private var sleepEndOfEpisode = false
     @State private var hideWork: Task<Void, Never>?
     @State private var bootTask: Task<Void, Never>?
@@ -221,9 +224,10 @@ struct CinemaPlayerView: View {
         return pool[nextIdx]
     }
 
-    init(sourceID: SourceID, item: CatalogItem) {
+    init(sourceID: SourceID, item: CatalogItem, isFullScreenCover: Bool = false) {
         self.sourceID = sourceID
         self.item = item
+        self.isFullScreenCover = isFullScreenCover
         self._activeItem = State(initialValue: item)
     }
 
@@ -334,7 +338,17 @@ struct CinemaPlayerView: View {
 
     private func applyCinemaLifecycle<Content: View>(_ content: Content) -> some View {
         content
-            .onAppear { boot(for: activeItem) }
+            .onAppear {
+                if !isFullScreenCover {
+                    app.cinemaSession.activeNavigationPlayerToken = navInstanceToken
+                }
+                boot(for: activeItem)
+            }
+            .onChange(of: cachedResolvedPlayURL) { _, url in
+                if let url {
+                    app.cinemaSession.activeResolvedURL = url
+                }
+            }
             .onChange(of: playbackErrorMessage) { _, err in
                 if err != nil {
                     hideWork?.cancel()
@@ -345,7 +359,6 @@ struct CinemaPlayerView: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                app.cinemaSession.handleScenePhase(phase)
                 if phase == .background || phase == .inactive {
                     persist()
                     subtitleTranslator.saveContextMetadata()
@@ -362,7 +375,13 @@ struct CinemaPlayerView: View {
                 torrStatsTask = nil
                 hideWork?.cancel()
                 persist()
-                let keepAlive = app.cinemaSession.isMiniPlayerActive || app.cinemaSession.isPiPActive || app.cinemaSession.isFullscreenPresented
+                if !isFullScreenCover && app.cinemaSession.activeNavigationPlayerToken == navInstanceToken {
+                    app.cinemaSession.activeNavigationPlayerToken = nil
+                }
+                let keepAlive = app.cinemaSession.isMiniPlayerActive
+                    || app.cinemaSession.isPiPActive
+                    || app.cinemaSession.pendingPiPStart
+                    || app.cinemaSession.isFullscreenPresented
                 if !keepAlive {
                     subtitleTranslator.pause()
                     subtitleTTS.stop()
@@ -378,6 +397,9 @@ struct CinemaPlayerView: View {
                 if let next = pendingModal {
                     pendingModal = nil
                     activeModal = next
+                } else if pendingPiPAfterSheetDismiss {
+                    pendingPiPAfterSheetDismiss = false
+                    togglePiP()
                 }
             }) { modal in
                 modalSheetContent(for: modal)
@@ -681,7 +703,7 @@ struct CinemaPlayerView: View {
     @ViewBuilder
     private func videoStage(in fullSize: CGSize) -> some View {
         let colorPreset = effectiveColorPreset
-        if playURL == nil {
+        if playURL == nil && host.player.currentItem == nil && !host.hasVLCMediaLoaded {
             VStack(spacing: 14) {
                 if isResolvingStream {
                     ProgressView()
@@ -909,7 +931,9 @@ struct CinemaPlayerView: View {
                 HStack(spacing: 4) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
-                        app.cinemaSession.dismissCompletely()
+                        if !app.cinemaSession.isPiPActive && !app.cinemaSession.pendingPiPStart {
+                            app.cinemaSession.dismissCompletely()
+                        }
                         dismiss()
                     }
                     IconButton(
@@ -2214,7 +2238,13 @@ struct CinemaPlayerView: View {
                     .buttonStyle(MeineButtonStyle(landscapeLocked ? .primary : .secondary, compact: true))
 
                     Button {
-                        togglePiP()
+                        if app.cinemaSession.isPiPActive {
+                            togglePiP()
+                            activeModal = nil
+                        } else {
+                            pendingPiPAfterSheetDismiss = true
+                            activeModal = nil
+                        }
                     } label: {
                         Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
                     }
@@ -3826,6 +3856,9 @@ struct CinemaPlayerView: View {
         if cachedResolvedPlayURLItemID == activeItem.id, let cachedResolvedPlayURL {
             return cachedResolvedPlayURL
         }
+        if app.cinemaSession.activeItem?.id == activeItem.id, let sessURL = app.cinemaSession.activeResolvedURL {
+            return sessURL
+        }
         if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: activeItem.id) {
             return offline
         }
@@ -4476,9 +4509,13 @@ struct CinemaPlayerView: View {
         } else {
             cachedResolvedPlayURL = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id)
                 ?? MediaLocator.url(for: target.streamURL ?? "")
+                ?? (app.cinemaSession.activeItem?.id == target.id ? app.cinemaSession.activeResolvedURL : nil)
         }
 
         if resumedExisting && resumeAt == nil {
+            if cachedResolvedPlayURL == nil, let sessURL = app.cinemaSession.activeResolvedURL {
+                cachedResolvedPlayURL = sessURL
+            }
             bindLiveSTTContext()
             if cues.isEmpty {
                 cues = SubtitleParser.parse(target.subtitles ?? "")
@@ -4568,7 +4605,7 @@ struct CinemaPlayerView: View {
                     isResolvingStream = false
                 }
             }
-            await AudioSessionCoordinator.shared.request(.videoExclusive)
+            AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
             let linkedDeferredCandidate = app.downloads.linkedPlaybackDeferredURL(sourceID: sourceID, itemID: target.id)
@@ -4841,7 +4878,7 @@ struct CinemaPlayerView: View {
                     playbackErrorMessage = "Không thể trích xuất luồng video từ plugin nguồn. Vui lòng thử lại hoặc chọn server/tập khác."
                     return
                 }
-                await AudioSessionCoordinator.shared.request(.videoExclusive)
+                AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
                 if !resolvedVax.headers.isEmpty {
                     if let hostName = url.host {
                         CloudHTTPAuthRegistry.shared.register(
@@ -4901,7 +4938,7 @@ struct CinemaPlayerView: View {
                                 allowWebViewSniff: true
                               ),
                               let url = MediaLocator.url(for: resolvedVax.streamURL) {
-                        await AudioSessionCoordinator.shared.request(.videoExclusive)
+                        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
                         if !resolvedVax.headers.isEmpty {
                             if let hostName = url.host {
                                 CloudHTTPAuthRegistry.shared.register(
@@ -6694,16 +6731,21 @@ struct CinemaPlayerView: View {
 
     private func togglePiP() {
         guard !host.usingVLC else {
-            app.showHUD("Chuyển sang trình phát mặc định để dùng PiP")
+            app.showHUD("Trình phát mở rộng hỗ trợ Mini-Player góc màn hình · Chuyển sang AVPlayer để dùng PiP hệ thống")
             return
         }
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             app.showHUD("Thiết bị không hỗ trợ PiP")
             return
         }
+        // Microphone capture (.playAndRecord) blocks iOS System PiP — stop Live STT cleanly first!
+        if liveSTT.isListening {
+            liveSTT.stop(dsp: host.audioDSP)
+        }
         app.cinemaSession.configurePiPIfNeeded()
-        if !app.cinemaSession.togglePiP() && !app.cinemaSession.isPiPPossible {
-            app.showHUD("Đang chuẩn bị luồng PiP…")
+        let started = app.cinemaSession.togglePiP()
+        if !started && app.cinemaSession.pendingPiPStart {
+            app.showHUD("Đang bật cửa sổ PiP…")
         }
     }
 
@@ -7944,7 +7986,6 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var dubbingGain: Float = 1.0
     @ObservationIgnored private var currentAudioMode: CinemaAudioMode = .standard
     @ObservationIgnored private var currentVolumeBoost: Double = 1.0
-    @ObservationIgnored private(set) var pip: AVPictureInPictureController?
     @ObservationIgnored private weak var boundLayer: AVPlayerLayer?
     @ObservationIgnored private var activeAsset: AVURLAsset?
     @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
@@ -8542,8 +8583,29 @@ final class CinemaPlaybackHost {
         }
     }
 
+    func suspendVideoCompositionForBackground() {
+        guard !usingVLC else { return }
+        if let currentItem = player.currentItem, currentItem.videoComposition != nil {
+            currentItem.videoComposition = nil
+        }
+        hasLiveVideoComposition = false
+    }
+
+    func restoreVideoCompositionIfNeeded(isPiPActive: Bool) {
+        guard !usingVLC, !isPiPActive, !loadedURLIsHLS, !loadedURLIsLive,
+              !colorGradeBox.current().isNeutral,
+              !hasLiveVideoComposition,
+              player.currentItem != nil else {
+            return
+        }
+        Task { [weak self] in
+            await self?.attachVideoColorCompositionIfNeeded()
+        }
+    }
+
     func attachVideoColorCompositionIfNeeded() async {
         guard !usingVLC, !loadedURLIsHLS, !loadedURLIsLive,
+              UIApplication.shared.applicationState == .active,
               let currentItem = player.currentItem,
               !colorGradeBox.current().isNeutral else {
             hasLiveVideoComposition = false
@@ -8556,7 +8618,9 @@ final class CinemaPlaybackHost {
                 let graded = box.apply(to: src).cropped(to: src.extent)
                 request.finish(with: graded, context: CinemaColorGradeBox.sharedMetalContext)
             }
-            guard player.currentItem === currentItem, !colorGradeBox.current().isNeutral else { return }
+            guard UIApplication.shared.applicationState == .active,
+                  player.currentItem === currentItem,
+                  !colorGradeBox.current().isNeutral else { return }
             currentItem.videoComposition = comp
             hasLiveVideoComposition = true
         } catch {
@@ -8708,7 +8772,6 @@ final class CinemaPlaybackHost {
         activeAsset = nil
         CloudStreamResourceLoader.shared.cancelActiveTransfers(preservingURL: preservingURL)
         LocalMediaHeaderProxy.shared.cancelAllRelays()
-        pip?.stopPictureInPicture()
         ocrBox.set(nil)
         #if canImport(VLCKitSPM)
         vlcStopSettleWork?.cancel()
@@ -8980,17 +9043,6 @@ final class CinemaPlaybackHost {
         boundLayer = layer
         if layer.player !== player {
             layer.player = player
-        }
-        if createPiP {
-            ensurePiP()
-        }
-    }
-
-    func ensurePiP() {
-        guard AVPictureInPictureController.isPictureInPictureSupported(), let layer = boundLayer else { return }
-        if pip == nil {
-            pip = AVPictureInPictureController(playerLayer: layer)
-            pip?.canStartPictureInPictureAutomaticallyFromInline = true
         }
     }
 }

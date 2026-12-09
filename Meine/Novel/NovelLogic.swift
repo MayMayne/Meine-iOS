@@ -1079,10 +1079,24 @@ final class NovelAmbientSoundEngine {
         let cfgToken = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: eng, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.activeSound != .off else { return }
+                guard AudioSessionCoordinator.shared.activeOwner == .novel || AudioSessionCoordinator.shared.policy == .ttsDuckedMusic else {
+                    self.stop()
+                    return
+                }
                 let desiredSound = self.activeSound
                 let desiredVol = self.volume
                 self.stop()
                 self.configure(sound: desiredSound, volume: desiredVol)
+            }
+        }
+        let policyToken = nc.addObserver(forName: Notification.Name("meine.audio.policy"), object: nil, queue: .main) { [weak self] note in
+            let owner = note.userInfo?["owner"] as? String
+            let token = note.userInfo?["policy"] as? String
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSound != .off else { return }
+                if owner != "novel" && (token == "videoExclusive" || token == "music" || token == "ttsSolo") {
+                    self.stop()
+                }
             }
         }
         let intToken = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -1100,7 +1114,7 @@ final class NovelAmbientSoundEngine {
                 }
             }
         }
-        observers = [cfgToken, intToken]
+        observers = [cfgToken, policyToken, intToken]
     }
 
     private func removeObservers() {
@@ -1112,9 +1126,7 @@ final class NovelAmbientSoundEngine {
 
     private func startIfNeeded() {
         guard !isRunning else { return }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setActive(true)
+        AudioSessionCoordinator.shared.applySynchronously(.ttsDuckedMusic, owner: .novel)
 
         let eng = AVAudioEngine()
         let outFormat = eng.outputNode.outputFormat(forBus: 0)

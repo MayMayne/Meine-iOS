@@ -1,3 +1,4 @@
+import CoreMedia
 import CoreText
 import SwiftUI
 import UIKit
@@ -9323,8 +9324,165 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(AudioFormatSupport.mimeType(forBadge: "FLAC", url: URL(string: "https://cdn.example.com/stream?id=1")), "audio/flac")
         XCTAssertEqual(AudioFormatSupport.mimeType(forBadge: "320k", url: URL(string: "https://cdn.example.com/stream?id=2")), "audio/mpeg")
     }
+
+    // MARK: - v5.27 Tests (Manga Translator V3 + Universal System PiP + Customizable Music Widgets)
+
+    @MainActor
+    func testV527MangaV3UniversalPiPAndCustomizableMusicWidgets() throws {
+        // 1) Track 1 — De-hyphenated Latin line joining
+        XCTAssertEqual(
+            MangaTranslatorV2.joinLinesDeHyphenated(["imā-", "ginārī"], isVertical: false),
+            "imāginārī"
+        )
+        XCTAssertEqual(
+            MangaTranslatorV2.joinLinesDeHyphenated(["sérieuse-", "ment"], isVertical: false),
+            "sérieusement"
+        )
+        XCTAssertEqual(
+            MangaTranslatorV2.joinLinesDeHyphenated(["Je suis", "contrarié"], isVertical: false),
+            "Je suis contrarié"
+        )
+        XCTAssertEqual(
+            MangaTranslatorV2.joinLinesDeHyphenated(["魔法", "使い"], isVertical: true),
+            "魔法使い"
+        )
+
+        // 2) Track 1 — French/accented Latin manga with stray Katakana SFX NEVER locks to .ja!
+        let frenchBlocks = [
+            MangaBubbleOCRBlock(rect: .zero, text: "Je suis sérieusement contrarié."),
+            MangaBubbleOCRBlock(rect: .zero, text: "Ce monde m'énerve vraiment !"),
+            MangaBubbleOCRBlock(rect: .zero, text: "ドドドド")
+        ]
+        XCTAssertEqual(MangaBubbleTranslationEngine.detectDominantScript(from: frenchBlocks), .en)
+        XCTAssertTrue(MangaSourceLanguage.en.visionLanguages.contains("fr-FR"))
+
+        // 3) Track 1 — Short 1-line bubble (Fortasse./Frieren.) & narrow long bubble MUST render visible non-blank ink!
+        let shortFit = MangaCoreTextTypesetterV2.fitAndBalance(
+            text: "Có lẽ.",
+            boxSize: CGSize(width: 46, height: 18),
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal,
+            shape: .oval
+        )
+        XCTAssertGreaterThanOrEqual(shortFit.fontSize, 4.5)
+        XCTAssertFalse(shortFit.displayText.isEmpty)
+        let shortImg = MangaCoreTextTypesetterV2.renderImage(
+            text: shortFit.displayText,
+            boxSize: shortFit.resolvedBoxSize,
+            fontSize: shortFit.fontSize,
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal,
+            alignment: .center,
+            inkColor: .black,
+            outlineColor: .white,
+            outlineStyle: .none,
+            shape: .oval,
+            useRectPathFallback: shortFit.useRectPathFallback,
+            tightLineHeight: shortFit.tightLineHeight
+        )
+        XCTAssertGreaterThan(shortImg.size.width, 10)
+        XCTAssertGreaterThan(shortImg.size.height, 10)
+
+        let narrowLongFit = MangaCoreTextTypesetterV2.fitAndBalance(
+            text: "Nếu tiếp tục đi theo con đường này, chúng ta sẽ sớm gặp rắc rối lớn mất!",
+            boxSize: CGSize(width: 60, height: 84),
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal,
+            shape: .oval,
+            maxBoxSize: CGSize(width: 320, height: 480)
+        )
+        XCTAssertGreaterThanOrEqual(narrowLongFit.fontSize, 4.5)
+        XCTAssertFalse(narrowLongFit.displayText.isEmpty)
+
+        // 4) Track 1 — Collinear 5-ray hasDarkBarrier detects crisp 2px wall between adjacent boxes
+        let bw = 80, bh = 80
+        var wallRGBA = [UInt8](repeating: 250, count: bw * bh * 4)
+        for y in 0..<bh {
+            for x in 39...40 {
+                let off = (y * bw + x) * 4
+                wallRGBA[off] = 12; wallRGBA[off + 1] = 12; wallRGBA[off + 2] = 12; wallRGBA[off + 3] = 255
+            }
+        }
+        let wallBuf = MangaPageAnalysisBuffer(width: bw, height: bh, rgba: wallRGBA)
+        let leftBox = CGRect(x: 10, y: 20, width: 24, height: 36)
+        let rightBox = CGRect(x: 46, y: 20, width: 24, height: 36)
+        XCTAssertTrue(wallBuf.hasDarkBarrier(between: leftBox, and: rightBox, pageSize: CGSize(width: 80, height: 80)))
+
+        let cleanRGBA = [UInt8](repeating: 250, count: bw * bh * 4)
+        let cleanBuf = MangaPageAnalysisBuffer(width: bw, height: bh, rgba: cleanRGBA)
+        XCTAssertFalse(cleanBuf.hasDarkBarrier(between: leftBox, and: rightBox, pageSize: CGSize(width: 80, height: 80)))
+
+        // 5) Track 2 — MusicPiPPlaybackSnapshot host-clock anchored CMTimeRange math
+        let hostBase = 1000.0
+        let playingSnap = MusicPiPPlaybackSnapshot(
+            isPlaying: true,
+            anchorSeconds: 30.0,
+            anchorHostTime: hostBase,
+            duration: 210.0,
+            rate: 1.0
+        )
+        let rangePlaying = playingSnap.playbackTimeRange(atHostTime: hostBase + 12.5)
+        XCTAssertEqual(rangePlaying.start.seconds, (hostBase + 12.5) - 42.5, accuracy: 0.05)
+        XCTAssertEqual(rangePlaying.duration.seconds, 210.0, accuracy: 0.05)
+
+        let pausedSnap = MusicPiPPlaybackSnapshot(
+            isPlaying: false,
+            anchorSeconds: 45.0,
+            anchorHostTime: hostBase,
+            duration: 180.0,
+            rate: 1.0
+        )
+        XCTAssertEqual(pausedSnap.currentTrackSeconds(atHostTime: hostBase + 60.0), 45.0, accuracy: 0.01)
+
+        // 6) Track 3 — Customizable Music Widgets (2 Families: 6 Music Cards + 5 Time-Synced Lyrics)
+        let cardStyles = MusicWidgetStyle.styles(for: .musicCard)
+        let lyricStyles = MusicWidgetStyle.styles(for: .timeSyncedLyrics)
+        XCTAssertEqual(cardStyles.count, 6)
+        XCTAssertEqual(lyricStyles.count, 5)
+        XCTAssertFalse(MusicWidgetStyle.cassette.supportedSizes.contains(.small))
+        XCTAssertFalse(MusicWidgetStyle.retroDAP.supportedSizes.contains(.small))
+        XCTAssertFalse(MusicWidgetStyle.lyricArtSplit.supportedSizes.contains(.small))
+        for style in MusicWidgetStyle.allCases {
+            let sz = style.pipRenderSize
+            let ratio = sz.width / max(sz.height, 1)
+            XCTAssertGreaterThanOrEqual(ratio, 0.99, "Invalid PiP ratio for \(style.rawValue)")
+            XCTAssertLessThanOrEqual(ratio, 2.25, "Excessive PiP ratio for \(style.rawValue)")
+        }
+
+        // Fault-tolerant Codable decoding with unknown enum values + clamped radius/scale
+        let futureJSON = Data(#"""
+        {
+          "id": "w-test-1",
+          "family": "futureFamily",
+          "style": "futureHologramDeck",
+          "size": "gigantic",
+          "surface": "quantumCrystal",
+          "cornerRadius": 999,
+          "lyricFontScale": 5.0
+        }
+        """#.utf8)
+        let decodedWidget = try JSONDecoder().decode(MusicWidgetConfig.self, from: futureJSON)
+        XCTAssertEqual(decodedWidget.id, "w-test-1")
+        XCTAssertEqual(decodedWidget.style, .cdCrystal)
+        XCTAssertEqual(decodedWidget.cornerRadius, 32)
+        XCTAssertEqual(decodedWidget.lyricFontScale, 1.35)
+
+        // All 7 widget surfaces resolve cleanly with valid WCAG palette
+        let theme = ThemeStore()
+        for surface in MusicWidgetSurface.allCases {
+            let cfg = MusicWidgetConfig(style: .lyricKaraoke, surface: surface)
+            let pal = MusicWidgetResolvedPalette.resolve(
+                config: cfg,
+                theme: theme,
+                colorScheme: .dark,
+                artworkPalette: [Color(hex: "#38BDF8"), Color(hex: "#6366F1")],
+                artworkLuminance: 0.35,
+                isPiPRender: true
+            )
+            XCTAssertNotEqual(pal.bgStart, pal.primaryInk)
+        }
+    }
 }
-
-
-
-

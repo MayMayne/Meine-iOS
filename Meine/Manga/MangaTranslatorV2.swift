@@ -11,28 +11,108 @@ enum MangaTranslatorV2 {
     static let vietnameseSampleCharacters: [UniChar] = Array(
         "áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđĐ".utf16
     )
+    static let vietnameseUpperSampleCharacters: [UniChar] = Array(
+        "ÁÀẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬÉÈẺẼẸÊẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÚÙỦŨỤƯỨỪỬỮỰÝỲỶỸỴĐ".utf16
+    )
+
+    private struct FontVietCoverage {
+        let lowerOK: Bool
+        let upperOK: Bool
+    }
 
     private static let fontSupportCacheLock = NSLock()
-    private static nonisolated(unsafe) var fontSupportCache: [String: Bool] = [:]
+    private static nonisolated(unsafe) var fontSupportCache: [String: FontVietCoverage] = [:]
 
     /// Verifies 100% Vietnamese diacritic glyph coverage via CoreText before allowing a font into dialogue typesetting.
     static func supportsFullVietnamese(_ ctFont: CTFont) -> Bool {
+        supportsFullVietnamese(ctFont, uppercaseOnly: false)
+    }
+
+    /// Supports both mixed-case Vietnamese fonts and uppercase-only custom Vietnamese comic fonts without poisoning the shared cache.
+    static func supportsFullVietnamese(_ ctFont: CTFont, uppercaseOnly: Bool) -> Bool {
         let ps = (CTFontCopyPostScriptName(ctFont) as String?) ?? ""
         if !ps.isEmpty {
             fontSupportCacheLock.lock()
             let cached = fontSupportCache[ps]
             fontSupportCacheLock.unlock()
-            if let cached { return cached }
+            if let cached {
+                return uppercaseOnly ? cached.upperOK : cached.lowerOK
+            }
         }
-        var glyphs = [CGGlyph](repeating: 0, count: vietnameseSampleCharacters.count)
-        let ok = CTFontGetGlyphsForCharacters(ctFont, vietnameseSampleCharacters, &glyphs, vietnameseSampleCharacters.count)
-        let resolved = ok && !glyphs.contains(0)
+        var lowerGlyphs = [CGGlyph](repeating: 0, count: vietnameseSampleCharacters.count)
+        let okLower = CTFontGetGlyphsForCharacters(ctFont, vietnameseSampleCharacters, &lowerGlyphs, vietnameseSampleCharacters.count)
+        let lowerResolved = okLower && !lowerGlyphs.contains(0)
+
+        var upperGlyphs = [CGGlyph](repeating: 0, count: vietnameseUpperSampleCharacters.count)
+        let okUpper = CTFontGetGlyphsForCharacters(ctFont, vietnameseUpperSampleCharacters, &upperGlyphs, vietnameseUpperSampleCharacters.count)
+        let upperResolved = okUpper && !upperGlyphs.contains(0)
+
         if !ps.isEmpty {
             fontSupportCacheLock.lock()
-            fontSupportCache[ps] = resolved
+            fontSupportCache[ps] = FontVietCoverage(lowerOK: lowerResolved, upperOK: upperResolved)
             fontSupportCacheLock.unlock()
         }
-        return resolved
+        return uppercaseOnly ? upperResolved : lowerResolved
+    }
+
+    /// Rejoins line-break hyphenated words (e.g. "imā-" + "ginārī" -> "imāginārī", "CONCEN-" + "TRATION" -> "CONCENTRATION")
+    /// while preserving stutters ("W-" + "What"), dashes ("--", "—"), numbers ("2024-" + "2025"), Katakana prolongation ("ー"),
+    /// and Title-Case compound words ("Spider-" + "Man").
+    static func joinLinesDeHyphenated(_ rawLines: [String], isVertical: Bool) -> String {
+        let lines = rawLines
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return "" }
+        if isVertical {
+            return lines.joined()
+        }
+
+        let softHyphens: Set<Character> = ["-", "\u{2010}", "\u{2011}", "\u{00AD}"]
+        func isLatinLetter(_ ch: Character) -> Bool {
+            guard let scalar = ch.unicodeScalars.first else { return false }
+            let v = scalar.value
+            return (0x0041...0x005A).contains(v)
+                || (0x0061...0x007A).contains(v)
+                || (0x00C0...0x00D6).contains(v)
+                || (0x00D8...0x00F6).contains(v)
+                || (0x00F8...0x024F).contains(v)
+                || (0x1E00...0x1EFF).contains(v)
+        }
+
+        var acc = lines[0]
+        for next in lines.dropFirst() {
+            if let lastChar = acc.last, softHyphens.contains(lastChar),
+               let firstNext = next.first, isLatinLetter(firstNext) {
+                let stem = String(acc.dropLast())
+                // Keep double-dash ("--") or spaced dash (" -")
+                if stem.hasSuffix("-") || stem.hasSuffix(" ") || stem.isEmpty {
+                    acc += " " + next
+                    continue
+                }
+                // Extract trailing word segment before hyphen
+                let trailingWord = stem.split(whereSeparator: { $0.isWhitespace }).last.map(String.init) ?? ""
+                let letterCount = trailingWord.filter(isLatinLetter).count
+                let allDigits = !trailingWord.isEmpty && trailingWord.allSatisfy(\.isNumber)
+                // Preserve stutter ("W-" + "What") and numeric ranges ("2024-" + "2025")
+                if letterCount < 2 || allDigits {
+                    acc += " " + next
+                    continue
+                }
+                // Preserve Title-Case compound ("Spider-" + "Man"): stem is mixed-case and next starts uppercase + lowercase
+                let stemHasLower = trailingWord.contains(where: { $0.isLowercase })
+                let nextToken = next.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? next
+                let nextIsTitleCase = (nextToken.first?.isUppercase == true) && nextToken.dropFirst().contains(where: { $0.isLowercase })
+                if stemHasLower && nextIsTitleCase {
+                    acc = stem + "-" + next
+                } else {
+                    // Rejoin line-break hyphenated word ("imā-" + "ginārī", "CONCEN-" + "TRATION", "POUR-" + "QUOI ?")
+                    acc = stem + next
+                }
+            } else {
+                acc += " " + next
+            }
+        }
+        return acc.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func parseNumberedResponse(_ raw: String, expectedCount: Int) -> [Int: String] {
@@ -390,8 +470,9 @@ enum MangaDialogueDetectorV2 {
         if latinSFX.contains(upper) {
             return true
         }
-        // Single-character Kanji ("何", "誰") and single-syllable Hangul ("뭐", "응", "네", "왜") are real dialogue!
-        if nonSpaceCount == 1 && !hasKanji && !hasHangul {
+        // Single-character Kanji ("何", "誰"), Hangul ("뭐", "응", "네", "왜"), and expressive punctuation ("?", "!") are real dialogue!
+        let expressiveSingle: Set<String> = ["?", "!", "？", "！"]
+        if nonSpaceCount == 1 && !hasKanji && !hasHangul && !expressiveSingle.contains(trimmed) {
             return true
         }
 
@@ -406,13 +487,17 @@ enum MangaDialogueDetectorV2 {
             return true
         }
 
-        // 3. Multi-line staggered diagonal scatter over artwork (typical painted JP/EN SFX letters; never delete Korean/Kanji dialogue)
-        if lineRects.count >= 2 && nonSpaceCount <= 10 && !hasKanji && !hasHangul && !hasSentencePunct {
+        // 3. Multi-line staggered diagonal scatter over artwork (require >= 3 lines & reject left-aligned text so 2-line floating French/Latin like "Ce / monde" is NEVER deleted!)
+        if lineRects.count >= 3 && nonSpaceCount <= 10 && !hasKanji && !hasHangul && !hasSentencePunct {
             var diagSteps = 0
             for i in 1..<lineRects.count {
-                let dx = abs(lineRects[i].midX - lineRects[i - 1].midX)
-                let dy = abs(lineRects[i].midY - lineRects[i - 1].midY)
-                if dx > lineRects[i].width * 0.28 && dy > lineRects[i].height * 0.28 {
+                let prev = lineRects[i - 1]
+                let cur = lineRects[i]
+                let leftAligned = abs(cur.minX - prev.minX) < min(cur.height, prev.height) * 0.65
+                if leftAligned { continue }
+                let dx = abs(cur.midX - prev.midX)
+                let dy = abs(cur.midY - prev.midY)
+                if dx > cur.width * 0.28 && dy > cur.height * 0.28 {
                     diagSteps += 1
                 }
             }
@@ -903,7 +988,8 @@ enum MangaDialogueDetectorV2 {
             // (`automaticallyDetectsLanguage = false`, `usesLanguageCorrection = true`) to unlock vertical Japanese `tategaki`!
             if sourceLanguage == .auto {
                 let counts = scriptCharCounts(in: blocks)
-                if counts.hangul < 10 && counts.latin < 15 {
+                let looksPureLatin = counts.latin >= 6 && counts.kana == 0 && counts.han == 0
+                if counts.hangul < 10 && counts.latin < 15 && !looksPureLatin {
                     let cjkBlocks = aspect > 2.2
                         ? runTiledVision(cgImage: scaled, speed: .accurate, sourceLanguage: .ja)
                         : runSingleVision(cgImage: scaled, speed: .accurate, sourceLanguage: .ja)
@@ -924,7 +1010,8 @@ enum MangaDialogueDetectorV2 {
             if pass1Blocks != nil { return false }
             if sourceLanguage == .ko || sourceLanguage == .en || sourceLanguage == .ru { return false }
             if sourceLanguage == .ja || sourceLanguage == .zh { return true }
-            return preCounts.hangul < 10 && preCounts.latin < 15
+            let looksPureLatin = preCounts.latin >= 6 && preCounts.kana == 0 && preCounts.han == 0
+            return preCounts.hangul < 10 && preCounts.latin < 15 && !looksPureLatin
         }()
 
         if shouldRunBalloonRescue, let buf512 = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 512) {
@@ -959,9 +1046,9 @@ enum MangaDialogueDetectorV2 {
         )
         guard !clustered.isEmpty else { return [] }
 
-        // Determine dominant page script for accurate native-res Pass 2 re-OCR
+        // Determine dominant page script for accurate native-res Pass 2 re-OCR (never blindly force .ja on Latin/French scans!)
         let pageScript = (sourceLanguage == .auto)
-            ? (MangaBubbleTranslationEngine.detectDominantScript(from: rawBlocks) ?? .ja)
+            ? (MangaBubbleTranslationEngine.detectDominantScript(from: rawBlocks) ?? .auto)
             : sourceLanguage
 
         var results: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] = []
@@ -989,7 +1076,11 @@ enum MangaDialogueDetectorV2 {
                     speed: speed,
                     sourceLanguage: pageScript
                 ), !refinedText.isEmpty, refinedText.count >= cluster.text.count {
-                    cluster.text = refinedText
+                    // Reject neighbor-bubble bleed where re-OCR suddenly swallows huge unrelated text
+                    let maxAllowedGrowth = cluster.text.count >= 4 ? max(cluster.text.count * 2 + 6, 20) : 48
+                    if refinedText.count <= maxAllowedGrowth {
+                        cluster.text = refinedText
+                    }
                 }
             }
 
@@ -1011,7 +1102,14 @@ enum MangaDialogueDetectorV2 {
                 if (0x3040...0x30FF).contains(v) { kana += 1 }
                 else if (0x4E00...0x9FFF).contains(v) { han += 1 }
                 else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) { hangul += 1 }
-                else if (0x0041...0x007A).contains(v) { latin += 1 }
+                else if (0x0041...0x005A).contains(v)
+                    || (0x0061...0x007A).contains(v)
+                    || (0x00C0...0x00D6).contains(v)
+                    || (0x00D8...0x00F6).contains(v)
+                    || (0x00F8...0x024F).contains(v)
+                    || (0x1E00...0x1EFF).contains(v) {
+                    latin += 1
+                }
             }
         }
         return (kana, han, hangul, latin)
@@ -1376,8 +1474,8 @@ enum MangaDialogueDetectorV2 {
         autoreleasepool {
             let w = Double(nativeCG.width)
             let h = Double(nativeCG.height)
-            let padX = max(12.0, Double(normRect.width) * w * 0.12)
-            let padY = max(12.0, Double(normRect.height) * h * 0.12)
+            let padX = min(14.0, max(6.0, Double(normRect.width) * w * 0.08))
+            let padY = min(14.0, max(6.0, Double(normRect.height) * h * 0.08))
             let px = max(0, floor(Double(normRect.minX) * w - padX))
             let py = max(0, floor(Double(normRect.minY) * h - padY))
             let pw = min(w - px, ceil(Double(normRect.width) * w + padX * 2))
@@ -1395,6 +1493,23 @@ enum MangaDialogueDetectorV2 {
                 minTextHeight: 0.008
             )
             guard !cropLines.isEmpty else { return nil }
+
+            // Filter out lines bleeding in from neighboring bubbles outside `normRect`!
+            let targetLocal = CGRect(
+                x: (Double(normRect.minX) * w - px) / pw,
+                y: (Double(normRect.minY) * h - py) / ph,
+                width: (Double(normRect.width) * w) / pw,
+                height: (Double(normRect.height) * h) / ph
+            ).insetBy(dx: -0.04, dy: -0.04)
+            let inTarget = cropLines.filter { blk in
+                let area = max(1e-7, blk.rect.width * blk.rect.height)
+                let inter = blk.rect.intersection(targetLocal)
+                let frac = inter.isNull ? 0 : (inter.width * inter.height / area)
+                return frac >= 0.50 || targetLocal.contains(CGPoint(x: blk.rect.midX, y: blk.rect.midY))
+            }
+            guard !inTarget.isEmpty else { return nil }
+            cropLines = inTarget
+
             if isVertical {
                 // Filter narrow furigana ruby lines (< 48% median column width) and order columns RTL (right-to-left, top-to-bottom)
                 let widths = cropLines.map { Double($0.rect.width) }.sorted()
@@ -1409,7 +1524,7 @@ enum MangaDialogueDetectorV2 {
                     }
                     return a.rect.minY < b.rect.minY
                 }
-                let joined = cropLines.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                let joined = MangaTranslatorV2.joinLinesDeHyphenated(cropLines.map(\.text), isVertical: true)
                 return joined.isEmpty ? nil : joined
             } else {
                 cropLines.sort { a, b in
@@ -1418,8 +1533,9 @@ enum MangaDialogueDetectorV2 {
                     }
                     return a.rect.minX < b.rect.minX
                 }
-                let sep = (effectiveLang == .ja || effectiveLang == .zh) ? "" : " "
-                let joined = cropLines.map(\.text).joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
+                let counts = scriptCharCounts(in: cropLines)
+                let isNoSpaceCJK = (counts.kana + counts.han) > counts.latin * 2
+                let joined = MangaTranslatorV2.joinLinesDeHyphenated(cropLines.map(\.text), isVertical: isNoSpaceCJK)
                 return joined.isEmpty ? nil : joined
             }
         }
@@ -1563,7 +1679,7 @@ enum MangaDialogueDetectorV2 {
 
 enum MangaCleanerV2 {
     static func cacheKey(pageKey: String, bubbleID: String, style: MangaMaskStyle, paddingPx: Double) -> String {
-        let modeTag = (style == .tightTextFit) ? "v515_m1_\(Int((paddingPx * 10).rounded()))" : "v515_m2"
+        let modeTag = (style == .tightTextFit) ? "v528_m1_\(Int((paddingPx * 10).rounded()))" : "v528_m2_\(style.rawValue)"
         return "\(pageKey)|\(bubbleID)|\(modeTag)"
     }
 
@@ -1617,7 +1733,6 @@ enum MangaCleanerV2 {
         let mr = UInt8(min(255, max(0, sr / max(1, cnt))))
         let mg = UInt8(min(255, max(0, sg / max(1, cnt))))
         let mb = UInt8(min(255, max(0, sb / max(1, cnt))))
-        // Only snap pure white balloons (>=246) so warm cream / off-white paper tones stay true to the scan
         let maxC = max(mr, max(mg, mb))
         let minC = min(mr, min(mg, mb))
         if fgDark && minC >= 246 && (Int(maxC) - Int(minC)) <= 8 {
@@ -1652,21 +1767,33 @@ enum MangaCleanerV2 {
                 unionNorm = unionNorm.union(lr)
             }
 
-            // Generous 0.45 margin for Mode 2 enclosed bubble flood-fill so full oval/cloud walls sit inside the crop
-            let marginFrac: CGFloat = (style != .tightTextFit && isEnclosedBalloon) ? 0.45 : 0.16
-            let padW = max(16.0, Double(unionNorm.width) * Double(imgW) * Double(marginFrac))
-            let padH = max(16.0, Double(unionNorm.height) * Double(imgH) * Double(marginFrac))
+            let marginFrac: CGFloat = (style != .tightTextFit && isEnclosedBalloon) ? 0.42 : 0.18
+            let padW = max(18.0, Double(unionNorm.width) * Double(imgW) * Double(marginFrac))
+            let padH = max(18.0, Double(unionNorm.height) * Double(imgH) * Double(marginFrac))
 
             let x0 = max(0, Int(floor(Double(unionNorm.minX) * Double(imgW) - padW)))
             let y0 = max(0, Int(floor(Double(unionNorm.minY) * Double(imgH) - padH)))
             let x1 = min(imgW - 1, Int(ceil(Double(unionNorm.maxX) * Double(imgW) + padW)))
             let y1 = min(imgH - 1, Int(ceil(Double(unionNorm.maxY) * Double(imgH) + padH)))
-            let pw = x1 - x0 + 1
-            let ph = y1 - y0 + 1
-            guard pw >= 8, ph >= 8,
-                  let cropped = cgImage.cropping(to: CGRect(x: x0, y: y0, width: pw, height: ph)) else {
+            let rawW = x1 - x0 + 1
+            let rawH = y1 - y0 + 1
+            guard rawW >= 8, rawH >= 8,
+                  let cropped = cgImage.cropping(to: CGRect(x: x0, y: y0, width: rawW, height: rawH)) else {
                 return nil
             }
+
+            let patchNormRect = CGRect(
+                x: Double(x0) / Double(imgW),
+                y: Double(y0) / Double(imgH),
+                width: Double(rawW) / Double(imgW),
+                height: Double(rawH) / Double(imgH)
+            )
+
+            // Cap working patch resolution to 512px max side -> 8x lower peak RAM & crisp fast BFS inpainting
+            let maxSide = 512.0
+            let downScale = min(1.0, maxSide / Double(max(rawW, rawH)))
+            let pw = max(8, Int((Double(rawW) * downScale).rounded()))
+            let ph = max(8, Int((Double(rawH) * downScale).rounded()))
 
             var pixels = [UInt8](repeating: 0, count: pw * ph * 4)
             let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -1679,49 +1806,52 @@ enum MangaCleanerV2 {
                 space: cs,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return nil }
+            ctx.interpolationQuality = .medium
             ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: pw, height: ph))
 
-            let patchNormRect = CGRect(
-                x: Double(x0) / Double(imgW),
-                y: Double(y0) / Double(imgH),
-                width: Double(pw) / Double(imgW),
-                height: Double(ph) / Double(imgH)
-            )
-
             func localBox(_ nr: CGRect, expand: Int) -> (x0: Int, y0: Int, x1: Int, y1: Int) {
-                let lx0 = max(0, Int(floor(Double(nr.minX) * Double(imgW))) - x0 - expand)
-                let ly0 = max(0, Int(floor(Double(nr.minY) * Double(imgH))) - y0 - expand)
-                let lx1 = min(pw - 1, Int(ceil(Double(nr.maxX) * Double(imgW))) - x0 + expand)
-                let ly1 = min(ph - 1, Int(ceil(Double(nr.maxY) * Double(imgH))) - y0 + expand)
-                return (lx0, max(0, ly0), max(lx0, lx1), max(ly0, ly1))
+                let pW = max(1e-6, Double(patchNormRect.width))
+                let pH = max(1e-6, Double(patchNormRect.height))
+                let rx0 = Int(floor((Double(nr.minX) - Double(patchNormRect.minX)) / pW * Double(pw))) - expand
+                let ry0 = Int(floor((Double(nr.minY) - Double(patchNormRect.minY)) / pH * Double(ph))) - expand
+                let rx1 = Int(ceil((Double(nr.maxX) - Double(patchNormRect.minX)) / pW * Double(pw))) + expand
+                let ry1 = Int(ceil((Double(nr.maxY) - Double(patchNormRect.minY)) / pH * Double(ph))) + expand
+                let lx0 = max(0, min(pw - 1, rx0))
+                let ly0 = max(0, min(ph - 1, ry0))
+                let lx1 = max(lx0, min(pw - 1, rx1))
+                let ly1 = max(ly0, min(ph - 1, ry1))
+                return (lx0, ly0, lx1, ly1)
             }
 
-            // Build luminance & outline wall map once (used by BOTH Mode 2 BFS and Mode 1 balloon wall clipping)
-            var luma = [Double](repeating: 0, count: pw * ph)
-            for i in 0..<(pw * ph) {
+            let totalPx = pw * ph
+            var luma = [Double](repeating: 0, count: totalPx)
+            for i in 0..<totalPx {
                 let off = i * 4
                 luma[i] = 0.2126 * Double(pixels[off]) / 255.0 + 0.7152 * Double(pixels[off + 1]) / 255.0 + 0.0722 * Double(pixels[off + 2]) / 255.0
             }
 
             let unionBox = localBox(unionNorm, expand: 0)
-            let paperCol = samplePercentilePaperColor(
+            let sampledPaper = samplePercentilePaperColor(
                 pixels: pixels,
                 pw: pw,
                 ph: ph,
-                x0: max(0, unionBox.x0 - 8),
-                y0: max(0, unionBox.y0 - 8),
-                x1: min(pw - 1, unionBox.x1 + 8),
-                y1: min(ph - 1, unionBox.y1 + 8),
+                x0: max(0, unionBox.x0 - 6),
+                y0: max(0, unionBox.y0 - 6),
+                x1: min(pw - 1, unionBox.x1 + 6),
+                y1: min(ph - 1, unionBox.y1 + 6),
                 fgDark: fgDark,
                 fallback: (bgR, bgG, bgB)
             )
+            // Keep legacy `.cleanWhite` patches strictly white so they match `resolvedColors`!
+            let paperCol: (r: UInt8, g: UInt8, b: UInt8) = (style == .cleanWhite && isEnclosedBalloon)
+                ? (255, 255, 255)
+                : sampledPaper
             let cleanBgR = Double(paperCol.r) / 255.0
             let cleanBgG = Double(paperCol.g) / 255.0
             let cleanBgB = Double(paperCol.b) / 255.0
             let paperLum = 0.2126 * cleanBgR + 0.7152 * cleanBgG + 0.0722 * cleanBgB
 
-            // Detect dark/light comic outline walls outside the text strokes
-            var rawWall = [Bool](repeating: false, count: pw * ph)
+            var rawWall = [Bool](repeating: false, count: totalPx)
             for y in 1..<(ph - 1) {
                 for x in 1..<(pw - 1) {
                     let idx = y * pw + x
@@ -1734,16 +1864,14 @@ enum MangaCleanerV2 {
                 }
             }
 
-            var outputMask = [Bool](repeating: false, count: pw * ph)
+            var outputMask = [Bool](repeating: false, count: totalPx)
             var useMode2Fill = (style != .tightTextFit) && isEnclosedBalloon
 
             if useMode2Fill {
-                // Mode 2: Gap-closed speech bubble interior BFS flood-fill with inward border erosion so walls stay razor-sharp
                 let ocrBox = localBox(unionNorm, expand: 0)
                 let ocrArea = max(1, (ocrBox.x1 - ocrBox.x0 + 1) * (ocrBox.y1 - ocrBox.y0 + 1))
 
                 var bfsWall = rawWall
-                // Punch holes over active text lines + inner 82% of union box so tightly stacked lines never block interior BFS
                 for lr in activeLines {
                     let lb = localBox(lr, expand: 2)
                     for y in lb.y0...lb.y1 {
@@ -1762,7 +1890,6 @@ enum MangaCleanerV2 {
                     }
                 }
 
-                // Morphological dilate 1px on bubble wall for gap closure outside text lines
                 var closedWall = bfsWall
                 for y in 1..<(ph - 1) {
                     for x in 1..<(pw - 1) where bfsWall[y * pw + x] {
@@ -1774,7 +1901,7 @@ enum MangaCleanerV2 {
                     }
                 }
 
-                var visited = [Bool](repeating: false, count: pw * ph)
+                var visited = [Bool](repeating: false, count: totalPx)
                 var queue: [Int] = []
                 queue.reserveCapacity(ocrArea * 2)
 
@@ -1799,7 +1926,7 @@ enum MangaCleanerV2 {
                 var qHead = 0
                 var borderTouch = 0
                 var leaked = false
-                let maxFill = min(pw * ph, Int(Double(ocrArea) * 7.5))
+                let maxFill = min(totalPx, Int(Double(ocrArea) * 5.2))
                 while qHead < queue.count {
                     let cur = queue[qHead]
                     qHead += 1
@@ -1812,22 +1939,27 @@ enum MangaCleanerV2 {
                         leaked = true
                         break
                     }
-                    let neighbors = [
-                        cx > 0 ? cur - 1 : -1,
-                        cx + 1 < pw ? cur + 1 : -1,
-                        cy > 0 ? cur - pw : -1,
-                        cy + 1 < ph ? cur + pw : -1
-                    ]
-                    for n in neighbors where n >= 0 && !visited[n] && !closedWall[n] {
-                        visited[n] = true
-                        queue.append(n)
+                    if cx > 0 {
+                        let n = cur - 1
+                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                    }
+                    if cx + 1 < pw {
+                        let n = cur + 1
+                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                    }
+                    if cy > 0 {
+                        let n = cur - pw
+                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                    }
+                    if cy + 1 < ph {
+                        let n = cur + pw
+                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
                     }
                 }
 
                 if leaked || queue.isEmpty {
                     useMode2Fill = false
                 } else {
-                    // Erode 1px wherever visited touches closedWall so we never eat into the comic artist's ink outline
                     outputMask = visited
                     for y in 1..<(ph - 1) {
                         for x in 1..<(pw - 1) {
@@ -1837,7 +1969,6 @@ enum MangaCleanerV2 {
                             }
                         }
                     }
-                    // Always guarantee 100% of original OCR glyph boxes are covered cleanly
                     for lr in activeLines {
                         let lb = localBox(lr, expand: 2)
                         for y in lb.y0...lb.y1 {
@@ -1846,8 +1977,8 @@ enum MangaCleanerV2 {
                             }
                         }
                     }
-                    let hasGrad = bg2R != nil && bg2G != nil && bg2B != nil
-                    for i in 0..<(pw * ph) where outputMask[i] {
+                    let hasGrad = style != .cleanWhite && bg2R != nil && bg2G != nil && bg2B != nil
+                    for i in 0..<totalPx where outputMask[i] {
                         let off = i * 4
                         if hasGrad, let r2 = bg2R, let g2 = bg2G, let b2 = bg2B {
                             let t = Double(i / pw) / Double(max(1, ph - 1))
@@ -1865,16 +1996,16 @@ enum MangaCleanerV2 {
             }
 
             if !useMode2Fill {
-                // Scale paddingPx proportionally to source image resolution (900px baseline -> crisp on 2K/4K raws)
-                let resScale = max(1.0, min(3.0, Double(imgW) / 900.0))
-                let expandPx = max(2, min(10, Int(ceil(paddingPx * resScale))))
+                // Scale padding strictly in downscaled patch coordinates (not raw 4K `imgW`!)
+                let effPageW = Double(imgW) * downScale
+                let resScale = max(1.0, min(2.2, effPageW / 900.0))
+                let expandPx = max(2, min(6, Int(ceil(paddingPx * resScale))))
 
                 if isEnclosedBalloon {
-                    // Spotless Mode 1 inside enclosed speech balloons:
-                    // Identify ONLY the TRUE outer balloon perimeter connected to the crop exterior (never mistaking dark Hangul/Kanji strokes inside the bubble for walls!).
-                    var exterior = [Bool](repeating: false, count: pw * ph)
+                    // Identify ONLY the TRUE outer balloon perimeter connected to the crop exterior
+                    var exterior = [Bool](repeating: false, count: totalPx)
                     var extQ: [Int] = []
-                    extQ.reserveCapacity(pw * ph / 3)
+                    extQ.reserveCapacity(totalPx / 3)
                     let textExclusionBox = localBox(unionNorm, expand: max(1, expandPx / 2))
                     for x in 0..<pw {
                         for y in [0, ph - 1] {
@@ -1916,7 +2047,7 @@ enum MangaCleanerV2 {
                             extQ.append(n)
                         }
                     }
-                    var outerWall = [Bool](repeating: false, count: pw * ph)
+                    var outerWall = [Bool](repeating: false, count: totalPx)
                     var wallQ: [Int] = []
                     wallQ.reserveCapacity((pw + ph) * 4)
                     for y in 0..<ph {
@@ -1934,7 +2065,7 @@ enum MangaCleanerV2 {
                             }
                         }
                     }
-                    var coreText = [Bool](repeating: false, count: pw * ph)
+                    var coreText = [Bool](repeating: false, count: totalPx)
                     for lr in activeLines {
                         let lb = localBox(lr, expand: 1)
                         for y in lb.y0...lb.y1 {
@@ -1961,7 +2092,8 @@ enum MangaCleanerV2 {
                         }
                     }
 
-                    // Paint spotless expanded line boxes, erasing ALL original glyphs & stray Hangul/Kanji strokes while preserving true outer balloon borders!
+                    // Paint ONLY each individual line box (+ padding) clipped by outerWall — NEVER stamp the whole outer union box across UI/artwork!
+                    var edgeStrokeQ: [(idx: Int, dist: Int)] = []
                     for lr in activeLines {
                         let lb = localBox(lr, expand: expandPx)
                         let rx = max(1, (lb.x1 - lb.x0) / 8)
@@ -1975,21 +2107,36 @@ enum MangaCleanerV2 {
                                 let dy = max(0.0, max(Double(lb.y0) + cornerR - Double(y), Double(y) - (Double(lb.y1) - cornerR)))
                                 if cornerR > 1 && (dx * dx + dy * dy) > cornerR * cornerR { continue }
                                 outputMask[idx] = true
+                                if (x == lb.x0 || x == lb.x1 || y == lb.y0 || y == lb.y1) && abs(luma[idx] - paperLum) > 0.14 {
+                                    edgeStrokeQ.append((idx, 0))
+                                }
                             }
                         }
                     }
-                    // Also cover stray diacritics/descenders/inter-line ink inside the balloon union box
-                    let ub = localBox(unionNorm, expand: max(2, expandPx / 2 + 1))
-                    for y in ub.y0...ub.y1 {
-                        for x in ub.x0...ub.x1 {
-                            let idx = y * pw + x
-                            if !outerWall[idx] && abs(luma[idx] - paperLum) > 0.055 {
-                                outputMask[idx] = true
+                    // Bounded <= 3px stroke continuation from ink touching a line-box edge cleans protruding descenders/diacritics without wiping artwork!
+                    var esHead = 0
+                    while esHead < edgeStrokeQ.count {
+                        let (cur, d) = edgeStrokeQ[esHead]
+                        esHead += 1
+                        guard d < 3 else { continue }
+                        let cx = cur % pw
+                        let cy = cur / pw
+                        let nbs = [
+                            cx > 0 ? cur - 1 : -1,
+                            cx + 1 < pw ? cur + 1 : -1,
+                            cy > 0 ? cur - pw : -1,
+                            cy + 1 < ph ? cur + pw : -1
+                        ]
+                        for n in nbs where n >= 0 && !outputMask[n] && !outerWall[n] {
+                            if abs(luma[n] - paperLum) > 0.14 {
+                                outputMask[n] = true
+                                edgeStrokeQ.append((n, d + 1))
                             }
                         }
                     }
-                    let hasGrad = bg2R != nil && bg2G != nil && bg2B != nil
-                    for i in 0..<(pw * ph) where outputMask[i] {
+
+                    let hasGrad = style != .cleanWhite && bg2R != nil && bg2G != nil && bg2B != nil
+                    for i in 0..<totalPx where outputMask[i] {
                         let off = i * 4
                         if hasGrad, let r2 = bg2R, let g2 = bg2G, let b2 = bg2B {
                             let t = Double(i / pw) / Double(max(1, ph - 1))
@@ -2004,45 +2151,118 @@ enum MangaCleanerV2 {
                         pixels[off + 3] = 255
                     }
                 } else {
-                    // Floating text over artwork: dilated glyph mask + iterative Telea-style boundary-diffusion inpainting
-                    // seamlessly propagates true surrounding artwork gradients & tones instead of flat white/highlight rectangles!
-                    let dilateRadius = max(2, min(5, expandPx))
-                    var glyphMask = [Bool](repeating: false, count: pw * ph)
-
+                    // Floating text over artwork:
+                    // 1) Sample reference background strictly from EXTERIOR ring (4..10px OUTSIDE all lineRects — never inside white glyph halos!)
+                    var inAnyLine = [Bool](repeating: false, count: totalPx)
                     for lr in activeLines {
-                        let lb = localBox(lr, expand: 2)
-                        let col = samplePercentilePaperColor(
-                            pixels: pixels,
-                            pw: pw,
-                            ph: ph,
-                            x0: max(0, lb.x0 - dilateRadius - 4),
-                            y0: max(0, lb.y0 - dilateRadius - 4),
-                            x1: min(pw - 1, lb.x1 + dilateRadius + 4),
-                            y1: min(ph - 1, lb.y1 + dilateRadius + 4),
-                            fgDark: fgDark,
-                            fallback: (cleanBgR, cleanBgG, cleanBgB)
-                        )
-                        let refR = Double(col.r) / 255.0
-                        let refG = Double(col.g) / 255.0
-                        let refB = Double(col.b) / 255.0
+                        let lb = localBox(lr, expand: 3)
                         for y in lb.y0...lb.y1 {
                             for x in lb.x0...lb.x1 {
-                                let off = (y * pw + x) * 4
+                                inAnyLine[y * pw + x] = true
+                            }
+                        }
+                    }
+
+                    var coreMask = [Bool](repeating: false, count: totalPx)
+                    for lr in activeLines {
+                        let lb = localBox(lr, expand: 2)
+                        // Exterior ring around this line (excluding pixels inside any line box)
+                        let rX0 = max(0, lb.x0 - 10), rY0 = max(0, lb.y0 - 10)
+                        let rX1 = min(pw - 1, lb.x1 + 10), rY1 = min(ph - 1, lb.y1 + 10)
+                        var extR = 0.0, extG = 0.0, extB = 0.0, extLumSum = 0.0, extCnt = 0.0
+                        for y in rY0...rY1 {
+                            for x in rX0...rX1 {
+                                let idx = y * pw + x
+                                if inAnyLine[idx] { continue }
+                                let off = idx * 4
+                                extR += Double(pixels[off]) / 255.0
+                                extG += Double(pixels[off + 1]) / 255.0
+                                extB += Double(pixels[off + 2]) / 255.0
+                                extLumSum += luma[idx]
+                                extCnt += 1.0
+                            }
+                        }
+                        let refR = extCnt >= 6 ? extR / extCnt : cleanBgR
+                        let refG = extCnt >= 6 ? extG / extCnt : cleanBgG
+                        let refB = extCnt >= 6 ? extB / extCnt : cleanBgB
+                        let refLum = extCnt >= 6 ? extLumSum / extCnt : paperLum
+
+                        // Count crisp dark ink vs crisp light ink inside this line to avoid inverted polarity
+                        var darkPx = 0, lightPx = 0
+                        for y in lb.y0...lb.y1 {
+                            for x in lb.x0...lb.x1 {
+                                let idx = y * pw + x
+                                let l = luma[idx]
+                                if l < 0.22 { darkPx += 1 }
+                                else if l > 0.86 { lightPx += 1 }
+                            }
+                        }
+                        let preferDarkGlyphs = darkPx >= max(6, lightPx / 3)
+
+                        for y in lb.y0...lb.y1 {
+                            for x in lb.x0...lb.x1 {
+                                let idx = y * pw + x
+                                let off = idx * 4
                                 let r = Double(pixels[off]) / 255.0
                                 let g = Double(pixels[off + 1]) / 255.0
                                 let b = Double(pixels[off + 2]) / 255.0
+                                let l = luma[idx]
                                 let delta = hypot(r - refR, hypot(g - refG, b - refB))
-                                let lum = luma[y * pw + x]
-                                let hit = fgDark ? (lum < 0.56 && delta > 0.07) : (lum > 0.48 && delta > 0.07)
-                                if hit || delta > 0.13 {
-                                    glyphMask[y * pw + x] = true
+                                let isCoreStroke: Bool
+                                if preferDarkGlyphs {
+                                    isCoreStroke = (l < 0.28 && (refLum - l > 0.10 || delta > 0.14))
+                                        || (l < 0.16)
+                                } else {
+                                    isCoreStroke = (l > 0.82 && (l - refLum > 0.10 || delta > 0.14))
+                                        || (l > 0.90)
+                                }
+                                if isCoreStroke {
+                                    coreMask[idx] = true
                                 }
                             }
                         }
                     }
 
-                    var dilated = glyphMask
-                    for _ in 0..<dilateRadius {
+                    // 2) Connected halo BFS (<= 6px from coreMask into opposing high-contrast outline halo — erases white comic strokes cleanly without touching nearby eyes/clouds!)
+                    var glyphAndHalo = coreMask
+                    var haloQ: [(idx: Int, dist: Int)] = []
+                    haloQ.reserveCapacity(totalPx / 4)
+                    for i in 0..<totalPx where coreMask[i] {
+                        haloQ.append((i, 0))
+                    }
+                    var hHead = 0
+                    let maxHaloDist = max(4, min(7, expandPx + 2))
+                    while hHead < haloQ.count {
+                        let (cur, d) = haloQ[hHead]
+                        hHead += 1
+                        guard d < maxHaloDist else { continue }
+                        let cx = cur % pw
+                        let cy = cur / pw
+                        let nbs = [
+                            cx > 0 ? cur - 1 : -1,
+                            cx + 1 < pw ? cur + 1 : -1,
+                            cy > 0 ? cur - pw : -1,
+                            cy + 1 < ph ? cur + pw : -1
+                        ]
+                        for n in nbs where n >= 0 && !glyphAndHalo[n] {
+                            let l = luma[n]
+                            let off = n * 4
+                            let r = Double(pixels[off]) / 255.0
+                            let g = Double(pixels[off + 1]) / 255.0
+                            let b = Double(pixels[off + 2]) / 255.0
+                            let sat = max(r, max(g, b)) - min(r, min(g, b))
+                            // Capture white/bright halo (or dark halo around white text) adjacent to glyph strokes
+                            let isHalo = (l > 0.78 && sat < 0.18) || (l < 0.22 && sat < 0.18)
+                            if isHalo {
+                                glyphAndHalo[n] = true
+                                haloQ.append((n, d + 1))
+                            }
+                        }
+                    }
+
+                    // 3) Small dilation (2px) around glyph+halo to clear anti-aliased fringes
+                    var dilated = glyphAndHalo
+                    for _ in 0..<2 {
                         let snap = dilated
                         for y in 1..<(ph - 1) {
                             for x in 1..<(pw - 1) where snap[y * pw + x] {
@@ -2054,70 +2274,135 @@ enum MangaCleanerV2 {
                             }
                         }
                     }
+
+                    // 4) Fill closed-letter interior counters (<= 120px holes inside 'o, e, a, d, p, b') so trapped white halo specks NEVER bleed during diffusion!
+                    var holeVis = dilated
+                    for start in 0..<totalPx where !holeVis[start] {
+                        var comp: [Int] = [start]
+                        holeVis[start] = true
+                        var touchesBorder = false
+                        var cHead = 0
+                        while cHead < comp.count {
+                            let cur = comp[cHead]
+                            cHead += 1
+                            let cx = cur % pw
+                            let cy = cur / pw
+                            if cx == 0 || cy == 0 || cx == pw - 1 || cy == ph - 1 {
+                                touchesBorder = true
+                            }
+                            let nbs = [
+                                cx > 0 ? cur - 1 : -1,
+                                cx + 1 < pw ? cur + 1 : -1,
+                                cy > 0 ? cur - pw : -1,
+                                cy + 1 < ph ? cur + pw : -1
+                            ]
+                            for n in nbs where n >= 0 && !holeVis[n] {
+                                holeVis[n] = true
+                                comp.append(n)
+                            }
+                        }
+                        if !touchesBorder && comp.count <= 120 {
+                            for p in comp {
+                                dilated[p] = true
+                            }
+                        }
+                    }
+
                     outputMask = dilated
 
-                    // Fast inward-peeling boundary diffusion (Telea-like harmonic inpainting) across `outputMask`
-                    var filled = outputMask.map { !$0 }
-                    var curR = [Double](repeating: 0, count: pw * ph)
-                    var curG = [Double](repeating: 0, count: pw * ph)
-                    var curB = [Double](repeating: 0, count: pw * ph)
-                    for i in 0..<(pw * ph) {
+                    // 5) O(N) BFS onion-peel frontier inpainting + 5 Jacobi passes over masked pixels ONLY (0% 24-pass white cliff, ~10x faster!)
+                    var filled = [Bool](repeating: false, count: totalPx)
+                    var curR = [Float](repeating: 0, count: totalPx)
+                    var curG = [Float](repeating: 0, count: totalPx)
+                    var curB = [Float](repeating: 0, count: totalPx)
+                    var maskedIndices: [Int] = []
+                    maskedIndices.reserveCapacity(totalPx / 3)
+                    for i in 0..<totalPx {
                         let off = i * 4
-                        curR[i] = Double(pixels[off])
-                        curG[i] = Double(pixels[off + 1])
-                        curB[i] = Double(pixels[off + 2])
+                        curR[i] = Float(pixels[off])
+                        curG[i] = Float(pixels[off + 1])
+                        curB[i] = Float(pixels[off + 2])
+                        if outputMask[i] {
+                            maskedIndices.append(i)
+                        } else {
+                            filled[i] = true
+                        }
                     }
-                    for _ in 0..<24 {
-                        var anyRemaining = false
-                        var newlyFilled: [(idx: Int, r: Double, g: Double, b: Double)] = []
-                        for y in 1..<(ph - 1) {
-                            for x in 1..<(pw - 1) {
-                                let idx = y * pw + x
-                                guard !filled[idx] else { continue }
-                                anyRemaining = true
-                                var sr = 0.0, sg = 0.0, sb = 0.0, wSum = 0.0
-                                let offsets: [(Int, Double)] = [
-                                    (idx - 1, 1.0), (idx + 1, 1.0), (idx - pw, 1.0), (idx + pw, 1.0),
-                                    (idx - pw - 1, 0.7), (idx - pw + 1, 0.7), (idx + pw - 1, 0.7), (idx + pw + 1, 0.7)
-                                ]
-                                for (nb, wt) in offsets where filled[nb] {
-                                    sr += curR[nb] * wt
-                                    sg += curG[nb] * wt
-                                    sb += curB[nb] * wt
-                                    wSum += wt
-                                }
-                                if wSum > 0 {
-                                    newlyFilled.append((idx, sr / wSum, sg / wSum, sb / wSum))
-                                }
+
+                    var queued = filled
+                    var frontier: [Int] = []
+                    frontier.reserveCapacity(maskedIndices.count)
+                    for idx in maskedIndices {
+                        let cx = idx % pw
+                        let cy = idx / pw
+                        let hasKnownNb = (cx > 0 && filled[idx - 1])
+                            || (cx + 1 < pw && filled[idx + 1])
+                            || (cy > 0 && filled[idx - pw])
+                            || (cy + 1 < ph && filled[idx + pw])
+                        if hasKnownNb {
+                            queued[idx] = true
+                            frontier.append(idx)
+                        }
+                    }
+
+                    var fHead = 0
+                    while fHead < frontier.count {
+                        let idx = frontier[fHead]
+                        fHead += 1
+                        let cx = idx % pw
+                        let cy = idx / pw
+                        var sr: Float = 0, sg: Float = 0, sb: Float = 0, wSum: Float = 0
+                        if cx > 0 && filled[idx - 1] { sr += curR[idx - 1]; sg += curG[idx - 1]; sb += curB[idx - 1]; wSum += 1 }
+                        if cx + 1 < pw && filled[idx + 1] { sr += curR[idx + 1]; sg += curG[idx + 1]; sb += curB[idx + 1]; wSum += 1 }
+                        if cy > 0 && filled[idx - pw] { sr += curR[idx - pw]; sg += curG[idx - pw]; sb += curB[idx - pw]; wSum += 1 }
+                        if cy + 1 < ph && filled[idx + pw] { sr += curR[idx + pw]; sg += curG[idx + pw]; sb += curB[idx + pw]; wSum += 1 }
+                        if cx > 0 && cy > 0 && filled[idx - pw - 1] { sr += curR[idx - pw - 1] * 0.7; sg += curG[idx - pw - 1] * 0.7; sb += curB[idx - pw - 1] * 0.7; wSum += 0.7 }
+                        if cx + 1 < pw && cy > 0 && filled[idx - pw + 1] { sr += curR[idx - pw + 1] * 0.7; sg += curG[idx - pw + 1] * 0.7; sb += curB[idx - pw + 1] * 0.7; wSum += 0.7 }
+                        if cx > 0 && cy + 1 < ph && filled[idx + pw - 1] { sr += curR[idx + pw - 1] * 0.7; sg += curG[idx + pw - 1] * 0.7; sb += curB[idx + pw - 1] * 0.7; wSum += 0.7 }
+                        if cx + 1 < pw && cy + 1 < ph && filled[idx + pw + 1] { sr += curR[idx + pw + 1] * 0.7; sg += curG[idx + pw + 1] * 0.7; sb += curB[idx + pw + 1] * 0.7; wSum += 0.7 }
+                        if wSum > 0 {
+                            curR[idx] = sr / wSum
+                            curG[idx] = sg / wSum
+                            curB[idx] = sb / wSum
+                            filled[idx] = true
+                        }
+                        if cx > 0 && !queued[idx - 1] { queued[idx - 1] = true; frontier.append(idx - 1) }
+                        if cx + 1 < pw && !queued[idx + 1] { queued[idx + 1] = true; frontier.append(idx + 1) }
+                        if cy > 0 && !queued[idx - pw] { queued[idx - pw] = true; frontier.append(idx - pw) }
+                        if cy + 1 < ph && !queued[idx + pw] { queued[idx + pw] = true; frontier.append(idx + pw) }
+                    }
+
+                    // 5 Jacobi harmonic smoothing passes strictly over `maskedIndices`
+                    for _ in 0..<5 {
+                        var nextR = [Float](repeating: 0, count: maskedIndices.count)
+                        var nextG = [Float](repeating: 0, count: maskedIndices.count)
+                        var nextB = [Float](repeating: 0, count: maskedIndices.count)
+                        for (pos, idx) in maskedIndices.enumerated() {
+                            let cx = idx % pw
+                            let cy = idx / pw
+                            if cx > 0 && cx + 1 < pw && cy > 0 && cy + 1 < ph {
+                                nextR[pos] = (curR[idx - 1] + curR[idx + 1] + curR[idx - pw] + curR[idx + pw]) * 0.25
+                                nextG[pos] = (curG[idx - 1] + curG[idx + 1] + curG[idx - pw] + curG[idx + pw]) * 0.25
+                                nextB[pos] = (curB[idx - 1] + curB[idx + 1] + curB[idx - pw] + curB[idx + pw]) * 0.25
+                            } else {
+                                nextR[pos] = curR[idx]
+                                nextG[pos] = curG[idx]
+                                nextB[pos] = curB[idx]
                             }
                         }
-                        if newlyFilled.isEmpty { break }
-                        for item in newlyFilled {
-                            filled[item.idx] = true
-                            curR[item.idx] = item.r
-                            curG[item.idx] = item.g
-                            curB[item.idx] = item.b
-                        }
-                        if !anyRemaining { break }
-                    }
-                    for _ in 0..<3 {
-                        let snapR = curR, snapG = curG, snapB = curB
-                        for y in 1..<(ph - 1) {
-                            for x in 1..<(pw - 1) {
-                                let idx = y * pw + x
-                                guard outputMask[idx] else { continue }
-                                curR[idx] = (snapR[idx - 1] + snapR[idx + 1] + snapR[idx - pw] + snapR[idx + pw]) * 0.25
-                                curG[idx] = (snapG[idx - 1] + snapG[idx + 1] + snapG[idx - pw] + snapG[idx + pw]) * 0.25
-                                curB[idx] = (snapB[idx - 1] + snapB[idx + 1] + snapB[idx - pw] + snapB[idx + pw]) * 0.25
-                            }
+                        for (pos, idx) in maskedIndices.enumerated() {
+                            curR[idx] = nextR[pos]
+                            curG[idx] = nextG[pos]
+                            curB[idx] = nextB[pos]
                         }
                     }
-                    for i in 0..<(pw * ph) where outputMask[i] {
-                        let off = i * 4
-                        if filled[i] {
-                            pixels[off] = UInt8(min(255, max(0, Int(curR[i].rounded()))))
-                            pixels[off + 1] = UInt8(min(255, max(0, Int(curG[i].rounded()))))
-                            pixels[off + 2] = UInt8(min(255, max(0, Int(curB[i].rounded()))))
+
+                    for idx in maskedIndices {
+                        let off = idx * 4
+                        if filled[idx] {
+                            pixels[off] = UInt8(min(255, max(0, Int(curR[idx].rounded()))))
+                            pixels[off + 1] = UInt8(min(255, max(0, Int(curG[idx].rounded()))))
+                            pixels[off + 2] = UInt8(min(255, max(0, Int(curB[idx].rounded()))))
                         } else {
                             pixels[off] = paperCol.r
                             pixels[off + 1] = paperCol.g
@@ -2129,8 +2414,7 @@ enum MangaCleanerV2 {
             }
 
             // CRITICAL (Premultiplied Alpha): Zero ALL 4 bytes (R=G=B=A=0) for unmodified pixels!
-            // Leaving R,G,B non-zero with A=0 in `.premultipliedLast` causes Metal/CoreAnimation additive white glow boxes!
-            for i in 0..<(pw * ph) where !outputMask[i] {
+            for i in 0..<totalPx where !outputMask[i] {
                 let off = i * 4
                 pixels[off] = 0
                 pixels[off + 1] = 0
@@ -2161,6 +2445,43 @@ enum MangaCoreTextTypesetterV2 {
         var fontSize: CGFloat
         var displayText: String
         var fittedSize: CGSize
+        var resolvedBoxSize: CGSize = .zero
+        var useRectPathFallback: Bool = false
+        var tightLineHeight: Bool = false
+    }
+
+    struct LayoutGeometry: Sendable {
+        let canvasW: CGFloat
+        let canvasH: CGFloat
+        let padX: CGFloat
+        let padY: CGFloat
+        let innerW: CGFloat
+        let innerH: CGFloat
+        let innerRect: CGRect
+
+        init(boxSize: CGSize, shape: MangaBubbleShape, outlineStyle: MangaOutlineStyle) {
+            let strokePad: CGFloat = (outlineStyle == .comicStroke) ? 3.0 : (outlineStyle == .none ? 0.0 : 2.0)
+            let rawW = max(24, ceil(boxSize.width))
+            let rawH = max(18, ceil(boxSize.height))
+            let basePadX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 8 : 6
+            let basePadY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 6 : 4
+            let pX = min(basePadX, rawW * 0.14) + strokePad
+            let pY = min(basePadY, rawH * 0.16) + strokePad
+            let iW = max(18, rawW - pX)
+            let iH = max(14, rawH - pY)
+            self.padX = pX
+            self.padY = pY
+            self.innerW = iW
+            self.innerH = iH
+            self.canvasW = max(rawW, ceil(iW + pX))
+            self.canvasH = max(rawH, ceil(iH + pY))
+            self.innerRect = CGRect(
+                x: (self.canvasW - iW) * 0.5,
+                y: (self.canvasH - iH) * 0.5,
+                width: iW,
+                height: iH
+            )
+        }
     }
 
     private final class FitCacheBox: NSObject {
@@ -2183,27 +2504,23 @@ enum MangaCoreTextTypesetterV2 {
         userScale: Double
     ) -> CGFloat {
         let safeScale = CGFloat(min(max(userScale, 0.72), 1.35))
-        // Calibrate baseline from visible page width (~390pt on iPhone -> ~13.5pt base; ~760pt iPad -> ~18pt base)
         let widthBase = min(20.0, max(11.5, pageWidth * 0.0345))
         let dialogueBubbles = bubbles.filter { $0.role == .dialogue || $0.role == .thought }
         guard !dialogueBubbles.isEmpty else {
             return (widthBase * safeScale).rounded(.toNearestOrAwayFromZero)
         }
 
-        // Measure the natural comfortable size each dialogue bubble can comfortably accommodate (using its area & char count)
         var estimates: [CGFloat] = []
         estimates.reserveCapacity(dialogueBubbles.count)
         for b in dialogueBubbles {
-            let bw = max(28, b.textRect.width * pageWidth - 10)
-            let bh = max(18, b.textRect.height * pageHeight - 8)
+            let bw = max(28, b.textRect.width * pageWidth - 8)
+            let bh = max(18, b.textRect.height * pageHeight - 6)
             let chars = max(6, b.translatedText.count)
-            // Approximate comfortable glyph cell area ~ 0.62 * s * 1.25 * s = 0.78 * s^2
-            let est = sqrt((bw * bh) / (CGFloat(chars) * 0.85))
+            let est = sqrt((bw * bh) / (CGFloat(chars) * 0.82))
             estimates.append(min(20.0, max(10.5, est)))
         }
         estimates.sort()
         let medianEst = estimates[estimates.count / 2]
-        // Blend 65% width-calibrated comic standard + 35% page bubble density median
         let blended = (widthBase * 0.65 + medianEst * 0.35) * safeScale
         return min(21.0, max(10.5, blended))
     }
@@ -2213,20 +2530,20 @@ enum MangaCoreTextTypesetterV2 {
         for bubble: TranslatedBubble,
         pageBase: CGFloat
     ) -> CGFloat {
-        let rel = CGFloat(min(1.42, max(0.80, bubble.originalRelativeScale ?? 1.0)))
+        let rel = CGFloat(min(1.36, max(0.82, bubble.originalRelativeScale ?? 1.0)))
         let roleMul: CGFloat = {
             switch bubble.role {
-            case .shout: return 1.22
-            case .horror: return 1.08
-            case .narration: return 0.94
-            case .thought: return 0.95
+            case .shout: return 1.18
+            case .horror: return 1.06
+            case .narration: return 0.96
+            case .thought: return 0.96
             case .cute: return 0.96
-            case .system: return 0.92
+            case .system: return 0.94
             case .dialogue: return 1.0
-            case .sfx: return 1.15
+            case .sfx: return 1.12
             }
         }()
-        return min(26.0, max(9.5, pageBase * rel * roleMul))
+        return min(24.0, max(9.5, pageBase * rel * roleMul))
     }
 
     /// Builds a CoreText framing CGPath matching the true speech balloon geometry (oval/cloud/spiky taper top & bottom edges!).
@@ -2236,10 +2553,13 @@ enum MangaCoreTextTypesetterV2 {
     ) -> CGPath {
         switch shape {
         case .oval, .cloud, .spiky:
-            // Taper top & bottom 20% gently inward by 10% horizontally so lines curve cleanly inside oval/cloud walls
+            // Very short single-line boxes should NOT lose top/bottom width to octagon taper!
+            if rect.height <= 30 || rect.height <= rect.width * 0.42 {
+                return CGPath(rect: rect, transform: nil)
+            }
             let path = CGMutablePath()
-            let insetX = rect.width * (shape == .spiky ? 0.12 : 0.10)
-            let taperY = rect.height * 0.20
+            let insetX = rect.width * (shape == .spiky ? 0.11 : 0.085)
+            let taperY = rect.height * 0.18
             let minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
             path.move(to: CGPoint(x: minX + insetX, y: minY))
             path.addLine(to: CGPoint(x: maxX - insetX, y: minY))
@@ -2256,18 +2576,34 @@ enum MangaCoreTextTypesetterV2 {
         }
     }
 
+    private static func isNonCJKLetter(_ scalar: UnicodeScalar) -> Bool {
+        guard CharacterSet.letters.contains(scalar) else { return false }
+        let v = scalar.value
+        // Allow CJK / Kana / Hangul line breaks freely between characters (critical for ja/zh target languages!)
+        if (0x3040...0x30FF).contains(v)
+            || (0x3400...0x4DBF).contains(v)
+            || (0x4E00...0x9FFF).contains(v)
+            || (0xAC00...0xD7AF).contains(v)
+            || (0xFF65...0xFF9F).contains(v) {
+            return false
+        }
+        return true
+    }
+
     /// Returns true if ALL characters of `attr` fit completely inside `path` with zero clipped trailing characters and no broken mid-word wrap.
     private static func fitsCompletely(
         framesetter: CTFramesetter,
         attrLength: Int,
         fullText: NSString,
-        in path: CGPath
+        in path: CGPath,
+        allowMidWordBreak: Bool = false
     ) -> Bool {
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attrLength), path, nil)
         let visible = CTFrameGetVisibleStringRange(frame)
         guard visible.length >= attrLength else { return false }
         let lines = CTFrameGetLines(frame) as NSArray
-        if lines.count >= 2 {
+        guard lines.count > 0 else { return false }
+        if !allowMidWordBreak && lines.count >= 2 {
             for i in 0..<(lines.count - 1) {
                 let line = lines[i] as! CTLine
                 let r = CTLineGetStringRange(line)
@@ -2276,7 +2612,7 @@ enum MangaCoreTextTypesetterV2 {
                     let prevChar = fullText.character(at: endIdx - 1)
                     let nextChar = fullText.character(at: endIdx)
                     if let prevScalar = UnicodeScalar(prevChar), let nextScalar = UnicodeScalar(nextChar),
-                       CharacterSet.letters.contains(prevScalar) && CharacterSet.letters.contains(nextScalar) {
+                       isNonCJKLetter(prevScalar) && isNonCJKLetter(nextScalar) {
                         return false
                     }
                 }
@@ -2295,106 +2631,172 @@ enum MangaCoreTextTypesetterV2 {
         fontScale: Double = 1.0,
         isAllCapsFont: Bool = false,
         shape: MangaBubbleShape = .oval,
-        targetFontSize: CGFloat? = nil
+        targetFontSize: CGFloat? = nil,
+        outlineStyle: MangaOutlineStyle = .none,
+        maxBoxSize: CGSize? = nil
     ) -> FitOutput {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return FitOutput(fontSize: 12, displayText: "", fittedSize: .zero)
+            return FitOutput(fontSize: 12, displayText: "", fittedSize: .zero, resolvedBoxSize: boxSize)
         }
+        let forceCaps = isAllCapsFont || emphasis == .uppercase || emphasis == .boldUppercase
         let targetBucket = targetFontSize.map { Int(($0 * 10).rounded()) } ?? -1
-        let fitKey = "\(trimmed.hashValue)|\(Int(boxSize.width.rounded()))x\(Int(boxSize.height.rounded()))|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(Int((fontScale * 100).rounded()))|\(isAllCapsFont ? 1 : 0)|\(shape.rawValue)|\(targetBucket)" as NSString
+        let maxWKey = maxBoxSize.map { Int(ceil($0.width)) } ?? 0
+        let maxHKey = maxBoxSize.map { Int(ceil($0.height)) } ?? 0
+        let fitKey = "v528|\(Int(ceil(boxSize.width)))x\(Int(ceil(boxSize.height)))|\(maxWKey)x\(maxHKey)|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(Int((fontScale * 100).rounded()))|\(forceCaps ? 1 : 0)|\(shape.rawValue)|\(outlineStyle.rawValue)|\(targetBucket)|\(trimmed)" as NSString
         if let hit = fitCache.object(forKey: fitKey) {
             return hit.value
         }
 
-        let processed = isAllCapsFont ? trimmed.uppercased(with: Locale(identifier: "vi_VN")) : trimmed
-        let padX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 10 : 8
-        let padY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 8 : 6
-        let innerW = max(24, boxSize.width - padX)
-        let innerH = max(18, boxSize.height - padY)
-        let scale = CGFloat(min(max(fontScale, 0.72), 1.35))
-        let maxCap: CGFloat = (role == .shout) ? 28.0 : 22.0
-
-        // When page-calibrated targetFontSize is provided, cap gentle growth at +15% so short bubbles stay harmonious with the page!
-        let ceiling: CGFloat = {
-            let boxBound = min(maxCap, min(innerW * 0.42, innerH * 0.68) * scale)
-            if let targetFontSize, targetFontSize > 6.5 {
-                let gentleMax = targetFontSize * (role == .shout ? 1.24 : 1.14)
-                return max(6.5, min(boxBound, min(maxCap, gentleMax)))
-            }
-            return max(6.5, boxBound)
-        }()
-
-        var low: CGFloat = 6.5
-        var high = max(low, ceiling)
-        var bestSize: CGFloat = low
-        var bestMeasured = CGSize(width: innerW, height: innerH)
-
-        // Exact same inner geometry that `renderImage` draws into — guarantees 0% truncation!
-        let testRect = CGRect(x: 0, y: 0, width: innerW, height: max(12, innerH))
-        let testPath = framePath(for: testRect, shape: shape)
+        let processed = forceCaps ? trimmed.uppercased(with: Locale(identifier: "vi_VN")) : trimmed
         let procNS = processed as NSString
+        let scale = CGFloat(min(max(fontScale, 0.72), 1.35))
+        let maxCap: CGFloat = (role == .shout) ? 26.0 : 22.0
 
-        for _ in 0..<10 {
-            let mid = (low + high) * 0.5
-            let attr = buildAttributedString(
-                text: processed,
-                fontSize: mid,
-                postScriptName: postScriptName,
-                role: role,
-                emphasis: emphasis,
-                alignment: alignment,
-                ink: UIColor.black
-            )
-            let framesetter = CTFramesetterCreateWithAttributedString(attr)
-            let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-                framesetter,
-                CFRange(location: 0, length: attr.length),
-                nil,
-                CGSize(width: innerW, height: .greatestFiniteMagnitude),
-                nil
-            )
-            let rectOK = ceil(suggested.height) + 2.0 <= innerH && ceil(suggested.width) <= innerW + 0.5
-            let shapeOK = rectOK && fitsCompletely(framesetter: framesetter, attrLength: attr.length, fullText: procNS, in: testPath)
-            if shapeOK {
-                bestSize = mid
-                bestMeasured = suggested
-                low = mid
-            } else {
-                high = mid
+        func solveFit(for candidateBox: CGSize, useRectPath: Bool, tight: Bool, allowMidWord: Bool) -> (ok: Bool, size: CGFloat, measured: CGSize, geom: LayoutGeometry) {
+            let geom = LayoutGeometry(boxSize: candidateBox, shape: useRectPath ? .rectBox : shape, outlineStyle: outlineStyle)
+            let ceiling: CGFloat = {
+                let boxBound = min(maxCap, min(geom.innerW * 0.45, geom.innerH * 0.78) * scale)
+                if let targetFontSize, targetFontSize > 4.5 {
+                    let gentleMax = targetFontSize * (role == .shout ? 1.22 : 1.14)
+                    return max(4.5, min(boxBound, min(maxCap, gentleMax)))
+                }
+                return max(4.5, boxBound)
+            }()
+
+            let effectiveShape: MangaBubbleShape = useRectPath ? .rectBox : shape
+            let testPath = framePath(for: geom.innerRect, shape: effectiveShape)
+
+            func testSize(_ pt: CGFloat) -> (Bool, CGSize) {
+                let attr = buildAttributedString(
+                    text: processed,
+                    fontSize: pt,
+                    postScriptName: postScriptName,
+                    role: role,
+                    emphasis: emphasis,
+                    alignment: alignment,
+                    ink: UIColor.black,
+                    tightLineHeight: tight
+                )
+                let framesetter = CTFramesetterCreateWithAttributedString(attr)
+                let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                    framesetter,
+                    CFRange(location: 0, length: attr.length),
+                    nil,
+                    CGSize(width: geom.innerW, height: .greatestFiniteMagnitude),
+                    nil
+                )
+                let rectOK = ceil(suggested.height) <= geom.innerH + 0.5 && ceil(suggested.width) <= geom.innerW + 0.5
+                let shapeOK = rectOK && fitsCompletely(
+                    framesetter: framesetter,
+                    attrLength: attr.length,
+                    fullText: procNS,
+                    in: testPath,
+                    allowMidWordBreak: allowMidWord
+                )
+                return (shapeOK, suggested)
             }
+
+            let minTest = testSize(4.5)
+            guard minTest.0 else {
+                return (false, 4.5, minTest.1, geom)
+            }
+            var low: CGFloat = 4.5
+            var high = max(low, ceiling)
+            var bestSize: CGFloat = 4.5
+            var bestMeasured = minTest.1
+
+            for _ in 0..<10 {
+                let mid = (low + high) * 0.5
+                let check = testSize(mid)
+                if check.0 {
+                    bestSize = mid
+                    bestMeasured = check.1
+                    low = mid
+                } else {
+                    high = mid
+                }
+            }
+            return (true, bestSize, bestMeasured, geom)
         }
 
-        // Balance line breaks cleanly at the verified CoreText font size (keeping 100% shape-safe fit!)
+        // Progressive fallback ladder guarantees 0% blank bubbles and 0% mid-sentence truncation:
+        // 1) Normal shape & comfortable line height
+        var chosenBox = boxSize
+        var chosenRectFallback = false
+        var chosenTight = false
+        var solved = solveFit(for: chosenBox, useRectPath: false, tight: false, allowMidWord: false)
+
+        // 2) Tighter line height inside same shape (preserves bubble border completely!)
+        if !solved.ok {
+            let s2 = solveFit(for: chosenBox, useRectPath: false, tight: true, allowMidWord: false)
+            if s2.ok {
+                solved = s2
+                chosenTight = true
+            }
+        }
+        // 3) Full rectangular path inside same box (removes octagon taper penalty on narrow ovals)
+        if !solved.ok {
+            let s3 = solveFit(for: chosenBox, useRectPath: true, tight: true, allowMidWord: false)
+            if s3.ok {
+                solved = s3
+                chosenRectFallback = true
+                chosenTight = true
+            }
+        }
+        // 4) Bounded +15% box expansion (clamped inside page bounds if provided)
+        if !solved.ok {
+            let expandedW = min(maxBoxSize?.width ?? (boxSize.width * 1.18), boxSize.width * 1.15)
+            let expandedH = min(maxBoxSize?.height ?? (boxSize.height * 1.18), boxSize.height * 1.15)
+            let expandedBox = CGSize(width: max(boxSize.width, expandedW), height: max(boxSize.height, expandedH))
+            let s4 = solveFit(for: expandedBox, useRectPath: true, tight: true, allowMidWord: true)
+            chosenBox = expandedBox
+            chosenRectFallback = true
+            chosenTight = true
+            solved = s4
+        }
+
+        // If a single word fits comfortably on 1 line at `bestSize`, try balanced line breaks only when multi-line improves silhouette
         var finalText = processed
-        let balanced = balanceVietnameseLines(processed, aspect: innerW / max(1, innerH))
+        let geom = solved.geom
+        let finalPath = framePath(for: geom.innerRect, shape: chosenRectFallback ? .rectBox : shape)
+        let balanced = balanceVietnameseLines(processed, aspect: geom.innerW / max(1, geom.innerH))
         if balanced != processed {
             let attrB = buildAttributedString(
                 text: balanced,
-                fontSize: bestSize,
+                fontSize: solved.size,
                 postScriptName: postScriptName,
                 role: role,
                 emphasis: emphasis,
                 alignment: alignment,
-                ink: UIColor.black
+                ink: UIColor.black,
+                tightLineHeight: chosenTight
             )
             let fsB = CTFramesetterCreateWithAttributedString(attrB)
             let sugB = CTFramesetterSuggestFrameSizeWithConstraints(
                 fsB,
                 CFRange(location: 0, length: attrB.length),
                 nil,
-                CGSize(width: innerW, height: .greatestFiniteMagnitude),
+                CGSize(width: geom.innerW, height: .greatestFiniteMagnitude),
                 nil
             )
-            if ceil(sugB.height) + 2.0 <= innerH
-                && ceil(sugB.width) <= innerW + 0.5
-                && fitsCompletely(framesetter: fsB, attrLength: attrB.length, fullText: balanced as NSString, in: testPath) {
+            if ceil(sugB.height) <= geom.innerH + 0.5
+                && ceil(sugB.width) <= geom.innerW + 0.5
+                && fitsCompletely(framesetter: fsB, attrLength: attrB.length, fullText: balanced as NSString, in: finalPath) {
                 finalText = balanced
-                bestMeasured = sugB
+                solved.measured = sugB
             }
         }
 
-        let result = FitOutput(fontSize: bestSize, displayText: finalText, fittedSize: bestMeasured)
+        let resolvedCanvas = CGSize(width: geom.canvasW, height: geom.canvasH)
+        let result = FitOutput(
+            fontSize: solved.size,
+            displayText: finalText,
+            fittedSize: solved.measured,
+            resolvedBoxSize: resolvedCanvas,
+            useRectPathFallback: chosenRectFallback,
+            tightLineHeight: chosenTight
+        )
         fitCache.setObject(FitCacheBox(result), forKey: fitKey)
         return result
     }
@@ -2406,7 +2808,8 @@ enum MangaCoreTextTypesetterV2 {
         role: MangaFontRole,
         emphasis: MangaTextEmphasis,
         alignment: MangaTextAlign,
-        ink: UIColor
+        ink: UIColor,
+        tightLineHeight: Bool = false
     ) -> NSAttributedString {
         var uiFont = CustomFontManager.comicUIFont(
             postScriptName: postScriptName,
@@ -2415,15 +2818,21 @@ enum MangaCoreTextTypesetterV2 {
             role: role
         )
         let ctCheck = uiFont as CTFont
-        if !MangaTranslatorV2.supportsFullVietnamese(ctCheck) {
-            uiFont = UIFont.systemFont(ofSize: fontSize, weight: (emphasis == .bold || role == .shout) ? .bold : .medium)
+        let isTextAllUpper = text == text.uppercased(with: Locale(identifier: "vi_VN"))
+        if !MangaTranslatorV2.supportsFullVietnamese(ctCheck, uppercaseOnly: isTextAllUpper) {
+            uiFont = UIFont.systemFont(ofSize: max(4.5, fontSize), weight: (emphasis == .bold || emphasis == .boldUppercase || role == .shout) ? .bold : .medium)
         }
+
+        // Normalize tall font metrics (e.g. Fleche 1.70x lineHeight/em) while keeping PulpFiction (1.12x) & CasinoHand (1.00x) crisp!
+        let naturalRatio = max(0.85, uiFont.lineHeight / max(1.0, uiFont.pointSize))
+        let targetRatio: CGFloat = tightLineHeight ? 1.12 : 1.24
+        let normalizedMultiple = min(1.12, max(0.74, targetRatio / naturalRatio))
 
         let para = NSMutableParagraphStyle()
         para.alignment = (alignment == .leading) ? .left : .center
         para.lineBreakMode = .byWordWrapping
-        para.lineHeightMultiple = 1.10
-        para.lineSpacing = 1.0
+        para.lineHeightMultiple = normalizedMultiple
+        para.lineSpacing = tightLineHeight ? 0.0 : 0.6
 
         return NSAttributedString(
             string: text,
@@ -2442,6 +2851,19 @@ enum MangaCoreTextTypesetterV2 {
         return c
     }()
 
+    private static func sRGBBytes(_ color: UIColor) -> (Int, Int, Int) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if !color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var w: CGFloat = 0
+            if color.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+        }
+        return (
+            Int(min(1, max(0, r)) * 255),
+            Int(min(1, max(0, g)) * 255),
+            Int(min(1, max(0, b)) * 255)
+        )
+    }
+
     static func renderImage(
         text: String,
         boxSize: CGSize,
@@ -2454,14 +2876,16 @@ enum MangaCoreTextTypesetterV2 {
         outlineColor: UIColor,
         outlineStyle: MangaOutlineStyle,
         shape: MangaBubbleShape = .oval,
-        displayScale: CGFloat = 2.0
+        displayScale: CGFloat = 2.0,
+        useRectPathFallback: Bool = false,
+        tightLineHeight: Bool = false
     ) -> UIImage {
-        let safeW = max(32, ceil(boxSize.width))
-        let safeH = max(18, ceil(boxSize.height))
+        let effectiveShape: MangaBubbleShape = useRectPathFallback ? .rectBox : shape
+        let geom = LayoutGeometry(boxSize: boxSize, shape: effectiveShape, outlineStyle: outlineStyle)
         let resolvedScale = min(max(displayScale, 2.0), 3.0)
-        var ir: CGFloat = 0, ig: CGFloat = 0, ib: CGFloat = 0, ia: CGFloat = 1
-        inkColor.getRed(&ir, green: &ig, blue: &ib, alpha: &ia)
-        let cacheKey = "v515|\(text.hashValue)|\(Int(safeW))x\(Int(safeH))|\(Int((fontSize * 10).rounded()))|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(outlineStyle.rawValue)|\(shape.rawValue)|\(Int(ir * 255))_\(Int(ig * 255))_\(Int(ib * 255))|\(Int(resolvedScale * 10))" as NSString
+        let inkRGB = sRGBBytes(inkColor)
+        let outRGB = sRGBBytes(outlineColor)
+        let cacheKey = "v528|\(Int(geom.canvasW))x\(Int(geom.canvasH))|\(Int((fontSize * 10).rounded()))|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(outlineStyle.rawValue)|\(effectiveShape.rawValue)|\(tightLineHeight ? 1 : 0)|\(inkRGB.0)_\(inkRGB.1)_\(inkRGB.2)|\(outRGB.0)_\(outRGB.1)_\(outRGB.2)|\(Int(resolvedScale * 10))|\(text)" as NSString
         if let hit = renderCache.object(forKey: cacheKey) {
             return hit
         }
@@ -2470,10 +2894,6 @@ enum MangaCoreTextTypesetterV2 {
         format.scale = resolvedScale
         format.opaque = false
 
-        let padX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 10 : 8
-        let padY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 8 : 6
-        let innerW = max(24, safeW - padX)
-        let innerH = max(12, safeH - padY)
         let attrPrimary = buildAttributedString(
             text: text,
             fontSize: fontSize,
@@ -2481,47 +2901,85 @@ enum MangaCoreTextTypesetterV2 {
             role: role,
             emphasis: emphasis,
             alignment: alignment,
-            ink: inkColor
+            ink: inkColor,
+            tightLineHeight: tightLineHeight
         )
         let framesetter = CTFramesetterCreateWithAttributedString(attrPrimary)
-        // Use the EXACT SAME full bubble shape path verified by `fitAndBalance` — NEVER re-taper a shrunk drawRect!
-        let fullShapeRect = CGRect(x: padX * 0.5, y: padY * 0.5, width: innerW, height: innerH)
-        let fullPath = framePath(for: fullShapeRect, shape: shape)
-        let primaryFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attrPrimary.length), fullPath, nil)
-        let lines = CTFrameGetLines(primaryFrame) as NSArray
+        var fullPath = framePath(for: geom.innerRect, shape: effectiveShape)
+        var primaryFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attrPrimary.length), fullPath, nil)
+        var visible = CTFrameGetVisibleStringRange(primaryFrame)
 
-        // Compute exact vertical centering translation without shrinking or re-tapering `fullPath`
+        // Safety Fallback A: if tapered oval path clipped ANY character, switch cleanly to full innerRect!
+        if visible.length < attrPrimary.length && effectiveShape != .rectBox {
+            fullPath = CGPath(rect: geom.innerRect, transform: nil)
+            primaryFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attrPrimary.length), fullPath, nil)
+            visible = CTFrameGetVisibleStringRange(primaryFrame)
+        }
+
+        // Safety Fallback B (0% Blank / 0% Dropped Words Guarantee):
+        // If even at 4.5pt in full innerRect CoreText STILL truncates, lay out unconstrained and draw with upright uniform downscale CTM!
+        var uniformDownscale: CGFloat = 1.0
+        if visible.length < attrPrimary.length {
+            let natural = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter,
+                CFRange(location: 0, length: attrPrimary.length),
+                nil,
+                CGSize(width: max(geom.innerW, 48), height: .greatestFiniteMagnitude),
+                nil
+            )
+            let fitW = max(geom.innerW, ceil(natural.width) + 2)
+            let fitH = max(geom.innerH, ceil(natural.height) + 4)
+            uniformDownscale = min(1.0, min(geom.innerW / fitW, geom.innerH / fitH))
+            let unscaledRect = CGRect(
+                x: (geom.canvasW / uniformDownscale - fitW) * 0.5,
+                y: (geom.canvasH / uniformDownscale - fitH) * 0.5,
+                width: fitW,
+                height: fitH
+            )
+            fullPath = CGPath(rect: unscaledRect, transform: nil)
+            primaryFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attrPrimary.length), fullPath, nil)
+        }
+
+        let lines = CTFrameGetLines(primaryFrame) as NSArray
+        let pathMinY = fullPath.boundingBoxOfPath.minY
+        let virtualH = geom.canvasH / uniformDownscale
+
+        // Exact vertical centering accounting for `pathMinY` and tall Vietnamese stacked diacritics (`.useGlyphPathBounds`)!
         let centerShiftY: CGFloat = {
             guard lines.count > 0 else { return 0 }
             var origins = [CGPoint](repeating: .zero, count: lines.count)
             CTFrameGetLineOrigins(primaryFrame, CFRange(location: 0, length: 0), &origins)
-            var asc: CGFloat = 0, desc: CGFloat = 0, lead: CGFloat = 0
             let firstLine = lines[0] as! CTLine
             let lastLine = lines[lines.count - 1] as! CTLine
+            var asc: CGFloat = 0, desc: CGFloat = 0, lead: CGFloat = 0
             CTLineGetTypographicBounds(firstLine, &asc, &desc, &lead)
-            let topY = origins[0].y + asc
+            let firstGlyphBounds = CTLineGetBoundsWithOptions(firstLine, .useGlyphPathBounds)
+            let topY = pathMinY + origins[0].y + max(asc, firstGlyphBounds.maxY)
+
             CTLineGetTypographicBounds(lastLine, &asc, &desc, &lead)
-            let botY = origins[lines.count - 1].y - desc
-            let desiredCenterY = safeH * 0.5
+            let lastGlyphBounds = CTLineGetBoundsWithOptions(lastLine, .useGlyphPathBounds)
+            let botY = pathMinY + origins[lines.count - 1].y - max(desc, max(0, -lastGlyphBounds.minY))
+
+            let desiredCenterY = virtualH * 0.5
             let actualCenterY = (topY + botY) * 0.5
             let rawShift = desiredCenterY - actualCenterY
-            let minShift = (1.5 - botY)
-            let maxShift = (safeH - 1.5 - topY)
+            let margin: CGFloat = (outlineStyle == .comicStroke) ? 2.0 : 1.0
+            let minShift = margin - botY
+            let maxShift = (virtualH - margin) - topY
             if minShift <= maxShift {
                 return min(max(rawShift, minShift), maxShift)
             }
-            return 0
+            return rawShift
         }()
 
-        let img = UIGraphicsImageRenderer(size: CGSize(width: safeW, height: safeH), format: format).image { ctx in
+        let img = UIGraphicsImageRenderer(size: CGSize(width: geom.canvasW, height: geom.canvasH), format: format).image { ctx in
             let cg = ctx.cgContext
             cg.saveGState()
             cg.textMatrix = .identity
-            cg.translateBy(x: 0, y: safeH)
-            cg.scaleBy(x: 1, y: -1)
+            cg.translateBy(x: 0, y: geom.canvasH)
+            cg.scaleBy(x: uniformDownscale, y: -uniformDownscale)
             cg.translateBy(x: 0, y: centerShiftY)
 
-            // Draw optional crisp comic outline behind main text using the EXACT same non-truncating fullPath
             if outlineStyle != .none {
                 let strokeAttr = buildAttributedString(
                     text: text,
@@ -2530,11 +2988,12 @@ enum MangaCoreTextTypesetterV2 {
                     role: role,
                     emphasis: emphasis,
                     alignment: alignment,
-                    ink: outlineColor
+                    ink: outlineColor,
+                    tightLineHeight: tightLineHeight
                 )
                 let strokeSetter = CTFramesetterCreateWithAttributedString(strokeAttr)
                 let strokeFrame = CTFramesetterCreateFrame(strokeSetter, CFRange(location: 0, length: strokeAttr.length), fullPath, nil)
-                let radius: CGFloat = (outlineStyle == .comicStroke) ? 1.25 : 0.85
+                let radius: CGFloat = (outlineStyle == .comicStroke) ? 1.35 : 0.85
                 let offsets: [(CGFloat, CGFloat)] = [
                     (radius, 0), (-radius, 0), (0, radius), (0, -radius),
                     (radius * 0.7, radius * 0.7), (-radius * 0.7, radius * 0.7),
@@ -2551,7 +3010,7 @@ enum MangaCoreTextTypesetterV2 {
             CTFrameDraw(primaryFrame, cg)
             cg.restoreGState()
         }
-        let cost = max(1, Int(safeW * safeH * resolvedScale * resolvedScale * 4))
+        let cost = max(1, Int(geom.canvasW * geom.canvasH * resolvedScale * resolvedScale * 4))
         renderCache.setObject(img, forKey: cacheKey, cost: cost)
         return img
     }
@@ -2560,7 +3019,6 @@ enum MangaCoreTextTypesetterV2 {
         guard !text.contains("\n") else { return text }
         let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard words.count >= 4, words.count <= 18 else { return text }
-        // Tall vertical speech balloons benefit from 3 balanced lines when >= 7 words
         if aspect < 0.72 && words.count >= 7 {
             let third = words.count / 3
             let s1 = max(2, third)
@@ -2595,6 +3053,7 @@ struct MangaCoreTextBubbleView: View {
     var outlineStyle: MangaOutlineStyle
     var shape: MangaBubbleShape = .oval
     var targetFontSize: CGFloat? = nil
+    var maxBoxSize: CGSize? = nil
 
     var body: some View {
         let fit = MangaCoreTextTypesetterV2.fitAndBalance(
@@ -2607,11 +3066,14 @@ struct MangaCoreTextBubbleView: View {
             fontScale: fontScale,
             isAllCapsFont: isAllCapsFont,
             shape: shape,
-            targetFontSize: targetFontSize
+            targetFontSize: targetFontSize,
+            outlineStyle: outlineStyle,
+            maxBoxSize: maxBoxSize
         )
+        let resolvedSize = fit.resolvedBoxSize.width > 0 ? fit.resolvedBoxSize : boxSize
         let img = MangaCoreTextTypesetterV2.renderImage(
             text: fit.displayText,
-            boxSize: boxSize,
+            boxSize: resolvedSize,
             fontSize: fit.fontSize,
             postScriptName: postScriptName,
             role: role,
@@ -2621,11 +3083,12 @@ struct MangaCoreTextBubbleView: View {
             outlineColor: UIColor(outlineColor),
             outlineStyle: outlineStyle,
             shape: shape,
-            displayScale: displayScale
+            displayScale: displayScale,
+            useRectPathFallback: fit.useRectPathFallback,
+            tightLineHeight: fit.tightLineHeight
         )
         Image(uiImage: img)
-            .resizable()
             .interpolation(.high)
-            .frame(width: max(16, boxSize.width), height: max(14, boxSize.height))
+            .frame(width: img.size.width, height: img.size.height)
     }
 }

@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Foundation
 import MediaPlayer
 import Observation
@@ -512,6 +513,10 @@ final class AppModel {
 
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
+    let activeLyrics = ActiveLyricsSession()
+    let musicPiP = MusicPiPController()
+    var musicWidgets: [MusicWidgetConfig] = MusicWidgetConfig.defaultPair
+    var activeMusicPiPWidgetID: String? = nil
     let downloads = OfflineDownloadManager()
     var activeAudioArtwork: UIImage? = nil
     var isInMediaPlayer = false
@@ -1050,6 +1055,14 @@ final class AppModel {
         let effectiveCrossfade = audioAutomixEnabled ? 0 : audioCrossfade
         audioEngine.tick(date: now, crossfade: effectiveCrossfade, replayGain: audioReplayGainEnabled)
         audioEngine.syncAutomixState()
+        if musicPiP.isPiPActive {
+            musicPiP.updatePlaybackState(
+                isPlaying: audioEngine.playing,
+                seconds: audioEngine.effectiveAudioSeconds,
+                duration: audioEngine.duration,
+                rate: Double(audioEngine.effectiveVarispeedRate)
+            )
+        }
 
         if let deadline = sleepTimer.deadline {
             let remaining = deadline.timeIntervalSince(now)
@@ -1112,6 +1125,19 @@ final class AppModel {
         if nextIdx < count { return nextIdx }
         if activeAudioRepeatMode == .all { return 0 }
         return nil
+    }
+
+    private func resolvedPreviousBackgroundIndex() -> Int? {
+        let count = !activeAudioQueueEntries.isEmpty ? activeAudioQueueEntries.count : activeAudioQueue.count
+        guard count > 0 else { return nil }
+        if activeAudioShuffle && count > 1 {
+            let candidates = (0..<count).filter { $0 != activeAudioQueueIndex }
+            return candidates.randomElement() ?? ((activeAudioQueueIndex - 1 + count) % count)
+        }
+        let prevIdx = activeAudioQueueIndex - 1
+        if prevIdx >= 0 { return prevIdx }
+        if activeAudioRepeatMode == .all { return count - 1 }
+        return 0
     }
 
     private func backgroundEntry(at index: Int) -> AudioQueueEntry? {
@@ -1212,6 +1238,234 @@ final class AppModel {
         playBackgroundTrack(entry.item, seek: seek)
     }
 
+    // MARK: - Public Global Music Playback, Customizable Widget CRUD & System Music/Lyrics PiP
+
+    func playNextAudioTrack() {
+        guard let idx = resolvedNextBackgroundIndex() else { return }
+        advanceBackgroundTo(index: idx, seek: 0)
+    }
+
+    func playPreviousAudioTrack() {
+        if audioEngine.effectiveAudioSeconds > 3.5 {
+            audioEngine.seek(to: 0)
+            publishBackgroundNowPlaying()
+            return
+        }
+        guard let idx = resolvedPreviousBackgroundIndex() else { return }
+        advanceBackgroundTo(index: idx, seek: 0)
+    }
+
+    func startMusicPlaybackFromWidget(sourceID: SourceID, item: CatalogItem, openPlayer: Bool = false) {
+        if activeAudioItem?.id == item.id && activeAudioSourceID == sourceID && audioEngine.hasActiveSession {
+            if openPlayer {
+                presentMiniPlayer = true
+            } else {
+                AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                audioEngine.toggle()
+                publishBackgroundNowPlaying()
+            }
+            return
+        }
+        let catalogAudio = source(byID: sourceID)?.catalog.filter { $0.kind == .music } ?? [item]
+        let queue = catalogAudio.contains(where: { $0.id == item.id }) ? catalogAudio : ([item] + catalogAudio)
+        let idx = queue.firstIndex(where: { $0.id == item.id }) ?? 0
+        activeAudioSourceID = sourceID
+        activeAudioItem = item
+        activeAudioQueue = queue
+        activeAudioQueueEntries = queue.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
+        activeAudioQueueIndex = idx
+        if openPlayer {
+            presentMiniPlayer = true
+        }
+        playBackgroundTrack(item, seek: 0)
+    }
+
+    func upsertMusicWidget(_ config: MusicWidgetConfig) {
+        var sanitized = config
+        sanitized.family = sanitized.style.family
+        if !sanitized.style.supportedSizes.contains(sanitized.size) {
+            sanitized.size = sanitized.style.defaultSize
+        }
+        if let idx = musicWidgets.firstIndex(where: { $0.id == sanitized.id }) {
+            musicWidgets[idx] = sanitized
+        } else {
+            musicWidgets.append(sanitized)
+        }
+        if activeMusicPiPWidgetID == sanitized.id || (musicPiP.isPiPActive && activeMusicPiPWidgetID == nil) {
+            activeMusicPiPWidgetID = sanitized.id
+            syncMusicPiPSnapshot()
+        }
+        persistSoon()
+    }
+
+    func removeMusicWidget(id: String) {
+        musicWidgets.removeAll { $0.id == id }
+        if activeMusicPiPWidgetID == id {
+            activeMusicPiPWidgetID = musicWidgets.first?.id
+            if musicPiP.isPiPActive {
+                syncMusicPiPSnapshot()
+            }
+        }
+        persistSoon()
+    }
+
+    func moveMusicWidgets(from source: IndexSet, to destination: Int) {
+        musicWidgets.move(fromOffsets: source, toOffset: destination)
+        persistSoon()
+    }
+
+    func activePiPMusicWidget() -> MusicWidgetConfig {
+        if let id = activeMusicPiPWidgetID, let found = musicWidgets.first(where: { $0.id == id }) {
+            return found
+        }
+        return musicWidgets.first(where: { $0.family == .timeSyncedLyrics })
+            ?? musicWidgets.first
+            ?? .defaultPiPLyrics
+    }
+
+    func syncMusicPiPSnapshot() {
+        let widget = activePiPMusicWidget()
+        let colorScheme: ColorScheme = theme.isDarkCanvas ? .dark : .light
+        let palette = MusicWidgetResolvedPalette.resolve(
+            config: widget,
+            theme: theme,
+            colorScheme: colorScheme,
+            artworkPalette: activeLyrics.artworkPalette,
+            artworkLuminance: activeLyrics.artworkLuminance,
+            isPiPRender: true,
+            reduceTransparency: true
+        )
+        let title = activeAudioItem?.title ?? (activeLyrics.title.isEmpty ? "Chưa phát bài hát" : activeLyrics.title)
+        let artist = activeAudioItem?.artist ?? activeAudioItem?.subtitle ?? activeLyrics.artist
+        let quality: String? = activeLyrics.resolvedIsPreview
+            ? "Preview"
+            : (activeLyrics.resolvedQuality?.badge ?? activeAudioItem?.badge)
+        musicPiP.updatePlaybackState(
+            isPlaying: audioEngine.playing,
+            seconds: audioEngine.effectiveAudioSeconds,
+            duration: audioEngine.duration,
+            rate: Double(audioEngine.effectiveVarispeedRate)
+        )
+        musicPiP.updateVisualState(
+            widget: widget,
+            title: title,
+            artist: artist,
+            qualityBadge: quality,
+            artwork: activeAudioArtwork,
+            palette: palette,
+            lines: activeLyrics.lines,
+            syncMode: activeLyrics.syncMode,
+            aiTranslations: activeLyrics.aiTranslations,
+            showAITranslation: activeLyrics.showAITranslation,
+            timeOffset: activeLyrics.timeOffset
+        )
+    }
+
+    func toggleMusicPiP(widget: MusicWidgetConfig? = nil) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            showHUD("Thiết bị không hỗ trợ PiP")
+            return
+        }
+        if let widget {
+            if musicPiP.isPiPActive && activeMusicPiPWidgetID == widget.id {
+                musicPiP.stopPiPIfActive()
+                return
+            }
+            startMusicPiP(widget: widget)
+            return
+        }
+        if musicPiP.isPiPActive {
+            musicPiP.stopPiPIfActive()
+        } else {
+            let target = activePiPMusicWidget()
+            startMusicPiP(widget: target)
+        }
+    }
+
+    func startMusicPiP(widget: MusicWidgetConfig) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            showHUD("Thiết bị không hỗ trợ PiP")
+            return
+        }
+        cinemaSession.stopPiPIfActive()
+        ShortsPlayerPool.shared.stopPiPIfActive()
+        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+        activeMusicPiPWidgetID = widget.id
+        syncMusicPiPSnapshot()
+        let started = musicPiP.startOrTogglePiP(forceStart: true)
+        if !started {
+            showHUD("Không thể khởi động PiP nhạc lúc này")
+        }
+    }
+
+    func installGlobalMusicRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.removeTarget(nil)
+        center.pauseCommand.removeTarget(nil)
+        center.togglePlayPauseCommand.removeTarget(nil)
+        center.nextTrackCommand.removeTarget(nil)
+        center.previousTrackCommand.removeTarget(nil)
+        center.changePlaybackPositionCommand.removeTarget(nil)
+
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                self.audioEngine.resume()
+                self.publishBackgroundNowPlaying()
+            }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioEngine.pause()
+                self.publishBackgroundNowPlaying()
+            }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.audioEngine.playing {
+                    AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                }
+                self.audioEngine.toggle()
+                self.publishBackgroundNowPlaying()
+            }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.playNextAudioTrack()
+            }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.playPreviousAudioTrack()
+            }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let target = posEvent.positionTime
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioEngine.seek(to: target)
+                self.publishBackgroundNowPlaying()
+            }
+            return .success
+        }
+    }
+
     private func playBackgroundTrack(_ track: CatalogItem, seek: Double = 0) {
         backgroundAdvanceTask?.cancel()
         backgroundPrefetchTask?.cancel()
@@ -1220,9 +1474,33 @@ final class AppModel {
         backgroundAutomixArmedTrackID = nil
         activeAutomixNextIndex = nil
         audioEngine.cancelAutomix()
+        cinemaSession.stopPiPIfActive()
+        ShortsPlayerPool.shared.stopPiPIfActive()
+        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+
         let trackID = track.id
         let sid = activeAudioSourceID ?? sources.first?.id ?? SourceID(rawValue: "meine.live.kkphim")
         activeAudioArtwork = nil
+
+        // Hydrate artwork + time-synced lyrics in background so Widgets, MiniBar, Lock Screen, and Music PiP stay alive even when AudioPlayerView is closed!
+        let installedMusic = allInstalledMusicUpstreams()
+        activeLyrics.hydrateInBackground(
+            track: track,
+            sourceID: sid,
+            downloads: downloads,
+            installedMusicUpstreams: installedMusic,
+            onArtworkLoaded: { [weak self] img, _, _ in
+                guard let self, self.activeAudioItem?.id == trackID else { return }
+                self.activeAudioArtwork = img
+                self.publishBackgroundNowPlaying()
+            },
+            onLyricsLoaded: { [weak self] in
+                guard let self, self.activeAudioItem?.id == trackID else { return }
+                self.syncMusicPiPSnapshot()
+            }
+        )
+        syncMusicPiPSnapshot()
+
         backgroundAdvanceTask = Task {
             let offlineURL = downloads.localMediaURL(sourceID: sid, itemID: trackID)
             let cachedLocal: URL?
@@ -1233,8 +1511,39 @@ final class AppModel {
             }
             guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
             var playable = track
+            let musicSchemeRaw: String? = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL)
+                ? track.streamURL
+                : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
+            } else if let musicSchemeRaw {
+                let preferredQ = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
+                guard let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
+                    trackURL: musicSchemeRaw,
+                    preferredQuality: preferredQ,
+                    installedUpstreams: installedMusic,
+                    forceRefresh: false
+                ), let resolvedURL = MediaLocator.url(for: resolvedMusic.streamURL) else {
+                    guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                    showHUD("Không lấy được luồng phát nhạc từ plugin")
+                    return
+                }
+                guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                if !resolvedMusic.headers.isEmpty {
+                    let allowHTTP = resolvedURL.scheme?.lowercased() == "http"
+                    if let h = resolvedURL.host {
+                        CloudHTTPAuthRegistry.shared.register(host: h, headers: resolvedMusic.headers, allowHTTP: allowHTTP, sourceID: sid.rawValue)
+                    }
+                    CloudHTTPAuthRegistry.shared.register(urlPrefix: resolvedMusic.streamURL, headers: resolvedMusic.headers, sourceID: sid.rawValue)
+                }
+                playable.streamURL = resolvedMusic.streamURL
+                activeLyrics.updateStreamMetadata(
+                    trackID: trackID,
+                    quality: resolvedMusic.actualQuality,
+                    provider: resolvedMusic.providerName,
+                    isPreview: resolvedMusic.isPreview
+                )
             } else if let linkedDeferred = downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
                 playable.streamURL = linkedDeferred.absoluteString
             }
@@ -1266,7 +1575,7 @@ final class AppModel {
                     // Never trigger a duplicate whole-file Drive download solely for Automix while streaming!
                     return self.audioEngine.requiresLocalEngineFallback || (automixOn && !isGoogleDriveTrack)
                 }
-                if needsLocalFile || !isCloudTrack {
+                if needsLocalFile || (!isCloudTrack && musicSchemeRaw == nil) {
                     let saved = await AudioStreamCache.shared.cacheInBackground(item: track, sourceIDKey: sid.rawValue)
                     guard !Task.isCancelled else { return }
                     if let saved {
@@ -1281,23 +1590,27 @@ final class AppModel {
                     }
                 }
                 guard !Task.isCancelled else { return }
-                if let following, following.id != track.id {
+                if let following, following.id != track.id, !MeineMusicUpstreamEngine.isTrackScheme(following.streamURL) {
                     await AudioStreamCache.shared.prefetchNext(item: following, sourceIDKey: sid.rawValue)
                 }
             }
         }
     }
 
-    private func publishBackgroundNowPlaying() {
+    func publishBackgroundNowPlaying() {
         guard let track = activeAudioItem else { return }
-        let info: [String: Any] = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist ?? track.subtitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.effectiveAudioSeconds,
             MPMediaItemPropertyPlaybackDuration: audioEngine.duration,
             MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? Double(audioEngine.effectiveVarispeedRate) : 0.0
         ]
+        if let art = activeAudioArtwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        syncMusicPiPSnapshot()
     }
 
     init() {
@@ -1315,6 +1628,37 @@ final class AppModel {
             guard let self else { return nil }
             return await self.refreshExpiredCloudItem(sourceIDKey: sourceIDKey, itemID: itemID, titleHint: titleHint)
         }
+        musicPiP.configureCallbacks(
+            onSetPlaying: { [weak self] shouldPlay in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if shouldPlay {
+                        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                        self.audioEngine.resume()
+                    } else {
+                        self.audioEngine.pause()
+                    }
+                    self.publishBackgroundNowPlaying()
+                }
+            },
+            onSkipInterval: { [weak self] delta in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let dur = max(self.audioEngine.duration, 0)
+                    let target = min(max(0, self.audioEngine.effectiveAudioSeconds + delta), dur > 0 ? dur : .greatestFiniteMagnitude)
+                    self.audioEngine.seek(to: target)
+                    self.publishBackgroundNowPlaying()
+                }
+            },
+            onRestoreUI: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if !self.isAudioPlayerVisible && !self.presentMiniPlayer && self.activeAudioItem != nil {
+                        self.presentMiniPlayer = true
+                    }
+                }
+            }
+        )
         downloads.activeLinkedProfileProvider = { [weak self] in
             self?.activeLinkedStorageProfile
         }
@@ -1330,6 +1674,7 @@ final class AppModel {
         // Load persisted library Phase 1 (<15ms) before Frame 1 renders so the user never sees a SampleCatalog flash.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             loadPersisted()
+            installGlobalMusicRemoteCommands()
             Task {
                 await AIGatewayClient.shared.setAuthRefreshHandler { [weak self] in
                     guard let self else { return nil }
@@ -6065,6 +6410,8 @@ final class AppModel {
             if let gf = blob.glassFrost { theme.glassFrost = gf }
             theme.glassTintHex = blob.glassTintHex
             if let studio = blob.uiStudio { theme.uiStudio = studio }
+            if let savedWidgets = blob.musicWidgets { musicWidgets = savedWidgets }
+            activeMusicPiPWidgetID = blob.activeMusicPiPWidgetID
             if let markers = blob.seriesSkipMarkers { seriesSkipMarkers = markers }
             if let cam = blob.cinemaAudioMode { cinemaAudioMode = cam }
             if let cvb = blob.cinemaVolumeBoost { cinemaVolumeBoost = min(max(cvb, 1.0), 2.0) }
@@ -6628,7 +6975,9 @@ final class AppModel {
             offlineTTSVoiceID: offlineTTSVoiceID,
             activeUpstreamIDsBySource: activeUpstreamIDsBySource,
             savedMihonRepos: savedMihonRepos,
-            uiStudio: theme.uiStudio
+            uiStudio: theme.uiStudio,
+            musicWidgets: musicWidgets,
+            activeMusicPiPWidgetID: activeMusicPiPWidgetID
         )
 
         let dir = supportDir()
@@ -7021,6 +7370,8 @@ struct LibraryBlob: Codable, Sendable {
     var activeUpstreamIDsBySource: [String: [String]]?
     var savedMihonRepos: [SavedMihonRepo]?
     var uiStudio: UIStudioConfig?
+    var musicWidgets: [MusicWidgetConfig]?
+    var activeMusicPiPWidgetID: String?
 }
 
 struct SavedMihonRepo: Codable, Identifiable, Hashable, Sendable {
@@ -7039,18 +7390,67 @@ struct SavedMihonRepo: Codable, Identifiable, Hashable, Sendable {
     )
 }
 
+enum AudioSessionOwner: String, Sendable {
+    case cinema
+    case shorts
+    case music
+    case novel
+    case system
+}
+
 @MainActor
 final class AudioSessionCoordinator: AudioSessionCoordinating {
     static let shared = AudioSessionCoordinator()
     private(set) var policy: AudioSessionPolicy = .music
+    private(set) var activeOwner: AudioSessionOwner = .system
+    private var lastAppliedSignature: String = ""
 
-    func request(_ policy: AudioSessionPolicy) async {
+    func applySynchronously(_ policy: AudioSessionPolicy, owner: AudioSessionOwner = .system) {
         self.policy = policy
+        self.activeOwner = owner
+        let token = Self.token(policy)
+        let session = AVAudioSession.sharedInstance()
+        let alreadyMatchesLive: Bool = {
+            guard lastAppliedSignature == token, session.category == .playback else { return false }
+            switch policy {
+            case .music:
+                return session.mode == .default
+                    && session.routeSharingPolicy == .longFormAudio
+                    && session.categoryOptions == []
+            case .videoExclusive:
+                return session.mode == .moviePlayback && session.categoryOptions == []
+            case .ttsSolo:
+                return session.mode == .spokenAudio && session.categoryOptions == []
+            case .ttsDuckedMusic:
+                return session.mode == .default
+                    && session.categoryOptions.contains(.duckOthers)
+                    && session.categoryOptions.contains(.mixWithOthers)
+            }
+        }()
+        if !alreadyMatchesLive {
+            switch policy {
+            case .music:
+                try? session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            case .videoExclusive:
+                // Never pass `.allowAirPlay` on `.playback` (throws OSStatus -50 & silently breaks iOS PiP!)
+                try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+            case .ttsSolo:
+                try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+            case .ttsDuckedMusic:
+                try? session.setCategory(.playback, mode: .default, options: [.duckOthers, .mixWithOthers])
+            }
+            lastAppliedSignature = token
+        }
+        try? session.setActive(true)
         NotificationCenter.default.post(
             name: Notification.Name("meine.audio.policy"),
             object: nil,
-            userInfo: ["policy": Self.token(policy)]
+            userInfo: ["policy": token, "owner": owner.rawValue]
         )
+    }
+
+    func request(_ policy: AudioSessionPolicy) async {
+        applySynchronously(policy, owner: .system)
     }
 
     static func token(_ policy: AudioSessionPolicy) -> String {
