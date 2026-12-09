@@ -192,150 +192,36 @@ struct AudioPlayerView: View {
     }
 
     var body: some View {
+        playerObserversAttachedStage
+            .overlay(alignment: .top) {
+                playbackErrorBannerOverlay
+            }
+            .onDisappear {
+                handlePlayerDisappear()
+            }
+            .sheet(item: $activeModal, onDismiss: flushPendingModal) { modal in
+                modalSheetContent(for: modal)
+            }
+            .sheet(item: $glossSheetText) { gloss in
+                glossExplanationSheet(gloss)
+            }
+    }
+
+    private var playerGeometryStage: some View {
         let hideSystemChrome = currentIsLandscape || (lyricsFull && isImmersiveFullScreen)
-        GeometryReader { geo in
+        return GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             let safe = MeineSafeArea.resolved(geo.safeAreaInsets, size: geo.size)
             let contentWidth = max(geo.size.width - 44, 240)
             let stageHeight = max(geo.size.height - safe.top - safe.bottom - 252, 260)
 
-            ZStack {
-                if isLandscape {
-                    // TRUE IMMERSIVE EDGE-TO-EDGE LANDSCAPE FULLSCREEN STAGE
-                    landscapeStageContainer(size: geo.size, safeInsets: safe)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .transition(.opacity)
-                } else if lyricsFull && isImmersiveFullScreen {
-                    // MODE 2: Immersive Edge-to-Edge Full-Screen Lyrics — PRESERVES EXACT CHOSEN LYRIC EFFECT!
-                    let fsStyle = activeLyricEffect
-                    ZStack(alignment: .bottom) {
-                        if fsStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                            AudioLiveObserverLeaf {
-                                centerSpotlightLyricsStage(fullScreen: true)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { closeFullLyrics() }
-                            }
-                        } else {
-                            AudioLiveObserverLeaf {
-                                dynamicLyricsList(
-                                    centered: fsStyle.isCenteredStyle,
-                                    fullScreenFlow: true,
-                                    viewportHeight: max(geo.size.height - 16, 360),
-                                    displayStyle: fsStyle
-                                )
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        }
-
-                        if showFullScreenExitHint {
-                            Text("\(fsStyle.title) · Chạm màn hình để về trình phát nhạc")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(stageInk.opacity(0.88))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
-                                .padding(.bottom, max(safe.bottom, 18))
-                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.top, max(safe.top, 12))
-                    .padding(.bottom, max(safe.bottom, 8))
-                    .accessibilityAction(named: "Về trình phát nhạc") {
-                        closeFullLyrics()
-                    }
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
-                } else {
-                    VStack(spacing: 0) {
-                        if lyricsFull {
-                            // Interactive Kinetic Lyrics View (10 animated lyric effects + 1-tap Full-Screen preserving exact effect)
-                            let effectStyle = activeLyricEffect
-                            lyricsPinnedHeaderBar
-                                .padding(.bottom, 4)
-
-                            lyricStyleStrip
-                                .padding(.bottom, 6)
-
-                            if let lyricTranslationError {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(app.theme.warningColor)
-                                    Text(lyricTranslationError)
-                                        .font(.caption)
-                                        .foregroundStyle(stageInk)
-                                        .lineLimit(2)
-                                    Spacer()
-                                    Button {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            self.lyricTranslationError = nil
-                                        }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundStyle(stageSecondaryInk)
-                                            .frame(width: 44, height: 44)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Đóng thông báo lỗi dịch")
-                                }
-                                .padding(.leading, 12)
-                                .padding(.trailing, 2)
-                                .padding(.vertical, 2)
-                                .meinePlayerGlass(
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous),
-                                    cornerRadius: 14,
-                                    tone: .hud,
-                                    tint: isLightStageBackdrop ? .white : nil
-                                )
-                                .padding(.bottom, 6)
-                                .task(id: lyricTranslationError) {
-                                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                                    guard !Task.isCancelled else { return }
-                                    withAnimation(.easeOut(duration: 0.22)) {
-                                        self.lyricTranslationError = nil
-                                    }
-                                }
-                            }
-
-                            if effectStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                                AudioLiveObserverLeaf {
-                                    centerSpotlightLyricsStage(fullScreen: false)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            } else {
-                                AudioLiveObserverLeaf {
-                                    dynamicLyricsList(
-                                        centered: effectStyle.isCenteredStyle,
-                                        fullScreenFlow: false,
-                                        displayStyle: effectStyle
-                                    )
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-
-                            lyricsPinnedBottomBar
-                                .padding(.top, 8)
-                        } else {
-                            topChrome
-
-                            stageView(availableWidth: contentWidth, availableHeight: stageHeight)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                            VStack(spacing: 10) {
-                                timeline
-                                transport
-                                bottomChrome
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.top, max(safe.top, 12) + 6)
-                    .padding(.bottom, max(safe.bottom, 10))
-                    .transition(.opacity)
-                }
-            }
+            playerStageContent(
+                size: geo.size,
+                safe: safe,
+                isLandscape: isLandscape,
+                contentWidth: contentWidth,
+                stageHeight: stageHeight
+            )
             .frame(width: geo.size.width, height: geo.size.height)
             .background {
                 backdropView(size: geo.size)
@@ -365,408 +251,603 @@ struct AudioPlayerView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
-        .onAppear {
-            app.isAudioPlayerVisible = true
-            boot()
-        }
-        .task { await playbackPollLoop() }
-        .task(id: "\(backdropBlurCacheKey)|\(scenePhase == .active ? 1 : 0)") {
-            let key = backdropBlurCacheKey
-            let radius = effectiveBackdropBlurRadius
-            guard radius >= 0.5, let sourceImage = displayedBackdropImage else {
-                preblurredBackdrop = nil
-                preblurredBackdropKey = ""
-                return
-            }
-            if let hit = AudioBlurredBackdropCache.shared.cached(for: key) {
-                preblurredBackdrop = hit
-                preblurredBackdropKey = key
-                return
-            }
-            // Never submit GPU Metal CIContext blur work while backgrounded (prevents iOS PiP background GPU crash!)
-            guard scenePhase == .active else { return }
-            let blurred = await Task.detached(priority: .userInitiated) {
-                AudioBlurredBackdropCache.shared.blur(sourceImage, radius: radius, key: key)
-            }.value
-            guard !Task.isCancelled, backdropBlurCacheKey == key else { return }
-            preblurredBackdrop = blurred
-            preblurredBackdropKey = key
-        }
-        .onChange(of: parsedLines) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: lyricSyncMode) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: aiTranslatedLines) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: showAITranslation) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: lyricTimeOffset) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: resolvedMusicQuality) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: backdropLuminance) { _, _ in syncActiveLyricsToApp() }
-        .onChange(of: app.activeAudioItem?.id) { _, newID in
-            guard let newID, newID != current.id else { return }
-            if let idx = queueEntries.firstIndex(where: { $0.item.id == newID }) {
-                queueIndex = idx
-                loadArtworkAndColors(for: current)
-                loadLyricsAndMetadata(for: current)
-                updateNowPlaying()
+    }
+
+    @ViewBuilder
+    private func playerStageContent(
+        size: CGSize,
+        safe: EdgeInsets,
+        isLandscape: Bool,
+        contentWidth: CGFloat,
+        stageHeight: CGFloat
+    ) -> some View {
+        ZStack {
+            if isLandscape {
+                // TRUE IMMERSIVE EDGE-TO-EDGE LANDSCAPE FULLSCREEN STAGE
+                landscapeStageContainer(size: size, safeInsets: safe)
+                    .frame(width: size.width, height: size.height)
+                    .transition(.opacity)
+            } else if lyricsFull && isImmersiveFullScreen {
+                immersiveFullScreenLyricsStage(size: size, safe: safe)
+            } else {
+                portraitPlayerStage(safe: safe, contentWidth: contentWidth, stageHeight: stageHeight)
             }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background || phase == .inactive { persist() }
-        }
-        .onChange(of: engine.playing) { _, nowPlaying in
-            if !nowPlaying { vinylClock.pause() }
-            app.syncMusicPiPSnapshot()
-        }
-        .onChange(of: customCoverItem) { _, picked in
-            guard let picked else { return }
-            customCoverItem = nil
-            let trackID = current.id
-            let fallbackSeed = current.title
-            Task {
-                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
-                let processed = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
-                    guard let res = Self.downsampleImageData(data, maxPixelSize: 1024, quality: 0.88) else {
-                        return nil
-                    }
-                    PlayerCustomArtStore.saveCoverData(res.jpegData, for: trackID)
-                    let pal = ArtworkColorExtractor.palette(from: res.image, fallbackSeed: fallbackSeed)
-                    let lum = ArtworkColorExtractor.averageLuminance(of: res.image)
-                    return (res.image, pal, lum)
-                }.value
-                guard let (img, pal, lum) = processed, current.id == trackID else { return }
-                customCoverImage = img
-                app.activeAudioArtwork = img
-                if customBackdropImage == nil {
-                    meshColors = pal
-                    backdropLuminance = lum
+    }
+
+    @ViewBuilder
+    private func immersiveFullScreenLyricsStage(size: CGSize, safe: EdgeInsets) -> some View {
+        // MODE 2: Immersive Edge-to-Edge Full-Screen Lyrics — PRESERVES EXACT CHOSEN LYRIC EFFECT!
+        let fsStyle = activeLyricEffect
+        ZStack(alignment: .bottom) {
+            if fsStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
+                AudioLiveObserverLeaf {
+                    centerSpotlightLyricsStage(fullScreen: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeFullLyrics() }
                 }
-                updateNowPlaying()
-                app.showHUD("Đã đổi ảnh bìa bài hát")
+            } else {
+                AudioLiveObserverLeaf {
+                    dynamicLyricsList(
+                        centered: fsStyle.isCenteredStyle,
+                        fullScreenFlow: true,
+                        viewportHeight: max(size.height - 16, 360),
+                        displayStyle: fsStyle
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+
+            if showFullScreenExitHint {
+                Text("\(fsStyle.title) · Chạm màn hình để về trình phát nhạc")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(stageInk.opacity(0.88))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+                    .padding(.bottom, max(safe.bottom, 18))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+                    .allowsHitTesting(false)
             }
         }
-        .onChange(of: customBackdropItem) { _, picked in
-            guard let picked else { return }
-            customBackdropItem = nil
-            let trackID = current.id
-            let applyGlobal = customBackdropGlobal
-            let fallbackSeed = current.title
-            Task {
-                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
-                let processed = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
-                    guard let res = Self.downsampleImageData(data, maxPixelSize: 1600, quality: 0.88) else {
-                        return nil
+        .padding(.horizontal, 24)
+        .padding(.top, max(safe.top, 12))
+        .padding(.bottom, max(safe.bottom, 8))
+        .accessibilityAction(named: "Về trình phát nhạc") {
+            closeFullLyrics()
+        }
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
+    }
+
+    @ViewBuilder
+    private func portraitPlayerStage(safe: EdgeInsets, contentWidth: CGFloat, stageHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if lyricsFull {
+                portraitLyricsPane
+            } else {
+                topChrome
+
+                stageView(availableWidth: contentWidth, availableHeight: stageHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 10) {
+                    timeline
+                    transport
+                    bottomChrome
+                }
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, max(safe.top, 12) + 6)
+        .padding(.bottom, max(safe.bottom, 10))
+        .transition(.opacity)
+    }
+
+    @ViewBuilder
+    private var portraitLyricsPane: some View {
+        // Interactive Kinetic Lyrics View (10 animated lyric effects + 1-tap Full-Screen preserving exact effect)
+        let effectStyle = activeLyricEffect
+        lyricsPinnedHeaderBar
+            .padding(.bottom, 4)
+
+        lyricStyleStrip
+            .padding(.bottom, 6)
+
+        if let lyricTranslationError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(app.theme.warningColor)
+                Text(lyricTranslationError)
+                    .font(.caption)
+                    .foregroundStyle(stageInk)
+                    .lineLimit(2)
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        self.lyricTranslationError = nil
                     }
-                    if applyGlobal {
-                        PlayerCustomArtStore.saveBackdropData(res.jpegData)
-                    } else {
-                        PlayerCustomArtStore.saveTrackBackdropData(res.jpegData, for: trackID)
-                    }
-                    let pal = ArtworkColorExtractor.palette(from: res.image, fallbackSeed: fallbackSeed)
-                    let lum = ArtworkColorExtractor.averageLuminance(of: res.image)
-                    return (res.image, pal, lum)
-                }.value
-                guard let (img, pal, lum) = processed, current.id == trackID else { return }
-                customBackdropImage = img
-                backdropMode = .blurredArtwork
-                app.audioBackdropMode = .blurredArtwork
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(stageSecondaryInk)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng thông báo lỗi dịch")
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 2)
+            .padding(.vertical, 2)
+            .meinePlayerGlass(
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                cornerRadius: 14,
+                tone: .hud,
+                tint: isLightStageBackdrop ? .white : nil
+            )
+            .padding(.bottom, 6)
+            .task(id: lyricTranslationError) {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    self.lyricTranslationError = nil
+                }
+            }
+        }
+
+        if effectStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
+            AudioLiveObserverLeaf {
+                centerSpotlightLyricsStage(fullScreen: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            AudioLiveObserverLeaf {
+                dynamicLyricsList(
+                    centered: effectStyle.isCenteredStyle,
+                    fullScreenFlow: false,
+                    displayStyle: effectStyle
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+
+        lyricsPinnedBottomBar
+            .padding(.top, 8)
+    }
+
+    private var playerLifecycleCoreStage: some View {
+        playerGeometryStage
+            .onAppear {
+                app.isAudioPlayerVisible = true
+                boot()
+            }
+            .task { await playbackPollLoop() }
+            .task(id: "\(backdropBlurCacheKey)|\(scenePhase == .active ? 1 : 0)") {
+                await refreshPreblurredBackdropIfActive()
+            }
+            .onChange(of: parsedLines) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: lyricSyncMode) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: aiTranslatedLines) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: showAITranslation) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: lyricTimeOffset) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: resolvedMusicQuality) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: backdropLuminance) { _, _ in syncActiveLyricsToApp() }
+    }
+
+    private var playerObserversAttachedStage: some View {
+        playerLifecycleCoreStage
+            .onChange(of: app.activeAudioItem?.id) { _, newID in
+                guard let newID, newID != current.id else { return }
+                if let idx = queueEntries.firstIndex(where: { $0.item.id == newID }) {
+                    queueIndex = idx
+                    loadArtworkAndColors(for: current)
+                    loadLyricsAndMetadata(for: current)
+                    updateNowPlaying()
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background || phase == .inactive { persist() }
+            }
+            .onChange(of: engine.playing) { _, nowPlaying in
+                if !nowPlaying { vinylClock.pause() }
+                app.syncMusicPiPSnapshot()
+            }
+            .onChange(of: customCoverItem) { _, picked in
+                handlePickedCustomCover(picked)
+            }
+            .onChange(of: customBackdropItem) { _, picked in
+                handlePickedCustomBackdrop(picked)
+            }
+            .onChange(of: shareCustomPhotoItem) { _, picked in
+                handlePickedSharePhoto(picked)
+            }
+            .onChange(of: app.audioQueueRefreshVersion) { _, _ in
+                syncRefreshedQueueEntries()
+            }
+    }
+
+    private func refreshPreblurredBackdropIfActive() async {
+        let key = backdropBlurCacheKey
+        let radius = effectiveBackdropBlurRadius
+        guard radius >= 0.5, let sourceImage = displayedBackdropImage else {
+            preblurredBackdrop = nil
+            preblurredBackdropKey = ""
+            return
+        }
+        if let hit = AudioBlurredBackdropCache.shared.cached(for: key) {
+            preblurredBackdrop = hit
+            preblurredBackdropKey = key
+            return
+        }
+        // Never submit GPU Metal CIContext blur work while backgrounded (prevents iOS PiP background GPU crash!)
+        guard scenePhase == .active else { return }
+        let blurred = await Task.detached(priority: .userInitiated) {
+            AudioBlurredBackdropCache.shared.blur(sourceImage, radius: radius, key: key)
+        }.value
+        guard !Task.isCancelled, backdropBlurCacheKey == key else { return }
+        preblurredBackdrop = blurred
+        preblurredBackdropKey = key
+    }
+
+    private func handlePickedCustomCover(_ picked: PhotosPickerItem?) {
+        guard let picked else { return }
+        customCoverItem = nil
+        let trackID = current.id
+        let fallbackSeed = current.title
+        Task {
+            guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+            let processed = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
+                guard let res = Self.downsampleImageData(data, maxPixelSize: 1024, quality: 0.88) else {
+                    return nil
+                }
+                PlayerCustomArtStore.saveCoverData(res.jpegData, for: trackID)
+                let pal = ArtworkColorExtractor.palette(from: res.image, fallbackSeed: fallbackSeed)
+                let lum = ArtworkColorExtractor.averageLuminance(of: res.image)
+                return (res.image, pal, lum)
+            }.value
+            guard let (img, pal, lum) = processed, current.id == trackID else { return }
+            customCoverImage = img
+            app.activeAudioArtwork = img
+            if customBackdropImage == nil {
                 meshColors = pal
                 backdropLuminance = lum
-                app.persistSoon()
-                app.showHUD(applyGlobal ? "Đã đổi ảnh nền chung cho trình phát" : "Đã đổi ảnh nền riêng cho bài hát")
             }
+            updateNowPlaying()
+            app.showHUD("Đã đổi ảnh bìa bài hát")
         }
-        .onChange(of: shareCustomPhotoItem) { _, picked in
-            guard let picked else { return }
-            shareCustomPhotoItem = nil
-            Task {
-                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
-                let processed = await Task.detached(priority: .userInitiated) {
-                    Self.downsampleImageData(data, maxPixelSize: 1440, quality: 0.90)?.image
-                }.value
-                guard let img = processed else { return }
-                shareCustomPhoto = img
-                shareBackdropSource = .customPhoto
-            }
-        }
-        .onChange(of: app.audioQueueRefreshVersion) { _, _ in
-            guard !app.activeAudioQueueEntries.isEmpty else { return }
-            let byID = Dictionary(app.activeAudioQueueEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-            var updated = queueEntries
-            var changed = false
-            for i in updated.indices {
-                if let fresh = byID[updated[i].id], fresh.item.streamURL != updated[i].item.streamURL {
-                    updated[i] = fresh
-                    changed = true
+    }
+
+    private func handlePickedCustomBackdrop(_ picked: PhotosPickerItem?) {
+        guard let picked else { return }
+        customBackdropItem = nil
+        let trackID = current.id
+        let applyGlobal = customBackdropGlobal
+        let fallbackSeed = current.title
+        Task {
+            guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+            let processed = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
+                guard let res = Self.downsampleImageData(data, maxPixelSize: 1600, quality: 0.88) else {
+                    return nil
                 }
-            }
-            if changed {
-                queueEntries = updated
+                if applyGlobal {
+                    PlayerCustomArtStore.saveBackdropData(res.jpegData)
+                } else {
+                    PlayerCustomArtStore.saveTrackBackdropData(res.jpegData, for: trackID)
+                }
+                let pal = ArtworkColorExtractor.palette(from: res.image, fallbackSeed: fallbackSeed)
+                let lum = ArtworkColorExtractor.averageLuminance(of: res.image)
+                return (res.image, pal, lum)
+            }.value
+            guard let (img, pal, lum) = processed, current.id == trackID else { return }
+            customBackdropImage = img
+            backdropMode = .blurredArtwork
+            app.audioBackdropMode = .blurredArtwork
+            meshColors = pal
+            backdropLuminance = lum
+            app.persistSoon()
+            app.showHUD(applyGlobal ? "Đã đổi ảnh nền chung cho trình phát" : "Đã đổi ảnh nền riêng cho bài hát")
+        }
+    }
+
+    private func handlePickedSharePhoto(_ picked: PhotosPickerItem?) {
+        guard let picked else { return }
+        shareCustomPhotoItem = nil
+        Task {
+            guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+            let processed = await Task.detached(priority: .userInitiated) {
+                Self.downsampleImageData(data, maxPixelSize: 1440, quality: 0.90)?.image
+            }.value
+            guard let img = processed else { return }
+            shareCustomPhoto = img
+            shareBackdropSource = .customPhoto
+        }
+    }
+
+    private func syncRefreshedQueueEntries() {
+        guard !app.activeAudioQueueEntries.isEmpty else { return }
+        let byID = Dictionary(app.activeAudioQueueEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var updated = queueEntries
+        var changed = false
+        for i in updated.indices {
+            if let fresh = byID[updated[i].id], fresh.item.streamURL != updated[i].item.streamURL {
+                updated[i] = fresh
+                changed = true
             }
         }
-        .overlay(alignment: .top) {
-            if let errMsg = engine.lastPlaybackErrorMessage,
-               GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(errMsg),
-               let rawStream = current.streamURL,
-               let streamURL = MediaLocator.url(for: rawStream),
-               let fileID = DrivePublicResolver.extractFileID(from: streamURL) {
-                let _ = fileID
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.yellow)
-                            .font(.subheadline)
-                        Text(errMsg)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(3)
-                        Spacer(minLength: 4)
-                        Button {
-                            engine.lastPlaybackErrorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white.opacity(0.75))
-                                .frame(width: 26, height: 26)
-                        }
-                        .buttonStyle(.plain)
+        if changed {
+            queueEntries = updated
+        }
+    }
+
+    private func handlePlayerDisappear() {
+        playTask?.cancel()
+        artworkTask?.cancel()
+        metadataTask?.cancel()
+        lyricOptionLoadTask?.cancel()
+        prefetchTask?.cancel()
+        dspCacheTask?.cancel()
+        dspCacheTask = nil
+        automixPrepTask?.cancel()
+        lyricTranslationTask?.cancel()
+        fullScreenHintTask?.cancel()
+        landscapeAutoHideTask?.cancel()
+        landscapeAutoHideTask = nil
+        if isLandscapeLocked {
+            isLandscapeLocked = false
+            requestPlayerOrientation(.all)
+        }
+        translatingLyrics = false
+        engine.preparingLocalDSP = false
+        app.isAudioPlayerVisible = false
+        persist()
+    }
+
+    @ViewBuilder
+    private var playbackErrorBannerOverlay: some View {
+        if let errMsg = engine.lastPlaybackErrorMessage,
+           GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(errMsg),
+           let rawStream = current.streamURL,
+           let streamURL = MediaLocator.url(for: rawStream),
+           DrivePublicResolver.extractFileID(from: streamURL) != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.yellow)
+                        .font(.subheadline)
+                    Text(errMsg)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(3)
+                    Spacer(minLength: 4)
+                    Button {
+                        engine.lastPlaybackErrorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 26, height: 26)
                     }
-                    HStack(spacing: 8) {
-                        Button {
-                            HapticTap.light()
-                            activeModal = .googleDriveAuth
-                        } label: {
-                            Label(
-                                GoogleDriveAuthSession.shared.hasSignedInSession ? "Đổi tài khoản Google" : "Đăng nhập Google",
-                                systemImage: "person.crop.circle.badge.checkmark"
-                            )
+                    .buttonStyle(.plain)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        activeModal = .googleDriveAuth
+                    } label: {
+                        Label(
+                            GoogleDriveAuthSession.shared.hasSignedInSession ? "Đổi tài khoản Google" : "Đăng nhập Google",
+                            systemImage: "person.crop.circle.badge.checkmark"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.accentColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        HapticTap.light()
+                        engine.stop()
+                        activeModal = .googleDrivePreview
+                    } label: {
+                        Label("Mở Drive", systemImage: "play.rectangle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(Color.accentColor, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
+                            .background(.white.opacity(0.20), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
-                        Button {
-                            HapticTap.light()
-                            engine.stop()
-                            activeModal = .googleDrivePreview
-                        } label: {
-                            Label("Mở Drive", systemImage: "play.rectangle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(.white.opacity(0.20), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            HapticTap.light()
-                            engine.lastPlaybackErrorMessage = nil
-                            playCurrent(seek: max(0, engine.seconds))
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(.white.opacity(0.20), in: Circle())
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(12)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(0.78))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(.white.opacity(0.24), lineWidth: 1)
-                )
-                .padding(.horizontal, 14)
-                .padding(.top, 56)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            } else if let errMsg = engine.lastPlaybackErrorMessage, !errMsg.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .font(.subheadline)
-                        Text(errMsg)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(3)
-                        Spacer(minLength: 4)
-                        Button {
-                            engine.lastPlaybackErrorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Đóng thông báo lỗi")
-                    }
-                    HStack(spacing: 8) {
-                        Button {
-                            HapticTap.light()
-                            engine.lastPlaybackErrorMessage = nil
-                            playCurrent(seek: max(0, engine.seconds))
-                        } label: {
-                            Label("Thử phát lại", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 44)
-                                .background(app.theme.filledAccentColor, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(12)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(0.80))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(.white.opacity(0.24), lineWidth: 1)
-                )
-                .padding(.horizontal, 14)
-                .padding(.top, 56)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .onDisappear {
-            playTask?.cancel()
-            artworkTask?.cancel()
-            metadataTask?.cancel()
-            lyricOptionLoadTask?.cancel()
-            prefetchTask?.cancel()
-            dspCacheTask?.cancel()
-            dspCacheTask = nil
-            automixPrepTask?.cancel()
-            lyricTranslationTask?.cancel()
-            fullScreenHintTask?.cancel()
-            landscapeAutoHideTask?.cancel()
-            landscapeAutoHideTask = nil
-            if isLandscapeLocked {
-                isLandscapeLocked = false
-                requestPlayerOrientation(.all)
-            }
-            translatingLyrics = false
-            engine.preparingLocalDSP = false
-            app.isAudioPlayerVisible = false
-            persist()
-        }
-        .sheet(item: $activeModal, onDismiss: flushPendingModal) { modal in
-            switch modal {
-            case .audioMode:
-                DrawerChrome { audioModeDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-            case .eq:
-                DrawerChrome { eqDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-            case .style:
-                DrawerChrome { styleDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            case .lyricsSettings:
-                DrawerChrome { lyricsSettingsDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            case .lyricColor:
-                DrawerChrome { lyricEffectColorDrawer }
-                    .presentationDetents([.height(270), .medium])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            case .sleep:
-                DrawerChrome { sleepDrawer }
-                    .presentationDetents([.medium])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-            case .share:
-                shareCardSheet
-            case .mixStudio:
-                AudioMixStudioSheet(
-                    currentTrack: current,
-                    engine: engine,
-                    spatialMode: $spatialMode,
-                    speedPreset: $speedPreset,
-                    vibeMode: $vibeMode,
-                    ambientLayer: $ambientLayer,
-                    ambientLevel: $ambientLevel,
-                    bassBoost: $bassBoost,
-                    bands: bands
-                ) {
-                    applyAllDSPAndUpgradeIfNeeded()
-                }
-            case .lyricImport:
-                MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
-                    importUserLyricFiles(urls)
-                }
-            case .addToPlaylist:
-                AddToPlaylistSheet(sourceID: currentSourceID, item: current)
-            case .googleDriveAuth:
-                GoogleDriveSignInSheet {
-                    Task { @MainActor in
+                    Button {
+                        HapticTap.light()
                         engine.lastPlaybackErrorMessage = nil
-                        await DrivePublicResolver.invalidateAllCachedDirectURLs()
-                        if let raw = current.streamURL, let u = MediaLocator.url(for: raw) {
-                            CloudMediaChunkBuffer.shared.invalidate(for: u)
-                            LocalMediaHeaderProxy.shared.evictDriveCaches(for: u)
-                        }
                         playCurrent(seek: max(0, engine.seconds))
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.20), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                }
-            case .googleDrivePreview:
-                let rawStr = current.streamURL ?? ""
-                let fid = MediaLocator.url(for: rawStr).flatMap { DrivePublicResolver.extractFileID(from: $0) } ?? ""
-                let rk = DrivePublicResolver.resourceKey(from: rawStr)
-                GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
-            case .widgetStudio:
-                MusicWidgetStudioSheet(editingWidget: app.activePiPMusicWidget())
-            }
-        }
-        .sheet(item: $glossSheetText) { gloss in
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(gloss.line)
-                            .font(.headline)
-                            .foregroundStyle(app.theme.inkColor)
-                        Divider()
-                        Text(gloss.explanation)
-                            .font(.body)
-                            .foregroundStyle(app.theme.inkColor.opacity(0.92))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(18)
-                }
-                .navigationTitle("Giải thích & Dịch nghĩa")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Đóng") { glossSheetText = nil }
-                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
-            .meineSheetPresentation()
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.black.opacity(0.78))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(.white.opacity(0.24), lineWidth: 1)
+            )
+            .padding(.horizontal, 14)
+            .padding(.top, 56)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        } else if let errMsg = engine.lastPlaybackErrorMessage, !errMsg.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.subheadline)
+                    Text(errMsg)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(3)
+                    Spacer(minLength: 4)
+                    Button {
+                        engine.lastPlaybackErrorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đóng thông báo lỗi")
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        engine.lastPlaybackErrorMessage = nil
+                        playCurrent(seek: max(0, engine.seconds))
+                    } label: {
+                        Label("Thử phát lại", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(app.theme.filledAccentColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.black.opacity(0.80))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(.white.opacity(0.24), lineWidth: 1)
+            )
+            .padding(.horizontal, 14)
+            .padding(.top, 56)
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
+    }
+
+    @ViewBuilder
+    private func modalSheetContent(for modal: AudioPlayerModal) -> some View {
+        switch modal {
+        case .audioMode:
+            DrawerChrome { audioModeDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+        case .eq:
+            DrawerChrome { eqDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+        case .style:
+            DrawerChrome { styleDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        case .lyricsSettings:
+            DrawerChrome { lyricsSettingsDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        case .lyricColor:
+            DrawerChrome { lyricEffectColorDrawer }
+                .presentationDetents([.height(270), .medium])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        case .sleep:
+            DrawerChrome { sleepDrawer }
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+        case .share:
+            shareCardSheet
+        case .mixStudio:
+            AudioMixStudioSheet(
+                currentTrack: current,
+                engine: engine,
+                spatialMode: $spatialMode,
+                speedPreset: $speedPreset,
+                vibeMode: $vibeMode,
+                ambientLayer: $ambientLayer,
+                ambientLevel: $ambientLevel,
+                bassBoost: $bassBoost,
+                bands: bands
+            ) {
+                applyAllDSPAndUpgradeIfNeeded()
+            }
+        case .lyricImport:
+            MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
+                importUserLyricFiles(urls)
+            }
+        case .addToPlaylist:
+            AddToPlaylistSheet(sourceID: currentSourceID, item: current)
+        case .googleDriveAuth:
+            GoogleDriveSignInSheet {
+                Task { @MainActor in
+                    engine.lastPlaybackErrorMessage = nil
+                    await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                    if let raw = current.streamURL, let u = MediaLocator.url(for: raw) {
+                        CloudMediaChunkBuffer.shared.invalidate(for: u)
+                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: u)
+                    }
+                    playCurrent(seek: max(0, engine.seconds))
+                }
+            }
+        case .googleDrivePreview:
+            let rawStr = current.streamURL ?? ""
+            let fid = MediaLocator.url(for: rawStr).flatMap { DrivePublicResolver.extractFileID(from: $0) } ?? ""
+            let rk = DrivePublicResolver.resourceKey(from: rawStr)
+            GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
+        case .widgetStudio:
+            MusicWidgetStudioSheet(editingWidget: app.activePiPMusicWidget())
+        }
+    }
+
+    private func glossExplanationSheet(_ gloss: LyricGlossSheetItem) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(gloss.line)
+                        .font(.headline)
+                        .foregroundStyle(app.theme.inkColor)
+                    Divider()
+                    Text(gloss.explanation)
+                        .font(.body)
+                        .foregroundStyle(app.theme.inkColor.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(18)
+            }
+            .navigationTitle("Giải thích & Dịch nghĩa")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { glossSheetText = nil }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        .meineSheetPresentation()
     }
 
     private func flushPendingModal() {
@@ -2473,280 +2554,321 @@ struct AudioPlayerView: View {
 
             MeineGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    Button {
-                        HapticTap.light()
-                        persist()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(stageInk)
-                            .frame(width: 40, height: 40)
-                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Thu gọn trình phát")
-
-                    if AVPictureInPictureController.isPictureInPictureSupported() {
-                        Button {
-                            HapticTap.light()
-                            syncActiveLyricsToApp()
-                            app.toggleMusicPiP(widget: nil)
-                        } label: {
-                            Image(systemName: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(app.musicPiP.isPiPActive ? Color(hex: app.theme.darkFilledAccentHex) : stageInk)
-                                .frame(width: 40, height: 40)
-                                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc & lời")
-                    }
-
+                    topChromeLeadingButtons
                     Spacer(minLength: 4)
-
-                    Button {
-                        toggleLandscapeRotation(toLandscape: true)
-                    } label: {
-                        Image(systemName: "rectangle.landscape.rotate")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(stageInk)
-                            .frame(width: 40, height: 40)
-                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Xoay ngang toàn màn hình")
-
-                    Menu {
-                        Section("Âm thanh") {
-                            Button {
-                                activeModal = .audioMode
-                            } label: {
-                                Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
-                            }
-                            Button {
-                                toggleAutomix()
-                            } label: {
-                                Label(
-                                    app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix",
-                                    systemImage: "infinity"
-                                )
-                            }
-                            Button {
-                                activeModal = .eq
-                            } label: {
-                                Label("Equalizer 10 dải", systemImage: "slider.vertical.3")
-                            }
-                            Button {
-                                activeModal = .mixStudio
-                            } label: {
-                                Label("Cắt, ghép & tự Mix", systemImage: "scissors")
-                            }
-                        }
-                        Section("Hiển thị & Lời") {
-                            Button {
-                                syncActiveLyricsToApp()
-                                activeModal = .widgetStudio
-                            } label: {
-                                Label("Widget & PiP tùy chỉnh", systemImage: "square.grid.2x2")
-                            }
-                            Button {
-                                activeModal = .style
-                            } label: {
-                                Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
-                            }
-                            Menu {
-                                ForEach(LyricDisplayStyle.effectStyles) { style in
-                                    Button {
-                                        switchLyricStyle(to: style)
-                                    } label: {
-                                        Label(style.title, systemImage: style.symbol)
-                                    }
-                                }
-                                Divider()
-                                Button {
-                                    enterImmersiveFullScreenLyrics()
-                                } label: {
-                                    Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
-                                }
-                            } label: {
-                                Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
-                            }
-                            Button {
-                                sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
-                                activeModal = .share
-                            } label: {
-                                Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
-                            }
-                            Button {
-                                activeModal = .lyricImport
-                            } label: {
-                                Label("Nhập tệp lời", systemImage: "doc.badge.plus")
-                            }
-                        }
-                        Section("Chất lượng âm thanh") {
-                            ForEach(MeineMusicQuality.allCases) { q in
-                                Button {
-                                    HapticTap.selection()
-                                    if app.preferredMusicQuality != q {
-                                        app.preferredMusicQuality = q
-                                        let resumePos = max(0, pollClock.seconds)
-                                        if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
-                                            app.showHUD("Đang chuyển chất lượng \(q.badge)…")
-                                            playCurrent(seek: resumePos)
-                                        } else {
-                                            app.showHUD("Ưu tiên chất lượng: \(q.title)")
-                                        }
-                                    }
-                                } label: {
-                                    if app.preferredMusicQuality == q {
-                                        Label(q.title, systemImage: "checkmark")
-                                    } else {
-                                        Label(q.title, systemImage: "waveform")
-                                    }
-                                }
-                            }
-                        }
-                        Section("Lưu & Tải về") {
-                            let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
-                            Button {
-                                HapticTap.light()
-                                if isDownloaded {
-                                    app.showHUD("Đã có sẵn trên máy")
-                                } else {
-                                    app.downloads.download(sourceID: currentSourceID, item: current, source: app.source(byID: currentSourceID)) { msg in
-                                        app.showHUD(msg)
-                                    }
-                                }
-                            } label: {
-                                Label(
-                                    isDownloaded ? "Đã tải offline" : "Tải về nghe offline",
-                                    systemImage: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle"
-                                )
-                            }
-                            Button {
-                                activeModal = .addToPlaylist
-                            } label: {
-                                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
-                            }
-                            Button {
-                                app.toggleVault(sourceID: currentSourceID, item: current)
-                            } label: {
-                                Label(
-                                    app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
-                                    systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
-                                )
-                            }
-                            Button {
-                                activeModal = .sleep
-                            } label: {
-                                Label("Hẹn giờ tắt", systemImage: "moon.zzz")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(stageInk)
-                            .frame(width: 40, height: 40)
-                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Tuỳ chọn trình phát nhạc")
+                    topChromeTrailingButtons
                 }
                 .overlay(alignment: .center) {
-                    HStack(spacing: 6) {
-                        Menu {
-                            Section("Phong cách trình phát") {
-                                ForEach(AudioPlayerTemplate.allCases) { tpl in
-                                    Button {
-                                        HapticTap.selection()
-                                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                            playerTemplate = tpl
-                                        }
-                                        app.audioPlayerTemplate = tpl
-                                        app.persistSoon()
-                                    } label: {
-                                        if playerTemplate == tpl {
-                                            Label(tpl.title, systemImage: "checkmark")
-                                        } else {
-                                            Label(tpl.title, systemImage: tpl.symbol)
-                                        }
-                                    }
-                                }
-                            }
-                            Divider()
-                            Button {
-                                activeModal = .style
-                            } label: {
-                                Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: playerTemplate.symbol)
-                                    .font(.caption.weight(.semibold))
-                                Text(playerTemplate.shortName)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                    .opacity(0.72)
-                            }
-                            .foregroundStyle(stageInk)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(minHeight: 38)
-                            .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                        }
-                        .accessibilityLabel("Đổi mẫu trình phát nhạc")
-
-                        if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
-                            Menu {
-                                Section(resolvedMusicProvider.map { "Nguồn phát: \($0)" } ?? "Chất lượng nhạc") {
-                                    ForEach(MeineMusicQuality.allCases) { q in
-                                        Button {
-                                            HapticTap.selection()
-                                            if app.preferredMusicQuality != q {
-                                                app.preferredMusicQuality = q
-                                                let resumePos = max(0, pollClock.seconds)
-                                                app.showHUD("Đang chuyển chất lượng \(q.badge)…")
-                                                playCurrent(seek: resumePos)
-                                            }
-                                        } label: {
-                                            if app.preferredMusicQuality == q {
-                                                Label(q.title, systemImage: "checkmark")
-                                            } else {
-                                                Label(q.title, systemImage: "waveform")
-                                            }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                let badgeLabel: String = {
-                                    if resolvedMusicIsPreview { return "30s" }
-                                    return (resolvedMusicQuality ?? app.preferredMusicQuality).badge
-                                }()
-                                Text(badgeLabel)
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(resolvedMusicIsPreview ? Color.orange : stageInk)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 8)
-                                    .frame(minHeight: 38)
-                                    .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                            }
-                            .accessibilityLabel("Chọn chất lượng âm thanh")
-                        }
-                    }
+                    topChromeCenterPills
                 }
             }
         }
         .foregroundStyle(stageInk)
+    }
+
+    @ViewBuilder
+    private var topChromeLeadingButtons: some View {
+        let glassTint: Color? = isLightStageBackdrop ? .white : nil
+        Button {
+            HapticTap.light()
+            persist()
+            dismiss()
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(stageInk)
+                .frame(width: 40, height: 40)
+                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Thu gọn trình phát")
+
+        if AVPictureInPictureController.isPictureInPictureSupported() {
+            Button {
+                HapticTap.light()
+                syncActiveLyricsToApp()
+                app.toggleMusicPiP(widget: nil)
+            } label: {
+                Image(systemName: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.musicPiP.isPiPActive ? Color(hex: app.theme.darkFilledAccentHex) : stageInk)
+                    .frame(width: 40, height: 40)
+                    .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc & lời")
+        }
+    }
+
+    @ViewBuilder
+    private var topChromeTrailingButtons: some View {
+        let glassTint: Color? = isLightStageBackdrop ? .white : nil
+        Button {
+            toggleLandscapeRotation(toLandscape: true)
+        } label: {
+            Image(systemName: "rectangle.landscape.rotate")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(stageInk)
+                .frame(width: 40, height: 40)
+                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Xoay ngang toàn màn hình")
+
+        topChromeOptionsMenu
+    }
+
+    private var topChromeOptionsMenu: some View {
+        let glassTint: Color? = isLightStageBackdrop ? .white : nil
+        return Menu {
+            topChromeAudioMenuSection
+            topChromeDisplayMenuSection
+            topChromeQualityMenuSection
+            topChromeLibraryMenuSection
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(stageInk)
+                .frame(width: 40, height: 40)
+                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Tuỳ chọn trình phát nhạc")
+    }
+
+    private var topChromeAudioMenuSection: some View {
+        Section("Âm thanh") {
+            Button {
+                activeModal = .audioMode
+            } label: {
+                Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
+            }
+            Button {
+                toggleAutomix()
+            } label: {
+                Label(
+                    app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix",
+                    systemImage: "infinity"
+                )
+            }
+            Button {
+                activeModal = .eq
+            } label: {
+                Label("Equalizer 10 dải", systemImage: "slider.vertical.3")
+            }
+            Button {
+                activeModal = .mixStudio
+            } label: {
+                Label("Cắt, ghép & tự Mix", systemImage: "scissors")
+            }
+        }
+    }
+
+    private var topChromeDisplayMenuSection: some View {
+        Section("Hiển thị & Lời") {
+            Button {
+                syncActiveLyricsToApp()
+                activeModal = .widgetStudio
+            } label: {
+                Label("Widget & PiP tùy chỉnh", systemImage: "square.grid.2x2")
+            }
+            Button {
+                activeModal = .style
+            } label: {
+                Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
+            }
+            Menu {
+                ForEach(LyricDisplayStyle.effectStyles) { style in
+                    Button {
+                        switchLyricStyle(to: style)
+                    } label: {
+                        Label(style.title, systemImage: style.symbol)
+                    }
+                }
+                Divider()
+                Button {
+                    enterImmersiveFullScreenLyrics()
+                } label: {
+                    Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            } label: {
+                Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
+            }
+            Button {
+                sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
+                activeModal = .share
+            } label: {
+                Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
+            }
+            Button {
+                activeModal = .lyricImport
+            } label: {
+                Label("Nhập tệp lời", systemImage: "doc.badge.plus")
+            }
+        }
+    }
+
+    private var topChromeQualityMenuSection: some View {
+        Section("Chất lượng âm thanh") {
+            ForEach(MeineMusicQuality.allCases) { q in
+                Button {
+                    HapticTap.selection()
+                    if app.preferredMusicQuality != q {
+                        app.preferredMusicQuality = q
+                        let resumePos = max(0, pollClock.seconds)
+                        if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
+                            app.showHUD("Đang chuyển chất lượng \(q.badge)…")
+                            playCurrent(seek: resumePos)
+                        } else {
+                            app.showHUD("Ưu tiên chất lượng: \(q.title)")
+                        }
+                    }
+                } label: {
+                    if app.preferredMusicQuality == q {
+                        Label(q.title, systemImage: "checkmark")
+                    } else {
+                        Label(q.title, systemImage: "waveform")
+                    }
+                }
+            }
+        }
+    }
+
+    private var topChromeLibraryMenuSection: some View {
+        let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
+        return Section("Lưu & Tải về") {
+            Button {
+                HapticTap.light()
+                if isDownloaded {
+                    app.showHUD("Đã có sẵn trên máy")
+                } else {
+                    app.downloads.download(sourceID: currentSourceID, item: current, source: app.source(byID: currentSourceID)) { msg in
+                        app.showHUD(msg)
+                    }
+                }
+            } label: {
+                Label(
+                    isDownloaded ? "Đã tải offline" : "Tải về nghe offline",
+                    systemImage: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle"
+                )
+            }
+            Button {
+                activeModal = .addToPlaylist
+            } label: {
+                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+            }
+            Button {
+                app.toggleVault(sourceID: currentSourceID, item: current)
+            } label: {
+                Label(
+                    app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
+                    systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
+                )
+            }
+            Button {
+                activeModal = .sleep
+            } label: {
+                Label("Hẹn giờ tắt", systemImage: "moon.zzz")
+            }
+        }
+    }
+
+    private var topChromeCenterPills: some View {
+        HStack(spacing: 6) {
+            topChromeTemplatePickerMenu
+            if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
+                topChromeQualityBadgeMenu
+            }
+        }
+    }
+
+    private var topChromeTemplatePickerMenu: some View {
+        let glassTint: Color? = isLightStageBackdrop ? .white : nil
+        return Menu {
+            Section("Phong cách trình phát") {
+                ForEach(AudioPlayerTemplate.allCases) { tpl in
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            playerTemplate = tpl
+                        }
+                        app.audioPlayerTemplate = tpl
+                        app.persistSoon()
+                    } label: {
+                        if playerTemplate == tpl {
+                            Label(tpl.title, systemImage: "checkmark")
+                        } else {
+                            Label(tpl.title, systemImage: tpl.symbol)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button {
+                activeModal = .style
+            } label: {
+                Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: playerTemplate.symbol)
+                    .font(.caption.weight(.semibold))
+                Text(playerTemplate.shortName)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.72)
+            }
+            .foregroundStyle(stageInk)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(minHeight: 38)
+            .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: glassTint)
+        }
+        .accessibilityLabel("Đổi mẫu trình phát nhạc")
+    }
+
+    private var topChromeQualityBadgeMenu: some View {
+        let glassTint: Color? = isLightStageBackdrop ? .white : nil
+        let badgeLabel: String = resolvedMusicIsPreview ? "30s" : (resolvedMusicQuality ?? app.preferredMusicQuality).badge
+        return Menu {
+            Section(resolvedMusicProvider.map { "Nguồn phát: \($0)" } ?? "Chất lượng nhạc") {
+                ForEach(MeineMusicQuality.allCases) { q in
+                    Button {
+                        HapticTap.selection()
+                        if app.preferredMusicQuality != q {
+                            app.preferredMusicQuality = q
+                            let resumePos = max(0, pollClock.seconds)
+                            app.showHUD("Đang chuyển chất lượng \(q.badge)…")
+                            playCurrent(seek: resumePos)
+                        }
+                    } label: {
+                        if app.preferredMusicQuality == q {
+                            Label(q.title, systemImage: "checkmark")
+                        } else {
+                            Label(q.title, systemImage: "waveform")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text(badgeLabel)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(resolvedMusicIsPreview ? Color.orange : stageInk)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 8)
+                .frame(minHeight: 38)
+                .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: glassTint)
+        }
+        .accessibilityLabel("Chọn chất lượng âm thanh")
     }
 
     private var bottomChrome: some View {

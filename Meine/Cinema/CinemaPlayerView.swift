@@ -6739,7 +6739,7 @@ struct CinemaPlayerView: View {
             return
         }
         // Microphone capture (.playAndRecord) blocks iOS System PiP — stop Live STT cleanly first!
-        if liveSTT.isListening {
+        if liveSTT.isRunning {
             liveSTT.stop(dsp: host.audioDSP)
         }
         app.cinemaSession.configurePiPIfNeeded()
