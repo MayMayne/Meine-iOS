@@ -273,7 +273,22 @@ enum CloudMediaTypeSniffer {
         return fname.removingPercentEncoding ?? fname
     }
 
+    /// Identifies Google Drive's own pre-transcoded fast-start edge CDN MP4/HLS streams (`*.c.drive.google.com/videoplayback`, `*.googlevideo.com/videoplayback`).
+    /// These play natively in iOS `AVPlayer` over HTTP/2 directly from ISP GGC edge nodes and must NEVER be intercepted by `LocalMediaHeaderProxy` or `CloudMediaChunkBuffer`.
+    static func isDriveTranscodedVideoPlaybackURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        if host.hasSuffix(".c.drive.google.com") || host.hasSuffix(".googlevideo.com") {
+            return true
+        }
+        if (host.contains("google.com") || host.contains("googleusercontent.com")) && path.contains("/videoplayback") {
+            return true
+        }
+        return false
+    }
+
     static func isCloudHost(_ url: URL) -> Bool {
+        if isDriveTranscodedVideoPlaybackURL(url) { return false }
         guard let host = url.host?.lowercased() else { return false }
         let cloudHints = [
             "drive.google.com", "drive.usercontent.google.com", "usercontent.google.com",
@@ -284,6 +299,7 @@ enum CloudMediaTypeSniffer {
             "pcloud.com", "pcloud.link",
             "pixeldrain.com", "pixeldrain.net",
             "gofile.io", "yandex.", "yadi.sk", "mediafire.com", "mega.nz",
+            "mypikpak.com", "pikpak.me", "mypikpak.net",
             "r2.dev", "r2.cloudflarestorage.com", "backblazeb2.com",
             "storage.googleapis.com", "infini-cloud.net", "koofr.net",
             "teracloud.jp", "dav.box.com"
@@ -296,9 +312,10 @@ enum CloudMediaTypeSniffer {
         return host.contains("google.com") || host.contains("googleusercontent.com") || host.contains("googleapis.com")
     }
 
-    /// True only for unauthenticated public Google Drive / `googleusercontent.com` stream URLs
-    /// (excluding OAuth `googleapis.com` and any URL with explicit `CloudHTTPAuthRegistry` headers).
+    /// True only for unauthenticated public Google Drive / `googleusercontent.com` raw file download URLs
+    /// (excluding OAuth `googleapis.com`, `videoplayback` transcoded streams, and URLs with explicit `CloudHTTPAuthRegistry` headers).
     static func isPublicGoogleDriveStream(_ url: URL) -> Bool {
+        if isDriveTranscodedVideoPlaybackURL(url) { return false }
         guard let host = url.host?.lowercased() else { return false }
         if host.contains("googleapis.com") { return false }
         let isGoogle = isGoogleHTTPSHost(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)
@@ -343,13 +360,17 @@ enum CloudMediaTypeSniffer {
     }
 
     /// Identifies ephemeral single-use CDN redirect URLs (Google `doc-*.googleusercontent.com/.../securesc`,
-    /// OneDrive `tempauth=`, SharePoint `*.1drv.com`, Dropbox signed/temp links, Yandex Disk, pCloud/MediaFire/Alist/Azure/S3/GCS signed URLs)
+    /// `videoplayback`, PikPak signed CDN, OneDrive `tempauth=`, SharePoint `*.1drv.com`, Dropbox signed/temp links, Yandex Disk, pCloud/MediaFire/Alist/Azure/S3/GCS signed URLs)
     /// that must NEVER overwrite `canonicalResolvedURL` for subsequent seeks or mid-stream recovery.
     static func isEphemeralRedirectURL(_ url: URL) -> Bool {
+        if isDriveTranscodedVideoPlaybackURL(url) { return true }
         let host = (url.host ?? "").lowercased()
         let path = url.path.lowercased()
         let query = (url.query ?? "").lowercased()
         if host.hasSuffix(".googleusercontent.com") && host != "drive.usercontent.google.com" {
+            return true
+        }
+        if host.contains("mypikpak.com") || host.contains("pikpak.me") || host.contains("mypikpak.net") {
             return true
         }
         if path.contains("/securesc")
@@ -716,9 +737,6 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
             req.setValue("bytes=0-\(max(1, maxBinaryBytes) - 1)", forHTTPHeaderField: "Range")
         }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if CloudMediaTypeSniffer.isGoogleHTTPSHost(url) {
-            req.assumesHTTP3Capable = true
-        }
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(
@@ -1389,7 +1407,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
     /// Preserved 1 MB compatibility constant (also used as baseline unit in tests & metrics).
     static let chunkSize: Int64 = 1_048_576
-    static let maxRAMBytesPerStream: Int = 12 * 1_048_576 // 12 MB hot RAM ring for video (4 MB for audio)
+    static let maxRAMBytesPerStream: Int = 16 * 1_048_576 // 16 MB hot RAM ring for active video (trimmed to 0 when inactive!)
     static let maxAudioRAMBytesPerStream: Int = 4 * 1_048_576
     static let maxCachedStreams = 3
     static let hotCDNTTL: TimeInterval = 210 // 3.5 min default in-RAM direct CDN fast-path
@@ -1399,14 +1417,18 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     static let videoMediumStride: Int64 = 8 * 1_048_576
     static let videoPrimaryStride: Int64 = 16 * 1_048_576
     static let videoTurboStride: Int64 = 6 * 1_048_576
-    static let videoLowWater: Int64 = 16 * 1_048_576
-    static let videoHighWater: Int64 = 32 * 1_048_576
+    static let videoLowWater: Int64 = 12 * 1_048_576
+    static let videoHighWater: Int64 = 24 * 1_048_576
     static let videoLowPowerLowWater: Int64 = 8 * 1_048_576
     static let videoLowPowerHighWater: Int64 = 16 * 1_048_576
     static let audioPrimaryStride: Int64 = 4 * 1_048_576
     static let audioInitialStride: Int64 = 2 * 1_048_576
     static let audioLowWater: Int64 = 1_572_864 // 1.5 MB
     static let audioHighWater: Int64 = 4 * 1_048_576
+    /// Shared forward window across behindOrFar, primaryAnchorCursorLocked, maybeResumeSuspendedContinuousPrimaryLocked, and fastWindowEnd (prevents desync deadlocks!).
+    static let continuousForwardWindow: Int64 = 6 * 1_048_576
+    /// Normal audio songs (`<= 25 MB`) finish directly into NVMe on 1 GET without suspending the Drive socket (immune to Lock Screen dead-socket hangs + 0ms replay/EQ!).
+    static let smallAudioFullBufferThreshold: Int64 = 25 * 1_048_576
     static let turboActivationThresholdBPS: Double = 4.0 * 1_048_576.0 // Spin up Lane 1 if throttled < 4.0 MB/s after 1.0s!
 
     enum StreamProfile: String, Sendable {
@@ -1521,7 +1543,10 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var isUnknownLengthStream = false
         var isContinuousStream = false
         var isTaskSuspended = false
+        var isContainerIndexPrefetch = false
+        var suspendedAt: Date? = nil
         var headersWatchdogWork: DispatchWorkItem?
+        var livenessWatchdogWork: DispatchWorkItem?
         var liveBuffer = Data()
         var liveBufferStart: Int64
         var pendingDiskData = Data()
@@ -1588,6 +1613,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var diskActiveEpoch: Int = 1
         var diskExtentMap = CloudExtentMap()
         var bytesWrittenSinceIndexFlush: Int = 0
+        var lastIndexPersistAt: Date = .distantPast
         var pinnedTailIndexRange: Range<Int64>? = nil
 
         // Active network fetches
@@ -1603,6 +1629,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var resolvedAt: Date = Date()
         var isResolvingDrive: Bool = false
         var driveRecoveryAttempts: Int = 0
+        var consecutiveStallReopens: Int = 0
         var didScheduleIndexPrefetch: Bool = false
         var readerGeneration: UInt64 = 0
         var lane0EMA: Double = 0
@@ -1634,7 +1661,15 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
 
         var ramLimitBytes: Int {
-            profile == .audio ? CloudMediaChunkBuffer.maxAudioRAMBytesPerStream : CloudMediaChunkBuffer.maxRAMBytesPerStream
+            if profile == .audio { return CloudMediaChunkBuffer.maxAudioRAMBytesPerStream }
+            return ProcessInfo.processInfo.isLowPowerModeEnabled
+                ? (8 * 1_048_576)
+                : CloudMediaChunkBuffer.maxRAMBytesPerStream
+        }
+
+        func clearRAMKeepHead() {
+            ramBlocks.removeAll(keepingCapacity: false)
+            totalRAMBytes = 0
         }
 
         func activeHotCDN(now: Date = Date()) -> URL? {
@@ -1667,12 +1702,13 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
         /// Cursor-aware 3-tier RAM eviction:
         /// Tier 1: blocks strictly behind `minReaderCursor - 256 KB` (preserving `0..<64 KB` head)
-        /// Tier 2: furthest-ahead blocks outside `[minReaderCursor ..< minReaderCursor + 6 MB]`
+        /// Tier 2: furthest-ahead blocks outside `[minReaderCursor ..< minReaderCursor + 12 MB]`
         /// Tier 3: furthest block from any reader (guarantees loop termination under 2 MB `handleMemoryWarning`!)
         func trimRAM(maxAllowed: Int) {
             let readerPositions = readers.values.map(\.cursor)
             let minCursor = readerPositions.min() ?? 0
-            let protectEnd = CloudMediaChunkBuffer.saturatingAdd(minCursor, 6 * 1_048_576)
+            let protectAhead: Int64 = (profile == .audio) ? (3 * 1_048_576) : (12 * 1_048_576)
+            let protectEnd = CloudMediaChunkBuffer.saturatingAdd(minCursor, protectAhead)
 
             while totalRAMBytes > maxAllowed && !ramBlocks.isEmpty {
                 // Tier 1: Strictly behind active playback cursor (skipping byte-0 tiny head)
@@ -2059,10 +2095,112 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(15), execute: work)
     }
 
+    /// Arms a fast post-resume wakeup watchdog (2.5s) or gated active-stall watchdog (5.0s) capturing ONLY `Sendable` primitives.
+    /// If zero bytes arrive while a reader is waiting (e.g. NAT/GFE silently dropped a zero-window suspended socket), tears down and seamlessly reopens from `Range: bytes=<writtenEnd>-`!
+    private func scheduleLivenessWatchdogLocked(
+        streamKey: String,
+        fetch: StrideFetch,
+        delaySeconds: Double,
+        requireWaitingReader: Bool
+    ) {
+        guard fetch.isContinuousStream || fetch.isUnknownLengthStream else { return }
+        fetch.livenessWatchdogWork?.cancel()
+        let fetchID = fetch.id
+        let snapshotWrittenEnd = fetch.writtenEnd
+        let delayMs = Int(delaySeconds * 1000)
+        let work = DispatchWorkItem { [weak self] in
+            self?.checkPrimaryLiveness(
+                streamKey: streamKey,
+                fetchID: fetchID,
+                snapshotWrittenEnd: snapshotWrittenEnd,
+                requireWaitingReader: requireWaitingReader
+            )
+        }
+        fetch.livenessWatchdogWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+    }
+
+    private func checkPrimaryLiveness(
+        streamKey: String,
+        fetchID: UInt64,
+        snapshotWrittenEnd: Int64,
+        requireWaitingReader: Bool
+    ) {
+        var taskToCancel: URLSessionDataTask?
+        var tasksToResume: [URLSessionDataTask] = []
+        var tasksToCancelExtra: [URLSessionDataTask] = []
+        var diskWrites: [DiskWriteJob] = []
+        var diskReads: [DiskReadJob] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
+
+        lock.lock()
+        if let state = streams[streamKey],
+           let pf = state.primaryFetch,
+           pf.id == fetchID,
+           pf.headersConfirmed,
+           !pf.isTaskSuspended,
+           !pf.cancelledExplicitly,
+           !state.demandPaused,
+           !state.isResolvingDrive,
+           pf.writtenEnd == snapshotWrittenEnd {
+            let hasWaitingReader = state.readers.values.contains { r in
+                !r.finished
+                    && !r.cancelled
+                    && !r.isContentInfoOnly
+                    && !r.diskReadInFlight
+                    && (!r.pullPaced || r.pendingPullBytes > 0)
+                    && r.cursor >= pf.writtenEnd - 262_144
+            }
+            let atEOF = state.contentLength.map { pf.writtenEnd >= $0 } ?? false
+            if !atEOF && (!requireWaitingReader || hasWaitingReader) && state.consecutiveStallReopens < 3 {
+                state.consecutiveStallReopens += 1
+                pf.livenessWatchdogWork = nil
+                pf.headersWatchdogWork?.cancel()
+                pf.headersWatchdogWork = nil
+                if !pf.isHTML && (200..<300).contains(pf.responseStatus) {
+                    flushFetchBuffersLocked(fetch: pf, state: state, flushIndex: true, diskWrites: &diskWrites)
+                }
+                if pf.usedHotCDN {
+                    state.hotCDNURL = nil
+                    state.hotCDNExpiresAt = .distantPast
+                }
+                pf.cancelledExplicitly = true
+                detachFetchLocked(pf, from: state)
+                taskToCancel = pf.task
+                let resumeByte = pf.writtenEnd
+                if let reopened = startStrideFetchLocked(
+                    state: state,
+                    lane: .primary,
+                    startByte: resumeByte,
+                    spanBytes: Self.videoPrimaryStride,
+                    retryCount: 0,
+                    didRecoverDrive: pf.didRecoverDrive
+                ) {
+                    tasksToResume.append(reopened)
+                }
+                pumpAllReadersLocked(
+                    state: state,
+                    callbacks: &workItems,
+                    tasksToResume: &tasksToResume,
+                    tasksToCancel: &tasksToCancelExtra,
+                    diskReads: &diskReads
+                )
+            }
+        }
+        dispatchCallbacksLocked(workItems)
+        lock.unlock()
+
+        taskToCancel?.cancel()
+        for t in tasksToCancelExtra { t.cancel() }
+        for t in tasksToResume { t.resume() }
+        enqueueDiskWrites(diskWrites)
+        dispatchDiskReads(diskReads)
+    }
+
     /// Direct Stride Promotion for active Play: probes `targetURL` with an open-ended `Range: bytes=0-` stream on Google Drive
     /// (true 1-GET/movie streaming with TCP flow-control backpressure!) or a bounded stride (`4 MB` video / `2 MB` audio) on other hosts.
     /// - If the server returns HTML (virus-scan confirm) or HTTP >= 400: buffers up to `131 KB` and returns it cleanly without promoting.
-    /// - If the server returns binary media (`200/206`): returns immediately once `>= 16 KB` arrive **while keeping the exact HTTP/3 QUIC stream open & flowing** into RAM + NVMe!
+    /// - If the server returns binary media (`200/206`): returns immediately once `>= 16 KB` arrive **while keeping the exact stream open & flowing** into RAM + NVMe!
     func primePlayStream(
         originalURL: URL,
         targetURL: URL,
@@ -2077,6 +2215,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         let isPublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
         let useContinuous = isPublicDrive
         var tasksToCancel: [URLSessionDataTask] = []
+        var diskWrites: [DiskWriteJob] = []
         var needsDiskOpen = false
         var promotedFetchID: UInt64 = 0
         var taskRef: URLSessionDataTask?
@@ -2101,18 +2240,24 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 )
                 state.profile = profile
                 state.useSignedInSession = useSignedInSession
+                state.consecutiveStallReopens = 0
                 if !state.diskOpened && !state.diskOpening {
                     state.diskOpening = true
                     needsDiskOpen = true
                 }
-                // Cancel any stale primary fetch before starting fresh promoted play stride
+                // Flush & cancel any stale primary fetch before starting fresh promoted play stride
                 if let old = state.primaryFetch {
+                    if !old.isHTML && (200..<300).contains(old.responseStatus) {
+                        flushFetchBuffersLocked(fetch: old, state: state, flushIndex: true, diskWrites: &diskWrites)
+                    }
                     old.cancelledExplicitly = true
                     old.headersWatchdogWork?.cancel()
                     old.headersWatchdogWork = nil
+                    old.livenessWatchdogWork?.cancel()
+                    old.livenessWatchdogWork = nil
                     fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: old.sessionTag, taskID: old.taskID))
                     if let t = old.task {
-                        if old.isTaskSuspended { t.resume(); old.isTaskSuspended = false }
+                        if old.isTaskSuspended { t.resume(); old.isTaskSuspended = false; old.suspendedAt = nil }
                         tasksToCancel.append(t)
                     }
                     state.primaryFetch = nil
@@ -2126,9 +2271,6 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     req.setValue("bytes=0-", forHTTPHeaderField: "Range")
                 } else {
                     req.setValue("bytes=0-\(strideSpan - 1)", forHTTPHeaderField: "Range")
-                }
-                if CloudMediaTypeSniffer.isGoogleHTTPSHost(targetURL) {
-                    req.assumesHTTP3Capable = true
                 }
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
@@ -2183,6 +2325,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 }
                 lock.unlock()
 
+                enqueueDiskWrites(diskWrites)
                 for t in tasksToCancel { t.cancel() }
                 if needsDiskOpen {
                     openDiskStoreAsync(forKey: key)
@@ -2200,6 +2343,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     pf.cancelledExplicitly = true
                     pf.headersWatchdogWork?.cancel()
                     pf.headersWatchdogWork = nil
+                    pf.livenessWatchdogWork?.cancel()
+                    pf.livenessWatchdogWork = nil
                     self.fetchesByKey.removeValue(forKey: self.fetchLookupKey(sessionTag: pf.sessionTag, taskID: pf.taskID))
                     taskToCancel = pf.task
                     state.primaryFetch = nil
@@ -2233,10 +2378,16 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         if let state = streams[key], state.demandPaused != paused {
             state.demandPaused = paused
             if !paused {
-                // Resume any suspended unknown-length HTTP 200 task too
+                let now = Date()
+                // Resume any suspended continuous/unknown-length task AND arm fast 2.5s wakeup watchdog if paused >= 4s!
                 for f in state.allActiveFetches() where f.isTaskSuspended {
+                    let wasSuspendedLong = f.suspendedAt.map { now.timeIntervalSince($0) >= 4.0 } ?? true
                     f.isTaskSuspended = false
+                    f.suspendedAt = nil
                     if let t = f.task { tasksToResume.append(t) }
+                    if wasSuspendedLong && f.lane == .primary {
+                        scheduleLivenessWatchdogLocked(streamKey: key, fetch: f, delaySeconds: 2.5, requireWaitingReader: false)
+                    }
                 }
                 pumpAllReadersLocked(
                     state: state,
@@ -2255,29 +2406,45 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         dispatchDiskReads(diskReads)
     }
 
-    /// Called immediately by Cinema/Audio player before initiating a seek: clears speculative Turbo + orphaned primary fetches
+    /// Called immediately by Cinema/Audio player before initiating a seek: flushes valid buffered data, clears speculative Turbo + orphaned primary fetches,
     /// and opens a 2.5s seek grace window so bounded `≤ 4 MB` AVPlayer seeks are NEVER misclassified as `.metadata`!
     func notifySeekInitiated(for url: URL) {
         let key = Self.canonicalKey(for: url)
         var tasksToCancel: [URLSessionDataTask] = []
+        var diskWrites: [DiskWriteJob] = []
         lock.lock()
         if let state = streams[key] {
             state.lastSeekInitiatedAt = Date()
             state.demandPaused = false
+            state.consecutiveStallReopens = 0
             if let turbo = state.turboFetch {
+                if !turbo.isHTML && (200..<300).contains(turbo.responseStatus) {
+                    flushFetchBuffersLocked(fetch: turbo, state: state, flushIndex: true, diskWrites: &diskWrites)
+                }
                 turbo.cancelledExplicitly = true
+                turbo.headersWatchdogWork?.cancel()
+                turbo.headersWatchdogWork = nil
+                turbo.livenessWatchdogWork?.cancel()
+                turbo.livenessWatchdogWork = nil
                 fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: turbo.sessionTag, taskID: turbo.taskID))
                 if let t = turbo.task {
-                    if turbo.isTaskSuspended { t.resume(); turbo.isTaskSuspended = false }
+                    if turbo.isTaskSuspended { t.resume(); turbo.isTaskSuspended = false; turbo.suspendedAt = nil }
                     tasksToCancel.append(t)
                 }
                 state.turboFetch = nil
             }
             if state.readers.isEmpty, let primary = state.primaryFetch {
+                if !primary.isHTML && (200..<300).contains(primary.responseStatus) {
+                    flushFetchBuffersLocked(fetch: primary, state: state, flushIndex: true, diskWrites: &diskWrites)
+                }
                 primary.cancelledExplicitly = true
+                primary.headersWatchdogWork?.cancel()
+                primary.headersWatchdogWork = nil
+                primary.livenessWatchdogWork?.cancel()
+                primary.livenessWatchdogWork = nil
                 fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: primary.sessionTag, taskID: primary.taskID))
                 if let t = primary.task {
-                    if primary.isTaskSuspended { t.resume(); primary.isTaskSuspended = false }
+                    if primary.isTaskSuspended { t.resume(); primary.isTaskSuspended = false; primary.suspendedAt = nil }
                     tasksToCancel.append(t)
                 }
                 state.primaryFetch = nil
@@ -2285,6 +2452,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             }
         }
         lock.unlock()
+        enqueueDiskWrites(diskWrites)
         for t in tasksToCancel { t.cancel() }
     }
 
@@ -2723,6 +2891,16 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         dispatchDiskReads(diskReads)
     }
 
+    private func shouldAllowFullSmallAudioFinish(_ state: StreamState) -> Bool {
+        guard state.profile == .audio,
+              let totalLen = state.contentLength,
+              totalLen > 0,
+              totalLen <= Self.smallAudioFullBufferThreshold else {
+            return false
+        }
+        return true
+    }
+
     func cancelReader(_ token: ReaderToken) {
         var scheduleGraceCleanup: (key: String, generation: UInt64, delayMs: Int)? = nil
         var taskToSuspend: URLSessionDataTask? = nil
@@ -2736,7 +2914,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             reader.finished = true
             if state.readers.isEmpty {
                 let isContinuousPrimary = (state.primaryFetch?.isContinuousStream == true)
-                if isContinuousPrimary, let pf = state.primaryFetch, !pf.isTaskSuspended, let t = pf.task {
+                let allowSmallAudioFinish = shouldAllowFullSmallAudioFinish(state)
+                if isContinuousPrimary, !allowSmallAudioFinish, let pf = state.primaryFetch, !pf.isTaskSuspended, let t = pf.task {
                     let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
                     let highW: Int64 = (state.profile == .audio)
                         ? Self.audioHighWater
@@ -2744,14 +2923,17 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     if state.demandPaused || (pf.writtenEnd - state.lastActiveReaderCursor) > highW {
                         flushFetchBuffersLocked(fetch: pf, state: state, flushIndex: true, diskWrites: &diskWrites)
                         pf.isTaskSuspended = true
+                        pf.suspendedAt = Date()
+                        pf.livenessWatchdogWork?.cancel()
+                        pf.livenessWatchdogWork = nil
                         taskToSuspend = t
                     }
                 }
-                // Preserve Google Drive 1-GET continuous connection across AVPlayer's bursty loopback TCP closes (15s grace)!
+                // Preserve Google Drive 1-GET continuous connection across AVPlayer's bursty loopback TCP closes (20s grace when idle/paused)!
                 scheduleGraceCleanup = (
                     key: token.streamKey,
                     generation: state.readerGeneration,
-                    delayMs: isContinuousPrimary ? 15_000 : 250
+                    delayMs: isContinuousPrimary ? 20_000 : 250
                 )
             }
         }
@@ -2772,6 +2954,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var tasksToCancel: [URLSessionDataTask] = []
         var workItems: [(DispatchQueue, () -> Void)] = []
         var droppedPrimes: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
+        var diskWrites: [DiskWriteJob] = []
         let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
 
         lock.lock()
@@ -2784,13 +2967,15 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 workItems.append((r.dispatchQueue, { cb(err) }))
             }
             state.readers.removeAll()
-            cancelAllFetchesLocked(state: state, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes)
+            cancelAllFetchesLocked(state: state, preserveDiskData: true, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes, diskWrites: &diskWrites)
+            state.clearRAMKeepHead()
             state.isResolvingDrive = false
             state.demandPaused = false
         }
         dispatchCallbacksLocked(workItems)
         lock.unlock()
 
+        enqueueDiskWrites(diskWrites)
         for t in tasksToCancel { t.cancel() }
         for c in droppedPrimes { c.resume(returning: nil) }
     }
@@ -2798,28 +2983,32 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     private func cleanupOrphanFetchesIfStillIdle(streamKey: String, expectedGeneration: UInt64) {
         var tasksToCancel: [URLSessionDataTask] = []
         var droppedPrimes: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
+        var diskWrites: [DiskWriteJob] = []
         lock.lock()
         if let state = streams[streamKey],
            state.readers.isEmpty,
            state.readerGeneration == expectedGeneration {
-            cancelAllFetchesLocked(state: state, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes)
+            cancelAllFetchesLocked(state: state, preserveDiskData: true, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes, diskWrites: &diskWrites)
+            state.clearRAMKeepHead()
         }
         lock.unlock()
+        enqueueDiskWrites(diskWrites)
         for t in tasksToCancel { t.cancel() }
         for c in droppedPrimes { c.resume(returning: nil) }
     }
 
+    /// Cancels ALL active readers across every stream (preventing zombie readers during player switches/rebinds!),
+    /// while preserving primed `primaryFetch` + `metadataFetches` on `preservingStreamKey` so `primePlayStream` 1-GET & `moov`/`Cues` prefetch survive `CinemaPlaybackHost.load()`!
     func cancelAllReadersAndPrefetches(preservingStreamKey: String? = nil) {
         var tasksToCancel: [URLSessionDataTask] = []
         var workItems: [(DispatchQueue, () -> Void)] = []
         var droppedPrimes: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
+        var diskWrites: [DiskWriteJob] = []
+        var preservedOrphanGuard: (key: String, gen: UInt64)? = nil
         let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
 
         lock.lock()
         for (streamKey, state) in streams {
-            if let preserve = preservingStreamKey, streamKey == preserve {
-                continue
-            }
             state.readerGeneration &+= 1
             for r in state.readers.values where !r.finished {
                 r.cancelled = true
@@ -2828,15 +3017,30 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 workItems.append((r.dispatchQueue, { cb(err) }))
             }
             state.readers.removeAll()
-            cancelAllFetchesLocked(state: state, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes)
+            if let preserve = preservingStreamKey, streamKey == preserve {
+                // Keep primed primaryFetch & moov/Cues metadataFetches alive for the imminent player handoff!
+                state.demandPaused = false
+                if state.primaryFetch != nil || !state.metadataFetches.isEmpty {
+                    preservedOrphanGuard = (key: streamKey, gen: state.readerGeneration)
+                }
+                continue
+            }
+            cancelAllFetchesLocked(state: state, preserveDiskData: true, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes, diskWrites: &diskWrites)
+            state.clearRAMKeepHead()
             state.isResolvingDrive = false
             state.demandPaused = false
         }
         dispatchCallbacksLocked(workItems)
         lock.unlock()
 
+        enqueueDiskWrites(diskWrites)
         for t in tasksToCancel { t.cancel() }
         for c in droppedPrimes { c.resume(returning: nil) }
+        if let guardInfo = preservedOrphanGuard {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
+                self?.cleanupOrphanFetchesIfStillIdle(streamKey: guardInfo.key, expectedGeneration: guardInfo.gen)
+            }
+        }
     }
 
     func evictHotCDN(for url: URL) {
@@ -2854,6 +3058,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var tasksToCancel: [URLSessionDataTask] = []
         var workItems: [(DispatchQueue, () -> Void)] = []
         var droppedPrimes: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
+        var ignoredDiskWrites: [DiskWriteJob] = []
         let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
 
         lock.lock()
@@ -2866,7 +3071,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 workItems.append((r.dispatchQueue, { cb(err) }))
             }
             state.readers.removeAll()
-            cancelAllFetchesLocked(state: state, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes)
+            cancelAllFetchesLocked(state: state, preserveDiskData: false, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes, diskWrites: &ignoredDiskWrites)
         }
         streamOrder.removeAll { $0 == key }
         dispatchCallbacksLocked(workItems)
@@ -2881,6 +3086,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         var tasksToCancel: [URLSessionDataTask] = []
         var workItems: [(DispatchQueue, () -> Void)] = []
         var droppedPrimes: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
+        var ignoredDiskWrites: [DiskWriteJob] = []
         let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
 
         lock.lock()
@@ -2893,7 +3099,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 workItems.append((r.dispatchQueue, { cb(err) }))
             }
             state.readers.removeAll()
-            cancelAllFetchesLocked(state: state, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes)
+            cancelAllFetchesLocked(state: state, preserveDiskData: false, tasksToCancel: &tasksToCancel, droppedPrimes: &droppedPrimes, diskWrites: &ignoredDiskWrites)
         }
         streams.removeAll()
         streamOrder.removeAll()
@@ -2910,20 +3116,30 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
     private func cancelAllFetchesLocked(
         state: StreamState,
+        preserveDiskData: Bool = false,
         tasksToCancel: inout [URLSessionDataTask],
-        droppedPrimes: inout [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>]
+        droppedPrimes: inout [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>],
+        diskWrites: inout [DiskWriteJob]
     ) {
         for f in state.allActiveFetches() {
+            if preserveDiskData && !f.isHTML && (200..<300).contains(f.responseStatus) {
+                flushFetchBuffersLocked(fetch: f, state: state, flushIndex: true, diskWrites: &diskWrites)
+            }
+            if f.isContainerIndexPrefetch && f.writtenEnd < f.expectedEndByte {
+                state.didScheduleIndexPrefetch = false
+            }
             f.cancelledExplicitly = true
             f.headersWatchdogWork?.cancel()
             f.headersWatchdogWork = nil
+            f.livenessWatchdogWork?.cancel()
+            f.livenessWatchdogWork = nil
             if let cont = f.primeContinuation {
                 f.primeContinuation = nil
                 droppedPrimes.append(cont)
             }
             fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: f.sessionTag, taskID: f.taskID))
             if let t = f.task {
-                if f.isTaskSuspended { t.resume(); f.isTaskSuspended = false }
+                if f.isTaskSuspended { t.resume(); f.isTaskSuspended = false; f.suspendedAt = nil }
                 tasksToCancel.append(t)
             }
         }
@@ -2934,7 +3150,11 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
     private func cancelAllFetchesLocked(state: StreamState, tasksToCancel: inout [URLSessionDataTask]) {
         var dropped: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
-        cancelAllFetchesLocked(state: state, tasksToCancel: &tasksToCancel, droppedPrimes: &dropped)
+        var diskWrites: [DiskWriteJob] = []
+        cancelAllFetchesLocked(state: state, preserveDiskData: true, tasksToCancel: &tasksToCancel, droppedPrimes: &dropped, diskWrites: &diskWrites)
+        if !diskWrites.isEmpty {
+            enqueueDiskWrites(diskWrites)
+        }
         if !dropped.isEmpty {
             DispatchQueue.global(qos: .userInitiated).async {
                 for c in dropped { c.resume(returning: nil) }
@@ -3239,25 +3459,25 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         let span = end - reader.startOffset
         guard span > 0 && span <= 4 * 1_048_576 else { return false }
 
-        // Tail index detection (`moov` / ID3v1 / MKV `Cues`): lower threshold for audio (512 KB) & short videos!
+        // Tail index detection (`moov` / ID3v1 / MKV `Cues`): ONLY treat as metadata when playback is NOT already near EOF!
         if let totalLen = state.contentLength {
             let tailWindow: Int64 = (state.profile == .audio)
                 ? 524_288
                 : min(8 * 1_048_576, max(524_288, totalLen / 8))
-            if totalLen > tailWindow, reader.startOffset >= totalLen - tailWindow {
+            let isPlaybackNearEOF = state.lastActiveReaderCursor >= max(Int64(0), totalLen - tailWindow - 8 * 1_048_576)
+            if totalLen > tailWindow, reader.startOffset >= totalLen - tailWindow, !isPlaybackNearEOF {
                 return true
             }
         }
 
         // CRITICAL SEEK FIX: Only treat a bounded jump away from `primaryFetch` as `.metadata` when
         // (a) we are NOT inside a 2.5s user-seek grace window, AND
-        // (b) ANOTHER active reader is genuinely reading near `primaryFetch`!
-        // Otherwise an AVPlayer `<= 4 MB` seek to 45:00 MUST cancel old Lane 0 + Turbo and take primary!
+        // (b) ANOTHER active reader is genuinely reading near `primaryFetch` OR this is a tiny `<= 512 KB` probe!
         if let seekAt = state.lastSeekInitiatedAt, Date().timeIntervalSince(seekAt) < 2.5 {
             return false
         }
         if let primary = state.primaryFetch, abs(reader.startOffset - primary.writtenEnd) > 2 * 1_048_576 {
-            let primaryUpper = Self.saturatingAdd(primary.isContinuousStream ? primary.writtenEnd : primary.expectedEndByte, 2 * 1_048_576)
+            let primaryUpper = Self.saturatingAdd(primary.isContinuousStream ? primary.writtenEnd : primary.expectedEndByte, Self.continuousForwardWindow)
             let anotherReaderAnchorsPrimary = state.readers.values.contains { other in
                 other.id != reader.id
                     && !other.finished
@@ -3265,7 +3485,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     && other.cursor >= primary.startByte - 1_048_576
                     && other.cursor <= primaryUpper
             }
-            if anotherReaderAnchorsPrimary {
+            if anotherReaderAnchorsPrimary || span <= 524_288 {
                 return true
             }
         }
@@ -3276,7 +3496,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     /// ignoring tail metadata readers (`moov` / `Cues`) and preserving accuracy during brief reader gaps.
     private func primaryAnchorCursorLocked(state: StreamState, fetch: StrideFetch) -> Int64 {
         let lowerBound = max(Int64(0), fetch.startByte - 2 * 1_048_576)
-        let upperBound = Self.saturatingAdd(fetch.writtenEnd, 4 * 1_048_576)
+        let upperBound = Self.saturatingAdd(fetch.writtenEnd, Self.continuousForwardWindow)
         var best: Int64? = nil
         for reader in state.readers.values where !reader.finished && !reader.cancelled && !reader.isContentInfoOnly {
             if isMetadataOrTailReader(reader, state: state) { continue }
@@ -3291,7 +3511,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         return fetch.startByte
     }
 
-    /// Resumes a suspended continuous / unknown-length primary fetch as soon as playback drains below `lowWater`.
+    /// Resumes a suspended continuous / unknown-length primary fetch as soon as playback drains below `lowWater`,
+    /// arming a fast 2.5s post-resume wakeup watchdog if it was suspended `>= 4s` (eliminates 60s dead-socket freezes!).
     private func maybeResumeSuspendedContinuousPrimaryLocked(
         state: StreamState,
         anchorCursor: Int64,
@@ -3303,15 +3524,20 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
               pf.isTaskSuspended,
               let task = pf.task else { return }
         let lowerBound = max(Int64(0), pf.startByte - 2 * 1_048_576)
-        let upperBound = Self.saturatingAdd(pf.writtenEnd, 4 * 1_048_576)
+        let upperBound = Self.saturatingAdd(pf.writtenEnd, Self.continuousForwardWindow)
         guard anchorCursor >= lowerBound && anchorCursor <= upperBound else { return }
         let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let lowWater: Int64 = (state.profile == .audio)
             ? Self.audioLowWater
             : (isLowPower ? Self.videoLowPowerLowWater : Self.videoLowWater)
         if (pf.writtenEnd - anchorCursor) < lowWater {
+            let wasSuspendedLong = pf.suspendedAt.map { Date().timeIntervalSince($0) >= 4.0 } ?? true
             pf.isTaskSuspended = false
+            pf.suspendedAt = nil
             tasksToResume.append(task)
+            if wasSuspendedLong {
+                scheduleLivenessWatchdogLocked(streamKey: state.canonicalKey, fetch: pf, delaySeconds: 2.5, requireWaitingReader: false)
+            }
         }
     }
 
@@ -3376,7 +3602,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
            let activePrimary = state.primaryFetch {
             let fastWindowEnd = Self.saturatingAdd(
                 activePrimary.isContinuousStream ? activePrimary.writtenEnd : activePrimary.expectedEndByte,
-                activePrimary.isContinuousStream ? 4 * 1_048_576 : 1_048_576
+                activePrimary.isContinuousStream ? Self.continuousForwardWindow : 1_048_576
             )
             if anchorCursor >= activePrimary.startByte && anchorCursor <= fastWindowEnd,
                now.timeIntervalSince(state.lastScheduleSortAt) < 0.12 {
@@ -3396,30 +3622,42 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         if let activePrimary = state.primaryFetch {
             let activeUpper = Self.saturatingAdd(
                 activePrimary.isContinuousStream ? activePrimary.writtenEnd : activePrimary.expectedEndByte,
-                activePrimary.isContinuousStream ? 4 * 1_048_576 : 1_048_576
+                activePrimary.isContinuousStream ? Self.continuousForwardWindow : 1_048_576
             )
             let behindOrFar = (anchorCursor < activePrimary.startByte) || (anchorCursor > activeUpper)
             if behindOrFar {
+                var flushedJobs: [DiskWriteJob] = []
+                if !activePrimary.isHTML && (200..<300).contains(activePrimary.responseStatus) {
+                    flushFetchBuffersLocked(fetch: activePrimary, state: state, flushIndex: true, diskWrites: &flushedJobs)
+                }
                 activePrimary.cancelledExplicitly = true
                 activePrimary.headersWatchdogWork?.cancel()
                 activePrimary.headersWatchdogWork = nil
+                activePrimary.livenessWatchdogWork?.cancel()
+                activePrimary.livenessWatchdogWork = nil
                 fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: activePrimary.sessionTag, taskID: activePrimary.taskID))
                 if let t = activePrimary.task {
-                    if activePrimary.isTaskSuspended { t.resume(); activePrimary.isTaskSuspended = false }
+                    if activePrimary.isTaskSuspended { t.resume(); activePrimary.isTaskSuspended = false; activePrimary.suspendedAt = nil }
                     tasksToCancel.append(t)
                 }
                 state.primaryFetch = nil
                 if let activeTurbo = state.turboFetch {
+                    if !activeTurbo.isHTML && (200..<300).contains(activeTurbo.responseStatus) {
+                        flushFetchBuffersLocked(fetch: activeTurbo, state: state, flushIndex: true, diskWrites: &flushedJobs)
+                    }
                     activeTurbo.cancelledExplicitly = true
                     activeTurbo.headersWatchdogWork?.cancel()
                     activeTurbo.headersWatchdogWork = nil
+                    activeTurbo.livenessWatchdogWork?.cancel()
+                    activeTurbo.livenessWatchdogWork = nil
                     fetchesByKey.removeValue(forKey: fetchLookupKey(sessionTag: activeTurbo.sessionTag, taskID: activeTurbo.taskID))
                     if let t = activeTurbo.task {
-                        if activeTurbo.isTaskSuspended { t.resume(); activeTurbo.isTaskSuspended = false }
+                        if activeTurbo.isTaskSuspended { t.resume(); activeTurbo.isTaskSuspended = false; activeTurbo.suspendedAt = nil }
                         tasksToCancel.append(t)
                     }
                     state.turboFetch = nil
                 }
+                if !flushedJobs.isEmpty { enqueueDiskWrites(flushedJobs) }
                 state.lane0FlowStartedAt = nil
                 state.turboStartedAt = nil
             }
@@ -3531,7 +3769,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                         startByte: moovOffset,
                         spanBytes: prefetchSpan,
                         retryCount: 0,
-                        didRecoverDrive: false
+                        didRecoverDrive: false,
+                        isContainerIndexPrefetch: true
                    ) {
                     tasksToResume.append(t)
                 }
@@ -3557,7 +3796,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                             startByte: cuesOffset,
                             spanBytes: cuesSpan,
                             retryCount: 0,
-                            didRecoverDrive: false
+                            didRecoverDrive: false,
+                            isContainerIndexPrefetch: true
                        ) {
                         tasksToResume.append(t)
                     }
@@ -3575,7 +3815,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                         startByte: tailStart,
                         spanBytes: totalLen - tailStart,
                         retryCount: 0,
-                        didRecoverDrive: false
+                        didRecoverDrive: false,
+                        isContainerIndexPrefetch: true
                    ) {
                     tasksToResume.append(t)
                 }
@@ -3592,7 +3833,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         startByte: Int64,
         spanBytes: Int64,
         retryCount: Int,
-        didRecoverDrive: Bool
+        didRecoverDrive: Bool,
+        isContainerIndexPrefetch: Bool = false
     ) -> URLSessionDataTask? {
         guard spanBytes > 0 else { return nil }
         let hot = state.activeHotCDN()
@@ -3629,9 +3871,6 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         } else {
             req.setValue("bytes=\(startByte)-\(expectedEnd - 1)", forHTTPHeaderField: "Range")
         }
-        if CloudMediaTypeSniffer.isGoogleHTTPSHost(targetURL) {
-            req.assumesHTTP3Capable = true
-        }
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(
@@ -3653,6 +3892,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             didRecoverDrive: didRecoverDrive
         )
         fetch.isContinuousStream = useContinuous
+        fetch.isContainerIndexPrefetch = isContainerIndexPrefetch
         let sessionTag: Int
         let targetSession: URLSession
         if isPublicDrive && state.useSignedInSession && GoogleDriveAuthSession.shared.hasSignedInSession {
@@ -3829,8 +4069,12 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                     )
                     st.diskExtentMap.insert(ex)
                     st.bytesWrittenSinceIndexFlush += written
-                    if job.flushIndex || st.bytesWrittenSinceIndexFlush >= 524_288 {
+                    let now = Date()
+                    if job.flushIndex
+                        || st.bytesWrittenSinceIndexFlush >= (4 * 1_048_576)
+                        || (st.bytesWrittenSinceIndexFlush > 0 && now.timeIntervalSince(st.lastIndexPersistAt) >= 3.0) {
                         st.bytesWrittenSinceIndexFlush = 0
+                        st.lastIndexPersistAt = now
                         indexSnapshot = (st.contentLength, st.detectedType, st.diskActiveEpoch, st.diskExtentMap.extents)
                     }
                 }
@@ -4151,17 +4395,25 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             }
 
             // TCP flow-control backpressure for continuous Google Drive & unknown-length HTTP 200 streams when ahead > highWater.
-            // Always flush liveBuffer + pendingDiskData BEFORE suspending so readers never stall on unflushed bytes!
+            // Normal audio tracks (`<= 25 MB`) finish completely into NVMe on 1 GET (immune to Lock Screen dead-socket hangs + 0ms replay/EQ!).
             if (fetch.isUnknownLengthStream || fetch.isContinuousStream) && !fetch.isTaskSuspended {
+                state.consecutiveStallReopens = 0
+                let allowSmallAudioFinish = shouldAllowFullSmallAudioFinish(state)
                 let anchor = primaryAnchorCursorLocked(state: state, fetch: fetch)
                 let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
                 let highW: Int64 = (state.profile == .audio)
                     ? Self.audioHighWater
                     : (isLowPower ? Self.videoLowPowerHighWater : Self.videoHighWater)
-                if state.demandPaused || (fetch.writtenEnd - anchor) > highW {
+                if !allowSmallAudioFinish && (state.demandPaused || (fetch.writtenEnd - anchor) > highW) {
                     flushFetchBuffersLocked(fetch: fetch, state: state, flushIndex: true, diskWrites: &diskWrites)
                     fetch.isTaskSuspended = true
+                    fetch.suspendedAt = Date()
+                    fetch.livenessWatchdogWork?.cancel()
+                    fetch.livenessWatchdogWork = nil
                     shouldSuspendThisTask = true
+                } else if fetch.lane == .primary {
+                    // Arm gated 5.0s active stall watchdog while flowing so dead mid-stream sockets recover automatically!
+                    scheduleLivenessWatchdogLocked(streamKey: state.canonicalKey, fetch: fetch, delaySeconds: 5.0, requireWaitingReader: true)
                 }
             }
         }
@@ -4254,6 +4506,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
         fetch.headersWatchdogWork?.cancel()
         fetch.headersWatchdogWork = nil
+        fetch.livenessWatchdogWork?.cancel()
+        fetch.livenessWatchdogWork = nil
         detachFetchLocked(fetch, from: state)
 
         // If this was a Direct Stride Promotion fetch whose caller is still awaiting headers/HTML/small-file EOF, resolve it NOW!
@@ -4562,9 +4816,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
         let canFallbackToSignedIn = !wasSignedIn && GoogleDriveAuthSession.shared.hasSignedInSession
 
-        let isQuotaHTML = lowerHTML.contains("quota exceeded")
-            || lowerHTML.contains("too many users have viewed")
-            || lowerHTML.contains("quá nhiều người dùng")
+        let isQuotaHTML = DrivePublicResolver.isQuotaExceededHTML(rec.html)
         let isLoginHTML = lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin")
 
         if isQuotaHTML && !wasSignedIn, let fid {
@@ -4793,6 +5045,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             return false
         }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
+        if CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) { return false }
         let hdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
         if DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isCloudHost(url) {
             if hdrs.isEmpty && isAirPlayOutputActive() {
@@ -5052,7 +5305,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
 
     static func diagnosticErrorMessage(status: Int, html: String) -> String {
         let lower = html.lowercased()
-        if lower.contains("quota exceeded") || lower.contains("too many users have viewed") || status == 429 {
+        if DrivePublicResolver.isQuotaExceededHTML(html) || status == 429 {
             return "Nguồn đám mây đã vượt giới hạn lượt tải (HTTP \(status)). Hãy thử lại sau hoặc đổi đường truyền."
         }
         if status == 401 || status == 403 || lower.contains("servicelogin") {

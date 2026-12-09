@@ -132,6 +132,10 @@ final class AppModel {
     var localBookmarks: [LocalFolderBookmark] = []
     var linkedStorageProfiles: [LinkedStorageProfile] = []
     var activeLinkedStorageID: String? = nil
+    var pendingMagnetURL: String? = nil
+    var pendingVaultTabRequest: String? = nil
+    var pendingVaultTransientRoute: Route? = nil
+    static let cloudTransientSourceID = SourceID(rawValue: "cloud.vault.transient")
     var dismissedDocumentsSubpaths: Set<String> = []
     var browseStates: [String: SourceBrowseState] = [:]
     var sourceRuntimeByID: [String: SourceRuntimeRecord] = [:] {
@@ -141,6 +145,25 @@ final class AppModel {
     var activeLinkedStorageProfile: LinkedStorageProfile? {
         guard let id = activeLinkedStorageID else { return nil }
         return linkedStorageProfiles.first(where: { $0.id == id })
+    }
+
+    /// Opens a file directly from Cloud Vault Browser or PikPak instant torrent-to-stream without polluting user sources.
+    func openTransientCloudItem(_ item: CatalogItem, titlePrefix: String) {
+        let sid = Self.cloudTransientSourceID
+        transientSearchItems["\(sid.rawValue)::\(item.id)"] = item
+        switch item.kind {
+        case .cinema, .shortFilm, .shorts:
+            cinemaSession.presentFullscreen(sourceID: sid, item: item)
+        case .music:
+            activeAudioSourceID = sid
+            activeAudioItem = item
+            activeAudioQueueEntries = [(sourceID: sid, item: item)]
+            activeAudioQueue = [item]
+            activeAudioQueueIndex = 0
+            presentMiniPlayer = true
+        case .manga, .novel:
+            pendingVaultTransientRoute = .item(sid.rawValue, item.id)
+        }
     }
 
     var passwords: [String: PasswordHash] = [:]
@@ -267,6 +290,17 @@ final class AppModel {
     static let defaultHentaiParkBundleID = SourceID(rawValue: "hentaipark.meine.bundle")
     static let defaultVaxNovelBundleID = SourceID(rawValue: "vax.meine.novel")
     static let defaultVaxMovieBundleID = SourceID(rawValue: "vax.meine.movie")
+    static let defaultVaxAnimeBundleID = SourceID(rawValue: "vax.meine.anime")
+    static let defaultVaxShortBundleID = SourceID(rawValue: "vax.meine.short")
+
+    static func defaultVaxBundleID(for category: VaxRepoCategory) -> SourceID {
+        switch category {
+        case .novel: return defaultVaxNovelBundleID
+        case .movie: return defaultVaxMovieBundleID
+        case .anime: return defaultVaxAnimeBundleID
+        case .short: return defaultVaxShortBundleID
+        }
+    }
 
     func defaultHentaiParkMergeTargetID() -> SourceID? {
         if let existing = sources.first(where: { $0.id == Self.defaultHentaiParkBundleID }) {
@@ -276,7 +310,7 @@ final class AppModel {
     }
 
     func defaultVaxMergeTargetID(for category: VaxRepoCategory) -> SourceID? {
-        let targetID = (category == .novel) ? Self.defaultVaxNovelBundleID : Self.defaultVaxMovieBundleID
+        let targetID = Self.defaultVaxBundleID(for: category)
         if let existing = sources.first(where: { $0.id == targetID }) {
             return existing.id
         }
@@ -288,7 +322,9 @@ final class AppModel {
         func isMangaBundle(_ src: SourceManifest) -> Bool {
             if src.id == Self.defaultHentaiParkBundleID
                 || src.id == Self.defaultVaxNovelBundleID
-                || src.id == Self.defaultVaxMovieBundleID {
+                || src.id == Self.defaultVaxMovieBundleID
+                || src.id == Self.defaultVaxAnimeBundleID
+                || src.id == Self.defaultVaxShortBundleID {
                 return false
             }
             return src.id.rawValue == "meine.manga.verified-bundle"
@@ -1167,6 +1203,8 @@ final class AppModel {
             var playable = track
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
+            } else if let linkedDeferred = downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
+                playable.streamURL = linkedDeferred.absoluteString
             }
             audioEngine.applyAudioMode(
                 spatial: audioSpatialMode,
@@ -1181,7 +1219,11 @@ final class AppModel {
             publishBackgroundNowPlaying()
             let following = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0)?.item }
             let automixOn = audioAutomixEnabled
-            let isCloudTrack = track.streamURL.flatMap(MediaLocator.url).map {
+            let trackURL = track.streamURL.flatMap(MediaLocator.url)
+            let isGoogleDriveTrack = trackURL.map {
+                !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
+            } ?? false
+            let isCloudTrack = trackURL.map {
                 !$0.isFileURL && (CloudDriveResolver.isDeferredCloudURL($0) || DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isCloudHost($0))
             } ?? false
             backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
@@ -1189,7 +1231,8 @@ final class AppModel {
                 guard !Task.isCancelled else { return }
                 let needsLocalFile = await MainActor.run { [weak self] in
                     guard let self, self.activeAudioItem?.id == trackID else { return false }
-                    return self.audioEngine.requiresLocalEngineFallback || automixOn
+                    // Never trigger a duplicate whole-file Drive download solely for Automix while streaming!
+                    return self.audioEngine.requiresLocalEngineFallback || (automixOn && !isGoogleDriveTrack)
                 }
                 if needsLocalFile || !isCloudTrack {
                     let saved = await AudioStreamCache.shared.cacheInBackground(item: track, sourceIDKey: sid.rawValue)
@@ -1352,6 +1395,7 @@ final class AppModel {
         if activate {
             activeLinkedStorageID = profile.id
         }
+        CloudDriveResolver.syncLinkedProfiles(linkedStorageProfiles)
         persistSoon()
     }
 
@@ -1361,6 +1405,7 @@ final class AppModel {
         if activeLinkedStorageID == id {
             activeLinkedStorageID = linkedStorageProfiles.first?.id
         }
+        CloudDriveResolver.syncLinkedProfiles(linkedStorageProfiles)
         persistSoon()
     }
 
@@ -1896,10 +1941,25 @@ final class AppModel {
               let sIdx = sources.firstIndex(where: { $0.id == sourceID }) else { return [] }
 
         func normalizedSiteKey(_ up: UpstreamDescriptor) -> String {
+            let profileID = (up.config["linkedProfileID"]?.string ?? "").lowercased()
+            let folderPath = (up.config["path"]?.string ?? up.config["folderID"]?.string ?? up.config["folderName"]?.string ?? "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                .lowercased()
+            let scriptURL = (up.config["scriptURL"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !scriptURL.isEmpty {
+                return "\(up.kind.rawValue)|script|\(scriptURL)"
+            }
+            if !profileID.isEmpty || up.kind == .pikpak || up.kind == .local {
+                return "\(up.kind.rawValue)|\(profileID)|\(folderPath)|\(up.id.lowercased())"
+            }
             if let raw = up.primaryEndpointURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased(), !raw.isEmpty {
                 if let u = URL(string: raw), let host = u.host?.lowercased() {
                     let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
                     let lang = (up.config["lang"]?.string ?? "").lowercased()
+                    let pathSuffix = folderPath.isEmpty ? u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() : folderPath
+                    if up.kind.isCloudStorage {
+                        return "\(up.kind.rawValue)|\(cleanHost)|\(pathSuffix)"
+                    }
                     return "\(up.kind.rawValue)|\(cleanHost)|\(lang)"
                 }
                 return "\(up.kind.rawValue)|\(raw)"
@@ -1908,6 +1968,24 @@ final class AppModel {
         }
 
         let sourceKey = sourceID.rawValue
+        // Retroactively tag pre-existing untagged items with `up:<firstID>` when converting a single-upstream source into a multi-upstream Personal Source!
+        if sources[sIdx].upstreams.count == 1,
+           let origUID = sources[sIdx].upstreams.first?.id,
+           !origUID.isEmpty {
+            let upTag = "up:\(origUID)"
+            var cat = sources[sIdx].catalog
+            var changed = false
+            for idx in cat.indices {
+                if !cat[idx].tags.contains(where: { $0.hasPrefix("up:") }) {
+                    cat[idx].tags.append(upTag)
+                    changed = true
+                }
+            }
+            if changed {
+                sources[sIdx].catalog = cat
+            }
+        }
+
         var existingUps = sources[sIdx].upstreams
         var existingByKey: [String: Int] = [:]
         var existingIDs = Set<String>()
@@ -2616,19 +2694,25 @@ final class AppModel {
                 sourceIDRaw: manifest.id.rawValue,
                 relativeDocumentsSubpath: resolvedRelSubpath
             )
-            localBookmarks.removeAll {
-                $0.sourceIDRaw == manifest.id.rawValue
+            let removedBookmarks = localBookmarks.filter {
+                ($0.sourceIDRaw == manifest.id.rawValue && $0.upstreamID == nil)
                     || (resolvedRelSubpath != nil && $0.relativeDocumentsSubpath == resolvedRelSubpath)
                     || ($0.sourceIDRaw == nil && $0.name == record.name)
             }
+            for oldBM in removedBookmarks {
+                if let prev = activeScopedURLs.removeValue(forKey: oldBM.id), prev != folderURL {
+                    prev.stopAccessingSecurityScopedResource()
+                }
+            }
+            localBookmarks.removeAll { bm in removedBookmarks.contains(where: { $0.id == bm.id }) }
             localBookmarks.append(record)
             bookmarksDirty = true
 
             if accessed {
-                if let prev = activeScopedURLs[manifest.id.rawValue], prev != folderURL {
+                if let prev = activeScopedURLs[record.id], prev != folderURL {
                     prev.stopAccessingSecurityScopedResource()
                 }
-                activeScopedURLs[manifest.id.rawValue] = folderURL
+                activeScopedURLs[record.id] = folderURL
                 LocalFileAccessBroker.shared.registerRoot(folderURL, forSourceID: manifest.id.rawValue)
                 LocalFileAccessBroker.shared.notifyBookmarksReady()
             }
@@ -2853,12 +2937,30 @@ final class AppModel {
             bookmarksDirty = true
         }
         if resolved.accessed {
-            if let prev = activeScopedURLs[manifest.id.rawValue], prev != resolved.url {
+            if let prev = activeScopedURLs[bookmark.id], prev != resolved.url {
                 prev.stopAccessingSecurityScopedResource()
             }
-            activeScopedURLs[manifest.id.rawValue] = resolved.url
-            LocalFileAccessBroker.shared.registerRoot(resolved.url, forSourceID: manifest.id.rawValue)
+            activeScopedURLs[bookmark.id] = resolved.url
+            let brokerKey = bookmark.upstreamID.map { "\(bookmark.sourceIDRaw ?? manifest.id.rawValue)::\($0)" } ?? manifest.id.rawValue
+            LocalFileAccessBroker.shared.registerRoot(resolved.url, forSourceID: brokerKey)
+            LocalFileAccessBroker.shared.registerRoot(resolved.url, forSourceID: bookmark.sourceIDRaw ?? manifest.id.rawValue)
             LocalFileAccessBroker.shared.notifyBookmarksReady()
+        }
+        if let upID = bookmark.upstreamID,
+           let parentRaw = bookmark.sourceIDRaw,
+           let pIdx = sources.firstIndex(where: { $0.id.rawValue == parentRaw }) {
+            let upTag = "up:\(upID)"
+            let taggedIncoming = manifest.catalog.map { item -> CatalogItem in
+                var copy = item
+                if !copy.tags.contains(upTag) { copy.tags.append(upTag) }
+                return copy
+            }
+            let others = sources[pIdx].catalog.filter { !$0.tags.contains(upTag) }
+            sources[pIdx].catalog = others + preserveHarvestedMetadata(incoming: taggedIncoming, existing: sources[pIdx].catalog)
+            invalidateSourceCaches(for: sources[pIdx].id)
+            persistSoon()
+            showHUD("Đã quét \(taggedIncoming.count) mục từ \(bookmark.name)")
+            return true
         }
         if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
             let existingSource = sources[idx]
@@ -2882,10 +2984,53 @@ final class AppModel {
         return true
     }
 
+    /// Attaches a local folder security-scoped bookmark as an upstream inside a Personal Multi-Type Source
+    /// without overwriting or deleting sibling upstreams or revoking their security scopes.
+    func attachLocalFolderBookmark(
+        name: String,
+        bookmarkData: Data,
+        filterKind: MediaKind?,
+        to sourceID: SourceID,
+        upstreamID: String
+    ) {
+        let bm = LocalFolderBookmark(
+            id: UUID().uuidString,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Thư mục máy" : name,
+            bookmarkData: bookmarkData,
+            addedAt: Date(),
+            filterKindRaw: filterKind?.rawValue,
+            sourceIDRaw: sourceID.rawValue,
+            relativeDocumentsSubpath: nil,
+            upstreamID: upstreamID
+        )
+        localBookmarks.removeAll { $0.sourceIDRaw == sourceID.rawValue && $0.upstreamID == upstreamID }
+        localBookmarks.append(bm)
+        bookmarksDirty = true
+        persistSoon()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.rescanLocalBookmark(bm)
+        }
+    }
+
     func deleteLocalBookmark(_ bookmarkID: String) {
         guard let bm = localBookmarks.first(where: { $0.id == bookmarkID }) else { return }
         localBookmarks.removeAll { $0.id == bookmarkID }
         bookmarksDirty = true
+        if let scoped = activeScopedURLs.removeValue(forKey: bookmarkID) {
+            scoped.stopAccessingSecurityScopedResource()
+        }
+        if let upID = bm.upstreamID,
+           let rawSID = bm.sourceIDRaw,
+           let sIdx = sources.firstIndex(where: { $0.id.rawValue == rawSID }) {
+            let upTag = "up:\(upID)"
+            sources[sIdx].upstreams.removeAll { $0.id == upID }
+            sources[sIdx].catalog.removeAll { $0.tags.contains(upTag) }
+            invalidateSourceCaches(for: sources[sIdx].id)
+            LocalFileAccessBroker.shared.unregisterRoot(forSourceID: "\(rawSID)::\(upID)")
+            persistSoon()
+            return
+        }
         if let rawSID = bm.sourceIDRaw {
             removeSource(SourceID(rawValue: rawSID))
         } else {
@@ -3067,10 +3212,17 @@ final class AppModel {
         return scanned.count
     }
 
-    /// Handles `meine://` OAuth deep links, `tachiyomi://` / `mihon://` repo links, AND files/folders opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
+    /// Handles `meine://` OAuth deep links, `magnet:` torrents, `tachiyomi://` / `mihon://` repo links, AND files/folders opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
     func handleIncomingExternalURL(_ url: URL) {
         if !url.isFileURL {
             let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "magnet" {
+                pendingMagnetURL = url.absoluteString
+                pendingVaultTabRequest = "cloud"
+                activeRootTab = 1
+                showHUD("Đã nhận liên kết Magnet — mở Kho Cloud / PikPak…")
+                return
+            }
             if scheme == "meine" {
                 let handled = AIProviderOAuthSession.shared.handleDeepLinkCallback(url)
                 if handled {
@@ -3085,6 +3237,23 @@ final class AppModel {
                     activeRootTab = 0
                     showHUD("Đang mở kho tiện ích…")
                 }
+            }
+            return
+        }
+
+        // Handle `.torrent` files directly by converting info-dict to canonical magnet URI and routing to PikPak Cloud Vault!
+        if url.pathExtension.lowercased() == "torrent" {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let parsed = try TorrentBencodeParser.parse(data: data)
+                pendingMagnetURL = parsed.magnetURI
+                pendingVaultTabRequest = "cloud"
+                activeRootTab = 1
+                showHUD("Đã đọc torrent: \(parsed.displayName)")
+            } catch {
+                showError("Không thể đọc tệp .torrent: \(error.localizedDescription)")
             }
             return
         }
@@ -3310,12 +3479,33 @@ final class AppModel {
                     manifest.name = bookmark.name
                 }
                 if resolved.accessed {
-                    if let prev = activeScopedURLs[manifest.id.rawValue], prev != resolved.url {
+                    if let prev = activeScopedURLs[bookmark.id], prev != resolved.url {
                         prev.stopAccessingSecurityScopedResource()
                     }
-                    activeScopedURLs[manifest.id.rawValue] = resolved.url
-                    LocalFileAccessBroker.shared.registerRoot(resolved.url, forSourceID: manifest.id.rawValue)
+                    activeScopedURLs[bookmark.id] = resolved.url
+                    let brokerKey = bookmark.upstreamID.map { "\(bookmark.sourceIDRaw ?? manifest.id.rawValue)::\($0)" } ?? manifest.id.rawValue
+                    LocalFileAccessBroker.shared.registerRoot(resolved.url, forSourceID: brokerKey)
+                    LocalFileAccessBroker.shared.registerRoot(resolved.url, forSourceID: bookmark.sourceIDRaw ?? manifest.id.rawValue)
                     anyScopedActivated = true
+                }
+                if let upID = bookmark.upstreamID,
+                   let parentRaw = bookmark.sourceIDRaw,
+                   let pIdx = updatedSources.firstIndex(where: { $0.id.rawValue == parentRaw }) {
+                    let upTag = "up:\(upID)"
+                    let taggedIncoming = manifest.catalog.map { item -> CatalogItem in
+                        var copy = item
+                        if !copy.tags.contains(upTag) { copy.tags.append(upTag) }
+                        return copy
+                    }
+                    let others = updatedSources[pIdx].catalog.filter { !$0.tags.contains(upTag) }
+                    let mergedCat = others + preserveHarvestedMetadata(incoming: taggedIncoming, existing: updatedSources[pIdx].catalog)
+                    if mergedCat != updatedSources[pIdx].catalog {
+                        invalidateSourceCaches(for: updatedSources[pIdx].id)
+                        updatedSources[pIdx].catalog = mergedCat
+                        refreshedAny = true
+                        sourcesChanged = true
+                    }
+                    continue
                 }
                 pendingSplitCatalogIDs.remove(manifest.id.rawValue)
                 if let idx = updatedSources.firstIndex(where: { $0.id == manifest.id }) {
@@ -4015,6 +4205,19 @@ final class AppModel {
         if let scoped = activeScopedURLs.removeValue(forKey: id.rawValue) {
             scoped.stopAccessingSecurityScopedResource()
         }
+        let ownedBookmarks = localBookmarks.filter { $0.sourceIDRaw == id.rawValue }
+        for bm in ownedBookmarks {
+            if let scoped = activeScopedURLs.removeValue(forKey: bm.id) {
+                scoped.stopAccessingSecurityScopedResource()
+            }
+            if let upID = bm.upstreamID {
+                LocalFileAccessBroker.shared.unregisterRoot(forSourceID: "\(id.rawValue)::\(upID)")
+            }
+        }
+        if !ownedBookmarks.isEmpty {
+            localBookmarks.removeAll { $0.sourceIDRaw == id.rawValue }
+            bookmarksDirty = true
+        }
         LocalFileAccessBroker.shared.unregisterRoot(forSourceID: id.rawValue)
         activeHydrationTasks[id.rawValue]?.cancel()
         activeHydrationTasks.removeValue(forKey: id.rawValue)
@@ -4156,8 +4359,21 @@ final class AppModel {
     }
 
     func allShortsForContinuousFeed(sourceID: SourceID, startingWith item: CatalogItem) -> [CatalogItem] {
-        let catalog = source(byID: sourceID)?.catalog ?? [item]
-        return ShortsFeedBuilder.buildContinuousFeed(startingWith: item, in: catalog)
+        var combined: [CatalogItem] = []
+        if let src = source(byID: sourceID) {
+            let activeIDs = effectiveUpstreamIDs(for: src)
+            let state = browseState(for: sourceID, upstreamIDs: activeIDs)
+            if !state.items.isEmpty {
+                combined.append(contentsOf: state.items)
+            }
+            if !src.catalog.isEmpty {
+                combined.append(contentsOf: src.catalog)
+            }
+        }
+        if combined.isEmpty {
+            combined = [item]
+        }
+        return ShortsFeedBuilder.buildContinuousFeed(startingWith: item, in: combined)
     }
 
     @discardableResult
@@ -5767,6 +5983,7 @@ final class AppModel {
             if let ltl = blob.lyricTranslationLanguage { lyricTranslationLanguage = ltl }
             if let linked = blob.linkedStorageProfiles { linkedStorageProfiles = linked }
             activeLinkedStorageID = blob.activeLinkedStorageID
+            CloudDriveResolver.syncLinkedProfiles(linkedStorageProfiles)
             if let dismissed = blob.dismissedDocumentsSubpaths { dismissedDocumentsSubpaths = Set(dismissed) }
             if let mt = blob.mangaTranslationSettings { mangaTranslationSettings = mt }
             isRestoringPersistence = true
@@ -6379,7 +6596,8 @@ final class AppModel {
             aiProviderSecrets: exportedAISecrets,
             cloudSecrets: exportedCloudSecrets,
             linkedStorageProfiles: linkedStorageProfiles.isEmpty ? nil : linkedStorageProfiles,
-            linkedStorageSecrets: exportedStorageSecrets
+            linkedStorageSecrets: exportedStorageSecrets,
+            activeLinkedStorageID: activeLinkedStorageID
         )
         return try BackupCodec.export(payload: payload, pin: pin)
     }
@@ -6409,6 +6627,9 @@ final class AppModel {
             if let profiles = payload.linkedStorageProfiles {
                 for p in profiles where !linkedStorageProfiles.contains(where: { $0.id == p.id }) {
                     linkedStorageProfiles.append(p)
+                }
+                if activeLinkedStorageID == nil {
+                    activeLinkedStorageID = payload.activeLinkedStorageID ?? profiles.first?.id
                 }
             }
         } else {
@@ -6448,9 +6669,10 @@ final class AppModel {
             }
             if let profiles = payload.linkedStorageProfiles {
                 linkedStorageProfiles = profiles
-                activeLinkedStorageID = profiles.first?.id
+                activeLinkedStorageID = payload.activeLinkedStorageID ?? profiles.first?.id
             }
         }
+        CloudDriveResolver.syncLinkedProfiles(linkedStorageProfiles)
         if let rules = payload.phoneticRules { phoneticRules = rules }
         theme.background = HSBColor(baseHex: payload.themeHex, saturation: payload.saturation, brightness: payload.brightness)
         if payload.includeSecrets {

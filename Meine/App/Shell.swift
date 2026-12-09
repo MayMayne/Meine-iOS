@@ -176,6 +176,7 @@ struct RootTabView: View {
     var body: some View {
         @Bindable var app = app
         @Bindable var cinemaSession = app.cinemaSession
+        @Bindable var pikpakVerifier = PikPakVerificationCoordinator.shared
         ZStack {
             MetallicCanvasBackground()
 
@@ -206,8 +207,15 @@ struct RootTabView: View {
             ClipboardAlertHost()
         }
         .onChange(of: tab) { _, next in
-            app.activeRootTab = next
+            if app.activeRootTab != next {
+                app.activeRootTab = next
+            }
             tabBarChrome.resetScroll()
+        }
+        .onChange(of: app.activeRootTab) { _, targetTab in
+            if tab != targetTab {
+                tab = targetTab
+            }
         }
         .onChange(of: app.pendingCrossSourceSearch) { _, pending in
             guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
@@ -245,6 +253,17 @@ struct RootTabView: View {
                 NavigationStack {
                     CinemaPlayerView(sourceID: sid, item: item)
                 }
+            }
+        }
+        .sheet(item: $pikpakVerifier.activeChallenge, onDismiss: {
+            pikpakVerifier.finish(succeeded: false)
+        }) { challenge in
+            PikPakWebAuthSheet(
+                title: "Xác minh PikPak",
+                subtitle: challenge.reason,
+                startURL: challenge.verificationURL ?? URL(string: "https://mypikpak.com/drive/all")!
+            ) { ok in
+                pikpakVerifier.finish(succeeded: ok)
             }
         }
     }
@@ -752,6 +771,7 @@ private enum HomeSheet: Identifiable {
     case keiyoushiBrowser(MihonRepoIndex, SourceID?)
     case liveTVHub
     case reverseImageSearch
+    case personalSourceEditor(SourceID)
 
     var id: String {
         switch self {
@@ -768,6 +788,7 @@ private enum HomeSheet: Identifiable {
         case .keiyoushiBrowser(let repo, let target): return "kei-\(repo.repoURL)-\(target?.rawValue ?? "new")"
         case .liveTVHub: return "liveTVHub"
         case .reverseImageSearch: return "reverseImageSearch"
+        case .personalSourceEditor(let sid): return "personalEdit-\(sid.rawValue)"
         }
     }
 }
@@ -945,6 +966,8 @@ struct HomeView: View {
             }
         case .reverseImageSearch:
             ReverseImageSearchView()
+        case .personalSourceEditor(let sid):
+            PersonalSourceBuilderSheet(existingSourceID: sid)
         }
     }
 
@@ -1483,7 +1506,118 @@ struct HomeView: View {
                 webURL: siteWebURL,
                 accent: accent
             )
-            .padding(.bottom, 18)
+            .padding(.bottom, 14)
+        }
+
+        // Personal Multi-Type Source bar: 1-tap category filter + "+ Thêm nguồn / thể loại" wizard!
+        let combinedKinds: Set<MediaKind> = {
+            var set = Set(scopedAllWorks.map(\.kind))
+            for w in browseState.works { set.insert(w.kind) }
+            return set
+        }()
+        if source.isPersonal || combinedKinds.count >= 2 {
+            let catPairs: [(label: String, symbol: String)] = {
+                var out: [(String, String)] = [("Tất cả", "square.grid.2x2.fill")]
+                if combinedKinds.contains(.cinema) || combinedKinds.contains(.shortFilm) { out.append(("Phim", "film.fill")) }
+                if combinedKinds.contains(.shorts) { out.append(("Shorts", "play.rectangle.on.rectangle.fill")) }
+                if combinedKinds.contains(.manga) { out.append(("Truyện tranh", "book.pages.fill")) }
+                if combinedKinds.contains(.novel) { out.append(("Tiểu thuyết", "text.book.closed.fill")) }
+                if combinedKinds.contains(.music) { out.append(("Nhạc", "music.note")) }
+                return out
+            }()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if source.isPersonal {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .personalSourceEditor(source.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.caption.weight(.bold))
+                                Text("Thêm nguồn")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .background(accent, in: app.theme.pillShape())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(catPairs, id: \.label) { entry in
+                        let picked = selectedCategory == entry.label
+                        Button {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                selectedCategory = entry.label
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: entry.symbol)
+                                    .font(.caption2.weight(.semibold))
+                                Text(entry.label)
+                                    .font(.caption.weight(picked ? .bold : .medium))
+                            }
+                            .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .background(
+                                picked ? AnyShapeStyle(accent) : AnyShapeStyle(app.theme.chipUnselectedFill),
+                                in: app.theme.pillShape()
+                            )
+                            .overlay(
+                                app.theme.pillShape()
+                                    .strokeBorder(picked ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.bottom, 14)
+        }
+
+        // 1-tap TikTok-style continuous vertical Shorts feed launcher whenever Shorts items exist!
+        let quickShortLaunchItem: CatalogItem? = shortsItems.first
+            ?? browseState.items.first(where: { $0.kind == .shorts })
+            ?? scopedAllWorks.first(where: { $0.kind == .shorts })?.primaryItem
+        if let firstShort = quickShortLaunchItem,
+           (selectedCategory == "Tất cả" || selectedCategory == "Shorts") {
+            let shortCount = max(shortsItems.count, browseState.items.filter { $0.kind == .shorts }.count)
+            Button {
+                HapticTap.medium()
+                homePath.append(Route.item(source.id.rawValue, firstShort.id, nil))
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(accent.opacity(0.18))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "play.rectangle.on.rectangle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(accent)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Lướt Shorts ngay")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(app.theme.inkColor)
+                        Text("Dạng lướt dọc liên tục · Kèm danh sách tập phía dưới\(shortCount > 1 ? " (\(shortCount) mục)" : "")")
+                            .font(.caption2)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(accent)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius + 4, border: accent.opacity(0.35))
+            }
+            .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
+            .padding(.bottom, 16)
         }
 
         if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
@@ -1632,7 +1766,24 @@ struct HomeView: View {
                 .meineSurface(.card, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                 .padding(.bottom, 18)
             } else {
-                let browseWorks = browseState.works
+                let rawBrowseWorks = browseState.works
+                let browseWorks: [CatalogWork] = {
+                    guard selectedCategory != "Tất cả" else { return rawBrowseWorks }
+                    switch selectedCategory {
+                    case "Phim":
+                        return rawBrowseWorks.filter { $0.kind == .cinema || $0.kind == .shortFilm }
+                    case "Shorts":
+                        return rawBrowseWorks.filter { $0.kind == .shorts }
+                    case "Truyện tranh":
+                        return rawBrowseWorks.filter { $0.kind == .manga }
+                    case "Tiểu thuyết":
+                        return rawBrowseWorks.filter { $0.kind == .novel }
+                    case "Nhạc":
+                        return rawBrowseWorks.filter { $0.kind == .music }
+                    default:
+                        return rawBrowseWorks
+                    }
+                }()
                 let customCols = source.design?.gridColumns
                 let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
                 if !browseWorks.isEmpty {
@@ -2826,7 +2977,17 @@ struct HomeView: View {
     private func mergedHubBody(viewportWidth: CGFloat) -> some View {
         let sources = app.effectiveMergedSources
         let perSourceWorks: [(SourceManifest, [CatalogWork])] = sources.map { src in
-            let works = app.groupedWorks(for: src).filter { mergedKindFilter == nil || $0.kind == mergedKindFilter }
+            let catalogWorks = app.groupedWorks(for: src)
+            let effUps = app.effectiveUpstreamIDs(for: src)
+            let browseWorks = app.browseState(for: src.id, upstreamIDs: effUps).works
+            var combined = catalogWorks
+            if !browseWorks.isEmpty {
+                var seen = Set(catalogWorks.map(\.id))
+                for bw in browseWorks where seen.insert(bw.id).inserted {
+                    combined.append(bw)
+                }
+            }
+            let works = combined.filter { mergedKindFilter == nil || $0.kind == mergedKindFilter }
             return (src, works)
         }
         let mergedWorks: [(SourceManifest, CatalogWork)] = perSourceWorks.flatMap { src, works in
@@ -6114,6 +6275,7 @@ private enum VaultSheet: Identifiable {
 private enum VaultTab: String, CaseIterable, Identifiable {
     case playlists
     case downloads
+    case cloud
     case saved
 
     var id: String { rawValue }
@@ -6122,6 +6284,7 @@ private enum VaultTab: String, CaseIterable, Identifiable {
         switch self {
         case .playlists: return "Playlist"
         case .downloads: return "Tải về"
+        case .cloud: return "Kho Cloud"
         case .saved: return "Đã lưu"
         }
     }
@@ -6130,6 +6293,7 @@ private enum VaultTab: String, CaseIterable, Identifiable {
         switch self {
         case .playlists: return "music.note.list"
         case .downloads: return "arrow.down.circle"
+        case .cloud: return "externaldrive.badge.icloud"
         case .saved: return "bookmark"
         }
     }
@@ -6170,7 +6334,9 @@ struct VaultView: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     vaultTabBar
 
-                    kindFilterBar
+                    if activeTab != .cloud {
+                        kindFilterBar
+                    }
 
                     switch activeTab {
                     case .playlists:
@@ -6184,6 +6350,9 @@ struct VaultView: View {
 
                     case .downloads:
                         DownloadsManagerSectionView(filterKind: filterKind)
+
+                    case .cloud:
+                        CloudVaultBrowserView()
 
                     case .saved:
                         savedItemsSection
@@ -6202,6 +6371,20 @@ struct VaultView: View {
             }
             .onDisappear {
                 ScrollMotionGate.shared.isScrolling = false
+            }
+            .onChange(of: app.pendingVaultTabRequest, initial: true) { _, req in
+                guard let req else { return }
+                if req == "cloud" {
+                    activeTab = .cloud
+                } else if req == "downloads" {
+                    activeTab = .downloads
+                }
+                app.pendingVaultTabRequest = nil
+            }
+            .onChange(of: app.pendingVaultTransientRoute) { _, route in
+                guard let route else { return }
+                app.pendingVaultTransientRoute = nil
+                vaultPath.append(route)
             }
             .background(Color.clear)
             .meineTransparentNavigation()
@@ -6245,7 +6428,7 @@ struct VaultView: View {
                 switch route {
                 case .item(let source, let id, let chapterIdx):
                     let sid = SourceID(rawValue: source)
-                    if app.source(byID: sid) != nil,
+                    if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID),
                        let item = app.item(sourceID: sid, itemID: id) {
                         PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
                     } else {
@@ -6344,6 +6527,14 @@ struct VaultView: View {
                         switch tab {
                         case .downloads:
                             VaultDownloadBadgeText(selected: selected)
+                        case .cloud:
+                            let count = app.linkedStorageProfiles.count
+                            if count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .lineLimit(1)
+                                    .opacity(selected ? 0.85 : 0.65)
+                            }
                         case .playlists:
                             let count = app.visibleCollections.count
                             if count > 0 {

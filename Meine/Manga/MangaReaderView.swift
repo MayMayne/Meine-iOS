@@ -101,6 +101,10 @@ struct MangaReaderView: View {
     @State private var appendingNextChapter = false
     @State private var chapterStreamGeneration = 0
     @State private var chapterListDescending = false
+    @State private var initialVisiblePageReady = true
+    @State private var initialVisiblePageGateTask: Task<Void, Never>?
+    @State private var cachedContextDigest = ""
+    @State private var cachedContextDigestKey = ""
 
     @State private var mode: ReadingMode = .webtoon
     @State private var zonePreset: TapZonePreset = .outerEdges
@@ -940,7 +944,7 @@ struct MangaReaderView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 20)
         .onAppear {
-            if nextChapter != nil && !isNextAlreadyLoaded {
+            if initialVisiblePageReady && nextChapter != nil && !isNextAlreadyLoaded {
                 Task { await appendNextChapterIfNeeded() }
             }
         }
@@ -956,10 +960,13 @@ struct MangaReaderView: View {
             }
             pageIndex = idx
         }
-        Task { await chapter.cache.updateWindow(around: idx, autoCrop: autoCrop) }
+        if initialVisiblePageReady {
+            Task { await chapter.cache.updateWindow(around: idx, autoCrop: autoCrop) }
+        }
 
-        // Preload & append next chapter earlier (`pageCount - 6`) so chapter transitions feel instantaneous!
-        if let lastLoaded = loadedChapters.last,
+        // Preload & append next chapter earlier (`pageCount - 6`) once initial visible page is painted!
+        if initialVisiblePageReady,
+           let lastLoaded = loadedChapters.last,
            chapter.chapterIndex == lastLoaded.chapterIndex,
            idx >= max(0, chapter.pageCount - 6),
            chapter.chapterIndex + 1 < seriesChapters.count {
@@ -1038,7 +1045,11 @@ struct MangaReaderView: View {
     @ViewBuilder
     private func pageSlot(chapter: LoadedMangaChapter, index: Int, width: CGFloat, height: CGFloat?, stageSize: CGSize) -> some View {
         let ctx = activeMangaContext
-        let ctxDigest = bubbleTranslateEnabled ? MangaBubbleTranslationEngine.contextDigest(for: ctx) : ""
+        let ctxDigest = bubbleTranslateEnabled
+            ? (cachedContextDigestKey == activeMangaContextKey && !cachedContextDigest.isEmpty
+                ? cachedContextDigest
+                : MangaBubbleTranslationEngine.contextDigest(for: ctx))
+            : ""
         Group {
             if chapter.hasExternalMedia {
                 MangaCachedPageView(
@@ -2312,7 +2323,48 @@ struct MangaReaderView: View {
         guard chapterStreamGeneration == gen else { return }
         loadedChapters = [firstChap]
         restore(for: firstChap)
-        await firstChap.cache.updateWindow(around: pageIndex, autoCrop: autoCrop)
+        refreshCachedContextDigest()
+        armInitialVisiblePageGate(for: firstChap, startPage: pageIndex, generation: gen)
+    }
+
+    private func refreshCachedContextDigest() {
+        let key = activeMangaContextKey
+        cachedContextDigestKey = key
+        cachedContextDigest = MangaBubbleTranslationEngine.contextDigest(for: app.context(for: key))
+    }
+
+    /// Loads the initially visible page FIRST (whether Page 0, resumed Page 17, or last page),
+    /// then unlocks background prefetch & next-chapter append immediately (or after a 2.5s safety timeout).
+    private func armInitialVisiblePageGate(for chapter: LoadedMangaChapter, startPage: Int, generation gen: Int) {
+        initialVisiblePageGateTask?.cancel()
+        initialVisiblePageGateTask = nil
+        let targetPage = min(max(startPage, 0), max(chapter.pageCount - 1, 0))
+        guard chapter.hasExternalMedia else {
+            initialVisiblePageReady = true
+            return
+        }
+        if chapter.cache.syncCachedImage(at: targetPage, autoCrop: autoCrop) != nil {
+            initialVisiblePageReady = true
+            Task { await chapter.cache.updateWindow(around: targetPage, autoCrop: autoCrop) }
+            return
+        }
+        initialVisiblePageReady = false
+        let crop = autoCrop
+        initialVisiblePageGateTask = Task { @MainActor in
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    _ = await chapter.cache.image(at: targetPage, autoCrop: crop)
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .milliseconds(2500))
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+            guard !Task.isCancelled, chapterStreamGeneration == gen else { return }
+            initialVisiblePageReady = true
+            await chapter.cache.updateWindow(around: targetPage, autoCrop: crop)
+        }
     }
 
     private func downloadRemoteComicArchiveIfNeeded(rawStream: String) async -> String? {
@@ -2752,7 +2804,8 @@ struct MangaReaderView: View {
         pageIndex = startPage
         scrollBox.offset = 0
         scrollBox.anchorAtChromeShow = 0
-        await targetChap.cache.updateWindow(around: startPage, autoCrop: autoCrop)
+        refreshCachedContextDigest()
+        armInitialVisiblePageGate(for: targetChap, startPage: startPage, generation: gen)
         if mode == .webtoon && targetChap.pageCount > 0 {
             webtoonJumpID = MangaChapterPageID(chapterID: targetChap.item.id, pageIndex: startPage)
         }

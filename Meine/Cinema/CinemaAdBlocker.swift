@@ -569,6 +569,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private var pendingStartContinuations: [CheckedContinuation<UInt16, Never>] = []
     private var learnedSignaturesByHost: [String: Set<String>] = [:]
     private var statsByPlaylist: [String: (segments: Int, seconds: Double)] = [:]
+    private var inlinePlaylists: [String: (body: String, touchedAt: Date)] = [:]
 
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: "meine.hls.ad.sigs") as? [String: [String]] {
@@ -590,7 +591,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
 
     /// Starts the local loopback proxy on an ephemeral port if not running and returns a proxied `.m3u8` URL.
     func proxiedURL(for upstreamURL: URL) async -> URL {
-        guard HLSAdCleaner.isHLSURL(upstreamURL),
+        guard !CloudMediaTypeSniffer.isLocalNetworkHost(upstreamURL),
+              HLSAdCleaner.isHLSURL(upstreamURL),
               let scheme = upstreamURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return upstreamURL
@@ -600,8 +602,119 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return makeProxyURL(upstream: upstreamURL, port: port)
     }
 
+    /// Serves an inline `#EXTM3U` payload (e.g., from Vax `m3u8Content` plugins) over `http://127.0.0.1:<port>/inline.m3u8`
+    /// so iOS `AVPlayer` accepts it, rewriting relative segment/key URIs against `baseURL` and registering `headers` on every segment host.
+    func registerInlinePlaylist(_ rawM3U8: String, baseURL: URL?, headers: [String: String]) async -> URL? {
+        guard rawM3U8.contains("#EXTM3U") else { return nil }
+        let port = await ensureStarted()
+        guard port > 0 else { return nil }
+
+        let rewritten: String
+        if let baseURL {
+            if HLSAdCleaner.isMasterPlaylist(rawM3U8) {
+                rewritten = HLSAdCleaner.rewriteMasterPlaylist(rawM3U8, baseURL: baseURL) { variant in
+                    variant
+                }
+            } else {
+                rewritten = Self.resolveRelativeHLSURIs(rawM3U8, baseURL: baseURL)
+            }
+        } else {
+            rewritten = rawM3U8
+        }
+
+        // Register required Referer/Origin/User-Agent headers on every segment/key host referenced inside the playlist
+        if !headers.isEmpty {
+            var seenHosts = Set<String>()
+            if let baseHost = baseURL?.host?.lowercased() {
+                seenHosts.insert(baseHost)
+                CloudHTTPAuthRegistry.shared.register(
+                    host: baseHost,
+                    headers: headers,
+                    allowHTTP: baseURL?.scheme?.lowercased() == "http"
+                )
+            }
+            for line in rewritten.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+                var candidateURLs: [URL] = []
+                if !t.hasPrefix("#"), let u = URL(string: t) {
+                    candidateURLs.append(u)
+                } else if t.contains("URI=\"") {
+                    if let r1 = t.range(of: "URI=\""),
+                       let r2 = t[r1.upperBound...].range(of: "\"") {
+                        let uriStr = String(t[r1.upperBound..<r2.lowerBound])
+                        if let u = URL(string: uriStr) { candidateURLs.append(u) }
+                    }
+                }
+                for u in candidateURLs {
+                    guard let h = u.host?.lowercased(), !CloudMediaTypeSniffer.isLocalNetworkHost(u) else { continue }
+                    if seenHosts.insert(h).inserted {
+                        CloudHTTPAuthRegistry.shared.register(
+                            host: h,
+                            headers: headers,
+                            allowHTTP: u.scheme?.lowercased() == "http"
+                        )
+                    }
+                }
+            }
+        }
+
+        let id = String(StableHash.sha256Hex(of: "\(baseURL?.absoluteString ?? "")|\(rewritten.prefix(512))|\(rewritten.count)").prefix(16))
+        stateLock.lock()
+        inlinePlaylists[id] = (rewritten, Date())
+        if inlinePlaylists.count > 16 {
+            let oldest = inlinePlaylists.sorted { $0.value.touchedAt < $1.value.touchedAt }.prefix(inlinePlaylists.count - 16)
+            for (k, _) in oldest { inlinePlaylists.removeValue(forKey: k) }
+        }
+        stateLock.unlock()
+
+        var urlStr = "http://127.0.0.1:\(port)/inline.m3u8?id=\(id)"
+        if let baseURL {
+            let encoded = Data(baseURL.absoluteString.utf8)
+                .base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            urlStr += "&u=\(encoded)"
+        }
+        return URL(string: urlStr)
+    }
+
+    private static func resolveRelativeHLSURIs(_ raw: String, baseURL: URL) -> String {
+        let lines = raw.components(separatedBy: .newlines)
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                out.append(line)
+                continue
+            }
+            if !trimmed.hasPrefix("#") {
+                if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL {
+                    out.append(resolved.absoluteString)
+                } else {
+                    out.append(trimmed)
+                }
+            } else if trimmed.contains("URI=\"") {
+                var replaced = line
+                if let r1 = replaced.range(of: "URI=\""),
+                   let r2 = replaced[r1.upperBound...].range(of: "\"") {
+                    let uriStr = String(replaced[r1.upperBound..<r2.lowerBound])
+                    if let resolved = URL(string: uriStr, relativeTo: baseURL)?.absoluteURL {
+                        replaced.replaceSubrange(r1.upperBound..<r2.lowerBound, with: resolved.absoluteString)
+                    }
+                }
+                out.append(replaced)
+            } else {
+                out.append(line)
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
     static func decodeUpstreamURL(from proxyURL: URL) -> URL? {
-        guard proxyURL.path.contains("proxy.m3u8"),
+        guard proxyURL.path.contains("proxy.m3u8") || proxyURL.path.contains("inline.m3u8"),
               let comps = URLComponents(url: proxyURL, resolvingAgainstBaseURL: false),
               let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value else {
             return nil
@@ -747,8 +860,29 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             }
             let parts = firstLine.split(separator: " ")
             guard parts.count >= 2,
-                  let comps = URLComponents(string: "http://127.0.0.1\(parts[1])"),
-                  let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
+                  let comps = URLComponents(string: "http://127.0.0.1\(parts[1])") else {
+                self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
+                return
+            }
+            if comps.path.contains("inline.m3u8"),
+               let inlineID = comps.queryItems?.first(where: { $0.name == "id" })?.value {
+                self.stateLock.lock()
+                let hit = self.inlinePlaylists[inlineID]?.body
+                if hit != nil { self.inlinePlaylists[inlineID]?.touchedAt = Date() }
+                self.stateLock.unlock()
+                if let bodyStr = hit {
+                    self.sendResponse(
+                        conn: conn,
+                        status: "200 OK",
+                        contentType: "application/vnd.apple.mpegurl",
+                        body: Data(bodyStr.utf8)
+                    )
+                } else {
+                    self.sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+                }
+                return
+            }
+            guard let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
                   let upstream = Self.decodeBase64URLString(encoded) else {
                 self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
                 return
@@ -1716,6 +1850,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return false }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
+        if CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) && headers.isEmpty {
+            return false
+        }
         if CloudMediaTypeSniffer.isCloudHost(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) {
             return true
         }

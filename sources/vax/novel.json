@@ -42,7 +42,7 @@
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/doctruyen14.png",
       "author": "VAAPP",
       "description": "Đọc truyện sex, truyện ma, truyện teen, truyện tình cảm",
-      "isNSFW": false
+      "isNSFW": true
     },
     {
       "key": "lmvn",
@@ -120,7 +120,7 @@
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenc.png",
       "author": "VAAPP",
       "description": "Đọc truyện online miễn phí — TruyenC.Com",
-      "isNSFW": false
+      "isNSFW": true
     },
     {
       "key": "truyendich",
@@ -176,8 +176,8 @@
     },
     {
       "key": "vnmetruyen",
-      "id": "metruyenhot",
-      "name": "MeTruyenHot",
+      "id": "vnmetruyen",
+      "name": "MeTruyenHot VN",
       "version": "1.0.0",
       "type": "NOVEL",
       "file": "vnmetruyen_plugin.js",

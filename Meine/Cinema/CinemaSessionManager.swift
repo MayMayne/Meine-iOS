@@ -83,6 +83,10 @@ final class CinemaSessionManager {
     var aspectMode: CinemaAspectMode = .fit
     var videoSize: CGSize = CGSize(width: 16, height: 9)
     var miniCorner: MiniPlayerCorner = .bottomTrailing
+    /// Fast-start transcoded Google Drive progressive streams (`*.c.drive.google.com/videoplayback`) cached per item so MiniPlayer & quality menu persist seamlessly.
+    var driveFastPlaybackByItemID: [String: DrivePlaybackResult] = [:]
+    /// Per-item user Drive quality override: `nil` = Smart Auto, `-1` = Raw Original file, `> 0` = explicit Drive `itag` (37/22/59/18).
+    var selectedDriveQualityTagByItemID: [String: Int] = [:]
 
     @ObservationIgnored var pendingSeekTarget: Double? = nil
     @ObservationIgnored var pendingSeekDeadline: Date? = nil

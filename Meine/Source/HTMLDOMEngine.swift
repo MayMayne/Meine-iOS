@@ -155,12 +155,25 @@ final class HTMLNode: @unchecked Sendable {
         }
     }
 
+    private var cachedClassSource: String?
+    private var cachedClassTokens: Set<String> = []
+
+    func hasClass(_ cls: String) -> Bool {
+        let raw = attributes["class"] ?? ""
+        if raw.isEmpty { return false }
+        if cachedClassSource != raw {
+            cachedClassSource = raw
+            cachedClassTokens = Set(raw.split(whereSeparator: \.isWhitespace).map(String.init))
+        }
+        return cachedClassTokens.contains(cls)
+    }
+
     func select(_ selector: String) -> [HTMLNode] {
         CSSSelectorEngine.select(selector, in: self)
     }
 
     func selectFirst(_ selector: String) -> HTMLNode? {
-        CSSSelectorEngine.select(selector, in: self).first
+        CSSSelectorEngine.selectFirst(selector, in: self)
     }
 
     private static let blockTags: Set<String> = [
@@ -570,10 +583,7 @@ enum CSSSelectorEngine {
             if let tag, tag != "*" && node.tagName != tag { return false }
             if let id, node.attr("id") != id { return false }
             if !classes.isEmpty {
-                let rawClass = node.attr("class")
-                guard !rawClass.isEmpty else { return false }
-                let tokens = rawClass.split(whereSeparator: \.isWhitespace).map(String.init)
-                for cls in classes where !tokens.contains(cls) { return false }
+                for cls in classes where !node.hasClass(cls) { return false }
             }
             for check in attrs {
                 let exists = node.attributes.keys.contains { $0.caseInsensitiveCompare(check.name) == .orderedSame }
@@ -631,6 +641,29 @@ enum CSSSelectorEngine {
 
     private struct ComplexSelector {
         var parts: [(combinator: Combinator?, simple: SimpleSelector)]
+    }
+
+    static func selectFirst(_ rawSelector: String, in root: HTMLNode) -> HTMLNode? {
+        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let groups = splitTopLevel(trimmed, by: ",")
+        let parsedGroups = groups.compactMap { parseComplexSelector($0) }
+        guard !parsedGroups.isEmpty else { return nil }
+
+        func visitFirst(_ node: HTMLNode) -> HTMLNode? {
+            for child in node.children where child.isElement {
+                for sel in parsedGroups {
+                    if matchesComplex(child, selector: sel, stopAt: root) {
+                        return child
+                    }
+                }
+                if let hit = visitFirst(child) {
+                    return hit
+                }
+            }
+            return nil
+        }
+        return visitFirst(root)
     }
 
     static func select(_ rawSelector: String, in root: HTMLNode) -> [HTMLNode] {

@@ -5,6 +5,7 @@ import UIKit
 /// Single-Player Pool for Vertical 9:16 Shorts (Section 8.3):
 /// Strictly maintains ONE active AVPlayer instance while adjacent slots show lightweight posters
 /// and stream their initial 2 MB (moov atom + initial I-Frames) from local disk cache.
+@MainActor
 final class ShortsPlayerPool {
     static let shared = ShortsPlayerPool()
 
@@ -13,6 +14,10 @@ final class ShortsPlayerPool {
     private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
     private var endObserver: NSObjectProtocol?
     private var preferredRate: Float = 1.0
+    private var attachGeneration: UInt64 = 0
+    private weak var boundCanvas: ShortsPlayerCanvas?
+    private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
+    private var aspectTask: Task<Void, Never>?
     var autoLoop: Bool = true
     var onPlayToEnd: (() -> Void)?
     var count: Int { 1 }
@@ -20,23 +25,26 @@ final class ShortsPlayerPool {
     init() {
         player = AVPlayer()
         player.actionAtItemEnd = .none
-        player.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = true
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let self,
-                  let finishedItem = note.object as? AVPlayerItem,
-                  finishedItem === self.player.currentItem else { return }
-            if self.autoLoop {
-                self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-                self.player.play()
-                if abs(self.preferredRate - 1.0) > 0.01 {
-                    self.player.rate = self.preferredRate
+            let finishedItem = note.object as? AVPlayerItem
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let finishedItem,
+                      finishedItem === self.player.currentItem else { return }
+                if self.autoLoop {
+                    self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                    self.player.play()
+                    if abs(self.preferredRate - 1.0) > 0.01 {
+                        self.player.rate = self.preferredRate
+                    }
+                } else {
+                    self.onPlayToEnd?()
                 }
-            } else {
-                self.onPlayToEnd?()
             }
         }
     }
@@ -66,6 +74,8 @@ final class ShortsPlayerPool {
     }
 
     func bind(_ canvas: ShortsPlayerCanvas, videoGravity: AVLayerVideoGravity = .resizeAspectFill) {
+        boundCanvas = canvas
+        preferredGravity = videoGravity
         if canvas.playerLayer.player !== player {
             canvas.playerLayer.player = player
         }
@@ -75,8 +85,13 @@ final class ShortsPlayerPool {
         canvas.backgroundColor = .black
     }
 
-    func attach(url: URL?, cacheKey: String? = nil) {
+    func attach(url: URL?, upstreamURL: URL? = nil, cacheKey: String? = nil) {
+        attachGeneration &+= 1
+        let gen = attachGeneration
+        aspectTask?.cancel()
+        aspectTask = nil
         preferredRate = 1.0
+
         guard let url else {
             player.replaceCurrentItem(with: nil)
             activeLoader?.cancelAll()
@@ -84,8 +99,18 @@ final class ShortsPlayerPool {
             return
         }
 
-        // Only engage the 2MB disk proxy when BOTH prefix AND valid total contentLength exist!
+        let headerTarget = upstreamURL ?? url
+        let isHLS = HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
+        let isLocalNet = CloudStreamResourceLoader.isLocalNetworkHost(url)
+        let isVaxScheme = url.scheme?.lowercased() == "vax"
+
+        // Only engage the 2MB disk proxy for non-HLS remote MP4s when BOTH prefix AND valid total contentLength exist!
+        // Skip Google Drive fast-start `videoplayback` URLs (already `moov`-at-byte-24 on Google's edge CDN with IP/TTL tokens).
         if !url.isFileURL,
+           !isHLS,
+           !isLocalNet,
+           !isVaxScheme,
+           !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
            let cacheKey,
            let cached = ShortsPreloader.loadCachedEntry(key: cacheKey),
            cached.totalLength > 0,
@@ -102,7 +127,9 @@ final class ShortsPlayerPool {
             activeLoader = loader
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 4
+            player.automaticallyWaitsToMinimizeStalling = false
             player.replaceCurrentItem(with: item)
+            inspectNaturalAspect(for: asset, generation: gen)
             return
         }
 
@@ -111,9 +138,35 @@ final class ShortsPlayerPool {
         }
         activeLoader?.cancelAll()
         activeLoader = nil
-        let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 4
+
+        // Always keep stall-minimization ON for HLS/network streams (prevents black-frame stalls on Vax m3u8),
+        // and OFF only for instant local file playback.
+        player.automaticallyWaitsToMinimizeStalling = isHLS || !url.isFileURL
+
+        let assetOptions = CloudHTTPAuthRegistry.shared.avAssetOptions(for: headerTarget)
+        let asset = AVURLAsset(url: url, options: assetOptions.isEmpty ? nil : assetOptions)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = isHLS ? 6 : 4
         player.replaceCurrentItem(with: item)
+        inspectNaturalAspect(for: asset, generation: gen)
+    }
+
+    private func inspectNaturalAspect(for asset: AVURLAsset, generation gen: UInt64) {
+        aspectTask = Task { @MainActor [weak self] in
+            guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+                  let track = tracks.first else { return }
+            let rawSize = (try? await track.load(.naturalSize)) ?? .zero
+            let transform = (try? await track.load(.preferredTransform)) ?? .identity
+            guard let self, !Task.isCancelled, self.attachGeneration == gen else { return }
+            let transformed = rawSize.applying(transform)
+            let w = abs(transformed.width)
+            let h = abs(transformed.height)
+            guard w > 1, h > 1, let canvas = self.boundCanvas else { return }
+            let targetGravity: AVLayerVideoGravity = (w > h * 1.05) ? .resizeAspect : self.preferredGravity
+            if canvas.playerLayer.videoGravity != targetGravity {
+                canvas.playerLayer.videoGravity = targetGravity
+            }
+        }
     }
 
     func play() {
@@ -179,13 +232,18 @@ enum ShortsPreloader {
     }
 
     static func preload(url: URL, key: String) async {
-        guard !url.isFileURL else { return }
+        guard !url.isFileURL,
+              !HLSAdCleaner.isHLSURL(url),
+              !CloudStreamResourceLoader.isLocalNetworkHost(url),
+              !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
+              url.scheme?.lowercased() != "vax" else { return }
         let dest = cacheFileURL(for: key)
         if FileManager.default.fileExists(atPath: dest.path),
            FileManager.default.fileExists(atPath: metaFileURL(for: key).path) { return }
 
         var request = URLRequest(url: url)
         request.setValue("bytes=0-\(byteBudget - 1)", forHTTPHeaderField: "Range")
+        CloudHTTPAuthRegistry.shared.apply(to: &request)
         request.timeoutInterval = 20
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -310,6 +368,7 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         let netEnd64 = requestedEnd64 - 1
         var req = URLRequest(url: originalURL)
         req.setValue("bytes=\(netStart64)-\(netEnd64)", forHTTPHeaderField: "Range")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
         guard let task = session?.dataTask(with: req) else {
             loadingRequest.finishLoading()
             return true

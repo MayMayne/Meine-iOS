@@ -558,6 +558,52 @@ struct AudioPlayerView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 56)
                 .transition(.move(edge: .top).combined(with: .opacity))
+            } else if let errMsg = engine.lastPlaybackErrorMessage, !errMsg.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                        Text(errMsg)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+                        Spacer(minLength: 4)
+                        Button {
+                            engine.lastPlaybackErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            engine.lastPlaybackErrorMessage = nil
+                            playCurrent(seek: max(0, engine.seconds))
+                        } label: {
+                            Label("Thử phát lại", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.accentColor, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(.white.opacity(0.22), lineWidth: 1)
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 56)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .onDisappear {
@@ -6905,11 +6951,16 @@ struct AudioPlayerView: View {
             req.timeoutInterval = 14
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
+            let session = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : MeineNetwork.apiSession
+            if let (data, resp) = try? await session.data(for: req),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                !data.isEmpty,
                !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
+                if useSignedInDrive {
+                    GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+                }
                 if KRCBinaryDecoder.isBinaryKRC(data) {
                     try? await LRUDiskCache.shared.put(key: cacheKey, data: data)
                     return data
@@ -7027,36 +7078,62 @@ struct AudioPlayerView: View {
             var playableItem = track
             if let cachedLocal {
                 playableItem.streamURL = cachedLocal.absoluteString
+            } else if let linkedDeferred = app.downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
+                playableItem.streamURL = linkedDeferred.absoluteString
             } else if LazyZIPArchiveEngine.isLazyZIPURL(playableItem.streamURL),
-                      let rawZip = playableItem.streamURL,
-                      let resolvedZipFile = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
-                playableItem.streamURL = resolvedZipFile.absoluteString
+                      let rawZip = playableItem.streamURL {
+                if let resolvedZipFile = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
+                    playableItem.streamURL = resolvedZipFile.absoluteString
+                } else {
+                    let msg = "Không giải nén được tệp nhạc từ kho lưu trữ."
+                    engine.lastPlaybackErrorMessage = msg
+                    app.showHUD(msg)
+                    return
+                }
             } else if (playableItem.streamURL?.isEmpty ?? true),
                       let detail = playableItem.detailURL,
-                      detail.hasPrefix("vbook://chap|"),
-                      let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail) {
-                if !resolved.headers.isEmpty {
-                    CloudHTTPAuthRegistry.shared.register(
-                        urlPrefix: resolved.streamURL,
-                        headers: resolved.headers,
-                        sourceID: sid.rawValue
-                    )
+                      detail.hasPrefix("vbook://chap|") {
+                if let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail) {
+                    if !resolved.headers.isEmpty {
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: resolved.streamURL,
+                            headers: resolved.headers,
+                            sourceID: sid.rawValue
+                        )
+                    }
+                    playableItem.streamURL = resolved.streamURL
+                } else {
+                    let msg = "Không lấy được luồng phát từ nguồn vBook."
+                    engine.lastPlaybackErrorMessage = msg
+                    app.showHUD(msg)
+                    return
                 }
-                playableItem.streamURL = resolved.streamURL
             } else if (playableItem.streamURL?.isEmpty ?? true),
                       let detail = playableItem.detailURL,
-                      detail.hasPrefix("hentaipark://audio|"),
-                      let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: detail) {
-                if !resolved.headers.isEmpty {
-                    CloudHTTPAuthRegistry.shared.register(
-                        urlPrefix: resolved.streamURL,
-                        headers: resolved.headers,
-                        sourceID: sid.rawValue
-                    )
+                      detail.hasPrefix("hentaipark://audio|") {
+                if let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: detail) {
+                    if !resolved.headers.isEmpty {
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: resolved.streamURL,
+                            headers: resolved.headers,
+                            sourceID: sid.rawValue
+                        )
+                    }
+                    playableItem.streamURL = resolved.streamURL
+                } else {
+                    let msg = "Không lấy được luồng âm thanh từ nguồn."
+                    engine.lastPlaybackErrorMessage = msg
+                    app.showHUD(msg)
+                    return
                 }
-                playableItem.streamURL = resolved.streamURL
             }
             var rawDeferredOrigin: URL? = nil
+            var gateAcquired = false
+            defer {
+                if gateAcquired {
+                    PlaybackBandwidthGate.setActive(false)
+                }
+            }
             if !Task.isCancelled,
                let raw = playableItem.streamURL,
                var url = MediaLocator.url(for: raw),
@@ -7065,12 +7142,13 @@ struct AudioPlayerView: View {
                 // and prior stop() can never cancel the freshly primed stream!
                 engine.stop()
                 PlaybackBandwidthGate.setActive(true)
+                gateAcquired = true
                 if CloudDriveResolver.isDeferredCloudURL(url) {
                     rawDeferredOrigin = url
                     let deferredRes = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sid.rawValue)
                     guard !Task.isCancelled, current.id == trackID else { return }
                     if let err = deferredRes.errorMessage {
-                        PlaybackBandwidthGate.setActive(false)
+                        engine.lastPlaybackErrorMessage = err
                         app.showHUD(err)
                         return
                     }
@@ -7087,7 +7165,7 @@ struct AudioPlayerView: View {
                     )
                     guard !Task.isCancelled, current.id == trackID else { return }
                     if let err = driveRes.errorMessage {
-                        PlaybackBandwidthGate.setActive(false)
+                        engine.lastPlaybackErrorMessage = err
                         app.showHUD(err)
                         return
                     }
@@ -7095,6 +7173,8 @@ struct AudioPlayerView: View {
                 }
             }
             guard !Task.isCancelled, current.id == trackID else { return }
+            gateAcquired = false
+            engine.lastPlaybackErrorMessage = nil
             engine.apply(bands: bands, bass: bassBoost)
             engine.applyAudioMode(
                 spatial: spatialMode,
@@ -8768,6 +8848,18 @@ final class AudioPlaybackEngine {
             return
         }
 
+        let isSampleDemo = item.id.hasPrefix("sample.") || item.id.hasPrefix("demo.")
+        guard (url?.isFileURL == true) || isSampleDemo else {
+            isBuffering = false
+            playing = false
+            PlaybackBandwidthGate.setActive(false)
+            let msg = "Không có liên kết âm thanh hợp lệ để phát bài hát này."
+            lastPlaybackErrorMessage = msg
+            log("ENGINE_ERR", "No playable audio URL for item=\(item.id) raw=\(item.streamURL ?? "nil")")
+            hud(msg)
+            return
+        }
+
         do {
             let localURL = try previewURL(for: item)
             let gen = engineGeneration
@@ -8803,13 +8895,19 @@ final class AudioPlaybackEngine {
                         return
                     }
                     #endif
-                    self.fallbackPlayer(seek: seek)
+                    self.playing = false
+                    let msg = "Không phát được tệp âm thanh: \(error.localizedDescription)"
+                    self.lastPlaybackErrorMessage = msg
+                    hud(msg)
                 }
             }
         } catch {
-            log("ENGINE_ERR", "Preview URL failed: \(error.localizedDescription)")
-            hud("Chuyển sang trình phát dự phòng")
-            fallbackPlayer(seek: seek)
+            isBuffering = false
+            playing = false
+            let msg = "Không mở được tệp âm thanh: \(error.localizedDescription)"
+            lastPlaybackErrorMessage = msg
+            log("ENGINE_ERR", "Local audio open failed: \(error.localizedDescription)")
+            hud(msg)
         }
     }
 
@@ -8916,14 +9014,19 @@ final class AudioPlaybackEngine {
             }
             var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: url) ?? []
             let lowerHost = (url.host ?? "").lowercased()
-            if lowerHost.contains("google") || lowerHost.contains("googleusercontent") {
-                for extraStr in ["https://drive.google.com", "https://drive.usercontent.google.com"] {
-                    if let extraURL = URL(string: extraStr),
-                       let extraCookies = HTTPCookieStorage.shared.cookies(for: extraURL) {
-                        for c in extraCookies where !collectedCookies.contains(where: {
-                            $0.name == c.name && $0.domain == c.domain && $0.path == c.path
-                        }) {
-                            collectedCookies.append(c)
+            if !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url)
+                && (lowerHost.contains("google") || lowerHost.contains("googleusercontent")) {
+                let driveStore = GoogleDriveAuthSession.shared.cookieStorage
+                for extraStr in [url.absoluteString, "https://drive.google.com", "https://drive.usercontent.google.com"] {
+                    if let extraURL = URL(string: extraStr) {
+                        for store in [driveStore, HTTPCookieStorage.shared] {
+                            if let extraCookies = store.cookies(for: extraURL) {
+                                for c in extraCookies where !collectedCookies.contains(where: {
+                                    $0.name == c.name && $0.domain == c.domain && $0.path == c.path
+                                }) {
+                                    collectedCookies.append(c)
+                                }
+                            }
                         }
                     }
                 }
@@ -9116,8 +9219,12 @@ final class AudioPlaybackEngine {
             errorMessage = rec.message
         }
 
-        // Always invalidate poisoned chunk-buffer state immediately, then await Drive URL cache invalidation SEQUENTIALLY!
-        CloudMediaChunkBuffer.shared.invalidate(for: rawOrig)
+        // Preserve already-downloaded NVMe segments on codec/format fallback (non-HTTP error), invalidate only on HTTP/auth errors!
+        if httpStatus != nil {
+            CloudMediaChunkBuffer.shared.invalidate(for: rawOrig)
+        } else {
+            CloudMediaChunkBuffer.shared.resetSessionPreservingDisk(for: rawOrig)
+        }
         LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawOrig)
 
         let failedKey = CloudMediaChunkBuffer.canonicalKey(for: rawOrig)
@@ -9481,7 +9588,7 @@ final class AudioPlaybackEngine {
         let media = VLCMedia(url: vlcResolved.url)
         for opt in vlcResolved.options { media?.addOption(opt) }
         let isChunkBufferedLocal = (vlcResolved.url.host == "127.0.0.1" && (vlcResolved.url.query?.contains("cb=1") ?? false))
-        media?.addOption(isChunkBufferedLocal ? ":network-caching=600" : ":network-caching=1200")
+        media?.addOption(isChunkBufferedLocal ? ":network-caching=1500" : ":network-caching=1200")
         media?.addOption(":file-caching=600")
         media?.addOption(":http-reconnect")
         vp.media = media
@@ -9779,6 +9886,9 @@ final class AudioPlaybackEngine {
                 if let target = activePendingSeek, target > 0.5, vp.isSeekable {
                     let curSec = Double(vp.time.intValue) / 1000.0
                     if curSec < 0 || abs(curSec - target) > 0.8 {
+                        if let up = originalStreamURL, !up.isFileURL {
+                            CloudMediaChunkBuffer.shared.notifySeekInitiated(for: up)
+                        }
                         let clampedMs = Int32(min(max(0, target * 1000.0), Double(Int32.max)))
                         vp.time = VLCTime(int: clampedMs)
                     }

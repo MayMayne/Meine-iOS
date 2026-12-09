@@ -1161,8 +1161,10 @@ actor AudioStreamCache {
     private let maxBytes: Int64 = 450 * 1024 * 1024 // 450 MB rolling audio cache
     private var inFlightTasks: [String: Task<URL?, Never>] = [:]
     private let downloadSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 300
@@ -1268,9 +1270,6 @@ actor AudioStreamCache {
 
                 var req = URLRequest(url: candidate)
                 req.timeoutInterval = 120
-                if CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate) {
-                    req.assumesHTTP3Capable = true
-                }
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
 
@@ -1336,7 +1335,8 @@ actor AudioStreamCache {
     func prefetchNext(item: CatalogItem, sourceIDKey: String? = nil) async {
         guard !Task.isCancelled else { return }
         if let rawLyrics = item.lyricsURL, let lURL = MediaLocator.url(for: rawLyrics), !lURL.isFileURL {
-            let key = "lyrics:\(lURL.absoluteString)"
+            // Match `AudioPlayerView.fetchLyricData` canonical SHA-256 cache key!
+            let key = "lyrics_\(StableHash.sha256Hex(of: lURL.absoluteString))"
             if await LRUDiskCache.shared.get(key: key) == nil {
                 var target = lURL
                 if CloudDriveResolver.isDeferredCloudURL(target) {
@@ -1345,10 +1345,25 @@ actor AudioStreamCache {
                 }
                 var req = URLRequest(url: target)
                 req.timeoutInterval = 14
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
-                if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) {
-                    try? await LRUDiskCache.shared.put(key: key, data: data)
+                let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: target)
+                let session = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : MeineNetwork.apiSession
+                if let (data, resp) = try? await session.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   !data.isEmpty,
+                   !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
+                    if useSignedInDrive {
+                        GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+                    }
+                    let isHTML = !KRCBinaryDecoder.isBinaryKRC(data) && (
+                        TextEncodingDecoder.decode(Data(data.prefix(240)))?.lowercased().contains("<html") == true
+                        || TextEncodingDecoder.decode(Data(data.prefix(240)))?.lowercased().contains("<!doctype html") == true
+                    )
+                    if !isHTML {
+                        try? await LRUDiskCache.shared.put(key: key, data: data)
+                    }
                 }
             }
         }

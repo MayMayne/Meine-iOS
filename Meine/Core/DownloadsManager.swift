@@ -281,6 +281,7 @@ final class OfflineDownloadManager {
     @ObservationIgnored private var recordByKey: [String: DownloadedMediaRecord] = [:]
     private(set) var activeJobs: [String: ActiveDownloadJob] = [:]
     private(set) var failedMessages: [String: String] = [:]
+    private(set) var linkedSyncProgress: [String: Double] = [:]
 
     /// Optional hooks populated by `AppModel` for automatic Linked Storage export.
     @ObservationIgnored var activeLinkedProfileProvider: (() -> LinkedStorageProfile?)?
@@ -330,8 +331,8 @@ final class OfflineDownloadManager {
                 return
             }
             let valid = decoded.filter { rec in
-                FileManager.default.fileExists(atPath: dir.appendingPathComponent(rec.localMediaFile).path)
-                    || rec.linkedSyncState == .synced
+                (!rec.localMediaFile.isEmpty && FileManager.default.fileExists(atPath: dir.appendingPathComponent(rec.localMediaFile).path))
+                    || (rec.linkedSyncState == .synced && !(rec.linkedRemotePath ?? "").isEmpty)
             }
             let needsPrune = valid.count != decoded.count
             await MainActor.run { [weak self] in
@@ -392,8 +393,10 @@ final class OfflineDownloadManager {
         if let job = activeJobs[key] {
             return .downloading(job.progress)
         }
-        if let rec = recordByKey[key], !rec.localMediaFile.isEmpty {
-            return .completed
+        if let rec = recordByKey[key] {
+            if !rec.localMediaFile.isEmpty || (rec.linkedSyncState == .synced && !(rec.linkedRemotePath ?? "").isEmpty) {
+                return .completed
+            }
         }
         if let err = failedMessages[key] {
             return .failed(err)
@@ -405,7 +408,7 @@ final class OfflineDownloadManager {
         _ = records
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         guard let rec = recordByKey[key] else { return false }
-        return !rec.localMediaFile.isEmpty
+        return !rec.localMediaFile.isEmpty || (rec.linkedSyncState == .synced && !(rec.linkedRemotePath ?? "").isEmpty)
     }
 
     func record(forKey key: String) -> DownloadedMediaRecord? {
@@ -417,6 +420,19 @@ final class OfflineDownloadManager {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         guard let rec = recordByKey[key], !rec.localMediaFile.isEmpty else { return nil }
         return filesDirectory.appendingPathComponent(rec.localMediaFile)
+    }
+
+    /// Returns a deferred `meine-cloud://linked?...` URL when an item was synced in `.linkedOnly` mode (local file reclaimed).
+    func linkedPlaybackDeferredURL(sourceID: SourceID, itemID: String) -> String? {
+        let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
+        guard let rec = recordByKey[key],
+              rec.localMediaFile.isEmpty,
+              rec.linkedSyncState == .synced,
+              let profileID = rec.linkedProfileID, !profileID.isEmpty,
+              let remotePath = rec.linkedRemotePath, !remotePath.isEmpty else {
+            return nil
+        }
+        return CloudStorageRouter.deferredLinkedURL(profileID: profileID, remotePath: remotePath, name: rec.title)
     }
 
     func localSubtitleURL(sourceID: SourceID, itemID: String) -> URL? {
@@ -907,6 +923,10 @@ final class OfflineDownloadManager {
             onNotice?("Chưa liên kết kho lưu trữ trong Cài đặt → Bộ nhớ đệm")
             return
         }
+        guard !rec.localMediaFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            onNotice?("Không còn tệp cục bộ trên máy để đẩy lại")
+            return
+        }
         let localURL = filesDirectory.appendingPathComponent(rec.localMediaFile)
         guard FileManager.default.fileExists(atPath: localURL.path) else {
             onNotice?("Không còn tệp cục bộ trên máy để đẩy lại")
@@ -927,9 +947,9 @@ final class OfflineDownloadManager {
         onNotice: ((String) -> Void)?
     ) {
         syncTasks[key]?.cancel()
-        guard let rec = recordByKey[key] else { return }
+        guard let rec = recordByKey[key], !rec.localMediaFile.isEmpty else { return }
         let localMediaURL = filesDirectory.appendingPathComponent(rec.localMediaFile)
-        let localSubURL = rec.localSubtitleFileName.map { filesDirectory.appendingPathComponent($0) }
+        let localSubURL = rec.localSubtitleFileName.flatMap { $0.isEmpty ? nil : filesDirectory.appendingPathComponent($0) }
         let ext = localMediaURL.pathExtension.isEmpty ? "bin" : localMediaURL.pathExtension
         let sourceName = sourceNameLookup?(rec.sourceID) ?? "Meine"
         let relPath = LinkedStoragePathBuilder.relativePath(
@@ -939,10 +959,14 @@ final class OfflineDownloadManager {
             ext: ext
         )
         let secret = LinkedStorageVault.load(for: profile.id)
+        linkedSyncProgress[key] = 0.02
 
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.syncTasks.removeValue(forKey: key) }
+            defer {
+                self.syncTasks.removeValue(forKey: key)
+                self.linkedSyncProgress.removeValue(forKey: key)
+            }
 
             var lastError: Error?
             var uploadedPath: String?
@@ -959,9 +983,13 @@ final class OfflineDownloadManager {
                         localFileURL: localMediaURL,
                         relativePath: relPath,
                         profile: profile,
-                        secret: secret
+                        secret: secret,
+                        onProgress: { [weak self] ratio in
+                            Task { @MainActor [weak self] in
+                                self?.linkedSyncProgress[key] = ratio
+                            }
+                        }
                     )
-                    // Best-effort export of companion subtitle sidecar when present
                     if let localSubURL, FileManager.default.fileExists(atPath: localSubURL.path) {
                         let subExt = localSubURL.pathExtension.isEmpty ? "srt" : localSubURL.pathExtension
                         let subRelPath = LinkedStoragePathBuilder.relativePath(
@@ -989,7 +1017,7 @@ final class OfflineDownloadManager {
                 let cleanedLocal = profile.policy == .linkedOnly
                 if cleanedLocal {
                     let subToRemove = localSubURL
-                    let lyricToRemove = rec.localLyricFile.map { self.filesDirectory.appendingPathComponent($0) }
+                    let lyricToRemove = rec.localLyricFile.flatMap { $0.isEmpty ? nil : self.filesDirectory.appendingPathComponent($0) }
                     await Task.detached(priority: .utility) {
                         try? FileManager.default.removeItem(at: localMediaURL)
                         if let subToRemove { try? FileManager.default.removeItem(at: subToRemove) }
@@ -1187,13 +1215,16 @@ final class OfflineDownloadManager {
     func delete(key: String) {
         cancel(key: key)
         if let rec = records.first(where: { $0.key == key }) {
-            let files = [rec.localMediaFile, rec.localLyricFile, rec.localCoverFile, rec.localSubtitleFileName].compactMap { $0 }
+            let files = [rec.localMediaFile, rec.localLyricFile, rec.localCoverFile, rec.localSubtitleFileName]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }
             for f in files {
                 try? FileManager.default.removeItem(at: filesDirectory.appendingPathComponent(f))
             }
         }
         records.removeAll { $0.key == key }
         failedMessages.removeValue(forKey: key)
+        linkedSyncProgress.removeValue(forKey: key)
         persistIndex()
     }
 
@@ -1206,6 +1237,7 @@ final class OfflineDownloadManager {
         syncTasks.removeAll()
         activeJobs.removeAll()
         failedMessages.removeAll()
+        linkedSyncProgress.removeAll()
         let dir = filesDirectory
         Self.indexIOQueue.async {
             if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
@@ -1232,8 +1264,8 @@ final class OfflineDownloadManager {
             return
         }
         let valid = decoded.filter { rec in
-            FileManager.default.fileExists(atPath: filesDirectory.appendingPathComponent(rec.localMediaFile).path)
-                || rec.linkedSyncState == .synced
+            (!rec.localMediaFile.isEmpty && FileManager.default.fileExists(atPath: filesDirectory.appendingPathComponent(rec.localMediaFile).path))
+                || (rec.linkedSyncState == .synced && !(rec.linkedRemotePath ?? "").isEmpty)
         }
         records = valid
         if valid.count != decoded.count {
@@ -1576,7 +1608,8 @@ struct DownloadsManagerSectionView: View {
                 .foregroundStyle(.green)
                 .lineLimit(1)
         case .uploading:
-            Label("Đang đẩy…", systemImage: "icloud.and.arrow.up")
+            let pct = app.downloads.linkedSyncProgress[rec.key].map { " \(Int(($0 * 100).rounded()))%" } ?? "…"
+            Label("Đang đẩy\(pct)", systemImage: "icloud.and.arrow.up")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(app.theme.filledAccentColor)
                 .lineLimit(1)

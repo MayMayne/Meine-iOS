@@ -246,13 +246,19 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
 
     private struct LockWaiter {
         let id: UUID
+        let highPriority: Bool
         let continuation: CheckedContinuation<Bool, Never>
     }
 
     private var webView: WKWebView?
+    private var canvasHookWebView: WKWebView?
+    private var mediaAdBlockRuleList: WKContentRuleList?
+    private var didCompileBlockRules = false
     private var isBusy = false
     private var waiters: [LockWaiter] = []
     private var navContinuation: CheckedContinuation<Bool, Never>?
+    private var activeNavigation: WKNavigation?
+    private var navGeneration: UInt64 = 0
 
     private override init() {
         super.init()
@@ -265,7 +271,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func acquireLock() async -> Bool {
+    private func acquireLock(highPriority: Bool = false) async -> Bool {
         if Task.isCancelled { return false }
         if !isBusy {
             isBusy = true
@@ -283,7 +289,16 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
                     cont.resume(returning: true)
                     return
                 }
-                waiters.append(LockWaiter(id: waiterID, continuation: cont))
+                let w = LockWaiter(id: waiterID, highPriority: highPriority, continuation: cont)
+                if highPriority {
+                    if let firstLow = waiters.firstIndex(where: { !$0.highPriority }) {
+                        waiters.insert(w, at: firstLow)
+                    } else {
+                        waiters.append(w)
+                    }
+                } else {
+                    waiters.append(w)
+                }
             }
         } onCancel: {
             Task { @MainActor in
@@ -301,15 +316,41 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func ensureWebView(withCanvasHook: Bool) -> WKWebView {
-        if let existing = webView, !withCanvasHook {
-            return existing
+    /// Compiles a lightweight rule list blocking ONLY third-party ad/tracker domains, fonts, and media
+    /// for chapter image extraction — NEVER blocking `image` or `script` so canvas descramblers & Cloudflare stay intact.
+    private func ensureMediaAdBlockRuleList() async -> WKContentRuleList? {
+        if didCompileBlockRules { return mediaAdBlockRuleList }
+        didCompileBlockRules = true
+        let rulesJSON = """
+        [
+          {"trigger":{"url-filter":".*","resource-type":["font","media"]},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://([^/]*\\\\.)?(googlesyndication|doubleclick|google-analytics|googletagmanager|facebook\\\\.net|connect\\\\.facebook|adsrvr|adnxs|popads|popcash|exoclick|juicyads|trafficjunky|mgid|taboola|outbrain|yandex\\\\.ru|mc\\\\.yandex|disqus\\\\.com|disquscdn\\\\.com|histats|onesignal|clarity\\\\.ms)/"},"action":{"type":"block"}}
+        ]
+        """
+        mediaAdBlockRuleList = await withCheckedContinuation { cont in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "meine.headless.chapter.fastblock.v1",
+                encodedContentRuleList: rulesJSON
+            ) { list, _ in
+                cont.resume(returning: list)
+            }
         }
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
-        cfg.allowsInlineMediaPlayback = true
-        cfg.mediaTypesRequiringUserActionForPlayback = .all
+        return mediaAdBlockRuleList
+    }
+
+    private func ensureWebView(withCanvasHook: Bool, attachBlockRules: Bool = false) async -> WKWebView {
         if withCanvasHook {
+            if let existing = canvasHookWebView {
+                existing.navigationDelegate = self
+                return existing
+            }
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .default()
+            cfg.allowsInlineMediaPlayback = true
+            cfg.mediaTypesRequiringUserActionForPlayback = .all
+            if attachBlockRules, let rules = await ensureMediaAdBlockRuleList() {
+                cfg.userContentController.add(rules)
+            }
             let hookJS = """
             (function(){
               if (window.__meineHooked) return;
@@ -373,8 +414,18 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
             wv.customUserAgent = LiveMangaSourceEngine.browserUA
             wv.navigationDelegate = self
+            self.canvasHookWebView = wv
             return wv
         }
+
+        if let existing = webView {
+            existing.navigationDelegate = self
+            return existing
+        }
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = .all
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
         wv.customUserAgent = LiveMangaSourceEngine.browserUA
         wv.navigationDelegate = self
@@ -383,12 +434,14 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     }
 
     private func loadAndAwaitFinish(_ wv: WKWebView, request: URLRequest, timeoutSeconds: Double) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
+        navGeneration &+= 1
+        let gen = navGeneration
+        return await withTaskGroup(of: Bool.self) { group in
             group.addTask { @MainActor in
                 await withCheckedContinuation { cont in
                     self.navContinuation?.resume(returning: false)
                     self.navContinuation = cont
-                    wv.load(request)
+                    self.activeNavigation = wv.load(request)
                 }
             }
             group.addTask {
@@ -397,23 +450,34 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             }
             let first = await group.next() ?? false
             group.cancelAll()
-            self.navContinuation?.resume(returning: false)
-            self.navContinuation = nil
+            if self.navGeneration == gen {
+                self.navContinuation?.resume(returning: false)
+                self.navContinuation = nil
+                self.activeNavigation = nil
+            }
             return first
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard activeNavigation == nil || navigation === activeNavigation else { return }
+        activeNavigation = nil
         navContinuation?.resume(returning: true)
         navContinuation = nil
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard activeNavigation == nil || navigation === activeNavigation else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        activeNavigation = nil
         navContinuation?.resume(returning: false)
         navContinuation = nil
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard activeNavigation == nil || navigation === activeNavigation else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        activeNavigation = nil
         navContinuation?.resume(returning: false)
         navContinuation = nil
     }
@@ -446,13 +510,13 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     /// Loads `url` in an offscreen `WKWebView`, waits for DOM/JS rendering (and passive non-interactive redirects),
     /// syncs cookies to `WebViewCookieBridge`, and returns the rendered HTML or `.needsInteractiveChallenge` if human verification is required.
     func fetchRenderedHTML(url: URL, referer: String? = nil, timeout: Double = 10.0) async -> HeadlessHTMLResult {
-        guard await acquireLock() else {
+        guard await acquireLock(highPriority: false) else {
             return .failed("Đã huỷ yêu cầu tải trang.")
         }
         defer { releaseLock() }
 
         let overallDeadline = Date().addingTimeInterval(max(4.0, timeout))
-        let wv = ensureWebView(withCanvasHook: false)
+        let wv = await ensureWebView(withCanvasHook: false, attachBlockRules: false)
         defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: url)
         if Task.isCancelled { return .failed("Đã huỷ yêu cầu tải trang.") }
@@ -502,24 +566,24 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
                 finalURL = wv.url ?? url
 
                 let challenge = Self.looksLikeInteractiveChallenge(html: lastHTML, title: lastTitle)
-                if !challenge && readyState == "complete" {
+                if !challenge && (readyState == "complete" || readyState == "interactive") {
                     if textLen > 80 && linkCount >= 1 && lastHTML.count > 600 {
                         break
                     }
-                    if lastHTML.count > 600 && abs(lastHTML.count - previousHTMLCount) < 32 {
+                    if readyState == "complete" && lastHTML.count > 600 && abs(lastHTML.count - previousHTMLCount) < 32 {
                         stablePolls += 1
                     } else {
                         stablePolls = 0
                     }
                     previousHTMLCount = lastHTML.count
-                    if stablePolls >= 2 && Date().timeIntervalSince(pollStart) >= 1.5 {
+                    if stablePolls >= 2 && Date().timeIntervalSince(pollStart) >= 1.2 {
                         break
                     }
                 }
             }
             let remaining = overallDeadline.timeIntervalSinceNow
             if remaining <= 0.1 { break }
-            try? await Task.sleep(nanoseconds: UInt64(min(0.45, remaining) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(min(0.35, remaining) * 1_000_000_000))
         }
 
         if let host = finalURL.host {
@@ -538,10 +602,10 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     /// Fetches a JSON endpoint through WebKit (`fetch(url, { credentials: 'include' })`) from its same-origin context
     /// so Cloudflare TLS-fingerprinted APIs (e.g. `hetcuutruyen.net/api/v2`) succeed seamlessly when cookies are present!
     func fetchJSONViaWebView(url: URL, origin: URL, timeout: Double = 10.0) async -> Data? {
-        guard await acquireLock() else { return nil }
+        guard await acquireLock(highPriority: false) else { return nil }
         defer { releaseLock() }
 
-        let wv = ensureWebView(withCanvasHook: false)
+        let wv = await ensureWebView(withCanvasHook: false, attachBlockRules: false)
         defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: origin)
         if Task.isCancelled { return nil }
@@ -558,7 +622,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
                 if !Self.looksLikeInteractiveChallenge(html: html, title: title) && !html.isEmpty {
                     break
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 400_000_000)
             }
             if let host = origin.host {
                 await WebViewCookieBridge.syncFromWebView(for: host)
@@ -583,29 +647,29 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
         return data
     }
 
-    /// Renders a chapter page in a dedicated offscreen `WKWebView` with `Image.src` + `CanvasRenderingContext2D.drawImage`
-    /// `Map` bindings (matching Keiyoushi's `dualeo_hook.js` + `dualeo_pages.js`), walks reader slots in DOM order,
-    /// and returns all real decoded manga page URLs!
-    func extractChapterImagesViaWebView(url: URL, referer: String? = nil, timeout: Double = 18.0) async -> [String] {
-        guard await acquireLock() else { return [] }
+    /// Renders a chapter page in a persistent reusable offscreen `WKWebView` with `Image.src` + `CanvasRenderingContext2D.drawImage`
+    /// `Map` bindings (matching Keiyoushi's `dualeo_hook.js` + `dualeo_pages.js`), blocks only ads/fonts/media (NEVER images),
+    /// and exits early via adaptive quiescence once all reader slots resolve!
+    func extractChapterImagesViaWebView(url: URL, referer: String? = nil, timeout: Double = 14.0) async -> [String] {
+        guard await acquireLock(highPriority: true) else { return [] }
         defer { releaseLock() }
 
-        let wv = ensureWebView(withCanvasHook: true)
+        let wv = await ensureWebView(withCanvasHook: true, attachBlockRules: true)
         defer {
             wv.stopLoading()
-            wv.navigationDelegate = nil
+            _ = wv.loadHTMLString("", baseURL: nil)
         }
         await WebViewCookieBridge.seedWebView(for: url)
         if Task.isCancelled { return [] }
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
+        req.timeoutInterval = min(timeout, 7.0)
         if let referer, !referer.isEmpty {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        _ = await loadAndAwaitFinish(wv, request: req, timeoutSeconds: min(timeout, 9.0))
+        _ = await loadAndAwaitFinish(wv, request: req, timeoutSeconds: min(timeout, 6.5))
 
-        // Walk reader slots in exact DOM order, checking Weak/Map canvas bindings & sibling replacements (Keiyoushi pattern)
+        // Walk reader slots in exact DOM order with adaptive quiescence (exits in <1.5s once all slots resolve, 9s hard cap)
         let scrollAndCollectJS = """
         return await new Promise((resolve) => {
           const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -699,8 +763,8 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
           const run = async () => {
             const startedAt = Date.now();
             let container = findContainer();
-            while ((!container || container.querySelectorAll('img, canvas, .lazy[data-src]').length < 2) && Date.now() - startedAt < 5000) {
-              await sleep(250);
+            while ((!container || container.querySelectorAll('img, canvas, .lazy[data-src]').length < 2) && Date.now() - startedAt < 3500) {
+              await sleep(160);
               container = findContainer();
             }
             const out = [];
@@ -714,24 +778,44 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
                 if (!el.querySelector('img, canvas')) slots.push(el);
               });
               const after = slots.map((el) => el.nextElementSibling);
+              let lastGainAt = Date.now();
+              // Fast pass 1: immediately harvest all statically-present or already-drawn slots in 0ms!
+              let unresolved = [];
               for (let i = 0; i < slots.length; i++) {
-                if (Date.now() - startedAt > 11000) break;
-                const el = slots[i];
-                let found = slotUrl(el);
-                if (!found) {
-                  const slotStart = Date.now();
-                  while (el.isConnected && Date.now() - slotStart < 900) {
-                    try { el.scrollIntoView({ block: 'center' }); } catch(e) {}
-                    await sleep(120);
-                    found = slotUrl(el);
-                    if (found) break;
+                const found = slotUrl(slots[i]);
+                if (found) {
+                  push(found);
+                  lastGainAt = Date.now();
+                } else {
+                  unresolved.push(i);
+                }
+              }
+              // Fast pass 2: only scroll & wait for truly lazy/canvas unresolved slots, with 1.2s quiescence and 9s hard cap
+              if (unresolved.length > 0 && !(slots.length >= 2 && out.length >= slots.length)) {
+                for (let k = 0; k < unresolved.length; k++) {
+                  if (Date.now() - startedAt > 9000) break;
+                  if (out.length >= 4 && Date.now() - lastGainAt > 1200) break;
+                  const i = unresolved[k];
+                  const el = slots[i];
+                  let found = slotUrl(el);
+                  if (!found) {
+                    const slotStart = Date.now();
+                    while (el.isConnected && Date.now() - slotStart < 550 && Date.now() - startedAt < 9000) {
+                      try { el.scrollIntoView({ block: 'center' }); } catch(e) {}
+                      await sleep(90);
+                      found = slotUrl(el);
+                      if (found) break;
+                    }
+                  }
+                  if (!found && !el.isConnected && after[i] && after[i].isConnected) {
+                    const cand = after[i].previousElementSibling;
+                    if (cand && cand !== el) found = slotUrl(cand);
+                  }
+                  if (found) {
+                    push(found);
+                    lastGainAt = Date.now();
                   }
                 }
-                if (!found && !el.isConnected && after[i] && after[i].isConnected) {
-                  const cand = after[i].previousElementSibling;
-                  if (cand && cand !== el) found = slotUrl(cand);
-                }
-                if (found) push(found);
               }
             }
             if (out.length < 2 && Array.isArray(window.__meineImgs)) {

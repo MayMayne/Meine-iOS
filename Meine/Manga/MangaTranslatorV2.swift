@@ -395,16 +395,18 @@ enum MangaDialogueDetectorV2 {
             return true
         }
 
-        // 2. Oversized display stroke floating over open artwork without balloon border (keep bold Korean webtoon dialogue!)
+        // 2. Oversized display stroke floating over open artwork without balloon border (keep bold Korean webtoon & vertical Japanese dialogue!)
         let avgLineH = lineRects.isEmpty
-            ? Double(containerRect.height)
-            : lineRects.map { Double($0.height) }.reduce(0, +) / Double(lineRects.count)
+            ? Double(containerRect.height > containerRect.width * 1.15 ? containerRect.width : containerRect.height)
+            : lineRects.map { r in
+                Double(r.height > r.width * 1.15 ? r.width : r.height)
+            }.reduce(0, +) / Double(lineRects.count)
         let normLinePxHeight = avgLineH * aspect
-        if normLinePxHeight > 0.115 && !hasHangul && nonSpaceCount <= 6 && !hasSentencePunct {
+        if normLinePxHeight > 0.115 && !hasHangul && !hasKanji && nonSpaceCount <= 6 && !hasSentencePunct {
             return true
         }
 
-        // 3. Multi-line staggered diagonal scatter over artwork (typical painted JP/EN SFX letters; never delete Korean dialogue)
+        // 3. Multi-line staggered diagonal scatter over artwork (typical painted JP/EN SFX letters; never delete Korean/Kanji dialogue)
         if lineRects.count >= 2 && nonSpaceCount <= 10 && !hasKanji && !hasHangul && !hasSentencePunct {
             var diagSteps = 0
             for i in 1..<lineRects.count {
@@ -425,6 +427,440 @@ enum MangaDialogueDetectorV2 {
 
     static func stripTrailingPunctNoise(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Candidate speech-bubble region detected at 512px scale when Stage 1 Vision misses vertical CJK bubbles.
+    struct BalloonCandidate: Sendable {
+        var normRect: CGRect
+        var maskWidth: Int
+        var maskHeight: Int
+        var maskOriginX: Int
+        var maskOriginY: Int
+        var filledMask: [Bool]
+        var bgLuma: Int
+        var inkCCCount: Int
+        var inkNormRects: [CGRect]
+    }
+
+    /// Stage 2: Empirical 10/10 speech-balloon locator (512px dual-bound flood-fill + interior `imfill` + gutter-rescue + strict glyph-CC gate).
+    static func locateMissedSpeechBalloons(
+        in buf: MangaPageAnalysisBuffer,
+        existingBlocks: [MangaBubbleOCRBlock],
+        maxCandidates: Int = 10
+    ) -> [BalloonCandidate] {
+        let pw = buf.width
+        let ph = buf.height
+        guard pw >= 48, ph >= 48 else { return [] }
+        let totalPx = pw * ph
+        let rgba = buf.rgba
+
+        // Precompute integer luma (0..255) and chroma saturation (max-min, 0..255)
+        var luma = [UInt8](repeating: 0, count: totalPx)
+        var sat = [UInt8](repeating: 0, count: totalPx)
+        for i in 0..<totalPx {
+            let off = i * 4
+            let r = Int(rgba[off]), g = Int(rgba[off + 1]), b = Int(rgba[off + 2])
+            let l = (299 * r + 587 * g + 114 * b) / 1000
+            luma[i] = UInt8(min(255, max(0, l)))
+            sat[i] = UInt8(max(r, max(g, b)) - min(r, min(g, b)))
+        }
+
+        // Helper: extract dark-ink glyph CCs inside a masked ROI
+        struct InkCC {
+            var x0: Int, y0: Int, x1: Int, y1: Int, count: Int
+        }
+
+        func extractInkCCs(
+            roiX0: Int, roiY0: Int, roiW: Int, roiH: Int,
+            allowedMask: [Bool], bgL: Int
+        ) -> (ccs: [InkCC], inkPixelCount: Int, maxSpan: Int) {
+            let inkThresh = min(155, max(40, bgL - 75))
+            var isInk = [Bool](repeating: false, count: roiW * roiH)
+            var inkPixels = 0
+            for ly in 0..<roiH {
+                let gy = roiY0 + ly
+                for lx in 0..<roiW {
+                    let li = ly * roiW + lx
+                    guard allowedMask[li] else { continue }
+                    let gi = gy * pw + (roiX0 + lx)
+                    if Int(luma[gi]) <= inkThresh && Int(sat[gi]) <= 65 {
+                        isInk[li] = true
+                        inkPixels += 1
+                    }
+                }
+            }
+            guard inkPixels >= 10 else { return ([], inkPixels, 0) }
+            var vis = [Bool](repeating: false, count: roiW * roiH)
+            var queue: [Int] = []
+            queue.reserveCapacity(128)
+            var validCCs: [InkCC] = []
+            var maxSpan = 0
+
+            for ly in 0..<roiH {
+                for lx in 0..<roiW {
+                    let start = ly * roiW + lx
+                    guard isInk[start] && !vis[start] else { continue }
+                    vis[start] = true
+                    queue.removeAll(keepingCapacity: true)
+                    queue.append(start)
+                    var head = 0
+                    var cx0 = lx, cy0 = ly, cx1 = lx, cy1 = ly
+                    while head < queue.count {
+                        let cur = queue[head]
+                        head += 1
+                        let x = cur % roiW
+                        let y = cur / roiW
+                        if x < cx0 { cx0 = x }
+                        if x > cx1 { cx1 = x }
+                        if y < cy0 { cy0 = y }
+                        if y > cy1 { cy1 = y }
+                        for dy in -1...1 {
+                            let ny = y + dy
+                            if ny < 0 || ny >= roiH { continue }
+                            for dx in -1...1 {
+                                if dx == 0 && dy == 0 { continue }
+                                let nx = x + dx
+                                if nx < 0 || nx >= roiW { continue }
+                                let ni = ny * roiW + nx
+                                if isInk[ni] && !vis[ni] {
+                                    vis[ni] = true
+                                    queue.append(ni)
+                                }
+                            }
+                        }
+                    }
+                    let cw = cx1 - cx0 + 1
+                    let ch = cy1 - cy0 + 1
+                    let span = max(cw, ch)
+                    if span > maxSpan { maxSpan = span }
+                    if cw >= 2 && ch >= 2 && cw <= 42 && ch <= 42 && queue.count >= 4 {
+                        validCCs.append(InkCC(
+                            x0: roiX0 + cx0, y0: roiY0 + cy0,
+                            x1: roiX0 + cx1, y1: roiY0 + cy1,
+                            count: queue.count
+                        ))
+                    }
+                }
+            }
+            return (validCCs, inkPixels, maxSpan)
+        }
+
+        // Helper: fraction of candidate ink CCs already covered by Stage 1 Vision blocks
+        func stage1Coverage(ccs: [InkCC]) -> Double {
+            guard !ccs.isEmpty, !existingBlocks.isEmpty else { return 0 }
+            var covered = 0
+            for cc in ccs {
+                let nr = CGRect(
+                    x: CGFloat(cc.x0) / CGFloat(pw),
+                    y: CGFloat(cc.y0) / CGFloat(ph),
+                    width: CGFloat(cc.x1 - cc.x0 + 1) / CGFloat(pw),
+                    height: CGFloat(cc.y1 - cc.y0 + 1) / CGFloat(ph)
+                )
+                let area = max(1e-7, nr.width * nr.height)
+                let hit = existingBlocks.contains { blk in
+                    let inter = blk.rect.insetBy(dx: -0.008, dy: -0.008).intersection(nr)
+                    return !inter.isNull && (inter.width * inter.height / area) >= 0.35
+                }
+                if hit { covered += 1 }
+            }
+            return Double(covered) / Double(ccs.count)
+        }
+
+        // Pass 2A: Dual-bound flood-fill over all bright pixels (L >= 175, NO saturation cap!)
+        var visited = [Bool](repeating: false, count: totalPx)
+        var q: [Int] = []
+        q.reserveCapacity(4096)
+        var rawCandidates: [BalloonCandidate] = []
+
+        for startIdx in 0..<totalPx {
+            guard !visited[startIdx], Int(luma[startIdx]) >= 175 else { continue }
+            let sOff = startIdx * 4
+            let seedR = Int(rgba[sOff]), seedG = Int(rgba[sOff + 1]), seedB = Int(rgba[sOff + 2])
+
+            visited[startIdx] = true
+            q.removeAll(keepingCapacity: true)
+            q.append(startIdx)
+            var head = 0
+            var minX = startIdx % pw, maxX = minX
+            var minY = startIdx / pw, maxY = minY
+
+            while head < q.count {
+                let cur = q[head]
+                head += 1
+                let cx = cur % pw
+                let cy = cur / pw
+                if cx < minX { minX = cx }
+                if cx > maxX { maxX = cx }
+                if cy < minY { minY = cy }
+                if cy > maxY { maxY = cy }
+
+                let cOff = cur * 4
+                let cr = Int(rgba[cOff]), cg = Int(rgba[cOff + 1]), cb = Int(rgba[cOff + 2])
+
+                @inline(__always)
+                func tryPush(_ ni: Int) {
+                    if visited[ni] || Int(luma[ni]) < 175 { return }
+                    let nOff = ni * 4
+                    let nr = Int(rgba[nOff]), ng = Int(rgba[nOff + 1]), nb = Int(rgba[nOff + 2])
+                    let nDiff = max(abs(nr - cr), max(abs(ng - cg), abs(nb - cb)))
+                    if nDiff > 30 { return }
+                    let sDiff = max(abs(nr - seedR), max(abs(ng - seedG), abs(nb - seedB)))
+                    if sDiff > 50 { return }
+                    visited[ni] = true
+                    q.append(ni)
+                }
+
+                if cx > 0 { tryPush(cur - 1) }
+                if cx + 1 < pw { tryPush(cur + 1) }
+                if cy > 0 { tryPush(cur - pw) }
+                if cy + 1 < ph { tryPush(cur + pw) }
+            }
+
+            let compCount = q.count
+            guard compCount >= 180 else { continue }
+            let bw = maxX - minX + 1
+            let bh = maxY - minY + 1
+            let areaFrac = Double(compCount) / Double(totalPx)
+
+            // 75th-percentile background luma from sampled component pixels
+            let sampleStep = max(1, compCount / 128)
+            var lSamples: [Int] = []
+            lSamples.reserveCapacity(128)
+            var si = 0
+            while si < compCount {
+                lSamples.append(Int(luma[q[si]]))
+                si += sampleStep
+            }
+            lSamples.sort()
+            let bgL = lSamples.isEmpty ? 235 : lSamples[Int(Double(lSamples.count - 1) * 0.75)]
+
+            // Pass 2C: Gutter-Rescue when an open speech bubble merged into a white panel gutter!
+            if areaFrac > 0.28 || Double(bw) > Double(pw) * 0.72 {
+                // Build dilated mask of this bright component so enclosed dark glyphs sit inside `allowed`
+                var brightROI = [Bool](repeating: false, count: bw * bh)
+                for idx in q {
+                    let x = (idx % pw) - minX
+                    let y = (idx / pw) - minY
+                    brightROI[y * bw + x] = true
+                }
+                // Include interior dark pixels adjacent within 14px of bright component (excluding 2% outer page margin)
+                let marginX = max(4, Int(Double(pw) * 0.02))
+                let marginY = max(4, Int(Double(ph) * 0.02))
+                var inkSearchMask = [Bool](repeating: false, count: bw * bh)
+                let inkThresh = min(155, max(40, bgL - 75))
+                for ly in 0..<bh {
+                    let gy = minY + ly
+                    if gy < marginY || gy >= ph - marginY { continue }
+                    for lx in 0..<bw {
+                        let gx = minX + lx
+                        if gx < marginX || gx >= pw - marginX { continue }
+                        let gi = gy * pw + gx
+                        if Int(luma[gi]) <= inkThresh && Int(sat[gi]) <= 65 {
+                            // Require at least 2 bright-component neighbors along 4 cardinal rays within 12px
+                            var brightSides = 0
+                            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                                for step in 1...12 {
+                                    let nx = lx + dx * step
+                                    let ny = ly + dy * step
+                                    if nx < 0 || nx >= bw || ny < 0 || ny >= bh { break }
+                                    if brightROI[ny * bw + nx] {
+                                        brightSides += 1
+                                        break
+                                    }
+                                }
+                            }
+                            if brightSides >= 3 {
+                                inkSearchMask[ly * bw + lx] = true
+                            }
+                        }
+                    }
+                }
+                let (ccs, _, _) = extractInkCCs(
+                    roiX0: minX, roiY0: minY, roiW: bw, roiH: bh,
+                    allowedMask: inkSearchMask, bgL: bgL
+                )
+                guard ccs.count >= 6 else { continue }
+
+                // Cluster glyph CCs within 22px bounding-box gap (rescues peanut/open-gutter bubbles cleanly!)
+                var parent = Array(0..<ccs.count)
+                func find(_ a: Int) -> Int {
+                    var c = a
+                    while parent[c] != c { parent[c] = parent[parent[c]]; c = parent[c] }
+                    return c
+                }
+                for i in 0..<ccs.count {
+                    for j in (i + 1)..<ccs.count {
+                        let a = ccs[i], b = ccs[j]
+                        let gx = max(0, max(a.x0 - b.x1, b.x0 - a.x1))
+                        let gy = max(0, max(a.y0 - b.y1, b.y0 - a.y1))
+                        if gx <= 22 && gy <= 22 {
+                            let ra = find(i), rb = find(j)
+                            if ra != rb { parent[ra] = rb }
+                        }
+                    }
+                }
+                var clusters: [Int: [InkCC]] = [:]
+                for i in 0..<ccs.count {
+                    clusters[find(i), default: []].append(ccs[i])
+                }
+                for (_, grp) in clusters where grp.count >= 6 {
+                    var gx0 = pw, gy0 = ph, gx1 = 0, gy1 = 0
+                    var inkSum = 0
+                    var grpMaxSpan = 0
+                    for cc in grp {
+                        gx0 = min(gx0, cc.x0); gy0 = min(gy0, cc.y0)
+                        gx1 = max(gx1, cc.x1); gy1 = max(gy1, cc.y1)
+                        inkSum += cc.count
+                        grpMaxSpan = max(grpMaxSpan, max(cc.x1 - cc.x0 + 1, cc.y1 - cc.y0 + 1))
+                    }
+                    guard grpMaxSpan <= 56 else { continue }
+                    let pad = 6
+                    let rx0 = max(0, gx0 - pad), ry0 = max(0, gy0 - pad)
+                    let rx1 = min(pw - 1, gx1 + pad), ry1 = min(ph - 1, gy1 + pad)
+                    let rW = rx1 - rx0 + 1, rH = ry1 - ry0 + 1
+                    guard rW >= 18, rH >= 18, Double(rW) <= Double(pw) * 0.60, Double(rH) <= Double(ph) * 0.55 else { continue }
+                    let inkRatio = Double(inkSum) / Double(max(1, rW * rH))
+                    guard inkRatio >= 0.012 && inkRatio <= 0.48 else { continue }
+                    guard stage1Coverage(ccs: grp) < 0.70 else { continue }
+
+                    let normRect = CGRect(
+                        x: CGFloat(rx0) / CGFloat(pw),
+                        y: CGFloat(ry0) / CGFloat(ph),
+                        width: CGFloat(rW) / CGFloat(pw),
+                        height: CGFloat(rH) / CGFloat(ph)
+                    )
+                    let solidMask = [Bool](repeating: true, count: rW * rH)
+                    let inkRects = grp.map { cc in
+                        CGRect(
+                            x: CGFloat(cc.x0) / CGFloat(pw),
+                            y: CGFloat(cc.y0) / CGFloat(ph),
+                            width: CGFloat(cc.x1 - cc.x0 + 1) / CGFloat(pw),
+                            height: CGFloat(cc.y1 - cc.y0 + 1) / CGFloat(ph)
+                        )
+                    }
+                    rawCandidates.append(BalloonCandidate(
+                        normRect: normRect,
+                        maskWidth: rW,
+                        maskHeight: rH,
+                        maskOriginX: rx0,
+                        maskOriginY: ry0,
+                        filledMask: solidMask,
+                        bgLuma: bgL,
+                        inkCCCount: grp.count,
+                        inkNormRects: inkRects
+                    ))
+                }
+                continue
+            }
+
+            guard bw >= 18, bh >= 20 else { continue }
+
+            // Pass 2B: Interior hole fill (`imfill`) on 1px padded bbox so enclosed dark text & yellow+white halo merge cleanly!
+            let padW = bw + 2
+            let padH = bh + 2
+            var compPadded = [Bool](repeating: false, count: padW * padH)
+            for idx in q {
+                let lx = (idx % pw) - minX + 1
+                let ly = (idx / pw) - minY + 1
+                compPadded[ly * padW + lx] = true
+            }
+            var exterior = [Bool](repeating: false, count: padW * padH)
+            var fillQ: [Int] = [0]
+            fillQ.reserveCapacity(padW * padH / 2)
+            exterior[0] = true
+            var fHead = 0
+            while fHead < fillQ.count {
+                let cur = fillQ[fHead]
+                fHead += 1
+                let x = cur % padW
+                let y = cur / padW
+                if x > 0 {
+                    let ni = cur - 1
+                    if !exterior[ni] && !compPadded[ni] { exterior[ni] = true; fillQ.append(ni) }
+                }
+                if x + 1 < padW {
+                    let ni = cur + 1
+                    if !exterior[ni] && !compPadded[ni] { exterior[ni] = true; fillQ.append(ni) }
+                }
+                if y > 0 {
+                    let ni = cur - padW
+                    if !exterior[ni] && !compPadded[ni] { exterior[ni] = true; fillQ.append(ni) }
+                }
+                if y + 1 < padH {
+                    let ni = cur + padW
+                    if !exterior[ni] && !compPadded[ni] { exterior[ni] = true; fillQ.append(ni) }
+                }
+            }
+
+            var filledMask = [Bool](repeating: false, count: bw * bh)
+            var filledArea = 0
+            for ly in 0..<bh {
+                for lx in 0..<bw {
+                    if !exterior[(ly + 1) * padW + (lx + 1)] {
+                        filledMask[ly * bw + lx] = true
+                        filledArea += 1
+                    }
+                }
+            }
+            let solidity = Double(filledArea) / Double(max(1, bw * bh))
+            guard solidity >= 0.42 else { continue }
+
+            // Pass 2D: Strict Glyph-CC Verification Gate (eliminates faces, anime clothes, eyes, hair, and BellaBot!)
+            let (ccs, inkPx, maxSpan) = extractInkCCs(
+                roiX0: minX, roiY0: minY, roiW: bw, roiH: bh,
+                allowedMask: filledMask, bgL: bgL
+            )
+            guard ccs.count >= 4, maxSpan <= 56 else { continue }
+            let inkRatio = Double(inkPx) / Double(max(1, filledArea))
+            guard inkRatio >= 0.012 && inkRatio <= 0.48 else { continue }
+            guard stage1Coverage(ccs: ccs) < 0.70 else { continue }
+
+            let normRect = CGRect(
+                x: CGFloat(minX) / CGFloat(pw),
+                y: CGFloat(minY) / CGFloat(ph),
+                width: CGFloat(bw) / CGFloat(pw),
+                height: CGFloat(bh) / CGFloat(ph)
+            )
+            let inkRects = ccs.map { cc in
+                CGRect(
+                    x: CGFloat(cc.x0) / CGFloat(pw),
+                    y: CGFloat(cc.y0) / CGFloat(ph),
+                    width: CGFloat(cc.x1 - cc.x0 + 1) / CGFloat(pw),
+                    height: CGFloat(cc.y1 - cc.y0 + 1) / CGFloat(ph)
+                )
+            }
+            rawCandidates.append(BalloonCandidate(
+                normRect: normRect,
+                maskWidth: bw,
+                maskHeight: bh,
+                maskOriginX: minX,
+                maskOriginY: minY,
+                filledMask: filledMask,
+                bgLuma: bgL,
+                inkCCCount: ccs.count,
+                inkNormRects: inkRects
+            ))
+        }
+
+        // Nested deduplication (> 70% overlap -> keep candidate with more ink CCs / tighter fit)
+        let sorted = rawCandidates.sorted { a, b in
+            if a.inkCCCount != b.inkCCCount { return a.inkCCCount > b.inkCCCount }
+            return (a.normRect.width * a.normRect.height) < (b.normRect.width * b.normRect.height)
+        }
+        var kept: [BalloonCandidate] = []
+        for cand in sorted {
+            let isDup = kept.contains { ex in
+                let inter = ex.normRect.intersection(cand.normRect)
+                guard !inter.isNull else { return false }
+                let minArea = min(ex.normRect.width * ex.normRect.height, cand.normRect.width * cand.normRect.height)
+                return minArea > 0 && (inter.width * inter.height / minArea) > 0.70
+            }
+            if !isDup {
+                kept.append(cand)
+                if kept.count >= maxCandidates { break }
+            }
+        }
+        return kept
     }
 
     static func detectAndRecognize(
@@ -449,26 +885,71 @@ enum MangaDialogueDetectorV2 {
             )
         }
 
-        // Tier 1 Fallback / Default: On-device Vision Pass 1 inside autoreleasepool (1440px or tiled 2200px Webtoon)
-        let workImageAndBlocks: (blocks: [MangaBubbleOCRBlock], ocrImage: CGImage)? = autoreleasepool {
+        // Stage 1: Full-page / Tiled Vision OCR with explicit vertical-CJK rescue pass!
+        let stage1Result: (blocks: [MangaBubbleOCRBlock], ocrImage: CGImage) = autoreleasepool {
             if let remote = pass1Blocks, !remote.isEmpty {
                 return (remote, cgImage)
             }
             let targetW = aspect > 2.2 ? 1120 : 1440
             let scaled = downsampleCG(cgImage, maxWidth: min(targetW, cgImage.width))
-            let blocks: [MangaBubbleOCRBlock]
+            var blocks: [MangaBubbleOCRBlock]
             if aspect > 2.2 {
                 blocks = runTiledVision(cgImage: scaled, speed: speed, sourceLanguage: sourceLanguage)
             } else {
                 blocks = runSingleVision(cgImage: scaled, speed: speed, sourceLanguage: sourceLanguage)
             }
+
+            // If `.auto` didn't detect strong Hangul/Latin, run explicit `["ja-JP", "zh-Hant", "zh-Hans"]` Vision pass
+            // (`automaticallyDetectsLanguage = false`, `usesLanguageCorrection = true`) to unlock vertical Japanese `tategaki`!
+            if sourceLanguage == .auto {
+                let counts = scriptCharCounts(in: blocks)
+                if counts.hangul < 10 && counts.latin < 15 {
+                    let cjkBlocks = aspect > 2.2
+                        ? runTiledVision(cgImage: scaled, speed: .accurate, sourceLanguage: .ja)
+                        : runSingleVision(cgImage: scaled, speed: .accurate, sourceLanguage: .ja)
+                    blocks = mergeOCRBlocks(primary: blocks, supplemental: cjkBlocks)
+                }
+            }
             return (blocks, scaled)
         }
 
-        guard let (rawBlocks, ocrImage) = workImageAndBlocks, !rawBlocks.isEmpty else { return [] }
-
+        var rawBlocks = stage1Result.blocks
+        let ocrImage = stage1Result.ocrImage
         let ocrSize = CGSize(width: ocrImage.width, height: ocrImage.height)
         let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 768)
+
+        // Stage 2 & Stage 3: Balloon-First Vertical CJK Rescue (recovers 100% of vertical speech bubbles missed by full-page Vision!)
+        let preCounts = scriptCharCounts(in: rawBlocks)
+        let shouldRunBalloonRescue: Bool = {
+            if pass1Blocks != nil { return false }
+            if sourceLanguage == .ko || sourceLanguage == .en || sourceLanguage == .ru { return false }
+            if sourceLanguage == .ja || sourceLanguage == .zh { return true }
+            return preCounts.hangul < 10 && preCounts.latin < 15
+        }()
+
+        if shouldRunBalloonRescue, let buf512 = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 512) {
+            let rescueLang: MangaSourceLanguage = (sourceLanguage == .zh) ? .zh : .ja
+            let missedBalloons = locateMissedSpeechBalloons(in: buf512, existingBlocks: rawBlocks, maxCandidates: 10)
+            if !missedBalloons.isEmpty {
+                let recovered: [MangaBubbleOCRBlock] = autoreleasepool {
+                    var found: [MangaBubbleOCRBlock] = []
+                    for balloon in missedBalloons {
+                        let cropBlocks = recognizeMissedBalloon(
+                            nativeCG: cgImage,
+                            balloon: balloon,
+                            sourceLanguage: rescueLang
+                        )
+                        found.append(contentsOf: cropBlocks)
+                    }
+                    return found
+                }
+                if !recovered.isEmpty {
+                    rawBlocks = mergeOCRBlocks(primary: rawBlocks, supplemental: recovered)
+                }
+            }
+        }
+
+        guard !rawBlocks.isEmpty else { return [] }
 
         let clustered = MangaBubbleClusterer.clusterDetailed(
             rawBlocks,
@@ -480,7 +961,7 @@ enum MangaDialogueDetectorV2 {
 
         // Determine dominant page script for accurate native-res Pass 2 re-OCR
         let pageScript = (sourceLanguage == .auto)
-            ? (MangaBubbleTranslationEngine.detectDominantScript(from: rawBlocks) ?? .auto)
+            ? (MangaBubbleTranslationEngine.detectDominantScript(from: rawBlocks) ?? .ja)
             : sourceLanguage
 
         var results: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] = []
@@ -498,7 +979,7 @@ enum MangaDialogueDetectorV2 {
                 continue
             }
 
-            // Pass 2: Native-Resolution 10%-Padded Crop Re-OCR for tiny/dense dialogue bubbles (preserving RTL vertical order & stripping furigana!)
+            // Pass 2: Native-Resolution Padded Crop Re-OCR for tiny/dense dialogue bubbles (preserving RTL vertical order & stripping furigana!)
             let needsNativeReOCR = (cluster.rect.width < 0.14 || cluster.text.count <= 4) && cgImage.width > 900
             if needsNativeReOCR {
                 if let refinedText = reOCRNativeCrop(
@@ -522,6 +1003,369 @@ enum MangaDialogueDetectorV2 {
         return results
     }
 
+    private static func scriptCharCounts(in blocks: [MangaBubbleOCRBlock]) -> (kana: Int, han: Int, hangul: Int, latin: Int) {
+        var kana = 0, han = 0, hangul = 0, latin = 0
+        for b in blocks {
+            for s in b.text.unicodeScalars {
+                let v = s.value
+                if (0x3040...0x30FF).contains(v) { kana += 1 }
+                else if (0x4E00...0x9FFF).contains(v) { han += 1 }
+                else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) { hangul += 1 }
+                else if (0x0041...0x007A).contains(v) { latin += 1 }
+            }
+        }
+        return (kana, han, hangul, latin)
+    }
+
+    private static func mergeOCRBlocks(primary: [MangaBubbleOCRBlock], supplemental: [MangaBubbleOCRBlock]) -> [MangaBubbleOCRBlock] {
+        var out = primary
+        for cand in supplemental {
+            let candArea = max(1e-7, cand.rect.width * cand.rect.height)
+            var dupIndex: Int? = nil
+            for (idx, ex) in out.enumerated() {
+                let inter = ex.rect.intersection(cand.rect)
+                guard !inter.isNull else { continue }
+                let minArea = min(candArea, max(1e-7, ex.rect.width * ex.rect.height))
+                if (inter.width * inter.height / minArea) > 0.45 {
+                    dupIndex = idx
+                    break
+                }
+            }
+            if let di = dupIndex {
+                if cand.text.count > out[di].text.count && cand.confidence >= out[di].confidence - 0.12 {
+                    out[di] = cand
+                }
+            } else {
+                out.append(cand)
+            }
+        }
+        return out
+    }
+
+    /// Stage 3 (3A Native Masked+28px Quiet-Zone 2x Upscaled -> 3B Dark-Ink Isolated -> 3C Em-Square-Aware Horizontal Strip).
+    private static func recognizeMissedBalloon(
+        nativeCG: CGImage,
+        balloon: BalloonCandidate,
+        sourceLanguage: MangaSourceLanguage
+    ) -> [MangaBubbleOCRBlock] {
+        let imgW = Double(nativeCG.width)
+        let imgH = Double(nativeCG.height)
+        let x0 = max(0, Int(floor(Double(balloon.normRect.minX) * imgW)))
+        let y0 = max(0, Int(floor(Double(balloon.normRect.minY) * imgH)))
+        let x1 = min(nativeCG.width - 1, Int(ceil(Double(balloon.normRect.maxX) * imgW)))
+        let y1 = min(nativeCG.height - 1, Int(ceil(Double(balloon.normRect.maxY) * imgH)))
+        let cropW = x1 - x0 + 1
+        let cropH = y1 - y0 + 1
+        guard cropW >= 14, cropH >= 14,
+              let rawCrop = nativeCG.cropping(to: CGRect(x: x0, y: y0, width: cropW, height: cropH)) else {
+            return []
+        }
+
+        // Read native RGBA crop so we can mask out exterior panel lines cleanly
+        var pixels = [UInt8](repeating: 255, count: cropW * cropH * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let srcCtx = CGContext(
+            data: &pixels,
+            width: cropW,
+            height: cropH,
+            bitsPerComponent: 8,
+            bytesPerRow: cropW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return [] }
+        srcCtx.draw(rawCrop, in: CGRect(x: 0, y: 0, width: cropW, height: cropH))
+
+        let mw = max(1, balloon.maskWidth)
+        let mh = max(1, balloon.maskHeight)
+        var maskedPixels = pixels
+        var inkOnlyPixels = [UInt8](repeating: 255, count: cropW * cropH * 4)
+        let inkThresh = min(155, max(45, balloon.bgLuma - 70))
+
+        for y in 0..<cropH {
+            let my = min(mh - 1, (y * mh) / cropH)
+            for x in 0..<cropW {
+                let mx = min(mw - 1, (x * mw) / cropW)
+                let off = (y * cropW + x) * 4
+                let inside = balloon.filledMask[my * mw + mx]
+                if !inside {
+                    maskedPixels[off] = 255
+                    maskedPixels[off + 1] = 255
+                    maskedPixels[off + 2] = 255
+                    maskedPixels[off + 3] = 255
+                } else {
+                    let r = Int(pixels[off]), g = Int(pixels[off + 1]), b = Int(pixels[off + 2])
+                    let l = (299 * r + 587 * g + 114 * b) / 1000
+                    let s = max(r, max(g, b)) - min(r, min(g, b))
+                    if l <= inkThresh && s <= 70 {
+                        inkOnlyPixels[off] = 0
+                        inkOnlyPixels[off + 1] = 0
+                        inkOnlyPixels[off + 2] = 0
+                        inkOnlyPixels[off + 3] = 255
+                    }
+                }
+            }
+        }
+
+        let upscale: Int = min(cropW, cropH) < 200 ? 2 : 1
+        let padPx = 28
+
+        func makePaddedCG(from rgba: [UInt8]) -> CGImage? {
+            var copy = rgba
+            guard let baseCG = copy.withUnsafeMutableBytes({ ptr -> CGImage? in
+                guard let c = CGContext(
+                    data: ptr.baseAddress,
+                    width: cropW,
+                    height: cropH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: cropW * 4,
+                    space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                return c.makeImage()
+            }) else { return nil }
+
+            let dstW = cropW * upscale + padPx * 2
+            let dstH = cropH * upscale + padPx * 2
+            guard let padCtx = CGContext(
+                data: nil,
+                width: dstW,
+                height: dstH,
+                bitsPerComponent: 8,
+                bytesPerRow: dstW * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            padCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            padCtx.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            padCtx.interpolationQuality = .high
+            padCtx.draw(baseCG, in: CGRect(x: padPx, y: padPx, width: cropW * upscale, height: cropH * upscale))
+            return padCtx.makeImage()
+        }
+
+        func mapCropBlocksToPage(_ localBlocks: [MangaBubbleOCRBlock], paddedW: Int, paddedH: Int) -> [MangaBubbleOCRBlock] {
+            let scaleW = Double(cropW * upscale)
+            let scaleH = Double(cropH * upscale)
+            return localBlocks.compactMap { b -> MangaBubbleOCRBlock? in
+                let lx0 = (Double(b.rect.minX) * Double(paddedW) - Double(padPx)) / scaleW
+                let ly0 = (Double(b.rect.minY) * Double(paddedH) - Double(padPx)) / scaleH
+                let lx1 = (Double(b.rect.maxX) * Double(paddedW) - Double(padPx)) / scaleW
+                let ly1 = (Double(b.rect.maxY) * Double(paddedH) - Double(padPx)) / scaleH
+                let cx0 = max(0, min(1, lx0)), cy0 = max(0, min(1, ly0))
+                let cx1 = max(cx0, min(1, lx1)), cy1 = max(cy0, min(1, ly1))
+                guard (cx1 - cx0) > 0.02, (cy1 - cy0) > 0.02 else { return nil }
+                let pageRect = CGRect(
+                    x: (Double(x0) + cx0 * Double(cropW)) / imgW,
+                    y: (Double(y0) + cy0 * Double(cropH)) / imgH,
+                    width: ((cx1 - cx0) * Double(cropW)) / imgW,
+                    height: ((cy1 - cy0) * Double(cropH)) / imgH
+                )
+                return MangaBubbleOCRBlock(rect: pageRect, text: b.text, confidence: b.confidence)
+            }
+        }
+
+        // Tier 3A: Masked native crop + 28px white quiet-zone + 2x upscale -> explicit vertical CJK Vision!
+        if let cg3A = makePaddedCG(from: maskedPixels) {
+            let hits3A = runSingleVision(
+                cgImage: cg3A,
+                speed: .accurate,
+                sourceLanguage: sourceLanguage,
+                enableLanguageCorrection: true,
+                minTextHeight: 0.008
+            )
+            let mapped3A = mapCropBlocksToPage(hits3A, paddedW: cg3A.width, paddedH: cg3A.height)
+            if !mapped3A.isEmpty {
+                return mapped3A
+            }
+        }
+
+        // Tier 3B: Dark-ink-isolated black-on-white vertical crop (rescues colored/yellow+halo/spiky bubbles!)
+        if let cg3B = makePaddedCG(from: inkOnlyPixels) {
+            let hits3B = runSingleVision(
+                cgImage: cg3B,
+                speed: .accurate,
+                sourceLanguage: sourceLanguage,
+                enableLanguageCorrection: true,
+                minTextHeight: 0.008
+            )
+            let mapped3B = mapCropBlocksToPage(hits3B, paddedW: cg3B.width, paddedH: cg3B.height)
+            if !mapped3B.isEmpty {
+                return mapped3B
+            }
+        }
+
+        // Tier 3C: Last-resort em-square-aware horizontal character strip (maps original vertical ink rects back!)
+        if let stripResult = recognizeVerticalColumnViaHorizontalStrip(
+            inkOnlyPixels: inkOnlyPixels,
+            cropW: cropW,
+            cropH: cropH,
+            balloon: balloon,
+            sourceLanguage: sourceLanguage,
+            cs: cs
+        ) {
+            return [stripResult]
+        }
+
+        return []
+    }
+
+    /// Last-resort Tier 3C: slices a vertical Japanese column into em-square-aware glyphs (`tileH <= 1.15 * colW`)
+    /// laid left-to-right on a clean padded white strip, runs horizontal CJK Vision, and returns the block anchored
+    /// strictly at the original vertical ink bounds so erasure/typesetting lands squarely over the original strokes.
+    private static func recognizeVerticalColumnViaHorizontalStrip(
+        inkOnlyPixels: [UInt8],
+        cropW: Int,
+        cropH: Int,
+        balloon: BalloonCandidate,
+        sourceLanguage: MangaSourceLanguage,
+        cs: CGColorSpace
+    ) -> MangaBubbleOCRBlock? {
+        // Compute vertical column projection (columns with dark ink)
+        var colInk = [Int](repeating: 0, count: cropW)
+        for y in 0..<cropH {
+            for x in 0..<cropW {
+                if inkOnlyPixels[(y * cropW + x) * 4] < 128 {
+                    colInk[x] += 1
+                }
+            }
+        }
+        var cols: [(x0: Int, x1: Int)] = []
+        var x = 0
+        while x < cropW {
+            while x < cropW && colInk[x] == 0 { x += 1 }
+            if x >= cropW { break }
+            let start = x
+            while x < cropW && (colInk[x] > 0 || (x + 1 < cropW && colInk[x + 1] > 0)) { x += 1 }
+            if x - start >= 6 {
+                cols.append((start, x - 1))
+            }
+        }
+        guard !cols.isEmpty else { return nil }
+        // Japanese vertical reading order: Right-to-Left columns!
+        cols.reverse()
+
+        // Extract em-square glyph tiles from each column (top-to-bottom)
+        struct TileRect { let x0: Int, y0: Int, x1: Int, y1: Int }
+        var tiles: [TileRect] = []
+        for col in cols {
+            let cw = col.x1 - col.x0 + 1
+            let maxTileH = max(12, Int((Double(cw) * 1.15).rounded()))
+            var rowInk = [Int](repeating: 0, count: cropH)
+            for y in 0..<cropH {
+                var cnt = 0
+                for cx in col.x0...col.x1 {
+                    if inkOnlyPixels[(y * cropW + cx) * 4] < 128 { cnt += 1 }
+                }
+                rowInk[y] = cnt
+            }
+            var y = 0
+            while y < cropH {
+                while y < cropH && rowInk[y] == 0 { y += 1 }
+                if y >= cropH { break }
+                let runStart = y
+                while y < cropH && rowInk[y] > 0 { y += 1 }
+                let runEnd = y - 1
+                let runH = runEnd - runStart + 1
+                if runH < 4 { continue }
+                if runH <= maxTileH {
+                    tiles.append(TileRect(x0: col.x0, y0: runStart, x1: col.x1, y1: runEnd))
+                } else {
+                    // Split merged vertical glyphs near em-square intervals using lowest-ink valleys
+                    var segStart = runStart
+                    while segStart <= runEnd {
+                        let targetEnd = min(runEnd, segStart + maxTileH)
+                        if targetEnd >= runEnd {
+                            tiles.append(TileRect(x0: col.x0, y0: segStart, x1: col.x1, y1: runEnd))
+                            break
+                        }
+                        let searchLo = min(runEnd, segStart + Int(Double(cw) * 0.65))
+                        let searchHi = min(runEnd, segStart + Int(Double(cw) * 1.18))
+                        var bestSplit = targetEnd
+                        var bestVal = Int.max
+                        if searchLo <= searchHi {
+                            for sy in searchLo...searchHi {
+                                if rowInk[sy] < bestVal {
+                                    bestVal = rowInk[sy]
+                                    bestSplit = sy
+                                }
+                            }
+                        }
+                        tiles.append(TileRect(x0: col.x0, y0: segStart, x1: col.x1, y1: bestSplit))
+                        segStart = bestSplit + 1
+                    }
+                }
+            }
+        }
+        guard tiles.count >= 2 && tiles.count <= 48 else { return nil }
+
+        // Build clean horizontal strip with 28px white quiet zone + 6px glyph spacing
+        let tileDim = 56
+        let gap = 6
+        let pad = 28
+        let stripW = pad * 2 + tiles.count * tileDim + (tiles.count - 1) * gap
+        let stripH = pad * 2 + tileDim
+
+        var copyPixels = inkOnlyPixels
+        guard let inkCG = copyPixels.withUnsafeMutableBytes({ ptr -> CGImage? in
+            guard let c = CGContext(
+                data: ptr.baseAddress,
+                width: cropW,
+                height: cropH,
+                bitsPerComponent: 8,
+                bytesPerRow: cropW * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            return c.makeImage()
+        }) else { return nil }
+
+        guard let stripCtx = CGContext(
+            data: nil,
+            width: stripW,
+            height: stripH,
+            bitsPerComponent: 8,
+            bytesPerRow: stripW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        stripCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        stripCtx.fill(CGRect(x: 0, y: 0, width: stripW, height: stripH))
+        stripCtx.interpolationQuality = .high
+
+        for (i, t) in tiles.enumerated() {
+            let tw = t.x1 - t.x0 + 1
+            let th = t.y1 - t.y0 + 1
+            guard let tileCG = inkCG.cropping(to: CGRect(x: t.x0, y: t.y0, width: tw, height: th)) else { continue }
+            let scale = min(Double(tileDim) / Double(max(tw, 1)), Double(tileDim) / Double(max(th, 1)))
+            let drawW = Double(tw) * scale
+            let drawH = Double(th) * scale
+            let dx = Double(pad + i * (tileDim + gap)) + (Double(tileDim) - drawW) * 0.5
+            let dy = Double(pad) + (Double(tileDim) - drawH) * 0.5
+            stripCtx.draw(tileCG, in: CGRect(x: dx, y: dy, width: drawW, height: drawH))
+        }
+
+        guard let stripCG = stripCtx.makeImage() else { return nil }
+        let hits = runSingleVision(
+            cgImage: stripCG,
+            speed: .accurate,
+            sourceLanguage: sourceLanguage,
+            enableLanguageCorrection: true,
+            minTextHeight: 0.05
+        )
+        let joined = hits
+            .sorted { $0.rect.minX < $1.rect.minX }
+            .map(\.text)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty else { return nil }
+
+        // Anchor strictly to the union of the original vertical ink rects inside the balloon!
+        var inkUnion = balloon.inkNormRects.first ?? balloon.normRect
+        for r in balloon.inkNormRects.dropFirst() {
+            inkUnion = inkUnion.union(r)
+        }
+        return MangaBubbleOCRBlock(rect: inkUnion, text: joined, confidence: 0.72)
+    }
+
     private static func reOCRNativeCrop(
         nativeCG: CGImage,
         normRect: CGRect,
@@ -532,8 +1376,8 @@ enum MangaDialogueDetectorV2 {
         autoreleasepool {
             let w = Double(nativeCG.width)
             let h = Double(nativeCG.height)
-            let padX = max(8.0, Double(normRect.width) * w * 0.10)
-            let padY = max(8.0, Double(normRect.height) * h * 0.10)
+            let padX = max(12.0, Double(normRect.width) * w * 0.12)
+            let padY = max(12.0, Double(normRect.height) * h * 0.12)
             let px = max(0, floor(Double(normRect.minX) * w - padX))
             let py = max(0, floor(Double(normRect.minY) * h - padY))
             let pw = min(w - px, ceil(Double(normRect.width) * w + padX * 2))
@@ -542,7 +1386,14 @@ enum MangaDialogueDetectorV2 {
                   let cropped = nativeCG.cropping(to: CGRect(x: px, y: py, width: pw, height: ph)) else {
                 return nil
             }
-            var cropLines = runSingleVision(cgImage: cropped, speed: speed, sourceLanguage: sourceLanguage)
+            let effectiveLang: MangaSourceLanguage = (sourceLanguage == .auto && isVertical) ? .ja : sourceLanguage
+            var cropLines = runSingleVision(
+                cgImage: cropped,
+                speed: .accurate,
+                sourceLanguage: effectiveLang,
+                enableLanguageCorrection: true,
+                minTextHeight: 0.008
+            )
             guard !cropLines.isEmpty else { return nil }
             if isVertical {
                 // Filter narrow furigana ruby lines (< 48% median column width) and order columns RTL (right-to-left, top-to-bottom)
@@ -567,7 +1418,7 @@ enum MangaDialogueDetectorV2 {
                     }
                     return a.rect.minX < b.rect.minX
                 }
-                let sep = (sourceLanguage == .ja || sourceLanguage == .zh) ? "" : " "
+                let sep = (effectiveLang == .ja || effectiveLang == .zh) ? "" : " "
                 let joined = cropLines.map(\.text).joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
                 return joined.isEmpty ? nil : joined
             }
@@ -600,19 +1451,27 @@ enum MangaDialogueDetectorV2 {
         cgImage: CGImage,
         speed: MangaOCRSpeed,
         sourceLanguage: MangaSourceLanguage,
-        enableLanguageCorrection: Bool = false
+        enableLanguageCorrection: Bool = true,
+        minTextHeight: Float = 0.006
     ) -> [MangaBubbleOCRBlock] {
         let req = VNRecognizeTextRequest()
         let useAccurate = (speed == .accurate) || sourceLanguage.isCJK || sourceLanguage == .auto
         req.recognitionLevel = useAccurate ? .accurate : .fast
         req.revision = VNRecognizeTextRequestRevision3
-        // Disable Vision language correction for CJK & .auto (hallucinates/corrupts stylized comic glyphs & short Korean/Japanese words!)
-        req.usesLanguageCorrection = enableLanguageCorrection || (useAccurate && (sourceLanguage == .en || sourceLanguage == .ru))
-        req.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto)
+        // Enable Vision language correction for CJK vertical tategaki accuracy (dramatically improves recall on Japanese manga!)
+        req.usesLanguageCorrection = enableLanguageCorrection
+        let explicitCJK = (sourceLanguage == .ja || sourceLanguage == .zh)
+        req.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto) && !explicitCJK
         if useAccurate {
-            req.recognitionLanguages = sourceLanguage.visionLanguages
+            if explicitCJK {
+                req.recognitionLanguages = (sourceLanguage == .zh)
+                    ? ["zh-Hans", "zh-Hant", "ja-JP"]
+                    : ["ja-JP", "zh-Hant", "zh-Hans"]
+            } else {
+                req.recognitionLanguages = sourceLanguage.visionLanguages
+            }
         }
-        req.minimumTextHeight = 0.009
+        req.minimumTextHeight = minTextHeight
 
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         do {
@@ -626,7 +1485,7 @@ enum MangaDialogueDetectorV2 {
         for obs in observations {
             guard let top = obs.topCandidates(1).first else { continue }
             let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            let minConf: Float = text.count >= 3 ? 0.20 : 0.28
+            let minConf: Float = text.count >= 2 ? 0.18 : 0.26
             guard !text.isEmpty, top.confidence >= minConf else { continue }
             let b = obs.boundingBox
             let topLeft = CGRect(

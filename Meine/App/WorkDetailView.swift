@@ -22,6 +22,7 @@ struct WorkDetailView: View {
     @State private var selectedSeason: Int? = nil
     @State private var webViewTarget: WebSheetTarget?
     @State private var prewarmCloudTask: Task<Void, Never>?
+    @State private var prewarmMangaTask: Task<Void, Never>?
 
     private struct WebSheetTarget: Identifiable {
         let id = UUID()
@@ -176,6 +177,8 @@ struct WorkDetailView: View {
             ScrollMotionGate.shared.isScrolling = false
             prewarmCloudTask?.cancel()
             prewarmCloudTask = nil
+            prewarmMangaTask?.cancel()
+            prewarmMangaTask = nil
         }
         .task(id: workID) {
             await hydrateIfNeeded(force: false)
@@ -309,17 +312,21 @@ struct WorkDetailView: View {
             return work.kind == .cinema || work.kind == .shortFilm ? "Xem ngay" : "Đọc ngay"
         }()
 
-        let isWorkLevelMangaPlaceholder: Bool = {
-            guard work.kind == .manga || work.kind == .novel, work.episodes.count <= 1, let d = resumeTarget.item.detailURL else { return false }
+        let isUnhydratedDetailPlaceholder: Bool = {
+            guard work.episodes.count <= 1,
+                  (resumeTarget.item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                  let d = resumeTarget.item.detailURL else { return false }
+            if d.hasPrefix("vax://detail|") || d.hasPrefix("vbook://detail|") || d.hasPrefix("hentaipark://detail|") {
+                return true
+            }
+            guard work.kind == .manga || work.kind == .novel else { return false }
             return d.hasPrefix("mangadex://manga/")
                 || d.hasPrefix("cuutruyen://manga/")
                 || d.hasPrefix("otruyen://manga/")
                 || d.hasPrefix("comick://manga|")
                 || d.hasPrefix("wpmanga://manga|")
-                || d.hasPrefix("hentaipark://detail|")
-                || d.hasPrefix("vax://detail|")
         }()
-        let waitingForMangaChapters = loadingDetail && isWorkLevelMangaPlaceholder
+        let waitingForDetail = loadingDetail && isUnhydratedDetailPlaceholder
 
         let downloadTarget = resumeTarget.item
         let canDownload = app.downloads.isDownloadable(downloadTarget)
@@ -327,10 +334,20 @@ struct WorkDetailView: View {
         return HStack(spacing: 10) {
             Button {
                 HapticTap.medium()
+                if isUnhydratedDetailPlaceholder {
+                    if !loadingDetail {
+                        Task { await hydrateIfNeeded(force: true) }
+                    }
+                    return
+                }
+                prewarmCloudTask?.cancel()
+                prewarmCloudTask = nil
+                prewarmMangaTask?.cancel()
+                prewarmMangaTask = nil
                 onOpenItem(sourceID, resumeTarget.item, resumeTarget.chapterIndex)
             } label: {
                 HStack(spacing: 8) {
-                    if waitingForMangaChapters {
+                    if waitingForDetail {
                         ProgressView()
                             .controlSize(.small)
                             .tint(sourceAccentInk)
@@ -340,7 +357,9 @@ struct WorkDetailView: View {
                             : (work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.fill"))
                             .font(.subheadline.weight(.bold))
                     }
-                    Text(waitingForMangaChapters ? "Đang tải chương…" : actionLabel)
+                    Text(waitingForDetail
+                        ? (work.kind == .manga || work.kind == .novel ? "Đang tải chương…" : "Đang tải tập…")
+                        : (isUnhydratedDetailPlaceholder && detailLoadFailed ? "Thử tải lại tập" : actionLabel))
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
@@ -373,6 +392,7 @@ struct WorkDetailView: View {
                     }
                 }
             }
+            .disabled(waitingForDetail)
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
 
             Button {
@@ -521,6 +541,7 @@ struct WorkDetailView: View {
                     let chapter = chapters[idx]
                     Button {
                         HapticTap.light()
+                        cancelPrewarms()
                         onOpenItem(sourceID, work.primaryItem, idx)
                     } label: {
                         HStack(spacing: 12) {
@@ -743,6 +764,7 @@ struct WorkDetailView: View {
         return HStack(spacing: 6) {
             Button {
                 HapticTap.light()
+                cancelPrewarms()
                 onOpenItem(sourceID, ep, nil)
             } label: {
                 HStack(spacing: 12) {
@@ -922,10 +944,7 @@ struct WorkDetailView: View {
                 // Warm the resume/first manga chapter OR Cloud/Drive cinema stream in background so opening Reader/Player is instant!
                 if enriched.kind == .manga {
                     let targetChapter = resolveResumeTarget(for: enriched).item
-                    Task.detached(priority: .utility) {
-                        let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
-                        MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
-                    }
+                    prewarmMangaIfNeeded(chapter: targetChapter, source: src)
                 } else if enriched.kind == .cinema || enriched.kind == .shortFilm || enriched.kind == .music {
                     let targetEp = resolveResumeTarget(for: enriched).item
                     prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
@@ -935,13 +954,29 @@ struct WorkDetailView: View {
             }
         } else if current.kind == .manga {
             let targetChapter = resolveResumeTarget(for: current).item
-            Task.detached(priority: .utility) {
-                let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
-                MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
-            }
+            prewarmMangaIfNeeded(chapter: targetChapter, source: src)
         } else if current.kind == .cinema || current.kind == .shortFilm || current.kind == .music {
             let targetEp = resolveResumeTarget(for: current).item
             prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
+        }
+    }
+
+    private func cancelPrewarms() {
+        prewarmCloudTask?.cancel()
+        prewarmCloudTask = nil
+        prewarmMangaTask?.cancel()
+        prewarmMangaTask = nil
+    }
+
+    private func prewarmMangaIfNeeded(chapter: CatalogItem, source: SourceManifest) {
+        prewarmMangaTask?.cancel()
+        prewarmMangaTask = nil
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        prewarmMangaTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            let pages = await MangaChapterPageResolver.resolvePages(for: chapter, source: source)
+            guard !Task.isCancelled else { return }
+            MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
         }
     }
 

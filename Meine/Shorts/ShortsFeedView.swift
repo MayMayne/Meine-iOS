@@ -28,6 +28,11 @@ struct ShortsFeedView: View {
         }
     }
 
+    private enum ShortResolutionStatus: Equatable {
+        case resolving
+        case failed(String)
+    }
+
     @State private var feedItems: [CatalogItem]
     @State private var lockedSeriesTitle: String?
     @State private var activeID: String?
@@ -45,6 +50,24 @@ struct ShortsFeedView: View {
     @State private var singleTapTask: Task<Void, Never>?
     @State private var activeModal: ShortsModal?
     @State private var commentDraft = ""
+    private struct ResolvedShortStream {
+        var url: URL
+        var expiresAt: Date?
+
+        var isExpired: Bool {
+            if let expiresAt { return Date() >= expiresAt }
+            return false
+        }
+    }
+
+    @State private var resolvedStreams: [String: ResolvedShortStream] = [:]
+    @State private var resolvedUpstreamURLs: [String: URL] = [:]
+    @State private var hydratedSeriesByKey: [String: [CatalogItem]] = [:]
+    @State private var resolutionStatusByID: [String: ShortResolutionStatus] = [:]
+    @State private var resolveTask: Task<Void, Never>?
+    @State private var preResolveTask: Task<Void, Never>?
+    @State private var resolveGen: UInt64 = 0
+    @State private var selectedSeriesEdition: String? = nil
     @GestureState private var isHolding2x = false
 
     private let pool = ShortsPlayerPool.shared
@@ -133,11 +156,14 @@ struct ShortsFeedView: View {
         .statusBarHidden(true)
         .onAppear(perform: boot)
         .onChange(of: autoScrollNext) { _, enabled in
-            pool.autoLoop = !enabled
+            pool.autoLoop = !(enabled || lockedSeriesTitle != nil)
             if app.shortsDefaults.autoScrollNext != enabled {
                 app.shortsDefaults.autoScrollNext = enabled
                 app.persistSoon()
             }
+        }
+        .onChange(of: lockedSeriesTitle) { _, locked in
+            pool.autoLoop = !(autoScrollNext || locked != nil)
         }
         .onChange(of: cleanMode) { _, clean in
             if app.shortsDefaults.cleanMode != clean {
@@ -166,6 +192,8 @@ struct ShortsFeedView: View {
         }
         .onDisappear {
             singleTapTask?.cancel()
+            resolveTask?.cancel()
+            preResolveTask?.cancel()
             playbackClockState.clearScrub()
             pool.onPlayToEnd = nil
             pool.autoLoop = true
@@ -337,11 +365,13 @@ struct ShortsFeedView: View {
         let isCurrent = item.id == activeID
         let leadPad = max(insets.leading, isLandscape ? 28 : 16)
         let trailPad = max(insets.trailing, isLandscape ? 28 : 12)
+        let resState = resolutionStatusByID[item.id]
+        let playableNow = hasPlayableStream(item)
 
         return ZStack {
-            staticPoster(item, isLandscape: isLandscape)
+            staticPoster(item, isLandscape: isLandscape, resState: resState, playableNow: playableNow)
 
-            if isCurrent && hasPlayableStream(item) {
+            if isCurrent && playableNow {
                 ShortsVideoSurface(
                     pool: pool,
                     videoGravity: isLandscape ? .resizeAspect : .resizeAspectFill
@@ -354,7 +384,7 @@ struct ShortsFeedView: View {
                     .black.opacity(cleanMode ? 0.0 : 0.34),
                     .clear,
                     .clear,
-                    .black.opacity(cleanMode ? 0.0 : 0.76)
+                    .black.opacity(cleanMode ? 0.0 : 0.78)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -389,8 +419,48 @@ struct ShortsFeedView: View {
                 .allowsHitTesting(false)
             }
 
-            // Center Play / Buffering indicator
-            if isCurrent && pausedIndicator {
+            // Center Play / Resolving / Retry / Buffering indicator
+            if isCurrent, case .resolving = resState {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .scaleEffect(1.15)
+                    Text("Đang tải luồng phim ngắn…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .meinePlayerGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), cornerRadius: 18, tone: .pill)
+                .allowsHitTesting(false)
+            } else if isCurrent, case .failed(let msg) = resState, !playableNow {
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(.orange)
+                    Text(msg)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                    Button {
+                        HapticTap.light()
+                        attach(item.id, resume: false)
+                    } label: {
+                        Label("Thử lại", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color.white, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(16)
+                .frame(maxWidth: 260)
+                .meinePlayerGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), cornerRadius: 20, tone: .pill)
+            } else if isCurrent && pausedIndicator {
                 Image(systemName: "play.fill")
                     .font(.system(size: 44, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.94))
@@ -399,33 +469,129 @@ struct ShortsFeedView: View {
                     .meinePlayerGlassCircle(tone: .orb, interactive: false)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
                     .allowsHitTesting(false)
-            } else if isCurrent && hasPlayableStream(item) {
+            } else if isCurrent && playableNow {
                 ShortsBufferingBadge(clock: playbackClockState)
             }
 
-            // TikTok / Douyin bottom metadata + Series Playlist pill + right rail + slim interactive scrub bar
+            // TikTok / Douyin bottom metadata + right rail + slim scrub bar + persistent bottom Episode Playlist bar
             if !cleanMode {
                 let eps = seriesEpisodes(for: item)
+                let showBottomPlaylistBar = eps.count > 1 || isVaxShortItem(item)
                 VStack(spacing: 0) {
                     Spacer()
 
                     ShortsScrubDimContainer(clock: playbackClockState, reduceMotion: reduceMotion) {
                         HStack(alignment: .bottom, spacing: 14) {
-                            bottomInfoBlock(item, episodes: eps, isLandscape: isLandscape)
+                            bottomInfoBlock(
+                                item,
+                                episodes: eps,
+                                isLandscape: isLandscape,
+                                showInlineSeriesPill: !showBottomPlaylistBar
+                            )
                             rightActionRail(item, episodes: eps, isCurrent: isCurrent, isLandscape: isLandscape)
                         }
                         .padding(.leading, leadPad)
                         .padding(.trailing, trailPad)
-                        .padding(.bottom, isLandscape ? 4 : 8)
+                        .padding(.bottom, isLandscape ? 4 : 6)
                     }
 
-                    bottomScrubBar(item, width: size.width, safeBottom: insets.bottom)
+                    bottomScrubBar(item, width: size.width, safeBottom: showBottomPlaylistBar ? 0 : insets.bottom)
+
+                    if showBottomPlaylistBar {
+                        bottomEpisodePlaylistBar(
+                            item: item,
+                            episodes: eps,
+                            leadPad: leadPad,
+                            trailPad: trailPad,
+                            safeBottom: insets.bottom
+                        )
+                    }
                 }
                 .transition(.opacity)
             }
         }
         .frame(width: size.width, height: size.height)
         .clipped()
+    }
+
+    /// Signature TikTok / Douyin docked bottom Episode Playlist bar ("Danh sách tập · Tên phim · Tập X/N ⌃").
+    private func bottomEpisodePlaylistBar(
+        item: CatalogItem,
+        episodes eps: [CatalogItem],
+        leadPad: CGFloat,
+        trailPad: CGFloat,
+        safeBottom: CGFloat
+    ) -> some View {
+        let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
+        let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: item, episodes: eps)
+        let epNumber = item.episode ?? ((eps.firstIndex(where: { $0.id == item.id }) ?? 0) + 1)
+        let totalEps = max(item.episodeTotal ?? eps.count, eps.count)
+        let isResolvingDetail = (resolutionStatusByID[item.id] == .resolving) && eps.count <= 1
+
+        return ShortsScrubDimContainer(clock: playbackClockState, reduceMotion: reduceMotion, dimmedOpacity: 0.0) {
+            Button {
+                HapticTap.light()
+                activeModal = .seriesPlaylist
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "rectangle.stack.badge.play.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(feedAccent)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Danh sách tập · \(sTitle)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        if isResolvingDetail {
+                            Text("Đang tải danh sách tập…")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.72))
+                        } else if totalEps > 1 {
+                            Text("Đang xem Tập \(epNumber)/\(totalEps) · Nhấn để chọn tập tiếp theo")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.76))
+                                .lineLimit(1)
+                        } else {
+                            Text("Xem playlist & lưu vào bộ sưu tập")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.74))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if totalEps > 1 {
+                        Text("\(epNumber)/\(totalEps)")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(feedAccent, in: Capsule())
+                    }
+
+                    Image(systemName: "chevron.up")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.84))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(minHeight: 46)
+                .meinePlayerGlass(
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                    cornerRadius: 16,
+                    tone: .pill,
+                    interactive: true
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, leadPad)
+            .padding(.trailing, trailPad)
+            .padding(.top, 2)
+            .padding(.bottom, max(safeBottom, 10))
+            .accessibilityLabel("Mở danh sách tập \(sTitle), đang xem tập \(epNumber) trên \(totalEps)")
+        }
     }
 
     private func handleVideoTap(item: CatalogItem, location: CGPoint) {
@@ -481,7 +647,12 @@ struct ShortsFeedView: View {
         }
     }
 
-    private func staticPoster(_ item: CatalogItem, isLandscape: Bool) -> some View {
+    private func staticPoster(
+        _ item: CatalogItem,
+        isLandscape: Bool,
+        resState: ShortResolutionStatus?,
+        playableNow: Bool
+    ) -> some View {
         ZStack {
             LinearGradient(
                 colors: ArtworkColorExtractor.deterministicPalette(for: item.title),
@@ -496,7 +667,7 @@ struct ShortsFeedView: View {
                     CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
                 }
             }
-            if !hasPlayableStream(item) {
+            if !playableNow && !isResolvableShort(item) && resState == nil {
                 VStack(spacing: 10) {
                     Image(systemName: "play.slash")
                         .font(.system(size: 40, weight: .ultraLight))
@@ -512,7 +683,12 @@ struct ShortsFeedView: View {
         }
     }
 
-    private func bottomInfoBlock(_ item: CatalogItem, episodes eps: [CatalogItem], isLandscape: Bool) -> some View {
+    private func bottomInfoBlock(
+        _ item: CatalogItem,
+        episodes eps: [CatalogItem],
+        isLandscape: Bool,
+        showInlineSeriesPill: Bool
+    ) -> some View {
         let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
         let pillShape = app.theme.uiTemplate.pillShape()
         let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: item, episodes: eps)
@@ -520,7 +696,7 @@ struct ShortsFeedView: View {
         let totalEps = max(item.episodeTotal ?? eps.count, eps.count)
 
         return VStack(alignment: .leading, spacing: 6) {
-            if eps.count > 1 {
+            if showInlineSeriesPill && eps.count > 1 {
                 Button {
                     HapticTap.light()
                     activeModal = .seriesPlaylist
@@ -727,8 +903,19 @@ struct ShortsFeedView: View {
                 app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: item.id))
                 app.showHUD("Đã huỷ tải")
             case .idle, .failed:
-                app.downloads.download(sourceID: sourceID, item: item) { msg in
-                    app.showHUD(msg)
+                Task { @MainActor in
+                    var dlItem = item
+                    if dlItem.streamURL == nil {
+                        let cachedStream = resolvedStreams[item.id].flatMap { $0.isExpired ? nil : $0.url }
+                        if let cachedUpstream = resolvedUpstreamURLs[item.id] ?? cachedStream {
+                            dlItem.streamURL = cachedUpstream.absoluteString
+                        } else if let resolved = await resolveConcreteStream(for: item, updateSeriesCache: false) {
+                            dlItem.streamURL = (resolved.upstream ?? resolved.playable).absoluteString
+                        }
+                    }
+                    app.downloads.download(sourceID: sourceID, item: dlItem, source: app.source(byID: sourceID)) { msg in
+                        app.showHUD(msg)
+                    }
                 }
             }
         } label: {
@@ -757,8 +944,9 @@ struct ShortsFeedView: View {
     /// Slim TikTok/Douyin scrub bar (3pt at rest -> expands to 8pt with live timecode while scrubbing horizontally).
     /// Isolated in `ShortsBottomScrubBar` so 5Hz playback ticks & 120Hz scrub drags never re-evaluate the entire Shorts feed!
     private func bottomScrubBar(_ item: CatalogItem, width: CGFloat, safeBottom: CGFloat) -> some View {
-        let total = max(item.duration ?? lengthFallback, 0.01)
         let isCurrent = item.id == activeID
+        let liveDur = isCurrent && playbackClockState.duration > 0 ? playbackClockState.duration : (item.duration ?? lengthFallback)
+        let total = max(liveDur, 0.01)
         return ShortsBottomScrubBar(
             clock: playbackClockState,
             isCurrent: isCurrent,
@@ -776,7 +964,19 @@ struct ShortsFeedView: View {
 
     private var seriesPlaylistSheet: some View {
         let active = currentItem ?? items.first
-        let episodes = active.map { seriesEpisodes(for: $0) } ?? feedItems
+        let allEpisodes = active.map { seriesEpisodes(for: $0) } ?? feedItems
+        let editions = AppModel.distinctEditions(in: allEpisodes)
+        let activeEdition: String? = {
+            guard editions.count > 1 else { return nil }
+            if let chosen = selectedSeriesEdition, editions.contains(chosen) { return chosen }
+            if let curEd = active?.edition, editions.contains(curEd) { return curEd }
+            return editions.first
+        }()
+        let episodes: [CatalogItem] = {
+            guard let activeEdition else { return allEpisodes }
+            let filtered = allEpisodes.filter { $0.edition == activeEdition }
+            return filtered.isEmpty ? allEpisodes : filtered
+        }()
         let seriesTitle = active.map { ShortsFeedBuilder.seriesDisplayTitle(for: $0, episodes: episodes) } ?? "Danh sách phát"
         let watchedCount = episodes.filter { isEpisodeCompleted($0) }.count
         let existingPlaylists = app.shortsPlaylists
@@ -810,15 +1010,41 @@ struct ShortsFeedView: View {
                             Spacer()
                         }
 
+                        if editions.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(editions, id: \.self) { ed in
+                                        let sel = ed == activeEdition
+                                        Button {
+                                            HapticTap.selection()
+                                            selectedSeriesEdition = ed
+                                        } label: {
+                                            Text(ed)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(sel ? app.theme.filledAccentInkColor : .white.opacity(0.86))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    sel ? app.theme.filledAccentColor : Color.white.opacity(0.10),
+                                                    in: Capsule()
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
                         HStack(spacing: 8) {
                             if episodes.count > 1 {
                                 Button {
                                     HapticTap.medium()
-                                    focusSeriesFeed(episodes: episodes, title: seriesTitle, startAtID: active?.id ?? episodes[0].id)
+                                    let targetID = episodes.contains(where: { $0.id == active?.id }) ? (active?.id ?? episodes[0].id) : episodes[0].id
+                                    focusSeriesFeed(episodes: episodes, title: seriesTitle, startAtID: targetID)
                                     activeModal = nil
                                 } label: {
                                     Label(
-                                        lockedSeriesTitle == seriesTitle ? "Đang xem" : "Trọn bộ",
+                                        lockedSeriesTitle == seriesTitle ? "Đang xem trọn bộ" : "Xem trọn bộ",
                                         systemImage: "play.rectangle.on.rectangle.fill"
                                     )
                                 }
@@ -866,10 +1092,11 @@ struct ShortsFeedView: View {
 
                             Button {
                                 HapticTap.selection()
-                                if episodes.count > 1 && lockedSeriesTitle != seriesTitle {
+                                if episodes.count > 1 && (lockedSeriesTitle != seriesTitle || !feedItems.contains(where: { $0.id == row.id })) {
                                     // Smoothly switch into watching this series starting at the tapped episode!
                                     focusSeriesFeed(episodes: episodes, title: seriesTitle, startAtID: row.id)
                                 } else {
+                                    skipNextResumeOnAttach = true
                                     activeID = row.id
                                 }
                                 activeModal = nil
@@ -995,7 +1222,7 @@ struct ShortsFeedView: View {
                 .padding(20)
             }
             .background(Color(hex: "#0D1117").ignoresSafeArea())
-            .navigationTitle("Trọn bộ & Playlist")
+            .navigationTitle("Danh sách tập & Playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1054,11 +1281,38 @@ struct ShortsFeedView: View {
         .presentationCornerRadius(28)
     }
 
-    // MARK: - Continuous Feed, Series Switching & Offline-First 2MB Preload Management
+    // MARK: - Continuous Feed, Lazy Vax Hydration & Offline-First 2MB Preload Management
+
+    private func seriesCacheKey(for item: CatalogItem) -> String {
+        if let sid = item.seriesID, !sid.isEmpty { return sid }
+        return item.id
+    }
+
+    private func isVaxShortItem(_ item: CatalogItem) -> Bool {
+        guard let d = item.detailURL else { return false }
+        return d.hasPrefix("vax://detail|") || d.hasPrefix("vax://video|")
+    }
+
+    private func isResolvableShort(_ item: CatalogItem) -> Bool {
+        if isVaxShortItem(item) { return true }
+        if let raw = item.streamURL, let url = MediaLocator.url(for: raw) {
+            return CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)
+        }
+        return false
+    }
 
     private func seriesEpisodes(for item: CatalogItem) -> [CatalogItem] {
-        let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? items
-        return ShortsFeedBuilder.seriesEpisodes(for: item, in: catalog)
+        let key = seriesCacheKey(for: item)
+        if let cached = hydratedSeriesByKey[key], !cached.isEmpty {
+            return cached
+        }
+        let appHydrated = app.hydratedEpisodes(forSeriesID: key, sourceID: sourceID)
+        if !appHydrated.isEmpty {
+            return appHydrated
+        }
+        let sourceCatalog = app.source(byID: sourceID)?.catalog ?? []
+        let merged = sourceCatalog.isEmpty ? (feedItems + items) : (sourceCatalog + feedItems)
+        return ShortsFeedBuilder.seriesEpisodes(for: item, in: merged)
     }
 
     private func isEpisodeCompleted(_ row: CatalogItem) -> Bool {
@@ -1076,6 +1330,7 @@ struct ShortsFeedView: View {
         }
         feedItems = episodes
         lockedSeriesTitle = title
+        pool.autoLoop = false
         if isSameClip {
             // Keep seamless uninterrupted playback while locking the vertical queue to this series!
             preloadNeighbors(of: target)
@@ -1091,6 +1346,7 @@ struct ShortsFeedView: View {
         let current = activeID
         feedItems = items
         lockedSeriesTitle = nil
+        pool.autoLoop = !autoScrollNext
         if let current, items.contains(where: { $0.id == current }) {
             preloadNeighbors(of: current)
         } else if let first = items.first {
@@ -1119,8 +1375,14 @@ struct ShortsFeedView: View {
         if let local = app.downloads.localMediaURL(sourceID: sourceID, itemID: item.id) {
             return local
         }
-        guard let raw = item.streamURL, !raw.isEmpty else { return nil }
-        return MediaLocator.url(for: raw)
+        if let cached = resolvedStreams[item.id], !cached.isExpired {
+            return cached.url
+        }
+        guard let raw = item.streamURL, !raw.isEmpty, let url = MediaLocator.url(for: raw) else { return nil }
+        if CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+            return nil
+        }
+        return url
     }
 
     private func hasPlayableStream(_ item: CatalogItem) -> Bool {
@@ -1130,7 +1392,7 @@ struct ShortsFeedView: View {
     private func boot() {
         autoScrollNext = app.shortsDefaults.autoScrollNext
         cleanMode = app.shortsDefaults.cleanMode
-        pool.autoLoop = !autoScrollNext
+        pool.autoLoop = !(autoScrollNext || lockedSeriesTitle != nil)
         pool.onPlayToEnd = {
             advanceToNextShort()
         }
@@ -1142,20 +1404,184 @@ struct ShortsFeedView: View {
 
     private func attach(_ id: String, resume: Bool) {
         pausedIndicator = false
+        resolveTask?.cancel()
+        resolveTask = nil
+        resolveGen &+= 1
+        let myGen = resolveGen
+        playbackClockState.duration = 0
+
         guard let item = feedItems.first(where: { $0.id == id }) else {
             pool.attach(url: nil)
             return
         }
-        let url = resolvedPlayURL(for: item)
-        pool.attach(url: url, cacheKey: ShortsPreloader.cacheKey(item.id))
-        if resume {
-            applyResume(item)
-        } else {
-            pool.seek(0)
-            playbackClockState.seconds = 0
+
+        if let readyURL = resolvedPlayURL(for: item) {
+            resolutionStatusByID.removeValue(forKey: id)
+            let upstream = resolvedUpstreamURLs[id] ?? readyURL
+            pool.attach(url: readyURL, upstreamURL: upstream, cacheKey: ShortsPreloader.cacheKey(item.id))
+            if resume {
+                applyResume(item)
+            } else {
+                pool.seek(0)
+                playbackClockState.seconds = 0
+            }
+            pool.play()
+            preloadNeighbors(of: id)
+            return
         }
-        if url != nil { pool.play() }
-        preloadNeighbors(of: id)
+
+        guard isResolvableShort(item) else {
+            pool.attach(url: nil)
+            return
+        }
+
+        // Detach previous audio immediately while resolving this Vax/deferred Short!
+        pool.attach(url: nil)
+        resolutionStatusByID[id] = .resolving
+        resolveTask = Task { @MainActor in
+            guard let resolved = await resolveConcreteStream(for: item, updateSeriesCache: true) else {
+                guard !Task.isCancelled, resolveGen == myGen, activeID == id else { return }
+                resolutionStatusByID[id] = .failed("Không thể tải luồng video ngắn từ nguồn này.")
+                return
+            }
+            guard !Task.isCancelled, resolveGen == myGen, activeID == id else { return }
+            resolvedStreams[id] = ResolvedShortStream(url: resolved.playable, expiresAt: resolved.expiresAt)
+            if let up = resolved.upstream {
+                resolvedUpstreamURLs[id] = up
+            }
+            resolutionStatusByID.removeValue(forKey: id)
+            pool.attach(
+                url: resolved.playable,
+                upstreamURL: resolved.upstream ?? resolved.playable,
+                cacheKey: ShortsPreloader.cacheKey(item.id)
+            )
+            if resume {
+                applyResume(item)
+            } else {
+                pool.seek(0)
+                playbackClockState.seconds = 0
+            }
+            pool.play()
+            preloadNeighbors(of: id)
+        }
+    }
+
+    /// Resolves `vax://detail|`, `vax://video|`, or deferred cloud / Google Drive URLs into an immediately playable AVPlayer URL,
+    /// caching all hydrated series episodes so the bottom Episode Playlist bar populates automatically.
+    private func resolveConcreteStream(
+        for item: CatalogItem,
+        updateSeriesCache: Bool
+    ) async -> (playable: URL, upstream: URL?, expiresAt: Date?)? {
+        if let local = app.downloads.localMediaURL(sourceID: sourceID, itemID: item.id) {
+            return (local, local, nil)
+        }
+        if let cached = resolvedStreams[item.id], !cached.isExpired {
+            return (cached.url, resolvedUpstreamURLs[item.id] ?? cached.url, cached.expiresAt)
+        }
+
+        var workingItem = item
+        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|` item
+        if let detail = workingItem.detailURL, detail.hasPrefix("vax://detail|") {
+            let tempWork = CatalogWorkGrouper.buildWork(from: [workingItem], sourceID: sourceID)
+            if let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, source: app.source(byID: sourceID)),
+               !hydrated.episodes.isEmpty {
+                let normalizedEpisodes = hydrated.episodes.map { ep -> CatalogItem in
+                    var copy = ep
+                    copy.kind = .shorts
+                    return copy
+                }
+                if updateSeriesCache {
+                    let key = seriesCacheKey(for: workingItem)
+                    hydratedSeriesByKey[key] = normalizedEpisodes
+                    if let firstSID = normalizedEpisodes.first?.seriesID, !firstSID.isEmpty {
+                        hydratedSeriesByKey[firstSID] = normalizedEpisodes
+                    }
+                    app.registerHydratedEpisodes(normalizedEpisodes, sourceID: sourceID, workID: hydrated.id)
+                }
+                // Pick the most recently watched episode (or Episode 1) to play right away
+                var resumeEp = normalizedEpisodes[0]
+                var latestDate: Date = .distantPast
+                for ep in normalizedEpisodes {
+                    if let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: ep)), snap.updatedAt > latestDate {
+                        latestDate = snap.updatedAt
+                        resumeEp = ep
+                    }
+                }
+                workingItem = resumeEp
+            } else {
+                return nil
+            }
+        }
+
+        // 2) Resolve `vax://video|` to direct MP4 / HLS URL + register required headers
+        if let detail = workingItem.detailURL, detail.hasPrefix("vax://video|") {
+            guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
+                  let upstreamURL = MediaLocator.url(for: resolvedVax.streamURL) else {
+                return nil
+            }
+            if !resolvedVax.headers.isEmpty {
+                if let hostName = upstreamURL.host {
+                    CloudHTTPAuthRegistry.shared.register(
+                        host: hostName,
+                        headers: resolvedVax.headers,
+                        allowHTTP: upstreamURL.scheme?.lowercased() == "http",
+                        sourceID: sourceID.rawValue
+                    )
+                }
+                CloudHTTPAuthRegistry.shared.register(
+                    urlPrefix: resolvedVax.streamURL,
+                    headers: resolvedVax.headers,
+                    sourceID: sourceID.rawValue
+                )
+            }
+            let playable: URL
+            if HLSAdCleaner.isHLSURL(upstreamURL) && !CloudStreamResourceLoader.isLocalNetworkHost(upstreamURL) {
+                playable = await LocalHLSProxyServer.shared.proxiedURL(for: upstreamURL)
+            } else {
+                playable = upstreamURL
+            }
+            return (playable, upstreamURL, nil)
+        }
+
+        // 3) Direct, `.linkedOnly`, or deferred cloud / Google Drive URL
+        let initialCandidate: URL? = app.downloads.linkedPlaybackDeferredURL(sourceID: sourceID, itemID: workingItem.id)
+            ?? workingItem.streamURL.flatMap(MediaLocator.url)
+        guard var candidate = initialCandidate else {
+            return nil
+        }
+        var expiresAt: Date? = nil
+        if CloudDriveResolver.isDeferredCloudURL(candidate) {
+            let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceID.rawValue)
+            guard deferred.errorMessage == nil else { return nil }
+            candidate = deferred.url
+        }
+        if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
+            if let fid = DrivePublicResolver.extractFileID(from: candidate), !fid.isEmpty {
+                let rk = URLComponents(url: candidate, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name.caseInsensitiveCompare("resourcekey") == .orderedSame })?.value
+                if let fast = await DrivePlaybackResolver.shared.resolveFastVideoStreams(fileID: fid, resourceKey: rk),
+                   let opt = fast.bestProgressive {
+                    return (opt.url, opt.url, fast.expiresAt)
+                }
+            }
+            let drive = await DrivePublicResolver.resolveDirectPlayableURL(
+                for: candidate,
+                filenameHint: workingItem.title,
+                badgeHint: workingItem.badge,
+                playIntent: true,
+                profile: .video
+            )
+            guard drive.errorMessage == nil else { return nil }
+            candidate = drive.url
+            expiresAt = Date().addingTimeInterval(20 * 60)
+        }
+        let playable: URL
+        if HLSAdCleaner.isHLSURL(candidate) && !CloudStreamResourceLoader.isLocalNetworkHost(candidate) {
+            playable = await LocalHLSProxyServer.shared.proxiedURL(for: candidate)
+        } else {
+            playable = candidate
+        }
+        return (playable, candidate, expiresAt)
     }
 
     private func applyResume(_ item: CatalogItem) {
@@ -1179,13 +1605,34 @@ struct ShortsFeedView: View {
     }
 
     private func preloadNeighbors(of id: String) {
+        preResolveTask?.cancel()
+        preResolveTask = nil
         guard let index = feedItems.firstIndex(where: { $0.id == id }) else { return }
         for offset in [index + 1, index - 1] where feedItems.indices.contains(offset) {
             let neighbor = feedItems[offset]
             if app.downloads.isDownloaded(sourceID: sourceID, itemID: neighbor.id) { continue }
-            guard let raw = neighbor.streamURL, let url = MediaLocator.url(for: raw) else { continue }
-            let key = ShortsPreloader.cacheKey(neighbor.id)
-            Task { await ShortsPreloader.preload(url: url, key: key) }
+            if let ready = resolvedPlayURL(for: neighbor) {
+                let key = ShortsPreloader.cacheKey(neighbor.id)
+                Task { await ShortsPreloader.preload(url: ready, key: key) }
+            }
+        }
+        // Pre-resolve the NEXT Vax/Drive Short in the swipe queue so swiping down starts playing immediately!
+        let nextIdx = index + 1
+        if feedItems.indices.contains(nextIdx) {
+            let nextItem = feedItems[nextIdx]
+            if resolvedPlayURL(for: nextItem) == nil, isResolvableShort(nextItem) {
+                preResolveTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled else { return }
+                    if let resolved = await resolveConcreteStream(for: nextItem, updateSeriesCache: true) {
+                        guard !Task.isCancelled else { return }
+                        resolvedStreams[nextItem.id] = ResolvedShortStream(url: resolved.playable, expiresAt: resolved.expiresAt)
+                        if let up = resolved.upstream {
+                            resolvedUpstreamURLs[nextItem.id] = up
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1197,6 +1644,10 @@ struct ShortsFeedView: View {
                     if abs(playbackClockState.seconds - s) >= 0.04 {
                         playbackClockState.seconds = s
                     }
+                }
+                let knownDur = pool.knownDuration()
+                if knownDur > 0 && abs(playbackClockState.duration - knownDur) >= 0.25 {
+                    playbackClockState.duration = knownDur
                 }
                 let nextBuf = pool.isBuffering() && !pausedIndicator
                 if playbackClockState.isBuffering != nextBuf {
@@ -1212,7 +1663,7 @@ struct ShortsFeedView: View {
 
     private func persist(_ id: String) {
         guard let item = feedItems.first(where: { $0.id == id }) else { return }
-        let total = max(item.duration ?? lengthFallback, 0.01)
+        let total = max(playbackClockState.duration > 0 ? playbackClockState.duration : (item.duration ?? lengthFallback), 0.01)
         let now = item.id == activeID ? playbackClockState.seconds : savedSeconds(item)
         let completed = ResumePolicy.markCompleted(current: now, duration: total)
         app.saveProgress(
@@ -1247,6 +1698,7 @@ struct ShortsFeedView: View {
 @Observable
 private final class ShortsPlaybackClock {
     var seconds: Double = 0
+    var duration: Double = 0
     var isBuffering: Bool = false
     var isScrubbing: Bool = false
     var scrubPreviewSeconds: Double? = nil

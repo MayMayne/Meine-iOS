@@ -278,14 +278,171 @@ enum MangaPDFRenderer {
     }
 }
 
-/// High-throughput 8-page-ahead Ring-Buffer image loader & decoder for zero-extraction CBZ/ZIP,
+/// Refcounted in-flight manga page download deduplicator with live `URLSessionTask.priority` promotion,
+/// tight `8s` request timeout, inferred CDN `Referer`, and automatic MangaDex `uploads.mangadex.org` fallback.
+actor MangaPageDownloadCoordinator {
+    static let shared = MangaPageDownloadCoordinator()
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Data?, Never>
+    }
+
+    private final class ActiveDownload {
+        var task: URLSessionDataTask?
+        var priority: Float
+        var waiters: [Waiter] = []
+        var workTask: Task<Void, Never>?
+
+        init(priority: Float) {
+            self.priority = priority
+        }
+    }
+
+    private var active: [String: ActiveDownload] = [:]
+
+    func fetch(urlString: String, url: URL, highPriority: Bool) async -> Data? {
+        if Task.isCancelled { return nil }
+        let targetPriority: Float = highPriority ? URLSessionTask.highPriority : URLSessionTask.lowPriority
+        let waiterID = UUID()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                if let existing = active[urlString] {
+                    existing.waiters.append(Waiter(id: waiterID, continuation: cont))
+                    if targetPriority > existing.priority {
+                        existing.priority = targetPriority
+                        existing.task?.priority = targetPriority
+                    }
+                    return
+                }
+
+                let entry = ActiveDownload(priority: targetPriority)
+                entry.waiters.append(Waiter(id: waiterID, continuation: cont))
+                active[urlString] = entry
+
+                entry.workTask = Task.detached(priority: highPriority ? .userInitiated : .utility) { [weak self] in
+                    let data = await self?.performDownload(urlString: urlString, url: url)
+                    await self?.finish(urlString: urlString, data: data)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(urlString: urlString, waiterID: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(urlString: String, waiterID: UUID) {
+        guard let entry = active[urlString],
+              let idx = entry.waiters.firstIndex(where: { $0.id == waiterID }) else { return }
+        let removed = entry.waiters.remove(at: idx)
+        removed.continuation.resume(returning: nil)
+        if entry.waiters.isEmpty {
+            entry.task?.cancel()
+            entry.workTask?.cancel()
+            active.removeValue(forKey: urlString)
+        }
+    }
+
+    private func finish(urlString: String, data: Data?) {
+        guard let entry = active.removeValue(forKey: urlString) else { return }
+        let waiters = entry.waiters
+        entry.waiters.removeAll()
+        for w in waiters {
+            w.continuation.resume(returning: data)
+        }
+    }
+
+    private func setActiveTask(_ task: URLSessionDataTask?, for urlString: String) {
+        guard let entry = active[urlString] else {
+            task?.cancel()
+            return
+        }
+        entry.task = task
+        if let task {
+            task.priority = entry.priority
+        }
+    }
+
+    private nonisolated static func mangaDexUploadsFallbackURL(for url: URL) -> URL? {
+        guard let host = url.host?.lowercased(),
+              host.hasSuffix(".mangadex.network") || host.contains("mangadex.network") else { return nil }
+        let path = url.path
+        if let range = path.range(of: "/data/") {
+            let suffix = String(path[range.lowerBound...])
+            return URL(string: "https://uploads.mangadex.org\(suffix)")
+        }
+        if let range = path.range(of: "/data-saver/") {
+            let suffix = String(path[range.lowerBound...])
+            return URL(string: "https://uploads.mangadex.org\(suffix)")
+        }
+        return nil
+    }
+
+    private func performSingleRequest(urlString: String, url: URL) async -> Data? {
+        guard let entry = active[urlString] else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
+        }
+        if req.value(forHTTPHeaderField: "Referer") == nil,
+           let ref = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
+            req.setValue(ref, forHTTPHeaderField: "Referer")
+        }
+        if req.value(forHTTPHeaderField: "Accept") == nil {
+            req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        }
+
+        let initialPriority = entry.priority
+        let result: (Data, URLResponse)? = await withCheckedContinuation { cont in
+            let task = MeineNetwork.mangaPageSession.dataTask(with: req) { data, resp, err in
+                if let data, let resp, err == nil {
+                    cont.resume(returning: (data, resp))
+                } else {
+                    cont.resume(returning: nil)
+                }
+            }
+            task.priority = initialPriority
+            Task { await self.setActiveTask(task, for: urlString) }
+            task.resume()
+        }
+        setActiveTask(nil, for: urlString)
+
+        guard let (data, resp) = result,
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) else {
+            return nil
+        }
+        return data
+    }
+
+    private func performDownload(urlString: String, url: URL) async -> Data? {
+        if let primary = await performSingleRequest(urlString: urlString, url: url) {
+            return primary
+        }
+        guard !Task.isCancelled else { return nil }
+        if let fallback = Self.mangaDexUploadsFallbackURL(for: url) {
+            return await performSingleRequest(urlString: urlString, url: fallback)
+        }
+        return nil
+    }
+}
+
+/// High-throughput Ring-Buffer image loader & decoder for zero-extraction CBZ/ZIP,
 /// native PDF comics, local image folders, and remote page URLs.
-/// Uses actor-free `MangaPageDiskCache`, `MeineNetwork.mangaPageSession` (zero SQLite URLCache double-write),
-/// width-aware `CGImageSource` downsampling (50% lower RAM), bounded 4-way concurrency, and single-buffer `autoCrop`.
+/// Uses actor-free `MangaPageDiskCache`, deduplicated `MangaPageDownloadCoordinator`,
+/// width-aware `CGImageSource` downsampling, 120 MB decoded RAM ceiling, and bounded 4-way CPU decode concurrency.
 actor MangaRingBufferCache {
-    static let prefetchAhead = 8
-    static let retainBehind = 2
+    static let prefetchAhead = 4
+    static let retainBehind = 5
     private static let maxConcurrentDecodes = 4
+    private static let maxDecodedByteBudget: Int = 120 * 1024 * 1024
 
     /// Thread-safe synchronous RAM mirror enabling 0ms zero-flash image hits during scroll-back.
     private final class SyncImageBox: @unchecked Sendable {
@@ -345,7 +502,9 @@ actor MangaRingBufferCache {
     private var pdfDocumentBox: SendablePDFBox?
     private var pdfPageCount: Int = 0
     private var pageURLs: [String] = []
-    private var decoded: [Int: (image: UIImage, cropped: Bool)] = [:]
+    private var decoded: [Int: (image: UIImage, cropped: Bool, bytes: Int)] = [:]
+    private var decodedTotalBytes: Int = 0
+    private var lastAnchorIndex: Int = 0
     private var aspectRatios: [Int: CGFloat] = [:]
     private var inFlight: [Int: (token: UUID, task: Task<UIImage?, Never>, cropped: Bool)] = [:]
     private var targetPixelWidth: Int = 1440
@@ -360,6 +519,43 @@ actor MangaRingBufferCache {
     private var activeDecodes = 0
     private var decodeWaiters: [DecodeWaiter] = []
 
+    private static func estimatedBytes(for image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = Int((image.size.width * image.scale).rounded())
+        let h = Int((image.size.height * image.scale).rounded())
+        return max(1, w * h * 4)
+    }
+
+    private func insertDecoded(_ image: UIImage, at index: Int, autoCrop: Bool) {
+        let bytes = Self.estimatedBytes(for: image)
+        if let prev = decoded[index] {
+            decodedTotalBytes = max(0, decodedTotalBytes - prev.bytes)
+        }
+        decoded[index] = (image, autoCrop, bytes)
+        decodedTotalBytes += bytes
+        syncMirror.setImage(image, at: index, autoCrop: autoCrop)
+        if image.size.width > 0 {
+            aspectRatios[index] = image.size.height / image.size.width
+        }
+        enforceMemoryBudget(anchor: lastAnchorIndex)
+    }
+
+    private func enforceMemoryBudget(anchor: Int) {
+        guard decodedTotalBytes > Self.maxDecodedByteBudget, decoded.count > 2 else { return }
+        let sortedByDistance = decoded.keys
+            .filter { $0 != anchor && $0 != anchor + 1 }
+            .sorted { abs($0 - anchor) > abs($1 - anchor) }
+        for key in sortedByDistance {
+            guard decodedTotalBytes > Self.maxDecodedByteBudget else { break }
+            if let removed = decoded.removeValue(forKey: key) {
+                decodedTotalBytes = max(0, decodedTotalBytes - removed.bytes)
+                syncMirror.remove(at: key)
+            }
+        }
+    }
+
     nonisolated func syncCachedImage(at index: Int, autoCrop: Bool) -> UIImage? {
         syncMirror.getImage(at: index, autoCrop: autoCrop)
     }
@@ -368,7 +564,8 @@ actor MangaRingBufferCache {
         syncMirror.getRatio(at: index)
     }
 
-    /// Quietly downloads the first 1–2 chapter pages into `MangaPageDiskCache` from WorkDetailView so tapping Read renders Page 0 in <40ms!
+    /// Quietly downloads the first 1–2 chapter pages into `MangaPageDiskCache` via `MangaPageDownloadCoordinator`
+    /// so tapping Read immediately promotes or reuses the same network request!
     nonisolated static func prewarmLeadingPages(urls: [String], count: Int = 2) {
         let slice = Array(urls.prefix(max(1, min(count, 4))))
         guard !slice.isEmpty else { return }
@@ -376,29 +573,18 @@ actor MangaRingBufferCache {
             await withTaskGroup(of: Void.self) { group in
                 for rawURL in slice {
                     group.addTask {
+                        guard !Task.isCancelled else { return }
                         let (cleanURLString, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
                         guard !cleanURLString.isEmpty,
                               let url = MediaLocator.url(for: cleanURLString),
                               !url.isFileURL,
                               MangaPageDiskCache.read(for: cleanURLString) == nil,
                               MangaPageDiskCache.read(for: cleanURLString + "#unscrambled") == nil else { return }
-                        var req = URLRequest(url: url)
-                        req.timeoutInterval = 12
-                        CloudHTTPAuthRegistry.shared.apply(to: &req)
-                        if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                            req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
-                        }
-                        if req.value(forHTTPHeaderField: "Referer") == nil,
-                           let ref = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
-                            req.setValue(ref, forHTTPHeaderField: "Referer")
-                        }
-                        if req.value(forHTTPHeaderField: "Accept") == nil {
-                            req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-                        }
-                        if let (data, resp) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                           let http = resp as? HTTPURLResponse,
-                           (200..<300).contains(http.statusCode),
-                           MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) {
+                        if let data = await MangaPageDownloadCoordinator.shared.fetch(
+                            urlString: cleanURLString,
+                            url: url,
+                            highPriority: false
+                        ) {
                             MangaPageDiskCache.write(data, for: cleanURLString)
                         }
                     }
@@ -419,6 +605,7 @@ actor MangaRingBufferCache {
         self.pdfURL = nil
         self.pdfDocumentBox = nil
         self.pdfPageCount = 0
+        self.lastAnchorIndex = 0
 
         if let archivePath, !archivePath.isEmpty {
             let url = LocalFileAccessBroker.relocateSandboxPathIfNeeded(URL(fileURLWithPath: archivePath))
@@ -461,8 +648,11 @@ actor MangaRingBufferCache {
     }
 
     func image(at index: Int, autoCrop: Bool, forceReload: Bool = false) async -> UIImage? {
+        lastAnchorIndex = index
         if forceReload {
-            decoded.removeValue(forKey: index)
+            if let removed = decoded.removeValue(forKey: index) {
+                decodedTotalBytes = max(0, decodedTotalBytes - removed.bytes)
+            }
             syncMirror.remove(at: index)
             inFlight[index]?.task.cancel()
             inFlight.removeValue(forKey: index)
@@ -499,34 +689,34 @@ actor MangaRingBufferCache {
             finalImage = loaded
         }
         // Store single buffer (never retain both raw + cropped bitmaps in RAM simultaneously)
-        decoded[index] = (finalImage, autoCrop)
-        syncMirror.setImage(finalImage, at: index, autoCrop: autoCrop)
-        if finalImage.size.width > 0 {
-            aspectRatios[index] = finalImage.size.height / finalImage.size.width
-        }
+        insertDecoded(finalImage, at: index, autoCrop: autoCrop)
         return finalImage
     }
 
-    /// Prefetches the current visible page FIRST (high priority, preventing Page-0 starvation!),
-    /// followed by configurable lookahead pages, and evicts pages outside the ring window.
+    /// Prefetches the current visible page FIRST (high priority, preventing visible-page starvation!),
+    /// followed by configurable lookahead pages, and evicts pages outside the ring window or byte budget.
     func updateWindow(around current: Int, autoCrop: Bool) {
         let count = totalPages()
         guard count > 0 else { return }
         let safe = min(max(current, 0), count - 1)
+        lastAnchorIndex = safe
         let low = max(0, safe - Self.retainBehind)
         let high = min(count - 1, safe + configuredPrefetchAhead)
         let validRange = low...high
 
-        for key in decoded.keys where !validRange.contains(key) {
-            decoded.removeValue(forKey: key)
+        for key in Array(decoded.keys) where !validRange.contains(key) {
+            if let removed = decoded.removeValue(forKey: key) {
+                decodedTotalBytes = max(0, decodedTotalBytes - removed.bytes)
+            }
         }
         syncMirror.evictOutside(validRange)
         for (key, entry) in inFlight where !validRange.contains(key) {
             entry.task.cancel()
             inFlight.removeValue(forKey: key)
         }
+        enforceMemoryBudget(anchor: safe)
 
-        // CRITICAL: Enqueue `safe` (current page, e.g. Page 0!) and `safe + 1` FIRST at highPriority
+        // CRITICAL: Enqueue `safe` and `safe + 1` FIRST at highPriority
         // so background prefetches NEVER starve the visible page!
         for idx in safe...high where idx < count {
             if decoded[idx] == nil && inFlight[idx] == nil {
@@ -545,6 +735,7 @@ actor MangaRingBufferCache {
     /// Evicts all in-memory decoded images for chapters far from the active viewport or on memory pressure.
     func clearDecodedImages() {
         decoded.removeAll()
+        decodedTotalBytes = 0
         syncMirror.removeAll(clearRatios: false)
         for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
@@ -554,11 +745,7 @@ actor MangaRingBufferCache {
         guard inFlight[index]?.token == token else { return }
         inFlight.removeValue(forKey: index)
         guard let img else { return }
-        decoded[index] = (img, autoCrop)
-        syncMirror.setImage(img, at: index, autoCrop: autoCrop)
-        if img.size.width > 0 {
-            aspectRatios[index] = img.size.height / img.size.width
-        }
+        insertDecoded(img, at: index, autoCrop: autoCrop)
     }
 
     /// Cancellable LIFO CPU-decode slot acquisition prioritizing visible pages ahead of background prefetches.
@@ -655,33 +842,18 @@ actor MangaRingBufferCache {
                             cacheKeyToWrite = unscrambledKey
                             writeUnscrambled = true
                         }
-                    } else {
-                        var req = URLRequest(url: url)
-                        req.timeoutInterval = 18
-                        CloudHTTPAuthRegistry.shared.apply(to: &req)
-                        if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                            req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
-                        }
-                        if req.value(forHTTPHeaderField: "Referer") == nil,
-                           let ref = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
-                            req.setValue(ref, forHTTPHeaderField: "Referer")
-                        }
-                        if req.value(forHTTPHeaderField: "Accept") == nil {
-                            req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-                        }
-                        if let (data, response) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                           let http = response as? HTTPURLResponse,
-                           (200..<300).contains(http.statusCode),
-                           MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")),
-                           !Task.isCancelled {
-                            fetchedBytes = data
-                            effectiveDRM = drmToken
-                            if drmToken != nil {
-                                cacheKeyToWrite = unscrambledKey
-                                writeUnscrambled = true
-                            } else {
-                                writeVerifiedRawKey = cleanURLString
-                            }
+                    } else if let data = await MangaPageDownloadCoordinator.shared.fetch(
+                        urlString: cleanURLString,
+                        url: url,
+                        highPriority: highPriority
+                    ), !Task.isCancelled {
+                        fetchedBytes = data
+                        effectiveDRM = drmToken
+                        if drmToken != nil {
+                            cacheKeyToWrite = unscrambledKey
+                            writeUnscrambled = true
+                        } else {
+                            writeVerifiedRawKey = cleanURLString
                         }
                     }
                 }

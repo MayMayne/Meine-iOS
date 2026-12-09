@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CryptoKit
+import os
 
 // MARK: - Tuned High-Throughput Network Pools & Cloud Drive Auth Registry
 
@@ -61,9 +62,6 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
                 sanitized.setValue(origOrigin, forHTTPHeaderField: "Origin")
             }
         }
-        if let newURL = sanitized.url, CloudMediaTypeSniffer.isGoogleHTTPSHost(newURL) {
-            sanitized.assumesHTTP3Capable = true
-        }
         sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
         sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
@@ -92,8 +90,19 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
             && (newHost.hasSuffix(".dropboxusercontent.com") || newHost.hasSuffix(".dropbox.com")) {
             return true
         }
-        if (oldHost == "drive.google.com" || oldHost == "www.googleapis.com" || oldHost.hasSuffix(".google.com") || oldHost.hasSuffix(".googleusercontent.com"))
-            && (newHost.hasSuffix(".googleusercontent.com") || newHost == "drive.google.com" || newHost == "drive.usercontent.google.com" || newHost.hasSuffix(".usercontent.google.com")) {
+        let isGoogleOld = oldHost == "drive.google.com"
+            || oldHost == "www.googleapis.com"
+            || oldHost.hasSuffix(".google.com")
+            || oldHost.hasSuffix(".googleusercontent.com")
+            || oldHost.hasSuffix(".googleapis.com")
+        let isGoogleNew = newHost == "drive.google.com"
+            || newHost.hasSuffix(".drive.google.com")
+            || newHost.hasSuffix(".googleusercontent.com")
+            || newHost == "drive.usercontent.google.com"
+            || newHost.hasSuffix(".usercontent.google.com")
+            || newHost == "accounts.google.com"
+            || newHost == "content.googleapis.com"
+        if isGoogleOld && isGoogleNew {
             return true
         }
         if oldHost.hasSuffix(".sharepoint.com") && newHost.hasSuffix(".sharepoint.com") {
@@ -995,7 +1004,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
     case scraper, rest, graphql
     case googleDrivePublic, oneDrive, dropbox, webdav
     case nextcloudPublic, alist, s3Public, httpIndex, pcloudPublic, pixeldrain, gofile
-    case yandexDisk, mediaFire
+    case yandexDisk, mediaFire, pikpak
     case mangadex, otruyen, cuutruyen, wpManga, stremioAddon
     case opds, iptvM3U, podcastRSS, suwayomi
     case vbookJS, hentaiPark, vaxJS, xtreamCodes, directMedia, torrServer
@@ -1041,6 +1050,8 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             self = .yandexDisk
         case "mediafire", "media_fire", "media-fire", "mf":
             self = .mediaFire
+        case "pikpak", "pikpakcloud", "pikpak_cloud", "pikpak-cloud":
+            self = .pikpak
         case "mangadex", "mdex", "mangadexapi", "mangadex_api", "mangadex-api":
             self = .mangadex
         case "otruyen", "otruyenapi", "otruyen_api", "otruyen-api":
@@ -1088,7 +1099,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             return .streamIPTV
         case .googleDrivePublic, .oneDrive, .dropbox, .webdav,
              .nextcloudPublic, .alist, .s3Public, .httpIndex,
-             .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire, .local:
+             .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire, .pikpak, .local:
             return .cloudLocal
         }
     }
@@ -1097,7 +1108,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         switch self {
         case .googleDrivePublic, .oneDrive, .dropbox, .webdav,
              .nextcloudPublic, .alist, .s3Public, .httpIndex,
-             .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire:
+             .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire, .pikpak:
             return true
         case .scraper, .rest, .graphql, .local,
              .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon,
@@ -1108,7 +1119,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
 
     var hasExpiringDownloadURLs: Bool {
         switch self {
-        case .oneDrive, .dropbox, .pcloudPublic, .gofile, .alist, .yandexDisk, .mediaFire:
+        case .oneDrive, .dropbox, .pcloudPublic, .gofile, .alist, .yandexDisk, .mediaFire, .pikpak:
             return true
         default:
             return false
@@ -1130,6 +1141,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .gofile: return "Gofile"
         case .yandexDisk: return "Yandex Disk"
         case .mediaFire: return "MediaFire"
+        case .pikpak: return "PikPak Cloud"
         case .mangadex: return "MangaDex API"
         case .otruyen: return "OTruyen API"
         case .cuutruyen: return "Cứu Truyện API"
@@ -1167,6 +1179,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .gofile: return "tray.and.arrow.down.fill"
         case .yandexDisk: return "externaldrive.connected.to.line.below.fill"
         case .mediaFire: return "flame.fill"
+        case .pikpak: return "bolt.shield.fill"
         case .mangadex, .otruyen, .cuutruyen, .wpManga: return "books.vertical.fill"
         case .vbookJS, .vaxJS: return "puzzlepiece.extension.fill"
         case .hentaiPark: return "sparkles.rectangle.stack.fill"
@@ -1186,7 +1199,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
 
     static var cloudStorageKinds: [UpstreamKind] {
         [
-            .googleDrivePublic, .oneDrive, .dropbox, .webdav, .nextcloudPublic,
+            .googleDrivePublic, .oneDrive, .dropbox, .pikpak, .webdav, .nextcloudPublic,
             .alist, .s3Public, .httpIndex, .pcloudPublic, .pixeldrain, .gofile,
             .yandexDisk, .mediaFire
         ]
@@ -1402,6 +1415,7 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
     var mirrors: [URL]
     var home: SDUINode?
     var catalog: [CatalogItem]
+    var isPersonal: Bool
 
     init(
         id: SourceID,
@@ -1414,7 +1428,8 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         upstreams: [UpstreamDescriptor] = [],
         mirrors: [URL] = [],
         home: SDUINode? = nil,
-        catalog: [CatalogItem] = []
+        catalog: [CatalogItem] = [],
+        isPersonal: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -1427,6 +1442,23 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         self.mirrors = mirrors
         self.home = home
         self.catalog = catalog
+        self.isPersonal = isPersonal
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(SourceID.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Nguồn"
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1"
+        updateURL = try c.decodeIfPresent(URL.self, forKey: .updateURL)
+        etag = try c.decodeIfPresent(String.self, forKey: .etag)
+        passwordProtected = try c.decodeIfPresent(Bool.self, forKey: .passwordProtected) ?? false
+        design = try c.decodeIfPresent(SourceDesignTheme.self, forKey: .design)
+        upstreams = try c.decodeIfPresent([UpstreamDescriptor].self, forKey: .upstreams) ?? []
+        mirrors = try c.decodeIfPresent([URL].self, forKey: .mirrors) ?? []
+        home = try c.decodeIfPresent(SDUINode.self, forKey: .home)
+        catalog = try c.decodeIfPresent([CatalogItem].self, forKey: .catalog) ?? []
+        isPersonal = try c.decodeIfPresent(Bool.self, forKey: .isPersonal) ?? false
     }
 
     /// Returns only enabled upstreams honoring NSFW preference.
@@ -3574,19 +3606,17 @@ enum DrivePublicResolver {
 
     static func shouldUseSignedInSession(for url: URL) async -> Bool {
         guard isGoogleDriveDownloadURL(url),
+              !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
               (url.host ?? "").lowercased() != "www.googleapis.com",
               GoogleDriveAuthSession.shared.hasSignedInSession else {
             return false
         }
         let fileID = extractFileID(from: url)
         let lookupKeys = [url.absoluteString, fileID.map { "gdrive:\($0)" }].compactMap { $0 }
-        if let hit = await DriveDirectURLCache.shared.get(for: lookupKeys), hit.useSignedInSession {
-            return true
+        if let hit = await DriveDirectURLCache.shared.get(for: lookupKeys) {
+            return hit.useSignedInSession
         }
-        if let fid = fileID, GoogleDriveAuthSession.shared.didAnonymousHitQuota(fileID: fid) {
-            return true
-        }
-        return false
+        return true
     }
 
     /// Intentionally a no-op for Google Drive: speculative `/download` probes while scrolling catalogs
@@ -3842,18 +3872,28 @@ enum DrivePublicResolver {
         return URL(string: "https://drive.usercontent.google.com/download?id=\(fid)&export=download&confirm=t\(rkSuffix)")
     }
 
+    static func isQuotaExceededHTML(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        return lower.contains("quota exceeded")
+            || lower.contains("download quota")
+            || lower.contains("too many users have viewed or downloaded")
+            || lower.contains("too many users have viewed")
+            || lower.contains("can't view or download this file")
+            || lower.contains("try accessing the file again later")
+            || lower.contains("quá nhiều người dùng")
+            || lower.contains("vượt quá hạn mức")
+            || lower.contains("hạn mức tải xuống")
+    }
+
     static func classifyError(statusCode: Int, html: String, finalHost: String, isOAuth: Bool, usedSignedInSession: Bool = false) -> String? {
         let lowerHTML = html.lowercased()
         let hostLow = finalHost.lowercased()
         if statusCode == 401 && isOAuth {
             return "OAuth Access Token Google Drive đã hết hạn (60 phút). Hãy cập nhật token trong nguồn để nghe/xem tiếp."
         }
-        if lowerHTML.contains("quota exceeded")
-            || lowerHTML.contains("too many users have viewed or downloaded")
-            || lowerHTML.contains("too many users have viewed")
-            || lowerHTML.contains("quá nhiều người dùng") {
+        if isQuotaExceededHTML(html) {
             if usedSignedInSession {
-                return "Tệp Google Drive này đang bị Google giới hạn lượt tải 24 giờ. Hãy bấm Mở trình phát Drive để xem ngay."
+                return "Tệp Google Drive này đang bị Google giới hạn lượt tải 24 giờ. Hãy chuyển chất lượng Drive Nhanh hoặc bấm Mở trình phát Drive để xem ngay."
             }
             return "Tệp Google Drive đã vượt giới hạn lượt tải ẩn danh 24 giờ của Google. Hãy Đăng nhập Google hoặc Mở trình phát Drive để xem ngay."
         }
@@ -3883,7 +3923,7 @@ enum DrivePublicResolver {
         let ok: Bool
     }
 
-    /// Probes the confirmed Drive download URL via OOM-proof HTTP/3 BoundedPrefixFetcher (or Direct Stride Promotion when `playIntent == true`),
+    /// Probes the confirmed Drive download URL via OOM-proof BoundedPrefixFetcher (or Direct Stride Promotion when `playIntent == true`),
     /// capturing `hotCDNURL`, total `Content-Length`, magic-byte `DetectedType`, and MP4/MKV container headers!
     private static func probeConfirmedAndSeedBuffer(
         originalURL: URL,
@@ -3953,8 +3993,8 @@ enum DrivePublicResolver {
     }
 
     /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (10-min actor cache),
-    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent play calls with optional Direct Stride Promotion
-    /// and automatic anonymous -> signed-in GoogleDriveAuthSession fallback when anonymous 24h quota or auth walls are hit!
+    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent play calls with optional Direct Stride Promotion,
+    /// signed-in-first priority, AND 1-shot anonymous reverse fallback when saved Google cookies expire on public files!
     static func resolveDirectPlayableURL(
         for url: URL,
         filenameHint: String? = nil,
@@ -3963,7 +4003,9 @@ enum DrivePublicResolver {
         profile: CloudMediaChunkBuffer.StreamProfile = .video,
         alternateFromURL: URL? = nil
     ) async -> (url: URL, contentType: String?, errorMessage: String?) {
-        guard isGoogleDriveDownloadURL(url) else { return (url, nil, nil) }
+        guard isGoogleDriveDownloadURL(url), !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) else {
+            return (url, nil, nil)
+        }
         let fileID = extractFileID(from: url)
         let cacheKey = url.absoluteString
         let fileIDKey = fileID.map { "gdrive:\($0)" }
@@ -4024,15 +4066,8 @@ enum DrivePublicResolver {
         let hintedCType = inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint)
         let isOAuthGoogleAPI = (probeURL.host ?? "").lowercased() == "www.googleapis.com"
         let hasSignedIn = !isOAuthGoogleAPI && GoogleDriveAuthSession.shared.hasSignedInSession
-        let preferSignedInFirst = hasSignedIn && (fileID.map { GoogleDriveAuthSession.shared.didAnonymousHitQuota(fileID: $0) } ?? false)
-
-        @Sendable
-        func isQuotaHTML(_ text: String) -> Bool {
-            let lower = text.lowercased()
-            return lower.contains("quota exceeded")
-                || lower.contains("too many users have viewed")
-                || lower.contains("quá nhiều người dùng")
-        }
+        // Prefer signed-in session immediately when logged in, with a 1-shot anonymous reverse fallback below if cookies went stale!
+        let preferSignedInFirst = hasSignedIn
 
         @Sendable
         func seedAndCache(target: URL, probed: BoundedPrefixFetcher.Result, signedIn: Bool) async -> (URL, String?) {
@@ -4068,7 +4103,7 @@ enum DrivePublicResolver {
         }
 
         @Sendable
-        func tryCandidate(_ target: URL, allowNoRangeRetry: Bool, signedIn: Bool) async -> (url: URL, contentType: String?, errorMessage: String?, terminal: Bool, hitQuotaOrAuth: Bool) {
+        func tryCandidate(_ target: URL, allowNoRangeRetry: Bool, signedIn: Bool) async -> (url: URL, contentType: String?, errorMessage: String?, terminal: Bool, hitQuotaOrAuth: Bool, isQuota: Bool) {
             let probed: BoundedPrefixFetcher.Result?
             if playIntent {
                 probed = await CloudMediaChunkBuffer.shared.primePlayStream(
@@ -4090,14 +4125,14 @@ enum DrivePublicResolver {
                 )
             }
             guard let probed else {
-                return (target, hintedCType, nil, true, false)
+                return (target, hintedCType, "Không thể kết nối máy chủ Google Drive (hết thời gian chờ).", false, false, false)
             }
 
             let http = probed.response
             let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
                 let (savedURL, mime) = await seedAndCache(target: target, probed: probed, signedIn: signedIn)
-                return (savedURL, mime, nil, true, false)
+                return (savedURL, mime, nil, true, false, false)
             }
 
             let rawData = probed.data
@@ -4108,7 +4143,7 @@ enum DrivePublicResolver {
             let finalHost = (finalURL.host ?? "").lowercased()
 
             if http.statusCode == 401 && isOAuthGoogleAPI {
-                return (target, nil, classifyError(statusCode: 401, html: html, finalHost: finalHost, isOAuth: true, usedSignedInSession: false), true, false)
+                return (target, nil, classifyError(statusCode: 401, html: html, finalHost: finalHost, isOAuth: true, usedSignedInSession: false), true, false, false)
             }
 
             // CRITICAL: Parse virus-scan confirm form FIRST before checking `servicelogin`.
@@ -4127,64 +4162,35 @@ enum DrivePublicResolver {
                     let confirmedCType = cRes.contentType ?? hintedCType
                     let storeKeys = [cacheKey, confirmed.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
                     await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, useSignedInSession: signedIn, for: storeKeys)
-                    return (confirmed, confirmedCType, nil, true, false)
+                    return (confirmed, confirmedCType, nil, true, false, false)
                 }
-                if [429, 401, 403].contains(cRes.statusCode) {
-                    let isQuotaPage = isQuotaHTML(cRes.html)
-                    if isQuotaPage, !signedIn, let fid = fileID {
+                let isQuotaPage = isQuotaExceededHTML(cRes.html)
+                if isQuotaPage {
+                    if !signedIn, let fid = fileID {
                         GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
                     }
-                    if !isQuotaPage {
-                        if !signedIn { CloudMediaChunkBuffer.shared.resetPublicDriveCookies() }
-                        let cRes2 = await probeConfirmedAndSeedBuffer(
-                            originalURL: url,
-                            confirmedURL: confirmed,
-                            filenameHint: filenameHint,
-                            badgeHint: badgeHint,
-                            playIntent: false,
-                            profile: profile,
-                            sendRange: false,
-                            useSignedInSession: signedIn
-                        )
-                        if cRes2.ok {
-                            let confirmedCType = cRes2.contentType ?? hintedCType
-                            let storeKeys = [cacheKey, confirmed.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
-                            await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, useSignedInSession: signedIn, for: storeKeys)
-                            return (confirmed, confirmedCType, nil, true, false)
-                        }
-                        let st = cRes2.statusCode > 0 ? cRes2.statusCode : cRes.statusCode
-                        let mergedHTML = cRes2.html.isEmpty ? cRes.html : cRes2.html
-                        let mergedHost = cRes2.finalHost.isEmpty ? cRes.finalHost : cRes2.finalHost
-                        if isQuotaHTML(mergedHTML), !signedIn, let fid = fileID {
-                            GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
-                        }
-                        let errMsg = classifyError(
-                            statusCode: st,
-                            html: mergedHTML,
-                            finalHost: mergedHost,
-                            isOAuth: false,
-                            usedSignedInSession: signedIn
-                        )
-                        return (confirmed, nil, errMsg, false, true)
-                    }
                     let errMsg = classifyError(statusCode: cRes.statusCode, html: cRes.html, finalHost: cRes.finalHost, isOAuth: false, usedSignedInSession: signedIn)
-                    return (confirmed, nil, errMsg, true, true)
+                    return (confirmed, nil, errMsg, true, true, true)
+                }
+                if [429, 401, 403].contains(cRes.statusCode) {
+                    let errMsg = classifyError(statusCode: cRes.statusCode, html: cRes.html, finalHost: cRes.finalHost, isOAuth: false, usedSignedInSession: signedIn)
+                    return (confirmed, nil, errMsg, cRes.statusCode == 429, true, false)
                 }
             }
 
-            let isExplicitQuota = isQuotaHTML(html)
+            let isExplicitQuota = isQuotaExceededHTML(html)
             if isExplicitQuota {
                 if !signedIn, let fid = fileID {
                     GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
                 }
-                return (target, nil, classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: false, usedSignedInSession: signedIn), true, true)
+                return (target, nil, classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: false, usedSignedInSession: signedIn), true, true, true)
             }
 
-            let isAuthOrQuotaStatus = [401, 403, 429].contains(http.statusCode)
-                || finalHost.contains("accounts.google.com")
-                || lowerHTML.contains("servicelogin")
+            let isLoginRedirect = finalHost.contains("accounts.google.com") || lowerHTML.contains("servicelogin")
+            let isAuthOrQuotaStatus = [401, 403, 429].contains(http.statusCode) || isLoginRedirect
 
-            if allowNoRangeRetry && !isOAuthGoogleAPI && [401, 403, 429].contains(http.statusCode) {
+            // Only do a single no-Range fallback on ambiguous 403 (never on 429, 404, quota HTML, or ServiceLogin — prevents retry storms!).
+            if allowNoRangeRetry && !isOAuthGoogleAPI && http.statusCode == 403 && !isLoginRedirect {
                 if !signedIn { CloudMediaChunkBuffer.shared.resetPublicDriveCookies() }
                 if let noRangeProbed = await CloudMediaChunkBuffer.shared.probePrefix(
                     url: target,
@@ -4198,78 +4204,51 @@ enum DrivePublicResolver {
                     let nrCT = (nrHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                     if (200..<300).contains(nrHTTP.statusCode), !nrCT.contains("text/html") {
                         let (savedURL, mime) = await seedAndCache(target: target, probed: noRangeProbed, signedIn: signedIn)
-                        return (savedURL, mime, nil, true, false)
+                        return (savedURL, mime, nil, true, false, false)
                     }
                     let nrHTML = String(data: noRangeProbed.data.prefix(131_072), encoding: .utf8) ?? ""
                     let nrHost = (nrHTTP.url?.host ?? finalHost).lowercased()
-                    if isQuotaHTML(nrHTML), !signedIn, let fid = fileID {
+                    let nrQuota = isQuotaExceededHTML(nrHTML)
+                    if nrQuota, !signedIn, let fid = fileID {
                         GoogleDriveAuthSession.shared.markAnonymousQuotaHit(fileID: fid)
                     }
-                    if let confirmed2 = parseConfirmDownloadURL(fromHTML: nrHTML, fallbackFileID: fileID, resourceKey: rk) {
-                        let cRes = await probeConfirmedAndSeedBuffer(
-                            originalURL: url,
-                            confirmedURL: confirmed2,
-                            filenameHint: filenameHint,
-                            badgeHint: badgeHint,
-                            playIntent: false,
-                            profile: profile,
-                            sendRange: false,
-                            useSignedInSession: signedIn
-                        )
-                        if cRes.ok {
-                            let confirmedCType = cRes.contentType ?? hintedCType
-                            let storeKeys = [cacheKey, confirmed2.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
-                            await DriveDirectURLCache.shared.set(confirmed2, contentType: confirmedCType, useSignedInSession: signedIn, for: storeKeys)
-                            return (confirmed2, confirmedCType, nil, true, false)
-                        }
-                    }
                     let nrErr = classifyError(statusCode: nrHTTP.statusCode, html: nrHTML, finalHost: nrHost, isOAuth: false, usedSignedInSession: signedIn)
-                    return (target, nil, nrErr, false, true)
+                    return (target, nil, nrErr, nrQuota || nrHTTP.statusCode == 429, true, nrQuota)
                 }
             }
 
             let err = classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: isOAuthGoogleAPI, usedSignedInSession: signedIn)
-            return (target, hintedCType, err, http.statusCode == 404, isAuthOrQuotaStatus)
+            return (target, hintedCType, err, http.statusCode == 404 || http.statusCode == 429, isAuthOrQuotaStatus, false)
         }
 
+        // Probe #1 (capped to max 3 network probes total to never burn Drive quota)
         let first = await tryCandidate(probeURL, allowNoRangeRetry: true, signedIn: preferSignedInFirst)
         if first.errorMessage == nil {
             return (first.url, first.contentType ?? hintedCType, nil)
         }
 
-        // Seamless anonymous -> signed-in fallback whenever anonymous quota/401/403 hits and the user signed in!
-        if !preferSignedInFirst && hasSignedIn && first.hitQuotaOrAuth {
-            let signedInFirst = await tryCandidate(probeURL, allowNoRangeRetry: true, signedIn: true)
-            if signedInFirst.errorMessage == nil {
-                return (signedInFirst.url, signedInFirst.contentType ?? hintedCType, nil)
+        // 1-shot reverse fallback: if signed-in session failed (e.g. stale/revoked Google cookies) on a public file, try anonymous!
+        if preferSignedInFirst && first.hitQuotaOrAuth && !first.isQuota {
+            CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+            let anonRetry = await tryCandidate(probeURL, allowNoRangeRetry: false, signedIn: false)
+            if anonRetry.errorMessage == nil {
+                return (anonRetry.url, anonRetry.contentType ?? hintedCType, nil)
             }
-            if !signedInFirst.terminal,
-               let altURL = alternateDownloadURL(for: probeURL, fileID: fileID, resourceKey: rk),
-               altURL != probeURL {
-                let signedInAlt = await tryCandidate(altURL, allowNoRangeRetry: true, signedIn: true)
-                if signedInAlt.errorMessage == nil {
-                    return (signedInAlt.url, signedInAlt.contentType ?? hintedCType, nil)
-                }
-                return (signedInAlt.url, nil, signedInAlt.errorMessage ?? signedInFirst.errorMessage)
+            if anonRetry.isQuota {
+                return (anonRetry.url, nil, anonRetry.errorMessage ?? first.errorMessage)
             }
-            return (signedInFirst.url, nil, signedInFirst.errorMessage ?? first.errorMessage)
         }
 
+        // Alternate endpoint fallback (`drive.usercontent.google.com` <-> `drive.google.com/uc`) ONLY when not quota/404/429
         if !first.terminal,
+           !first.isQuota,
            !isOAuthGoogleAPI,
            let altURL = alternateDownloadURL(for: probeURL, fileID: fileID, resourceKey: rk),
            altURL != probeURL {
             if !preferSignedInFirst { CloudMediaChunkBuffer.shared.resetPublicDriveCookies() }
-            let second = await tryCandidate(altURL, allowNoRangeRetry: true, signedIn: preferSignedInFirst)
+            let second = await tryCandidate(altURL, allowNoRangeRetry: false, signedIn: preferSignedInFirst)
             if second.errorMessage == nil {
                 return (second.url, second.contentType ?? hintedCType, nil)
-            }
-            if !preferSignedInFirst && hasSignedIn && second.hitQuotaOrAuth {
-                let signedInAlt = await tryCandidate(altURL, allowNoRangeRetry: true, signedIn: true)
-                if signedInAlt.errorMessage == nil {
-                    return (signedInAlt.url, signedInAlt.contentType ?? hintedCType, nil)
-                }
-                return (signedInAlt.url, nil, signedInAlt.errorMessage ?? second.errorMessage)
             }
             return (second.url, nil, second.errorMessage ?? first.errorMessage)
         }
@@ -4284,7 +4263,9 @@ enum DrivePublicResolver {
     }
 
     /// Extracts file ID from `drive.usercontent.google.com/download?id=...`, `drive.google.com/uc?id=...`, `/file/d/<id>`, or `www.googleapis.com/drive/v3/files/<id>`.
+    /// Explicitly returns `nil` for `*.c.drive.google.com/videoplayback` CDN streams whose `?id=` is an internal hex docid (NOT a Drive fileID!).
     static func extractFileID(from url: URL) -> String? {
+        if CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) { return nil }
         let host = (url.host ?? "").lowercased()
         guard host.contains("google.com") || host.contains("googleusercontent.com") || host.contains("googleapis.com") else { return nil }
         if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
@@ -4303,7 +4284,322 @@ enum DrivePublicResolver {
         }
         return nil
     }
+}
 
+// MARK: - Google Drive Native Edge CDN Fast-Start Video Stream Resolver (`content-workspacevideo-pa.googleapis.com`)
+
+struct DrivePlaybackOption: Identifiable, Hashable, Sendable {
+    var id: String { "itag-\(itag)" }
+    var itag: Int
+    var label: String
+    var url: URL
+    var width: Int
+    var height: Int
+    var fps: Int
+    var contentLength: Int64
+    var mimeType: String
+    var isHLS: Bool = false
+
+    var qualityBadge: String {
+        if isHLS { return "HLS Tự động" }
+        if height >= 1000 { return "1080p" }
+        if height >= 700 { return "720p" }
+        if height >= 460 { return "480p" }
+        if height > 0 { return "\(height)p" }
+        return label
+    }
+}
+
+struct DrivePlaybackResult: Sendable, Equatable {
+    var fileID: String
+    var title: String?
+    var durationSeconds: Double?
+    var options: [DrivePlaybackOption]
+    var hlsManifestURL: URL?
+    var timedTextBaseURL: URL?
+    var expiresAt: Date
+
+    var isExpired: Bool { Date() >= expiresAt }
+
+    var bestProgressive: DrivePlaybackOption? {
+        options.first(where: { !$0.isHLS })
+    }
+
+    var bestHDProgressive: DrivePlaybackOption? {
+        options.first(where: { !$0.isHLS && $0.height >= 700 })
+    }
+
+    /// Smart Auto Policy:
+    /// - Prefer Fast Stream (`>= 720p`) automatically for MP4/MOV/M4V OR when external subtitles are already attached.
+    /// - Preserve Raw MKV/WebM first when NO external subtitle exists so embedded ASS/SRT + multi-audio tracks work out of the box
+    ///   (while keeping Fast Stream 1 tap away in the quality menu AND using it automatically if Raw hits 24h quota!).
+    func preferredAutoOption(filenameHint: String?, badgeHint: String?, hasExternalSubtitles: Bool) -> DrivePlaybackOption? {
+        guard let hd = bestHDProgressive else { return nil }
+        let lowerName = (filenameHint ?? title ?? "").lowercased()
+        let lowerBadge = (badgeHint ?? "").lowercased()
+        let isEmbeddedSubContainer = lowerName.hasSuffix(".mkv")
+            || lowerName.hasSuffix(".webm")
+            || lowerBadge.contains("mkv")
+            || lowerBadge.contains("webm")
+        if isEmbeddedSubContainer && !hasExternalSubtitles {
+            return nil
+        }
+        return hd
+    }
+}
+
+actor DrivePlaybackResolver {
+    static let shared = DrivePlaybackResolver()
+
+    private static let defaultPublicWebKey = "AIzaSyDVQw45DwoYh632gvsP5vPDqEKvb-Ywnb8"
+
+    private let session: URLSession
+    private var activeWebKey: String = DrivePlaybackResolver.defaultPublicWebKey
+    private var lastKeyRefreshAttempt: Date = .distantPast
+    private var positiveCache: [String: DrivePlaybackResult] = [:]
+    private var negativeCache: [String: Date] = [:]
+    private var inFlight: [String: Task<DrivePlaybackResult?, Never>] = [:]
+
+    private init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 3.5
+        cfg.timeoutIntervalForResource = 5.0
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func invalidate(fileID: String) {
+        positiveCache.removeValue(forKey: fileID)
+        negativeCache.removeValue(forKey: fileID)
+    }
+
+    func resolveFastVideoStreams(
+        fileID: String,
+        resourceKey: String? = nil,
+        forceRefresh: Bool = false
+    ) async -> DrivePlaybackResult? {
+        let cleanID = fileID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty else { return nil }
+
+        if forceRefresh {
+            positiveCache.removeValue(forKey: cleanID)
+            negativeCache.removeValue(forKey: cleanID)
+        } else {
+            if let hit = positiveCache[cleanID], !hit.isExpired {
+                return hit
+            }
+            if let negUntil = negativeCache[cleanID], Date() < negUntil {
+                return nil
+            }
+        }
+
+        if !forceRefresh, let existing = inFlight[cleanID] {
+            return await existing.value
+        }
+
+        let task = Task<DrivePlaybackResult?, Never> { [self] in
+            await self.fetchPlaybackUncached(fileID: cleanID, resourceKey: resourceKey)
+        }
+        inFlight[cleanID] = task
+        let result = await task.value
+        if inFlight[cleanID] == task {
+            inFlight.removeValue(forKey: cleanID)
+        }
+        if let result, !result.options.isEmpty {
+            positiveCache[cleanID] = result
+            negativeCache.removeValue(forKey: cleanID)
+            if positiveCache.count > 64 {
+                let now = Date()
+                positiveCache = positiveCache.filter { $0.value.expiresAt > now }
+            }
+        } else {
+            negativeCache[cleanID] = Date().addingTimeInterval(300)
+        }
+        return result
+    }
+
+    private func fetchPlaybackUncached(fileID: String, resourceKey: String?) async -> DrivePlaybackResult? {
+        var keyToUse = activeWebKey
+        for attempt in 0..<2 {
+            guard var comps = URLComponents(string: "https://content-workspacevideo-pa.googleapis.com/v1/drive/media/\(fileID)/playback") else {
+                return nil
+            }
+            comps.queryItems = [URLQueryItem(name: "key", value: keyToUse)]
+            guard let reqURL = comps.url else { return nil }
+            var req = URLRequest(url: reqURL)
+            req.timeoutInterval = 3.5
+            req.setValue("https://drive.google.com/", forHTTPHeaderField: "Referer")
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let rk = resourceKey, !rk.isEmpty {
+                req.setValue("\(fileID)/\(rk)", forHTTPHeaderField: "X-Goog-Drive-Resource-Keys")
+            }
+
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                return nil
+            }
+            if (200..<300).contains(http.statusCode) {
+                return Self.parsePlaybackJSON(data, fileID: fileID)
+            }
+            // If Google ever rotated the public Drive viewer API key, attempt one scoped dynamic refresh per 30 minutes
+            if attempt == 0,
+               (http.statusCode == 400 || http.statusCode == 403),
+               Date().timeIntervalSince(lastKeyRefreshAttempt) >= 1800,
+               let bodyStr = String(data: data.prefix(512), encoding: .utf8),
+               bodyStr.contains("API_KEY_INVALID") || bodyStr.contains("API key not valid") {
+                lastKeyRefreshAttempt = Date()
+                if let refreshed = await discoverFreshViewerKey(fileID: fileID), refreshed != keyToUse {
+                    activeWebKey = refreshed
+                    keyToUse = refreshed
+                    continue
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+
+    private func discoverFreshViewerKey(fileID: String) async -> String? {
+        guard let viewURL = URL(string: "https://drive.google.com/file/d/\(fileID)/view") else { return nil }
+        var req = URLRequest(url: viewURL)
+        req.timeoutInterval = 3.5
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let html = String(data: data.prefix(512_000), encoding: .utf8) else {
+            return nil
+        }
+        // Scope extraction strictly near workspacevideo / drive viewer config so we don't grab unrelated Picker keys
+        let patterns = [
+            #"workspacevideo[^"']{0,240}(AIza[0-9A-Za-z_-]{35})"#,
+            #"drive/media[^"']{0,240}(AIza[0-9A-Za-z_-]{35})"#
+        ]
+        for pat in patterns {
+            if let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+               let match = re.firstMatch(in: html, range: NSRange(location: 0, length: (html as NSString).length)),
+               match.numberOfRanges > 1 {
+                return (html as NSString).substring(with: match.range(at: 1))
+            }
+        }
+        return nil
+    }
+
+    /// Pure deterministic JSON parser for `content-workspacevideo-pa.googleapis.com/v1/drive/media/{id}/playback`.
+    nonisolated static func parsePlaybackJSON(_ data: Data, fileID: String, now: Date = Date()) -> DrivePlaybackResult? {
+        guard let json = JSONValue.decodeFast(from: data) else { return nil }
+        let streaming = json["mediaStreamingData"]?["formatStreamingData"]
+        let rawProg = streaming?["progressiveTranscodes"]?.array ?? []
+
+        var parsedOptions: [DrivePlaybackOption] = []
+        var earliestExpire: Date?
+
+        for entry in rawProg {
+            guard let urlStr = entry["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let streamURL = URL(string: urlStr) else { continue }
+            let itag = entry["itag"]?.int ?? 0
+            let meta = entry["transcodeMetadata"]
+            let mime = (meta?["mimeType"]?.string ?? "video/mp4").lowercased()
+            // Native AVPlayer requires MP4/H.264+AAC muxed streams
+            guard mime.contains("mp4") || mime.contains("quicktime") else { continue }
+            let width = meta?["width"]?.int ?? 0
+            let height = meta?["height"]?.int ?? Self.inferredHeight(forItag: itag)
+            let fps = meta?["videoFps"]?.int ?? 30
+            let clen = Int64(meta?["contentLength"]?.string ?? "") ?? Int64(meta?["contentLength"]?.double ?? 0)
+
+            if let expEpoch = URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "expire" })?.value.flatMap(Double.init),
+               expEpoch > 1_000_000_000 {
+                let safeExp = Date(timeIntervalSince1970: expEpoch).addingTimeInterval(-300)
+                if earliestExpire == nil || safeExp < earliestExpire! {
+                    earliestExpire = safeExp
+                }
+            }
+
+            let qualityLabel: String = {
+                if height >= 1000 { return "Drive 1080p (Nhanh)" }
+                if height >= 700 { return "Drive 720p (Nhanh)" }
+                if height >= 460 { return "Drive 480p (Nhanh)" }
+                if height > 0 { return "Drive \(height)p (Nhanh)" }
+                return "Drive Nhanh (\(itag))"
+            }()
+
+            parsedOptions.append(
+                DrivePlaybackOption(
+                    itag: itag,
+                    label: qualityLabel,
+                    url: streamURL,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    contentLength: clen,
+                    mimeType: mime,
+                    isHLS: false
+                )
+            )
+        }
+
+        // Deduplicate by height/itag and sort highest resolution first (1080p -> 720p -> 480p -> 360p)
+        parsedOptions.sort { lhs, rhs in
+            if lhs.height != rhs.height { return lhs.height > rhs.height }
+            return lhs.width > rhs.width
+        }
+
+        let hlsURL = (streaming?["hlsManifestUrl"]?.string ?? json["mediaStreamingData"]?["hlsManifestUrl"]?.string)
+            .flatMap { URL(string: $0) }
+        if let hlsURL {
+            parsedOptions.append(
+                DrivePlaybackOption(
+                    itag: 999,
+                    label: "Drive HLS (Tự động)",
+                    url: hlsURL,
+                    width: 1920,
+                    height: 1080,
+                    fps: 30,
+                    contentLength: 0,
+                    mimeType: "application/x-mpegURL",
+                    isHLS: true
+                )
+            )
+        }
+
+        guard !parsedOptions.isEmpty else { return nil }
+
+        let title = json["mediaMetadata"]?["title"]?.string
+        let durationSeconds: Double? = {
+            if let durStr = json["mediaMetadata"]?["duration"]?.string {
+                return Double(durStr.replacingOccurrences(of: "s", with: ""))
+            }
+            return json["mediaMetadata"]?["duration"]?.double
+        }()
+        let timedTextBaseURL = json["timedTextDetails"]?["timedTextBaseUrl"]?.string.flatMap { URL(string: $0) }
+        let maxCacheTTL = now.addingTimeInterval(2.5 * 3600)
+        let expiresAt = min(earliestExpire ?? maxCacheTTL, maxCacheTTL)
+
+        return DrivePlaybackResult(
+            fileID: fileID,
+            title: title,
+            durationSeconds: durationSeconds,
+            options: parsedOptions,
+            hlsManifestURL: hlsURL,
+            timedTextBaseURL: timedTextBaseURL,
+            expiresAt: expiresAt
+        )
+    }
+
+    private nonisolated static func inferredHeight(forItag itag: Int) -> Int {
+        switch itag {
+        case 37: return 1080
+        case 22: return 720
+        case 59: return 480
+        case 18: return 360
+        default: return 0
+        }
+    }
+}
+
+extension DrivePublicResolver {
     /// Parses Google Drive `embeddedfolderview` HTML into BOTH files and named nested subfolders.
     /// Carefully bounds each entry chunk so footer links (`drive.google.com/drive/folders/`) never misclassify the final file!
     static func parseEmbeddedFolderHTMLDetailed(_ html: String) -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder]) {
@@ -5160,8 +5456,24 @@ private actor GofileWebsiteTokenCache {
 /// Pure-Foundation universal cloud folder & storage resolver for all 13 cloud providers.
 enum CloudDriveResolver {
     static let supportedDeferredHosts: Set<String> = [
-        "onedrive", "dropbox", "pcloud", "mediafire", "gofile", "yandex", "alist"
+        "onedrive", "dropbox", "pcloud", "mediafire", "gofile", "yandex", "alist", "pikpak", "linked"
     ]
+
+    private static let linkedProfileLock = NSLock()
+    private nonisolated(unsafe) static var linkedProfilesByID: [String: LinkedStorageProfile] = [:]
+
+    static func syncLinkedProfiles(_ profiles: [LinkedStorageProfile]) {
+        linkedProfileLock.withLock {
+            var map: [String: LinkedStorageProfile] = [:]
+            map.reserveCapacity(profiles.count)
+            for p in profiles { map[p.id] = p }
+            linkedProfilesByID = map
+        }
+    }
+
+    static func linkedProfile(forID id: String) -> LinkedStorageProfile? {
+        linkedProfileLock.withLock { linkedProfilesByID[id] }
+    }
 
     private static let defaultUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let hrefRegex = try? NSRegularExpression(pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))[^>]*>(.*?)</a>"#)
@@ -5837,6 +6149,47 @@ enum CloudDriveResolver {
             }
             return (url, "Không tạo được liên kết phát từ Alist/OpenList.")
 
+        case "pikpak":
+            guard let fileID = PikPakEngine.extractFileID(fromDeferredURL: url) else {
+                return (url, "Liên kết PikPak không hợp lệ.")
+            }
+            do {
+                let resolved = try await PikPakEngine.shared.resolvePlayableStream(fileID: fileID, forceRefresh: forceRefresh)
+                if !resolved.headers.isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(headers: resolved.headers, for: resolved.url)
+                }
+                await DeferredCloudURLCache.shared.set(resolved.url, for: cacheKey, ttl: 2400)
+                return (resolved.url, nil)
+            } catch {
+                return (url, error.localizedDescription)
+            }
+
+        case "linked":
+            guard let parsed = CloudStorageRouter.parseDeferredLinkedURL(url) else {
+                return (url, "Liên kết Kho lưu trữ không hợp lệ.")
+            }
+            guard let profile = linkedProfile(forID: parsed.profileID) else {
+                return (url, "Không tìm thấy hồ sơ kho lưu trữ đã liên kết.")
+            }
+            let secret = LinkedStorageVault.load(for: profile.id)
+            do {
+                let ticket = try await CloudStorageRouter.shared.resolveStream(
+                    remotePath: parsed.remotePath,
+                    extraID: parsed.extraID,
+                    suggestedName: parsed.name,
+                    profile: profile,
+                    secret: secret
+                )
+                if !ticket.headers.isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(headers: ticket.headers, for: ticket.url)
+                }
+                let ttl = ticket.expiresAt.map { max(60, min(3600, $0.timeIntervalSinceNow - 60)) } ?? 1200
+                await DeferredCloudURLCache.shared.set(ticket.url, for: cacheKey, ttl: ttl)
+                return (ticket.url, nil)
+            } catch {
+                return (url, error.localizedDescription)
+            }
+
         default:
             return (url, nil)
         }
@@ -5857,6 +6210,64 @@ enum CloudDriveResolver {
         upstreamIDKey: String? = nil,
         onBatch: (@Sendable ([CatalogItem]) async -> Void)? = nil
     ) async -> (seriesPrefix: String?, items: [CatalogItem], errorMessage: String?) {
+        // 1. Direct PikPak Cloud upstream (`UpstreamKind.pikpak`)
+        if kind == .pikpak {
+            let folderID = (config["folderID"]?.string ?? config["path"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = seriesPrefix(kind: .pikpak, canonicalKey: folderID.isEmpty ? "root" : folderID)
+            let preferredKind = config["mediaKind"]?.string.flatMap(MediaKind.parseFlexible)
+            do {
+                let files = try await PikPakEngine.shared.listPlayableFilesRecursively(folderID: folderID, maxDepth: 3)
+                let items: [CatalogItem] = files.map { f in
+                    let resolvedKind = preferredKind ?? CloudStorageItem.classifyMediaKind(name: f.name, mimeType: f.mimeType) ?? .cinema
+                    return CatalogItem(
+                        id: "\(prefix):\(f.id)",
+                        title: f.name,
+                        subtitle: "PikPak Cloud · \(OfflineDownloadManager.formatBytes(f.sizeBytes))",
+                        kind: resolvedKind,
+                        symbol: "bolt.shield.fill",
+                        streamURL: PikPakEngine.deferredURL(fileID: f.id, preferredName: f.name),
+                        coverURL: f.thumbnailURL,
+                        seriesID: prefix,
+                        seriesTitle: config["name"]?.string ?? "PikPak Cloud"
+                    )
+                }
+                return (prefix, items, items.isEmpty ? "Thư mục PikPak chưa có tệp media nào." : nil)
+            } catch {
+                return (prefix, [], error.localizedDescription)
+            }
+        }
+
+        // 2. Mounted Linked Storage Profile upstream (`config["linkedProfileID"]`) — supports Google Drive OAuth, OneDrive, Dropbox, Yandex, pCloud, WebDAV, Nextcloud, Alist, S3!
+        if let profileID = config["linkedProfileID"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !profileID.isEmpty,
+           let profile = linkedProfile(forID: profileID) {
+            let remoteDir = config["path"]?.string ?? profile.remoteBasePath
+            let prefix = seriesPrefix(kind: kind, canonicalKey: "linked:\(profileID):\(remoteDir)")
+            let secret = LinkedStorageVault.load(for: profile.id)
+            let preferredKind = config["mediaKind"]?.string.flatMap(MediaKind.parseFlexible)
+            do {
+                let listed = try await CloudStorageRouter.shared.list(path: remoteDir, profile: profile, secret: secret)
+                let mediaOnly = listed.filter { !$0.isFolder && $0.isPlayableMedia }
+                let items: [CatalogItem] = mediaOnly.map { f in
+                    let resolvedKind = preferredKind ?? f.inferredMediaKind ?? .cinema
+                    return CatalogItem(
+                        id: "\(prefix):\(StableHash.sha256Hex(of: f.id).prefix(12))",
+                        title: f.name,
+                        subtitle: "\(profile.name) · \(OfflineDownloadManager.formatBytes(f.sizeBytes))",
+                        kind: resolvedKind,
+                        symbol: profile.kind.symbol,
+                        streamURL: CloudStorageRouter.deferredLinkedURL(profileID: profile.id, remotePath: f.path, extraID: f.extraID, name: f.name),
+                        coverURL: f.thumbnailURL,
+                        seriesID: prefix,
+                        seriesTitle: config["name"]?.string ?? profile.name
+                    )
+                }
+                return (prefix, items, items.isEmpty ? "Thư mục \(profile.name) chưa có tệp media." : nil)
+            } catch {
+                return (prefix, [], error.localizedDescription)
+            }
+        }
+
         let rawURL = (config["url"]?.string ?? config["baseURL"]?.string ?? config["folderID"]?.string ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawURL.isEmpty else { return (nil, [], "Thiếu URL nguồn lưu trữ.") }
@@ -6092,34 +6503,16 @@ enum CloudDriveResolver {
         // Try Drive API v3 metadata first when API key or OAuth token is provided
         if let metaName = await DrivePublicResolver.fetchSingleFileNameViaAPI(fileID: fileID, resourceKey: resourceKey, creds: creds) {
             filename = metaName
+        } else if let playbackMeta = await DrivePlaybackResolver.shared.resolveFastVideoStreams(fileID: fileID, resourceKey: resourceKey),
+                  let title = playbackMeta.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            filename = (title as NSString).pathExtension.isEmpty ? "\(title).mp4" : title
         } else {
-            var headReq = URLRequest(url: direct)
-            headReq.httpMethod = "HEAD"
-            headReq.timeoutInterval = 8
-            headReq.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-            if let (_, resp) = try? await MeineNetwork.apiSession.data(for: headReq),
-               let http = resp as? HTTPURLResponse {
-                let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                if let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
-                   let extracted = extractFilenameFromContentDisposition(disp),
-                   !extracted.lowercased().hasSuffix(".html") {
-                    filename = extracted
-                } else if !ctype.contains("text/html"),
-                          let suggested = http.suggestedFilename,
-                          !suggested.isEmpty {
-                    let lowerS = suggested.lowercased()
-                    if lowerS != "uc" && lowerS != "download" && !lowerS.hasSuffix(".html") && !lowerS.hasSuffix(".htm") {
-                        filename = suggested
-                    }
-                }
-            }
-            // If Drive returned an HTML confirm page or generic filename, scrape `<meta property="og:title">` from `/file/d/<id>/view`
-            if filename == "Drive-\(fileID.prefix(8)).mp4",
-               let viewURL = URL(string: "https://drive.google.com/file/d/\(fileID)/view") {
+            // Quota-free metadata scrape via `/file/d/<id>/view` (NEVER send `HEAD /download` during source import!)
+            if let viewURL = URL(string: "https://drive.google.com/file/d/\(fileID)/view") {
                 var vreq = URLRequest(url: viewURL)
                 vreq.timeoutInterval = 8
                 vreq.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
-                if let (vdata, vresp) = try? await MeineNetwork.apiSession.data(for: vreq),
+                if let (vdata, vresp) = try? await MeineNetwork.ephemeralSession.data(for: vreq),
                    (200..<300).contains((vresp as? HTTPURLResponse)?.statusCode ?? 0),
                    let html = String(data: vdata.prefix(120_000), encoding: .utf8),
                    let m = try? NSRegularExpression(pattern: #"<meta\s+property="og:title"\s+content="([^"]+)""#, options: .caseInsensitive)
@@ -9598,6 +9991,7 @@ enum UpstreamRunner {
         upstreamID: String? = nil
     ) {
         guard !items.isEmpty else { return }
+        let upTag = (upstreamID?.isEmpty == false) ? "up:\(upstreamID!)" : nil
         if let prefix = seriesPrefix {
             let musicSeries = "\(prefix)-music"
             let subPrefix = "\(prefix)::sub::"
@@ -9607,18 +10001,17 @@ enum UpstreamRunner {
                     || item.seriesID == musicSeries
                     || item.seriesID?.hasPrefix(subPrefix) == true
                     || item.id.hasPrefix(itemPrefix)
-                    || (prefix.hasPrefix("gdrive-folder-") && item.id.hasPrefix("gdrive-"))
+                    || (upTag != nil && item.tags.contains(upTag!))
             }
         } else if let upstreamID, !upstreamID.isEmpty {
             let upPrefix = "\(upstreamID)-"
-            let upTag = "up:\(upstreamID)"
-            manifest.catalog.removeAll { $0.id.hasPrefix(upPrefix) || $0.tags.contains(upTag) }
+            let tag = "up:\(upstreamID)"
+            manifest.catalog.removeAll { $0.id.hasPrefix(upPrefix) || $0.tags.contains(tag) }
         }
-        let upTagToAdd = (upstreamID?.isEmpty == false) ? "up:\(upstreamID!)" : nil
         var existingIDs = Set(manifest.catalog.map(\.id))
         for var item in items where existingIDs.insert(item.id).inserted {
-            if let upTagToAdd, !item.tags.contains(upTagToAdd) {
-                item.tags.append(upTagToAdd)
+            if let upTag, !item.tags.contains(upTag) {
+                item.tags.append(upTag)
             }
             manifest.catalog.append(item)
         }
@@ -10936,14 +11329,28 @@ enum UpstreamRunner {
                 }
             }
 
-            // Merge matching items from selected non-browseable upstreams (Drive/IPTV/Local) on page 1 in mixed sources
+            // Merge matching items from selected non-browseable upstreams (Drive/Cloud/PikPak/IPTV/Local) on page 1 in mixed sources
             if safePage == 1 && !nonBrowseableIDs.isEmpty {
-                let nonBrowseItems = source.catalog.filter { item in
+                var nonBrowseItems = source.catalog.filter { item in
                     let inScope = nonBrowseableIDs.contains { uid in
                         item.tags.contains("up:\(uid)") || item.id.hasPrefix("\(uid)-") || item.id.hasPrefix("\(uid):")
                     }
                     guard inScope else { return false }
                     return uniqueGenres.isEmpty ? true : itemMatchesGenreFilter(item, genres: uniqueGenres, matchAll: genreMatchAll)
+                }
+                let missingIDs = nonBrowseableIDs.filter { uid in
+                    !nonBrowseItems.contains { $0.tags.contains("up:\(uid)") || $0.id.hasPrefix("\(uid)-") || $0.id.hasPrefix("\(uid):") }
+                }
+                if !missingIDs.isEmpty {
+                    let hydrated = await hydrateWithDiagnostics(source, includeNSFW: includeNSFW, upstreamIDs: missingIDs).manifest
+                    let newlyLoaded = hydrated.catalog.filter { item in
+                        let inScope = missingIDs.contains { uid in
+                            item.tags.contains("up:\(uid)") || item.id.hasPrefix("\(uid)-") || item.id.hasPrefix("\(uid):")
+                        }
+                        guard inScope else { return false }
+                        return uniqueGenres.isEmpty ? true : itemMatchesGenreFilter(item, genres: uniqueGenres, matchAll: genreMatchAll)
+                    }
+                    nonBrowseItems.append(contentsOf: newlyLoaded)
                 }
                 for item in nonBrowseItems where seen.insert(item.id).inserted {
                     merged.append(item)
@@ -13081,37 +13488,44 @@ enum MovieGenreNormalizer {
 /// instant browse-tab SWR painting, and remembered CMS/mirror winners across app restarts.
 enum SourceDiskSnapshotStore {
     private static let ioQueue = DispatchQueue(label: "meine.source.snapshot.io", qos: .utility)
+    private static let dirCacheLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
 
-    private static func baseDirectory(namespace: String) -> URL? {
+    private static func baseDirectory(namespace: String, createIfMissing: Bool) -> URL? {
+        if let cached = dirCacheLock.withLock({ $0[namespace] }) {
+            return cached
+        }
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
         let dir = caches
             .appendingPathComponent("meine-source-snapshots", isDirectory: true)
             .appendingPathComponent(namespace, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if createIfMissing {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            dirCacheLock.withLock { $0[namespace] = dir }
+        }
         return dir
     }
 
-    static func fileURL(namespace: String, key: String) -> URL? {
-        guard let dir = baseDirectory(namespace: namespace) else { return nil }
+    static func fileURL(namespace: String, key: String, createDir: Bool = true) -> URL? {
+        guard let dir = baseDirectory(namespace: namespace, createIfMissing: createDir) else { return nil }
         return dir.appendingPathComponent("\(StableHash.sha256Hex(of: key)).json")
     }
 
     private static func writeDirect<T: Encodable>(_ value: T, namespace: String, key: String) {
-        guard let url = fileURL(namespace: namespace, key: key),
+        guard let url = fileURL(namespace: namespace, key: key, createDir: true),
               let data = try? JSONEncoder().encode(value) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
+    /// Lock-free APFS read: writers always use `.atomic` temp-file rename, so concurrent readers never see torn writes
+    /// and never block Swift cooperative threads on a serial DispatchQueue.
     static func read<T: Decodable>(_ type: T.Type, namespace: String, key: String) -> T? {
-        ioQueue.sync {
-            guard let url = fileURL(namespace: namespace, key: key),
-                  let data = try? Data(contentsOf: url) else {
-                return nil
-            }
-            return try? JSONDecoder().decode(T.self, from: data)
+        guard let url = fileURL(namespace: namespace, key: key, createDir: false),
+              let data = try? Data(contentsOf: url) else {
+            return nil
         }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
     static func writeSync<T: Encodable>(_ value: T, namespace: String, key: String) {
@@ -13127,13 +13541,14 @@ enum SourceDiskSnapshotStore {
     }
 
     static func remove(namespace: String, key: String) {
-        ioQueue.sync {
-            guard let url = fileURL(namespace: namespace, key: key) else { return }
+        ioQueue.async {
+            guard let url = fileURL(namespace: namespace, key: key, createDir: false) else { return }
             try? FileManager.default.removeItem(at: url)
         }
     }
 
     static func clearNamespace(_ namespace: String) {
+        dirCacheLock.withLock { $0.removeValue(forKey: namespace) }
         ioQueue.sync {
             guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
             let dir = caches
@@ -13144,6 +13559,7 @@ enum SourceDiskSnapshotStore {
     }
 
     static func clearAll() {
+        dirCacheLock.withLock { $0.removeAll() }
         ioQueue.sync {
             guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
             let dir = caches.appendingPathComponent("meine-source-snapshots", isDirectory: true)
@@ -13219,8 +13635,19 @@ actor WorkDetailCache {
 
 actor MangaChapterPageCache {
     static let shared = MangaChapterPageCache()
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<[String], Never>
+    }
+
+    private struct InFlightEntry {
+        var task: Task<Void, Never>
+        var waiters: [Waiter]
+    }
+
     private var entries: [String: (pages: [String], expiresAt: Date)] = [:]
-    private var inFlight: [String: Task<[String], Never>] = [:]
+    private var inFlight: [String: InFlightEntry] = [:]
     private let ttl: TimeInterval = 9 * 60
 
     func get(_ key: String) -> [String]? {
@@ -13240,16 +13667,60 @@ actor MangaChapterPageCache {
         entries[key] = (pages, Date().addingTimeInterval(ttl))
     }
 
-    /// Coalesces overlapping chapter page-list fetches (e.g. WorkDetailView pre-warm + MangaReaderView tap) into 1 single network call!
+    /// Refcounted coalescing of overlapping chapter page-list fetches (e.g. WorkDetailView prewarm + MangaReaderView tap):
+    /// cancelling the prewarm never aborts the active reader, while cancelling ALL waiters cancels the underlying scrape cleanly.
     func resolveOrJoin(_ key: String, loader: @Sendable @escaping () async -> [String]) async -> [String] {
         if let hit = get(key) { return hit }
-        if let existing = inFlight[key] { return await existing.value }
-        let task = Task<[String], Never> { await loader() }
-        inFlight[key] = task
-        let pages = await task.value
-        inFlight.removeValue(forKey: key)
+        if Task.isCancelled { return [] }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: [])
+                    return
+                }
+                if let hit = self.get(key) {
+                    cont.resume(returning: hit)
+                    return
+                }
+                if var existing = self.inFlight[key] {
+                    existing.waiters.append(Waiter(id: waiterID, continuation: cont))
+                    self.inFlight[key] = existing
+                    return
+                }
+                let task = Task<Void, Never> { [weak self] in
+                    let pages = await loader()
+                    await self?.finish(key: key, pages: pages)
+                }
+                self.inFlight[key] = InFlightEntry(
+                    task: task,
+                    waiters: [Waiter(id: waiterID, continuation: cont)]
+                )
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, waiterID: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterID: UUID) {
+        guard var entry = inFlight[key],
+              let idx = entry.waiters.firstIndex(where: { $0.id == waiterID }) else { return }
+        let removed = entry.waiters.remove(at: idx)
+        removed.continuation.resume(returning: [])
+        if entry.waiters.isEmpty {
+            entry.task.cancel()
+            inFlight.removeValue(forKey: key)
+        } else {
+            inFlight[key] = entry
+        }
+    }
+
+    private func finish(key: String, pages: [String]) {
         if !pages.isEmpty { set(key, pages: pages) }
-        return pages
+        guard let entry = inFlight.removeValue(forKey: key) else { return }
+        for w in entry.waiters {
+            w.continuation.resume(returning: pages)
+        }
     }
 
     func invalidate(_ key: String) {
@@ -13258,8 +13729,12 @@ actor MangaChapterPageCache {
 
     func clearAll() {
         entries.removeAll()
-        for t in inFlight.values { t.cancel() }
+        let pending = inFlight
         inFlight.removeAll()
+        for entry in pending.values {
+            entry.task.cancel()
+            for w in entry.waiters { w.continuation.resume(returning: []) }
+        }
     }
 }
 
@@ -13841,21 +14316,40 @@ actor ComickGenreCache {
 actor WPMangaGenreCache {
     static let shared = WPMangaGenreCache()
 
-    private struct Entry: Sendable {
+    private struct Entry: Codable, Sendable {
         var genre: SourceGenre
         var urlString: String
     }
 
+    private struct DiskHostEntry: Codable, Sendable {
+        var entries: [Entry]
+        var expiresAt: Date
+    }
+
     private var byHost: [String: (entries: [Entry], expiresAt: Date)] = [:]
-    private let ttl: TimeInterval = 6 * 60 * 60
+    private let ttl: TimeInterval = 24 * 60 * 60
+    private let diskNamespace = "wp-genres"
 
     private func hostKey(for rawBase: String) -> String {
         URL(string: rawBase)?.host?.lowercased() ?? rawBase.lowercased()
     }
 
+    private func cachedEntries(forKey key: String) -> [Entry]? {
+        let now = Date()
+        if let hit = byHost[key], !hit.entries.isEmpty, hit.expiresAt > now {
+            return hit.entries
+        }
+        if let disk = SourceDiskSnapshotStore.read(DiskHostEntry.self, namespace: diskNamespace, key: key),
+           !disk.entries.isEmpty, disk.expiresAt > now {
+            byHost[key] = (entries: disk.entries, expiresAt: disk.expiresAt)
+            return disk.entries
+        }
+        return nil
+    }
+
     func ingestHTML(_ html: String, pageURL: URL, rawBase: String) {
         let key = hostKey(for: rawBase)
-        if let existing = byHost[key], existing.entries.count >= 6 && existing.expiresAt > Date() {
+        if let existing = cachedEntries(forKey: key), existing.count >= 6 {
             return
         }
         let doc = HTMLParser.parse(html, baseURL: pageURL)
@@ -13896,8 +14390,11 @@ actor WPMangaGenreCache {
         parsed.sort { $0.genre.name.localizedStandardCompare($1.genre.name) == .orderedAscending }
         let exp = Date().addingTimeInterval(ttl)
         byHost[key] = (entries: parsed, expiresAt: exp)
+        let diskEntry = DiskHostEntry(entries: parsed, expiresAt: exp)
+        SourceDiskSnapshotStore.writeAsync(diskEntry, namespace: diskNamespace, key: key)
         if let finalHost, finalHost != key {
             byHost[finalHost] = (entries: parsed, expiresAt: exp)
+            SourceDiskSnapshotStore.writeAsync(diskEntry, namespace: diskNamespace, key: finalHost)
         }
     }
 
@@ -13910,11 +14407,10 @@ actor WPMangaGenreCache {
             let clean = m.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             if !clean.isEmpty && !bases.contains(clean) { bases.append(clean) }
         }
-        let now = Date()
         for b in bases {
             let k = hostKey(for: b)
-            if let hit = byHost[k], !hit.entries.isEmpty, hit.expiresAt > now {
-                return hit.entries.map(\.genre)
+            if let hit = cachedEntries(forKey: k), !hit.isEmpty {
+                return hit.map(\.genre)
             }
         }
         if let first = bases.first, let url = URL(string: first) {
@@ -13938,7 +14434,7 @@ actor WPMangaGenreCache {
 
     func genreURL(forBase rawBase: String, genre: SourceGenre, page: Int) -> URL? {
         let key = hostKey(for: rawBase)
-        guard let entries = byHost[key]?.entries, !entries.isEmpty,
+        guard let entries = cachedEntries(forKey: key), !entries.isEmpty,
               let hit = entries.first(where: { GenreSlugHelper.matches($0.genre, selected: genre) }) else {
             return nil
         }
@@ -16021,10 +16517,48 @@ enum LiveMangaSourceEngine {
             }
         }
 
-        // 2) Fast mirror-aware probing: on network failure/timeout break immediately to `bases[1]`;
+        // 2) Fast mirror-aware probing with Happy Eyeballs (400ms staggered Mirror 0 vs Mirror 1 race):
         // on Cloudflare 403/503 or SPA shell escalate immediately to offscreen `HeadlessWebViewFetcher`!
         var sawInteractiveChallenge = false
         var deferredCFTarget: (url: URL, rawBase: String)? = nil
+
+        // Happy Eyeballs fast path when >= 2 mirrors exist: race Mirror 0 immediately vs Mirror 1 after 400ms!
+        if bases.count >= 2,
+           let m0Origin = URL(string: bases[0]),
+           let m1Origin = URL(string: bases[1]) {
+            let m0Base = bases[0]
+            let m1Base = bases[1]
+            for (b, origin) in [(m0Base, m0Origin), (m1Base, m1Origin)] {
+                if let host = origin.host {
+                    CloudHTTPAuthRegistry.shared.register(host: host, headers: ["Referer": "\(b)/", "User-Agent": browserUA])
+                }
+            }
+            let m0URLs = candidateURLs(for: m0Base, originURL: m0Origin)
+            let m1URLs = candidateURLs(for: m1Base, originURL: m1Origin)
+            if let u0 = m0URLs.first, let u1 = m1URLs.first {
+                let winner: (base: String, items: [CatalogItem])? = await withTaskGroup(of: (String, WPMangaFetchOutcome).self) { group in
+                    group.addTask {
+                        (m0Base, await fetchOne(targetURL: u0, rawBase: m0Base))
+                    }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        if Task.isCancelled { return (m1Base, .empty) }
+                        return (m1Base, await fetchOne(targetURL: u1, rawBase: m1Base))
+                    }
+                    for await (winBase, outcome) in group {
+                        if case .items(let items) = outcome, !items.isEmpty {
+                            group.cancelAll()
+                            return (winBase, items)
+                        }
+                    }
+                    return nil
+                }
+                if let winner {
+                    await WPMangaPatternCache.shared.record(base: winner.base, mode: modeKey, patternIndex: 0)
+                    return CatalogPageResult(items: winner.items, hasNextPage: winner.items.count >= 12, nextPage: safePage + 1, error: nil)
+                }
+            }
+        }
 
         for rawBase in bases.prefix(3) {
             guard let originURL = URL(string: rawBase) else { continue }
@@ -16367,7 +16901,12 @@ enum LiveMangaSourceEngine {
         var chapters = parseWPMangaChapters(from: html, baseURL: effectiveURL, work: work, isAnime: isAnime, allowWholePageFallback: false)
 
         // WPComics (NetTruyen / NhatTruyen) AJAX full chapter-list APIs when SSR is truncated (<= 80 chapters — NetTruyen/NhatTruyen SSR often shows ~43 chapters!)
-        if !isAnime && chapters.count <= 80, let ajaxOrigin = effectiveOriginBase {
+        let effectiveHost = effectiveURL.host?.lowercased() ?? ""
+        let isWPComicsHost = effectiveHost.contains("nettruyen")
+            || effectiveHost.contains("nhattruyen")
+            || html.contains("ComicService.asmx")
+            || html.contains("gOpts.comicId")
+        if !isAnime && chapters.count <= 80 && isWPComicsHost, let ajaxOrigin = effectiveOriginBase {
             let ns = html as NSString
             let comicIDPatterns = [
                 #"gOpts\.comicId\s*=\s*["']?(\d+)"#,
@@ -16383,6 +16922,7 @@ enum LiveMangaSourceEngine {
                     break
                 }
             }
+            var primaryAjaxSucceeded = false
             if let comicID, !comicID.isEmpty,
                let procURL = URL(string: "\(ajaxOrigin)/Comic/Services/ComicService.asmx/ProcessChapterList?comicId=\(comicID)") {
                 var pReq = URLRequest(url: procURL)
@@ -16395,12 +16935,14 @@ enum LiveMangaSourceEngine {
                 if let (pData, pResp) = try? await MeineNetwork.apiSession.data(for: pReq),
                    (200..<300).contains((pResp as? HTTPURLResponse)?.statusCode ?? 0) {
                     let ajaxList = parseWPComicsChapterListJSON(pData, mangaURL: effectiveURL, work: work)
-                    if ajaxList.count > chapters.count { chapters = ajaxList }
+                    if !ajaxList.isEmpty {
+                        primaryAjaxSucceeded = true
+                        if ajaxList.count > chapters.count { chapters = ajaxList }
+                    }
                 }
             }
 
-            let effectiveHost = effectiveURL.host?.lowercased() ?? ""
-            if chapters.count <= 80,
+            if !primaryAjaxSucceeded && chapters.count <= 80,
                (effectiveHost.contains("nettruyen") || effectiveHost.contains("nhattruyen") || html.contains("ComicService.asmx")) {
                 let rawSlug = effectiveURL.lastPathComponent
                     .replacingOccurrences(of: ".html", with: "")

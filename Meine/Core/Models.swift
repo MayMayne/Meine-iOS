@@ -1484,6 +1484,40 @@ struct LocalFolderBookmark: Codable, Hashable, Sendable, Identifiable {
     var sourceIDRaw: String? = nil
     /// When set, resolves directly inside `Documents/<relativeDocumentsSubpath>` so iOS app-update container UUID rotation never breaks access.
     var relativeDocumentsSubpath: String? = nil
+    /// Links this local folder bookmark to a specific `UpstreamDescriptor.id` inside a multi-type Personal Source.
+    var upstreamID: String? = nil
+
+    init(
+        id: String,
+        name: String,
+        bookmarkData: Data,
+        addedAt: Date,
+        filterKindRaw: String? = nil,
+        sourceIDRaw: String? = nil,
+        relativeDocumentsSubpath: String? = nil,
+        upstreamID: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.bookmarkData = bookmarkData
+        self.addedAt = addedAt
+        self.filterKindRaw = filterKindRaw
+        self.sourceIDRaw = sourceIDRaw
+        self.relativeDocumentsSubpath = relativeDocumentsSubpath
+        self.upstreamID = upstreamID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Thư mục cục bộ"
+        bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData) ?? Data()
+        addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
+        filterKindRaw = try c.decodeIfPresent(String.self, forKey: .filterKindRaw)
+        sourceIDRaw = try c.decodeIfPresent(String.self, forKey: .sourceIDRaw)
+        relativeDocumentsSubpath = try c.decodeIfPresent(String.self, forKey: .relativeDocumentsSubpath)
+        upstreamID = try c.decodeIfPresent(String.self, forKey: .upstreamID)
+    }
 }
 
 enum MeineError: Error, Equatable {
@@ -1594,8 +1628,8 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
     var autoCrop: Bool = false
     var keepScreenAwake: Bool = true
     var autoScrollSpeed: Double = 55.0
-    /// Komikku-inspired configurable preload window (2...16 pages ahead, default 8).
-    var preloadPagesAhead: Int = 8
+    /// Komikku-inspired configurable preload window (2...16 pages ahead, default 4 for instant first-page open).
+    var preloadPagesAhead: Int = 4
 
     init(
         readingMode: ReadingMode = .webtoon,
@@ -1609,7 +1643,7 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
         autoCrop: Bool = false,
         keepScreenAwake: Bool = true,
         autoScrollSpeed: Double = 55.0,
-        preloadPagesAhead: Int = 8
+        preloadPagesAhead: Int = 4
     ) {
         self.readingMode = readingMode
         self.tapZonePreset = tapZonePreset
@@ -1644,7 +1678,7 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
         autoCrop = try c.decodeIfPresent(Bool.self, forKey: .autoCrop) ?? false
         keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
         autoScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 55.0, 20.0), 180.0)
-        preloadPagesAhead = min(max(try c.decodeIfPresent(Int.self, forKey: .preloadPagesAhead) ?? 8, 2), 16)
+        preloadPagesAhead = min(max(try c.decodeIfPresent(Int.self, forKey: .preloadPagesAhead) ?? 4, 2), 16)
     }
 }
 

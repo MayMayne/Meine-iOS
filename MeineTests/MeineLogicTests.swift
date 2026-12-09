@@ -8758,5 +8758,172 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(CloudMediaChunkBuffer.saturatingAdd(Int64.max - 10, 25), Int64.max)
         XCTAssertEqual(CloudMediaChunkBuffer.saturatingAdd(1_048_576, 524_288), 1_572_864)
     }
+
+    // MARK: - Meine v5.25 Comprehensive Suite (Tracks A, B, C, D, E)
+
+    @MainActor
+    func testV525ComprehensiveSuite() throws {
+        // 1) Track A: Vax 4-Category Repo URLs & category parsing
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultNovelRepoURL))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultMovieRepoURL))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultAnimeRepoURL))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultShortRepoURL))
+
+        // 2) Track C: Vertical Japanese/CJK (tategaki) speech bubbles MUST NOT be misclassified as SFX
+        let verticalBox = CGRect(x: 0.72, y: 0.18, width: 0.055, height: 0.24)
+        XCTAssertFalse(
+            MangaTranslatorV2.isProbableSFX(
+                text: "お前なんか嫌いだ",
+                lineRects: [verticalBox],
+                containerRect: verticalBox,
+                isEnclosedBalloon: true,
+                pageWidth: 1000,
+                aspect: 0.23
+            ),
+            "Vertical Japanese dialogue inside an enclosed speech bubble must NEVER be rejected as SFX"
+        )
+        XCTAssertFalse(
+            MangaTranslatorV2.isProbableSFX(
+                text: "はい！",
+                lineRects: [CGRect(x: 0.2, y: 0.2, width: 0.05, height: 0.14)],
+                containerRect: CGRect(x: 0.2, y: 0.2, width: 0.05, height: 0.14),
+                isEnclosedBalloon: true,
+                pageWidth: 1000,
+                aspect: 0.36
+            ),
+            "Short vertical speech bubble line with punctuation must be preserved for translation"
+        )
+        // Standalone wide stylized Katakana SFX outside a bubble should still be classified as SFX
+        XCTAssertTrue(
+            MangaTranslatorV2.isProbableSFX(
+                text: "ドゴォォ",
+                lineRects: [CGRect(x: 0.1, y: 0.1, width: 0.45, height: 0.15)],
+                containerRect: CGRect(x: 0.1, y: 0.1, width: 0.45, height: 0.15),
+                isEnclosedBalloon: false,
+                pageWidth: 1000,
+                aspect: 3.0
+            )
+        )
+
+        // 3) Track D: Binary-safe BitTorrent Bencode parser (raw byte slice SHA-1 + binary pieces + v2-only reject)
+        var rawPieces = Data()
+        for i in 0..<20 { rawPieces.append(UInt8(0x80 + i)) } // non-UTF8 bytes!
+        var infoDict = Data("d6:lengthi1048576e4:name12:Sample Ep.mkv12:piece lengthi262144e6:pieces20:".utf8)
+        infoDict.append(rawPieces)
+        infoDict.append(Data("e".utf8))
+        var torrentData = Data("d8:announce27:http://tracker.test/announce4:info".utf8)
+        torrentData.append(infoDict)
+        torrentData.append(Data("e".utf8))
+
+        let parsedTorrent = try TorrentBencodeParser.parse(data: torrentData)
+        XCTAssertEqual(parsedTorrent.displayName, "Sample Ep.mkv")
+        XCTAssertEqual(parsedTorrent.totalSizeBytes, 1_048_576)
+        XCTAssertEqual(parsedTorrent.fileCount, 1)
+        XCTAssertEqual(parsedTorrent.infoHashV1Hex.count, 40)
+        XCTAssertTrue(parsedTorrent.magnetURI.hasPrefix("magnet:?xt=urn:btih:\(parsedTorrent.infoHashV1Hex)"))
+        XCTAssertTrue(parsedTorrent.trackers.contains("http://tracker.test/announce"))
+
+        // BitTorrent v2-only (meta version 2, no v1 `pieces`) must throw `.unsupportedV2OnlyTorrent`
+        let v2Only = Data("d4:infod12:meta versioni2e4:name4:test12:piece lengthi16384eee".utf8)
+        XCTAssertThrowsError(try TorrentBencodeParser.parse(data: v2Only)) { err in
+            XCTAssertEqual(err as? TorrentBencodeError, .unsupportedV2OnlyTorrent)
+        }
+
+        // 4) Track D: Dropbox strict ASCII `\uXXXX` header encoding for Vietnamese filenames
+        let dbxHeader = DropboxAPIArgEncoder.encode(["path": "/MeineDownloads/Tập 1 — Tiếng Việt.mkv"])
+        XCTAssertTrue(dbxHeader.unicodeScalars.allSatisfy { $0.value < 128 }, "Dropbox-API-Arg MUST be pure 7-bit ASCII")
+        XCTAssertTrue(dbxHeader.contains("\\u"), "Vietnamese diacritics must be escaped as \\uXXXX")
+
+        // 5) Track D: AWS SigV4 RFC 3986 path encoding & presigned GET URL generation
+        XCTAssertEqual(AWSSigV4Signer.awsEncodeComponent("Tập 1 (1080p) [Vietsub].mkv"), "T%E1%BA%ADp%201%20%281080p%29%20%5BVietsub%5D.mkv")
+        let s3URL = try XCTUnwrap(URL(string: "https://acct.r2.cloudflarestorage.com/mybucket/Movies/Ep%201.mkv"))
+        let presigned = AWSSigV4Signer.presignedGetURL(
+            url: s3URL,
+            region: "auto",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLE",
+            expiresSeconds: 1800
+        )
+        XCTAssertNotNil(presigned)
+        XCTAssertTrue(presigned?.query?.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256") == true)
+        XCTAssertTrue(presigned?.query?.contains("X-Amz-Signature=") == true)
+
+        // 6) Track D: Backward-compatible LinkedStorageProfile Codable decoding (legacy v5.24 payload without new fields)
+        let legacyProfileJSON = """
+        {
+          "id": "prof-legacy-1",
+          "name": "NAS cũ",
+          "kind": "webdav",
+          "policy": "mirror",
+          "endpointURL": "https://nas.local/dav",
+          "remoteBasePath": "/MeineDownloads",
+          "autoUploadOnDownload": true,
+          "createdAt": 0
+        }
+        """
+        let decodedProfile = try JSONDecoder().decode(LinkedStorageProfile.self, from: Data(legacyProfileJSON.utf8))
+        XCTAssertEqual(decodedProfile.id, "prof-legacy-1")
+        XCTAssertEqual(decodedProfile.kind, .webdav)
+        XCTAssertFalse(decodedProfile.s3VirtualHostedStyle)
+        XCTAssertNil(decodedProfile.oauthClientID)
+
+        // 7) Track E: DrivePlaybackResolver JSON parsing, Smart Auto Policy, & videoplayback URL carve-outs
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let expTs = Int(now.timeIntervalSince1970) + 10_800
+        let playbackPayload = """
+        {
+          "metadata": { "title": "Anime_Ep01.mp4", "durationSeconds": "1440" },
+          "mediaStreamingData": {
+            "formatStreamingData": {
+              "progressiveTranscodes": [
+                {
+                  "url": "https://rr3---sn-a5mekn6k.c.drive.google.com/videoplayback?expire=\(expTs)&itag=18&id=abc123",
+                  "transcodeMetadata": { "itag": 18, "width": 640, "height": 360, "fps": 24, "contentLength": "45000000", "mimeType": "video/mp4" }
+                },
+                {
+                  "url": "https://rr3---sn-a5mekn6k.c.drive.google.com/videoplayback?expire=\(expTs)&itag=37&id=abc123",
+                  "transcodeMetadata": { "itag": 37, "width": 1920, "height": 1080, "fps": 24, "contentLength": "220000000", "mimeType": "video/mp4" }
+                }
+              ]
+            }
+          }
+        }
+        """
+        let parsedDrive = try XCTUnwrap(DrivePlaybackResolver.parsePlaybackJSON(Data(playbackPayload.utf8), fileID: "0ByeS4oOUV-49Zzh4R1J6R09zazQ", now: now))
+        XCTAssertEqual(parsedDrive.options.count, 2)
+        XCTAssertEqual(parsedDrive.bestProgressive?.itag, 37, "Highest quality progressive transcode (1080p) must be sorted first")
+        XCTAssertEqual(parsedDrive.bestHDProgressive?.qualityBadge, "1080p")
+
+        // Smart Auto Policy: MP4 prefers Fast Stream 1080p; sub-less MKV stays Raw; MKV WITH external subtitle prefers Fast Stream!
+        XCTAssertEqual(
+            parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mp4", badgeHint: "MP4", hasExternalSubtitles: false)?.itag,
+            37
+        )
+        XCTAssertNil(
+            parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mkv", badgeHint: "MKV", hasExternalSubtitles: false),
+            "Sub-less MKV must preserve Raw original first so embedded ASS/SRT + dual audio tracks stay intact"
+        )
+        XCTAssertEqual(
+            parsedDrive.preferredAutoOption(filenameHint: "Episode 01.mkv", badgeHint: "MKV", hasExternalSubtitles: true)?.itag,
+            37,
+            "MKV with external subtitle attached should use fast-start Drive CDN stream"
+        )
+
+        // Carve-outs: `*.c.drive.google.com/videoplayback` MUST bypass proxy, chunk buffer, and DrivePublicResolver!
+        let vpURL = try XCTUnwrap(parsedDrive.bestProgressive?.url)
+        XCTAssertTrue(CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(vpURL))
+        XCTAssertFalse(CloudMediaTypeSniffer.isCloudHost(vpURL))
+        XCTAssertFalse(CloudMediaTypeSniffer.isPublicGoogleDriveStream(vpURL))
+        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: vpURL))
+        XCTAssertFalse(LocalMediaHeaderProxy.needsRelay(for: vpURL, headers: [:]))
+        XCTAssertNil(DrivePublicResolver.extractFileID(from: vpURL))
+        XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(vpURL))
+
+        // Unified Vietnamese + English Google Drive 24h quota HTML detection
+        XCTAssertTrue(DrivePublicResolver.isQuotaExceededHTML("<html><body>Sorry, you can't view or download this file at this time. Too many users have viewed or downloaded this file recently.</body></html>"))
+        XCTAssertTrue(DrivePublicResolver.isQuotaExceededHTML("<html><body>Rất tiếc, hiện tại bạn không thể xem hoặc tải tệp này xuống. Quá nhiều người dùng đã xem hoặc tải tệp này xuống gần đây.</body></html>"))
+        XCTAssertFalse(DrivePublicResolver.isQuotaExceededHTML("<html><body>Normal page</body></html>"))
+    }
 }
+
 

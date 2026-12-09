@@ -486,6 +486,7 @@ struct SourceImportSheet: View {
         case hentaiParkBrowser(HentaiParkRepoIndex)
         case vaxBrowser(VaxRepoIndex)
         case installPicker(SourceManifest)
+        case personalSourceBuilder
 
         var id: String {
             switch self {
@@ -500,6 +501,7 @@ struct SourceImportSheet: View {
             case .hentaiParkBrowser(let repo): return "hentaipark:\(repo.repoURL)"
             case .vaxBrowser(let repo): return "vax:\(repo.id)"
             case .installPicker(let m): return "installPicker:\(m.id.rawValue)"
+            case .personalSourceBuilder: return "personalSourceBuilder"
             }
         }
     }
@@ -637,7 +639,52 @@ struct SourceImportSheet: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        activePicker = .personalSourceBuilder
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles.rectangle.stack.badge.plus")
+                                .font(.caption.weight(.bold))
+                            Text("Tạo Nguồn Cá Nhân")
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .padding(.horizontal, 10)
+                        .background(app.theme.filledAccentColor, in: app.theme.pillShape())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        HapticTap.light()
+                        app.pendingVaultTabRequest = "cloud"
+                        app.activeRootTab = 1
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "externaldrive.badge.icloud")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("Kho Cloud & PikPak")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .padding(.horizontal, 10)
+                        .background(app.theme.surfaceCardFill, in: app.theme.pillShape())
+                        .overlay(app.theme.pillShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
 
                 if let inlineError {
                     HStack(alignment: .top, spacing: 10) {
@@ -795,6 +842,11 @@ struct SourceImportSheet: View {
                 case .installPicker(let manifest):
                     SourceInstallPickerSheet(manifest: manifest) { filteredManifest in
                         app.importManifest(filteredManifest)
+                        activePicker = nil
+                        dismiss()
+                    }
+                case .personalSourceBuilder:
+                    PersonalSourceBuilderSheet { _ in
                         activePicker = nil
                         dismiss()
                     }
@@ -5334,8 +5386,8 @@ struct VaxRepoBrowserSheet: View {
             case .all: return true
             case .novel: return category == .novel || t == "NOVEL"
             case .movie: return t == "MOVIE" || (category == .movie && t != "ANIME" && t != "SHORTFILM" && t != "SHORT" && t != "IPTV" && t != "VIDEO")
-            case .anime: return t == "ANIME"
-            case .shortFilm: return t == "SHORTFILM" || t == "SHORT"
+            case .anime: return category == .anime || t == "ANIME"
+            case .shortFilm: return category == .short || t == "SHORTFILM" || t == "SHORT"
             case .videoTV: return t == "IPTV" || t == "VIDEO"
             }
         }
@@ -5346,6 +5398,7 @@ struct VaxRepoBrowserSheet: View {
     @State private var showNSFW = false
     @State private var selectedKeys: Set<String> = []
     @State private var installedKeys: Set<String> = []
+    @State private var chosenTargetSourceID: SourceID? = nil
 
     private var hasAnyNSFW: Bool {
         repo.plugins.contains(where: \.effectiveNSFW)
@@ -5354,7 +5407,27 @@ struct VaxRepoBrowserSheet: View {
     private var availableFilters: [SubFilter] {
         switch repo.category {
         case .novel: return [.all, .novel]
+        case .anime: return [.all, .anime]
+        case .short: return [.all, .shortFilm]
         case .movie: return [.all, .movie, .anime, .shortFilm, .videoTV]
+        }
+    }
+
+    private var searchPlaceholder: String {
+        switch repo.category {
+        case .novel: return "Tìm nguồn truyện chữ (VD: TruyệnFull, MêTruyệnChữ…)"
+        case .movie: return "Tìm nguồn phim (VD: KKPhim, Rổ Phim, PhimMoi…)"
+        case .anime: return "Tìm nguồn Anime (VD: AnimeVietsub, AnimeHay, Anime47…)"
+        case .short: return "Tìm nguồn Phim ngắn (VD: ShortMax, DramaBox, ReelShort…)"
+        }
+    }
+
+    private var categoryNoun: String {
+        switch repo.category {
+        case .novel: return "tiểu thuyết"
+        case .movie: return "phim"
+        case .anime: return "anime"
+        case .short: return "phim ngắn"
         }
     }
 
@@ -5378,8 +5451,11 @@ struct VaxRepoBrowserSheet: View {
     private func badgeColor(for entry: VaxPluginEntry) -> Color {
         switch entry.resolvedMediaKind(category: repo.category) {
         case .novel: return Color(hex: "#D97706")
-        case .shortFilm: return Color(hex: "#7C3AED")
-        default: return Color(hex: "#2563EB")
+        case .shorts, .shortFilm: return Color(hex: "#EC4899")
+        default:
+            return repo.category == .anime || entry.type.uppercased() == "ANIME"
+                ? Color(hex: "#8B5CF6")
+                : Color(hex: "#2563EB")
         }
     }
 
@@ -5387,11 +5463,14 @@ struct VaxRepoBrowserSheet: View {
         guard !entries.isEmpty else { return }
         let upstreams = entries.map { $0.makeUpstreamDescriptor(rawBase: repo.rawBaseURL, category: repo.category) }
         let includesNSFW = entries.contains(where: \.effectiveNSFW)
-        let bundleID = targetMergeSourceID
+        let bundleID = chosenTargetSourceID
+            ?? targetMergeSourceID
             ?? app.defaultVaxMergeTargetID(for: repo.category)
-            ?? (repo.category == .novel ? AppModel.defaultVaxNovelBundleID : AppModel.defaultVaxMovieBundleID)
+            ?? AppModel.defaultVaxBundleID(for: repo.category)
 
-        if app.source(byID: bundleID) != nil {
+        let destinationName: String
+        if let existing = app.source(byID: bundleID) {
+            destinationName = existing.name
             app.appendUpstreams(
                 upstreams,
                 to: bundleID,
@@ -5399,6 +5478,7 @@ struct VaxRepoBrowserSheet: View {
                 showNSFWOverride: includesNSFW ? true : nil
             )
         } else {
+            destinationName = repo.category.displayTitle
             let manifest = SourceManifest(
                 id: bundleID,
                 name: repo.category.displayTitle,
@@ -5410,7 +5490,7 @@ struct VaxRepoBrowserSheet: View {
                     accentHex: repo.category.accentHex,
                     fontStyle: "cleanSans",
                     cardStyle: "glass",
-                    defaultLayout: "grid2"
+                    defaultLayout: repo.category == .short ? "grid2" : "grid2"
                 ),
                 upstreams: upstreams,
                 catalog: []
@@ -5423,7 +5503,7 @@ struct VaxRepoBrowserSheet: View {
             selectedKeys.remove(e.key)
         }
         HapticTap.medium()
-        app.showHUD("Đã thêm \(entries.count) nguồn vào \(repo.category.displayTitle)")
+        app.showHUD("Đã thêm \(entries.count) nguồn vào \(destinationName)")
         if closeAfter {
             dismiss()
             onFinished(true)
@@ -5438,14 +5518,9 @@ struct VaxRepoBrowserSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                        TextField(
-                            repo.category == .novel
-                                ? "Tìm nguồn truyện chữ (VD: TruyệnFull, MêTruyệnChữ…)"
-                                : "Tìm nguồn phim (VD: KKPhim, Rổ Phim, AnimeVietsub…)",
-                            text: $searchText
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
+                        TextField(searchPlaceholder, text: $searchText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
                         if !searchText.isEmpty {
                             Button { searchText = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -5453,6 +5528,16 @@ struct VaxRepoBrowserSheet: View {
                             }
                             .buttonStyle(.plain)
                         }
+                    }
+
+                    if !app.sources.isEmpty {
+                        Picker("Thêm vào nguồn", selection: $chosenTargetSourceID) {
+                            Text("Mặc định (\(repo.category.displayTitle))").tag(Optional<SourceID>.none)
+                            ForEach(app.sources) { src in
+                                Text(src.name).tag(Optional(src.id))
+                            }
+                        }
+                        .font(.subheadline)
                     }
 
                     if availableFilters.count > 2 {
@@ -5522,7 +5607,7 @@ struct VaxRepoBrowserSheet: View {
                         }
                     }
                 } header: {
-                    Text("\(repo.name) · \(repo.plugins.count) plugin \(repo.category == .novel ? "tiểu thuyết" : "phim")")
+                    Text("\(repo.name) · \(repo.plugins.count) plugin \(categoryNoun)")
                 }
 
                 Section("Danh sách plugin (\(rows.count))") {
@@ -5597,6 +5682,11 @@ struct VaxRepoBrowserSheet: View {
             }
             .navigationTitle(repo.category.displayTitle)
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if chosenTargetSourceID == nil, let preset = targetMergeSourceID {
+                    chosenTargetSourceID = preset
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Đóng") {

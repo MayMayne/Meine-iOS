@@ -531,6 +531,7 @@ private enum SourceDetailModal: Identifiable {
     case jsonEditor
     case apiPicker
     case googleDriveAuth
+    case personalSourceAdd
 
     var id: String {
         switch self {
@@ -538,6 +539,7 @@ private enum SourceDetailModal: Identifiable {
         case .jsonEditor: return "jsonEditor"
         case .apiPicker: return "apiPicker"
         case .googleDriveAuth: return "googleDriveAuth"
+        case .personalSourceAdd: return "personalSourceAdd"
         }
     }
 }
@@ -599,7 +601,7 @@ private struct EditableUpstreamDraft: Identifiable {
         self.originalConfig = cfg
 
         let listOrBase = cfg["listURL"]?.string ?? cfg["baseURL"]?.string
-        let urlOrServer = cfg["torrServerURL"]?.string ?? cfg["url"]?.string ?? cfg["serverURL"]?.string
+        let urlOrServer = cfg["scriptURL"]?.string ?? cfg["torrServerURL"]?.string ?? cfg["url"]?.string ?? cfg["serverURL"]?.string
         self.primaryURL = listOrBase ?? urlOrServer ?? ""
         self.searchURL = cfg["searchURL"]?.string ?? ""
         self.detailURL = cfg["detailURL"]?.string ?? ""
@@ -961,6 +963,14 @@ struct SourceDetailManagementView: View {
                         app.showHUD("Đã đăng nhập Google Drive — tăng hạn mức phát video & nhạc")
                     }
                 }
+            case .personalSourceAdd:
+                PersonalSourceBuilderSheet(existingSourceID: sourceID) { _ in
+                    if let updated = self.source {
+                        didLoadFields = false
+                        loadFields(from: updated)
+                        didLoadFields = true
+                    }
+                }
             }
         }
         .alert("Đổi link trang web / API", isPresented: $showLinkSwapAlert) {
@@ -1071,6 +1081,20 @@ struct SourceDetailManagementView: View {
 
             // 2) Simple Quick Controls
             Section("Điều khiển nhanh") {
+                Button {
+                    HapticTap.medium()
+                    activeModal = .personalSourceAdd
+                } label: {
+                    HStack {
+                        Label("Thêm thể loại / nguồn (Đa nền tảng)", systemImage: "sparkles.rectangle.stack.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Button {
                     HapticTap.medium()
                     activeModal = .apiPicker
@@ -2693,28 +2717,37 @@ struct LinkedStorageSettingsView: View {
     @Environment(AppModel.self) private var app
 
     @State private var showAddForm = false
-    @State private var draftKind: LinkedStorageTargetKind = .webdav
+    @State private var editingProfileID: String? = nil
+    @State private var draftKind: LinkedStorageTargetKind = .googleDrive
     @State private var draftName: String = ""
     @State private var draftPolicy: LinkedStoragePolicy = .mirror
     @State private var draftEndpoint: String = ""
     @State private var draftBasePath: String = "/MeineDownloads"
     @State private var draftBucket: String = ""
     @State private var draftRegion: String = "auto"
+    @State private var draftS3VirtualHosted: Bool = false
     @State private var draftUsername: String = ""
     @State private var draftPassword: String = ""
     @State private var draftToken: String = ""
+    @State private var draftRefreshToken: String = ""
+    @State private var draftTokenExpiresAt: Date? = nil
+    @State private var draftOAuthClientID: String = ""
+    @State private var draftAccountEmail: String = ""
+    @State private var draftProviderRegion: String = "us"
     @State private var draftAccessKey: String = ""
     @State private var draftSecretKey: String = ""
     @State private var draftBookmarkBase64: String? = nil
     @State private var draftBookmarkLabel: String? = nil
     @State private var draftAutoUpload: Bool = true
+    @State private var authorizingOAuth = false
+    @State private var showPikPakSignIn = false
     @State private var testing = false
     @State private var testFeedback: (ok: Bool, message: String)? = nil
 
     var body: some View {
         Form {
             Section {
-                Text("Liên kết kho lưu trữ cá nhân để tự động đồng bộ phim, nhạc, truyện tranh (.cbz) và truyện chữ bạn tải từ nguồn về kho riêng. Mật khẩu & khóa API được mã hóa tuyệt đối trong iOS Keychain.")
+                Text("Liên kết Google Drive, OneDrive, Dropbox, PikPak (hỗ trợ Torrent), Yandex Disk, pCloud, Nextcloud, WebDAV, Alist/OpenList (MEGA/TeraBox), S3/R2 hoặc Thư mục máy để xem trực tuyến và tự động đồng bộ tải về. Mọi mật khẩu & khóa OAuth được mã hóa an toàn trong iOS Keychain.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2753,6 +2786,17 @@ struct LinkedStorageSettingsView: View {
                             }
                             Spacer()
                             Button {
+                                HapticTap.light()
+                                beginEditing(profile)
+                            } label: {
+                                Image(systemName: "pencil.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Sửa \(profile.name)")
+
+                            Button {
                                 HapticTap.selection()
                                 app.setActiveLinkedStorage(isActive ? nil : profile.id)
                                 app.showHUD(isActive ? "Đã tắt đồng bộ kho mặc định" : "Đã đặt \(profile.name) làm kho tải về")
@@ -2776,24 +2820,32 @@ struct LinkedStorageSettingsView: View {
             Section {
                 Button {
                     HapticTap.light()
-                    resetDraft()
-                    showAddForm.toggle()
+                    if showAddForm {
+                        showAddForm = false
+                        resetDraft()
+                    } else {
+                        resetDraft()
+                        showAddForm = true
+                    }
                 } label: {
                     Label(
-                        showAddForm ? "Thu gọn biểu mẫu thêm kho" : "Thêm kho lưu trữ mới",
+                        showAddForm ? (editingProfileID == nil ? "Thu gọn biểu mẫu thêm kho" : "Hủy sửa kho") : "Thêm kho Drive / Cloud mới",
                         systemImage: showAddForm ? "chevron.up.circle" : "plus.circle.fill"
                     )
                 }
             }
 
             if showAddForm {
-                Section("Loại kho lưu trữ") {
-                    Picker("Giao thức", selection: $draftKind) {
+                Section(editingProfileID == nil ? "Loại kho lưu trữ" : "Chỉnh sửa kho lưu trữ") {
+                    Picker("Dịch vụ / Giao thức", selection: $draftKind) {
                         ForEach(LinkedStorageTargetKind.allCases) { kind in
                             Label(kind.title, systemImage: kind.symbol).tag(kind)
                         }
                     }
-                    TextField("Tên gợi nhớ (VD: NAS Nhà, R2 Backup)", text: $draftName)
+                    .onChange(of: draftKind) { _, nextKind in
+                        applyKindDefaults(nextKind)
+                    }
+                    TextField("Tên gợi nhớ (VD: Google Drive Cá Nhân, PikPak, R2)", text: $draftName)
                     Picker("Chính sách lưu", selection: $draftPolicy) {
                         ForEach(LinkedStoragePolicy.allCases) { pol in
                             Text(pol.title).tag(pol)
@@ -2808,10 +2860,105 @@ struct LinkedStorageSettingsView: View {
 
                 Section("Cấu hình kết nối") {
                     switch draftKind {
+                    case .googleDrive, .oneDrive, .dropbox:
+                        TextField("Thư mục lưu trên mây (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("OAuth Client ID / App Key (PKCE)", text: $draftOAuthClientID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            runOAuthPKCESignIn()
+                        } label: {
+                            HStack(spacing: 8) {
+                                if authorizingOAuth {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "person.badge.key.fill")
+                                }
+                                Text(draftToken.isEmpty ? "Đăng nhập \(draftKind.shortTitle) (OAuth PKCE)" : "Đăng nhập lại \(draftKind.shortTitle)")
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(authorizingOAuth || draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if !draftAccountEmail.isEmpty {
+                            Label("Tài khoản: \(draftAccountEmail)", systemImage: "checkmark.seal.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                        SecureField("Hoặc dán Bearer Access Token thủ công", text: $draftToken)
+                        SecureField("Refresh Token (tuỳ chọn, tự gia hạn)", text: $draftRefreshToken)
+
+                    case .pikpak:
+                        HStack(spacing: 10) {
+                            Image(systemName: PikPakAuthSession.shared.hasSignedInSession ? "checkmark.circle.fill" : "bolt.shield")
+                                .foregroundStyle(PikPakAuthSession.shared.hasSignedInSession ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(PikPakAuthSession.shared.hasSignedInSession ? "Đã kết nối PikPak" : "Chưa đăng nhập PikPak")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(PikPakAuthSession.shared.accountDisplayLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button {
+                            HapticTap.light()
+                            showPikPakSignIn = true
+                        } label: {
+                            Label(
+                                PikPakAuthSession.shared.hasSignedInSession ? "Đổi tài khoản / Xác minh PikPak" : "Đăng nhập PikPak (Torrent & Stream)",
+                                systemImage: "person.crop.circle.badge.checkmark"
+                            )
+                            .fontWeight(.semibold)
+                        }
+                        TextField("Thư mục mặc định (mặc định: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                    case .yandexDisk:
+                        Text("Hỗ trợ cả WebDAV (Mật khẩu ứng dụng từ id.yandex.com) hoặc REST API (OAuth Token).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        TextField("Endpoint (mặc định: https://webdav.yandex.com)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Thư mục đích (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Email / Tài khoản Yandex (cho WebDAV)", text: $draftUsername)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu ứng dụng Yandex", text: $draftPassword)
+                        SecureField("Hoặc Yandex OAuth Token (REST API)", text: $draftToken)
+
+                    case .pcloud:
+                        Picker("Khu vực máy chủ pCloud", selection: $draftProviderRegion) {
+                            Text("US (webdav.pcloud.com)").tag("us")
+                            Text("EU (ewebdav.pcloud.com)").tag("eu")
+                        }
+                        .onChange(of: draftProviderRegion) { _, reg in
+                            draftEndpoint = reg == "eu" ? "https://ewebdav.pcloud.com" : "https://webdav.pcloud.com"
+                        }
+                        TextField("Endpoint WebDAV", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Thư mục đích (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Email pCloud", text: $draftUsername)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu pCloud", text: $draftPassword)
+                        SecureField("Hoặc Access Token (REST API)", text: $draftToken)
+
                     case .localDocuments:
                         TextField("Thư mục con trong Documents (mặc định: MeineDownloads)", text: $draftBasePath)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+
                     case .localBookmark:
                         Button {
                             app.isPresentingSystemPicker = true
@@ -2841,8 +2988,12 @@ struct LinkedStorageSettingsView: View {
                                 systemImage: "folder.badge.plus"
                             )
                         }
+
                     case .webdav, .nextcloud:
-                        TextField("URL máy chủ (VD: https://nas.domain/dav)", text: $draftEndpoint)
+                        TextField(
+                            draftKind == .nextcloud ? "URL Nextcloud (VD: https://cloud.domain — tự tìm DAV)" : "URL WebDAV (VD: https://nas.domain/dav)",
+                            text: $draftEndpoint
+                        )
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -2854,12 +3005,21 @@ struct LinkedStorageSettingsView: View {
                             .autocorrectionDisabled()
                         SecureField("Mật khẩu ứng dụng", text: $draftPassword)
                         SecureField("Hoặc Bearer Token (tuỳ chọn)", text: $draftToken)
-                    case .alist:
+
+                    case .alist, .megaAlist:
+                        if draftKind == .megaAlist {
+                            Text("Kết nối MEGA, TeraBox, Baidu, 115, Quark… an toàn & tốc độ cao thông qua cầu nối Alist / OpenList tự lưu trữ.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         TextField("URL Alist / OpenList (VD: https://drive.example.com)", text: $draftEndpoint)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        TextField("Thư mục đích trên Alist (VD: /MeineDownloads)", text: $draftBasePath)
+                        TextField(
+                            draftKind == .megaAlist ? "Đường dẫn mount (VD: /mega hoặc /terabox)" : "Thư mục đích trên Alist (VD: /MeineDownloads)",
+                            text: $draftBasePath
+                        )
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Alist Token (hoặc điền tài khoản bên dưới)", text: $draftToken)
@@ -2867,6 +3027,7 @@ struct LinkedStorageSettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Mật khẩu Alist", text: $draftPassword)
+
                     case .s3:
                         TextField("Endpoint (VD: https://<id>.r2.cloudflarestorage.com)", text: $draftEndpoint)
                             .keyboardType(.URL)
@@ -2881,10 +3042,18 @@ struct LinkedStorageSettingsView: View {
                         TextField("Tiền tố thư mục (VD: /MeineDownloads)", text: $draftBasePath)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                        Toggle("Dùng Virtual-Hosted Style (bucket.endpoint)", isOn: $draftS3VirtualHosted)
+                            .tint(app.theme.filledAccentColor)
                         TextField("Access Key ID", text: $draftAccessKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Secret Access Key", text: $draftSecretKey)
+                    }
+
+                    if editingProfileID != nil {
+                        Text("Mẹo: Để trống mật khẩu/token nếu muốn giữ nguyên khóa cũ đã lưu trong Keychain.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
 
                     if let feedback = testFeedback {
@@ -2903,7 +3072,7 @@ struct LinkedStorageSettingsView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 if testing { ProgressView().controlSize(.small) }
-                                Text("Kiểm tra ghi")
+                                Text("Kiểm tra kết nối")
                             }
                         }
                         .buttonStyle(MeineButtonStyle(.secondary, compact: true))
@@ -2912,7 +3081,7 @@ struct LinkedStorageSettingsView: View {
                         Button {
                             saveDraftProfile()
                         } label: {
-                            Text("Lưu & Kích hoạt")
+                            Text(editingProfileID == nil ? "Lưu & Kích hoạt" : "Cập nhật kho")
                         }
                         .buttonStyle(MeineButtonStyle(.primary, compact: true))
                         .disabled(testing)
@@ -2926,28 +3095,124 @@ struct LinkedStorageSettingsView: View {
         .meineTransparentNavigation()
         .navigationTitle("Kho lưu trữ liên kết")
         .hidesMeineTabBar()
+        .sheet(isPresented: $showPikPakSignIn) {
+            PikPakWebAuthSheet(
+                title: "Đăng nhập PikPak",
+                subtitle: "Đăng nhập tài khoản PikPak để hỗ trợ Torrent & Kho Cloud",
+                startURL: URL(string: "https://mypikpak.com/drive/all")!
+            ) { ok in
+                if ok {
+                    let email = PikPakAuthSession.shared.currentSession()?.emailOrLabel ?? ""
+                    if !email.isEmpty { draftAccountEmail = email }
+                    if draftName.isEmpty { draftName = "PikPak" }
+                    testFeedback = (true, "Đã đồng bộ phiên PikPak (\(PikPakAuthSession.shared.accountDisplayLabel))")
+                }
+            }
+        }
+    }
+
+    private func applyKindDefaults(_ kind: LinkedStorageTargetKind) {
+        guard editingProfileID == nil else { return }
+        switch kind {
+        case .yandexDisk:
+            if draftEndpoint.isEmpty { draftEndpoint = "https://webdav.yandex.com" }
+        case .pcloud:
+            draftProviderRegion = "us"
+            if draftEndpoint.isEmpty { draftEndpoint = "https://webdav.pcloud.com" }
+        case .megaAlist:
+            if draftBasePath == "/MeineDownloads" { draftBasePath = "/mega" }
+        default:
+            break
+        }
+    }
+
+    private func beginEditing(_ profile: LinkedStorageProfile) {
+        editingProfileID = profile.id
+        draftKind = profile.kind
+        draftName = profile.name
+        draftPolicy = profile.policy
+        draftEndpoint = profile.endpointURL ?? ""
+        draftBasePath = profile.remoteBasePath
+        draftBucket = profile.bucket ?? ""
+        draftRegion = profile.region ?? "auto"
+        draftS3VirtualHosted = profile.s3VirtualHostedStyle
+        draftOAuthClientID = profile.oauthClientID ?? ""
+        draftAccountEmail = profile.accountEmail ?? ""
+        draftProviderRegion = profile.providerRegion ?? "us"
+        draftBookmarkBase64 = profile.bookmarkBase64
+        draftBookmarkLabel = profile.bookmarkBase64 != nil ? profile.name : nil
+        draftAutoUpload = profile.autoUploadOnDownload
+        let existingSec = LinkedStorageVault.load(for: profile.id)
+        draftUsername = existingSec?.username ?? ""
+        draftPassword = ""
+        draftToken = ""
+        draftRefreshToken = ""
+        draftTokenExpiresAt = existingSec?.tokenExpiresAt
+        draftAccessKey = existingSec?.accessKeyID ?? ""
+        draftSecretKey = ""
+        testFeedback = nil
+        showAddForm = true
+    }
+
+    private func runOAuthPKCESignIn() {
+        authorizingOAuth = true
+        testFeedback = nil
+        let kind = draftKind
+        let clientID = draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { @MainActor in
+            defer { authorizingOAuth = false }
+            do {
+                let res = try await CloudOAuthPKCECoordinator.shared.authorize(kind: kind, clientID: clientID)
+                draftToken = res.accessToken
+                if let r = res.refreshToken, !r.isEmpty { draftRefreshToken = r }
+                draftTokenExpiresAt = res.expiresAt
+                if let em = res.accountEmail, !em.isEmpty {
+                    draftAccountEmail = em
+                    if draftName.isEmpty { draftName = "\(kind.shortTitle) (\(em))" }
+                }
+                testFeedback = (true, "Đăng nhập \(kind.shortTitle) thành công!")
+            } catch {
+                testFeedback = (false, error.localizedDescription)
+            }
+        }
     }
 
     private func buildDraft() -> (LinkedStorageProfile, LinkedStorageSecret) {
         let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingSecret = editingProfileID.flatMap { LinkedStorageVault.load(for: $0) }
+        let effectiveEndpoint: String? = {
+            let trimmed = draftEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            if draftKind == .yandexDisk { return "https://webdav.yandex.com" }
+            if draftKind == .pcloud { return draftProviderRegion == "eu" ? "https://ewebdav.pcloud.com" : "https://webdav.pcloud.com" }
+            return nil
+        }()
         let profile = LinkedStorageProfile(
+            id: editingProfileID ?? UUID().uuidString,
             name: cleanName.isEmpty ? draftKind.shortTitle : cleanName,
             kind: draftKind,
             policy: draftPolicy,
-            endpointURL: draftKind.requiresEndpoint ? draftEndpoint.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            endpointURL: (draftKind.requiresEndpoint || draftKind == .yandexDisk || draftKind == .pcloud) ? effectiveEndpoint : nil,
             remoteBasePath: draftBasePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "/MeineDownloads" : draftBasePath,
             bucket: draftKind == .s3 ? draftBucket.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             region: draftKind == .s3 ? (draftRegion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "auto" : draftRegion) : nil,
             relativeDocumentsSubpath: draftKind == .localDocuments ? draftBasePath.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) : nil,
             bookmarkBase64: draftKind == .localBookmark ? draftBookmarkBase64 : nil,
-            autoUploadOnDownload: draftAutoUpload
+            autoUploadOnDownload: draftAutoUpload,
+            s3VirtualHostedStyle: draftKind == .s3 ? draftS3VirtualHosted : false,
+            oauthClientID: draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines),
+            accountEmail: draftAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+            providerRegion: draftKind == .pcloud ? draftProviderRegion : nil
         )
         let secret = LinkedStorageSecret(
-            username: draftUsername.isEmpty ? nil : draftUsername,
-            password: draftPassword.isEmpty ? nil : draftPassword,
-            token: draftToken.isEmpty ? nil : draftToken,
-            accessKeyID: draftAccessKey.isEmpty ? nil : draftAccessKey,
-            secretAccessKey: draftSecretKey.isEmpty ? nil : draftSecretKey
+            username: draftUsername.isEmpty ? existingSecret?.username : draftUsername,
+            password: draftPassword.isEmpty ? existingSecret?.password : draftPassword,
+            token: draftToken.isEmpty ? existingSecret?.token : draftToken,
+            accessKeyID: draftAccessKey.isEmpty ? existingSecret?.accessKeyID : draftAccessKey,
+            secretAccessKey: draftSecretKey.isEmpty ? existingSecret?.secretAccessKey : draftSecretKey,
+            refreshToken: draftRefreshToken.isEmpty ? existingSecret?.refreshToken : draftRefreshToken,
+            tokenExpiresAt: draftTokenExpiresAt ?? existingSecret?.tokenExpiresAt,
+            oauthClientID: draftOAuthClientID.isEmpty ? existingSecret?.oauthClientID : draftOAuthClientID
         )
         return (profile, secret)
     }
@@ -2989,21 +3254,32 @@ struct LinkedStorageSettingsView: View {
                 return
             }
         }
+        if profile.kind == .pikpak && !PikPakAuthSession.shared.hasSignedInSession {
+            testFeedback = (false, "Vui lòng nhấn Đăng nhập PikPak trước khi lưu.")
+            return
+        }
         app.saveLinkedStorageProfile(profile, secret: secret, activate: true)
-        app.showHUD("Đã liên kết kho \(profile.name)")
+        app.showHUD(editingProfileID == nil ? "Đã liên kết kho \(profile.name)" : "Đã cập nhật kho \(profile.name)")
         showAddForm = false
         resetDraft()
     }
 
     private func resetDraft() {
+        editingProfileID = nil
         draftName = ""
         draftEndpoint = ""
         draftBasePath = "/MeineDownloads"
         draftBucket = ""
         draftRegion = "auto"
+        draftS3VirtualHosted = false
         draftUsername = ""
         draftPassword = ""
         draftToken = ""
+        draftRefreshToken = ""
+        draftTokenExpiresAt = nil
+        draftOAuthClientID = ""
+        draftAccountEmail = ""
+        draftProviderRegion = "us"
         draftAccessKey = ""
         draftSecretKey = ""
         draftBookmarkBase64 = nil

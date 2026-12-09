@@ -5,54 +5,106 @@ import Security
 // MARK: - Linked Download Storage Models
 
 enum LinkedStorageTargetKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case localDocuments
-    case localBookmark
+    case googleDrive
+    case oneDrive
+    case dropbox
+    case pikpak
+    case yandexDisk
+    case pcloud
     case webdav
     case nextcloud
     case alist
+    case megaAlist
     case s3
+    case localDocuments
+    case localBookmark
 
     var id: String { rawValue }
 
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = Self(rawValue: raw) ?? .webdav
+    }
+
     var title: String {
         switch self {
-        case .localDocuments: return "Tệp iPhone · MeineDownloads"
-        case .localBookmark: return "Thư mục ngoài (Files / iCloud / USB)"
+        case .googleDrive: return "Google Drive"
+        case .oneDrive: return "OneDrive / SharePoint"
+        case .dropbox: return "Dropbox"
+        case .pikpak: return "PikPak Cloud (Torrent + Cloud)"
+        case .yandexDisk: return "Yandex Disk"
+        case .pcloud: return "pCloud"
         case .webdav: return "WebDAV / NAS"
         case .nextcloud: return "Nextcloud"
         case .alist: return "Alist / OpenList"
+        case .megaAlist: return "MEGA / TeraBox (qua Alist)"
         case .s3: return "S3 / Cloudflare R2 / MinIO"
+        case .localDocuments: return "Tệp iPhone · MeineDownloads"
+        case .localBookmark: return "Thư mục ngoài (Files / iCloud / USB)"
         }
     }
 
     var shortTitle: String {
         switch self {
-        case .localDocuments: return "Tệp iPhone"
-        case .localBookmark: return "Thư mục Files"
+        case .googleDrive: return "Google Drive"
+        case .oneDrive: return "OneDrive"
+        case .dropbox: return "Dropbox"
+        case .pikpak: return "PikPak"
+        case .yandexDisk: return "Yandex Disk"
+        case .pcloud: return "pCloud"
         case .webdav: return "WebDAV"
         case .nextcloud: return "Nextcloud"
         case .alist: return "Alist"
+        case .megaAlist: return "MEGA / TeraBox"
         case .s3: return "S3 / R2"
+        case .localDocuments: return "Tệp iPhone"
+        case .localBookmark: return "Thư mục Files"
         }
     }
 
     var symbol: String {
         switch self {
+        case .googleDrive: return "externaldrive.badge.icloud"
+        case .oneDrive: return "cloud.fill"
+        case .dropbox: return "shippingbox.fill"
+        case .pikpak: return "bolt.shield.fill"
+        case .yandexDisk: return "tray.full.fill"
+        case .pcloud: return "icloud.and.arrow.up.fill"
+        case .webdav: return "server.rack"
+        case .nextcloud: return "cloud.circle.fill"
+        case .alist: return "opticaldiscdrive.fill"
+        case .megaAlist: return "externaldrive.fill.badge.wifi"
+        case .s3: return "externaldrive.connected.to.line.below.fill"
         case .localDocuments: return "folder.fill"
         case .localBookmark: return "externaldrive.badge.plus"
-        case .webdav: return "server.rack"
-        case .nextcloud: return "cloud.fill"
-        case .alist: return "opticaldiscdrive.fill"
-        case .s3: return "externaldrive.connected.to.line.below.fill"
         }
     }
 
     var requiresEndpoint: Bool {
         switch self {
-        case .localDocuments, .localBookmark: return false
-        case .webdav, .nextcloud, .alist, .s3: return true
+        case .localDocuments, .localBookmark, .googleDrive, .oneDrive, .dropbox, .pikpak:
+            return false
+        case .webdav, .nextcloud, .alist, .megaAlist, .s3, .yandexDisk, .pcloud:
+            return true
         }
     }
+
+    var defaultEndpointURL: String {
+        switch self {
+        case .yandexDisk: return "https://webdav.yandex.com"
+        case .pcloud: return "https://webdav.pcloud.com"
+        default: return ""
+        }
+    }
+
+    var supportsOAuthPKCE: Bool {
+        switch self {
+        case .googleDrive, .oneDrive, .dropbox: return true
+        default: return false
+        }
+    }
+
+    var supportsCloudBrowse: Bool { true }
 }
 
 enum LinkedStoragePolicy: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -60,6 +112,11 @@ enum LinkedStoragePolicy: String, Codable, CaseIterable, Identifiable, Sendable 
     case linkedOnly
 
     var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = Self(rawValue: raw) ?? .mirror
+    }
 
     var title: String {
         switch self {
@@ -98,6 +155,10 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
     var bookmarkBase64: String?
     var autoUploadOnDownload: Bool
     var createdAt: Date
+    var s3VirtualHostedStyle: Bool
+    var oauthClientID: String?
+    var accountEmail: String?
+    var providerRegion: String?
 
     init(
         id: String = UUID().uuidString,
@@ -111,7 +172,11 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
         relativeDocumentsSubpath: String? = nil,
         bookmarkBase64: String? = nil,
         autoUploadOnDownload: Bool = true,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        s3VirtualHostedStyle: Bool = false,
+        oauthClientID: String? = nil,
+        accountEmail: String? = nil,
+        providerRegion: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -125,18 +190,60 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.bookmarkBase64 = bookmarkBase64
         self.autoUploadOnDownload = autoUploadOnDownload
         self.createdAt = createdAt
+        self.s3VirtualHostedStyle = s3VirtualHostedStyle
+        self.oauthClientID = oauthClientID
+        self.accountEmail = accountEmail
+        self.providerRegion = providerRegion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Kho lưu trữ"
+        kind = try c.decodeIfPresent(LinkedStorageTargetKind.self, forKey: .kind) ?? .webdav
+        policy = try c.decodeIfPresent(LinkedStoragePolicy.self, forKey: .policy) ?? .mirror
+        endpointURL = try c.decodeIfPresent(String.self, forKey: .endpointURL)
+        remoteBasePath = try c.decodeIfPresent(String.self, forKey: .remoteBasePath) ?? "/MeineDownloads"
+        bucket = try c.decodeIfPresent(String.self, forKey: .bucket)
+        region = try c.decodeIfPresent(String.self, forKey: .region)
+        relativeDocumentsSubpath = try c.decodeIfPresent(String.self, forKey: .relativeDocumentsSubpath)
+        bookmarkBase64 = try c.decodeIfPresent(String.self, forKey: .bookmarkBase64)
+        autoUploadOnDownload = try c.decodeIfPresent(Bool.self, forKey: .autoUploadOnDownload) ?? true
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        s3VirtualHostedStyle = try c.decodeIfPresent(Bool.self, forKey: .s3VirtualHostedStyle) ?? false
+        oauthClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID)
+        accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
+        providerRegion = try c.decodeIfPresent(String.self, forKey: .providerRegion)
     }
 
     var summarySubtitle: String {
+        let base = remoteBasePath.trimmingCharacters(in: .whitespacesAndNewlines)
         switch kind {
         case .localDocuments:
             let sub = (relativeDocumentsSubpath ?? "MeineDownloads").trimmingCharacters(in: .whitespacesAndNewlines)
             return "Documents/\(sub.isEmpty ? "MeineDownloads" : sub)"
         case .localBookmark:
             return "Thư mục đã chọn trong Tệp"
-        case .webdav, .nextcloud, .alist:
+        case .googleDrive:
+            let acct = (accountEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return acct.isEmpty ? "Google Drive · \(base)" : "\(acct) · \(base)"
+        case .oneDrive:
+            let acct = (accountEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return acct.isEmpty ? "OneDrive · \(base)" : "\(acct) · \(base)"
+        case .dropbox:
+            let acct = (accountEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return acct.isEmpty ? "Dropbox · \(base)" : "\(acct) · \(base)"
+        case .pikpak:
+            let acct = (accountEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return acct.isEmpty ? "PikPak Cloud · Magnet / Torrent" : "\(acct) · PikPak"
+        case .yandexDisk:
+            let host = endpointURL.flatMap { URL(string: $0)?.host } ?? "webdav.yandex.com"
+            return "\(host)\(base.hasPrefix("/") ? base : "/\(base)")"
+        case .pcloud:
+            let regionLabel = (providerRegion?.lowercased() == "eu") ? "EU" : "US"
+            return "pCloud (\(regionLabel)) · \(base)"
+        case .webdav, .nextcloud, .alist, .megaAlist:
             let host = endpointURL.flatMap { URL(string: $0)?.host } ?? (endpointURL ?? "")
-            let base = remoteBasePath.trimmingCharacters(in: .whitespacesAndNewlines)
             return host.isEmpty ? base : "\(host)\(base.hasPrefix("/") ? base : "/\(base)")"
         case .s3:
             let b = (bucket ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -152,9 +259,32 @@ struct LinkedStorageSecret: Codable, Equatable, Sendable {
     var token: String?
     var accessKeyID: String?
     var secretAccessKey: String?
+    var refreshToken: String?
+    var tokenExpiresAt: Date?
+    var oauthClientID: String?
+
+    init(
+        username: String? = nil,
+        password: String? = nil,
+        token: String? = nil,
+        accessKeyID: String? = nil,
+        secretAccessKey: String? = nil,
+        refreshToken: String? = nil,
+        tokenExpiresAt: Date? = nil,
+        oauthClientID: String? = nil
+    ) {
+        self.username = username
+        self.password = password
+        self.token = token
+        self.accessKeyID = accessKeyID
+        self.secretAccessKey = secretAccessKey
+        self.refreshToken = refreshToken
+        self.tokenExpiresAt = tokenExpiresAt
+        self.oauthClientID = oauthClientID
+    }
 
     var isEmpty: Bool {
-        [username, password, token, accessKeyID, secretAccessKey]
+        [username, password, token, accessKeyID, secretAccessKey, refreshToken]
             .allSatisfy { ($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 }
@@ -511,15 +641,116 @@ enum AWSSigV4Signer {
         return Data(mac)
     }
 
-    private static func awsEncodeComponent(_ s: String) -> String {
+    static func awsEncodeComponent(_ s: String) -> String {
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
-    private static func awsEncodePath(_ path: String) -> String {
+    static func awsEncodePath(_ path: String) -> String {
         if path.isEmpty || path == "/" { return "/" }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         return parts.map { awsEncodeComponent(String($0)) }.joined(separator: "/")
+    }
+
+    /// Builds an S3/R2/MinIO object URL using exact RFC 3986 segment encoding matching SigV4 canonical URI signing.
+    static func buildS3ObjectURL(
+        endpoint: URL,
+        bucket: String,
+        basePath: String,
+        relativePath: String,
+        virtualHostedStyle: Bool = false
+    ) -> (url: URL, canonicalKey: String) {
+        let cleanBucket = bucket.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let baseSegs = LinkedStoragePathBuilder.normalizeBasePath(basePath)
+            .split(separator: "/")
+            .map(String.init)
+        let relSegs = relativePath
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        let keySegments = baseSegs + relSegs
+        let canonicalKey = keySegments.joined(separator: "/")
+
+        var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) ?? URLComponents()
+        var pathSegments: [String] = []
+        if virtualHostedStyle, !cleanBucket.isEmpty, let host = comps.host, !host.lowercased().hasPrefix("\(cleanBucket.lowercased()).") {
+            comps.host = "\(cleanBucket).\(host)"
+        } else if !cleanBucket.isEmpty {
+            pathSegments.append(cleanBucket)
+        }
+        pathSegments.append(contentsOf: keySegments)
+        comps.percentEncodedPath = "/" + pathSegments.map { awsEncodeComponent($0) }.joined(separator: "/")
+        return (comps.url ?? endpoint, canonicalKey)
+    }
+
+    /// Generates an AWS SigV4 query-string presigned GET URL so AVPlayer & VLCKit can stream directly without custom headers.
+    static func presignedGetURL(
+        url: URL,
+        region: String,
+        service: String = "s3",
+        accessKey: String,
+        secretKey: String,
+        expiresSeconds: Int = 7200,
+        date: Date = Date()
+    ) -> URL? {
+        let (amzDate, dateStamp) = utcDateStrings(for: date)
+        let cleanRegion = region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "auto" : region
+        let ttl = max(60, min(expiresSeconds, 604_800))
+
+        var hostHeader = url.host ?? ""
+        if let port = url.port {
+            let isDefault = (url.scheme == "https" && port == 443) || (url.scheme == "http" && port == 80)
+            if !isDefault { hostHeader += ":\(port)" }
+        }
+        let credentialScope = "\(dateStamp)/\(cleanRegion)/\(service)/aws4_request"
+        let credential = "\(accessKey)/\(credentialScope)"
+
+        var pairs: [(String, String)] = [
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", credential),
+            ("X-Amz-Date", amzDate),
+            ("X-Amz-Expires", "\(ttl)"),
+            ("X-Amz-SignedHeaders", "host")
+        ]
+        if let existing = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+            for item in existing where !item.name.hasPrefix("X-Amz-") {
+                pairs.append((item.name, item.value ?? ""))
+            }
+        }
+        let encodedPairs = pairs
+            .map { (awsEncodeComponent($0.0), awsEncodeComponent($0.1)) }
+            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
+        let canonicalQuery = encodedPairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
+
+        let canonicalURI = awsEncodePath(url.path.isEmpty ? "/" : url.path)
+        let canonicalHeaders = "host:\(hostHeader)\n"
+        let canonicalRequest = [
+            "GET",
+            canonicalURI,
+            canonicalQuery,
+            canonicalHeaders,
+            "host",
+            "UNSIGNED-PAYLOAD"
+        ].joined(separator: "\n")
+
+        let stringToSign = [
+            "AWS4-HMAC-SHA256",
+            amzDate,
+            credentialScope,
+            sha256Hex(of: Data(canonicalRequest.utf8))
+        ].joined(separator: "\n")
+
+        let kDate = hmacSHA256(key: Data("AWS4\(secretKey)".utf8), message: Data(dateStamp.utf8))
+        let kRegion = hmacSHA256(key: kDate, message: Data(cleanRegion.utf8))
+        let kService = hmacSHA256(key: kRegion, message: Data(service.utf8))
+        let kSigning = hmacSHA256(key: kService, message: Data("aws4_request".utf8))
+        let signature = hmacSHA256(key: kSigning, message: Data(stringToSign.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        comps.percentEncodedQuery = "\(canonicalQuery)&X-Amz-Signature=\(signature)"
+        return comps.url
     }
 
     private static func canonicalQueryString(from url: URL) -> String {
@@ -546,6 +777,157 @@ enum AWSSigV4Signer {
             parts.append("\(pair.0)=\(pair.1)")
         }
         return parts.joined(separator: "&")
+    }
+}
+
+// MARK: - Dropbox ASCII Header Encoder (`Dropbox-API-Arg` requires strict 7-bit ASCII JSON)
+
+enum DropboxAPIArgEncoder {
+    /// Serializes a JSON object into strict 7-bit ASCII by escaping every non-ASCII code unit as `\uXXXX` (including UTF-16 surrogate pairs).
+    static func encode(_ object: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let raw = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return escapeToASCII(raw)
+    }
+
+    static func escapeToASCII(_ json: String) -> String {
+        var out = String()
+        out.reserveCapacity(json.count + 32)
+        for scalar in json.unicodeScalars {
+            if scalar.value >= 0x20 && scalar.value <= 0x7E {
+                out.unicodeScalars.append(scalar)
+            } else {
+                for unit in String(scalar).utf16 {
+                    out += String(format: "\\u%04x", unit)
+                }
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - Nextcloud Auto-DAV Endpoint Discovery
+
+enum NextcloudDAVDiscovery {
+    /// Resolves a bare Nextcloud base URL (`https://cloud.example.com`) into its full DAV files root (`/remote.php/dav/files/<user>/`).
+    static func resolveWebDAVRoot(endpoint: URL, secret: LinkedStorageSecret?) async -> URL {
+        let lowerPath = endpoint.path.lowercased()
+        if lowerPath.contains("/remote.php/dav/files/") || lowerPath.contains("/remote.php/webdav") {
+            return endpoint
+        }
+        var originComps = URLComponents()
+        originComps.scheme = endpoint.scheme
+        originComps.host = endpoint.host
+        originComps.port = endpoint.port
+        guard let origin = originComps.url else { return endpoint }
+
+        // Probe Nextcloud OCS user endpoint to get the canonical DAV user ID (often different from email login!)
+        if let ocsURL = URL(string: "\(origin.absoluteString)/ocs/v2.php/cloud/user?format=json") {
+            var req = URLRequest(url: ocsURL)
+            req.timeoutInterval = 12
+            req.setValue("true", forHTTPHeaderField: "OCS-APIRequest")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let token = secret?.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            } else if let user = secret?.username?.trimmingCharacters(in: .whitespacesAndNewlines), !user.isEmpty {
+                let encoded = Data("\(user):\(secret?.password ?? "")".utf8).base64EncodedString()
+                req.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")
+            }
+            if let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let json = JSONValue.decodeFast(from: data),
+               let davUser = json["ocs"]?["data"]?["id"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !davUser.isEmpty {
+                var davURL = origin
+                davURL.appendPathComponent("remote.php")
+                davURL.appendPathComponent("dav")
+                davURL.appendPathComponent("files")
+                davURL.appendPathComponent(davUser)
+                return davURL
+            }
+        }
+        if let user = secret?.username?.trimmingCharacters(in: .whitespacesAndNewlines), !user.isEmpty {
+            var davURL = origin
+            davURL.appendPathComponent("remote.php")
+            davURL.appendPathComponent("dav")
+            davURL.appendPathComponent("files")
+            davURL.appendPathComponent(user)
+            return davURL
+        }
+        return endpoint
+    }
+}
+
+// MARK: - Shared Alist / OpenList JWT Token Cache
+
+actor AlistTokenStore {
+    static let shared = AlistTokenStore()
+
+    private struct CachedJWT {
+        let token: String
+        let fetchedAt: Date
+    }
+
+    private var cache: [String: CachedJWT] = [:]
+    private let ttl: TimeInterval = 20 * 3600
+
+    func resolveToken(origin: String, secret: LinkedStorageSecret?, forceRefresh: Bool = false) async throws -> String {
+        if let tok = secret?.token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            return tok
+        }
+        let user = secret?.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pass = secret?.password ?? ""
+        guard !user.isEmpty else {
+            throw LinkedStorageExporter.ExportError.missingCredentials("Cần Token hoặc Tài khoản/Mật khẩu Alist")
+        }
+        let key = "\(origin.lowercased())|\(user)"
+        if !forceRefresh, let hit = cache[key], Date().timeIntervalSince(hit.fetchedAt) < ttl {
+            return hit.token
+        }
+        guard let jwt = await CloudDriveResolver.fetchAlistJWT(origin: origin, username: user, password: pass), !jwt.isEmpty else {
+            throw LinkedStorageExporter.ExportError.missingCredentials("Đăng nhập Alist thất bại")
+        }
+        cache[key] = CachedJWT(token: jwt, fetchedAt: Date())
+        return jwt
+    }
+
+    func invalidate(origin: String, username: String?) {
+        let key = "\(origin.lowercased())|\((username ?? "").trimmingCharacters(in: .whitespacesAndNewlines))"
+        cache.removeValue(forKey: key)
+    }
+}
+
+// MARK: - Streaming Upload Byte-Progress Delegate
+
+final class StreamingUploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var onProgress: (@Sendable (Double) -> Void)?
+    private var lastReported: Double = -1
+    private let range: ClosedRange<Double>
+
+    init(range: ClosedRange<Double> = 0.05...0.98, onProgress: (@Sendable (Double) -> Void)?) {
+        self.range = range
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        let raw = min(max(Double(totalBytesSent) / Double(totalBytesExpectedToSend), 0), 1)
+        let scaled = range.lowerBound + raw * (range.upperBound - range.lowerBound)
+        lock.lock()
+        let shouldSend = abs(scaled - lastReported) >= 0.02 || raw >= 0.99
+        if shouldSend { lastReported = scaled }
+        let cb = onProgress
+        lock.unlock()
+        if shouldSend { cb?(scaled) }
     }
 }
 
@@ -604,7 +986,7 @@ actor LinkedStorageExporter {
                 onProgress: onProgress
             )
 
-        case .alist:
+        case .alist, .megaAlist:
             return try await uploadAlist(
                 localFileURL: localFileURL,
                 relativePath: relativePath,
@@ -621,11 +1003,26 @@ actor LinkedStorageExporter {
                 secret: secret,
                 onProgress: onProgress
             )
+
+        case .googleDrive, .oneDrive, .dropbox, .pikpak, .yandexDisk, .pcloud:
+            return try await CloudStorageRouter.shared.upload(
+                localFileURL: localFileURL,
+                relativePath: relativePath,
+                profile: profile,
+                secret: secret,
+                onProgress: onProgress
+            )
         }
     }
 
-    /// Performs a real write + delete probe (`.meine_probe.txt`) to verify writable permissions before saving.
+    /// Performs a real connectivity + write/delete probe (or quota/listing probe for PikPak) to verify permissions before saving.
     func testConnection(profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> String {
+        if profile.kind == .pikpak {
+            let quota = try await PikPakEngine.shared.fetchQuota()
+            let used = OfflineDownloadManager.formatBytes(quota.usageBytes)
+            let limit = OfflineDownloadManager.formatBytes(quota.limitBytes)
+            return "Kết nối PikPak thành công (\(used) / \(limit))"
+        }
         let probeData = Data("Meine Linked Storage Probe · \(Date().timeIntervalSince1970)\n".utf8)
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("meine-probe-\(UUID().uuidString).txt")
@@ -639,14 +1036,13 @@ actor LinkedStorageExporter {
             profile: profile,
             secret: secret
         )
-        // Best-effort cleanup of probe file so user's drive remains spotless
-        await cleanupProbe(relativePath: probeRel, profile: profile, secret: secret)
+        await cleanupProbe(relativePath: probeRel, writtenPath: writtenPath, profile: profile, secret: secret)
         return "Kết nối ghi & xoá thành công (\(writtenPath))"
     }
 
     // MARK: - Endpoint Validation
 
-    private func validatedRemoteURL(from raw: String?) throws -> URL {
+    func validatedRemoteURL(from raw: String?) throws -> URL {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
             throw ExportError.invalidEndpoint("URL trống hoặc sai định dạng")
@@ -660,7 +1056,7 @@ actor LinkedStorageExporter {
         return url
     }
 
-    private static func isPrivateLANOrLoopback(host: String) -> Bool {
+    static func isPrivateLANOrLoopback(host: String) -> Bool {
         if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") || host.hasSuffix(".lan") {
             return true
         }
@@ -752,9 +1148,9 @@ actor LinkedStorageExporter {
         }
     }
 
-    // MARK: - 3. WebDAV / Nextcloud (Recursive MKCOL + Streaming PUT)
+    // MARK: - 3. WebDAV / Nextcloud (Auto-DAV + Recursive MKCOL + Streaming PUT)
 
-    private func buildWebDAVURL(endpoint: URL, basePath: String, relativePath: String) -> URL {
+    func buildWebDAVURL(endpoint: URL, basePath: String, relativePath: String) -> URL {
         var url = endpoint
         let baseSegments = LinkedStoragePathBuilder.normalizeBasePath(basePath)
             .split(separator: "/")
@@ -768,7 +1164,7 @@ actor LinkedStorageExporter {
         return url
     }
 
-    private func applyWebDAVAuth(to request: inout URLRequest, secret: LinkedStorageSecret?) {
+    func applyWebDAVAuth(to request: inout URLRequest, secret: LinkedStorageSecret?) {
         if let token = secret?.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             return
@@ -779,6 +1175,14 @@ actor LinkedStorageExporter {
             let encoded = Data("\(user):\(pass)".utf8).base64EncodedString()
             request.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")
         }
+    }
+
+    func resolvedWebDAVEndpoint(profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> URL {
+        let rawEndpoint = try validatedRemoteURL(from: profile.endpointURL)
+        if profile.kind == .nextcloud {
+            return await NextcloudDAVDiscovery.resolveWebDAVRoot(endpoint: rawEndpoint, secret: secret)
+        }
+        return rawEndpoint
     }
 
     private func ensureWebDAVDirectories(endpoint: URL, basePath: String, relativePath: String, secret: LinkedStorageSecret?) async {
@@ -797,56 +1201,43 @@ actor LinkedStorageExporter {
         }
     }
 
-    private func uploadWebDAV(
+    func uploadWebDAV(
         localFileURL: URL,
         relativePath: String,
         profile: LinkedStorageProfile,
         secret: LinkedStorageSecret?,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> String {
-        let endpoint = try validatedRemoteURL(from: profile.endpointURL)
-        onProgress?(0.1)
+        let endpoint = try await resolvedWebDAVEndpoint(profile: profile, secret: secret)
+        onProgress?(0.08)
         await ensureWebDAVDirectories(endpoint: endpoint, basePath: profile.remoteBasePath, relativePath: relativePath, secret: secret)
 
         let targetURL = buildWebDAVURL(endpoint: endpoint, basePath: profile.remoteBasePath, relativePath: relativePath)
         var req = URLRequest(url: targetURL)
         req.httpMethod = "PUT"
-        req.timeoutInterval = 300
+        req.timeoutInterval = 600
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         applyWebDAVAuth(to: &req, secret: secret)
 
-        onProgress?(0.35)
-        let (respData, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, fromFile: localFileURL)
+        let delegate = StreamingUploadProgressDelegate(range: 0.12...0.98, onProgress: onProgress)
+        let (respData, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, fromFile: localFileURL, delegate: delegate)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             let snippet = String(data: respData.prefix(160), encoding: .utf8) ?? ""
             throw ExportError.remoteRejected(code, snippet)
         }
         onProgress?(1.0)
-        return targetURL.path
+        let cleanBase = LinkedStoragePathBuilder.normalizeBasePath(profile.remoteBasePath)
+        let cleanRel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return (cleanBase.isEmpty ? "" : cleanBase) + "/" + cleanRel
     }
 
-    // MARK: - 4. Alist / OpenList (JWT + mkdir + Streaming PUT)
+    // MARK: - 4. Alist / OpenList (Shared JWT Cache + mkdir + Streaming PUT)
 
-    private func alistOrigin(from endpoint: URL) -> String {
+    func alistOrigin(from endpoint: URL) -> String {
         var out = "\(endpoint.scheme ?? "https")://\(endpoint.host ?? "")"
         if let port = endpoint.port { out += ":\(port)" }
         return out
-    }
-
-    private func resolveAlistToken(origin: String, secret: LinkedStorageSecret?) async throws -> String {
-        if let tok = secret?.token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
-            return tok
-        }
-        let user = secret?.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let pass = secret?.password ?? ""
-        guard !user.isEmpty else {
-            throw ExportError.missingCredentials("Cần Token hoặc Tài khoản/Mật khẩu Alist")
-        }
-        guard let jwt = await CloudDriveResolver.fetchAlistJWT(origin: origin, username: user, password: pass), !jwt.isEmpty else {
-            throw ExportError.missingCredentials("Đăng nhập Alist thất bại")
-        }
-        return jwt
     }
 
     private func uploadAlist(
@@ -858,13 +1249,12 @@ actor LinkedStorageExporter {
     ) async throws -> String {
         let endpoint = try validatedRemoteURL(from: profile.endpointURL)
         let origin = alistOrigin(from: endpoint)
-        let token = try await resolveAlistToken(origin: origin, secret: secret)
-        onProgress?(0.15)
+        var token = try await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret)
+        onProgress?(0.10)
 
         let basePath = LinkedStoragePathBuilder.normalizeBasePath(profile.remoteBasePath)
         let fullRemotePath = (basePath.isEmpty ? "" : basePath) + "/" + relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-        // Create parent directories progressively via /api/fs/mkdir
         let parts = fullRemotePath.split(separator: "/").map(String.init)
         if parts.count > 1, let mkdirURL = URL(string: "\(origin)/api/fs/mkdir") {
             var current = ""
@@ -886,47 +1276,41 @@ actor LinkedStorageExporter {
         let encodedFilePath = fullRemotePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fullRemotePath
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? Int64) ?? 0
 
-        var req = URLRequest(url: putURL)
-        req.httpMethod = "PUT"
-        req.timeoutInterval = 300
-        req.setValue(token, forHTTPHeaderField: "Authorization")
-        req.setValue(encodedFilePath, forHTTPHeaderField: "File-Path")
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        if fileSize > 0 {
-            req.setValue("\(fileSize)", forHTTPHeaderField: "Content-Length")
-        }
+        for attempt in 0..<2 {
+            var req = URLRequest(url: putURL)
+            req.httpMethod = "PUT"
+            req.timeoutInterval = 600
+            req.setValue(token, forHTTPHeaderField: "Authorization")
+            req.setValue(encodedFilePath, forHTTPHeaderField: "File-Path")
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            if fileSize > 0 {
+                req.setValue("\(fileSize)", forHTTPHeaderField: "Content-Length")
+            }
 
-        onProgress?(0.40)
-        let (respData, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, fromFile: localFileURL)
-        let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(httpCode) else {
-            let msg = String(data: respData.prefix(160), encoding: .utf8) ?? ""
-            throw ExportError.remoteRejected(httpCode, msg)
+            let delegate = StreamingUploadProgressDelegate(range: 0.15...0.98, onProgress: onProgress)
+            let (respData, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, fromFile: localFileURL, delegate: delegate)
+            let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let apiCode = JSONValue.decodeFast(from: respData)?["code"]?.int
+            if attempt == 0 && (httpCode == 401 || apiCode == 401) {
+                await AlistTokenStore.shared.invalidate(origin: origin, username: secret?.username)
+                token = try await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret, forceRefresh: true)
+                continue
+            }
+            guard (200..<300).contains(httpCode) else {
+                let msg = String(data: respData.prefix(160), encoding: .utf8) ?? ""
+                throw ExportError.remoteRejected(httpCode, msg)
+            }
+            if let apiCode, apiCode != 200 {
+                let msg = JSONValue.decodeFast(from: respData)?["message"]?.string ?? "Alist error"
+                throw ExportError.remoteRejected(apiCode, msg)
+            }
+            onProgress?(1.0)
+            return fullRemotePath
         }
-        if let json = JSONValue.decodeFast(from: respData),
-           let apiCode = json["code"]?.int, apiCode != 200 {
-            throw ExportError.remoteRejected(apiCode, json["message"]?.string ?? "Alist error")
-        }
-        onProgress?(1.0)
-        return fullRemotePath
+        throw ExportError.remoteRejected(401, "Alist JWT expired")
     }
 
-    // MARK: - 5. S3 / Cloudflare R2 / MinIO (SigV4 Streaming PUT + >50MB Multipart)
-
-    private func buildS3ObjectURL(endpoint: URL, bucket: String, basePath: String, relativePath: String) -> URL {
-        var url = endpoint
-        let cleanBucket = bucket.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        if !cleanBucket.isEmpty {
-            url.appendPathComponent(cleanBucket)
-        }
-        for seg in LinkedStoragePathBuilder.normalizeBasePath(basePath).split(separator: "/").map(String.init) {
-            url.appendPathComponent(seg)
-        }
-        for seg in relativePath.split(separator: "/").map(String.init) where !seg.isEmpty && seg != "." && seg != ".." {
-            url.appendPathComponent(seg)
-        }
-        return url
-    }
+    // MARK: - 5. S3 / Cloudflare R2 / MinIO (RFC 3986 SigV4 Streaming PUT + >50MB Multipart)
 
     private func uploadS3(
         localFileURL: URL,
@@ -945,23 +1329,34 @@ actor LinkedStorageExporter {
             throw ExportError.missingCredentials("Cần Access Key ID và Secret Access Key")
         }
         let region = (profile.region ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
-        let objectURL = buildS3ObjectURL(endpoint: endpoint, bucket: bucket, basePath: profile.remoteBasePath, relativePath: relativePath)
+        let built = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: endpoint,
+            bucket: bucket,
+            basePath: profile.remoteBasePath,
+            relativePath: relativePath,
+            virtualHostedStyle: profile.s3VirtualHostedStyle
+        )
+        let objectURL = built.url
+        let canonicalKey = built.canonicalKey
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? Int64) ?? 0
+        let isHTTPS = endpoint.scheme?.lowercased() == "https"
 
         if fileSize > 50 * 1024 * 1024 {
             return try await uploadS3Multipart(
                 localFileURL: localFileURL,
                 fileSize: fileSize,
                 objectURL: objectURL,
+                canonicalKey: canonicalKey,
                 region: region,
                 accessKey: accessKey,
                 secretKey: secretKey,
+                useUnsignedPayload: isHTTPS,
                 onProgress: onProgress
             )
         }
 
-        onProgress?(0.15)
-        let payloadHash = try AWSSigV4Signer.sha256Hex(fileURL: localFileURL)
+        onProgress?(0.08)
+        let payloadHash = isHTTPS ? "UNSIGNED-PAYLOAD" : (try AWSSigV4Signer.sha256Hex(fileURL: localFileURL))
         let headers = AWSSigV4Signer.signedHeaders(
             method: "PUT",
             url: objectURL,
@@ -973,27 +1368,29 @@ actor LinkedStorageExporter {
         )
         var req = URLRequest(url: objectURL)
         req.httpMethod = "PUT"
-        req.timeoutInterval = 300
+        req.timeoutInterval = 600
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
-        onProgress?(0.45)
-        let (respData, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, fromFile: localFileURL)
+        let delegate = StreamingUploadProgressDelegate(range: 0.12...0.98, onProgress: onProgress)
+        let (respData, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, fromFile: localFileURL, delegate: delegate)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             let msg = String(data: respData.prefix(180), encoding: .utf8) ?? ""
             throw ExportError.remoteRejected(code, msg)
         }
         onProgress?(1.0)
-        return "s3://\(bucket)/\(relativePath)"
+        return canonicalKey
     }
 
     private func uploadS3Multipart(
         localFileURL: URL,
         fileSize: Int64,
         objectURL: URL,
+        canonicalKey: String,
         region: String,
         accessKey: String,
         secretKey: String,
+        useUnsignedPayload: Bool,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> String {
         guard var initComps = URLComponents(url: objectURL, resolvingAgainstBaseURL: false) else {
@@ -1025,7 +1422,7 @@ actor LinkedStorageExporter {
             throw ExportError.remoteRejected(initCode, "Không khởi tạo được Multipart S3")
         }
 
-        let partSize = 10 * 1024 * 1024 // 10 MB per part (S3 minimum is 5 MB)
+        let partSize = 10 * 1024 * 1024
         let fh = try FileHandle(forReadingFrom: localFileURL)
         defer { try? fh.close() }
 
@@ -1045,7 +1442,7 @@ actor LinkedStorageExporter {
                 ]
                 guard let partURL = partComps.url else { break }
 
-                let chunkHash = AWSSigV4Signer.sha256Hex(of: chunk)
+                let chunkHash = useUnsignedPayload ? "UNSIGNED-PAYLOAD" : AWSSigV4Signer.sha256Hex(of: chunk)
                 var partReq = URLRequest(url: partURL)
                 partReq.httpMethod = "PUT"
                 partReq.timeoutInterval = 180
@@ -1067,14 +1464,13 @@ actor LinkedStorageExporter {
                     let msg = String(data: partData.prefix(160), encoding: .utf8) ?? ""
                     throw ExportError.remoteRejected(partCode, msg)
                 }
-                let etag = http?.value(forHTTPHeaderField: "ETag") ?? "\"\(chunkHash)\""
+                let etag = http?.value(forHTTPHeaderField: "ETag") ?? "\"\(AWSSigV4Signer.sha256Hex(of: chunk))\""
                 completedParts.append((partNumber, etag))
                 uploadedBytes += Int64(chunk.count)
                 onProgress?(min(0.95, Double(uploadedBytes) / Double(max(1, fileSize))))
                 partNumber += 1
             }
 
-            // Complete Multipart Upload
             var completeXML = "<CompleteMultipartUpload>"
             for p in completedParts {
                 completeXML += "<Part><PartNumber>\(p.partNumber)</PartNumber><ETag>\(p.etag)</ETag></Part>"
@@ -1108,9 +1504,8 @@ actor LinkedStorageExporter {
                 throw ExportError.remoteRejected(compCode, msg)
             }
             onProgress?(1.0)
-            return objectURL.path
+            return canonicalKey
         } catch {
-            // Abort orphan multipart upload on error
             var abortComps = URLComponents(url: objectURL, resolvingAgainstBaseURL: false)
             abortComps?.queryItems = [URLQueryItem(name: "uploadId", value: uploadID)]
             if let abortURL = abortComps?.url {
@@ -1143,7 +1538,7 @@ actor LinkedStorageExporter {
 
     // MARK: - Probe Cleanup
 
-    private func cleanupProbe(relativePath: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async {
+    private func cleanupProbe(relativePath: String, writtenPath: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async {
         switch profile.kind {
         case .localDocuments:
             if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
@@ -1163,7 +1558,7 @@ actor LinkedStorageExporter {
                 }
             }
         case .webdav, .nextcloud:
-            if let endpoint = try? validatedRemoteURL(from: profile.endpointURL) {
+            if let endpoint = try? await resolvedWebDAVEndpoint(profile: profile, secret: secret) {
                 let target = buildWebDAVURL(endpoint: endpoint, basePath: profile.remoteBasePath, relativePath: relativePath)
                 var del = URLRequest(url: target)
                 del.httpMethod = "DELETE"
@@ -1171,10 +1566,10 @@ actor LinkedStorageExporter {
                 applyWebDAVAuth(to: &del, secret: secret)
                 _ = try? await MeineNetwork.ephemeralSession.data(for: del)
             }
-        case .alist:
+        case .alist, .megaAlist:
             if let endpoint = try? validatedRemoteURL(from: profile.endpointURL) {
                 let origin = alistOrigin(from: endpoint)
-                if let token = try? await resolveAlistToken(origin: origin, secret: secret),
+                if let token = try? await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret),
                    let rmURL = URL(string: "\(origin)/api/fs/remove") {
                     let dir = LinkedStoragePathBuilder.normalizeBasePath(profile.remoteBasePath)
                     var req = URLRequest(url: rmURL)
@@ -1194,14 +1589,20 @@ actor LinkedStorageExporter {
                let bucket = profile.bucket, !bucket.isEmpty,
                let ak = secret?.accessKeyID, !ak.isEmpty,
                let sk = secret?.secretAccessKey, !sk.isEmpty {
-                let objURL = buildS3ObjectURL(endpoint: endpoint, bucket: bucket, basePath: profile.remoteBasePath, relativePath: relativePath)
-                var del = URLRequest(url: objURL)
+                let built = AWSSigV4Signer.buildS3ObjectURL(
+                    endpoint: endpoint,
+                    bucket: bucket,
+                    basePath: profile.remoteBasePath,
+                    relativePath: relativePath,
+                    virtualHostedStyle: profile.s3VirtualHostedStyle
+                )
+                var del = URLRequest(url: built.url)
                 del.httpMethod = "DELETE"
                 del.timeoutInterval = 15
                 let emptyHash = AWSSigV4Signer.sha256Hex(of: Data())
                 for (k, v) in AWSSigV4Signer.signedHeaders(
                     method: "DELETE",
-                    url: objURL,
+                    url: built.url,
                     region: profile.region ?? "auto",
                     accessKey: ak,
                     secretKey: sk,
@@ -1211,6 +1612,8 @@ actor LinkedStorageExporter {
                 }
                 _ = try? await MeineNetwork.ephemeralSession.data(for: del)
             }
+        case .googleDrive, .oneDrive, .dropbox, .pikpak, .yandexDisk, .pcloud:
+            try? await CloudStorageRouter.shared.deleteRemotePath(writtenPath, profile: profile, secret: secret)
         }
     }
 }

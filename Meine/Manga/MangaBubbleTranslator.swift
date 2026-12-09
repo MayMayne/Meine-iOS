@@ -719,7 +719,9 @@ enum MangaBubbleClusterer {
                 if b.rect.maxY > 0.94 || b.rect.minY < 0.04 { return nil }
             }
             if isScreentoneNoise(trimmed, pxRect: px) { return nil }
-            let vertical = (px.height > px.width * 1.42) && (trimmed.count >= 2 || containsCJK(trimmed))
+            let hasCJK = containsCJK(trimmed)
+            let vertical = (px.height > px.width * 1.35 && (trimmed.count >= 2 || hasCJK))
+                || (hasCJK && trimmed.count <= 2 && px.height >= px.width * 0.92 && px.width < imgW * 0.08)
             return PxBlock(norm: b.rect, px: px, text: trimmed, isVertical: vertical, isFurigana: false)
         }
         guard !pxBlocks.isEmpty else { return [] }
@@ -2189,7 +2191,11 @@ enum MangaBubbleColorSampler {
             }
 
             let minAcceptW: CGFloat = (shape == .oval || shape == .cloud) ? 0.72 : 0.85
-            if expanded.width >= r.width * minAcceptW && expanded.width <= r.width * 2.8 && expanded.height >= r.height * 0.75 {
+            let maxExpandW: CGFloat = cluster.isVertical ? min(r.width * 4.5, 0.38) : (r.width * 2.8)
+            if let interior = cluster.interiorBounds, cluster.isVertical {
+                expanded = expanded.intersection(interior)
+            }
+            if expanded.width >= r.width * minAcceptW && expanded.width <= max(maxExpandW, r.width) && expanded.height >= r.height * 0.75 {
                 textRect = (shape == .oval || shape == .cloud || shape == .roundedRect) ? expanded : expanded.union(r)
                 maskRect = r
             }
@@ -3014,8 +3020,8 @@ actor MangaBubbleTranslationEngine {
     private var detectedSeriesScript: [String: MangaSourceLanguage] = [:]
     private var diskWriteCount: Int = 0
 
-    // Decoupled concurrency pools: ANE-friendly 2...3 concurrent OCR jobs + HTTP/2 concurrent AI waves
-    private let maxOCRJobs = max(2, min(3, ProcessInfo.processInfo.activeProcessorCount))
+    // Decoupled concurrency pools: ANE-friendly max 2 concurrent OCR jobs (prevents thermal/RAM spikes with 2-pass CJK rescue) + HTTP/2 concurrent AI waves
+    private let maxOCRJobs = 2
     private var activeOCRJobs = 0
     private var ocrWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -3024,15 +3030,21 @@ actor MangaBubbleTranslationEngine {
     private var aiWaiters: [CheckedContinuation<Void, Never>] = []
 
     private func recordSeriesScript(_ script: MangaSourceLanguage, for seriesTitle: String) {
-        guard !seriesTitle.isEmpty else { return }
+        guard !seriesTitle.isEmpty, script != .auto else { return }
         if let existing = detectedSeriesScript[seriesTitle] {
-            // Cover pages often have English titles — always allow genuine CJK dialogue on interior pages to upgrade `.en`!
+            // Cover pages & SFX often contain English or Kanji-only titles —
+            // always allow genuine CJK (`.ja`/`.ko`/`.zh`) to override `.en`, and allow `.ja`/`.ko` to override `.zh`!
             if existing == .en && script.isCJK {
+                detectedSeriesScript[seriesTitle] = script
+            } else if existing == .zh && (script == .ja || script == .ko) {
                 detectedSeriesScript[seriesTitle] = script
             }
             return
         }
-        detectedSeriesScript[seriesTitle] = script
+        // Never permanently lock `.en` from a single sparse page; only cache strong CJK/Cyrillic detections immediately.
+        if script != .en {
+            detectedSeriesScript[seriesTitle] = script
+        }
     }
 
     private static func computeMaxCharBudget(appearance: MangaBubbleAppearance, isVertical: Bool) -> Int {
@@ -3962,7 +3974,7 @@ actor MangaBubbleTranslationEngine {
             return finalProg
         }
 
-        // Phase 2: Bounded max-2 concurrent Dialogue-Only V2 OCR (autoreleasepool + SFX-free)
+        // Phase 2: Bounded max-2 concurrent Dialogue-Only V2 OCR routed through shared acquireOCRSlot()
         var pendingPages: [TurboPendingPage] = []
         pendingPages.reserveCapacity(ocrQueue.count)
         let effectiveOCRSlots = max(1, min(2, maxOCRJobs))
@@ -3971,7 +3983,10 @@ actor MangaBubbleTranslationEngine {
 
         await withTaskGroup(of: (Int, String, String, [TurboDetectedBubble], MangaSourceLanguage?)?.self) { group in
             func enqueueOCR(_ job: UncachedOCRInput) {
-                group.addTask {
+                group.addTask { [weak self] in
+                    guard let self, !Task.isCancelled else { return nil }
+                    await self.acquireOCRSlot()
+                    defer { Task { await self.releaseOCRSlot() } }
                     guard !Task.isCancelled else { return nil }
                     let rawDetected = await MangaDialogueDetectorV2.detectAndRecognize(
                         cgImage: job.cgImage,
@@ -4028,8 +4043,8 @@ actor MangaBubbleTranslationEngine {
 
             while let done = await group.next() {
                 if let res = done {
-                    if let script = res.4, detectedSeriesScript[seriesTitle] == nil {
-                        detectedSeriesScript[seriesTitle] = script
+                    if let script = res.4 {
+                        recordSeriesScript(script, for: seriesTitle)
                     }
                     if res.3.isEmpty {
                         storeMemory([], for: res.2)

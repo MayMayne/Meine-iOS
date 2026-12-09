@@ -503,7 +503,9 @@ enum TorrServerEngine {
     ) async -> (items: [CatalogItem], error: String?) {
         let baseURL = (configJSON["torrServerURL"]?.string ?? configJSON["serverURL"]?.string ?? configJSON["url"]?.string ?? globalFallback?.baseURL ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let creds = !sourceIDKey.isEmpty ? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey) : nil
+        let scopedKey = (!sourceIDKey.isEmpty && !upstreamID.isEmpty) ? "\(sourceIDKey)::\(upstreamID)" : ""
+        let creds = (!scopedKey.isEmpty ? CloudHTTPAuthRegistry.loadCredentials(forKey: scopedKey) : nil)
+            ?? (!sourceIDKey.isEmpty ? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey) : nil)
         let username = ((configJSON["username"]?.string?.isEmpty == false ? configJSON["username"]?.string : nil)
             ?? creds?.username
             ?? globalFallback?.username

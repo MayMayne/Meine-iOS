@@ -781,8 +781,10 @@ enum XtreamCodesEngine {
         }
         let server = rawServer.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-        // Read credentials from config OR secure Keychain store (after scrubInlineCredentials moved them!)
-        let creds = !sourceIDKey.isEmpty ? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey) : nil
+        // Read credentials from config OR secure Keychain store (supports multi-upstream Personal Sources via `sourceID::upstreamID`!)
+        let scopedKey = (!sourceIDKey.isEmpty && !upstreamID.isEmpty) ? "\(sourceIDKey)::\(upstreamID)" : ""
+        let creds = (!scopedKey.isEmpty ? CloudHTTPAuthRegistry.loadCredentials(forKey: scopedKey) : nil)
+            ?? (!sourceIDKey.isEmpty ? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey) : nil)
         let user = (config["username"]?.string?.isEmpty == false ? config["username"]?.string : creds?.username) ?? ""
         let pass = (config["password"]?.string?.isEmpty == false ? config["password"]?.string : creds?.password) ?? ""
         guard !user.isEmpty else {
