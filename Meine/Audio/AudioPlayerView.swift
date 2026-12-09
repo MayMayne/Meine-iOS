@@ -8898,7 +8898,7 @@ final class AudioPlaybackEngine {
                     self.playing = false
                     let msg = "Không phát được tệp âm thanh: \(error.localizedDescription)"
                     self.lastPlaybackErrorMessage = msg
-                    hud(msg)
+                    self.onHUDMessage?(msg)
                 }
             }
         } catch {

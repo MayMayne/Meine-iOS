@@ -1483,7 +1483,8 @@ struct ShortsFeedView: View {
         // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|` item
         if let detail = workingItem.detailURL, detail.hasPrefix("vax://detail|") {
             let tempWork = CatalogWorkGrouper.buildWork(from: [workingItem], sourceID: sourceID)
-            if let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, source: app.source(byID: sourceID)),
+            if let src = app.source(byID: sourceID),
+               let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
                !hydrated.episodes.isEmpty {
                 let normalizedEpisodes = hydrated.episodes.map { ep -> CatalogItem in
                     var copy = ep
@@ -1535,7 +1536,7 @@ struct ShortsFeedView: View {
                 )
             }
             let playable: URL
-            if HLSAdCleaner.isHLSURL(upstreamURL) && !CloudStreamResourceLoader.isLocalNetworkHost(upstreamURL) {
+            if HLSAdCleaner.isHLSURL(upstreamURL) && !CloudMediaTypeSniffer.isLocalNetworkHost(upstreamURL) {
                 playable = await LocalHLSProxyServer.shared.proxiedURL(for: upstreamURL)
             } else {
                 playable = upstreamURL
@@ -1576,7 +1577,7 @@ struct ShortsFeedView: View {
             expiresAt = Date().addingTimeInterval(20 * 60)
         }
         let playable: URL
-        if HLSAdCleaner.isHLSURL(candidate) && !CloudStreamResourceLoader.isLocalNetworkHost(candidate) {
+        if HLSAdCleaner.isHLSURL(candidate) && !CloudMediaTypeSniffer.isLocalNetworkHost(candidate) {
             playable = await LocalHLSProxyServer.shared.proxiedURL(for: candidate)
         } else {
             playable = candidate

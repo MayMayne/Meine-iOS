@@ -1,6 +1,7 @@
 import AuthenticationServices
 import CryptoKit
 import Foundation
+import Security
 import UIKit
 
 // MARK: - Unified Cloud Vault Models
@@ -478,7 +479,7 @@ actor CloudStorageRouter {
                 throw LinkedStorageExporter.ExportError.invalidEndpoint(fid)
             }
             let headers = ["Authorization": "Bearer \(token)"]
-            CloudHTTPAuthRegistry.shared.register(headers: headers, for: url)
+            CloudHTTPAuthRegistry.shared.register(urlPrefix: url.absoluteString, headers: headers, sourceID: "linked::\(profile.id)")
             return CloudStorageStreamTicket(url: url, headers: headers, suggestedFilename: suggestedName, expiresAt: Date().addingTimeInterval(45 * 60))
 
         case .oneDrive:
@@ -1585,7 +1586,7 @@ actor CloudStorageRouter {
         await LinkedStorageExporter.shared.applyWebDAVAuth(to: &req, secret: secret)
         let headers = req.allHTTPHeaderFields ?? [:]
         if !headers.isEmpty {
-            CloudHTTPAuthRegistry.shared.register(headers: headers, for: targetURL)
+            CloudHTTPAuthRegistry.shared.register(urlPrefix: targetURL.absoluteString, headers: headers, sourceID: "linked::\(profile.id)")
         }
         return CloudStorageStreamTicket(url: targetURL, headers: headers, suggestedFilename: suggestedName ?? targetURL.lastPathComponent, expiresAt: nil)
     }

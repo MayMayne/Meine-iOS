@@ -835,7 +835,7 @@ struct CloudVaultBrowserView: View {
         do {
             if playImmediately {
                 app.showHUD("PikPak đang tải torrent lên mây…")
-                let resolved = try await PikPakEngine.shared.resolveMagnetToStream(magnet: raw)
+                let resolved = try await PikPakEngine.shared.resolveMagnetToStream(magnetURI: raw)
                 let item = CatalogItem(
                     id: "pikpak-\(resolved.fileItem.id)",
                     title: resolved.fileItem.name,
@@ -849,7 +849,7 @@ struct CloudVaultBrowserView: View {
                 app.openTransientCloudItem(item, titlePrefix: "PikPak")
                 await reloadCurrentDirectory()
             } else {
-                let task = try await PikPakEngine.shared.addOfflineDownload(url: raw, parentID: isPikPakSelected ? currentPath : "")
+                let task = try await PikPakEngine.shared.addOfflineDownload(magnetOrURL: raw, parentID: isPikPakSelected ? currentPath : "")
                 magnetInput = ""
                 app.showHUD("Đã gửi vào PikPak: \(task.fileName.isEmpty ? task.name : task.fileName)")
                 await reloadCurrentDirectory()

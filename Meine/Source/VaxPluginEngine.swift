@@ -785,7 +785,7 @@ final class VaxJSRuntime: @unchecked Sendable {
 
         // Create VM + Context + DOMRegistry outside lock (script eval may perform top-level config HTTP GET!)
         let queue = DispatchQueue(label: "app.meine.vax.ctx.\(key.prefix(8))", qos: .userInitiated)
-        let vm = JSVirtualMachine()
+        guard let vm = JSVirtualMachine() else { return nil }
         let domRegistry = VaxDOMRegistry()
         guard let ctx = makePreparedContext(script: script, scriptKey: key, vm: vm, domRegistry: domRegistry) else {
             return nil
@@ -847,7 +847,7 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     /// Synchronous helper primarily for fast deterministic unit testing in `MeineTests`.
     nonisolated func evaluateSync(script: String, fn: String, args: [String] = []) -> String? {
-        let vm = JSVirtualMachine()
+        guard let vm = JSVirtualMachine() else { return nil }
         let domRegistry = VaxDOMRegistry()
         let key = String(StableHash.sha256Hex(of: script).prefix(24))
         guard let ctx = makePreparedContext(script: script, scriptKey: key, vm: vm, domRegistry: domRegistry) else { return nil }
@@ -2098,8 +2098,8 @@ enum VaxUpstreamEngine {
                 backdropURL: backdrop,
                 synopsis: row["description"]?.string ?? row["originName"]?.string,
                 year: row["year"]?.string ?? row["year"]?.int.map(String.init),
-                tags: upstreamID.isEmpty ? [] : ["up:\(upstreamID)"],
                 badge: epBadge.isEmpty ? badg : epBadge,
+                tags: upstreamID.isEmpty ? [] : ["up:\(upstreamID)"],
                 seriesID: "vax-\(key)-\(slugHash)",
                 seriesTitle: title,
                 detailURL: detailURL
@@ -2244,8 +2244,8 @@ enum VaxUpstreamEngine {
                         synopsis: synopsis,
                         author: author,
                         genres: genres,
-                        tags: work.tags,
                         badge: "Ch. \(n)",
+                        tags: work.tags,
                         seriesID: work.id,
                         seriesTitle: title,
                         episode: n,
@@ -2272,8 +2272,8 @@ enum VaxUpstreamEngine {
                         synopsis: synopsis,
                         author: author,
                         genres: genres,
-                        tags: work.tags,
                         badge: "Ch. \(episodes.count + 1)",
+                        tags: work.tags,
                         seriesID: work.id,
                         seriesTitle: title,
                         episode: episodes.count + 1,
@@ -2336,8 +2336,8 @@ enum VaxUpstreamEngine {
                         year: year,
                         director: director,
                         genres: genres,
-                        tags: work.tags,
                         badge: pickString("quality") ?? work.primaryItem.badge,
+                        tags: work.tags,
                         seriesID: work.id,
                         seriesTitle: title,
                         edition: serverName,

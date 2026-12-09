@@ -157,7 +157,7 @@ final class AppModel {
         case .music:
             activeAudioSourceID = sid
             activeAudioItem = item
-            activeAudioQueueEntries = [(sourceID: sid, item: item)]
+            activeAudioQueueEntries = [AudioQueueEntry(sourceID: sid, item: item)]
             activeAudioQueue = [item]
             activeAudioQueueIndex = 0
             presentMiniPlayer = true
@@ -3007,10 +3007,7 @@ final class AppModel {
         localBookmarks.append(bm)
         bookmarksDirty = true
         persistSoon()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = await self.rescanLocalBookmark(bm)
-        }
+        rescanLocalBookmarksAsync()
     }
 
     func deleteLocalBookmark(_ bookmarkID: String) {

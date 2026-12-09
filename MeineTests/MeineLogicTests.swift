@@ -8772,7 +8772,7 @@ final class MeineLogicTests: XCTestCase {
         // 2) Track C: Vertical Japanese/CJK (tategaki) speech bubbles MUST NOT be misclassified as SFX
         let verticalBox = CGRect(x: 0.72, y: 0.18, width: 0.055, height: 0.24)
         XCTAssertFalse(
-            MangaTranslatorV2.isProbableSFX(
+            MangaDialogueDetectorV2.isProbableSFX(
                 text: "お前なんか嫌いだ",
                 lineRects: [verticalBox],
                 containerRect: verticalBox,
@@ -8783,7 +8783,7 @@ final class MeineLogicTests: XCTestCase {
             "Vertical Japanese dialogue inside an enclosed speech bubble must NEVER be rejected as SFX"
         )
         XCTAssertFalse(
-            MangaTranslatorV2.isProbableSFX(
+            MangaDialogueDetectorV2.isProbableSFX(
                 text: "はい！",
                 lineRects: [CGRect(x: 0.2, y: 0.2, width: 0.05, height: 0.14)],
                 containerRect: CGRect(x: 0.2, y: 0.2, width: 0.05, height: 0.14),
@@ -8795,7 +8795,7 @@ final class MeineLogicTests: XCTestCase {
         )
         // Standalone wide stylized Katakana SFX outside a bubble should still be classified as SFX
         XCTAssertTrue(
-            MangaTranslatorV2.isProbableSFX(
+            MangaDialogueDetectorV2.isProbableSFX(
                 text: "ドゴォォ",
                 lineRects: [CGRect(x: 0.1, y: 0.1, width: 0.45, height: 0.15)],
                 containerRect: CGRect(x: 0.1, y: 0.1, width: 0.45, height: 0.15),
@@ -8808,10 +8808,10 @@ final class MeineLogicTests: XCTestCase {
         // 3) Track D: Binary-safe BitTorrent Bencode parser (raw byte slice SHA-1 + binary pieces + v2-only reject)
         var rawPieces = Data()
         for i in 0..<20 { rawPieces.append(UInt8(0x80 + i)) } // non-UTF8 bytes!
-        var infoDict = Data("d6:lengthi1048576e4:name12:Sample Ep.mkv12:piece lengthi262144e6:pieces20:".utf8)
+        var infoDict = Data("d6:lengthi1048576e4:name13:Sample Ep.mkv12:piece lengthi262144e6:pieces20:".utf8)
         infoDict.append(rawPieces)
         infoDict.append(Data("e".utf8))
-        var torrentData = Data("d8:announce27:http://tracker.test/announce4:info".utf8)
+        var torrentData = Data("d8:announce28:http://tracker.test/announce4:info".utf8)
         torrentData.append(infoDict)
         torrentData.append(Data("e".utf8))
 
@@ -8914,7 +8914,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(vpURL))
         XCTAssertFalse(CloudMediaTypeSniffer.isCloudHost(vpURL))
         XCTAssertFalse(CloudMediaTypeSniffer.isPublicGoogleDriveStream(vpURL))
-        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: vpURL))
+        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: vpURL, isLive: false, isHLS: false))
         XCTAssertFalse(LocalMediaHeaderProxy.needsRelay(for: vpURL, headers: [:]))
         XCTAssertNil(DrivePublicResolver.extractFileID(from: vpURL))
         XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(vpURL))

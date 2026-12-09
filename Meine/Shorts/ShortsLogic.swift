@@ -101,7 +101,7 @@ final class ShortsPlayerPool {
 
         let headerTarget = upstreamURL ?? url
         let isHLS = HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
-        let isLocalNet = CloudStreamResourceLoader.isLocalNetworkHost(url)
+        let isLocalNet = CloudMediaTypeSniffer.isLocalNetworkHost(url)
         let isVaxScheme = url.scheme?.lowercased() == "vax"
 
         // Only engage the 2MB disk proxy for non-HLS remote MP4s when BOTH prefix AND valid total contentLength exist!
@@ -234,7 +234,7 @@ enum ShortsPreloader {
     static func preload(url: URL, key: String) async {
         guard !url.isFileURL,
               !HLSAdCleaner.isHLSURL(url),
-              !CloudStreamResourceLoader.isLocalNetworkHost(url),
+              !CloudMediaTypeSniffer.isLocalNetworkHost(url),
               !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
               url.scheme?.lowercased() != "vax" else { return }
         let dest = cacheFileURL(for: key)

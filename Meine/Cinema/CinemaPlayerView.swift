@@ -4729,7 +4729,8 @@ struct CinemaPlayerView: View {
             } else if let detail = target.detailURL, detail.hasPrefix("vax://detail|") {
                 // Defensive hydration if an unhydrated Vax work card reached CinemaPlayerView directly.
                 let tempWork = CatalogWorkGrouper.buildWork(from: [target], sourceID: sourceID)
-                if let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, source: app.source(byID: sourceID)),
+                if let src = app.source(byID: sourceID),
+                   let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
                    let firstEp = hydrated.episodes.first {
                     app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
                     if let directRaw = firstEp.streamURL, let directURL = MediaLocator.url(for: directRaw) {

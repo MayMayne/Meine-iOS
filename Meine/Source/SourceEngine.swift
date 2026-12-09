@@ -6144,7 +6144,11 @@ enum CloudDriveResolver {
             do {
                 let resolved = try await PikPakEngine.shared.resolvePlayableStream(fileID: fileID, forceRefresh: forceRefresh)
                 if !resolved.headers.isEmpty {
-                    CloudHTTPAuthRegistry.shared.register(headers: resolved.headers, for: resolved.url)
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: resolved.url.absoluteString,
+                        headers: resolved.headers,
+                        sourceID: sourceIDKey ?? "pikpak"
+                    )
                 }
                 await DeferredCloudURLCache.shared.set(resolved.url, for: cacheKey, ttl: 2400)
                 return (resolved.url, nil)
@@ -6169,7 +6173,11 @@ enum CloudDriveResolver {
                     secret: secret
                 )
                 if !ticket.headers.isEmpty {
-                    CloudHTTPAuthRegistry.shared.register(headers: ticket.headers, for: ticket.url)
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: ticket.url.absoluteString,
+                        headers: ticket.headers,
+                        sourceID: sourceIDKey ?? "linked::\(profile.id)"
+                    )
                 }
                 let ttl = ticket.expiresAt.map { max(60, min(3600, $0.timeIntervalSinceNow - 60)) } ?? 1200
                 await DeferredCloudURLCache.shared.set(ticket.url, for: cacheKey, ttl: ttl)

@@ -383,7 +383,7 @@ final class OfflineDownloadManager {
         Self.formatBytes(totalBytes)
     }
 
-    static func formatBytes(_ bytes: Int64) -> String {
+    nonisolated static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
@@ -423,7 +423,7 @@ final class OfflineDownloadManager {
     }
 
     /// Returns a deferred `meine-cloud://linked?...` URL when an item was synced in `.linkedOnly` mode (local file reclaimed).
-    func linkedPlaybackDeferredURL(sourceID: SourceID, itemID: String) -> String? {
+    func linkedPlaybackDeferredURL(sourceID: SourceID, itemID: String) -> URL? {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         guard let rec = recordByKey[key],
               rec.localMediaFile.isEmpty,
@@ -432,7 +432,7 @@ final class OfflineDownloadManager {
               let remotePath = rec.linkedRemotePath, !remotePath.isEmpty else {
             return nil
         }
-        return CloudStorageRouter.deferredLinkedURL(profileID: profileID, remotePath: remotePath, name: rec.title)
+        return URL(string: CloudStorageRouter.deferredLinkedURL(profileID: profileID, remotePath: remotePath, name: rec.title))
     }
 
     func localSubtitleURL(sourceID: SourceID, itemID: String) -> URL? {

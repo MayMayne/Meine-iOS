@@ -498,10 +498,10 @@ actor PikPakEngine {
         if isCaptchaChallenge && attempt < 2 {
             PikPakAuthSession.shared.clearCaptchaToken()
             // Step 2A: Try silent offscreen refresh in the already-signed-in persistent WKWebsiteDataStore
-            let silentOK = await MainActor.run { () async -> Bool in
+            let silentOK = await Task { @MainActor in
                 let refresher = PikPakOffscreenTokenRefresher()
                 return await refresher.refreshTokensSilently(timeoutSeconds: 5.5)
-            }
+            }.value
             if silentOK {
                 return try await authorizedJSONRequest(fullURL: fullURL, method: method, jsonBody: jsonBody, attempt: attempt + 1)
             }
