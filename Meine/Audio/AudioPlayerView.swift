@@ -2722,7 +2722,7 @@ struct AudioPlayerView: View {
                     HapticTap.selection()
                     if app.preferredMusicQuality != q {
                         app.preferredMusicQuality = q
-                        let resumePos = max(0, pollClock.seconds)
+                        let resumePos = max(0, engine.seconds)
                         if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
                             app.showHUD("Đang chuyển chất lượng \(q.badge)…")
                             playCurrent(seek: resumePos)
@@ -2846,7 +2846,7 @@ struct AudioPlayerView: View {
                         HapticTap.selection()
                         if app.preferredMusicQuality != q {
                             app.preferredMusicQuality = q
-                            let resumePos = max(0, pollClock.seconds)
+                            let resumePos = max(0, engine.seconds)
                             app.showHUD("Đang chuyển chất lượng \(q.badge)…")
                             playCurrent(seek: resumePos)
                         }
