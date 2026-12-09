@@ -16470,7 +16470,7 @@ enum MangaChapterPageResolver {
             var cur: HTMLNode? = img.parent
             var hops = 0
             while let node = cur, hops < 10 {
-                if excludedTags.contains(node.tag.lowercased()) {
+                if excludedTags.contains(node.tagName.lowercased()) {
                     return true
                 }
                 let idLow = node.attr("id").lowercased()

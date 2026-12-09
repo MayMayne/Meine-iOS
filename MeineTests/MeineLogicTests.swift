@@ -8396,6 +8396,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(directSongWork.shouldOpenDetailView, "Single direct-stream song must still launch AudioPlayerView directly")
     }
 
+    @MainActor
     func testV523DriveCloudAuthQuotaMangaAndVaxPlugins() async throws {
         // 1) OneDrive Badger auth header must NEVER leak onto download.aspx / tempauth= signed URLs
         let odHost = "my.microsoftpersonalcontent.com"
