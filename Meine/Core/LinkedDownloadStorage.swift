@@ -717,10 +717,23 @@ enum AWSSigV4Signer {
                 pairs.append((item.name, item.value ?? ""))
             }
         }
-        let encodedPairs = pairs
-            .map { (awsEncodeComponent($0.0), awsEncodeComponent($0.1)) }
-            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
-        let canonicalQuery = encodedPairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
+        var encodedPairs: [(String, String)] = []
+        encodedPairs.reserveCapacity(pairs.count)
+        for pair in pairs {
+            encodedPairs.append((awsEncodeComponent(pair.0), awsEncodeComponent(pair.1)))
+        }
+        encodedPairs.sort { lhs, rhs in
+            if lhs.0 == rhs.0 {
+                return lhs.1 < rhs.1
+            }
+            return lhs.0 < rhs.0
+        }
+        var queryParts: [String] = []
+        queryParts.reserveCapacity(encodedPairs.count)
+        for pair in encodedPairs {
+            queryParts.append("\(pair.0)=\(pair.1)")
+        }
+        let canonicalQuery = queryParts.joined(separator: "&")
 
         let canonicalURI = awsEncodePath(url.path.isEmpty ? "/" : url.path)
         let canonicalHeaders = "host:\(hostHeader)\n"
