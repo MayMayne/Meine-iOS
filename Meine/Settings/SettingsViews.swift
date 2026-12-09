@@ -460,7 +460,11 @@ private struct EditableUpstreamDraft: Identifiable {
 
         let listOrBase = cfg["listURL"]?.string ?? cfg["baseURL"]?.string
         let urlOrServer = cfg["scriptURL"]?.string ?? cfg["torrServerURL"]?.string ?? cfg["url"]?.string ?? cfg["serverURL"]?.string
-        self.primaryURL = listOrBase ?? urlOrServer ?? ""
+        if upstream.kind == .hentaiPark || upstream.kind == .vaxJS || upstream.kind == .meineMusic {
+            self.primaryURL = cfg["scriptURL"]?.string ?? listOrBase ?? urlOrServer ?? ""
+        } else {
+            self.primaryURL = listOrBase ?? urlOrServer ?? ""
+        }
         self.searchURL = cfg["searchURL"]?.string ?? ""
         self.detailURL = cfg["detailURL"]?.string ?? ""
         self.itemsPath = cfg["itemsPath"]?.string ?? ""
@@ -564,7 +568,7 @@ private struct EditableUpstreamDraft: Identifiable {
             setOrRemove(&dict, key: "sourceURL", value: sourceURL)
             setOrRemove(&dict, key: "pluginType", value: pluginType)
 
-        case .hentaiPark, .vaxJS:
+        case .hentaiPark, .vaxJS, .meineMusic:
             if !pURL.isEmpty { dict["scriptURL"] = .string(pURL) }
             setOrRemove(&dict, key: "homepage", value: sourceURL)
 
@@ -1438,7 +1442,7 @@ struct SourceDetailManagementView: View {
                 }
                 .font(.caption)
 
-            case .hentaiPark, .vaxJS:
+            case .hentaiPark, .vaxJS, .meineMusic:
                 monoField("URL script plugin (.js)", text: binding.primaryURL)
                 monoField("Trang web gốc (homepage)", text: binding.sourceURL)
 

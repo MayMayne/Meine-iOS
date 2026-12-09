@@ -1,0 +1,3962 @@
+import Foundation
+import JavaScriptCore
+import CryptoKit
+import CommonCrypto
+#if canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - Meine Music & Lyrics Plugin Models (v5.27)
+
+enum MeineMusicEngineKind: String, Codable, Hashable, Sendable, CaseIterable {
+    case native
+    case musicfree
+    case lx
+}
+
+enum MeineMusicRole: String, Codable, Hashable, Sendable, CaseIterable {
+    case audio
+    case hybrid
+    case resolver
+    case lyrics
+
+    var displayLabel: String {
+        switch self {
+        case .audio: return "Nhạc"
+        case .hybrid: return "Nhạc + Lời"
+        case .resolver: return "Giải mã LX"
+        case .lyrics: return "Lời bài hát"
+        }
+    }
+
+    var canBrowseOrSearchAudio: Bool {
+        self == .audio || self == .hybrid
+    }
+}
+
+enum MeineMusicTab: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case recommended
+    case international
+    case lossless
+    case radio
+    case lyrics
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .recommended: return "Đề xuất"
+        case .international: return "Quốc tế"
+        case .lossless: return "Lossless · CN"
+        case .radio: return "Radio · DJ"
+        case .lyrics: return "Lời bài hát"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .recommended: return "sparkles"
+        case .international: return "globe"
+        case .lossless: return "waveform.circle.fill"
+        case .radio: return "radio.fill"
+        case .lyrics: return "quote.bubble.fill"
+        }
+    }
+}
+
+enum MeineMusicQuality: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case standard128 = "standard"
+    case high320 = "high"
+    case losslessFLAC = "super"
+    case hiRes = "hires"
+
+    var id: String { rawValue }
+
+    var badge: String {
+        switch self {
+        case .standard128: return "128k"
+        case .high320: return "320k"
+        case .losslessFLAC: return "FLAC"
+        case .hiRes: return "Hi-Res"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .standard128: return "Tiêu chuẩn (128k)"
+        case .high320: return "Chất lượng cao (320k)"
+        case .losslessFLAC: return "Lossless (FLAC)"
+        case .hiRes: return "Hi-Res (24-bit)"
+        }
+    }
+
+    /// MusicFree `getMediaSource(musicItem, quality)` fallback order.
+    var musicFreeFallbackChain: [String] {
+        switch self {
+        case .hiRes: return ["super", "high", "standard", "low"]
+        case .losslessFLAC: return ["super", "high", "standard", "low"]
+        case .high320: return ["high", "standard", "super", "low"]
+        case .standard128: return ["standard", "low", "high"]
+        }
+    }
+
+    /// LX Music `musicUrl` quality fallback order.
+    var lxFallbackChain: [String] {
+        switch self {
+        case .hiRes: return ["flac24bit", "flac", "320k", "128k"]
+        case .losslessFLAC: return ["flac", "320k", "128k"]
+        case .high320: return ["320k", "128k", "flac"]
+        case .standard128: return ["128k", "320k"]
+        }
+    }
+
+    static func fromBadgeOrLX(_ raw: String?) -> MeineMusicQuality {
+        let low = (raw ?? "").lowercased()
+        if low.contains("24bit") || low.contains("hires") || low.contains("hi-res") { return .hiRes }
+        if low.contains("flac") || low.contains("super") || low.contains("lossless") || low.contains("sq") { return .losslessFLAC }
+        if low.contains("320") || low.contains("high") || low.contains("hq") { return .high320 }
+        return .standard128
+    }
+}
+
+struct MeineMusicPluginEntry: Identifiable, Hashable, Sendable {
+    var id: String { "\(engine.rawValue).\(key)" }
+    var key: String
+    var name: String
+    var engine: MeineMusicEngineKind
+    var role: MeineMusicRole
+    var tab: MeineMusicTab
+    var recommended: Bool
+    var origin: String
+    var version: String
+    var file: String?
+    var directScriptURL: String?
+    var platforms: [String]
+    var badges: [String]
+    var description: String
+
+    func resolvedScriptURL(repoRawBase: String) -> String? {
+        if let direct = directScriptURL, !direct.isEmpty { return direct }
+        guard let file, !file.isEmpty else { return nil }
+        if file.hasPrefix("http://") || file.hasPrefix("https://") { return file }
+        let base = repoRawBase.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !base.isEmpty else { return nil }
+        return "\(base)/\(file)"
+    }
+
+    func makeUpstream(repoRawBase: String) -> UpstreamDescriptor {
+        var cfg: [String: JSONValue] = [
+            "key": .string(key),
+            "name": .string(name),
+            "engine": .string(engine.rawValue),
+            "role": .string(role.rawValue),
+            "tab": .string(tab.rawValue),
+            "origin": .string(origin),
+            "version": .string(version),
+            "defaultKind": .string(MediaKind.music.rawValue),
+            "repoRawBase": .string(repoRawBase)
+        ]
+        if let file, !file.isEmpty {
+            cfg["file"] = .string(file)
+        }
+        if let sURL = resolvedScriptURL(repoRawBase: repoRawBase) {
+            cfg["scriptURL"] = .string(sURL)
+        }
+        if !platforms.isEmpty {
+            cfg["platforms"] = .array(platforms.map { .string($0) })
+        }
+        if !badges.isEmpty {
+            cfg["badges"] = .array(badges.map { .string($0) })
+        }
+        if !description.isEmpty {
+            cfg["description"] = .string(description)
+        }
+        return UpstreamDescriptor(
+            id: "meine.music.\(key)",
+            kind: .meineMusic,
+            config: .object(cfg),
+            name: name,
+            category: role.displayLabel,
+            isNSFW: false,
+            enabled: true
+        )
+    }
+}
+
+struct MeineMusicRepoIndex: Identifiable, Hashable, Sendable {
+    var id: String { repoURL }
+    var schema: String
+    var name: String
+    var description: String
+    var repoURL: String
+    var rawBaseURL: String
+    var plugins: [MeineMusicPluginEntry]
+
+    static let defaultRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music.json"
+    static let defaultRawBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music"
+
+    var recommendedPlugins: [MeineMusicPluginEntry] {
+        plugins.filter(\.recommended)
+    }
+
+    func plugins(for tab: MeineMusicTab) -> [MeineMusicPluginEntry] {
+        switch tab {
+        case .recommended:
+            return recommendedPlugins
+        default:
+            return plugins.filter { $0.tab == tab }
+        }
+    }
+}
+
+struct MeineResolvedAudioStream: Sendable {
+    var streamURL: String
+    var headers: [String: String]
+    var actualQuality: MeineMusicQuality
+    var mimeHint: String?
+    var lyrics: String?
+    var isPreview: Bool = false
+    var providerName: String? = nil
+}
+
+struct MeineResolvedLyricCandidate: Identifiable, Hashable, Sendable {
+    var id: String
+    var provider: String
+    var label: String
+    var formatRaw: String
+    var text: String
+    var isWordSynced: Bool
+    var hasTranslation: Bool
+    var priority: Int
+}
+
+// MARK: - Meine Music Repo Parser (Meine Repo, MusicFree plugins.json, NuclearPlayer, Raw .js)
+
+enum MeineMusicRepoParser {
+    static let defaultRepoURL = MeineMusicRepoIndex.defaultRepoURL
+
+    static func isMusicRepoURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("meine-music://") || lower == "meine://music" || lower.hasPrefix("meine://music/") {
+            return true
+        }
+        if lower.contains("/sources/meine/music.json") || lower.hasSuffix("/music.json") {
+            return true
+        }
+        if lower.contains("musicfree") || lower.contains("lx-music") || lower.contains("nuclearplayer")
+            || lower.contains("hebijunge") || lower.contains("zongzimusic") || lower.contains("musicfreepluginshub") {
+            return true
+        }
+        if lower.hasSuffix(".js") && (lower.contains("music") || lower.contains("lyric") || lower.contains("lrc") || lower.contains("lx")) {
+            return true
+        }
+        return false
+    }
+
+    static func normalizedIndexURL(from raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("meine-music://") || lower == "meine://music" || lower.hasPrefix("meine://music/") {
+            return defaultRepoURL
+        }
+        // Rewrite GitHub blob URLs to raw.githubusercontent.com
+        if trimmed.contains("github.com/") && trimmed.contains("/blob/") {
+            trimmed = trimmed
+                .replacingOccurrences(of: "https://github.com/", with: "https://raw.githubusercontent.com/")
+                .replacingOccurrences(of: "http://github.com/", with: "https://raw.githubusercontent.com/")
+                .replacingOccurrences(of: "/blob/", with: "/")
+        }
+        if trimmed.contains("gitee.com/") && trimmed.contains("/blob/") {
+            trimmed = trimmed.replacingOccurrences(of: "/blob/", with: "/raw/")
+        }
+        return trimmed
+    }
+
+    static func parseRepoIndex(data: Data, repoURL: String) -> MeineMusicRepoIndex? {
+        let textTrimmed = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !textTrimmed.isEmpty else { return nil }
+
+        // Format D: Direct raw `.js` file (MusicFree or LX Music source)
+        if !textTrimmed.hasPrefix("{") && !textTrimmed.hasPrefix("[") {
+            return parseRawJSPlugin(script: textTrimmed, scriptURL: repoURL)
+        }
+
+        guard let root = JSONValue.decodeFast(from: data), let obj = root.object else { return nil }
+        let schema = (obj["schema"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Format A: Native Meine Music Repo (`meine.music.repo.v1`)
+        if schema.lowercased().hasPrefix("meine.music"), let pluginsArr = obj["plugins"]?.array {
+            let rawBase = (obj["rawBaseURL"]?.string ?? MeineMusicRepoIndex.defaultRawBaseURL)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            var entries: [MeineMusicPluginEntry] = []
+            entries.reserveCapacity(pluginsArr.count)
+            for row in pluginsArr {
+                guard let key = row["key"]?.string, !key.isEmpty,
+                      let name = row["name"]?.string, !name.isEmpty else { continue }
+                let engine = MeineMusicEngineKind(rawValue: (row["engine"]?.string ?? "musicfree").lowercased()) ?? .musicfree
+                let role = MeineMusicRole(rawValue: (row["role"]?.string ?? "audio").lowercased()) ?? .audio
+                let tab = MeineMusicTab(rawValue: (row["tab"]?.string ?? "international").lowercased()) ?? .international
+                let platforms = row["platforms"]?.array?.compactMap(\.string) ?? []
+                let badges = row["badges"]?.array?.compactMap(\.string) ?? []
+                entries.append(MeineMusicPluginEntry(
+                    key: key,
+                    name: name,
+                    engine: engine,
+                    role: role,
+                    tab: tab,
+                    recommended: row["recommended"]?.bool ?? false,
+                    origin: row["origin"]?.string ?? "Meine Nhạc",
+                    version: row["version"]?.string ?? "1.0",
+                    file: row["file"]?.string,
+                    directScriptURL: row["url"]?.string ?? row["scriptURL"]?.string,
+                    platforms: platforms,
+                    badges: badges,
+                    description: row["description"]?.string ?? ""
+                ))
+            }
+            guard !entries.isEmpty else { return nil }
+            return MeineMusicRepoIndex(
+                schema: schema,
+                name: obj["name"]?.string ?? "Meine Nhạc",
+                description: obj["description"]?.string ?? "Kho nguồn Nhạc & Lời bài hát tổng hợp",
+                repoURL: repoURL,
+                rawBaseURL: rawBase,
+                plugins: entries
+            )
+        }
+
+        // Format B / C: Third-party MusicFree `plugins.json` or NuclearPlayer `plugins.json`
+        if let pluginsArr = obj["plugins"]?.array, !pluginsArr.isEmpty {
+            let isNuclear = repoURL.lowercased().contains("nuclearplayer")
+                || pluginsArr.contains(where: { $0["downloadUrl"]?.string != nil && $0["type"]?.string != nil })
+            if isNuclear {
+                return buildNuclearNativeIndex(repoURL: repoURL)
+            }
+            var entries: [MeineMusicPluginEntry] = []
+            var seenURLs: Set<String> = []
+            for row in pluginsArr {
+                guard let rawPluginURL = row["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawPluginURL.isEmpty,
+                      seenURLs.insert(rawPluginURL).inserted else { continue }
+                let name = (row["name"]?.string ?? URL(string: rawPluginURL)?.deletingPathExtension().lastPathComponent ?? "MusicFree Plugin")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = sanitizeKey(name) + "_" + String(StableHash.sha256Hex(of: rawPluginURL).prefix(6))
+                let lowName = name.lowercased()
+                let isLyricsOnly = lowName.contains("lyric") || lowName.contains("lrc") || lowName.contains("歌词")
+                    || lowName.contains("词") || lowName.contains("lrclib")
+                let isRadio = lowName.contains("radio") || lowName.contains("dj") || lowName.contains("podcast")
+                    || lowName.contains("fm") || lowName.contains("电台") || lowName.contains("播客") || lowName.contains("猫耳")
+                let role: MeineMusicRole = isLyricsOnly ? .lyrics : .audio
+                let tab: MeineMusicTab = isLyricsOnly ? .lyrics : (isRadio ? .radio : .lossless)
+                entries.append(MeineMusicPluginEntry(
+                    key: key,
+                    name: name,
+                    engine: .musicfree,
+                    role: role,
+                    tab: tab,
+                    recommended: false,
+                    origin: URL(string: repoURL)?.host ?? "MusicFree",
+                    version: row["version"]?.string ?? "1.0",
+                    file: nil,
+                    directScriptURL: normalizedIndexURL(from: rawPluginURL),
+                    platforms: [],
+                    badges: isLyricsOnly ? ["Lời bài hát", "MusicFree"] : ["MusicFree"],
+                    description: row["desc"]?.string ?? row["description"]?.string ?? "Plugin MusicFree nhập trực tiếp"
+                ))
+            }
+            guard !entries.isEmpty else { return nil }
+            return MeineMusicRepoIndex(
+                schema: "musicfree.plugins.v1",
+                name: obj["name"]?.string ?? "MusicFree Plugins",
+                description: obj["desc"]?.string ?? "Danh sách plugin MusicFree bên thứ ba",
+                repoURL: repoURL,
+                rawBaseURL: "",
+                plugins: entries
+            )
+        }
+
+        return nil
+    }
+
+    private static func parseRawJSPlugin(script: String, scriptURL: String) -> MeineMusicRepoIndex? {
+        let lower = script.lowercased()
+        let isLX = script.contains("globalThis.lx") || (script.contains("@name") && script.contains("EVENT_NAMES"))
+        let isMusicFree = script.contains("module.exports") && (script.contains("getMediaSource") || script.contains("getLyric") || script.contains("search"))
+        guard isLX || isMusicFree else { return nil }
+
+        let filename = URL(string: scriptURL)?.deletingPathExtension().lastPathComponent ?? "custom_music"
+        var pluginName = filename
+        if let nameMatch = firstCapture(in: script, pattern: #"@name\s+([^\r\n]+)"#)
+            ?? firstCapture(in: script, pattern: #"platform\s*:\s*['"]([^'"]+)['"]"#) {
+            pluginName = nameMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let version = firstCapture(in: script, pattern: #"@version\s+([^\r\n]+)"#)
+            ?? firstCapture(in: script, pattern: #"version\s*:\s*['"]([^'"]+)['"]"#)
+            ?? "1.0"
+        let desc = firstCapture(in: script, pattern: #"@description\s+([^\r\n]+)"#)
+            ?? (isLX ? "Nguồn giải mã âm thanh LX Music" : "Plugin nguồn nhạc MusicFree")
+
+        let key = sanitizeKey(pluginName) + "_" + String(StableHash.sha256Hex(of: scriptURL).prefix(6))
+        let role: MeineMusicRole
+        let tab: MeineMusicTab
+        if isLX {
+            role = .resolver
+            tab = .lossless
+        } else {
+            let hasAudio = script.contains("getMediaSource")
+            let hasLyric = script.contains("getLyric") || lower.contains("lyric")
+            if hasAudio && hasLyric {
+                role = .hybrid
+                tab = .lossless
+            } else if hasLyric && !hasAudio {
+                role = .lyrics
+                tab = .lyrics
+            } else {
+                role = .audio
+                tab = .lossless
+            }
+        }
+        let entry = MeineMusicPluginEntry(
+            key: key,
+            name: pluginName,
+            engine: isLX ? .lx : .musicfree,
+            role: role,
+            tab: tab,
+            recommended: true,
+            origin: URL(string: scriptURL)?.host ?? (isLX ? "LX Music" : "MusicFree"),
+            version: version,
+            file: nil,
+            directScriptURL: scriptURL,
+            platforms: isLX ? ["wy", "tx", "kw", "mg"] : [],
+            badges: [isLX ? "LX Resolver" : "MusicFree", role.displayLabel],
+            description: desc
+        )
+        return MeineMusicRepoIndex(
+            schema: isLX ? "lx.plugin.v1" : "musicfree.single.v1",
+            name: pluginName,
+            description: desc,
+            repoURL: scriptURL,
+            rawBaseURL: "",
+            plugins: [entry]
+        )
+    }
+
+    private static func buildNuclearNativeIndex(repoURL: String) -> MeineMusicRepoIndex {
+        let plugins: [MeineMusicPluginEntry] = [
+            MeineMusicPluginEntry(key: "soundcloud", name: "SoundCloud", engine: .native, role: .audio, tab: .international, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["HLS", "Quốc tế"], description: "Tìm kiếm & phát nhạc SoundCloud"),
+            MeineMusicPluginEntry(key: "deezer", name: "Deezer Charts", engine: .native, role: .audio, tab: .international, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["Charts", "Cross-Match"], description: "Bảng xếp hạng Deezer toàn cầu + phát full track"),
+            MeineMusicPluginEntry(key: "netease-native", name: "NetEase Cloud Music (Nhạc + YRC)", engine: .native, role: .hybrid, tab: .lossless, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: ["wy"], badges: ["320k", "YRC"], description: "Nhạc NetEase + lời bài hát YRC song ngữ"),
+            MeineMusicPluginEntry(key: "lrcred-ttml", name: "lrc.red · Word-Synced TTML", engine: .native, role: .lyrics, tab: .lyrics, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["TTML Từng chữ"], description: "Kho lời bài hát TTML từng chữ từ NuclearPlayer"),
+            MeineMusicPluginEntry(key: "kugou-krc", name: "KuGou · KRC Word-Synced", engine: .native, role: .lyrics, tab: .lyrics, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["KRC Từng chữ"], description: "Lời bài hát KRC từng chữ từ KuGou"),
+            MeineMusicPluginEntry(key: "lrclib", name: "LRCLIB · Synced LRC", engine: .native, role: .lyrics, tab: .lyrics, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["LRC Đồng bộ"], description: "Cơ sở dữ liệu lời bài hát LRC mở")
+        ]
+        return MeineMusicRepoIndex(
+            schema: "meine.music.nuclear.v1",
+            name: "NuclearPlayer Plugins",
+            description: "Các plugin Nhạc & Lời bài hát từ NuclearPlayer được tích hợp gốc trên Meine",
+            repoURL: repoURL,
+            rawBaseURL: MeineMusicRepoIndex.defaultRawBaseURL,
+            plugins: plugins
+        )
+    }
+
+    static func fetchRepoIndex(from rawURL: String) async throws -> MeineMusicRepoIndex {
+        let resolved = normalizedIndexURL(from: rawURL)
+        guard let url = URL(string: resolved) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 18
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json, text/javascript, text/plain, */*", forHTTPHeaderField: "Accept")
+        let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code),
+              let parsed = parseRepoIndex(data: data, repoURL: resolved) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return parsed
+    }
+
+    static func sanitizeKey(_ raw: String) -> String {
+        let lowered = raw.lowercased()
+        let mapped = lowered.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" }
+        let collapsed = String(mapped).replacingOccurrences(of: "_+", with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return collapsed.isEmpty ? "plugin" : String(collapsed.prefix(36))
+    }
+
+    private static func firstCapture(in text: String, pattern: String) -> String? {
+        guard let rx = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        let ns = text as NSString
+        guard let m = rx.firstMatch(in: text, range: NSRange(location: 0, length: min(ns.length, 4096))),
+              m.numberOfRanges >= 2, m.range(at: 1).location != NSNotFound else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+}
+
+// MARK: - Ephemeral Redirect-Blocking & Cookie-Isolated HTTP Bridge
+
+private final class MusicNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = MusicNoRedirectDelegate()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+private final class MusicHTTPResponseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _data: Data?
+    private var _response: HTTPURLResponse?
+    private var _error: String?
+    private var _completed = false
+
+    func finish(data: Data?, response: HTTPURLResponse?, error: String?) {
+        lock.lock()
+        _data = data
+        _response = response
+        _error = error
+        _completed = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (data: Data?, response: HTTPURLResponse?, error: String?, completed: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_data, _response, _error, _completed)
+    }
+}
+
+private enum MusicPluginHTTPBridge {
+    static let defaultSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 16
+        return URLSession(configuration: cfg)
+    }()
+
+    static let noRedirectSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 16
+        return URLSession(configuration: cfg, delegate: MusicNoRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
+    /// Synchronous HTTP request executed strictly on background plugin serial queues (NEVER on Swift cooperative pool or MainActor).
+    static func performSync(
+        urlString: String,
+        method: String,
+        headers: [String: String],
+        bodyData: Data?,
+        timeout: TimeInterval,
+        followRedirects: Bool,
+        asArrayBuffer: Bool
+    ) -> [String: Any] {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return ["status": 0, "error": "Invalid URL", "headers": [:], "text": "", "base64": ""]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = method.uppercased()
+        req.timeoutInterval = min(max(timeout, 2.0), 14.0)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        var hasUA = false
+        for (k, v) in headers {
+            if k.lowercased() == "user-agent" { hasUA = true }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if !hasUA {
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        }
+        if let bodyData, !bodyData.isEmpty, req.httpMethod != "GET", req.httpMethod != "HEAD" {
+            req.httpBody = bodyData
+        }
+
+        let session = followRedirects ? defaultSession : noRedirectSession
+        let box = MusicHTTPResponseBox()
+        let sem = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: req) { data, resp, err in
+            box.finish(data: data, response: resp as? HTTPURLResponse, error: err?.localizedDescription)
+            sem.signal()
+        }
+        task.resume()
+        let waitResult = sem.wait(timeout: .now() + req.timeoutInterval + 0.6)
+        if waitResult == .timedOut {
+            task.cancel()
+            return ["status": 0, "error": "Request timed out", "headers": [:], "text": "", "base64": ""]
+        }
+
+        let snap = box.snapshot()
+        let status = snap.response?.statusCode ?? 0
+        var respHeaders: [String: Any] = [:]
+        if let fields = snap.response?.allHeaderFields {
+            for (k, v) in fields {
+                let keyLower = String(describing: k).lowercased()
+                let valStr = String(describing: v)
+                if keyLower == "set-cookie" {
+                    // Expose Set-Cookie as JS array to match Axios/Node convention
+                    let cookies = valStr.components(separatedBy: ", ")
+                    respHeaders["set-cookie"] = cookies
+                } else {
+                    respHeaders[keyLower] = valStr
+                }
+            }
+        }
+        let data = snap.data ?? Data()
+        let finalURL = snap.response?.url?.absoluteString ?? urlString
+        if asArrayBuffer {
+            return [
+                "status": status,
+                "url": finalURL,
+                "headers": respHeaders,
+                "text": "",
+                "base64": data.base64EncodedString(),
+                "error": snap.error ?? ""
+            ]
+        }
+        let decodedText = TextEncodingDecoder.decode(data)
+            ?? String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? ""
+        return [
+            "status": status,
+            "url": finalURL,
+            "headers": respHeaders,
+            "text": decodedText,
+            "base64": "",
+            "error": snap.error ?? ""
+        ]
+    }
+}
+
+// MARK: - Native Crypto Helpers for MusicFree (`crypto-js`) & LX (`lx.utils.crypto`)
+
+private enum MusicCryptoBridge {
+    static func md5Hex(_ data: Data) -> String {
+        Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sha1Hex(_ data: Data) -> String {
+        Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func hmacSHA1Hex(key: Data, data: Data) -> String {
+        let mac = HMAC<Insecure.SHA1>.authenticationCode(for: data, using: SymmetricKey(data: key))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func hmacSHA256Hex(key: Data, data: Data) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func aesCrypt(
+        encrypt: Bool,
+        input: Data,
+        key: Data,
+        iv: Data?,
+        mode: String,
+        padding: String
+    ) -> Data? {
+        var keyBytes = [UInt8](key)
+        // Pad/normalize AES key length to 16/24/32 bytes
+        if keyBytes.count < 16 {
+            keyBytes.append(contentsOf: repeatElement(0, count: 16 - keyBytes.count))
+        } else if keyBytes.count > 16 && keyBytes.count < 24 {
+            keyBytes.append(contentsOf: repeatElement(0, count: 24 - keyBytes.count))
+        } else if keyBytes.count > 24 && keyBytes.count < 32 {
+            keyBytes.append(contentsOf: repeatElement(0, count: 32 - keyBytes.count))
+        } else if keyBytes.count > 32 {
+            keyBytes = Array(keyBytes.prefix(32))
+        }
+
+        let isECB = mode.lowercased() == "ecb"
+        let padLow = padding.lowercased()
+        let isNoPad = padLow == "nopadding" || padLow == "none"
+        let isZeroPad = padLow == "zeropadding" || padLow == "zero"
+
+        var processedInput = input
+        if encrypt && isZeroPad {
+            let rem = processedInput.count % kCCBlockSizeAES128
+            if rem != 0 {
+                processedInput.append(Data(repeating: 0, count: kCCBlockSizeAES128 - rem))
+            }
+        }
+
+        var options: CCOptions = 0
+        if isECB { options |= CCOptions(kCCOptionECBMode) }
+        if !isNoPad && !isZeroPad { options |= CCOptions(kCCOptionPKCS7Padding) }
+
+        var ivBytes: [UInt8] = [UInt8](repeating: 0, count: kCCBlockSizeAES128)
+        if let iv, !iv.isEmpty {
+            for i in 0..<min(iv.count, kCCBlockSizeAES128) { ivBytes[i] = iv[i] }
+        }
+
+        let outCapacity = processedInput.count + kCCBlockSizeAES128 * 2
+        var outBuf = [UInt8](repeating: 0, count: outCapacity)
+        var outLen: size_t = 0
+
+        let status: CCCryptorStatus = processedInput.withUnsafeBytes { inPtr in
+            keyBytes.withUnsafeBytes { keyPtr in
+                ivBytes.withUnsafeBytes { ivPtr in
+                    CCCrypt(
+                        encrypt ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        options,
+                        keyPtr.baseAddress,
+                        keyBytes.count,
+                        isECB ? nil : ivPtr.baseAddress,
+                        inPtr.baseAddress,
+                        processedInput.count,
+                        &outBuf,
+                        outCapacity,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        var result = Data(bytes: outBuf, count: outLen)
+        if !encrypt && isZeroPad {
+            while result.last == 0 { result.removeLast() }
+        }
+        return result
+    }
+
+    static func htmlDecode(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        var out = raw
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+        if let rx = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#) {
+            let matches = rx.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed()
+            for m in matches {
+                guard let fullRange = Range(m.range, in: out),
+                      let codeRange = Range(m.range(at: 1), in: out) else { continue }
+                let token = String(out[codeRange])
+                let scalarVal: UInt32?
+                if token.lowercased().hasPrefix("x") {
+                    scalarVal = UInt32(token.dropFirst(), radix: 16)
+                } else {
+                    scalarVal = UInt32(token, radix: 10)
+                }
+                if let v = scalarVal, let scalar = UnicodeScalar(v) {
+                    out.replaceSubrange(fullRange, with: String(scalar))
+                }
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - MusicFree JS Runtime (Memory-Weighted LRU Pool, Bounded Timer Pump, All 7 Required Modules)
+
+final class MusicFreeJSRuntime: @unchecked Sendable {
+    static let shared = MusicFreeJSRuntime()
+
+    private final class PooledContext: @unchecked Sendable {
+        let key: String
+        let scriptHash: String
+        let weight: Int
+        let queue: DispatchQueue
+        let vm: JSVirtualMachine
+        let ctx: JSContext
+        let domStore: CheerioDOMStore
+        var lastUsed: Date
+
+        init(key: String, scriptHash: String, weight: Int, queue: DispatchQueue, vm: JSVirtualMachine, ctx: JSContext, domStore: CheerioDOMStore) {
+            self.key = key
+            self.scriptHash = scriptHash
+            self.weight = weight
+            self.queue = queue
+            self.vm = vm
+            self.ctx = ctx
+            self.domStore = domStore
+            self.lastUsed = Date()
+        }
+    }
+
+    private final class CheerioDOMStore: @unchecked Sendable {
+        var docs: [Int: HTMLNode] = [:]
+        var nodes: [Int: HTMLNode] = [:]
+        var nextID: Int = 1
+
+        func resetIfLarge() {
+            if nodes.count > 12000 || docs.count > 24 {
+                docs.removeAll(keepingCapacity: false)
+                nodes.removeAll(keepingCapacity: false)
+                nextID = 1
+            }
+        }
+
+        func registerDoc(_ root: HTMLNode) -> Int {
+            resetIfLarge()
+            let id = nextID
+            nextID += 1
+            docs[id] = root
+            nodes[id] = root
+            return id
+        }
+
+        func registerNode(_ node: HTMLNode) -> Int {
+            let id = nextID
+            nextID += 1
+            nodes[id] = node
+            return id
+        }
+    }
+
+    private let lock = NSLock()
+    private let maxPoolWeight = 4
+    private var pool: [String: PooledContext] = [:]
+    private var scriptCache: [String: (script: String, fetchedAt: Date)] = [:]
+    private let initQueue = DispatchQueue(label: "meine.musicfree.init", qos: .userInitiated)
+    private var lifecycleObservers: [NSObjectProtocol] = []
+
+    private init() {
+        #if canImport(UIKit)
+        let nc = NotificationCenter.default
+        let memObs = nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.evictAllContexts()
+        }
+        let bgObs = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.evictAllContexts()
+        }
+        lifecycleObservers = [memObs, bgObs]
+        #endif
+    }
+
+    func evictAllContexts() {
+        lock.lock()
+        pool.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    func loadScript(from rawURL: String) async -> String? {
+        let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
+        lock.lock()
+        if let cached = scriptCache[normalized], Date().timeIntervalSince(cached.fetchedAt) < 900 {
+            lock.unlock()
+            return cached.script
+        }
+        lock.unlock()
+
+        guard let url = URL(string: normalized) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 16
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let script = String(data: data, encoding: .utf8),
+              !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        lock.lock()
+        if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
+        scriptCache[normalized] = (script, Date())
+        lock.unlock()
+        return script
+    }
+
+    func invoke(
+        pluginKey: String,
+        script: String,
+        method: String,
+        args: [JSONValue],
+        budgetSeconds: TimeInterval = 9.0
+    ) async -> JSONValue? {
+        await withCheckedContinuation { continuation in
+            initQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                guard let entry = self.acquireContext(pluginKey: pluginKey, script: script) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                entry.queue.async {
+                    let result = self.executeMethodSync(
+                        entry: entry,
+                        method: method,
+                        args: args,
+                        budgetSeconds: budgetSeconds
+                    )
+                    if let jsRef = entry.ctx.jsGlobalContextRef {
+                        JSGarbageCollect(jsRef)
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+    }
+
+    /// Evaluates arbitrary CommonJS bootstrap snippet for unit tests.
+    func evaluateForTesting(_ snippet: String) async -> JSONValue? {
+        await withCheckedContinuation { continuation in
+            initQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let q = DispatchQueue(label: "meine.musicfree.test", qos: .userInitiated)
+                q.async {
+                    let vm = JSVirtualMachine()!
+                    let ctx = JSContext(virtualMachine: vm)!
+                    let dom = CheerioDOMStore()
+                    self.installSandbox(into: ctx, domStore: dom)
+                    let wrapped = """
+                    (function(){
+                        try {
+                            var __res = (function(){ \(snippet) })();
+                            return JSON.stringify({ ok: true, value: __res });
+                        } catch (e) {
+                            return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
+                        }
+                    })();
+                    """
+                    let raw = ctx.evaluateScript(wrapped)?.toString() ?? ""
+                    let parsed = raw.data(using: .utf8).flatMap(JSONValue.decodeFast(from:))
+                    continuation.resume(returning: parsed)
+                }
+            }
+        }
+    }
+
+    private func acquireContext(pluginKey: String, script: String) -> PooledContext? {
+        let hash = StableHash.sha256Hex(of: script)
+        let weight = script.utf8.count > 200_000 ? 2 : 1
+
+        lock.lock()
+        if let existing = pool[pluginKey], existing.scriptHash == hash {
+            existing.lastUsed = Date()
+            lock.unlock()
+            return existing
+        }
+        // Evict oldest contexts until total weight + weight <= maxPoolWeight
+        var totalWeight = pool.values.reduce(0) { $0 + $1.weight }
+        while totalWeight + weight > maxPoolWeight,
+              let oldest = pool.values.min(by: { $0.lastUsed < $1.lastUsed }) {
+            pool.removeValue(forKey: oldest.key)
+            totalWeight -= oldest.weight
+        }
+        lock.unlock()
+
+        guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else { return nil }
+        let dom = CheerioDOMStore()
+        installSandbox(into: ctx, domStore: dom)
+
+        // Load CommonJS module
+        let moduleWrapper = """
+        (function(){
+            var module = { exports: {} };
+            var exports = module.exports;
+            try {
+                (function(exports, require, module, __filename, __dirname) {
+                    \(script)
+                })(exports, globalThis.require, module, "plugin.js", "/");
+                globalThis.__MF_PLUGIN = module.exports && module.exports.default ? module.exports.default : module.exports;
+                return "ok";
+            } catch (e) {
+                globalThis.__MF_LOAD_ERR = String(e && e.stack ? e.stack : e);
+                return "err";
+            }
+        })();
+        """
+        let status = ctx.evaluateScript(moduleWrapper)?.toString() ?? "err"
+        guard status == "ok" else { return nil }
+
+        let q = DispatchQueue(label: "meine.musicfree.ctx.\(pluginKey)", qos: .userInitiated)
+        let entry = PooledContext(key: pluginKey, scriptHash: hash, weight: weight, queue: q, vm: vm, ctx: ctx, domStore: dom)
+        lock.lock()
+        pool[pluginKey] = entry
+        lock.unlock()
+        return entry
+    }
+
+    private func executeMethodSync(
+        entry: PooledContext,
+        method: String,
+        args: [JSONValue],
+        budgetSeconds: TimeInterval
+    ) -> JSONValue? {
+        let ctx = entry.ctx
+        let deadline = Date().addingTimeInterval(budgetSeconds)
+        let foundationArgs: [Any] = args.map { $0.toSwiftFoundationObject() ?? NSNull() }
+        ctx.setObject(foundationArgs, forKeyedSubscript: "__mf_call_args" as NSString)
+        ctx.setObject(method, forKeyedSubscript: "__mf_call_method" as NSString)
+
+        let kickScript = """
+        (function(){
+            globalThis.__mf_done = false;
+            globalThis.__mf_result_json = "";
+            globalThis.__mf_error = "";
+            try {
+                var p = globalThis.__MF_PLUGIN;
+                if (!p || typeof p[__mf_call_method] !== 'function') {
+                    globalThis.__mf_done = true;
+                    return;
+                }
+                var out = p[__mf_call_method].apply(p, __mf_call_args || []);
+                if (out && typeof out.then === 'function') {
+                    out.then(function(val){
+                        try { globalThis.__mf_result_json = JSON.stringify(val === undefined ? null : val); } catch(e) { globalThis.__mf_result_json = "null"; }
+                        globalThis.__mf_done = true;
+                    }, function(err){
+                        globalThis.__mf_error = String(err && err.message ? err.message : err);
+                        globalThis.__mf_done = true;
+                    });
+                } else {
+                    try { globalThis.__mf_result_json = JSON.stringify(out === undefined ? null : out); } catch(e) { globalThis.__mf_result_json = "null"; }
+                    globalThis.__mf_done = true;
+                }
+            } catch (e) {
+                globalThis.__mf_error = String(e && e.message ? e.message : e);
+                globalThis.__mf_done = true;
+            }
+        })();
+        """
+        ctx.evaluateScript(kickScript)
+
+        // Bounded macrotask timer pump (max 16 ticks, <= 250ms per tick, hard wall-clock budget)
+        var ticks = 0
+        while ticks < 16 {
+            let done = ctx.objectForKeyedSubscript("__mf_done")?.toBool() ?? true
+            if done { break }
+            if Date() >= deadline { break }
+            let nextDelayMs = ctx.evaluateScript("globalThis.__mf_pumpTimers ? globalThis.__mf_pumpTimers() : -1")?.toInt32() ?? -1
+            let doneAfter = ctx.objectForKeyedSubscript("__mf_done")?.toBool() ?? true
+            if doneAfter { break }
+            if nextDelayMs < 0 { break }
+            let sleepMs = min(max(Int(nextDelayMs), 10), 250)
+            let remainingMs = Int(deadline.timeIntervalSinceNow * 1000)
+            if remainingMs <= 0 { break }
+            Thread.sleep(forTimeInterval: Double(min(sleepMs, remainingMs)) / 1000.0)
+            ticks += 1
+        }
+
+        let jsonStr = ctx.objectForKeyedSubscript("__mf_result_json")?.toString() ?? ""
+        // Cleanup transient globals
+        ctx.evaluateScript("globalThis.__mf_call_args = null; globalThis.__mf_result_json = '';")
+        guard !jsonStr.isEmpty, jsonStr != "null", let data = jsonStr.data(using: .utf8) else { return nil }
+        return JSONValue.decodeFast(from: data)
+    }
+
+    private func installSandbox(into ctx: JSContext, domStore: CheerioDOMStore) {
+        // 1) Native HTTP bridge
+        let httpBlock: @convention(block) (String, String, [String: Any]?, String?, Bool, Double, Bool, Bool) -> [String: Any] = { url, method, headersDict, bodyStr, bodyIsBase64, timeout, followRedirects, asArrayBuffer in
+            var hdrs: [String: String] = [:]
+            if let headersDict {
+                for (k, v) in headersDict {
+                    let s = String(describing: v)
+                    if !s.isEmpty && s != "<null>" && s != "undefined" { hdrs[k] = s }
+                }
+            }
+            let bodyData: Data?
+            if let bodyStr, !bodyStr.isEmpty {
+                bodyData = bodyIsBase64 ? Data(base64Encoded: bodyStr) : bodyStr.data(using: .utf8)
+            } else {
+                bodyData = nil
+            }
+            return MusicPluginHTTPBridge.performSync(
+                urlString: url,
+                method: method,
+                headers: hdrs,
+                bodyData: bodyData,
+                timeout: timeout,
+                followRedirects: followRedirects,
+                asArrayBuffer: asArrayBuffer
+            )
+        }
+        ctx.setObject(httpBlock, forKeyedSubscript: "__nativeHTTP" as NSString)
+
+        // 2) Native Crypto bridges
+        let hashBlock: @convention(block) (String, String, String?) -> String = { algo, inputB64, keyB64 in
+            let data = Data(base64Encoded: inputB64) ?? Data(inputB64.utf8)
+            switch algo.lowercased() {
+            case "md5": return MusicCryptoBridge.md5Hex(data)
+            case "sha1": return MusicCryptoBridge.sha1Hex(data)
+            case "sha256": return MusicCryptoBridge.sha256Hex(data)
+            case "hmacsha1":
+                let key = keyB64.flatMap { Data(base64Encoded: $0) } ?? Data()
+                return MusicCryptoBridge.hmacSHA1Hex(key: key, data: data)
+            case "hmacsha256":
+                let key = keyB64.flatMap { Data(base64Encoded: $0) } ?? Data()
+                return MusicCryptoBridge.hmacSHA256Hex(key: key, data: data)
+            default:
+                return ""
+            }
+        }
+        ctx.setObject(hashBlock, forKeyedSubscript: "__nativeHash" as NSString)
+
+        let aesBlock: @convention(block) (Bool, String, String, String?, String, String) -> String = { encrypt, inputB64, keyB64, ivB64, mode, padding in
+            guard let inData = Data(base64Encoded: inputB64),
+                  let keyData = Data(base64Encoded: keyB64) else { return "" }
+            let ivData = ivB64.flatMap { Data(base64Encoded: $0) }
+            guard let out = MusicCryptoBridge.aesCrypt(encrypt: encrypt, input: inData, key: keyData, iv: ivData, mode: mode, padding: padding) else {
+                return ""
+            }
+            return out.base64EncodedString()
+        }
+        ctx.setObject(aesBlock, forKeyedSubscript: "__nativeAES" as NSString)
+
+        let htmlDecodeBlock: @convention(block) (String) -> String = { raw in
+            MusicCryptoBridge.htmlDecode(raw)
+        }
+        ctx.setObject(htmlDecodeBlock, forKeyedSubscript: "__nativeHTMLDecode" as NSString)
+
+        let b64EncodeBlock: @convention(block) (String) -> String = { raw in
+            Data(raw.utf8).base64EncodedString()
+        }
+        ctx.setObject(b64EncodeBlock, forKeyedSubscript: "__nativeUTF8ToB64" as NSString)
+
+        let b64DecodeBlock: @convention(block) (String) -> String = { b64 in
+            guard let d = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return "" }
+            return String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1) ?? ""
+        }
+        ctx.setObject(b64DecodeBlock, forKeyedSubscript: "__nativeB64ToUTF8" as NSString)
+
+        // 3) Native Cheerio DOM bridges backed by HTMLParser & CSSSelectorEngine (with rawDataText()!)
+        let cheerioLoad: @convention(block) (String) -> Int = { html in
+            let doc = HTMLParser.parse(html)
+            return domStore.registerDoc(doc)
+        }
+        ctx.setObject(cheerioLoad, forKeyedSubscript: "__mfCheerioLoad" as NSString)
+
+        let cheerioSelect: @convention(block) (Int, String) -> [Int] = { rootID, selector in
+            guard let root = domStore.nodes[rootID] else { return [] }
+            // Support `:eq(N)` suffix on selector
+            var cleanSel = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+            var eqIndex: Int?
+            if let rx = try? NSRegularExpression(pattern: #":eq\((\d+)\)\s*$"#),
+               let m = rx.firstMatch(in: cleanSel, range: NSRange(cleanSel.startIndex..., in: cleanSel)),
+               let fullR = Range(m.range, in: cleanSel),
+               let idxR = Range(m.range(at: 1), in: cleanSel) {
+                eqIndex = Int(cleanSel[idxR])
+                cleanSel.removeSubrange(fullR)
+                cleanSel = cleanSel.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let matched = CSSSelectorEngine.select(cleanSel, in: root)
+            if let idx = eqIndex {
+                guard matched.indices.contains(idx) else { return [] }
+                return [domStore.registerNode(matched[idx])]
+            }
+            return matched.map { domStore.registerNode($0) }
+        }
+        ctx.setObject(cheerioSelect, forKeyedSubscript: "__mfCheerioSelect" as NSString)
+
+        let cheerioText: @convention(block) (Int) -> String = { nodeID in
+            guard let node = domStore.nodes[nodeID] else { return "" }
+            return node.rawDataText()
+        }
+        ctx.setObject(cheerioText, forKeyedSubscript: "__mfCheerioText" as NSString)
+
+        let cheerioAttr: @convention(block) (Int, String) -> String? = { nodeID, name in
+            guard let node = domStore.nodes[nodeID] else { return nil }
+            let low = name.lowercased()
+            if let exact = node.attributes[low] { return exact }
+            return node.attributes.first(where: { $0.key.lowercased() == low })?.value
+        }
+        ctx.setObject(cheerioAttr, forKeyedSubscript: "__mfCheerioAttr" as NSString)
+
+        let cheerioChildren: @convention(block) (Int, String) -> [Int] = { nodeID, selector in
+            guard let node = domStore.nodes[nodeID] else { return [] }
+            let elems = node.children.filter { !$0.tagName.isEmpty && $0.tagName != "#text" }
+            if selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return elems.map { domStore.registerNode($0) }
+            }
+            let matched = CSSSelectorEngine.select(selector, in: node)
+            let directIDs = Set(elems.map { ObjectIdentifier($0) })
+            return matched.filter { directIDs.contains(ObjectIdentifier($0)) }.map { domStore.registerNode($0) }
+        }
+        ctx.setObject(cheerioChildren, forKeyedSubscript: "__mfCheerioChildren" as NSString)
+
+        let cheerioParent: @convention(block) (Int) -> Int = { nodeID in
+            guard let node = domStore.nodes[nodeID], let p = node.parent else { return 0 }
+            return domStore.registerNode(p)
+        }
+        ctx.setObject(cheerioParent, forKeyedSubscript: "__mfCheerioParent" as NSString)
+
+        let cheerioSibling: @convention(block) (Int, Int) -> Int = { nodeID, delta in
+            guard let node = domStore.nodes[nodeID], let p = node.parent else { return 0 }
+            let elems = p.children.filter { !$0.tagName.isEmpty && $0.tagName != "#text" }
+            guard let idx = elems.firstIndex(where: { $0 === node }) else { return 0 }
+            let target = idx + delta
+            guard elems.indices.contains(target) else { return 0 }
+            return domStore.registerNode(elems[target])
+        }
+        ctx.setObject(cheerioSibling, forKeyedSubscript: "__mfCheerioSibling" as NSString)
+
+        // 4) Install JS shims for all 7 CommonJS modules + Buffer/URL/Timers/fetch
+        ctx.evaluateScript(Self.bootstrapJS)
+    }
+
+    private static let bootstrapJS: String = #"""
+    (function(){
+        var g = typeof globalThis !== 'undefined' ? globalThis : this;
+        g.global = g;
+        g.window = g;
+        g.self = g;
+        g.process = g.process || { env: {}, version: 'v18.0.0', versions: { node: '18.0.0' }, nextTick: function(fn){ Promise.resolve().then(fn); } };
+        g.console = g.console || { log: function(){}, warn: function(){}, error: function(){}, info: function(){}, debug: function(){} };
+
+        // --- Bounded Macrotask Timers ---
+        var __timerSeq = 1;
+        var __timers = [];
+        g.setTimeout = function(fn, ms) {
+            var id = __timerSeq++;
+            var args = Array.prototype.slice.call(arguments, 2);
+            var delay = Math.max(0, Number(ms) || 0);
+            __timers.push({ id: id, fn: fn, args: args, due: Date.now() + delay });
+            return id;
+        };
+        g.clearTimeout = function(id) {
+            for (var i = __timers.length - 1; i >= 0; i--) {
+                if (__timers[i].id === id) __timers.splice(i, 1);
+            }
+        };
+        g.setInterval = g.setTimeout;
+        g.clearInterval = g.clearTimeout;
+        g.__mf_pumpTimers = function() {
+            if (!__timers.length) return -1;
+            __timers.sort(function(a, b){ return a.due - b.due; });
+            var now = Date.now();
+            var ran = false;
+            while (__timers.length && __timers[0].due <= now) {
+                var item = __timers.shift();
+                ran = true;
+                try { if (typeof item.fn === 'function') item.fn.apply(null, item.args); } catch(e) {}
+            }
+            if (!__timers.length) return ran ? 0 : -1;
+            return Math.max(0, __timers[0].due - Date.now());
+        };
+
+        // --- Base64 & Byte Helpers ---
+        var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        var B64_LUT = new Uint8Array(256);
+        for (var i = 0; i < B64_CHARS.length; i++) B64_LUT[B64_CHARS.charCodeAt(i)] = i;
+
+        function bytesToB64(bytes) {
+            var out = "";
+            var len = bytes.length;
+            for (var i = 0; i < len; i += 3) {
+                var a = bytes[i];
+                var b = i + 1 < len ? bytes[i + 1] : 0;
+                var c = i + 2 < len ? bytes[i + 2] : 0;
+                var t = (a << 16) | (b << 8) | c;
+                out += B64_CHARS[(t >> 18) & 63];
+                out += B64_CHARS[(t >> 12) & 63];
+                out += (i + 1 < len) ? B64_CHARS[(t >> 6) & 63] : "=";
+                out += (i + 2 < len) ? B64_CHARS[t & 63] : "=";
+            }
+            return out;
+        }
+        function b64ToBytes(b64) {
+            var clean = String(b64 || "").replace(/[^A-Za-z0-9+/=]/g, "");
+            if (!clean.length) return new Uint8Array(0);
+            var pad = clean.endsWith("==") ? 2 : (clean.endsWith("=") ? 1 : 0);
+            var outLen = ((clean.length * 3) >> 2) - pad;
+            var out = new Uint8Array(Math.max(0, outLen));
+            var p = 0;
+            for (var i = 0; i < clean.length; i += 4) {
+                var n = (B64_LUT[clean.charCodeAt(i)] << 18)
+                      | (B64_LUT[clean.charCodeAt(i + 1)] << 12)
+                      | (B64_LUT[clean.charCodeAt(i + 2)] << 6)
+                      | B64_LUT[clean.charCodeAt(i + 3)];
+                if (p < out.length) out[p++] = (n >> 16) & 255;
+                if (p < out.length) out[p++] = (n >> 8) & 255;
+                if (p < out.length) out[p++] = n & 255;
+            }
+            return out;
+        }
+        function utf8ToBytes(str) {
+            var s = String(str || "");
+            var b64 = __nativeUTF8ToB64(s);
+            return b64ToBytes(b64);
+        }
+        function bytesToUtf8(bytes) {
+            return __nativeB64ToUTF8(bytesToB64(bytes));
+        }
+        function hexToBytes(hex) {
+            var clean = String(hex || "").replace(/[^0-9a-fA-F]/g, "");
+            var out = new Uint8Array(clean.length >> 1);
+            for (var i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+            return out;
+        }
+        function bytesToHex(bytes) {
+            var hex = "";
+            for (var i = 0; i < bytes.length; i++) {
+                var h = bytes[i].toString(16);
+                hex += h.length === 1 ? ("0" + h) : h;
+            }
+            return hex;
+        }
+        function latin1ToBytes(str) {
+            var s = String(str || "");
+            var out = new Uint8Array(s.length);
+            for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 255;
+            return out;
+        }
+        function bytesToLatin1(bytes) {
+            var s = "";
+            for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+            return s;
+        }
+
+        g.btoa = function(s) { return bytesToB64(latin1ToBytes(s)); };
+        g.atob = function(s) { return bytesToLatin1(b64ToBytes(s)); };
+
+        // --- Node Buffer polyfill ---
+        function BufferPoly(input, encoding) {
+            var u8;
+            if (input instanceof Uint8Array) u8 = new Uint8Array(input);
+            else if (input instanceof ArrayBuffer) u8 = new Uint8Array(input);
+            else if (Array.isArray(input)) u8 = new Uint8Array(input);
+            else if (typeof input === 'number') u8 = new Uint8Array(input);
+            else {
+                var enc = String(encoding || 'utf8').toLowerCase();
+                if (enc === 'base64') u8 = b64ToBytes(input);
+                else if (enc === 'hex') u8 = hexToBytes(input);
+                else if (enc === 'latin1' || enc === 'binary') u8 = latin1ToBytes(input);
+                else u8 = utf8ToBytes(input);
+            }
+            u8.__isBuffer = true;
+            u8.toString = function(enc) {
+                var e = String(enc || 'utf8').toLowerCase();
+                if (e === 'base64') return bytesToB64(this);
+                if (e === 'hex') return bytesToHex(this);
+                if (e === 'latin1' || e === 'binary') return bytesToLatin1(this);
+                return bytesToUtf8(this);
+            };
+            return u8;
+        }
+        BufferPoly.from = function(input, encoding) { return BufferPoly(input, encoding); };
+        BufferPoly.alloc = function(n, fill) {
+            var b = BufferPoly(Number(n) || 0);
+            if (fill !== undefined) b.fill(typeof fill === 'string' ? fill.charCodeAt(0) : Number(fill));
+            return b;
+        };
+        BufferPoly.isBuffer = function(obj) { return !!(obj && (obj.__isBuffer || obj instanceof Uint8Array)); };
+        BufferPoly.concat = function(list) {
+            var total = 0;
+            for (var i = 0; i < list.length; i++) total += list[i].length;
+            var out = BufferPoly(total);
+            var off = 0;
+            for (var j = 0; j < list.length; j++) { out.set(list[j], off); off += list[j].length; }
+            return out;
+        };
+        g.Buffer = BufferPoly;
+
+        // --- TextEncoder / TextDecoder ---
+        if (typeof g.TextEncoder === 'undefined') {
+            g.TextEncoder = function() {};
+            g.TextEncoder.prototype.encode = function(s) { return utf8ToBytes(s); };
+        }
+        if (typeof g.TextDecoder === 'undefined') {
+            g.TextDecoder = function() {};
+            g.TextDecoder.prototype.decode = function(buf) {
+                var u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+                return bytesToUtf8(u8);
+            };
+        }
+
+        // --- URLSearchParams & URL ---
+        if (typeof g.URLSearchParams === 'undefined') {
+            function USP(init) {
+                this._pairs = [];
+                if (typeof init === 'string') {
+                    var s = init.replace(/^\?/, '');
+                    if (s) s.split('&').forEach(function(p){
+                        var eq = p.indexOf('=');
+                        if (eq >= 0) this._pairs.push([decodeURIComponent(p.slice(0, eq).replace(/\+/g, ' ')), decodeURIComponent(p.slice(eq + 1).replace(/\+/g, ' '))]);
+                        else if (p) this._pairs.push([decodeURIComponent(p), '']);
+                    }.bind(this));
+                } else if (init && typeof init === 'object') {
+                    Object.keys(init).forEach(function(k){ if (init[k] !== undefined && init[k] !== null) this._pairs.push([k, String(init[k])]); }.bind(this));
+                }
+            }
+            USP.prototype.append = function(k, v){ this._pairs.push([String(k), String(v)]); };
+            USP.prototype.set = function(k, v){ this.delete(k); this.append(k, v); };
+            USP.prototype.delete = function(k){ this._pairs = this._pairs.filter(function(p){ return p[0] !== k; }); };
+            USP.prototype.get = function(k){ for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === k) return this._pairs[i][1]; return null; };
+            USP.prototype.toString = function(){ return this._pairs.map(function(p){ return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&'); };
+            g.URLSearchParams = USP;
+        }
+        if (typeof g.URL === 'undefined') {
+            g.URL = function(url, base) {
+                var full = String(url || '');
+                if (base && !/^https?:\/\//i.test(full)) {
+                    var b = String(base).replace(/\/+$/, '');
+                    full = full.startsWith('/') ? b.replace(/^(https?:\/\/[^\/]+).*$/, '$1') + full : b + '/' + full;
+                }
+                var m = full.match(/^([a-z][a-z0-9+.-]*:)\/\/([^\/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/i);
+                this.href = full;
+                this.protocol = m ? m[1].toLowerCase() : 'https:';
+                this.host = m ? m[2] : '';
+                this.hostname = this.host.split(':')[0];
+                this.origin = this.protocol + '//' + this.host;
+                this.pathname = (m && m[3]) || '/';
+                this.search = (m && m[4]) || '';
+                this.hash = (m && m[5]) || '';
+                this.searchParams = new g.URLSearchParams(this.search);
+            };
+            g.URL.prototype.toString = function(){
+                var q = this.searchParams ? this.searchParams.toString() : '';
+                return this.origin + this.pathname + (q ? '?' + q : '') + (this.hash || '');
+            };
+        }
+
+        // --- 1) qs module ---
+        function qsStringify(obj, opts) {
+            if (!obj || typeof obj !== 'object') return '';
+            var encode = !(opts && opts.encode === false);
+            var parts = [];
+            function walk(prefix, val) {
+                if (val === undefined || val === null) return;
+                if (Array.isArray(val)) {
+                    val.forEach(function(item, idx){
+                        var key = (opts && opts.arrayFormat === 'repeat') ? prefix : (prefix + '[' + idx + ']');
+                        walk(key, item);
+                    });
+                } else if (typeof val === 'object') {
+                    Object.keys(val).forEach(function(k){
+                        walk(prefix ? (prefix + '[' + k + ']') : k, val[k]);
+                    });
+                } else {
+                    var ek = encode ? encodeURIComponent(prefix) : prefix;
+                    var ev = encode ? encodeURIComponent(String(val)) : String(val);
+                    parts.push(ek + '=' + ev);
+                }
+            }
+            Object.keys(obj).forEach(function(k){ walk(k, obj[k]); });
+            return parts.join('&');
+        }
+        function qsParse(str) {
+            var out = {};
+            String(str || '').replace(/^\?/, '').split('&').forEach(function(pair){
+                if (!pair) return;
+                var eq = pair.indexOf('=');
+                var k = decodeURIComponent((eq >= 0 ? pair.slice(0, eq) : pair).replace(/\+/g, ' '));
+                var v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, ' ')) : '';
+                if (out[k] !== undefined) {
+                    if (!Array.isArray(out[k])) out[k] = [out[k]];
+                    out[k].push(v);
+                } else out[k] = v;
+            });
+            return out;
+        }
+        var qsModule = { stringify: qsStringify, parse: qsParse };
+
+        // --- 2) he module ---
+        var heModule = {
+            decode: function(s) { return __nativeHTMLDecode(String(s || '')); },
+            unescape: function(s) { return __nativeHTMLDecode(String(s || '')); },
+            encode: function(s) {
+                return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+            }
+        };
+
+        // --- 3) dayjs module ---
+        function pad2(n) { return n < 10 ? ('0' + n) : String(n); }
+        function makeDayjs(input) {
+            var d;
+            if (input instanceof Date) d = new Date(input.getTime());
+            else if (input && input.$d instanceof Date) d = new Date(input.$d.getTime());
+            else if (typeof input === 'number') d = new Date(input < 1e11 ? input * 1000 : input);
+            else if (typeof input === 'string' && input.length) d = new Date(input);
+            else d = new Date();
+            var obj = {
+                $d: d,
+                valueOf: function() { return d.getTime(); },
+                unix: function() { return Math.floor(d.getTime() / 1000); },
+                year: function() { return d.getFullYear(); },
+                month: function() { return d.getMonth(); },
+                date: function() { return d.getDate(); },
+                hour: function() { return d.getHours(); },
+                minute: function() { return d.getMinutes(); },
+                second: function() { return d.getSeconds(); },
+                toISOString: function() { return d.toISOString(); },
+                add: function(n, unit) {
+                    var ms = d.getTime();
+                    var u = String(unit || 'ms').toLowerCase();
+                    if (u.startsWith('s')) ms += n * 1000;
+                    else if (u.startsWith('m')) ms += n * 60000;
+                    else if (u.startsWith('h')) ms += n * 3600000;
+                    else if (u.startsWith('d')) ms += n * 86400000;
+                    return makeDayjs(new Date(ms));
+                },
+                subtract: function(n, unit) { return obj.add(-n, unit); },
+                format: function(fmt) {
+                    var f = fmt || 'YYYY-MM-DDTHH:mm:ssZ';
+                    return f
+                        .replace(/YYYY/g, String(d.getFullYear()))
+                        .replace(/MM/g, pad2(d.getMonth() + 1))
+                        .replace(/DD/g, pad2(d.getDate()))
+                        .replace(/HH/g, pad2(d.getHours()))
+                        .replace(/mm/g, pad2(d.getMinutes()))
+                        .replace(/ss/g, pad2(d.getSeconds()));
+                }
+            };
+            return obj;
+        }
+        makeDayjs.unix = function(sec) { return makeDayjs(new Date(Number(sec) * 1000)); };
+        makeDayjs.extend = function() {};
+
+        // --- 4) big-integer module (ES2020 BigInt + fast binary square-and-multiply modPow) ---
+        function parseBigIntRadix(val, radix) {
+            if (typeof val === 'bigint') return val;
+            if (val && typeof val._v === 'bigint') return val._v;
+            if (typeof val === 'number') return BigInt(Math.trunc(val));
+            var s = String(val || '0').trim();
+            var r = radix || 10;
+            if (r === 16) return BigInt(s.startsWith('0x') || s.startsWith('0X') ? s : ('0x' + s));
+            if (r === 10) return BigInt(s || '0');
+            var base = BigInt(r);
+            var neg = s.startsWith('-');
+            if (neg) s = s.slice(1);
+            var acc = 0n;
+            for (var i = 0; i < s.length; i++) {
+                var digit = parseInt(s[i], r);
+                if (!isNaN(digit)) acc = acc * base + BigInt(digit);
+            }
+            return neg ? -acc : acc;
+        }
+        function fastModPow(base, exp, mod) {
+            if (mod === 1n) return 0n;
+            var res = 1n;
+            var b = ((base % mod) + mod) % mod;
+            var e = exp;
+            while (e > 0n) {
+                if ((e & 1n) === 1n) res = (res * b) % mod;
+                e = e >> 1n;
+                b = (b * b) % mod;
+            }
+            return res;
+        }
+        function BigIntBox(v, radix) {
+            if (!(this instanceof BigIntBox)) return new BigIntBox(v, radix);
+            this._v = parseBigIntRadix(v, radix);
+        }
+        BigIntBox.prototype.modPow = function(exp, mod) { return new BigIntBox(fastModPow(this._v, parseBigIntRadix(exp), parseBigIntRadix(mod))); };
+        BigIntBox.prototype.add = function(o) { return new BigIntBox(this._v + parseBigIntRadix(o)); };
+        BigIntBox.prototype.subtract = function(o) { return new BigIntBox(this._v - parseBigIntRadix(o)); };
+        BigIntBox.prototype.multiply = function(o) { return new BigIntBox(this._v * parseBigIntRadix(o)); };
+        BigIntBox.prototype.divide = function(o) { return new BigIntBox(this._v / parseBigIntRadix(o)); };
+        BigIntBox.prototype.mod = function(o) { return new BigIntBox(this._v % parseBigIntRadix(o)); };
+        BigIntBox.prototype.toString = function(radix) { return this._v.toString(radix || 10); };
+        BigIntBox.prototype.toJSNumber = function() { return Number(this._v); };
+        BigIntBox.zero = new BigIntBox(0n);
+        BigIntBox.one = new BigIntBox(1n);
+
+        // --- 5) crypto-js module (Real WordArray + ECB/CBC AES + CryptoKit hashes) ---
+        function WordArray(bytes) {
+            this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+            this.sigBytes = this._bytes.length;
+            this.words = [];
+            for (var i = 0; i < this._bytes.length; i += 4) {
+                this.words.push(
+                    ((this._bytes[i] || 0) << 24) |
+                    ((this._bytes[i + 1] || 0) << 16) |
+                    ((this._bytes[i + 2] || 0) << 8) |
+                    (this._bytes[i + 3] || 0)
+                );
+            }
+        }
+        WordArray.prototype.toString = function(encoder) {
+            if (encoder && typeof encoder.stringify === 'function') return encoder.stringify(this);
+            return bytesToHex(this._bytes);
+        };
+        function toWordArray(val) {
+            if (val instanceof WordArray) return val;
+            if (val instanceof Uint8Array) return new WordArray(val);
+            if (val && Array.isArray(val.words)) {
+                var len = typeof val.sigBytes === 'number' ? val.sigBytes : val.words.length * 4;
+                var out = new Uint8Array(len);
+                for (var i = 0; i < len; i++) out[i] = (val.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 255;
+                return new WordArray(out);
+            }
+            return new WordArray(utf8ToBytes(String(val || '')));
+        }
+        var enc = {
+            Utf8: {
+                parse: function(s) { return new WordArray(utf8ToBytes(s)); },
+                stringify: function(wa) { return bytesToUtf8(toWordArray(wa)._bytes); }
+            },
+            Base64: {
+                parse: function(s) { return new WordArray(b64ToBytes(s)); },
+                stringify: function(wa) { return bytesToB64(toWordArray(wa)._bytes); }
+            },
+            Hex: {
+                parse: function(s) { return new WordArray(hexToBytes(s)); },
+                stringify: function(wa) { return bytesToHex(toWordArray(wa)._bytes); }
+            },
+            Latin1: {
+                parse: function(s) { return new WordArray(latin1ToBytes(s)); },
+                stringify: function(wa) { return bytesToLatin1(toWordArray(wa)._bytes); }
+            }
+        };
+        var CryptoJS = {
+            enc: enc,
+            lib: {
+                WordArray: {
+                    create: function(words, sigBytes) {
+                        if (words instanceof Uint8Array) return new WordArray(words);
+                        return toWordArray({ words: words || [], sigBytes: sigBytes });
+                    },
+                    random: function(n) {
+                        var b = new Uint8Array(n);
+                        for (var i = 0; i < n; i++) b[i] = Math.floor(Math.random() * 256);
+                        return new WordArray(b);
+                    }
+                }
+            },
+            mode: { CBC: { _name: 'cbc' }, ECB: { _name: 'ecb' } },
+            pad: { Pkcs7: { _name: 'pkcs7' }, NoPadding: { _name: 'nopadding' }, ZeroPadding: { _name: 'zeropadding' } },
+            MD5: function(v) { return new WordArray(hexToBytes(__nativeHash('md5', bytesToB64(toWordArray(v)._bytes), null))); },
+            SHA1: function(v) { return new WordArray(hexToBytes(__nativeHash('sha1', bytesToB64(toWordArray(v)._bytes), null))); },
+            SHA256: function(v) { return new WordArray(hexToBytes(__nativeHash('sha256', bytesToB64(toWordArray(v)._bytes), null))); },
+            HmacSHA1: function(v, k) { return new WordArray(hexToBytes(__nativeHash('hmacsha1', bytesToB64(toWordArray(v)._bytes), bytesToB64(toWordArray(k)._bytes)))); },
+            HmacSHA256: function(v, k) { return new WordArray(hexToBytes(__nativeHash('hmacsha256', bytesToB64(toWordArray(v)._bytes), bytesToB64(toWordArray(k)._bytes)))); },
+            AES: {
+                encrypt: function(message, key, cfg) {
+                    cfg = cfg || {};
+                    var inWA = toWordArray(message);
+                    var keyWA = toWordArray(key);
+                    var ivWA = cfg.iv ? toWordArray(cfg.iv) : null;
+                    var mode = (cfg.mode && cfg.mode._name) || 'cbc';
+                    var pad = (cfg.padding && cfg.padding._name) || 'pkcs7';
+                    var b64 = __nativeAES(true, bytesToB64(inWA._bytes), bytesToB64(keyWA._bytes), ivWA ? bytesToB64(ivWA._bytes) : null, mode, pad);
+                    var ct = new WordArray(b64ToBytes(b64));
+                    return {
+                        ciphertext: ct,
+                        toString: function(fmt) {
+                            if (fmt && fmt.stringify) return fmt.stringify(ct);
+                            return bytesToB64(ct._bytes);
+                        }
+                    };
+                },
+                decrypt: function(cipherParams, key, cfg) {
+                    cfg = cfg || {};
+                    var inBytes;
+                    if (typeof cipherParams === 'string') inBytes = b64ToBytes(cipherParams);
+                    else if (cipherParams && cipherParams.ciphertext) inBytes = toWordArray(cipherParams.ciphertext)._bytes;
+                    else inBytes = toWordArray(cipherParams)._bytes;
+                    var keyWA = toWordArray(key);
+                    var ivWA = cfg.iv ? toWordArray(cfg.iv) : null;
+                    var mode = (cfg.mode && cfg.mode._name) || 'cbc';
+                    var pad = (cfg.padding && cfg.padding._name) || 'pkcs7';
+                    var b64 = __nativeAES(false, bytesToB64(inBytes), bytesToB64(keyWA._bytes), ivWA ? bytesToB64(ivWA._bytes) : null, mode, pad);
+                    return new WordArray(b64ToBytes(b64));
+                }
+            }
+        };
+
+        // --- 6) cheerio module (backed by HTMLDOMEngine with rawDataText() + .map().get()) ---
+        function makeCheerioCollection(docID, ids) {
+            var arr = Array.isArray(ids) ? ids.slice() : [];
+            var col = {
+                _docID: docID,
+                _ids: arr,
+                length: arr.length,
+                text: function() {
+                    var parts = [];
+                    for (var i = 0; i < arr.length; i++) parts.push(__mfCheerioText(arr[i]));
+                    return parts.join('');
+                },
+                html: function() { return arr.length ? __mfCheerioText(arr[0]) : ''; },
+                attr: function(name) {
+                    if (!arr.length || !name) return undefined;
+                    var v = __mfCheerioAttr(arr[0], String(name));
+                    return v === null || v === undefined ? undefined : String(v);
+                },
+                prop: function(name) { return this.attr(name); },
+                data: function(name) { return this.attr('data-' + name); },
+                val: function() { return this.attr('value') || ''; },
+                hasClass: function(cls) {
+                    var c = this.attr('class') || '';
+                    return (' ' + c + ' ').indexOf(' ' + cls + ' ') >= 0;
+                },
+                eq: function(idx) {
+                    var n = idx < 0 ? arr.length + idx : idx;
+                    return makeCheerioCollection(docID, (n >= 0 && n < arr.length) ? [arr[n]] : []);
+                },
+                first: function() { return this.eq(0); },
+                last: function() { return this.eq(arr.length - 1); },
+                find: function(sel) {
+                    var out = [];
+                    for (var i = 0; i < arr.length; i++) {
+                        var sub = __mfCheerioSelect(arr[i], String(sel));
+                        for (var j = 0; j < sub.length; j++) out.push(sub[j]);
+                    }
+                    return makeCheerioCollection(docID, out);
+                },
+                children: function(sel) {
+                    var out = [];
+                    for (var i = 0; i < arr.length; i++) {
+                        var sub = __mfCheerioChildren(arr[i], sel ? String(sel) : '');
+                        for (var j = 0; j < sub.length; j++) out.push(sub[j]);
+                    }
+                    return makeCheerioCollection(docID, out);
+                },
+                parent: function() {
+                    var out = [];
+                    for (var i = 0; i < arr.length; i++) {
+                        var p = __mfCheerioParent(arr[i]);
+                        if (p > 0) out.push(p);
+                    }
+                    return makeCheerioCollection(docID, out);
+                },
+                next: function() {
+                    var out = [];
+                    for (var i = 0; i < arr.length; i++) {
+                        var n = __mfCheerioSibling(arr[i], 1);
+                        if (n > 0) out.push(n);
+                    }
+                    return makeCheerioCollection(docID, out);
+                },
+                prev: function() {
+                    var out = [];
+                    for (var i = 0; i < arr.length; i++) {
+                        var p = __mfCheerioSibling(arr[i], -1);
+                        if (p > 0) out.push(p);
+                    }
+                    return makeCheerioCollection(docID, out);
+                },
+                each: function(fn) {
+                    for (var i = 0; i < arr.length; i++) {
+                        var item = makeCheerioCollection(docID, [arr[i]]);
+                        if (fn.call(item, i, item) === false) break;
+                    }
+                    return this;
+                },
+                map: function(fn) {
+                    var mapped = [];
+                    for (var i = 0; i < arr.length; i++) {
+                        var item = makeCheerioCollection(docID, [arr[i]]);
+                        var r = fn.call(item, i, item);
+                        if (r !== null && r !== undefined) mapped.push(r);
+                    }
+                    return {
+                        length: mapped.length,
+                        get: function(idx) { return idx === undefined ? mapped : mapped[idx]; },
+                        toArray: function() { return mapped; }
+                    };
+                },
+                filter: function(fnOrSel) {
+                    if (typeof fnOrSel === 'function') {
+                        var keep = [];
+                        for (var i = 0; i < arr.length; i++) {
+                            var item = makeCheerioCollection(docID, [arr[i]]);
+                            if (fnOrSel.call(item, i, item)) keep.push(arr[i]);
+                        }
+                        return makeCheerioCollection(docID, keep);
+                    }
+                    return this;
+                },
+                get: function(idx) {
+                    var list = arr.map(function(id){ return makeCheerioCollection(docID, [id]); });
+                    return idx === undefined ? list : list[idx];
+                },
+                toArray: function() { return this.get(); }
+            };
+            if (arr.length === 1) {
+                col[0] = col;
+            } else {
+                for (var k = 0; k < arr.length; k++) col[k] = makeCheerioCollection(docID, [arr[k]]);
+            }
+            return col;
+        }
+        var cheerioModule = {
+            load: function(html) {
+                var docID = __mfCheerioLoad(String(html || ''));
+                var $ = function(sel, ctx) {
+                    if (sel && sel._ids) return sel;
+                    if (typeof sel === 'number') return makeCheerioCollection(docID, [sel]);
+                    var root = (ctx && ctx._ids && ctx._ids.length) ? ctx._ids[0] : docID;
+                    var ids = __mfCheerioSelect(root, String(sel || ''));
+                    return makeCheerioCollection(docID, ids);
+                };
+                $.html = function() { return __mfCheerioText(docID); };
+                $.text = function() { return __mfCheerioText(docID); };
+                $.root = function() { return makeCheerioCollection(docID, [docID]); };
+                return $;
+            }
+        };
+
+        // --- 7) axios module (interceptors, params, maxRedirects===0, arraybuffer, create) ---
+        function createAxiosInstance(defaults) {
+            var reqInterceptors = [];
+            var resInterceptors = [];
+
+            function buildURL(baseURL, url, params, paramsSerializer) {
+                var full = String(url || '');
+                if (baseURL && !/^https?:\/\//i.test(full)) {
+                    full = String(baseURL).replace(/\/+$/, '') + '/' + full.replace(/^\/+/, '');
+                }
+                if (params && typeof params === 'object') {
+                    var q = typeof paramsSerializer === 'function' ? paramsSerializer(params) : qsStringify(params);
+                    if (q) full += (full.indexOf('?') >= 0 ? '&' : '?') + q;
+                }
+                return full;
+            }
+
+            function axiosCall(configOrUrl, maybeConfig) {
+                var cfg = typeof configOrUrl === 'string'
+                    ? Object.assign({ url: configOrUrl }, maybeConfig || {})
+                    : Object.assign({}, configOrUrl || {});
+                var baseHeaders = Object.assign({}, (defaults && defaults.headers && defaults.headers.common) || {}, (defaults && defaults.headers) || {});
+                delete baseHeaders.common; delete baseHeaders.get; delete baseHeaders.post;
+                cfg.headers = Object.assign(baseHeaders, cfg.headers || {});
+                cfg.method = String(cfg.method || (defaults && defaults.method) || 'get').toLowerCase();
+                cfg.baseURL = cfg.baseURL !== undefined ? cfg.baseURL : (defaults && defaults.baseURL);
+                cfg.timeout = cfg.timeout !== undefined ? cfg.timeout : (defaults && defaults.timeout);
+
+                var chain = Promise.resolve(cfg);
+                reqInterceptors.forEach(function(h){ if (h) chain = chain.then(h.fulfilled, h.rejected); });
+                chain = chain.then(function(finalCfg){
+                    if (finalCfg.signal && finalCfg.signal.aborted) {
+                        var cancelErr = new Error('canceled');
+                        cancelErr.code = 'ERR_CANCELED';
+                        throw cancelErr;
+                    }
+                    var url = buildURL(finalCfg.baseURL, finalCfg.url, finalCfg.params, finalCfg.paramsSerializer);
+                    var bodyStr = '';
+                    var bodyIsB64 = false;
+                    var hdrs = {};
+                    Object.keys(finalCfg.headers || {}).forEach(function(k){
+                        var v = finalCfg.headers[k];
+                        if (v !== undefined && v !== null && typeof v !== 'object') hdrs[k] = String(v);
+                    });
+                    if (finalCfg.data !== undefined && finalCfg.data !== null) {
+                        if (typeof finalCfg.data === 'string') {
+                            bodyStr = finalCfg.data;
+                        } else if (finalCfg.data instanceof Uint8Array) {
+                            bodyStr = bytesToB64(finalCfg.data);
+                            bodyIsB64 = true;
+                        } else if (finalCfg.data instanceof ArrayBuffer) {
+                            bodyStr = bytesToB64(new Uint8Array(finalCfg.data));
+                            bodyIsB64 = true;
+                        } else if (finalCfg.data instanceof g.URLSearchParams) {
+                            bodyStr = finalCfg.data.toString();
+                            if (!hdrs['Content-Type'] && !hdrs['content-type']) hdrs['Content-Type'] = 'application/x-www-form-urlencoded';
+                        } else if (typeof finalCfg.data === 'object') {
+                            var ct = (hdrs['Content-Type'] || hdrs['content-type'] || '').toLowerCase();
+                            if (ct.indexOf('application/x-www-form-urlencoded') >= 0) {
+                                bodyStr = qsStringify(finalCfg.data);
+                            } else {
+                                bodyStr = JSON.stringify(finalCfg.data);
+                                if (!ct) hdrs['Content-Type'] = 'application/json';
+                            }
+                        }
+                    }
+                    var timeoutSec = finalCfg.timeout ? Math.min(Math.max(Number(finalCfg.timeout) / 1000, 2), 14) : 10;
+                    var followRedirects = finalCfg.maxRedirects !== 0;
+                    var asArrayBuffer = String(finalCfg.responseType || '').toLowerCase() === 'arraybuffer';
+                    var raw = __nativeHTTP(url, finalCfg.method, hdrs, bodyStr, bodyIsB64, timeoutSec, followRedirects, asArrayBuffer);
+                    var status = Number(raw.status || 0);
+                    var respData;
+                    if (asArrayBuffer) {
+                        respData = b64ToBytes(raw.base64 || '').buffer;
+                    } else if (String(finalCfg.responseType || '').toLowerCase() === 'text') {
+                        respData = String(raw.text || '');
+                    } else {
+                        var t = String(raw.text || '');
+                        respData = t;
+                        if (t && (t[0] === '{' || t[0] === '[')) {
+                            try { respData = JSON.parse(t); } catch(e) {}
+                        }
+                    }
+                    var response = {
+                        data: respData,
+                        status: status,
+                        statusText: String(status),
+                        headers: raw.headers || {},
+                        config: finalCfg,
+                        request: { res: { responseUrl: raw.url || url } }
+                    };
+                    var validate = typeof finalCfg.validateStatus === 'function'
+                        ? finalCfg.validateStatus
+                        : function(s){ return s >= 200 && s < 300; };
+                    if (status === 0 || !validate(status)) {
+                        var err = new Error(raw.error || ('Request failed with status code ' + status));
+                        err.isAxiosError = true;
+                        err.response = response;
+                        err.config = finalCfg;
+                        throw err;
+                    }
+                    return response;
+                });
+                resInterceptors.forEach(function(h){ if (h) chain = chain.then(h.fulfilled, h.rejected); });
+                return chain;
+            }
+
+            axiosCall.request = function(cfg) { return axiosCall(cfg); };
+            axiosCall.get = function(url, cfg) { return axiosCall(Object.assign({}, cfg || {}, { url: url, method: 'get' })); };
+            axiosCall.delete = function(url, cfg) { return axiosCall(Object.assign({}, cfg || {}, { url: url, method: 'delete' })); };
+            axiosCall.head = function(url, cfg) { return axiosCall(Object.assign({}, cfg || {}, { url: url, method: 'head' })); };
+            axiosCall.post = function(url, data, cfg) { return axiosCall(Object.assign({}, cfg || {}, { url: url, method: 'post', data: data })); };
+            axiosCall.put = function(url, data, cfg) { return axiosCall(Object.assign({}, cfg || {}, { url: url, method: 'put', data: data })); };
+            axiosCall.patch = function(url, data, cfg) { return axiosCall(Object.assign({}, cfg || {}, { url: url, method: 'patch', data: data })); };
+            axiosCall.defaults = defaults || { headers: { common: {} } };
+            axiosCall.interceptors = {
+                request: { use: function(f, r){ reqInterceptors.push({ fulfilled: f, rejected: r }); return reqInterceptors.length - 1; }, eject: function(id){ reqInterceptors[id] = null; } },
+                response: { use: function(f, r){ resInterceptors.push({ fulfilled: f, rejected: r }); return resInterceptors.length - 1; }, eject: function(id){ resInterceptors[id] = null; } }
+            };
+            axiosCall.create = function(newDefaults) { return createAxiosInstance(Object.assign({}, defaults || {}, newDefaults || {})); };
+            axiosCall.isAxiosError = function(e) { return !!(e && e.isAxiosError); };
+            axiosCall.CancelToken = { source: function() { return { token: {}, cancel: function(){} }; } };
+            axiosCall.default = axiosCall;
+            return axiosCall;
+        }
+        var axiosModule = createAxiosInstance({ headers: { common: {} } });
+
+        // --- fetch polyfill ---
+        g.fetch = function(url, opts) {
+            opts = opts || {};
+            return axiosModule({
+                url: String(url),
+                method: opts.method || 'GET',
+                headers: opts.headers || {},
+                data: opts.body,
+                responseType: 'text',
+                validateStatus: function() { return true; }
+            }).then(function(res){
+                return {
+                    ok: res.status >= 200 && res.status < 300,
+                    status: res.status,
+                    url: (res.request && res.request.res && res.request.res.responseUrl) || String(url),
+                    headers: { get: function(k){ return res.headers[String(k).toLowerCase()] || null; } },
+                    text: function(){ return Promise.resolve(typeof res.data === 'string' ? res.data : JSON.stringify(res.data)); },
+                    json: function(){ return Promise.resolve(typeof res.data === 'string' ? JSON.parse(res.data) : res.data); }
+                };
+            });
+        };
+
+        // --- CommonJS require() ---
+        var moduleMap = {
+            'axios': axiosModule,
+            'cheerio': cheerioModule,
+            'crypto-js': CryptoJS,
+            'he': heModule,
+            'dayjs': makeDayjs,
+            'qs': qsModule,
+            'big-integer': BigIntBox
+        };
+        g.require = function(name) {
+            var clean = String(name || '').replace(/^node:/, '').trim();
+            if (moduleMap[clean]) return moduleMap[clean];
+            if (clean === 'querystring') return qsModule;
+            if (clean === 'buffer') return { Buffer: BufferPoly };
+            return {};
+        };
+    })();
+    """#
+}
+
+// MARK: - LX Music JS Runtime + Shared EWMA Failover Resolver Pool
+
+final class LXMusicJSRuntime: @unchecked Sendable {
+    static let shared = LXMusicJSRuntime()
+
+    private final class LXContextEntry: @unchecked Sendable {
+        let key: String
+        let scriptHash: String
+        let queue: DispatchQueue
+        let vm: JSVirtualMachine
+        let ctx: JSContext
+        let supportedSources: [String: [String]] // e.g. ["wy": ["128k","320k","flac"]]
+        var lastUsed: Date
+
+        init(key: String, scriptHash: String, queue: DispatchQueue, vm: JSVirtualMachine, ctx: JSContext, supportedSources: [String: [String]]) {
+            self.key = key
+            self.scriptHash = scriptHash
+            self.queue = queue
+            self.vm = vm
+            self.ctx = ctx
+            self.supportedSources = supportedSources
+            self.lastUsed = Date()
+        }
+    }
+
+    private let lock = NSLock()
+    private var pool: [String: LXContextEntry] = [:]
+    private let maxPoolCount = 4
+    private let initQueue = DispatchQueue(label: "meine.lx.init", qos: .userInitiated)
+    private var lifecycleObservers: [NSObjectProtocol] = []
+
+    private init() {
+        #if canImport(UIKit)
+        let nc = NotificationCenter.default
+        let m = nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.evictAll()
+        }
+        let b = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.evictAll()
+        }
+        lifecycleObservers = [m, b]
+        #endif
+    }
+
+    func evictAll() {
+        lock.lock()
+        pool.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    func supportedSources(key: String, script: String) async -> [String: [String]] {
+        await withCheckedContinuation { continuation in
+            initQueue.async { [weak self] in
+                guard let self, let entry = self.acquire(key: key, script: script) else {
+                    continuation.resume(returning: [:])
+                    return
+                }
+                continuation.resume(returning: entry.supportedSources)
+            }
+        }
+    }
+
+    func resolveMusicURL(
+        key: String,
+        script: String,
+        source: String,
+        musicInfo: [String: String],
+        quality: String
+    ) async -> String? {
+        let boxedInfo = (try? JSONSerialization.data(withJSONObject: musicInfo)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return await withCheckedContinuation { continuation in
+            initQueue.async { [weak self] in
+                guard let self, let entry = self.acquire(key: key, script: script) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                entry.queue.async {
+                    let result = self.invokeMusicURLSync(entry: entry, source: source, musicInfoJSON: boxedInfo, quality: quality)
+                    if let jsRef = entry.ctx.jsGlobalContextRef {
+                        JSGarbageCollect(jsRef)
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+    }
+
+    private func acquire(key: String, script: String) -> LXContextEntry? {
+        let hash = StableHash.sha256Hex(of: script)
+        lock.lock()
+        if let existing = pool[key], existing.scriptHash == hash {
+            existing.lastUsed = Date()
+            lock.unlock()
+            return existing
+        }
+        while pool.count >= maxPoolCount,
+              let oldest = pool.values.min(by: { $0.lastUsed < $1.lastUsed }) {
+            pool.removeValue(forKey: oldest.key)
+        }
+        lock.unlock()
+
+        guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else { return nil }
+        installLXSandbox(into: ctx)
+        ctx.evaluateScript(script)
+
+        // Read registered `inited.sources`
+        var sourcesMap: [String: [String]] = [:]
+        if let jsonStr = ctx.evaluateScript("JSON.stringify(globalThis.__lx_inited_sources || {})")?.toString(),
+           let data = jsonStr.data(using: .utf8),
+           let obj = JSONValue.decodeFast(from: data)?.object {
+            for (plat, val) in obj {
+                let qs = val["qualitys"]?.array?.compactMap(\.string) ?? ["128k", "320k"]
+                sourcesMap[plat.lowercased()] = qs
+            }
+        }
+
+        let q = DispatchQueue(label: "meine.lx.ctx.\(key)", qos: .userInitiated)
+        let entry = LXContextEntry(key: key, scriptHash: hash, queue: q, vm: vm, ctx: ctx, supportedSources: sourcesMap)
+        lock.lock()
+        pool[key] = entry
+        lock.unlock()
+        return entry
+    }
+
+    private func invokeMusicURLSync(entry: LXContextEntry, source: String, musicInfoJSON: String, quality: String) -> String? {
+        let ctx = entry.ctx
+        ctx.setObject(source, forKeyedSubscript: "__lx_req_source" as NSString)
+        ctx.setObject(musicInfoJSON, forKeyedSubscript: "__lx_req_info_json" as NSString)
+        ctx.setObject(quality, forKeyedSubscript: "__lx_req_quality" as NSString)
+
+        let callJS = """
+        (function(){
+            globalThis.__lx_done = false;
+            globalThis.__lx_url = "";
+            try {
+                if (typeof globalThis.__lx_request_handler !== 'function') {
+                    globalThis.__lx_done = true;
+                    return;
+                }
+                var info = JSON.parse(globalThis.__lx_req_info_json || '{}');
+                var p = globalThis.__lx_request_handler({
+                    source: globalThis.__lx_req_source,
+                    action: 'musicUrl',
+                    info: { type: globalThis.__lx_req_quality, musicInfo: info }
+                });
+                if (p && typeof p.then === 'function') {
+                    p.then(function(u){
+                        globalThis.__lx_url = typeof u === 'string' ? u : (u && u.url ? String(u.url) : '');
+                        globalThis.__lx_done = true;
+                    }, function(){
+                        globalThis.__lx_done = true;
+                    });
+                } else {
+                    globalThis.__lx_url = typeof p === 'string' ? p : '';
+                    globalThis.__lx_done = true;
+                }
+            } catch (e) {
+                globalThis.__lx_done = true;
+            }
+        })();
+        """
+        ctx.evaluateScript(callJS)
+
+        let deadline = Date().addingTimeInterval(9.5)
+        var ticks = 0
+        while ticks < 12 {
+            if ctx.objectForKeyedSubscript("__lx_done")?.toBool() == true { break }
+            if Date() >= deadline { break }
+            let nextDelay = ctx.evaluateScript("globalThis.__lx_pumpTimers ? globalThis.__lx_pumpTimers() : -1")?.toInt32() ?? -1
+            if ctx.objectForKeyedSubscript("__lx_done")?.toBool() == true { break }
+            if nextDelay < 0 { break }
+            Thread.sleep(forTimeInterval: Double(min(max(Int(nextDelay), 10), 200)) / 1000.0)
+            ticks += 1
+        }
+
+        let url = (ctx.objectForKeyedSubscript("__lx_url")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard url.hasPrefix("http://") || url.hasPrefix("https://") else { return nil }
+        return url
+    }
+
+    private func installLXSandbox(into ctx: JSContext) {
+        let httpBlock: @convention(block) (String, String, [String: Any]?, String?, Double) -> [String: Any] = { url, method, headersDict, bodyStr, timeout in
+            var hdrs: [String: String] = [:]
+            if let headersDict {
+                for (k, v) in headersDict {
+                    let s = String(describing: v)
+                    if !s.isEmpty && s != "<null>" && s != "undefined" { hdrs[k] = s }
+                }
+            }
+            let bodyData = (bodyStr?.isEmpty == false) ? bodyStr?.data(using: .utf8) : nil
+            return MusicPluginHTTPBridge.performSync(
+                urlString: url,
+                method: method,
+                headers: hdrs,
+                bodyData: bodyData,
+                timeout: timeout,
+                followRedirects: true,
+                asArrayBuffer: false
+            )
+        }
+        ctx.setObject(httpBlock, forKeyedSubscript: "__lxNativeHTTP" as NSString)
+
+        let md5Block: @convention(block) (String) -> String = { text in
+            MusicCryptoBridge.md5Hex(Data(text.utf8))
+        }
+        ctx.setObject(md5Block, forKeyedSubscript: "__lxMD5" as NSString)
+
+        let b64EncBlock: @convention(block) (String) -> String = { text in
+            Data(text.utf8).base64EncodedString()
+        }
+        ctx.setObject(b64EncBlock, forKeyedSubscript: "__lxUTF8ToB64" as NSString)
+
+        let b64DecBlock: @convention(block) (String) -> String = { b64 in
+            guard let d = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return "" }
+            return String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1) ?? ""
+        }
+        ctx.setObject(b64DecBlock, forKeyedSubscript: "__lxB64ToUTF8" as NSString)
+
+        ctx.evaluateScript(Self.lxBootstrapJS)
+    }
+
+    private static let lxBootstrapJS: String = #"""
+    (function(){
+        var g = typeof globalThis !== 'undefined' ? globalThis : this;
+        g.window = g;
+        g.console = g.console || { log: function(){}, warn: function(){}, error: function(){} };
+
+        var __tSeq = 1, __timers = [];
+        g.setTimeout = function(fn, ms) {
+            var id = __tSeq++;
+            __timers.push({ id: id, fn: fn, due: Date.now() + Math.max(0, Number(ms) || 0) });
+            return id;
+        };
+        g.clearTimeout = function(id) {
+            for (var i = __timers.length - 1; i >= 0; i--) if (__timers[i].id === id) __timers.splice(i, 1);
+        };
+        g.__lx_pumpTimers = function() {
+            if (!__timers.length) return -1;
+            __timers.sort(function(a, b){ return a.due - b.due; });
+            var now = Date.now(), ran = false;
+            while (__timers.length && __timers[0].due <= now) {
+                var item = __timers.shift(); ran = true;
+                try { if (typeof item.fn === 'function') item.fn(); } catch(e) {}
+            }
+            if (!__timers.length) return ran ? 0 : -1;
+            return Math.max(0, __timers[0].due - Date.now());
+        };
+
+        var EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' };
+        g.__lx_inited_sources = {};
+        g.__lx_request_handler = null;
+
+        g.lx = {
+            EVENT_NAMES: EVENT_NAMES,
+            version: '2.0.0',
+            env: 'mobile',
+            currentScriptInfo: { name: 'MeineLX', version: '2.0.0', rawScript: '' },
+            on: function(eventName, handler) {
+                if (eventName === EVENT_NAMES.request) g.__lx_request_handler = handler;
+            },
+            send: function(eventName, data) {
+                if (eventName === EVENT_NAMES.inited && data && data.sources) {
+                    g.__lx_inited_sources = data.sources;
+                }
+                return Promise.resolve();
+            },
+            request: function(url, options, callback) {
+                var opts = options || {};
+                var cb = typeof options === 'function' ? options : callback;
+                var method = String(opts.method || 'get').toUpperCase();
+                var headers = Object.assign({}, opts.headers || {});
+                var bodyStr = '';
+                if (opts.body !== undefined && opts.body !== null) {
+                    if (typeof opts.body === 'string') bodyStr = opts.body;
+                    else {
+                        bodyStr = JSON.stringify(opts.body);
+                        if (!headers['Content-Type'] && !headers['content-type']) headers['Content-Type'] = 'application/json';
+                    }
+                } else if (opts.form && typeof opts.form === 'object') {
+                    bodyStr = Object.keys(opts.form).map(function(k){ return encodeURIComponent(k) + '=' + encodeURIComponent(String(opts.form[k])); }).join('&');
+                    if (!headers['Content-Type'] && !headers['content-type']) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+                }
+                var timeout = opts.timeout ? Math.min(Math.max(Number(opts.timeout) / 1000, 2), 12) : 9;
+                var raw = __lxNativeHTTP(String(url), method, headers, bodyStr, timeout);
+                var status = Number(raw.status || 0);
+                var txt = String(raw.text || '');
+                var parsedBody = txt;
+                if (txt && (txt[0] === '{' || txt[0] === '[')) {
+                    try { parsedBody = JSON.parse(txt); } catch(e) {}
+                }
+                var err = status === 0 ? new Error(raw.error || 'Network error') : null;
+                var resp = { statusCode: status, statusMessage: String(status), headers: raw.headers || {}, body: parsedBody, raw: txt };
+                if (typeof cb === 'function') {
+                    try { cb(err, resp, parsedBody); } catch(e) {}
+                }
+                return function cancel() {};
+            },
+            utils: {
+                buffer: {
+                    from: function(str, enc) {
+                        var e = String(enc || 'utf8').toLowerCase();
+                        if (e === 'base64') return { _b64: String(str) };
+                        return { _b64: __lxUTF8ToB64(String(str || '')) };
+                    },
+                    bufToString: function(buf, enc) {
+                        var b64 = (buf && buf._b64) ? buf._b64 : String(buf || '');
+                        var e = String(enc || 'utf8').toLowerCase();
+                        if (e === 'base64') return b64;
+                        return __lxB64ToUTF8(b64);
+                    }
+                },
+                crypto: {
+                    md5: function(s) { return __lxMD5(String(s || '')); },
+                    randomBytes: function(n) {
+                        var s = '';
+                        for (var i = 0; i < n; i++) s += String.fromCharCode(Math.floor(Math.random() * 256));
+                        return { _b64: __lxUTF8ToB64(s) };
+                    },
+                    aesEncrypt: function(buf) { return buf; },
+                    rsaEncrypt: function(buf) { return buf; }
+                },
+                zlib: {
+                    inflate: function(buf) { return Promise.resolve(buf); },
+                    deflate: function(buf) { return Promise.resolve(buf); }
+                }
+            }
+        };
+    })();
+    """#
+}
+
+/// Shared multi-LX audio resolver pool with EWMA latency tracking & 5-minute dead cooldown.
+actor LXAudioResolverPool {
+    static let shared = LXAudioResolverPool()
+
+    struct ResolverDescriptor: Sendable {
+        var key: String
+        var name: String
+        var scriptURL: String
+        var platforms: [String]
+    }
+
+    private struct HealthRecord {
+        var ewmaMs: Double = 900
+        var deadUntil: Date = .distantPast
+    }
+
+    private var health: [String: HealthRecord] = [:]
+
+    /// Default verified LX resolvers bundled via GitHub raw URLs as automatic fallback when user only installed NetEase/Deezer!
+    private static let builtInFallbackResolvers: [ResolverDescriptor] = [
+        ResolverDescriptor(key: "lx_changqing", name: "LX · ChangQing", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_changqing.js", platforms: ["wy", "tx", "kw", "mg"]),
+        ResolverDescriptor(key: "lx_xinghai", name: "LX · XingHai", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_xinghai.js", platforms: ["wy", "tx", "kw", "mg"]),
+        ResolverDescriptor(key: "lx_flower", name: "LX · Flower", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_flower.js", platforms: ["wy", "tx", "kw", "mg"]),
+        ResolverDescriptor(key: "lx_feichangdao", name: "LX · FeiChangDao", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_feichangdao.js", platforms: ["kw"])
+    ]
+
+    func resolve(
+        platform: String,
+        musicInfo: [String: String],
+        preferredQuality: MeineMusicQuality,
+        installedUpstreams: [UpstreamDescriptor]
+    ) async -> MeineResolvedAudioStream? {
+        let plat = platform.lowercased()
+
+        // Gather user-installed `.lx` resolvers first, then append verified defaults without duplicating keys
+        var candidates: [ResolverDescriptor] = []
+        var seenKeys: Set<String> = []
+        for u in installedUpstreams where u.enabled && u.kind == .meineMusic {
+            let eng = (u.config["engine"]?.string ?? "").lowercased()
+            guard eng == "lx" else { continue }
+            let key = u.config["key"]?.string ?? u.id
+            guard let sURL = u.config["scriptURL"]?.string, !sURL.isEmpty else { continue }
+            let plats = u.config["platforms"]?.array?.compactMap { $0.string?.lowercased() } ?? []
+            if !plats.isEmpty && !plats.contains(plat) { continue }
+            if seenKeys.insert(key).inserted {
+                let displayName = u.name ?? u.config["name"]?.string ?? key
+                candidates.append(ResolverDescriptor(key: key, name: displayName, scriptURL: sURL, platforms: plats))
+            }
+        }
+        for def in Self.builtInFallbackResolvers where def.platforms.contains(plat) {
+            if seenKeys.insert(def.key).inserted {
+                candidates.append(def)
+            }
+        }
+
+        let now = Date()
+        let sorted = candidates.sorted { lhs, rhs in
+            let lKey = "\(lhs.key)|\(plat)"
+            let rKey = "\(rhs.key)|\(plat)"
+            let lRec = health[lKey] ?? HealthRecord()
+            let rRec = health[rKey] ?? HealthRecord()
+            let lDead = lRec.deadUntil > now
+            let rDead = rRec.deadUntil > now
+            if lDead != rDead { return !lDead }
+            return lRec.ewmaMs < rRec.ewmaMs
+        }
+
+        for resolver in sorted.prefix(4) {
+            let hKey = "\(resolver.key)|\(plat)"
+            if let rec = health[hKey], rec.deadUntil > Date() { continue }
+            guard let script = await MusicFreeJSRuntime.shared.loadScript(from: resolver.scriptURL) else {
+                markFailed(hKey)
+                continue
+            }
+            let supported = await LXMusicJSRuntime.shared.supportedSources(key: resolver.key, script: script)
+            if !supported.isEmpty && supported[plat] == nil {
+                continue
+            }
+            let allowedQ = Set(supported[plat] ?? ["128k", "320k", "flac", "flac24bit"])
+            let chain = preferredQuality.lxFallbackChain.filter { allowedQ.contains($0) }
+            let tryQualities = chain.isEmpty ? ["320k", "128k"] : chain
+
+            let t0 = Date()
+            for q in tryQualities {
+                if let urlStr = await LXMusicJSRuntime.shared.resolveMusicURL(
+                    key: resolver.key,
+                    script: script,
+                    source: plat,
+                    musicInfo: musicInfo,
+                    quality: q
+                ), Self.looksPlayableAudioURL(urlStr) {
+                    let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
+                    markHealthy(hKey, ms: elapsedMs)
+                    let actualQ = MeineMusicQuality.fromBadgeOrLX(q)
+                    let mime = urlStr.lowercased().contains(".flac") ? "audio/flac"
+                        : (urlStr.lowercased().contains(".m4a") ? "audio/mp4" : "audio/mpeg")
+                    return MeineResolvedAudioStream(
+                        streamURL: urlStr,
+                        headers: [:],
+                        actualQuality: actualQ,
+                        mimeHint: mime,
+                        lyrics: nil,
+                        isPreview: false,
+                        providerName: resolver.name
+                    )
+                }
+            }
+            markFailed(hKey)
+        }
+        return nil
+    }
+
+    private func markHealthy(_ key: String, ms: Double) {
+        var rec = health[key] ?? HealthRecord()
+        rec.ewmaMs = rec.ewmaMs * 0.65 + ms * 0.35
+        rec.deadUntil = .distantPast
+        health[key] = rec
+    }
+
+    private func markFailed(_ key: String) {
+        var rec = health[key] ?? HealthRecord()
+        rec.deadUntil = Date().addingTimeInterval(300) // 5-minute cooldown
+        health[key] = rec
+    }
+
+    private static func looksPlayableAudioURL(_ raw: String) -> Bool {
+        let low = raw.lowercased()
+        guard low.hasPrefix("http://") || low.hasPrefix("https://") else { return false }
+        if low.contains("trial") && low.contains("error") { return false }
+        return true
+    }
+}
+
+// MARK: - Native Music & Lyrics Engines (SoundCloud, Audius, Deezer, NetEase, Paxsenix, Boidu, lrc.red, KuGou KRC)
+
+enum MeineNativeMusicEngine {
+    // MARK: SoundCloud (7-day cached reverse-chunk client_id + auto-rotate on 401/403)
+    private actor SoundCloudClientIDStore {
+        static let shared = SoundCloudClientIDStore()
+        private let udKey = "meine.soundcloud.client_id.v1"
+        private let udTimeKey = "meine.soundcloud.client_id.ts.v1"
+        private var cachedID: String?
+        private var cachedAt: Date = .distantPast
+
+        func getClientID(forceRefresh: Bool = false) async -> String? {
+            if !forceRefresh {
+                if let cachedID, Date().timeIntervalSince(cachedAt) < 7 * 86400 {
+                    return cachedID
+                }
+                if let saved = UserDefaults.standard.string(forKey: udKey),
+                   !saved.isEmpty {
+                    let ts = UserDefaults.standard.double(forKey: udTimeKey)
+                    if ts > 0 && Date().timeIntervalSince1970 - ts < 7 * 86400 {
+                        cachedID = saved
+                        cachedAt = Date(timeIntervalSince1970: ts)
+                        return saved
+                    }
+                }
+            }
+            // Scrape SoundCloud web homepage and inspect JS chunks in reverse order (client_id lives in last app-*.js)
+            guard let homeURL = URL(string: "https://soundcloud.com") else { return nil }
+            var req = URLRequest(url: homeURL)
+            req.timeoutInterval = 10
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+            guard let (htmlData, _) = try? await MeineNetwork.apiSession.data(for: req),
+                  let html = String(data: htmlData, encoding: .utf8) else { return nil }
+
+            let rx = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^\s"']+\.js"#)
+            let matches = rx?.matches(in: html, range: NSRange(html.startIndex..., in: html)) ?? []
+            let scriptURLs = matches.compactMap { m -> String? in
+                Range(m.range, in: html).map { String(html[$0]) }
+            }
+            let cidRx = try? NSRegularExpression(pattern: #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']"#)
+            for jsURLStr in scriptURLs.reversed().prefix(8) {
+                guard let u = URL(string: jsURLStr) else { continue }
+                var jReq = URLRequest(url: u)
+                jReq.timeoutInterval = 8
+                guard let (jData, _) = try? await MeineNetwork.apiSession.data(for: jReq),
+                      let js = String(data: jData, encoding: .utf8) else { continue }
+                if let m = cidRx?.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: js) {
+                    let cid = String(js[r])
+                    cachedID = cid
+                    cachedAt = Date()
+                    UserDefaults.standard.set(cid, forKey: udKey)
+                    UserDefaults.standard.set(cachedAt.timeIntervalSince1970, forKey: udTimeKey)
+                    return cid
+                }
+            }
+            return nil
+        }
+    }
+
+    static func fetchSoundCloudCatalog(page: Int, query: String?) async -> [CatalogItem] {
+        guard let cid = await SoundCloudClientIDStore.shared.getClientID() else { return [] }
+        let limit = 25
+        let offset = max(0, (page - 1) * limit)
+        let urlStr: String
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+            urlStr = "https://api-v2.soundcloud.com/search/tracks?q=\(q)&client_id=\(cid)&limit=\(limit)&offset=\(offset)"
+        } else {
+            urlStr = "https://api-v2.soundcloud.com/charts?kind=top&genre=soundcloud%3Agenres%3Aall-music&client_id=\(cid)&limit=\(limit)&offset=\(offset)"
+        }
+        guard let data = await fetchWithSoundCloudRetry(urlStr: urlStr),
+              let root = JSONValue.decodeFast(from: data) else { return [] }
+        let rows = root["collection"]?.array ?? []
+        return rows.compactMap { row -> CatalogItem? in
+            let trackObj = row["track"] ?? row
+            guard let idNum = trackObj["id"]?.stringified, !idNum.isEmpty,
+                  let title = trackObj["title"]?.string, !title.isEmpty else { return nil }
+            let artist = trackObj["user"]?["username"]?.string ?? "SoundCloud"
+            let rawArt = trackObj["artwork_url"]?.string ?? trackObj["user"]?["avatar_url"]?.string
+            let art = rawArt?.replacingOccurrences(of: "-large.", with: "-t500x500.")
+            let durSec = (trackObj["duration"]?.double ?? 0) / 1000.0
+            let transcodings = trackObj["media"]?["transcodings"]?.array ?? []
+            var progressiveURL: String?
+            var hlsURL: String?
+            for t in transcodings {
+                let proto = t["format"]?["protocol"]?.string ?? ""
+                let u = t["url"]?.string ?? ""
+                if proto == "progressive" && progressiveURL == nil { progressiveURL = u }
+                else if proto == "hls" && hlsURL == nil { hlsURL = u }
+            }
+            let transcodeTarget = progressiveURL ?? hlsURL ?? ""
+            guard !transcodeTarget.isEmpty else { return nil }
+            let payload = MeineMusicTrackPayload(
+                engine: .native,
+                pluginKey: "soundcloud",
+                scriptURL: nil,
+                trackID: idNum,
+                platform: "sc",
+                title: title,
+                artist: artist,
+                album: nil,
+                duration: durSec > 0 ? durSec : nil,
+                artwork: art,
+                extraURL: transcodeTarget,
+                rawItemJSON: nil
+            )
+            let streamScheme = MeineMusicUpstreamEngine.buildTrackURL(payload)
+            return CatalogItem(
+                id: "sc_\(idNum)",
+                title: title,
+                subtitle: artist,
+                kind: .music,
+                symbol: "music.note",
+                streamURL: streamScheme,
+                coverURL: art,
+                badge: progressiveURL != nil ? "SoundCloud · MP3" : "SoundCloud · HLS",
+                duration: durSec > 0 ? durSec : nil,
+                artist: artist,
+                album: "SoundCloud",
+                detailURL: streamScheme
+            )
+        }
+    }
+
+    static func resolveSoundCloudStream(transcodeURL: String) async -> MeineResolvedAudioStream? {
+        guard !transcodeURL.isEmpty, let cid = await SoundCloudClientIDStore.shared.getClientID() else { return nil }
+        let sep = transcodeURL.contains("?") ? "&" : "?"
+        let full = "\(transcodeURL)\(sep)client_id=\(cid)"
+        guard let data = await fetchWithSoundCloudRetry(urlStr: full),
+              let url = JSONValue.decodeFast(from: data)?["url"]?.string,
+              url.hasPrefix("http") else { return nil }
+        let isHLS = url.lowercased().contains(".m3u8")
+        return MeineResolvedAudioStream(
+            streamURL: url,
+            headers: [:],
+            actualQuality: .high320,
+            mimeHint: isHLS ? nil : "audio/mpeg",
+            lyrics: nil,
+            isPreview: false,
+            providerName: "SoundCloud"
+        )
+    }
+
+    private static func fetchWithSoundCloudRetry(urlStr: String) async -> Data? {
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else { return nil }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(code) { return data }
+        if code == 401 || code == 403, let newCID = await SoundCloudClientIDStore.shared.getClientID(forceRefresh: true) {
+            if var comps = URLComponents(string: urlStr) {
+                var items = (comps.queryItems ?? []).filter { $0.name != "client_id" }
+                items.append(URLQueryItem(name: "client_id", value: newCID))
+                comps.queryItems = items
+                if let retryURL = comps.url {
+                    var r2 = URLRequest(url: retryURL)
+                    r2.timeoutInterval = 12
+                    r2.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                    if let (d2, resp2) = try? await MeineNetwork.apiSession.data(for: r2),
+                       (200..<300).contains((resp2 as? HTTPURLResponse)?.statusCode ?? 0) {
+                        return d2
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: Audius Hi-Fi (320kbps MP3 direct streaming)
+    private actor AudiusHostCache {
+        static let shared = AudiusHostCache()
+        private var host: String?
+        private var fetchedAt: Date = .distantPast
+
+        func discoveryHost() async -> String {
+            if let host, Date().timeIntervalSince(fetchedAt) < 1800 { return host }
+            if let url = URL(string: "https://api.audius.co"),
+               let (data, _) = try? await MeineNetwork.apiSession.data(from: url),
+               let arr = JSONValue.decodeFast(from: data)?["data"]?.array,
+               let first = arr.first?.string, first.hasPrefix("http") {
+                host = first.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                fetchedAt = Date()
+                return host!
+            }
+            return "https://discoveryprovider.audius.co"
+        }
+    }
+
+    static func fetchAudiusCatalog(page: Int, query: String?) async -> [CatalogItem] {
+        let host = await AudiusHostCache.shared.discoveryHost()
+        let limit = 25
+        let offset = max(0, (page - 1) * limit)
+        let urlStr: String
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+            urlStr = "\(host)/v1/tracks/search?query=\(q)&app_name=Meine&limit=\(limit)&offset=\(offset)"
+        } else {
+            urlStr = "\(host)/v1/tracks/trending?app_name=Meine&limit=\(limit)&offset=\(offset)"
+        }
+        guard let url = URL(string: urlStr),
+              let (data, resp) = try? await MeineNetwork.apiSession.data(from: url),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let rows = JSONValue.decodeFast(from: data)?["data"]?.array else { return [] }
+
+        return rows.compactMap { row -> CatalogItem? in
+            guard let id = row["id"]?.string, !id.isEmpty,
+                  let title = row["title"]?.string, !title.isEmpty else { return nil }
+            let artist = row["user"]?["name"]?.string ?? row["user"]?["handle"]?.string ?? "Audius"
+            let art = row["artwork"]?["480x480"]?.string ?? row["artwork"]?["150x150"]?.string
+            let dur = row["duration"]?.double
+            let streamDirect = "\(host)/v1/tracks/\(id)/stream?app_name=Meine"
+            let payload = MeineMusicTrackPayload(
+                engine: .native,
+                pluginKey: "audius",
+                scriptURL: nil,
+                trackID: id,
+                platform: "audius",
+                title: title,
+                artist: artist,
+                album: nil,
+                duration: dur,
+                artwork: art,
+                extraURL: streamDirect,
+                rawItemJSON: nil
+            )
+            let scheme = MeineMusicUpstreamEngine.buildTrackURL(payload)
+            return CatalogItem(
+                id: "audius_\(id)",
+                title: title,
+                subtitle: artist,
+                kind: .music,
+                symbol: "music.note",
+                streamURL: scheme,
+                coverURL: art,
+                badge: "Audius · 320k",
+                duration: dur,
+                artist: artist,
+                album: "Audius",
+                detailURL: scheme
+            )
+        }
+    }
+
+    // MARK: Deezer Charts & Search (Cross-Matched Full Track -> Fresh 30s Preview fallback)
+    static func fetchDeezerCatalog(page: Int, query: String?) async -> [CatalogItem] {
+        let limit = 25
+        let index = max(0, (page - 1) * limit)
+        let urlStr: String
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+            urlStr = "https://api.deezer.com/search?q=\(q)&limit=\(limit)&index=\(index)"
+        } else {
+            urlStr = "https://api.deezer.com/chart/0/tracks?limit=\(limit)&index=\(index)"
+        }
+        guard let url = URL(string: urlStr),
+              let (data, resp) = try? await MeineNetwork.apiSession.data(from: url),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let rows = JSONValue.decodeFast(from: data)?["data"]?.array else { return [] }
+
+        return rows.compactMap { row -> CatalogItem? in
+            guard let id = row["id"]?.stringified, !id.isEmpty,
+                  let title = row["title"]?.string, !title.isEmpty else { return nil }
+            let artist = row["artist"]?["name"]?.string ?? "Deezer"
+            let album = row["album"]?["title"]?.string
+            let art = row["album"]?["cover_big"]?.string ?? row["album"]?["cover_medium"]?.string
+            let dur = row["duration"]?.double
+            let preview = row["preview"]?.string
+            let payload = MeineMusicTrackPayload(
+                engine: .native,
+                pluginKey: "deezer",
+                scriptURL: nil,
+                trackID: id,
+                platform: "deezer",
+                title: title,
+                artist: artist,
+                album: album,
+                duration: dur,
+                artwork: art,
+                extraURL: preview,
+                rawItemJSON: nil
+            )
+            let scheme = MeineMusicUpstreamEngine.buildTrackURL(payload)
+            return CatalogItem(
+                id: "deezer_\(id)",
+                title: title,
+                subtitle: artist,
+                kind: .music,
+                symbol: "music.note",
+                streamURL: scheme,
+                coverURL: art,
+                badge: "Deezer",
+                duration: dur,
+                artist: artist,
+                album: album,
+                detailURL: scheme
+            )
+        }
+    }
+
+    static func resolveDeezerFullTrack(
+        payload: MeineMusicTrackPayload,
+        preferredQuality: MeineMusicQuality,
+        installedUpstreams: [UpstreamDescriptor]
+    ) async -> MeineResolvedAudioStream? {
+        let q = "\(payload.title) \(payload.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        // 1) Cross-match via NetEase + LX Resolver (high hit-rate for global pop/V-Pop/K-Pop/C-Pop with duration check ±6s)
+        let neCandidates = await searchNetEaseRaw(query: q, limit: 6)
+        if let matched = bestDurationMatch(candidates: neCandidates.map { ($0.title, $0.artist, $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration) {
+            if let resolved = await LXAudioResolverPool.shared.resolve(
+                platform: "wy",
+                musicInfo: ["songmid": matched.id, "id": matched.id, "name": matched.title, "singer": matched.artist],
+                preferredQuality: preferredQuality,
+                installedUpstreams: installedUpstreams
+            ) {
+                return resolved
+            }
+        }
+        // 2) Cross-match via Audius 320k
+        let audiusTracks = await fetchAudiusCatalog(page: 1, query: q)
+        if let hit = bestDurationMatch(candidates: audiusTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration),
+           let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
+           let direct = parsed.extraURL, !direct.isEmpty {
+            return MeineResolvedAudioStream(streamURL: direct, headers: [:], actualQuality: .high320, mimeHint: "audio/mpeg", lyrics: nil, isPreview: false, providerName: "Audius Cross-Match")
+        }
+        // 3) Cross-match via SoundCloud
+        let scTracks = await fetchSoundCloudCatalog(page: 1, query: q)
+        if let hit = bestDurationMatch(candidates: scTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration),
+           let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
+           let transcode = parsed.extraURL,
+           let scStream = await resolveSoundCloudStream(transcodeURL: transcode) {
+            return scStream
+        }
+        // 4) Refresh Deezer track API for an unexpired preview URL (marked isPreview = true!)
+        if let u = URL(string: "https://api.deezer.com/track/\(payload.trackID)"),
+           let (data, _) = try? await MeineNetwork.apiSession.data(from: u),
+           let freshPreview = JSONValue.decodeFast(from: data)?["preview"]?.string,
+           freshPreview.hasPrefix("http") {
+            return MeineResolvedAudioStream(streamURL: freshPreview, headers: [:], actualQuality: .standard128, mimeHint: "audio/mpeg", lyrics: nil, isPreview: true, providerName: "Deezer Preview 30s")
+        }
+        if let fallback = payload.extraURL, fallback.hasPrefix("http") {
+            return MeineResolvedAudioStream(streamURL: fallback, headers: [:], actualQuality: .standard128, mimeHint: "audio/mpeg", lyrics: nil, isPreview: true, providerName: "Deezer Preview 30s")
+        }
+        return nil
+    }
+
+    // MARK: NetEase Native (Search + Hot Chart + LX 320k/FLAC + Bilingual YRC+tlyric TTML)
+    struct NetEaseRawSong: Sendable {
+        var id: String
+        var title: String
+        var artist: String
+        var album: String?
+        var artwork: String?
+        var duration: Double?
+    }
+
+    static func searchNetEaseRaw(query: String, limit: Int = 25, offset: Int = 0) async -> [NetEaseRawSong] {
+        guard let url = URL(string: "https://music.163.com/api/search/get/web") else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        req.httpBody = "s=\(encoded)&type=1&offset=\(offset)&limit=\(limit)".data(using: .utf8)
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let songs = JSONValue.decodeFast(from: data)?["result"]?["songs"]?.array else { return [] }
+        return songs.compactMap { row -> NetEaseRawSong? in
+            guard let id = row["id"]?.stringified, !id.isEmpty,
+                  let title = row["name"]?.string, !title.isEmpty else { return nil }
+            let artists = (row["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
+            let album = row["album"]?["name"]?.string
+            let pic = row["album"]?["picUrl"]?.string?.replacingOccurrences(of: "http://", with: "https://")
+            let dur = (row["duration"]?.double ?? 0) / 1000.0
+            return NetEaseRawSong(id: id, title: title, artist: artists.isEmpty ? "NetEase" : artists, album: album, artwork: pic, duration: dur > 0 ? dur : nil)
+        }
+    }
+
+    static func fetchNetEaseCatalog(page: Int, query: String?) async -> [CatalogItem] {
+        let songs: [NetEaseRawSong]
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            songs = await searchNetEaseRaw(query: query, limit: 25, offset: max(0, (page - 1) * 25))
+        } else {
+            // NetEase Hot Chart (playlist id 3778678)
+            guard let url = URL(string: "https://music.163.com/api/playlist/detail?id=3778678") else { return [] }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 10
+            req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            if let (data, _) = try? await MeineNetwork.apiSession.data(for: req),
+               let tracks = JSONValue.decodeFast(from: data)?["result"]?["tracks"]?.array {
+                let start = max(0, (page - 1) * 25)
+                let slice = tracks.dropFirst(start).prefix(25)
+                songs = slice.compactMap { row -> NetEaseRawSong? in
+                    guard let id = row["id"]?.stringified, !id.isEmpty,
+                          let title = row["name"]?.string, !title.isEmpty else { return nil }
+                    let artists = (row["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
+                    let album = row["album"]?["name"]?.string
+                    let pic = row["album"]?["picUrl"]?.string?.replacingOccurrences(of: "http://", with: "https://")
+                    let dur = (row["duration"]?.double ?? 0) / 1000.0
+                    return NetEaseRawSong(id: id, title: title, artist: artists.isEmpty ? "NetEase" : artists, album: album, artwork: pic, duration: dur > 0 ? dur : nil)
+                }
+            } else {
+                songs = []
+            }
+        }
+        return songs.map { s in
+            let payload = MeineMusicTrackPayload(
+                engine: .native,
+                pluginKey: "netease-native",
+                scriptURL: nil,
+                trackID: s.id,
+                platform: "wy",
+                title: s.title,
+                artist: s.artist,
+                album: s.album,
+                duration: s.duration,
+                artwork: s.artwork,
+                extraURL: nil,
+                rawItemJSON: nil
+            )
+            let scheme = MeineMusicUpstreamEngine.buildTrackURL(payload)
+            return CatalogItem(
+                id: "wy_\(s.id)",
+                title: s.title,
+                subtitle: s.artist,
+                kind: .music,
+                symbol: "music.note",
+                streamURL: scheme,
+                coverURL: s.artwork,
+                badge: "NetEase · YRC",
+                duration: s.duration,
+                artist: s.artist,
+                album: s.album,
+                detailURL: scheme
+            )
+        }
+    }
+
+    // MARK: Paxsenix Apple Music Syllable TTML (Duration-Scored iTunes limit=8 + Space-Preserving TTML)
+    static func fetchPaxsenixAppleTTML(title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+
+        let term = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "term", value: term),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "8")
+        ]
+        guard let searchURL = comps.url,
+              let (sData, sResp) = try? await MeineNetwork.apiSession.data(from: searchURL),
+              (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let results = JSONValue.decodeFast(from: sData)?["results"]?.array,
+              !results.isEmpty else { return nil }
+
+        // Score top 8 iTunes candidates (strict ±4s duration bonus, penalize live/remix/karaoke unless queried)
+        let qLower = (title + " " + cleanArtist).lowercased()
+        var scored: [(id: String, score: Double)] = []
+        for row in results {
+            guard let tid = row["trackId"]?.stringified, !tid.isEmpty,
+                  let rTitle = row["trackName"]?.string else { continue }
+            let rArtist = row["artistName"]?.string ?? ""
+            let rDur = (row["trackTimeMillis"]?.double ?? 0) / 1000.0
+            var score = titleMatchScore(target: cleanTitle, candidate: rTitle) * 60.0
+            if !cleanArtist.isEmpty {
+                score += titleMatchScore(target: cleanArtist, candidate: rArtist) * 40.0
+            }
+            if let duration, duration > 15, rDur > 15 {
+                let diff = abs(duration - rDur)
+                if diff <= 4.0 { score += 30.0 - diff * 3.0 }
+                else if diff <= 10.0 { score += 6.0 }
+                else { score -= min(35.0, diff) }
+            }
+            let rLow = rTitle.lowercased()
+            for noise in ["live", "remix", "karaoke", "instrumental", "sped up", "slowed"] {
+                if rLow.contains(noise) && !qLower.contains(noise) { score -= 22.0 }
+            }
+            scored.append((tid, score))
+        }
+        scored.sort { $0.score > $1.score }
+        guard let best = scored.first, best.score >= 25.0 else { return nil }
+
+        // Fetch Apple Music Syllable Lyrics from Paxsenix
+        guard let pURL = URL(string: "https://lyrics.paxsenix.org/apple-music/lyrics?id=\(best.id)") else { return nil }
+        var req = URLRequest(url: pURL)
+        req.timeoutInterval = 8
+        req.setValue("MeineiOS/5.27", forHTTPHeaderField: "User-Agent")
+        guard let (pData, pResp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((pResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let converted = convertPaxsenixJSONToTTML(pData) else { return nil }
+
+        return MeineResolvedLyricCandidate(
+            id: "paxsenix:\(best.id)",
+            provider: "Paxsenix",
+            label: converted.isWordSynced ? "Apple Music · Từng chữ (TTML)" : "Apple Music · Theo câu (TTML)",
+            formatRaw: "ttml",
+            text: converted.ttml,
+            isWordSynced: converted.isWordSynced,
+            hasTranslation: false,
+            priority: converted.isWordSynced ? 100 : 72
+        )
+    }
+
+    /// Converts Paxsenix `Syllable` or `Line` JSON payload into strict XML-escaped TTML,
+    /// preserving exact word boundaries (`part == false` inserts literal space between spans, `part == true` joins syllables without space)
+    /// and mapping `oppositeTurn -> ttm:agent="v2"` + `backgroundText -> <span ttm:role="x-bg">`.
+    static func convertPaxsenixJSONToTTML(_ data: Data) -> (ttml: String, isWordSynced: Bool)? {
+        guard let root = JSONValue.decodeFast(from: data)?.object else { return nil }
+        if let rawTTML = root["ttml"]?.string, rawTTML.contains("<tt") {
+            let wordSynced = rawTTML.contains("<span") && rawTTML.contains("begin=")
+            return (rawTTML, wordSynced)
+        }
+        guard let contentArr = root["content"]?.array, !contentArr.isEmpty else { return nil }
+        let typeStr = (root["type"]?.string ?? "").lowercased()
+        let hasWordSpans = typeStr == "syllable" || contentArr.contains { ($0["text"]?.array?.isEmpty == false) }
+
+        var linesXML: [String] = []
+        for row in contentArr {
+            let lineBeginMs = row["timestamp"]?.double ?? 0
+            let lineEndMs = row["endtime"]?.double ?? (lineBeginMs + 3500)
+            let opposite = row["oppositeTurn"]?.bool ?? false
+            let agentAttr = opposite ? " ttm:agent=\"v2\"" : " ttm:agent=\"v1\""
+            let beginStr = formatTTMLTime(ms: lineBeginMs)
+            let endStr = formatTTMLTime(ms: max(lineEndMs, lineBeginMs + 200))
+
+            if let syllables = row["text"]?.array, !syllables.isEmpty {
+                var spans = ""
+                for (idx, syl) in syllables.enumerated() {
+                    let wordText = xmlEscape(syl["text"]?.string ?? "")
+                    guard !wordText.isEmpty else { continue }
+                    let sMs = syl["timestamp"]?.double ?? lineBeginMs
+                    let eMs = syl["endtime"]?.double ?? max(sMs + 150, lineEndMs)
+                    let isPart = syl["part"]?.bool ?? false
+                    spans += "<span begin=\"\(formatTTMLTime(ms: sMs))\" end=\"\(formatTTMLTime(ms: eMs))\">\(wordText)</span>"
+                    if !isPart && idx < syllables.count - 1 {
+                        spans += " "
+                    }
+                }
+                if let bgArr = row["backgroundText"]?.array, !bgArr.isEmpty {
+                    var bgSpans = ""
+                    for (bIdx, bg) in bgArr.enumerated() {
+                        let bTxt = xmlEscape(bg["text"]?.string ?? "")
+                        guard !bTxt.isEmpty else { continue }
+                        let bs = bg["timestamp"]?.double ?? lineBeginMs
+                        let be = bg["endtime"]?.double ?? max(bs + 150, lineEndMs)
+                        let bPart = bg["part"]?.bool ?? false
+                        bgSpans += "<span begin=\"\(formatTTMLTime(ms: bs))\" end=\"\(formatTTMLTime(ms: be))\">\(bTxt)</span>"
+                        if !bPart && bIdx < bgArr.count - 1 { bgSpans += " " }
+                    }
+                    if !bgSpans.isEmpty {
+                        spans += " <span ttm:role=\"x-bg\">(\(bgSpans))</span>"
+                    }
+                }
+                if !spans.isEmpty {
+                    linesXML.append("      <p begin=\"\(beginStr)\" end=\"\(endStr)\"\(agentAttr)>\(spans)</p>")
+                }
+            } else if let plainLine = row["text"]?.string, !plainLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                linesXML.append("      <p begin=\"\(beginStr)\" end=\"\(endStr)\"\(agentAttr)>\(xmlEscape(plainLine))</p>")
+            }
+        }
+        guard !linesXML.isEmpty else { return nil }
+        let ttml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <head>
+            <metadata>
+              <ttm:agent type="person" xml:id="v1"/>
+              <ttm:agent type="person" xml:id="v2"/>
+            </metadata>
+          </head>
+          <body>
+            <div>
+        \(linesXML.joined(separator: "\n"))
+            </div>
+          </body>
+        </tt>
+        """
+        return (ttml, hasWordSpans)
+    }
+
+    // MARK: Boidu Apple Music TTML Fallback
+    static func fetchBoiduAppleTTML(title: String, artist: String?) async -> MeineResolvedLyricCandidate? {
+        let cleanTitle = stripTrackNoise(title)
+        guard !cleanTitle.isEmpty else { return nil }
+        guard var comps = URLComponents(string: "https://lyrics-api.boidu.dev/getLyrics") else { return nil }
+        var q = [URLQueryItem(name: "s", value: cleanTitle)]
+        if let artist, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            q.append(URLQueryItem(name: "a", value: artist))
+        }
+        comps.queryItems = q
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7
+        req.setValue("MeineiOS/5.27", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let root = JSONValue.decodeFast(from: data)?.object else { return nil }
+
+        if let ttml = root["ttml"]?.string, ttml.contains("<p") {
+            let wordSynced = ttml.contains("<span") && ttml.contains("begin=")
+            return MeineResolvedLyricCandidate(
+                id: "boidu:\(StableHash.sha256Hex(of: cleanTitle).prefix(10))",
+                provider: "Boidu",
+                label: wordSynced ? "Boidu Apple · Từng chữ (TTML)" : "Boidu Apple · Theo câu (TTML)",
+                formatRaw: "ttml",
+                text: ttml,
+                isWordSynced: wordSynced,
+                hasTranslation: false,
+                priority: wordSynced ? 95 : 68
+            )
+        }
+        return nil
+    }
+
+    // MARK: NetEase YRC + tlyric Merged Bilingual TTML (±350ms timestamp alignment)
+    static func fetchNetEaseYRCWithTranslation(songID: String?, title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
+        var resolvedID = songID
+        if resolvedID == nil || resolvedID!.isEmpty {
+            let q = "\(stripTrackNoise(title)) \(artist ?? "")".trimmingCharacters(in: .whitespacesAndNewlines)
+            let hits = await searchNetEaseRaw(query: q, limit: 6)
+            if let best = bestDurationMatch(candidates: hits.map { ($0.title, $0.artist, $0.duration, $0) }, targetTitle: title, targetArtist: artist ?? "", targetDuration: duration) {
+                resolvedID = best.id
+            }
+        }
+        guard let id = resolvedID, !id.isEmpty,
+              let url = URL(string: "https://music.163.com/api/song/lyric?id=\(id)&lv=-1&kv=-1&tv=-1&yv=-1") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let root = JSONValue.decodeFast(from: data)?.object else { return nil }
+
+        let yrcText = root["yrc"]?["lyric"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lrcText = root["lrc"]?["lyric"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tlyricText = root["tlyric"]?["lyric"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !yrcText.isEmpty && yrcText.contains("[") && yrcText.contains("(") {
+            if !tlyricText.isEmpty, let bilingualTTML = mergeNetEaseYRCAndTLyricToTTML(yrc: yrcText, tlyric: tlyricText) {
+                return MeineResolvedLyricCandidate(
+                    id: "netease-yrc-bi:\(id)",
+                    provider: "NetEase",
+                    label: "NetEase · Từng chữ + Song ngữ (YRC)",
+                    formatRaw: "ttml",
+                    text: bilingualTTML,
+                    isWordSynced: true,
+                    hasTranslation: true,
+                    priority: 98
+                )
+            }
+            return MeineResolvedLyricCandidate(
+                id: "netease-yrc:\(id)",
+                provider: "NetEase",
+                label: "NetEase · Từng chữ (YRC)",
+                formatRaw: "yrc",
+                text: yrcText,
+                isWordSynced: true,
+                hasTranslation: false,
+                priority: 92
+            )
+        }
+        if !lrcText.isEmpty {
+            let combined = tlyricText.isEmpty ? lrcText : "\(lrcText)\n\(tlyricText)"
+            return MeineResolvedLyricCandidate(
+                id: "netease-lrc:\(id)",
+                provider: "NetEase",
+                label: tlyricText.isEmpty ? "NetEase · Đồng bộ (LRC)" : "NetEase · Song ngữ (LRC)",
+                formatRaw: "lrc",
+                text: combined,
+                isWordSynced: false,
+                hasTranslation: !tlyricText.isEmpty,
+                priority: tlyricText.isEmpty ? 62 : 66
+            )
+        }
+        return nil
+    }
+
+    static func mergeNetEaseYRCAndTLyricToTTML(yrc: String, tlyric: String) -> String? {
+        let transLines = LyricParser.parseWithMode(tlyric, formatHint: .lrc).lines
+        let yrcParsed = LyricParser.parseWithMode(yrc, formatHint: .yrc)
+        guard !yrcParsed.lines.isEmpty else { return nil }
+
+        var pNodes: [String] = []
+        for line in yrcParsed.lines {
+            let beginStr = formatTTMLTime(ms: line.time * 1000.0)
+            let endSec = line.endTime ?? (line.time + 3.5)
+            let endStr = formatTTMLTime(ms: max(endSec, line.time + 0.2) * 1000.0)
+            var inner = ""
+            if !line.words.isEmpty {
+                for w in line.words {
+                    let wb = formatTTMLTime(ms: w.time * 1000.0)
+                    let wEnd = w.endTime ?? (w.time + 0.25)
+                    let we = formatTTMLTime(ms: max(wEnd, w.time + 0.05) * 1000.0)
+                    inner += "<span begin=\"\(wb)\" end=\"\(we)\">\(xmlEscape(w.text))</span>"
+                    if w.trailingSpace {
+                        inner += " "
+                    }
+                }
+            } else {
+                inner = xmlEscape(line.text)
+            }
+            // Align nearest translation line within ±350ms
+            if let trans = transLines.min(by: { abs($0.time - line.time) < abs($1.time - line.time) }),
+               abs(trans.time - line.time) <= 0.35,
+               !trans.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                inner += "<span ttm:role=\"x-translation\">\(xmlEscape(trans.text))</span>"
+            }
+            pNodes.append("      <p begin=\"\(beginStr)\" end=\"\(endStr)\">\(inner)</p>")
+        }
+        guard !pNodes.isEmpty else { return nil }
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+        \(pNodes.joined(separator: "\n"))
+            </div>
+          </body>
+        </tt>
+        """
+    }
+
+    // MARK: lrc.red Word-Synced TTML (NuclearPlayer)
+    static func fetchLRCRedTTML(title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
+        let cleanTitle = stripTrackNoise(title)
+        guard !cleanTitle.isEmpty else { return nil }
+        guard var comps = URLComponents(string: "https://lrc.red/api/lyrics") else { return nil }
+        var q = [URLQueryItem(name: "title", value: cleanTitle)]
+        if let artist, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            q.append(URLQueryItem(name: "artist", value: artist))
+        }
+        if let duration, duration > 10 {
+            q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))"))
+        }
+        comps.queryItems = q
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7
+        req.setValue("MeineiOS/5.27", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let text = TextEncodingDecoder.decode(data)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+
+        if text.contains("<tt") || text.contains("<p ") {
+            let wordSynced = text.contains("<span") && text.contains("begin=")
+            return MeineResolvedLyricCandidate(
+                id: "lrcred:\(StableHash.sha256Hex(of: cleanTitle).prefix(10))",
+                provider: "lrc.red",
+                label: wordSynced ? "lrc.red · Từng chữ (TTML)" : "lrc.red · Đồng bộ (TTML)",
+                formatRaw: "ttml",
+                text: text,
+                isWordSynced: wordSynced,
+                hasTranslation: false,
+                priority: wordSynced ? 94 : 66
+            )
+        }
+        if let extracted = LyricsAPIResolver.extractLyrics(from: data) {
+            let parsed = LyricParser.parseWithMode(extracted)
+            if parsed.isSynced {
+                return MeineResolvedLyricCandidate(
+                    id: "lrcred-lrc:\(StableHash.sha256Hex(of: cleanTitle).prefix(10))",
+                    provider: "lrc.red",
+                    label: parsed.syncMode == .wordSynced ? "lrc.red · Từng chữ" : "lrc.red · Đồng bộ (LRC)",
+                    formatRaw: parsed.format.rawValue,
+                    text: extracted,
+                    isWordSynced: parsed.syncMode == .wordSynced,
+                    hasTranslation: false,
+                    priority: parsed.syncMode == .wordSynced ? 90 : 64
+                )
+            }
+        }
+        return nil
+    }
+
+    // MARK: KuGou KRC Word-Synced Binary Decoder (NuclearPlayer)
+    static func fetchKuGouKRC(title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
+        let cleanTitle = stripTrackNoise(title)
+        guard !cleanTitle.isEmpty else { return nil }
+        let keyword = (artist?.isEmpty == false) ? "\(cleanTitle) \(artist!)" : cleanTitle
+        guard var comps = URLComponents(string: "https://krcs.kugou.com/search") else { return nil }
+        var q = [
+            URLQueryItem(name: "ver", value: "1"),
+            URLQueryItem(name: "man", value: "yes"),
+            URLQueryItem(name: "client", value: "mobi"),
+            URLQueryItem(name: "keyword", value: keyword)
+        ]
+        if let duration, duration > 10 {
+            q.append(URLQueryItem(name: "duration", value: "\(Int(duration * 1000))"))
+        }
+        comps.queryItems = q
+        guard let sURL = comps.url,
+              let (sData, sResp) = try? await MeineNetwork.apiSession.data(from: sURL),
+              (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let candidates = JSONValue.decodeFast(from: sData)?["candidates"]?.array,
+              let first = candidates.first,
+              let id = first["id"]?.stringified, !id.isEmpty,
+              let accesskey = first["accesskey"]?.string, !accesskey.isEmpty else { return nil }
+
+        guard let dlURL = URL(string: "https://lyrics.kugou.com/download?ver=1&client=pc&id=\(id)&accesskey=\(accesskey)&fmt=krc&charset=utf8"),
+              let (dData, dResp) = try? await MeineNetwork.apiSession.data(from: dlURL),
+              (200..<300).contains((dResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let b64 = JSONValue.decodeFast(from: dData)?["content"]?.string,
+              let rawKRC = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
+
+        let decodedKRC = KRCBinaryDecoder.decodeIfBinaryKRC(rawKRC)
+            ?? TextEncodingDecoder.decode(rawKRC)
+        guard let krcText = decodedKRC?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !krcText.isEmpty else { return nil }
+        let parsed = LyricParser.parseWithMode(krcText, formatHint: .krc)
+        guard parsed.isSynced else { return nil }
+
+        return MeineResolvedLyricCandidate(
+            id: "kugou-krc:\(id)",
+            provider: "KuGou",
+            label: parsed.syncMode == .wordSynced ? "KuGou · Từng chữ (KRC)" : "KuGou · Đồng bộ (KRC)",
+            formatRaw: "krc",
+            text: krcText,
+            isWordSynced: parsed.syncMode == .wordSynced,
+            hasTranslation: false,
+            priority: parsed.syncMode == .wordSynced ? 88 : 60
+        )
+    }
+
+    // MARK: Utilities
+    static func stripTrackNoise(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"\s*[\(\[](official|mv|music video|lyric|lyrics|audio|hd|4k|hq|visualizer|video)[^\)\]]*[\)\]]"#,
+            #"\s*-\s*(official|mv|audio|lyrics).*$"#
+        ]
+        for pat in patterns {
+            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizeTokens(_ s: String) -> Set<String> {
+        let folded = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let parts = folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
+        return Set(parts)
+    }
+
+    static func titleMatchScore(target: String, candidate: String) -> Double {
+        let t = target.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines)
+        let c = candidate.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || c.isEmpty { return 0 }
+        if t == c { return 1.0 }
+        if c.contains(t) || t.contains(c) { return 0.82 }
+        let tSet = normalizeTokens(t)
+        let cSet = normalizeTokens(c)
+        guard !tSet.isEmpty else { return 0 }
+        let overlap = Double(tSet.intersection(cSet).count)
+        return overlap / Double(tSet.count)
+    }
+
+    private static func bestDurationMatch<T>(
+        candidates: [(title: String, artist: String, duration: Double?, value: T)],
+        targetTitle: String,
+        targetArtist: String,
+        targetDuration: Double?
+    ) -> T? {
+        var best: (score: Double, val: T)?
+        for c in candidates {
+            var score = titleMatchScore(target: targetTitle, candidate: c.title) * 60.0
+            if !targetArtist.isEmpty {
+                score += titleMatchScore(target: targetArtist, candidate: c.artist) * 35.0
+            }
+            if let td = targetDuration, let cd = c.duration, td > 15, cd > 15 {
+                let diff = abs(td - cd)
+                if diff <= 6.0 { score += 25.0 - diff * 2.0 }
+                else { score -= min(30.0, diff) }
+            }
+            if best == nil || score > best!.score {
+                best = (score, c.value)
+            }
+        }
+        guard let winner = best, winner.score >= 30.0 else { return nil }
+        return winner.val
+    }
+
+    static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    static func formatTTMLTime(ms: Double) -> String {
+        let clamped = max(0, ms)
+        let totalSec = clamped / 1000.0
+        let mins = Int(totalSec) / 60
+        let secs = totalSec - Double(mins * 60)
+        return String(format: "%02d:%06.3f", mins, secs)
+    }
+}
+
+// MARK: - RFC-3986 Safe `meine-music://` Track & Collection Payloads
+
+struct MeineMusicTrackPayload: Codable, Hashable, Sendable {
+    var engine: MeineMusicEngineKind
+    var pluginKey: String
+    var scriptURL: String?
+    var trackID: String
+    var platform: String
+    var title: String
+    var artist: String
+    var album: String?
+    var duration: Double?
+    var artwork: String?
+    var extraURL: String?
+    var rawItemJSON: String?
+}
+
+struct MeineMusicCollectionPayload: Codable, Hashable, Sendable {
+    var kind: String // "album" or "playlist"
+    var pluginKey: String
+    var scriptURL: String
+    var collectionID: String
+    var title: String
+    var rawItemJSON: String
+}
+
+// MARK: - Meine Music Upstream Engine (Catalog, Search, Detail, Stream Resolution, Two-Stage Lyrics Waterfall)
+
+enum MeineMusicUpstreamEngine {
+    static let scheme = "meine-music"
+
+    private actor StreamResolutionCache {
+        static let shared = StreamResolutionCache()
+        private var entries: [String: (stream: MeineResolvedAudioStream, cachedAt: Date)] = [:]
+
+        func get(_ key: String) -> MeineResolvedAudioStream? {
+            guard let e = entries[key], Date().timeIntervalSince(e.cachedAt) < 300 else { return nil }
+            return e.stream
+        }
+
+        func set(_ key: String, stream: MeineResolvedAudioStream) {
+            if entries.count > 120 { entries.removeAll(keepingCapacity: true) }
+            entries[key] = (stream, Date())
+        }
+
+        func invalidate(prefix: String) {
+            entries = entries.filter { !$0.key.hasPrefix(prefix) }
+        }
+    }
+
+    static func isMusicScheme(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return raw.lowercased().hasPrefix("meine-music://")
+    }
+
+    static func isTrackScheme(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return raw.lowercased().hasPrefix("meine-music://track")
+    }
+
+    static func isCollectionScheme(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let low = raw.lowercased()
+        return low.hasPrefix("meine-music://album") || low.hasPrefix("meine-music://playlist")
+    }
+
+    static func buildTrackURL(_ payload: MeineMusicTrackPayload) -> String {
+        let encoded = b64URLEncode(payload)
+        let key = MeineMusicRepoParser.sanitizeKey(payload.pluginKey)
+        return "meine-music://track?p=\(key)&q=\(encoded)"
+    }
+
+    static func parseTrackURL(_ raw: String) -> MeineMusicTrackPayload? {
+        guard isTrackScheme(raw),
+              let comps = URLComponents(string: raw),
+              let q = comps.queryItems?.first(where: { $0.name == "q" })?.value else { return nil }
+        return b64URLDecode(q, as: MeineMusicTrackPayload.self)
+    }
+
+    static func buildCollectionURL(_ payload: MeineMusicCollectionPayload) -> String {
+        let encoded = b64URLEncode(payload)
+        let key = MeineMusicRepoParser.sanitizeKey(payload.pluginKey)
+        let host = payload.kind == "album" ? "album" : "playlist"
+        return "meine-music://\(host)?p=\(key)&q=\(encoded)"
+    }
+
+    static func parseCollectionURL(_ raw: String) -> MeineMusicCollectionPayload? {
+        guard isCollectionScheme(raw),
+              let comps = URLComponents(string: raw),
+              let q = comps.queryItems?.first(where: { $0.name == "q" })?.value else { return nil }
+        return b64URLDecode(q, as: MeineMusicCollectionPayload.self)
+    }
+
+    private static func b64URLEncode<T: Encodable>(_ value: T) -> String {
+        guard let data = try? JSONEncoder().encode(value) else { return "" }
+        return data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func b64URLDecode<T: Decodable>(_ raw: String, as type: T.Type) -> T? {
+        var s = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = s.count % 4
+        if rem > 0 { s += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: s) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func role(for config: JSONValue) -> MeineMusicRole {
+        MeineMusicRole(rawValue: (config["role"]?.string ?? "audio").lowercased()) ?? .audio
+    }
+
+    static func engineKind(for config: JSONValue) -> MeineMusicEngineKind {
+        MeineMusicEngineKind(rawValue: (config["engine"]?.string ?? "musicfree").lowercased()) ?? .musicfree
+    }
+
+    // MARK: Catalog Browse
+    static func fetchCatalogPage(
+        upstreamID: String,
+        config: JSONValue,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre? = nil
+    ) async -> CatalogPageResult {
+        let role = role(for: config)
+        guard role.canBrowseOrSearchAudio else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
+        }
+        let engine = engineKind(for: config)
+        let key = config["key"]?.string ?? upstreamID
+        let siteName = config["name"]?.string ?? key
+
+        if engine == .native {
+            let items: [CatalogItem]
+            switch key.lowercased() {
+            case "soundcloud":
+                items = await MeineNativeMusicEngine.fetchSoundCloudCatalog(page: page, query: genre?.name)
+            case "audius":
+                items = await MeineNativeMusicEngine.fetchAudiusCatalog(page: page, query: genre?.name)
+            case "deezer":
+                items = await MeineNativeMusicEngine.fetchDeezerCatalog(page: page, query: genre?.name)
+            case "netease-native":
+                items = await MeineNativeMusicEngine.fetchNetEaseCatalog(page: page, query: genre?.name)
+            default:
+                items = []
+            }
+            return CatalogPageResult(items: items, hasNextPage: items.count >= 20, nextPage: page + 1, error: nil)
+        }
+
+        guard engine == .musicfree,
+              let scriptURL = config["scriptURL"]?.string, !scriptURL.isEmpty,
+              let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL) else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được mã nguồn plugin nhạc \(siteName).")
+        }
+
+        // Try getTopLists -> getTopListDetail first (only on page 1 unless genre carries topList JSON), fallback to search("top", page, "music")
+        var collected: [CatalogItem] = []
+        if page == 1,
+           let topGroups = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: script, method: "getTopLists", args: [], budgetSeconds: 8.0)?.array {
+            for grp in topGroups {
+                if let firstChart = grp["data"]?.array?.first {
+                    if let detail = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: script, method: "getTopListDetail", args: [firstChart], budgetSeconds: 9.0),
+                       let list = detail["musicList"]?.array ?? detail.array {
+                        collected = list.compactMap { mapMusicFreeTrack($0, pluginKey: key, siteName: siteName, scriptURL: scriptURL) }
+                        if !collected.isEmpty { break }
+                    }
+                }
+            }
+        }
+        if collected.isEmpty {
+            let fallbackQuery = (genre?.name.isEmpty == false) ? genre!.name : "热门"
+            let searchRes = await search(upstreamID: upstreamID, config: config, query: fallbackQuery, page: page)
+            collected = searchRes.items
+        }
+        return CatalogPageResult(items: collected, hasNextPage: collected.count >= 15, nextPage: page + 1, error: nil)
+    }
+
+    // MARK: Search
+    static func search(
+        upstreamID: String,
+        config: JSONValue,
+        query: String,
+        page: Int = 1
+    ) async -> (items: [CatalogItem], error: String?) {
+        let role = role(for: config)
+        guard role.canBrowseOrSearchAudio else { return ([], nil) }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], nil) }
+
+        let engine = engineKind(for: config)
+        let key = config["key"]?.string ?? upstreamID
+        let siteName = config["name"]?.string ?? key
+
+        if engine == .native {
+            let items: [CatalogItem]
+            switch key.lowercased() {
+            case "soundcloud":
+                items = await MeineNativeMusicEngine.fetchSoundCloudCatalog(page: page, query: trimmed)
+            case "audius":
+                items = await MeineNativeMusicEngine.fetchAudiusCatalog(page: page, query: trimmed)
+            case "deezer":
+                items = await MeineNativeMusicEngine.fetchDeezerCatalog(page: page, query: trimmed)
+            case "netease-native":
+                items = await MeineNativeMusicEngine.fetchNetEaseCatalog(page: page, query: trimmed)
+            default:
+                items = []
+            }
+            return (items, nil)
+        }
+
+        guard engine == .musicfree,
+              let scriptURL = config["scriptURL"]?.string, !scriptURL.isEmpty,
+              let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL) else {
+            return ([], "Không tải được plugin nhạc \(siteName).")
+        }
+
+        guard let res = await MusicFreeJSRuntime.shared.invoke(
+            pluginKey: key,
+            script: script,
+            method: "search",
+            args: [.string(trimmed), .number(Double(page)), .string("music")],
+            budgetSeconds: 9.0
+        ) else {
+            return ([], nil)
+        }
+        let rows = res["data"]?.array ?? res.array ?? []
+        let mapped = rows.compactMap { mapMusicFreeTrack($0, pluginKey: key, siteName: siteName, scriptURL: scriptURL) }
+        return (mapped, nil)
+    }
+
+    // MARK: Album / Playlist Detail Hydration
+    static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
+        guard let parsed = parseCollectionURL(detailSchemeURL),
+              let script = await MusicFreeJSRuntime.shared.loadScript(from: parsed.scriptURL),
+              let rawData = parsed.rawItemJSON.data(using: .utf8),
+              let rawVal = JSONValue.decodeFast(from: rawData) else {
+            return nil
+        }
+        let method = parsed.kind == "album" ? "getAlbumInfo" : "getMusicSheetInfo"
+        guard let res = await MusicFreeJSRuntime.shared.invoke(
+            pluginKey: parsed.pluginKey,
+            script: script,
+            method: method,
+            args: [rawVal, .number(1)],
+            budgetSeconds: 9.0
+        ) else { return nil }
+        let list = res["musicList"]?.array ?? res["data"]?.array ?? []
+        let tracks = list.compactMap { mapMusicFreeTrack($0, pluginKey: parsed.pluginKey, siteName: source.name, scriptURL: parsed.scriptURL) }
+        guard !tracks.isEmpty else { return nil }
+        var copy = work
+        copy.episodes = tracks
+        return copy
+    }
+
+    // MARK: Playable Stream Resolution (Quality Fallback + LX Rescue + 5-min Cache)
+    static func resolveTrackStream(
+        trackURL: String,
+        preferredQuality: MeineMusicQuality,
+        installedUpstreams: [UpstreamDescriptor],
+        forceRefresh: Bool = false
+    ) async -> MeineResolvedAudioStream? {
+        guard let payload = parseTrackURL(trackURL) else { return nil }
+        let cacheKey = "\(payload.pluginKey)|\(payload.trackID)|\(preferredQuality.rawValue)"
+        if forceRefresh {
+            await StreamResolutionCache.shared.invalidate(prefix: "\(payload.pluginKey)|\(payload.trackID)|")
+        } else if let hit = await StreamResolutionCache.shared.get(cacheKey) {
+            return hit
+        }
+
+        let resolved: MeineResolvedAudioStream?
+        switch payload.engine {
+        case .native:
+            switch payload.pluginKey.lowercased() {
+            case "soundcloud":
+                resolved = await MeineNativeMusicEngine.resolveSoundCloudStream(transcodeURL: payload.extraURL ?? "")
+            case "audius":
+                if let direct = payload.extraURL, direct.hasPrefix("http") {
+                    resolved = MeineResolvedAudioStream(streamURL: direct, headers: [:], actualQuality: .high320, mimeHint: "audio/mpeg", lyrics: nil, isPreview: false, providerName: "Audius 320k")
+                } else {
+                    resolved = nil
+                }
+            case "deezer":
+                resolved = await MeineNativeMusicEngine.resolveDeezerFullTrack(
+                    payload: payload,
+                    preferredQuality: preferredQuality,
+                    installedUpstreams: installedUpstreams
+                )
+            case "netease-native":
+                resolved = await LXAudioResolverPool.shared.resolve(
+                    platform: "wy",
+                    musicInfo: ["songmid": payload.trackID, "id": payload.trackID, "name": payload.title, "singer": payload.artist],
+                    preferredQuality: preferredQuality,
+                    installedUpstreams: installedUpstreams
+                )
+            default:
+                resolved = nil
+            }
+
+        case .musicfree:
+            var mfResult: MeineResolvedAudioStream?
+            if let scriptURL = payload.scriptURL,
+               let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL),
+               let rawJSON = payload.rawItemJSON,
+               let rawData = rawJSON.data(using: .utf8),
+               let musicItemVal = JSONValue.decodeFast(from: rawData) {
+                for q in preferredQuality.musicFreeFallbackChain {
+                    if let res = await MusicFreeJSRuntime.shared.invoke(
+                        pluginKey: payload.pluginKey,
+                        script: script,
+                        method: "getMediaSource",
+                        args: [musicItemVal, .string(q)],
+                        budgetSeconds: 11.0
+                    ), let u = res["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       (u.hasPrefix("http://") || u.hasPrefix("https://")) {
+                        var hdrs: [String: String] = [:]
+                        if let hObj = res["headers"]?.object {
+                            for (hk, hv) in hObj {
+                                if let s = hv.stringified, !s.isEmpty { hdrs[hk] = s }
+                            }
+                        }
+                        if let ua = res["userAgent"]?.string, !ua.isEmpty, hdrs["User-Agent"] == nil {
+                            hdrs["User-Agent"] = ua
+                        }
+                        let actualQ = MeineMusicQuality.fromBadgeOrLX(q)
+                        let mime = inferAudioMime(url: u, quality: actualQ)
+                        mfResult = MeineResolvedAudioStream(
+                            streamURL: u,
+                            headers: hdrs,
+                            actualQuality: actualQ,
+                            mimeHint: mime,
+                            lyrics: nil,
+                            isPreview: false,
+                            providerName: payload.pluginKey
+                        )
+                        break
+                    }
+                }
+            }
+            if let mfResult {
+                resolved = mfResult
+            } else if let direct = payload.extraURL, direct.hasPrefix("http") {
+                resolved = MeineResolvedAudioStream(streamURL: direct, headers: [:], actualQuality: .standard128, mimeHint: inferAudioMime(url: direct, quality: .standard128), lyrics: nil, isPreview: false, providerName: payload.pluginKey)
+            } else {
+                // Automatic cross-match rescue via LX / Audius if MusicFree CDN expired!
+                resolved = await MeineNativeMusicEngine.resolveDeezerFullTrack(
+                    payload: payload,
+                    preferredQuality: preferredQuality,
+                    installedUpstreams: installedUpstreams
+                )
+            }
+
+        case .lx:
+            resolved = await LXAudioResolverPool.shared.resolve(
+                platform: payload.platform.isEmpty ? "wy" : payload.platform,
+                musicInfo: ["songmid": payload.trackID, "id": payload.trackID, "name": payload.title, "singer": payload.artist],
+                preferredQuality: preferredQuality,
+                installedUpstreams: installedUpstreams
+            )
+        }
+
+        if let resolved {
+            await StreamResolutionCache.shared.set(cacheKey, stream: resolved)
+        }
+        return resolved
+    }
+
+    // MARK: Two-Stage Parallel Lyrics Waterfall (Paxsenix, Boidu, NetEase YRC+tlyric, lrc.red, KuGou KRC, LRCLIB, MusicFree Plugins)
+    static func resolveTrackLyrics(
+        title: String,
+        artist: String?,
+        album: String?,
+        duration: Double?,
+        trackURL: String?,
+        installedUpstreams: [UpstreamDescriptor]
+    ) async -> [MeineResolvedLyricCandidate] {
+        let payload = trackURL.flatMap(parseTrackURL)
+        let neSongID: String? = (payload?.pluginKey == "netease-native" || payload?.platform == "wy") ? payload?.trackID : nil
+
+        // Stage 1 (Fast Parallel): Owning Plugin getLyric + Paxsenix Apple TTML + Boidu Apple TTML + NetEase YRC+tlyric + LRCLIB
+        var stage1: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
+            // 1a) Owning MusicFree plugin `getLyric`
+            if let payload, payload.engine == .musicfree, let scriptURL = payload.scriptURL, let rawJSON = payload.rawItemJSON {
+                group.addTask {
+                    await fetchMusicFreePluginLyric(pluginKey: payload.pluginKey, label: payload.pluginKey, scriptURL: scriptURL, rawItemJSON: rawJSON)
+                }
+            }
+            // 1b) Paxsenix Apple Music Syllable TTML
+            group.addTask {
+                await MeineNativeMusicEngine.fetchPaxsenixAppleTTML(title: title, artist: artist, duration: duration)
+            }
+            // 1c) Boidu Apple Music TTML
+            group.addTask {
+                await MeineNativeMusicEngine.fetchBoiduAppleTTML(title: title, artist: artist)
+            }
+            // 1d) NetEase YRC + tlyric bilingual TTML
+            group.addTask {
+                await MeineNativeMusicEngine.fetchNetEaseYRCWithTranslation(songID: neSongID, title: title, artist: artist, duration: duration)
+            }
+            // 1e) LRCLIB synced LRC
+            group.addTask {
+                guard let text = await LyricsAPIResolver.fetchFromLRCLIB(title: title, artist: artist, album: album, duration: duration) else {
+                    return nil
+                }
+                let parsed = LyricParser.parseWithMode(text)
+                return MeineResolvedLyricCandidate(
+                    id: "lrclib:\(StableHash.sha256Hex(of: title + (artist ?? "")).prefix(10))",
+                    provider: "LRCLIB",
+                    label: parsed.syncMode == .wordSynced ? "LRCLIB · Từng chữ" : (parsed.isSynced ? "LRCLIB · Đồng bộ (LRC)" : "LRCLIB · Văn bản"),
+                    formatRaw: parsed.format.rawValue,
+                    text: text,
+                    isWordSynced: parsed.syncMode == .wordSynced,
+                    hasTranslation: false,
+                    priority: parsed.syncMode == .wordSynced ? 85 : (parsed.isSynced ? 60 : 20)
+                )
+            }
+
+            var out: [MeineResolvedLyricCandidate] = []
+            for await cand in group {
+                if let cand { out.append(cand) }
+            }
+            return out
+        }
+
+        // Stage 2 (Conditional): Only if Stage 1 yielded NO word-synced candidate -> query lrc.red TTML + KuGou KRC + top 3 installed MusicFree lyrics plugins!
+        let hasWordSynced = stage1.contains(\.isWordSynced)
+        if !hasWordSynced {
+            let lyricsPlugins = installedUpstreams.filter { u in
+                guard u.enabled && u.kind == .meineMusic else { return false }
+                let eng = (u.config["engine"]?.string ?? "").lowercased()
+                let role = (u.config["role"]?.string ?? "").lowercased()
+                return eng == "musicfree" && (role == "lyrics" || role == "hybrid") && (u.config["scriptURL"]?.string?.isEmpty == false)
+            }.prefix(3)
+
+            let stage2: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
+                group.addTask {
+                    await MeineNativeMusicEngine.fetchLRCRedTTML(title: title, artist: artist, duration: duration)
+                }
+                group.addTask {
+                    await MeineNativeMusicEngine.fetchKuGouKRC(title: title, artist: artist, duration: duration)
+                }
+                for lp in lyricsPlugins {
+                    let key = lp.config["key"]?.string ?? lp.id
+                    let name = lp.name ?? lp.config["name"]?.string ?? key
+                    let sURL = lp.config["scriptURL"]?.string ?? ""
+                    group.addTask {
+                        await searchAndFetchMusicFreeLyricPlugin(pluginKey: key, pluginName: name, scriptURL: sURL, title: title, artist: artist)
+                    }
+                }
+                var out: [MeineResolvedLyricCandidate] = []
+                for await cand in group {
+                    if let cand { out.append(cand) }
+                }
+                return out
+            }
+            stage1.append(contentsOf: stage2)
+        }
+
+        // Deduplicate by text hash and rank highest-fidelity first (Word-Synced + Translation > Word-Synced > Line-Synced > Plain)
+        var seen: Set<String> = []
+        let unique = stage1.filter { cand in
+            let h = StableHash.sha256Hex(of: cand.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            return seen.insert(h).inserted
+        }
+        return unique.sorted { lhs, rhs in
+            if lhs.isWordSynced != rhs.isWordSynced { return lhs.isWordSynced }
+            if lhs.hasTranslation != rhs.hasTranslation { return lhs.hasTranslation }
+            return lhs.priority > rhs.priority
+        }
+    }
+
+    private static func fetchMusicFreePluginLyric(
+        pluginKey: String,
+        label: String,
+        scriptURL: String,
+        rawItemJSON: String
+    ) async -> MeineResolvedLyricCandidate? {
+        guard let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL),
+              let data = rawItemJSON.data(using: .utf8),
+              let itemVal = JSONValue.decodeFast(from: data),
+              let res = await MusicFreeJSRuntime.shared.invoke(pluginKey: pluginKey, script: script, method: "getLyric", args: [itemVal], budgetSeconds: 7.0) else {
+            return nil
+        }
+        let rawLrc = (res["rawLrc"]?.string ?? res["lyric"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let translation = (res["translation"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawLrc.isEmpty else { return nil }
+        let combined = translation.isEmpty ? rawLrc : "\(rawLrc)\n\(translation)"
+        let parsed = LyricParser.parseWithMode(combined)
+        return MeineResolvedLyricCandidate(
+            id: "mf-lyric:\(pluginKey):\(StableHash.sha256Hex(of: rawLrc).prefix(8))",
+            provider: label,
+            label: "\(label) · \(parsed.syncMode == .wordSynced ? "Từng chữ" : (parsed.isSynced ? "Đồng bộ" : "Văn bản"))",
+            formatRaw: parsed.format.rawValue,
+            text: combined,
+            isWordSynced: parsed.syncMode == .wordSynced,
+            hasTranslation: !translation.isEmpty,
+            priority: parsed.syncMode == .wordSynced ? 91 : (parsed.isSynced ? 65 : 22)
+        )
+    }
+
+    private static func searchAndFetchMusicFreeLyricPlugin(
+        pluginKey: String,
+        pluginName: String,
+        scriptURL: String,
+        title: String,
+        artist: String?
+    ) async -> MeineResolvedLyricCandidate? {
+        guard let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL) else { return nil }
+        let q = "\(MeineNativeMusicEngine.stripTrackNoise(title)) \(artist ?? "")".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return nil }
+        let lyricSearch = await MusicFreeJSRuntime.shared.invoke(
+            pluginKey: pluginKey,
+            script: script,
+            method: "search",
+            args: [.string(q), .number(1), .string("lyric")],
+            budgetSeconds: 6.5
+        )
+        let searchRes: JSONValue?
+        if let lyricSearch {
+            searchRes = lyricSearch
+        } else {
+            searchRes = await MusicFreeJSRuntime.shared.invoke(
+                pluginKey: pluginKey,
+                script: script,
+                method: "search",
+                args: [.string(q), .number(1), .string("music")],
+                budgetSeconds: 6.5
+            )
+        }
+        guard let searchRes,
+              let first = (searchRes["data"]?.array ?? searchRes.array)?.first,
+              let firstObj = first.toSwiftFoundationObject(),
+              let rawData = try? JSONSerialization.data(withJSONObject: firstObj),
+              let rawJSON = String(data: rawData, encoding: .utf8) else { return nil }
+        return await fetchMusicFreePluginLyric(pluginKey: pluginKey, label: pluginName, scriptURL: scriptURL, rawItemJSON: rawJSON)
+    }
+
+    private static func mapMusicFreeTrack(_ row: JSONValue, pluginKey: String, siteName: String, scriptURL: String) -> CatalogItem? {
+        guard let title = row["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+        let id = row["id"]?.stringified ?? row["songmid"]?.stringified ?? StableHash.sha256Hex(of: "\(pluginKey)|\(title)").prefix(12).description
+        let artist = (row["artist"]?.string ?? row["singer"]?.string ?? siteName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let album = row["album"]?.string
+        let artwork = row["artwork"]?.string ?? row["cover"]?.string ?? row["pic"]?.string
+        var dur = row["duration"]?.double
+        if let d = dur, d > 36000 { dur = d / 1000.0 } // normalize ms -> sec
+        let rawDirectURL = row["url"]?.string
+        let rawObj = row.toSwiftFoundationObject()
+        let rawJSON = rawObj.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+        let payload = MeineMusicTrackPayload(
+            engine: .musicfree,
+            pluginKey: pluginKey,
+            scriptURL: scriptURL,
+            trackID: id,
+            platform: row["platform"]?.string ?? pluginKey,
+            title: title,
+            artist: artist.isEmpty ? siteName : artist,
+            album: album,
+            duration: dur,
+            artwork: artwork,
+            extraURL: rawDirectURL,
+            rawItemJSON: rawJSON
+        )
+        let scheme = buildTrackURL(payload)
+        return CatalogItem(
+            id: "mf_\(pluginKey)_\(id)",
+            title: title,
+            subtitle: artist.isEmpty ? siteName : artist,
+            kind: .music,
+            symbol: "music.note",
+            streamURL: scheme,
+            coverURL: artwork,
+            badge: siteName,
+            duration: dur,
+            artist: artist.isEmpty ? siteName : artist,
+            album: album,
+            detailURL: scheme
+        )
+    }
+
+    private static func inferAudioMime(url: String, quality: MeineMusicQuality) -> String? {
+        let low = url.lowercased()
+        if low.contains(".m3u8") { return nil }
+        if low.contains(".flac") { return "audio/flac" }
+        if low.contains(".m4a") || low.contains(".mp4") { return "audio/mp4" }
+        if low.contains(".aac") { return "audio/aac" }
+        if low.contains(".wav") { return "audio/wav" }
+        if low.contains(".ogg") { return "audio/ogg" }
+        if low.contains(".mp3") { return "audio/mpeg" }
+        return quality == .losslessFLAC || quality == .hiRes ? "audio/flac" : "audio/mpeg"
+    }
+}
+
+private extension JSONValue {
+    func toSwiftFoundationObject() -> Any? {
+        switch self {
+        case .null: return NSNull()
+        case .bool(let b): return b
+        case .number(let n): return n
+        case .string(let s): return s
+        case .array(let a): return a.compactMap { $0.toSwiftFoundationObject() }
+        case .object(let o):
+            var dict: [String: Any] = [:]
+            for (k, v) in o {
+                if let val = v.toSwiftFoundationObject() { dict[k] = val }
+            }
+            return dict
+        }
+    }
+}

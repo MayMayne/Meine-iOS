@@ -316,7 +316,7 @@ struct WorkDetailView: View {
             guard work.episodes.count <= 1,
                   (resumeTarget.item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
                   let d = resumeTarget.item.detailURL else { return false }
-            if d.hasPrefix("vax://detail|") || d.hasPrefix("vbook://detail|") || d.hasPrefix("hentaipark://detail|") {
+            if VaxUpstreamEngine.isDetailScheme(d) || d.hasPrefix("vbook://detail|") || d.hasPrefix("hentaipark://detail|") {
                 return true
             }
             guard work.kind == .manga || work.kind == .novel else { return false }

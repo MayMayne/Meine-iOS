@@ -1289,8 +1289,7 @@ struct ShortsFeedView: View {
     }
 
     private func isVaxShortItem(_ item: CatalogItem) -> Bool {
-        guard let d = item.detailURL else { return false }
-        return d.hasPrefix("vax://detail|") || d.hasPrefix("vax://video|")
+        VaxUpstreamEngine.isDetailScheme(item.detailURL) || VaxUpstreamEngine.isVideoScheme(item.detailURL)
     }
 
     private func isResolvableShort(_ item: CatalogItem) -> Bool {
@@ -1435,11 +1434,11 @@ struct ShortsFeedView: View {
             return
         }
 
-        // Detach previous audio immediately while resolving this Vax/deferred Short!
+        // Detach previous audio immediately while resolving this Meine/deferred Short!
         pool.attach(url: nil)
         resolutionStatusByID[id] = .resolving
         resolveTask = Task { @MainActor in
-            guard let resolved = await resolveConcreteStream(for: item, updateSeriesCache: true) else {
+            guard let resolved = await resolveConcreteStream(for: item, updateSeriesCache: true, allowWebViewSniff: true) else {
                 guard !Task.isCancelled, resolveGen == myGen, activeID == id else { return }
                 resolutionStatusByID[id] = .failed("Không thể tải luồng video ngắn từ nguồn này.")
                 return
@@ -1466,11 +1465,12 @@ struct ShortsFeedView: View {
         }
     }
 
-    /// Resolves `vax://detail|`, `vax://video|`, or deferred cloud / Google Drive URLs into an immediately playable AVPlayer URL,
+    /// Resolves `meine://` / `vax://` detail & video schemes, or deferred cloud / Google Drive URLs into an immediately playable AVPlayer URL,
     /// caching all hydrated series episodes so the bottom Episode Playlist bar populates automatically.
     private func resolveConcreteStream(
         for item: CatalogItem,
-        updateSeriesCache: Bool
+        updateSeriesCache: Bool,
+        allowWebViewSniff: Bool = true
     ) async -> (playable: URL, upstream: URL?, expiresAt: Date?)? {
         if let local = app.downloads.localMediaURL(sourceID: sourceID, itemID: item.id) {
             return (local, local, nil)
@@ -1480,8 +1480,8 @@ struct ShortsFeedView: View {
         }
 
         var workingItem = item
-        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|` item
-        if let detail = workingItem.detailURL, detail.hasPrefix("vax://detail|") {
+        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|` or `meine://detail|` item
+        if let detail = workingItem.detailURL, VaxUpstreamEngine.isDetailScheme(detail) {
             let tempWork = CatalogWorkGrouper.buildWork(from: [workingItem], sourceID: sourceID)
             if let src = app.source(byID: sourceID),
                let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
@@ -1514,11 +1514,18 @@ struct ShortsFeedView: View {
             }
         }
 
-        // 2) Resolve `vax://video|` to direct MP4 / HLS URL + register required headers
-        if let detail = workingItem.detailURL, detail.hasPrefix("vax://video|") {
-            guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
+        // 2) Resolve `vax://video|` or `meine://video|` to direct MP4 / HLS URL + register required headers
+        if let detail = workingItem.detailURL, VaxUpstreamEngine.isVideoScheme(detail) {
+            guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStream(
+                videoSchemeURL: detail,
+                mirrors: workingItem.mirrors,
+                allowWebViewSniff: allowWebViewSniff
+            ),
                   let upstreamURL = MediaLocator.url(for: resolvedVax.streamURL) else {
                 return nil
+            }
+            if allowWebViewSniff {
+                await AudioSessionCoordinator.shared.request(.videoExclusive)
             }
             if !resolvedVax.headers.isEmpty {
                 if let hostName = upstreamURL.host {
@@ -1617,7 +1624,7 @@ struct ShortsFeedView: View {
                 Task { await ShortsPreloader.preload(url: ready, key: key) }
             }
         }
-        // Pre-resolve the NEXT Vax/Drive Short in the swipe queue so swiping down starts playing immediately!
+        // Pre-resolve the NEXT Meine/Drive Short in the swipe queue without engaging foreground WebView sniffing!
         let nextIdx = index + 1
         if feedItems.indices.contains(nextIdx) {
             let nextItem = feedItems[nextIdx]
@@ -1625,7 +1632,7 @@ struct ShortsFeedView: View {
                 preResolveTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(450))
                     guard !Task.isCancelled else { return }
-                    if let resolved = await resolveConcreteStream(for: nextItem, updateSeriesCache: true) {
+                    if let resolved = await resolveConcreteStream(for: nextItem, updateSeriesCache: true, allowWebViewSniff: false) {
                         guard !Task.isCancelled else { return }
                         resolvedStreams[nextItem.id] = ResolvedShortStream(url: resolved.playable, expiresAt: resolved.expiresAt)
                         if let up = resolved.upstream {

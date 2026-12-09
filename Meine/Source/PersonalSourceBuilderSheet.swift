@@ -69,11 +69,13 @@ struct PersonalSourceBuilderSheet: View {
 
     private enum PluginBrowserSheet: Identifiable {
         case vax(VaxRepoIndex)
+        case meineMusic(MeineMusicRepoIndex)
         case keiyoushi(MihonRepoIndex)
 
         var id: String {
             switch self {
             case .vax(let r): return "vax:\(r.id)"
+            case .meineMusic(let r): return "music:\(r.id)"
             case .keiyoushi(let r): return "kei:\(r.repoURL)"
             }
         }
@@ -175,6 +177,15 @@ struct PersonalSourceBuilderSheet: View {
                 switch sheet {
                 case .vax(let repo):
                     VaxRepoBrowserSheet(
+                        repo: repo,
+                        targetMergeSourceID: existingSourceID
+                    ) { shouldClose in
+                        activePluginSheet = nil
+                        if shouldClose { dismiss() }
+                    }
+                    .environment(app)
+                case .meineMusic(let repo):
+                    MeineMusicRepoBrowserSheet(
                         repo: repo,
                         targetMergeSourceID: existingSourceID
                     ) { shouldClose in
@@ -427,12 +438,12 @@ struct PersonalSourceBuilderSheet: View {
 
     @ViewBuilder
     private var pluginQuickAddFields: some View {
-        Text("Cài trực tiếp plugin từ kho Keiyoushi / Vax vào nguồn cá nhân này:")
+        Text("Cài trực tiếp plugin từ kho Meine / Keiyoushi vào nguồn cá nhân này:")
             .font(.caption)
             .foregroundStyle(.secondary)
 
         if existingSourceID == nil {
-            Text("Mẹo: Hãy nhấn \"Tạo nguồn\" trước hoặc thêm ít nhất 1 mục, sau đó bạn có thể duyệt kho Vax / Keiyoushi để nạp hàng loạt vào đúng nguồn cá nhân này.")
+            Text("Mẹo: Hãy nhấn \"Tạo nguồn\" trước hoặc thêm ít nhất 1 mục, sau đó bạn có thể duyệt kho Meine / Keiyoushi để nạp hàng loạt vào đúng nguồn cá nhân này.")
                 .font(.caption2)
                 .foregroundStyle(.orange)
         }
@@ -440,25 +451,31 @@ struct PersonalSourceBuilderSheet: View {
         Button {
             openVaxRepo(VaxRepoParser.defaultMovieRepoURL)
         } label: {
-            Label("Kho Vax · Phim thường", systemImage: "film.stack.fill")
+            Label("Kho Meine · Phim thường", systemImage: "film.stack.fill")
         }
         .disabled(loadingPluginRepo)
         Button {
             openVaxRepo(VaxRepoParser.defaultAnimeRepoURL)
         } label: {
-            Label("Kho Vax · Anime", systemImage: "sparkles.tv.fill")
+            Label("Kho Meine · Anime", systemImage: "sparkles.tv.fill")
         }
         .disabled(loadingPluginRepo)
         Button {
             openVaxRepo(VaxRepoParser.defaultShortRepoURL)
         } label: {
-            Label("Kho Vax · Short (lướt dọc)", systemImage: "play.rectangle.on.rectangle.fill")
+            Label("Kho Meine · Short (lướt dọc)", systemImage: "play.rectangle.on.rectangle.fill")
         }
         .disabled(loadingPluginRepo)
         Button {
             openVaxRepo(VaxRepoParser.defaultNovelRepoURL)
         } label: {
-            Label("Kho Vax · Tiểu thuyết", systemImage: "book.closed.fill")
+            Label("Kho Meine · Tiểu thuyết", systemImage: "book.closed.fill")
+        }
+        .disabled(loadingPluginRepo)
+        Button {
+            openMeineMusicRepo(MeineMusicRepoParser.defaultRepoURL)
+        } label: {
+            Label("Kho Meine · Nhạc & Lời bài hát", systemImage: "music.note.list")
         }
         .disabled(loadingPluginRepo)
         Button {
@@ -481,7 +498,20 @@ struct PersonalSourceBuilderSheet: View {
                 let repo = try await VaxRepoParser.fetchRepoIndex(from: urlString)
                 activePluginSheet = .vax(repo)
             } catch {
-                app.showHUD("Không tải được kho Vax: \(error.localizedDescription)")
+                app.showHUD("Không tải được kho Meine: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func openMeineMusicRepo(_ urlString: String) {
+        loadingPluginRepo = true
+        Task { @MainActor in
+            defer { loadingPluginRepo = false }
+            do {
+                let repo = try await MeineMusicRepoParser.fetchRepoIndex(from: urlString)
+                activePluginSheet = .meineMusic(repo)
+            } catch {
+                app.showHUD("Không tải được kho Nhạc Meine: \(error.localizedDescription)")
             }
         }
     }

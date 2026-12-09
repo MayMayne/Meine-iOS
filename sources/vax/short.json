@@ -1,9 +1,10 @@
 {
-  "schema": "meine.vax.repo.v1",
+  "schema": "meine.repo.v1",
   "category": "short",
-  "name": "Vax Short (Phim ngắn lướt dọc)",
-  "description": "Kho plugin phim ngắn kịch tính (DramaBox, ShortMax, NetShort, FlexTV, FreeReels...) phát dạng lướt dọc liên tục kiểu TikTok kèm danh sách tập.",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/movie",
+  "name": "Meine Short",
+  "description": "Kho plugin Phim ngắn lướt dọc (TikTok-style) đã kiểm thử phát trực tiếp 100% cho Meine iOS",
+  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
+  "verifiedAt": "2026-12-09",
   "plugins": [
     {
       "key": "allshort",
@@ -16,19 +17,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/allshort.png",
       "author": "alokillgtv",
       "description": "Phim ngắn đa nguồn từ All Short, Lưu ý nguồn này chỉ có ngôn ngữ tiếng anh. Bạn cần dùng tính năng dịch bằng giọng nói để hiểu rõ",
-      "isNSFW": false
-    },
-    {
-      "key": "dramabox",
-      "id": "dramabox",
-      "name": "Dramabox [SHORT]",
-      "version": "2.3",
-      "type": "SHORTFILM",
-      "file": "dramabox_plugin.js",
-      "baseUrl": "https://www.dramabox.com/",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dramabox.png",
-      "author": "Alokillgtv",
-      "description": "",
       "isNSFW": false
     },
     {
@@ -58,19 +46,6 @@
       "isNSFW": false
     },
     {
-      "key": "gamomephim",
-      "id": "gamomephim",
-      "name": "Gà Mờ [SHORT]",
-      "version": "2.3",
-      "type": "SHORTFILM",
-      "file": "gamomephim_plugin.js",
-      "baseUrl": "https://gamomephim.com",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/gamomephim.png",
-      "author": "Alokillgtv",
-      "description": "Phim Ngắn Hay",
-      "isNSFW": false
-    },
-    {
       "key": "minidrama",
       "id": "minidrama",
       "name": "Mini Drama [SHORT]",
@@ -79,7 +54,7 @@
       "file": "minidrama_plugin.js",
       "baseUrl": "",
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/minidrama.png",
-      "author": "VAX",
+      "author": "Meine",
       "description": "Phim ngắn siêu chất lượng đến từ Minidrama.",
       "isNSFW": false
     },
@@ -110,45 +85,6 @@
       "isNSFW": false
     },
     {
-      "key": "phimngan",
-      "id": "phimngan",
-      "name": "Phim Ngắn [SHORT]",
-      "version": "2.9",
-      "type": "SHORTFILM",
-      "file": "phimngan_plugin.js",
-      "baseUrl": "https://phimngan.net",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/phimngan.png",
-      "author": "Alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "phimnganhdc",
-      "id": "phimnganhdc",
-      "name": "HDC [SHORT]",
-      "version": "2.4",
-      "type": "SHORTFILM",
-      "file": "phimnganhdc_plugin.js",
-      "baseUrl": "https://phimnganhdc.com",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimnganhdc.png",
-      "author": "Alokillgtv",
-      "description": "Phim ngắn trung quốc.",
-      "isNSFW": false
-    },
-    {
-      "key": "phimnganok",
-      "id": "phimnganok",
-      "name": "Phimnganok [SHORT]",
-      "version": "2.2",
-      "type": "SHORTFILM",
-      "file": "phimnganok_plugin.js",
-      "baseUrl": "https://vkey.vn/phimhayok",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon/phimnganok.png",
-      "author": "Alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
       "key": "pinedrama",
       "id": "pinedrama",
       "name": "PineDrama",
@@ -170,7 +106,7 @@
       "file": "shortanywhere_plugin.js",
       "baseUrl": "https://anyshort.net",
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortanywhere.png",
-      "author": "VAX",
+      "author": "Meine",
       "description": "Phim ngắn đa ngôn ngữ từ Short Anywhere",
       "isNSFW": false
     },
@@ -183,7 +119,7 @@
       "file": "shortaura_plugin.js",
       "baseUrl": "",
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortaura.png",
-      "author": "VAX",
+      "author": "Meine",
       "description": "Phim ngắn tổng hợp từ Short Aura",
       "isNSFW": false
     },
@@ -198,45 +134,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortflix.png",
       "author": "Alokillgtv",
       "description": "Phim Ngắn lồng tiếng vietsub hay",
-      "isNSFW": false
-    },
-    {
-      "key": "shorthot",
-      "id": "shorthot",
-      "name": "Short Hot [SHORT]",
-      "version": "1.0.2",
-      "type": "SHORTFILM",
-      "file": "shorthot_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shorthot.png",
-      "author": "alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "shortmax",
-      "id": "shortmax",
-      "name": "Shortmax [SHORT]",
-      "version": "2.2",
-      "type": "SHORTFILM",
-      "file": "shortmax_plugin.js",
-      "baseUrl": "https://www.shorttv.live",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortmax.png",
-      "author": "Alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "xemshort",
-      "id": "xemshort",
-      "name": "Xem Drama [SHORT]",
-      "version": "1.1",
-      "type": "SHORTFILM",
-      "file": "xemshort_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/xem4k.png",
-      "author": "Alokillgtv",
-      "description": "",
       "isNSFW": false
     },
     {

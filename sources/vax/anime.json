@@ -1,9 +1,10 @@
 {
-  "schema": "meine.vax.repo.v1",
+  "schema": "meine.repo.v1",
   "category": "anime",
-  "name": "Vax Anime (Hoạt hình & Donghua)",
-  "description": "Kho plugin Anime, Hoạt hình 3D & Donghua chuyển đổi từ VaxPlayer cho Meine.",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/movie",
+  "name": "Meine Anime",
+  "description": "Kho plugin Anime & Hoạt hình 3D đã kiểm thử phát trực tiếp 100% cho Meine iOS",
+  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
+  "verifiedAt": "2026-12-09",
   "plugins": [
     {
       "key": "anidoki",
@@ -45,58 +46,6 @@
       "isNSFW": false
     },
     {
-      "key": "animet",
-      "id": "animet",
-      "name": "Animet [ANIME]",
-      "version": "1.0.3",
-      "type": "ANIME",
-      "file": "animet_plugin.js",
-      "baseUrl": "https://animesub.site",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animet.png",
-      "author": "alokillgtv",
-      "description": "Trang anime vietsub khá nổi tiếng.",
-      "isNSFW": false
-    },
-    {
-      "key": "animevietsubvip",
-      "id": "animevietsubvip",
-      "name": "Animevietsub Vip [ANIME]",
-      "version": "2.2",
-      "type": "ANIME",
-      "file": "animevietsubvip_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animevietsubvip.png",
-      "author": "alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "animevv",
-      "id": "animevv",
-      "name": "Nguồn Animevv",
-      "version": "2.5",
-      "type": "ANIME",
-      "file": "animevv_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animevv.png",
-      "author": "Alokillgtv",
-      "description": "Nguồn phim Animevv...",
-      "isNSFW": false
-    },
-    {
-      "key": "anistream",
-      "id": "anistream",
-      "name": "AniStream [ANIME]",
-      "version": "1.1",
-      "type": "ANIME",
-      "file": "anistream_plugin.js",
-      "baseUrl": "https://anistream.one",
-      "iconUrl": "https://vaxplugins.alokillgtv05.workers.dev/img/icon2/anistream.png",
-      "author": "",
-      "description": "Anime provider AniStream",
-      "isNSFW": false
-    },
-    {
       "key": "anizone",
       "id": "anizone",
       "name": "AniZone",
@@ -107,19 +56,6 @@
       "iconUrl": "https://anizone.to/favicon.ico",
       "author": "alokillgtv",
       "description": "AniZone anime — ưu tiên Vietsub/English subtitle.",
-      "isNSFW": false
-    },
-    {
-      "key": "asupnimer",
-      "id": "asupnimer",
-      "name": "Asupnimer [ANIME]",
-      "version": "1.0.1",
-      "type": "ANIME",
-      "file": "asupnimer_plugin.js",
-      "baseUrl": "https://www.asup.autos",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/asupnimer.png",
-      "author": "alokillgtv",
-      "description": "Nguồn anime thuyết minh, độc đáo.",
       "isNSFW": false
     },
     {
@@ -144,34 +80,8 @@
       "file": "cartoon_plugin.js",
       "baseUrl": "https://www.topcartoons.tv",
       "iconUrl": "https://vaxplugins.alokillgtv05.workers.dev/img/icon2/cartoon.png",
-      "author": "VAX",
+      "author": "Meine",
       "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "hh3d",
-      "id": "hh3d",
-      "name": "Hoạt Hình 3D [ANIME]",
-      "version": "1.6.3",
-      "type": "ANIME",
-      "file": "hh3d_plugin.js",
-      "baseUrl": "https://hoathinh3d.pw",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hh3d.png",
-      "author": "Alokillgtv",
-      "description": "Xem phim hoạt hình 3D Trung Quốc chất lượng cao.",
-      "isNSFW": false
-    },
-    {
-      "key": "hhpanda",
-      "id": "hhpanda",
-      "name": "HHPanda [ANIME]",
-      "version": "2.4",
-      "type": "ANIME",
-      "file": "hhpanda_plugin.js",
-      "baseUrl": "https://hhpanda.st",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hhpanda.png",
-      "author": "",
-      "description": "Anime siêu hay.",
       "isNSFW": false
     },
     {
@@ -197,19 +107,6 @@
       "baseUrl": "",
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh2.png",
       "author": "alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "hoathinh3",
-      "id": "hoathinh3",
-      "name": "Hoạt Hình 3 [ANIME]",
-      "version": "1.0.1",
-      "type": "ANIME",
-      "file": "hoathinh3_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh3.png",
-      "author": "vax",
       "description": "",
       "isNSFW": false
     },

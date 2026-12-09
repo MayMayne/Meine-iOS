@@ -630,7 +630,7 @@ enum CSSSelectorEngine {
                           n <= sibs.count,
                           sibs[n - 1] === node else { return false }
                 case .containsText(let needle):
-                    if !node.text().localizedCaseInsensitiveContains(needle) { return false }
+                    if !node.rawDataText().localizedCaseInsensitiveContains(needle) { return false }
                 case .notSimple(let inner):
                     if inner.matches(node) { return false }
                 }
@@ -964,7 +964,7 @@ enum CSSSelectorEngine {
                     if let arg = pArg, let idx = Int(arg), idx >= 0 {
                         sel.pseudos.append(.nthChild(idx + 1))
                     }
-                case "contains", "containsown":
+                case "contains", "containsown", "content":
                     if let arg = pArg {
                         let unquoted = arg.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                         if !unquoted.isEmpty { sel.pseudos.append(.containsText(unquoted)) }

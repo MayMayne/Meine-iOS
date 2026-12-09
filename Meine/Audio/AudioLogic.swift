@@ -1122,9 +1122,21 @@ enum AudioFormatSupport {
 
     /// Provides AVURLAsset MIME type hints so extensionless streams (e.g. Google Drive `?id=...`) start immediately without probe stalls.
     static func mimeType(forBadge badge: String?, url: URL?) -> String? {
-        let ext = (badge?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 }
-            ?? url?.pathExtension.lowercased()
-            ?? ""
+        if let url, HLSAdCleaner.isHLSURL(url) { return nil }
+        let rawBadge = (badge ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let urlExt = url?.pathExtension.lowercased() ?? ""
+        if urlExt == "m3u8" || rawBadge.contains("hls") { return nil }
+        let ext: String = {
+            if !urlExt.isEmpty && urlExt.count <= 5 { return urlExt }
+            if rawBadge.contains("flac") || rawBadge.contains("lossless") || rawBadge.contains("hi-res") { return "flac" }
+            if rawBadge.contains("mp3") || rawBadge.contains("320k") || rawBadge.contains("128k") { return "mp3" }
+            if rawBadge.contains("m4a") || rawBadge.contains("alac") { return "m4a" }
+            if rawBadge.contains("aac") { return "aac" }
+            if rawBadge.contains("wav") { return "wav" }
+            if rawBadge.contains("ogg") { return "ogg" }
+            if rawBadge.contains("opus") { return "opus" }
+            return rawBadge
+        }()
         switch ext {
         case "m4a", "m4b", "m4r", "alac", "mp4": return "audio/mp4"
         case "mp3", "mp2": return "audio/mpeg"
@@ -1179,8 +1191,14 @@ actor AudioStreamCache {
         return dir
     }
 
-    private func cacheKey(for item: CatalogItem) -> String {
-        let raw = "\(item.id)|\(item.streamURL ?? "")"
+    private func cacheKey(for item: CatalogItem, qualityTag: String? = nil) -> String {
+        let raw: String
+        if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) {
+            let q = qualityTag ?? UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "high"
+            raw = "meine-music|\(item.id)|\(q)"
+        } else {
+            raw = "\(item.id)|\(item.streamURL ?? "")"
+        }
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
@@ -1189,9 +1207,9 @@ actor AudioStreamCache {
         directoryURL.appendingPathComponent("\(cacheKey).\(ext)")
     }
 
-    func cachedURL(for item: CatalogItem) -> URL? {
+    func cachedURL(for item: CatalogItem, qualityTag: String? = nil) -> URL? {
         let remote = item.streamURL.flatMap(MediaLocator.url)
-        let key = cacheKey(for: item)
+        let key = cacheKey(for: item, qualityTag: qualityTag)
         let preferredExt = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
         var candidateExts = [preferredExt]
         for fallbackExt in ["mp3", "m4a", "flac", "aac", "wav", "ogg", "aiff", "caf"] where !candidateExts.contains(fallbackExt) {
@@ -1211,11 +1229,23 @@ actor AudioStreamCache {
 
     /// Downloads remote audio track in background with cooperative cancellation, zero-byte materialization from
     /// `CloudMediaChunkBuffer`'s NVMe extent cache, deferred/Drive confirm resolution, and magic-byte extension sniffing.
+    /// Hard-skips HLS `.m3u8` playlists and unresolved `meine-music://` schemes.
     @discardableResult
-    func cacheInBackground(item: CatalogItem, sourceIDKey: String? = nil) async -> URL? {
-        if let existing = cachedURL(for: item) { return existing }
-        guard let raw = item.streamURL, let primaryURL = MediaLocator.url(for: raw), !primaryURL.isFileURL else { return nil }
-        let key = cacheKey(for: item)
+    func cacheInBackground(item: CatalogItem, sourceIDKey: String? = nil, resolvedDirectURL: URL? = nil, qualityTag: String? = nil) async -> URL? {
+        if let existing = cachedURL(for: item, qualityTag: qualityTag) { return existing }
+        let primaryURL: URL
+        if let resolvedDirectURL {
+            guard !resolvedDirectURL.isFileURL, !HLSAdCleaner.isHLSURL(resolvedDirectURL) else { return nil }
+            primaryURL = resolvedDirectURL
+        } else {
+            guard let raw = item.streamURL,
+                  !MeineMusicUpstreamEngine.isTrackScheme(raw),
+                  let u = MediaLocator.url(for: raw),
+                  !u.isFileURL,
+                  !HLSAdCleaner.isHLSURL(u) else { return nil }
+            primaryURL = u
+        }
+        let key = cacheKey(for: item, qualityTag: qualityTag)
 
         // Zero-network fast path: if the stream engine already cached 100% of this track in NVMe `.seg`, copy locally in <5ms!
         let snapType = CloudMediaChunkBuffer.shared.cachedSnapshot(for: primaryURL)?.detectedType
@@ -1235,7 +1265,9 @@ actor AudioStreamCache {
         }
 
         let dir = directoryURL
-        let baseCandidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter { !$0.isFileURL && $0 != primaryURL }
+        let baseCandidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter {
+            !$0.isFileURL && $0 != primaryURL && !HLSAdCleaner.isHLSURL($0) && !MeineMusicUpstreamEngine.isTrackScheme($0.absoluteString)
+        }
         let session = downloadSession
         let titleHint = item.title
         let badgeHint = item.badge
@@ -1258,7 +1290,7 @@ actor AudioStreamCache {
                     guard !Task.isCancelled, driveRes.errorMessage == nil else { continue }
                     candidate = driveRes.url
                 }
-                guard !Task.isCancelled else { return nil }
+                guard !Task.isCancelled, !HLSAdCleaner.isHLSURL(candidate) else { continue }
 
                 // Check NVMe export again after resolving deferred URLs!
                 let resolvedSnapExt = CloudMediaChunkBuffer.shared.cachedSnapshot(for: candidate)?.detectedType?.fileExtension
@@ -1287,15 +1319,15 @@ actor AudioStreamCache {
                         continue
                     }
                     if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-                       ct.contains("text/html") {
+                       (ct.contains("text/html") || ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
                         continue
                     }
                     var sniffedHead = Data()
                     if let handle = try? FileHandle(forReadingFrom: tmpURL) {
                         sniffedHead = (try? handle.read(upToCount: 384)) ?? Data()
                         try? handle.close()
-                        if let textHead = String(data: sniffedHead.prefix(64), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                           textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
+                        if let textHead = String(data: sniffedHead.prefix(64), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           textHead.lowercased().hasPrefix("<!doctype html") || textHead.lowercased().hasPrefix("<html") || textHead.hasPrefix("#EXTM3U") {
                             continue
                         }
                     }
@@ -1368,14 +1400,18 @@ actor AudioStreamCache {
             }
         }
         guard !Task.isCancelled else { return }
+        // Never eagerly resolve or pre-download plugin `meine-music://` tracks or HLS streams on skip!
+        if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) { return }
         // Avoid pre-downloading entire multi-track Google Drive albums in background (prevents 429 quota bans!);
         // for Drive/Cloud next tracks, only run a lightweight 16 KB metadata prewarm!
-        if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL,
-           (CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isCloudHost(url)) {
-            if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
-                await CloudMediaChunkBuffer.shared.prewarm(url: url, filenameHint: item.title, badgeHint: item.badge)
+        if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL {
+            if HLSAdCleaner.isHLSURL(url) { return }
+            if CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isCloudHost(url) {
+                if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+                    await CloudMediaChunkBuffer.shared.prewarm(url: url, filenameHint: item.title, badgeHint: item.badge)
+                }
+                return
             }
-            return
         }
         _ = await cacheInBackground(item: item, sourceIDKey: sourceIDKey)
     }

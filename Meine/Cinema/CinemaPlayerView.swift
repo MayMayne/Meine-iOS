@@ -1150,8 +1150,11 @@ struct CinemaPlayerView: View {
 
                 Spacer()
 
-                // CENTER PLAY/PAUSE + ±10s SEEK (Hidden while playback error recovery card is displayed)
-                if playbackErrorMessage == nil {
+                // CENTER PLAY/PAUSE + ±10s SEEK (Hidden while resolving stream, buffering/opening, or displaying error recovery card)
+                if playbackErrorMessage == nil
+                    && !isResolvingStream
+                    && playURL != nil
+                    && !((host.isOpeningStream && !host.isPlaying) || host.isBuffering) {
                     MeineGlassContainer(spacing: 24) {
                         HStack(spacing: 34) {
                             if isLiveChannel {
@@ -1239,9 +1242,11 @@ struct CinemaPlayerView: View {
 
                 Spacer()
 
-                bottomTransport(wideChrome: wideChrome)
-                    .padding(.horizontal, barHPad)
-                    .padding(.bottom, max(insets.bottom, 12) + 6)
+                if playbackErrorMessage == nil && !isResolvingStream && playURL != nil {
+                    bottomTransport(wideChrome: wideChrome)
+                        .padding(.horizontal, barHPad)
+                        .padding(.bottom, max(insets.bottom, 12) + 6)
+                }
             }
         }
         .environment(\.colorScheme, .dark)
@@ -4826,12 +4831,17 @@ struct CinemaPlayerView: View {
                 playable = url
                 cachedResolvedPlayURLItemID = target.id
                 cachedResolvedPlayURL = url
-            } else if let detail = target.detailURL, detail.hasPrefix("vax://video|") {
-                guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
+            } else if let detail = target.detailURL, VaxUpstreamEngine.isVideoScheme(detail) {
+                guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                    videoSchemeURL: detail,
+                    mirrors: target.mirrors,
+                    allowWebViewSniff: true
+                ),
                       let url = MediaLocator.url(for: resolvedVax.streamURL) else {
                     playbackErrorMessage = "Không thể trích xuất luồng video từ plugin nguồn. Vui lòng thử lại hoặc chọn server/tập khác."
                     return
                 }
+                await AudioSessionCoordinator.shared.request(.videoExclusive)
                 if !resolvedVax.headers.isEmpty {
                     if let hostName = url.host {
                         CloudHTTPAuthRegistry.shared.register(
@@ -4847,11 +4857,34 @@ struct CinemaPlayerView: View {
                         sourceID: sourceID.rawValue
                     )
                 }
+                if !resolvedVax.subtitles.isEmpty && cues.isEmpty && importedCues.isEmpty {
+                    let chosenSub = resolvedVax.subtitles.first(where: { track in
+                        let l = (track.lang + " " + track.label).lowercased()
+                        return l.contains("vi") || l.contains("viet") || l.contains("việt")
+                    }) ?? resolvedVax.subtitles[0]
+                    if let inline = chosenSub.inlineContent, !inline.isEmpty {
+                        let parsed = SubtitleParser.parse(inline)
+                        if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen {
+                            cues = parsed
+                            syncSubtitleTranslator()
+                        }
+                    } else if let subURL = MediaLocator.url(for: chosenSub.url) {
+                        Task {
+                            if let decoded = await Self.fetchSubtitleText(from: subURL, sourceIDKey: srcKeyForSub) {
+                                let parsed = SubtitleParser.parse(decoded)
+                                if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen && cues.isEmpty && importedCues.isEmpty {
+                                    cues = parsed
+                                    syncSubtitleTranslator()
+                                }
+                            }
+                        }
+                    }
+                }
                 playable = url
                 cachedResolvedPlayURLItemID = target.id
                 cachedResolvedPlayURL = url
-            } else if let detail = target.detailURL, detail.hasPrefix("vax://detail|") {
-                // Defensive hydration if an unhydrated Vax work card reached CinemaPlayerView directly.
+            } else if let detail = target.detailURL, VaxUpstreamEngine.isDetailScheme(detail) {
+                // Defensive hydration if an unhydrated Meine/Vax work card reached CinemaPlayerView directly.
                 let tempWork = CatalogWorkGrouper.buildWork(from: [target], sourceID: sourceID)
                 if let src = app.source(byID: sourceID),
                    let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
@@ -4861,9 +4894,14 @@ struct CinemaPlayerView: View {
                         playable = directURL
                         cachedResolvedPlayURLItemID = target.id
                         cachedResolvedPlayURL = directURL
-                    } else if let epDetail = firstEp.detailURL, epDetail.hasPrefix("vax://video|"),
-                              let resolvedVax = await VaxUpstreamEngine.resolveVideoStream(videoSchemeURL: epDetail),
+                    } else if let epDetail = firstEp.detailURL, VaxUpstreamEngine.isVideoScheme(epDetail),
+                              let resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                                videoSchemeURL: epDetail,
+                                mirrors: firstEp.mirrors,
+                                allowWebViewSniff: true
+                              ),
                               let url = MediaLocator.url(for: resolvedVax.streamURL) {
+                        await AudioSessionCoordinator.shared.request(.videoExclusive)
                         if !resolvedVax.headers.isEmpty {
                             if let hostName = url.host {
                                 CloudHTTPAuthRegistry.shared.register(
@@ -4878,6 +4916,29 @@ struct CinemaPlayerView: View {
                                 headers: resolvedVax.headers,
                                 sourceID: sourceID.rawValue
                             )
+                        }
+                        if !resolvedVax.subtitles.isEmpty && cues.isEmpty && importedCues.isEmpty {
+                            let chosenSub = resolvedVax.subtitles.first(where: { track in
+                                let l = (track.lang + " " + track.label).lowercased()
+                                return l.contains("vi") || l.contains("viet") || l.contains("việt")
+                            }) ?? resolvedVax.subtitles[0]
+                            if let inline = chosenSub.inlineContent, !inline.isEmpty {
+                                let parsed = SubtitleParser.parse(inline)
+                                if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen {
+                                    cues = parsed
+                                    syncSubtitleTranslator()
+                                }
+                            } else if let subURL = MediaLocator.url(for: chosenSub.url) {
+                                Task {
+                                    if let decoded = await Self.fetchSubtitleText(from: subURL, sourceIDKey: srcKeyForSub) {
+                                        let parsed = SubtitleParser.parse(decoded)
+                                        if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen && cues.isEmpty && importedCues.isEmpty {
+                                            cues = parsed
+                                            syncSubtitleTranslator()
+                                        }
+                                    }
+                                }
+                            }
                         }
                         playable = url
                         cachedResolvedPlayURLItemID = target.id
@@ -6057,8 +6118,9 @@ struct CinemaPlayerView: View {
                     }
                 }
 
+                let hasRemainingVODMirrors = !isLiveChannel && activeMirrorIndex < activeItem.mirrors.count
                 let canLiveReconnect = isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && liveFailoverAttempts < 4
-                let canVODAutoRecover = !isLiveChannel && effectiveEngineMode == .auto && liveFailoverAttempts < 2
+                let canVODAutoRecover = !isLiveChannel && (hasRemainingVODMirrors || (effectiveEngineMode == .auto && liveFailoverAttempts < 2)) && liveFailoverAttempts < max(2, min(activeItem.mirrors.count + 2, 5))
                 if canLiveReconnect || canVODAutoRecover {
                     liveFailoverAttempts += 1
                     tickCounters.liveStallTicks = 0
@@ -6139,6 +6201,75 @@ struct CinemaPlayerView: View {
                         host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                         host.play()
                         continue
+                    }
+
+                    // VOD Plugin / Multi-Server Mirror Failover (handles `vax://video|`, `meine://video|`, and direct mirror URLs)
+                    if !isLiveChannel && activeMirrorIndex < activeItem.mirrors.count {
+                        let resumeSec = clock.seconds
+                        var switchedMirror = false
+                        while activeMirrorIndex < activeItem.mirrors.count {
+                            let rawMirror = activeItem.mirrors[activeMirrorIndex]
+                            activeMirrorIndex += 1
+                            var mirrorURL: URL?
+                            if VaxUpstreamEngine.isVideoScheme(rawMirror) {
+                                if let resolvedMirror = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                                    videoSchemeURL: rawMirror,
+                                    mirrors: [],
+                                    allowWebViewSniff: false
+                                ), let parsedURL = MediaLocator.url(for: resolvedMirror.streamURL) {
+                                    if !resolvedMirror.headers.isEmpty {
+                                        if let h = parsedURL.host {
+                                            CloudHTTPAuthRegistry.shared.register(
+                                                host: h,
+                                                headers: resolvedMirror.headers,
+                                                allowHTTP: parsedURL.scheme?.lowercased() == "http",
+                                                sourceID: sourceID.rawValue
+                                            )
+                                        }
+                                        CloudHTTPAuthRegistry.shared.register(
+                                            urlPrefix: resolvedMirror.streamURL,
+                                            headers: resolvedMirror.headers,
+                                            sourceID: sourceID.rawValue
+                                        )
+                                    }
+                                    mirrorURL = parsedURL
+                                }
+                            } else {
+                                mirrorURL = MediaLocator.url(for: rawMirror)
+                            }
+                            guard !Task.isCancelled && bootGeneration == failGen else { break }
+                            guard let validMirror = mirrorURL else { continue }
+                            let mirrorIsHLS = HLSAdCleaner.isHLSURL(validMirror) || validMirror.absoluteString.contains("/inline.m3u8")
+                            let mirrorNeedsVLC = effectiveEngineMode == .ffmpegVLC
+                                || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(validMirror, badge: activeItem.badge))
+                            let loadURL: URL
+                            if !mirrorNeedsVLC && app.cinemaHLSAdBlockEnabled && mirrorIsHLS && !CloudMediaTypeSniffer.isLocalNetworkHost(validMirror) {
+                                loadURL = await LocalHLSProxyServer.shared.proxiedURL(for: validMirror)
+                            } else if mirrorNeedsVLC {
+                                let prep = await prepareVLCURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { break }
+                                loadURL = prep.url
+                            } else {
+                                loadURL = validMirror
+                            }
+                            cachedResolvedPlayURLItemID = activeItem.id
+                            cachedResolvedPlayURL = validMirror
+                            host.load(
+                                url: loadURL,
+                                preferVLC: mirrorNeedsVLC,
+                                isLive: false,
+                                badge: activeItem.badge,
+                                isDriveStream: false,
+                                startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil
+                            )
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            if !mirrorNeedsVLC && resumeSec > 1 { host.seek(to: resumeSec) }
+                            host.play()
+                            app.showHUD("Đã chuyển server dự phòng (\(activeMirrorIndex)/\(activeItem.mirrors.count))")
+                            switchedMirror = true
+                            break
+                        }
+                        if switchedMirror { continue }
                     }
 
                     // VOD / Google Drive Recovery (STRICT 2-STEP, BIDIRECTIONAL FAST <-> RAW):
@@ -8142,7 +8273,9 @@ final class CinemaPlaybackHost {
         stablePlayingSince = nil
 
         loadedUpstreamURL = headerLookupURL
-        loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL) || url.absoluteString.contains("/proxy.m3u8")
+        loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL)
+            || url.absoluteString.contains("/proxy.m3u8")
+            || url.absoluteString.contains("/inline.m3u8")
         loadedURLIsRemote = !headerLookupURL.isFileURL
         loadedURLIsDriveStream = isDriveStream
         loadedURLIsLive = isLive

@@ -602,24 +602,26 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return makeProxyURL(upstream: upstreamURL, port: port)
     }
 
-    /// Serves an inline `#EXTM3U` payload (e.g., from Vax `m3u8Content` plugins) over `http://127.0.0.1:<port>/inline.m3u8`
-    /// so iOS `AVPlayer` accepts it, rewriting relative segment/key URIs against `baseURL` and registering `headers` on every segment host.
+    /// Serves an inline `#EXTM3U` payload (e.g., from plugin `m3u8Content`) over `http://127.0.0.1:<port>/inline.m3u8`
+    /// so iOS `AVPlayer` accepts it, unwrapping `vax.local/p?d=` / `vax.local/fetch?url=`, rewriting relative URIs against `baseURL`,
+    /// and registering headers on every segment/key host.
     func registerInlinePlaylist(_ rawM3U8: String, baseURL: URL?, headers: [String: String]) async -> URL? {
         guard rawM3U8.contains("#EXTM3U") else { return nil }
         let port = await ensureStarted()
         guard port > 0 else { return nil }
 
+        let cleanedLocal = Self.unwrapVaxLocalHLSURIs(rawM3U8)
         let rewritten: String
         if let baseURL {
-            if HLSAdCleaner.isMasterPlaylist(rawM3U8) {
-                rewritten = HLSAdCleaner.rewriteMasterPlaylist(rawM3U8, baseURL: baseURL) { variant in
+            if HLSAdCleaner.isMasterPlaylist(cleanedLocal) {
+                rewritten = HLSAdCleaner.rewriteMasterPlaylist(cleanedLocal, baseURL: baseURL) { variant in
                     variant
                 }
             } else {
-                rewritten = Self.resolveRelativeHLSURIs(rawM3U8, baseURL: baseURL)
+                rewritten = Self.resolveRelativeHLSURIs(cleanedLocal, baseURL: baseURL)
             }
         } else {
-            rewritten = rawM3U8
+            rewritten = cleanedLocal
         }
 
         // Register required Referer/Origin/User-Agent headers on every segment/key host referenced inside the playlist
@@ -662,8 +664,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let id = String(StableHash.sha256Hex(of: "\(baseURL?.absoluteString ?? "")|\(rewritten.prefix(512))|\(rewritten.count)").prefix(16))
         stateLock.lock()
         inlinePlaylists[id] = (rewritten, Date())
-        if inlinePlaylists.count > 16 {
-            let oldest = inlinePlaylists.sorted { $0.value.touchedAt < $1.value.touchedAt }.prefix(inlinePlaylists.count - 16)
+        if inlinePlaylists.count > 24 {
+            let oldest = inlinePlaylists.sorted { $0.value.touchedAt < $1.value.touchedAt }.prefix(inlinePlaylists.count - 24)
             for (k, _) in oldest { inlinePlaylists.removeValue(forKey: k) }
         }
         stateLock.unlock()
@@ -680,6 +682,117 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return URL(string: urlStr)
     }
 
+    /// Builds a 3-playlist fMP4 HLS bundle (master + video media playlist + audio media playlist)
+    /// for split progressive fMP4 DASH streams (e.g., `vax.local/hls/master?v=...&a=...`).
+    func registerFMP4DualTrackHLS(
+        videoURL: URL,
+        audioURL: URL,
+        videoInitRange: String?,
+        videoSize: Int64?,
+        audioInitRange: String?,
+        audioSize: Int64?,
+        durationSeconds: Double,
+        headers: [String: String]
+    ) async -> URL? {
+        let port = await ensureStarted()
+        guard port > 0 else { return nil }
+        let dur = max(1.0, durationSeconds)
+        let targetDur = max(1, Int(ceil(dur)))
+
+        func makeMediaPlaylist(mediaURL: URL, initRange: String?, totalSize: Int64?) -> String {
+            var lines = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:7",
+                "#EXT-X-TARGETDURATION:\(targetDur)",
+                "#EXT-X-MEDIA-SEQUENCE:0",
+                "#EXT-X-PLAYLIST-TYPE:VOD"
+            ]
+            if let initRange, !initRange.isEmpty {
+                let parts = initRange.split(separator: "-").compactMap { Int64($0) }
+                if parts.count == 2, parts[1] >= parts[0] {
+                    let initLen = parts[1] - parts[0] + 1
+                    lines.append("#EXT-X-MAP:URI=\"\(mediaURL.absoluteString)\",BYTERANGE=\"\(initLen)@\(parts[0])\"")
+                    if let totalSize, totalSize > parts[1] + 1 {
+                        let mediaStart = parts[1] + 1
+                        let mediaLen = totalSize - mediaStart
+                        lines.append("#EXTINF:\(String(format: "%.3f", dur)),")
+                        lines.append("#EXT-X-BYTERANGE:\(mediaLen)@\(mediaStart)")
+                        lines.append(mediaURL.absoluteString)
+                    } else {
+                        lines.append("#EXTINF:\(String(format: "%.3f", dur)),")
+                        lines.append(mediaURL.absoluteString)
+                    }
+                } else {
+                    lines.append("#EXTINF:\(String(format: "%.3f", dur)),")
+                    lines.append(mediaURL.absoluteString)
+                }
+            } else {
+                lines.append("#EXTINF:\(String(format: "%.3f", dur)),")
+                lines.append(mediaURL.absoluteString)
+            }
+            lines.append("#EXT-X-ENDLIST")
+            return lines.joined(separator: "\n")
+        }
+
+        let videoM3U8 = makeMediaPlaylist(mediaURL: videoURL, initRange: videoInitRange, totalSize: videoSize)
+        let audioM3U8 = makeMediaPlaylist(mediaURL: audioURL, initRange: audioInitRange, totalSize: audioSize)
+        guard let vPlayURL = await registerInlinePlaylist(videoM3U8, baseURL: videoURL, headers: headers),
+              let aPlayURL = await registerInlinePlaylist(audioM3U8, baseURL: audioURL, headers: headers) else {
+            return nil
+        }
+
+        let master = """
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default",DEFAULT=YES,AUTOSELECT=YES,URI="\(aPlayURL.absoluteString)"
+        #EXT-X-STREAM-INF:BANDWIDTH=3500000,AUDIO="aud"
+        \(vPlayURL.absoluteString)
+        """
+        return await registerInlinePlaylist(master, baseURL: videoURL, headers: headers)
+    }
+
+    private static func unwrapSingleVaxLocalURI(_ raw: String) -> String {
+        let s = raw.replacingOccurrences(of: "\\/", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.lowercased().contains("vax.local/") else { return raw }
+        let unwrapped = VaxHTTPReqSpec.unwrapVaxLocal(s)
+        if !unwrapped.url.isEmpty, unwrapped.url != s {
+            if !unwrapped.headers.isEmpty, let u = URL(string: unwrapped.url), let h = u.host?.lowercased() {
+                CloudHTTPAuthRegistry.shared.register(
+                    host: h,
+                    headers: unwrapped.headers,
+                    allowHTTP: u.scheme?.lowercased() == "http"
+                )
+            }
+            return unwrapped.url
+        }
+        return raw
+    }
+
+    private static func unwrapVaxLocalHLSURIs(_ raw: String) -> String {
+        guard raw.lowercased().contains("vax.local/") else { return raw }
+        let lines = raw.components(separatedBy: .newlines)
+        return lines.map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return line }
+            if !trimmed.hasPrefix("#") {
+                return unwrapSingleVaxLocalURI(trimmed)
+            }
+            if trimmed.contains("URI=\"") {
+                var replaced = line
+                if let r1 = replaced.range(of: "URI=\""),
+                   let r2 = replaced[r1.upperBound...].range(of: "\"") {
+                    let uriStr = String(replaced[r1.upperBound..<r2.lowerBound])
+                    let unwrapped = unwrapSingleVaxLocalURI(uriStr)
+                    if unwrapped != uriStr {
+                        replaced.replaceSubrange(r1.upperBound..<r2.lowerBound, with: unwrapped)
+                    }
+                }
+                return replaced
+            }
+            return line
+        }.joined(separator: "\n")
+    }
+
     private static func resolveRelativeHLSURIs(_ raw: String, baseURL: URL) -> String {
         let lines = raw.components(separatedBy: .newlines)
         var out: [String] = []
@@ -691,18 +804,21 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 continue
             }
             if !trimmed.hasPrefix("#") {
-                if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL {
+                let unwrapped = unwrapSingleVaxLocalURI(trimmed)
+                if let resolved = URL(string: unwrapped, relativeTo: baseURL)?.absoluteURL {
                     out.append(resolved.absoluteString)
                 } else {
-                    out.append(trimmed)
+                    out.append(unwrapped)
                 }
             } else if trimmed.contains("URI=\"") {
                 var replaced = line
                 if let r1 = replaced.range(of: "URI=\""),
                    let r2 = replaced[r1.upperBound...].range(of: "\"") {
-                    let uriStr = String(replaced[r1.upperBound..<r2.lowerBound])
+                    let uriStr = unwrapSingleVaxLocalURI(String(replaced[r1.upperBound..<r2.lowerBound]))
                     if let resolved = URL(string: uriStr, relativeTo: baseURL)?.absoluteURL {
                         replaced.replaceSubrange(r1.upperBound..<r2.lowerBound, with: resolved.absoluteString)
+                    } else {
+                        replaced.replaceSubrange(r1.upperBound..<r2.lowerBound, with: uriStr)
                     }
                 }
                 out.append(replaced)
@@ -864,6 +980,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
                 return
             }
+            let isHead = parts[0].uppercased() == "HEAD"
             if comps.path.contains("inline.m3u8"),
                let inlineID = comps.queryItems?.first(where: { $0.name == "id" })?.value {
                 self.stateLock.lock()
@@ -875,26 +992,27 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                         conn: conn,
                         status: "200 OK",
                         contentType: "application/vnd.apple.mpegurl",
-                        body: Data(bodyStr.utf8)
+                        body: Data(bodyStr.utf8),
+                        headOnly: isHead
                     )
                 } else {
-                    self.sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+                    self.sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), headOnly: isHead)
                 }
                 return
             }
             guard let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
                   let upstream = Self.decodeBase64URLString(encoded) else {
-                self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
+                self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data(), headOnly: isHead)
                 return
             }
 
             Task {
-                await self.serveCleanedPlaylist(upstream: upstream, conn: conn)
+                await self.serveCleanedPlaylist(upstream: upstream, conn: conn, headOnly: isHead)
             }
         }
     }
 
-    private func serveCleanedPlaylist(upstream: URL, conn: NWConnection) async {
+    private func serveCleanedPlaylist(upstream: URL, conn: NWConnection, headOnly: Bool = false) async {
         var req = URLRequest(url: upstream)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 15
@@ -956,14 +1074,17 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             conn: conn,
             status: "200 OK",
             contentType: "application/vnd.apple.mpegurl; charset=utf-8",
-            body: Data(finalPlaylist.utf8)
+            body: Data(finalPlaylist.utf8),
+            headOnly: headOnly
         )
     }
 
-    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data) {
+    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data, headOnly: Bool = false) {
         let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
         var payload = Data(header.utf8)
-        payload.append(body)
+        if !headOnly {
+            payload.append(body)
+        }
         conn.send(content: payload, completion: .contentProcessed { _ in
             conn.cancel()
         })

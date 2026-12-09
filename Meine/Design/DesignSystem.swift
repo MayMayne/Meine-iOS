@@ -7633,6 +7633,9 @@ enum MediaLocator {
             }
             return nil
         }
+        if lower.hasPrefix("meine-music://") {
+            return URL(string: trimmed)
+        }
         // Reject dangerous or non-media schemes (javascript:, data:, tel:, mailto:, etc.)
         if let colonIdx = trimmed.firstIndex(of: ":") {
             let scheme = String(trimmed[..<colonIdx]).lowercased()

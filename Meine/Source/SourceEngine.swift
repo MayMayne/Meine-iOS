@@ -670,8 +670,17 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         guard !extra.isEmpty else { return base }
         var opts = base
         var merged = (opts["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String]) ?? [:]
-        for (k, v) in extra where merged[k] == nil { merged[k] = v }
+        var customUA: String?
+        for (k, v) in extra {
+            if k.lowercased() == "user-agent" && !v.isEmpty {
+                customUA = v
+            }
+            if merged[k] == nil { merged[k] = v }
+        }
         opts["AVURLAssetHTTPHeaderFieldsKey"] = merged
+        if let customUA {
+            opts["AVURLAssetHTTPUserAgentKey"] = customUA
+        }
         return opts
     }
 
@@ -1036,7 +1045,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
     case yandexDisk, mediaFire, pikpak
     case mangadex, otruyen, cuutruyen, wpManga, stremioAddon
     case opds, iptvM3U, podcastRSS, suwayomi
-    case vbookJS, hentaiPark, vaxJS, xtreamCodes, directMedia, torrServer
+    case vbookJS, hentaiPark, vaxJS, meineMusic, xtreamCodes, directMedia, torrServer
     case local
 
     init(from decoder: Decoder) throws {
@@ -1093,8 +1102,10 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             self = .vbookJS
         case "hentaipark", "hentai_park", "hentai-park", "park", "parkjs", "park_js":
             self = .hentaiPark
-        case "vax", "vaxjs", "vax_js", "vax-js", "vaxplayer":
+        case "vax", "vaxjs", "vax_js", "vax-js", "vaxplayer", "meinejs", "meine_js":
             self = .vaxJS
+        case "meinemusic", "meine_music", "meine-music", "musicfree", "lxmusic", "lx_music":
+            self = .meineMusic
         case "stremio", "stremioaddon", "stremio_addon", "stremio-addon":
             self = .stremioAddon
         case "opds", "opds1", "opds2", "ebook", "calibre", "komga", "kavita":
@@ -1122,7 +1133,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         switch self {
         case .rest, .graphql, .mangadex, .otruyen, .cuutruyen, .stremioAddon, .opds, .suwayomi:
             return .api
-        case .scraper, .wpManga, .vbookJS, .hentaiPark, .vaxJS:
+        case .scraper, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .meineMusic:
             return .web
         case .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .torrServer:
             return .streamIPTV
@@ -1140,7 +1151,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
              .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire, .pikpak:
             return true
         case .scraper, .rest, .graphql, .local,
-             .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon,
+             .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .meineMusic, .stremioAddon,
              .opds, .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .suwayomi, .torrServer:
             return false
         }
@@ -1177,7 +1188,8 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .wpManga: return "Manga Web"
         case .vbookJS: return "Tiện ích vBook / Plugin"
         case .hentaiPark: return "Hentai-Park Plugin"
-        case .vaxJS: return "Vax Plugin (JS)"
+        case .vaxJS: return "Meine Plugin (JS)"
+        case .meineMusic: return "Meine Nhạc (Plugin)"
         case .stremioAddon: return "Stremio Addon"
         case .opds: return "OPDS Sách / Truyện chữ"
         case .iptvM3U: return "IPTV / M3U Playlist"
@@ -1211,6 +1223,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .pikpak: return "bolt.shield.fill"
         case .mangadex, .otruyen, .cuutruyen, .wpManga: return "books.vertical.fill"
         case .vbookJS, .vaxJS: return "puzzlepiece.extension.fill"
+        case .meineMusic: return "music.note.list"
         case .hentaiPark: return "sparkles.rectangle.stack.fill"
         case .stremioAddon: return "film.stack.fill"
         case .opds: return "book.closed.fill"
@@ -1488,6 +1501,8 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon, .suwayomi:
                 return true
+            case .meineMusic:
+                return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
             default:
                 let s = up.config["searchURL"]?.string
                     ?? up.config["searchUrl"]?.string
@@ -2019,7 +2034,13 @@ struct CatalogWork: Codable, Identifiable, Hashable, Sendable {
         case .cinema, .shortFilm, .manga, .novel:
             return true
         case .music:
-            if let d = detailURL, (d.hasPrefix("hentaipark://detail|") || d.hasPrefix("vbook://detail|")) {
+            if MeineMusicUpstreamEngine.isTrackScheme(primaryItem.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(detailURL) {
+                return false
+            }
+            if MeineMusicUpstreamEngine.isCollectionScheme(detailURL) {
+                return true
+            }
+            if let d = detailURL, (d.hasPrefix("hentaipark://detail|") || d.hasPrefix("vbook://detail|") || VaxUpstreamEngine.isDetailScheme(d)) {
                 return true
             }
             if episodes.count > 1 { return true }
@@ -10424,6 +10445,10 @@ enum UpstreamRunner {
                 let res = await VaxUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
+            case .meineMusic:
+                let res = await MeineMusicUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+
             case .stremioAddon:
                 let res = await StremioAddonEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
@@ -10682,11 +10707,23 @@ enum UpstreamRunner {
             let error: String?
         }
 
-        let activeList = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
+        let rawActiveList = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
             if !upstreamIDs.isEmpty { return upstreamIDs.contains(up.id) }
             if let upstreamID, !upstreamID.isEmpty { return up.id == upstreamID }
             return true
         }
+        // Filter out non-searchable music roles (LX resolvers & lyrics-only plugins) and bound fan-out to top 6 audio/hybrid music plugins when browsing All!
+        let activeList: [UpstreamDescriptor] = {
+            var musicCount = 0
+            let isExplicitSelection = !upstreamIDs.isEmpty || (upstreamID?.isEmpty == false)
+            return rawActiveList.filter { up in
+                guard up.kind == .meineMusic else { return true }
+                guard MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio else { return false }
+                if isExplicitSelection { return true }
+                musicCount += 1
+                return musicCount <= 6
+            }
+        }()
         guard !activeList.isEmpty else { return ([], nil) }
 
         @Sendable
@@ -10706,6 +10743,10 @@ enum UpstreamRunner {
 
             case .vaxJS:
                 let res = await VaxUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
+            case .meineMusic:
+                let res = await MeineMusicUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
             case .stremioAddon:
@@ -10916,9 +10957,13 @@ enum UpstreamRunner {
         if let detail = work.detailURL, detail.hasPrefix("hentaipark://detail|") {
             return await HentaiParkUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
-        // 0a2) Vax Plugin detail (`vax://detail|<category>|<key>|<itemID>|<scriptURL>|<datasend>`)
-        if let detail = work.detailURL, detail.hasPrefix("vax://detail|") {
+        // 0a2) Meine/Vax Plugin detail (`vax://detail|...` or `meine://detail|...`)
+        if let detail = work.detailURL, VaxUpstreamEngine.isDetailScheme(detail) {
             return await VaxUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
+        }
+        // 0a3) Meine Music Collection detail (`meine-music://album?...` or `meine-music://playlist?...`)
+        if let detail = work.detailURL, MeineMusicUpstreamEngine.isCollectionScheme(detail) {
+            return await MeineMusicUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
         // 0b) Xtream Codes Series detail (`xtream://series|...`)
         if let detail = work.detailURL, detail.hasPrefix("xtream://series|") {
@@ -11254,6 +11299,8 @@ enum UpstreamRunner {
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .hentaiPark, .vaxJS:
                 return true
+            case .meineMusic:
+                return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
             case .vbookJS:
                 return up.config["nuvioScript"]?.bool != true
             case .scraper:
@@ -11399,6 +11446,8 @@ enum UpstreamRunner {
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
                 return true
+            case .meineMusic:
+                return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
             default:
                 return false
             }
@@ -11737,6 +11786,15 @@ enum UpstreamRunner {
                 genre: genre
             )
 
+        case .meineMusic:
+            return await MeineMusicUpstreamEngine.fetchCatalogPage(
+                upstreamID: upstream.id,
+                config: upstream.config,
+                sort: sort,
+                page: page,
+                genre: genre
+            )
+
         case .stremioAddon:
             return await StremioAddonEngine.fetchCatalogPage(
                 upstreamID: upstream.id,
@@ -11973,6 +12031,8 @@ enum UpstreamRunner {
                             return []
                         case .vaxJS:
                             return await VaxUpstreamEngine.fetchGenres(config: upstream.config)
+                        case .meineMusic:
+                            return []
                         case .stremioAddon:
                             return StremioAddonEngine.genres(from: upstream.config)
                         case .suwayomi:
@@ -12131,6 +12191,8 @@ enum UpstreamRunner {
                 if let u = HentaiParkUpstreamEngine.webURL(forUpstream: up) { return u }
             case .vaxJS:
                 if let u = VaxUpstreamEngine.webURL(forUpstream: up) { return u }
+            case .meineMusic:
+                if let raw = up.config["homepage"]?.string ?? up.config["scriptURL"]?.string, let u = URL(string: raw) { return u }
             case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
                 if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string, let u = URL(string: raw) { return u }
             case .rest, .graphql:
@@ -12449,6 +12511,8 @@ enum SourceDiagnosticRunner {
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .suwayomi, .opds, .vbookJS, .hentaiPark, .vaxJS:
                 return true
+            case .meineMusic:
+                return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
             case .rest, .graphql:
                 return DynamicAPIConfig.parse(from: up.config).searchURL?.isEmpty == false
             case .scraper:

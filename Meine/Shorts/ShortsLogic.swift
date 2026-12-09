@@ -102,7 +102,8 @@ final class ShortsPlayerPool {
         let headerTarget = upstreamURL ?? url
         let isHLS = HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
         let isLocalNet = CloudMediaTypeSniffer.isLocalNetworkHost(url)
-        let isVaxScheme = url.scheme?.lowercased() == "vax"
+        let lowerScheme = url.scheme?.lowercased() ?? ""
+        let isVaxScheme = lowerScheme == "vax" || lowerScheme == "meine"
 
         // Only engage the 2MB disk proxy for non-HLS remote MP4s when BOTH prefix AND valid total contentLength exist!
         // Skip Google Drive fast-start `videoplayback` URLs (already `moov`-at-byte-24 on Google's edge CDN with IP/TTL tokens).
@@ -139,7 +140,7 @@ final class ShortsPlayerPool {
         activeLoader?.cancelAll()
         activeLoader = nil
 
-        // Always keep stall-minimization ON for HLS/network streams (prevents black-frame stalls on Vax m3u8),
+        // Always keep stall-minimization ON for HLS/network streams (prevents black-frame stalls on plugin m3u8),
         // and OFF only for instant local file playback.
         player.automaticallyWaitsToMinimizeStalling = isHLS || !url.isFileURL
 
@@ -232,11 +233,13 @@ enum ShortsPreloader {
     }
 
     static func preload(url: URL, key: String) async {
+        let lowerScheme = url.scheme?.lowercased() ?? ""
         guard !url.isFileURL,
               !HLSAdCleaner.isHLSURL(url),
               !CloudMediaTypeSniffer.isLocalNetworkHost(url),
               !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
-              url.scheme?.lowercased() != "vax" else { return }
+              lowerScheme != "vax",
+              lowerScheme != "meine" else { return }
         let dest = cacheFileURL(for: key)
         if FileManager.default.fileExists(atPath: dest.path),
            FileManager.default.fileExists(atPath: metaFileURL(for: key).path) { return }

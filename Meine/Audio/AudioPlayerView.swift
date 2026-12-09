@@ -73,6 +73,9 @@ struct AudioPlayerView: View {
 
     @State private var embeddedArtist: String?
     @State private var embeddedTitle: String?
+    @State private var resolvedMusicQuality: MeineMusicQuality?
+    @State private var resolvedMusicIsPreview = false
+    @State private var resolvedMusicProvider: String?
     @State private var metadataTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var playTask: Task<Void, Never>?
@@ -2532,6 +2535,29 @@ struct AudioPlayerView: View {
                                 Label("Nhập tệp lời", systemImage: "doc.badge.plus")
                             }
                         }
+                        Section("Chất lượng âm thanh") {
+                            ForEach(MeineMusicQuality.allCases) { q in
+                                Button {
+                                    HapticTap.selection()
+                                    if app.preferredMusicQuality != q {
+                                        app.preferredMusicQuality = q
+                                        let resumePos = max(0, pollClock.seconds)
+                                        if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
+                                            app.showHUD("Đang chuyển chất lượng \(q.badge)…")
+                                            playCurrent(seek: resumePos)
+                                        } else {
+                                            app.showHUD("Ưu tiên chất lượng: \(q.title)")
+                                        }
+                                    }
+                                } label: {
+                                    if app.preferredMusicQuality == q {
+                                        Label(q.title, systemImage: "checkmark")
+                                    } else {
+                                        Label(q.title, systemImage: "waveform")
+                                    }
+                                }
+                            }
+                        }
                         Section("Lưu & Tải về") {
                             let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
                             Button {
@@ -2539,7 +2565,7 @@ struct AudioPlayerView: View {
                                 if isDownloaded {
                                     app.showHUD("Đã có sẵn trên máy")
                                 } else {
-                                    app.downloads.download(sourceID: currentSourceID, item: current) { msg in
+                                    app.downloads.download(sourceID: currentSourceID, item: current, source: app.source(byID: currentSourceID)) { msg in
                                         app.showHUD(msg)
                                     }
                                 }
@@ -2580,49 +2606,88 @@ struct AudioPlayerView: View {
                     .accessibilityLabel("Tuỳ chọn trình phát nhạc")
                 }
                 .overlay(alignment: .center) {
-                    Menu {
-                        Section("Phong cách trình phát") {
-                            ForEach(AudioPlayerTemplate.allCases) { tpl in
-                                Button {
-                                    HapticTap.selection()
-                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                        playerTemplate = tpl
-                                    }
-                                    app.audioPlayerTemplate = tpl
-                                    app.persistSoon()
-                                } label: {
-                                    if playerTemplate == tpl {
-                                        Label(tpl.title, systemImage: "checkmark")
-                                    } else {
-                                        Label(tpl.title, systemImage: tpl.symbol)
+                    HStack(spacing: 6) {
+                        Menu {
+                            Section("Phong cách trình phát") {
+                                ForEach(AudioPlayerTemplate.allCases) { tpl in
+                                    Button {
+                                        HapticTap.selection()
+                                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                            playerTemplate = tpl
+                                        }
+                                        app.audioPlayerTemplate = tpl
+                                        app.persistSoon()
+                                    } label: {
+                                        if playerTemplate == tpl {
+                                            Label(tpl.title, systemImage: "checkmark")
+                                        } else {
+                                            Label(tpl.title, systemImage: tpl.symbol)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Divider()
-                        Button {
-                            activeModal = .style
+                            Divider()
+                            Button {
+                                activeModal = .style
+                            } label: {
+                                Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
+                            }
                         } label: {
-                            Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
+                            HStack(spacing: 6) {
+                                Image(systemName: playerTemplate.symbol)
+                                    .font(.caption.weight(.semibold))
+                                Text(playerTemplate.shortName)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .opacity(0.72)
+                            }
+                            .foregroundStyle(stageInk)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 38)
+                            .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: isLightStageBackdrop ? .white : nil)
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: playerTemplate.symbol)
-                                .font(.caption.weight(.semibold))
-                            Text(playerTemplate.shortName)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .opacity(0.72)
+                        .accessibilityLabel("Đổi mẫu trình phát nhạc")
+
+                        if MeineMusicUpstreamEngine.isTrackScheme(current.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(current.detailURL) {
+                            Menu {
+                                Section(resolvedMusicProvider.map { "Nguồn phát: \($0)" } ?? "Chất lượng nhạc") {
+                                    ForEach(MeineMusicQuality.allCases) { q in
+                                        Button {
+                                            HapticTap.selection()
+                                            if app.preferredMusicQuality != q {
+                                                app.preferredMusicQuality = q
+                                                let resumePos = max(0, pollClock.seconds)
+                                                app.showHUD("Đang chuyển chất lượng \(q.badge)…")
+                                                playCurrent(seek: resumePos)
+                                            }
+                                        } label: {
+                                            if app.preferredMusicQuality == q {
+                                                Label(q.title, systemImage: "checkmark")
+                                            } else {
+                                                Label(q.title, systemImage: "waveform")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                let badgeLabel: String = {
+                                    if resolvedMusicIsPreview { return "30s" }
+                                    return (resolvedMusicQuality ?? app.preferredMusicQuality).badge
+                                }()
+                                Text(badgeLabel)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(resolvedMusicIsPreview ? Color.orange : stageInk)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 8)
+                                    .frame(minHeight: 38)
+                                    .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                            }
+                            .accessibilityLabel("Chọn chất lượng âm thanh")
                         }
-                        .foregroundStyle(stageInk)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8)
-                        .frame(minHeight: 38)
-                        .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: isLightStageBackdrop ? .white : nil)
                     }
-                    .accessibilityLabel("Đổi mẫu trình phát nhạc")
                 }
             }
         }
@@ -6583,13 +6648,34 @@ struct AudioPlayerView: View {
     }
 
     private func optionSyncRank(_ opt: LyricTrackOption) -> Int {
-        if opt.id.hasPrefix("import:") { return 100 }
+        if opt.id.hasPrefix("import:") { return 400 }
         let fmt = LyricFormat(rawValue: opt.formatRaw.lowercased()) ?? .lrc
-        let base = fmt.syncPriority * 10
+        let syncTier: Int = {
+            if let inline = opt.inlineText, !inline.isEmpty {
+                let parsed = LyricParser.parseWithMode(inline, formatHint: fmt)
+                switch parsed.syncMode {
+                case .wordSynced: return 200
+                case .lineSynced: return 100
+                case .unsynced: return 0
+                }
+            }
+            let lowLabel = opt.label.lowercased()
+            if lowLabel.contains("từng chữ") || fmt == .ttml || fmt == .yrc || fmt == .krc || fmt == .qrc || fmt == .elrc {
+                return 200
+            }
+            return fmt == .plain ? 0 : 100
+        }()
+        let translationBonus: Int = {
+            if opt.label.lowercased().contains("song ngữ") || (opt.inlineText?.contains("x-translation") == true) {
+                return 18
+            }
+            return 0
+        }()
+        let base = syncTier + fmt.syncPriority * 6 + translationBonus
         return opt.isEmbedded ? max(0, base - 2) : base + 4
     }
 
-    /// Sub-50ms Offline + Local Sidecar + Remote Drive + 1ms Binary Embedded Lyrics Discovery (Synced ALWAYS Outranks Plain Text!).
+    /// Sub-50ms Offline + Local Sidecar + Remote Drive + 1ms Binary Embedded Lyrics Discovery + Two-Stage Word-Synced Waterfall.
     private func loadLyricsAndMetadata(for track: CatalogItem) {
         metadataTask?.cancel()
         embeddedArtist = nil
@@ -6656,7 +6742,7 @@ struct AudioPlayerView: View {
             ))
         }
 
-        // Always sort synced formats (TTML/YRC/KRC/QRC/ELRC/LRC) ABOVE plain unsynced TEXT!
+        // Always sort Word-Synced > Line-Synced > Plain Text!
         collected.sort { optionSyncRank($0) > optionSyncRank($1) }
         availableLyricOptions = collected
         if let first = collected.first {
@@ -6664,6 +6750,7 @@ struct AudioPlayerView: View {
         }
 
         let rawStreamURL = track.streamURL.flatMap(MediaLocator.url)
+        let isMeineMusicTrack = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(track.detailURL)
         let activeAsset = engine.activeURLAsset
 
         metadataTask = Task {
@@ -6760,6 +6847,7 @@ struct AudioPlayerView: View {
             }
 
             // Phase 3 (< 2ms local / 0-RTT from CloudMediaChunkBuffer head bytes / bounded probe for non-Drive):
+            // Skip remote header probing for HLS playlists & `meine-music://` plugin tracks!
             let localOrCachedURL: URL? = await {
                 if let offline = app.downloads.localMediaURL(sourceID: sid, itemID: trackID) { return offline }
                 if let fileURL = rawStreamURL, fileURL.isFileURL { return fileURL }
@@ -6772,7 +6860,9 @@ struct AudioPlayerView: View {
                     fastLyrics = await Task.detached(priority: .userInitiated) {
                         FastEmbeddedLyricReader.readLocal(url: localURL)
                     }.value
-                } else if let remoteURL = rawStreamURL {
+                } else if let remoteURL = rawStreamURL,
+                          !isMeineMusicTrack,
+                          !HLSAdCleaner.isHLSURL(remoteURL) {
                     fastLyrics = await FastEmbeddedLyricReader.readRemoteHeader(url: remoteURL)
                 } else {
                     fastLyrics = nil
@@ -6789,9 +6879,8 @@ struct AudioPlayerView: View {
                 loadingLyrics = false
             }
 
-            // Phase 4 (Background fallback): Reuse the active streaming AVURLAsset (NEVER open a 2nd raw Drive AVURLAsset!)
-            // On remote cloud streams, wait briefly until audio is actively flowing so tail ID3/MP4 tag reads never contend with first-frame startup!
-            let needsAssetProbe = !foundEmbeddedLyrics || artworkImage == nil || track.artist == nil
+            // Phase 4 (Background fallback): Reuse the active streaming AVURLAsset (NEVER open a 2nd raw Drive/plugin AVURLAsset!)
+            let needsAssetProbe = (!foundEmbeddedLyrics || artworkImage == nil || track.artist == nil) && !isMeineMusicTrack
             if needsAssetProbe {
                 let isRemoteCloudURL: Bool = {
                     guard let remoteURL = rawStreamURL, !remoteURL.isFileURL else { return false }
@@ -6813,7 +6902,7 @@ struct AudioPlayerView: View {
                     asset = activeAsset
                 } else if let localOrCachedURL {
                     asset = AVURLAsset(url: localOrCachedURL)
-                } else if let remoteURL = rawStreamURL, !isRemoteCloudURL {
+                } else if let remoteURL = rawStreamURL, !isRemoteCloudURL, !HLSAdCleaner.isHLSURL(remoteURL) {
                     var baseOpts: [String: Any] = [:]
                     if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: remoteURL) {
                         baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
@@ -6852,19 +6941,22 @@ struct AudioPlayerView: View {
                 }
             }
 
-            // Phase 5: Source Lyrics API template + built-in LRCLIB fallback when no synced lyrics found
+            // Phase 5: Always attempt Word-Synced upgrade whenever `lyricSyncMode != .wordSynced` (never clobbering user imports!)
+            // Runs custom Lyrics API template + Two-Stage Meine Music Waterfall (Owning plugin + Paxsenix Apple TTML + Boidu + NetEase YRC+tlyric + LRCLIB -> Stage 2 lrc.red + KuGou KRC + MusicFree lyrics plugins)!
             guard !Task.isCancelled, current.id == trackID else { return }
-            if parsedLines.isEmpty || !lyricsAreSynced {
+            let userImportedActive = selectedLyricOptionID?.hasPrefix("import:") ?? false
+            if !userImportedActive && (parsedLines.isEmpty || lyricSyncMode != .wordSynced) {
                 let resolvedTitle = embeddedTitle ?? track.title
                 let resolvedArtist = embeddedArtist ?? track.artist
                 let trackDuration = track.duration
 
-                func registerAPILyrics(_ rawText: String, idPrefix: String, sourceLabel: String) -> Bool {
-                    let parsed = LyricParser.parseWithMode(rawText)
+                func registerAPILyrics(_ rawText: String, idPrefix: String, sourceLabel: String, explicitFormat: String? = nil) -> Bool {
+                    let hint = explicitFormat.flatMap { LyricFormat(rawValue: $0.lowercased()) }
+                    let parsed = LyricParser.parseWithMode(rawText, formatHint: hint)
                     guard !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID else { return false }
                     let opt = LyricTrackOption(
                         id: "\(idPrefix):\(track.id)",
-                        label: "\(parsed.format.badge) · \(sourceLabel)",
+                        label: sourceLabel,
                         formatRaw: parsed.format.rawValue,
                         url: nil,
                         inlineText: rawText,
@@ -6874,14 +6966,16 @@ struct AudioPlayerView: View {
                         availableLyricOptions.append(opt)
                         availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
                     }
-                    let shouldUse = parsedLines.isEmpty || (!lyricsAreSynced && parsed.isSynced)
+                    let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID })
+                    let shouldUse = parsedLines.isEmpty
+                        || currentSelected == nil
+                        || (optionSyncRank(opt) > optionSyncRank(currentSelected!) && !(currentSelected?.id.hasPrefix("import:") ?? false))
                     if shouldUse {
                         selectLyricOption(opt)
                     }
-                    return parsed.isSynced || !parsedLines.isEmpty
+                    return parsed.syncMode == .wordSynced
                 }
 
-                var resolvedSynced = false
                 if track.lyricsURL == nil,
                    let upstreams = app.source(byID: sid)?.activeUpstreams(includeNSFW: true) {
                     for up in upstreams {
@@ -6899,23 +6993,27 @@ struct AudioPlayerView: View {
                         if let rawData = await Self.fetchLyricData(from: url, sourceIDKey: sid.rawValue),
                            let unwrapped = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: cfg.lyricsPath) {
                             guard !Task.isCancelled, current.id == trackID else { return }
-                            if registerAPILyrics(unwrapped, idPrefix: "api-lyrics", sourceLabel: "Lyrics API") {
-                                resolvedSynced = lyricsAreSynced
-                                if resolvedSynced { break }
-                            }
+                            let gotWordSync = registerAPILyrics(unwrapped, idPrefix: "api-lyrics", sourceLabel: "Lyrics API")
+                            if gotWordSync { break }
                         }
                     }
                 }
 
-                if !resolvedSynced && (parsedLines.isEmpty || !lyricsAreSynced) {
-                    if let lrclibText = await LyricsAPIResolver.fetchFromLRCLIB(
+                if parsedLines.isEmpty || lyricSyncMode != .wordSynced {
+                    let installedMusic = app.allInstalledMusicUpstreams()
+                    let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
+                        : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+                    let candidates = await MeineMusicUpstreamEngine.resolveTrackLyrics(
                         title: resolvedTitle,
                         artist: resolvedArtist,
                         album: track.album,
-                        duration: trackDuration
-                    ) {
-                        guard !Task.isCancelled, current.id == trackID else { return }
-                        _ = registerAPILyrics(lrclibText, idPrefix: "lrclib", sourceLabel: "LRCLIB")
+                        duration: trackDuration,
+                        trackURL: musicSchemeRef,
+                        installedUpstreams: installedMusic
+                    )
+                    guard !Task.isCancelled, current.id == trackID else { return }
+                    for cand in candidates {
+                        _ = registerAPILyrics(cand.text, idPrefix: cand.id, sourceLabel: cand.label, explicitFormat: cand.formatRaw)
                     }
                 }
             }
@@ -7068,22 +7166,93 @@ struct AudioPlayerView: View {
         app.activeAudioQueue = queue
         app.activeAudioQueueIndex = queueIndex
 
+        resolvedMusicQuality = nil
+        resolvedMusicIsPreview = false
+        resolvedMusicProvider = nil
+
+        // Register per-track headers BEFORE loading artwork so protected covers load cleanly!
+        if let hdrs = track.httpHeaders, !hdrs.isEmpty {
+            if let coverRaw = track.coverURL, let cURL = MediaLocator.url(for: coverRaw), let h = cURL.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: hdrs, allowHTTP: cURL.scheme?.lowercased() == "http", sourceID: sid.rawValue)
+            }
+            if let streamRaw = track.streamURL, let sURL = MediaLocator.url(for: streamRaw), let h = sURL.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: hdrs, allowHTTP: sURL.scheme?.lowercased() == "http", sourceID: sid.rawValue)
+            }
+        }
+
         // Start artwork immediately (separate image cache/session), while lyrics/metadata run right AFTER `engine.play`
         // so Phase 4 reuses the NEW track's active streaming `AVURLAsset` instead of racing a 2nd Drive connection!
         loadArtworkAndColors(for: track)
 
         playTask = Task {
             let offlineLocal = app.downloads.localMediaURL(sourceID: sid, itemID: trackID)
+            let preferredQ = app.preferredMusicQuality
             let cachedLocal: URL?
             if let offlineLocal {
                 cachedLocal = offlineLocal
             } else {
-                cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+                cachedLocal = await AudioStreamCache.shared.cachedURL(for: track, qualityTag: preferredQ.rawValue)
             }
             guard !Task.isCancelled, current.id == trackID else { return }
             var playableItem = track
+            var rawDeferredOrigin: URL? = nil
+            let musicSchemeRaw: String? = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL)
+                ? track.streamURL
+                : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+
             if let cachedLocal {
                 playableItem.streamURL = cachedLocal.absoluteString
+            } else if let musicSchemeRaw {
+                rawDeferredOrigin = URL(string: musicSchemeRaw)
+                let installedMusic = app.allInstalledMusicUpstreams()
+                guard let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
+                    trackURL: musicSchemeRaw,
+                    preferredQuality: preferredQ,
+                    installedUpstreams: installedMusic,
+                    forceRefresh: false
+                ), let resolvedURL = MediaLocator.url(for: resolvedMusic.streamURL) else {
+                    let msg = "Không lấy được luồng phát nhạc từ plugin. Hãy thử đổi chất lượng hoặc nguồn khác."
+                    engine.lastPlaybackErrorMessage = msg
+                    app.showHUD(msg)
+                    return
+                }
+                guard !Task.isCancelled, current.id == trackID else { return }
+                resolvedMusicQuality = resolvedMusic.actualQuality
+                resolvedMusicIsPreview = resolvedMusic.isPreview
+                resolvedMusicProvider = resolvedMusic.providerName
+                if !resolvedMusic.headers.isEmpty {
+                    let allowHTTP = resolvedURL.scheme?.lowercased() == "http"
+                    if let hostName = resolvedURL.host {
+                        CloudHTTPAuthRegistry.shared.register(
+                            host: hostName,
+                            headers: resolvedMusic.headers,
+                            allowHTTP: allowHTTP,
+                            sourceID: sid.rawValue
+                        )
+                    }
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: resolvedMusic.streamURL,
+                        headers: resolvedMusic.headers,
+                        sourceID: sid.rawValue
+                    )
+                    if HLSAdCleaner.isHLSURL(resolvedURL) {
+                        let parentPrefix = resolvedURL.deletingLastPathComponent().absoluteString
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: parentPrefix,
+                            headers: resolvedMusic.headers,
+                            sourceID: sid.rawValue
+                        )
+                    }
+                }
+                playableItem.streamURL = resolvedMusic.streamURL
+                if resolvedMusic.isPreview {
+                    playableItem.badge = "Preview 30s"
+                } else {
+                    playableItem.badge = resolvedMusic.actualQuality.badge
+                }
+                if let inlineLrc = resolvedMusic.lyrics, !inlineLrc.isEmpty, (playableItem.lyrics?.isEmpty ?? true) {
+                    playableItem.lyrics = inlineLrc
+                }
             } else if let linkedDeferred = app.downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
                 playableItem.streamURL = linkedDeferred.absoluteString
             } else if LazyZIPArchiveEngine.isLazyZIPURL(playableItem.streamURL),
@@ -7133,7 +7302,6 @@ struct AudioPlayerView: View {
                     return
                 }
             }
-            var rawDeferredOrigin: URL? = nil
             var gateAcquired = false
             defer {
                 if gateAcquired {
@@ -7202,7 +7370,9 @@ struct AudioPlayerView: View {
                 app.showHUD(msg)
             }
             updateNowPlaying()
-            loadLyricsAndMetadata(for: playableItem)
+            // Preserve `meine-music://track` reference for Phase 5 owning-plugin lyrics resolution!
+            let lyricsTarget: CatalogItem = musicSchemeRaw != nil ? track : playableItem
+            loadLyricsAndMetadata(for: lyricsTarget)
             scheduleBackgroundCacheAndPrefetch(currentTrack: playableItem, sourceIDKey: sid.rawValue)
         }
     }
@@ -9325,6 +9495,32 @@ final class AudioPlaybackEngine {
                 }
                 await restartStream(with: resolvedMirror, badge: badgeHint)
                 return
+            }
+
+            // 1-shot expired plugin music link refresh (`meine-music://track?...`)
+            if !self.didAttemptDeferredRefresh,
+               let deferredURL = self.deferredSourceURL,
+               MeineMusicUpstreamEngine.isTrackScheme(deferredURL.absoluteString) {
+                self.didAttemptDeferredRefresh = true
+                self.log("FAILOVER", "Refreshing expired meine-music:// track stream")
+                let preferredQ = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
+                if let refreshed = await MeineMusicUpstreamEngine.resolveTrackStream(
+                    trackURL: deferredURL.absoluteString,
+                    preferredQuality: preferredQ,
+                    installedUpstreams: [],
+                    forceRefresh: true
+                ), let freshURL = MediaLocator.url(for: refreshed.streamURL) {
+                    guard !Task.isCancelled, self.streamGeneration == generation else { return }
+                    if !refreshed.headers.isEmpty {
+                        let allowHTTP = freshURL.scheme?.lowercased() == "http"
+                        if let h = freshURL.host {
+                            CloudHTTPAuthRegistry.shared.register(host: h, headers: refreshed.headers, allowHTTP: allowHTTP, sourceID: srcKey)
+                        }
+                        CloudHTTPAuthRegistry.shared.register(urlPrefix: refreshed.streamURL, headers: refreshed.headers, sourceID: srcKey)
+                    }
+                    await restartStream(with: freshURL, badge: refreshed.actualQuality.badge)
+                    return
+                }
             }
 
             // 1-shot deferred cloud link refresh (OneDrive/SharePoint/Dropbox/pCloud/MediaFire/Gofile/Yandex/Alist)

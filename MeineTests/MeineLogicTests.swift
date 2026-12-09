@@ -9108,7 +9108,223 @@ final class MeineLogicTests: XCTestCase {
         let restoredBackup = try BackupCodec.restore(data: exportedBackup, pin: "246810")
         XCTAssertEqual(restoredBackup.themeSnapshot, snapshot)
     }
+
+    func testV527ComprehensiveSuite() async throws {
+        // 1) VaxHTTPReqSpec: pipe parsing (`|header:{...}|data:...`, legacy `|k=v`) & `vax.local` unwrapping
+        let pipeSpec = VaxHTTPReqSpec.parsePipeSpec(
+            #"https://cdn.example.com/hls/master.m3u8|header:{"Referer":"https://origin.example.com/","User-Agent":"CustomUA"}|data:token=abc"#
+        )
+        XCTAssertEqual(pipeSpec.url, "https://cdn.example.com/hls/master.m3u8")
+        XCTAssertEqual(pipeSpec.headers["Referer"], "https://origin.example.com/")
+        XCTAssertEqual(pipeSpec.headers["User-Agent"], "CustomUA")
+        XCTAssertEqual(pipeSpec.dataSend, "token=abc")
+
+        let legacyPipe = VaxHTTPReqSpec.parsePipeSpec("https://cdn.example.com/v.mp4|Referer=https://site.test/&Origin=https://site.test")
+        XCTAssertEqual(legacyPipe.url, "https://cdn.example.com/v.mp4")
+        XCTAssertEqual(legacyPipe.headers["Referer"], "https://site.test/")
+        XCTAssertEqual(legacyPipe.headers["Origin"], "https://site.test")
+
+        let pPayload = Data(#"{"url":"https://edge.example.com/seg.ts","headers":{"Referer":"https://ref.test/"}}"#.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let unwrappedP = VaxHTTPReqSpec.unwrapVaxLocal("http://vax.local/p?d=\(pPayload)")
+        XCTAssertEqual(unwrappedP.url, "https://edge.example.com/seg.ts")
+        XCTAssertEqual(unwrappedP.headers["Referer"], "https://ref.test/")
+
+        let unwrappedDash = VaxHTTPReqSpec.unwrapVaxLocal("http://vax.local/hls/master?v=https%3A%2F%2Fcdn.test%2Fv.m4s&a=https%3A%2F%2Fcdn.test%2Fa.m4s")
+        XCTAssertTrue(unwrappedDash.isDashHLS)
+        XCTAssertEqual(unwrappedDash.dashParams["v"], "https://cdn.test/v.m4s")
+        XCTAssertEqual(unwrappedDash.dashParams["a"], "https://cdn.test/a.m4s")
+
+        // 2) HTMLNode.rawDataText() & `:content()` selector for <script> JSON extraction
+        let htmlDoc = HTMLParser.parse(#"<html><body><script id="__NEXT_DATA__">{"song":"Meine","ok":true}</script><div class="c">Hello</div></body></html>"#)
+        let scriptNodes = CSSSelectorEngine.select("script#__NEXT_DATA__", in: htmlDoc)
+        XCTAssertEqual(scriptNodes.count, 1)
+        XCTAssertEqual(scriptNodes[0].rawDataText(), #"{"song":"Meine","ok":true}"#)
+        let contentMatched = CSSSelectorEngine.select("script:content(Meine)", in: htmlDoc)
+        XCTAssertEqual(contentMatched.count, 1)
+
+        // 3) VaxRepoParser: accepts BOTH `meine.repo.v1` and legacy `meine.vax.repo.v1`, scrubs Vax -> Meine, rejects `meine.music.repo.v1`
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json"))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/anime.json"))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("meine://short"))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("meine-vax://novel"))
+        XCTAssertFalse(VaxRepoParser.isVaxRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music.json"))
+
+        let legacyVaxJSON = Data(#"{"schema":"meine.vax.repo.v1","category":"movie","name":"Vax Phim","rawBaseURL":"https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie","plugins":[{"key":"film1","name":"Vax Film1","file":"film1_plugin.js","type":"MOVIE"}]}"#.utf8)
+        let parsedLegacy = VaxRepoParser.parseRepoIndex(data: legacyVaxJSON, repoURL: "https://example.com/sources/vax/movie.json")
+        XCTAssertEqual(parsedLegacy?.name, "Meine Phim")
+        XCTAssertEqual(parsedLegacy?.plugins.first?.name, "Meine Film1")
+
+        let musicJSON = Data(#"{"schema":"meine.music.repo.v1","category":"music","name":"Meine Nhạc","rawBaseURL":"https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music","plugins":[{"key":"soundcloud","name":"SoundCloud","engine":"native","role":"audio","tab":"international","recommended":true,"origin":"NuclearPlayer","version":"1.0","badges":["HLS"],"description":"SC"}]}"#.utf8)
+        XCTAssertNil(VaxRepoParser.parseRepoIndex(data: musicJSON, repoURL: "https://example.com/sources/meine/music.json"))
+
+        // 4) VaxUpstreamEngine scheme compatibility (`vax://` and `meine://`)
+        XCTAssertTrue(VaxUpstreamEngine.isDetailScheme("vax://detail|movie|k|id|s"))
+        XCTAssertTrue(VaxUpstreamEngine.isDetailScheme("meine://detail|movie|k|id|s"))
+        XCTAssertTrue(VaxUpstreamEngine.isVideoScheme("vax://video|k|u|s"))
+        XCTAssertTrue(VaxUpstreamEngine.isVideoScheme("meine://video|k|u|s"))
+        XCTAssertTrue(VaxUpstreamEngine.isNovelScheme("vax://novel|k|u|s"))
+        XCTAssertTrue(VaxUpstreamEngine.isNovelScheme("meine://novel|k|u|s"))
+
+        // 5) MeineMusicRepoParser: `meine.music.repo.v1`, MusicFree `plugins.json`, NuclearPlayer, and raw LX/MusicFree `.js`
+        let parsedMusicRepo = MeineMusicRepoParser.parseRepoIndex(data: musicJSON, repoURL: MeineMusicRepoParser.defaultRepoURL)
+        XCTAssertEqual(parsedMusicRepo?.plugins.count, 1)
+        XCTAssertEqual(parsedMusicRepo?.plugins.first?.engine, .native)
+        XCTAssertEqual(parsedMusicRepo?.plugins.first?.role, .audio)
+
+        let mfThirdParty = Data(#"{"plugins":[{"name":"LRCLIB Lyrics","url":"https://example.com/lrclib.js","version":"1.0"},{"name":"NetEase Music","url":"https://example.com/wy.js","version":"1.2"}]}"#.utf8)
+        let parsedMF = MeineMusicRepoParser.parseRepoIndex(data: mfThirdParty, repoURL: "https://example.com/musicfree/plugins.json")
+        XCTAssertEqual(parsedMF?.plugins.count, 2)
+        XCTAssertEqual(parsedMF?.plugins[0].role, .lyrics)
+        XCTAssertEqual(parsedMF?.plugins[1].role, .audio)
+
+        let rawLXJS = Data("// @name TestLX\n// @version 2.0\nglobalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, { sources: { wy: { qualitys: ['128k','320k'] } } });".utf8)
+        let parsedRawLX = MeineMusicRepoParser.parseRepoIndex(data: rawLXJS, repoURL: "https://example.com/test_lx.js")
+        XCTAssertEqual(parsedRawLX?.plugins.first?.engine, .lx)
+        XCTAssertEqual(parsedRawLX?.plugins.first?.role, .resolver)
+
+        // 6) RFC-3986 `meine-music://` round-trip, MediaLocator whitelist, and CatalogWork.shouldOpenDetailView
+        let trackPayload = MeineMusicTrackPayload(
+            engine: .native,
+            pluginKey: "soundcloud",
+            scriptURL: nil,
+            trackID: "12345",
+            platform: "sc",
+            title: "Midnight City",
+            artist: "M83",
+            album: "Hurry Up",
+            duration: 243,
+            artwork: "https://img.example.com/art.jpg",
+            extraURL: "https://api-v2.soundcloud.com/media/1/stream",
+            rawItemJSON: nil
+        )
+        let trackScheme = MeineMusicUpstreamEngine.buildTrackURL(trackPayload)
+        XCTAssertTrue(trackScheme.hasPrefix("meine-music://track?p=soundcloud&q="))
+        XCTAssertNotNil(MediaLocator.url(for: trackScheme))
+        XCTAssertEqual(MeineMusicUpstreamEngine.parseTrackURL(trackScheme), trackPayload)
+
+        let trackItem = CatalogItem(id: "t1", title: "Midnight City", subtitle: "M83", kind: .music, symbol: "music.note", streamURL: trackScheme, detailURL: trackScheme)
+        let trackWork = CatalogWorkGrouper.buildWork(from: [trackItem], sourceID: AppModel.defaultMeineMusicBundleID)
+        XCTAssertFalse(trackWork.shouldOpenDetailView, "Single meine-music://track must open AudioPlayerView directly")
+
+        let albumScheme = MeineMusicUpstreamEngine.buildCollectionURL(MeineMusicCollectionPayload(kind: "album", pluginKey: "wy", scriptURL: "https://example.com/wy.js", collectionID: "a1", title: "Album", rawItemJSON: "{}"))
+        let albumItem = CatalogItem(id: "a1", title: "Album", subtitle: "Artist", kind: .music, symbol: "music.note", streamURL: nil, detailURL: albumScheme)
+        let albumWork = CatalogWorkGrouper.buildWork(from: [albumItem], sourceID: AppModel.defaultMeineMusicBundleID)
+        XCTAssertTrue(albumWork.shouldOpenDetailView, "meine-music://album must open WorkDetailView to hydrate tracklist")
+
+        // 7) MusicFreeJSRuntime CommonJS sandbox: ALL 7 modules (`he`, `qs`, `dayjs`, `big-integer` modPow, `crypto-js` ECB/CBC/MD5, `cheerio` rawDataText + map.get)
+        let mfTest = await MusicFreeJSRuntime.shared.evaluateForTesting("""
+            var he = require('he');
+            var qs = require('qs');
+            var dayjs = require('dayjs');
+            var bigInt = require('big-integer');
+            var CryptoJS = require('crypto-js');
+            var cheerio = require('cheerio');
+
+            var decoded = he.decode('Tom &amp; Jerry &#x27;27');
+            var qStr = qs.stringify({ a: '1', b: 'hello world' });
+            var formattedDate = dayjs(1700000000).format('YYYY');
+            var rsaModPow = bigInt('65').modPow('17', '3233').toString(10);
+            var md5 = CryptoJS.MD5('meine').toString();
+
+            var key = CryptoJS.enc.Utf8.parse('1234567890123456');
+            var iv = CryptoJS.enc.Utf8.parse('abcdef0123456789');
+            var encCBC = CryptoJS.AES.encrypt('MeineMusicCBC', key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString();
+            var decCBC = CryptoJS.AES.decrypt(encCBC, key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+            var encECB = CryptoJS.AES.encrypt('MeineMusicECB', key, { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }).toString();
+            var decECB = CryptoJS.AES.decrypt(encECB, key, { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+
+            var $ = cheerio.load('<script id="__NEXT_DATA__">{"k":"v"}</script><ul><li>A</li><li>B</li></ul>');
+            var nextJSON = $('script#__NEXT_DATA__').text();
+            var mappedList = $('li').map(function(i, el){ return $(el).text(); }).get();
+            return { decoded: decoded, qStr: qStr, formattedDate: formattedDate, rsaModPow: rsaModPow, md5: md5, decCBC: decCBC, decECB: decECB, nextJSON: nextJSON, mappedList: mappedList };
+        """)
+        XCTAssertEqual(mfTest?["ok"]?.bool, true)
+        let mfVal = mfTest?["value"]
+        XCTAssertEqual(mfVal?["decoded"]?.string, "Tom & Jerry '27")
+        XCTAssertEqual(mfVal?["qStr"]?.string, "a=1&b=hello%20world")
+        XCTAssertEqual(mfVal?["formattedDate"]?.string, "2023")
+        XCTAssertEqual(mfVal?["rsaModPow"]?.string, "2790")
+        XCTAssertEqual(mfVal?["decCBC"]?.string, "MeineMusicCBC")
+        XCTAssertEqual(mfVal?["decECB"]?.string, "MeineMusicECB")
+        XCTAssertEqual(mfVal?["nextJSON"]?.string, #"{"k":"v"}"#)
+        XCTAssertEqual(mfVal?["mappedList"]?.array?.compactMap(\.string), ["A", "B"])
+
+        // 8) LXMusicJSRuntime: captures `inited.sources` and resolves `musicUrl`
+        let lxSampleScript = """
+        const { EVENT_NAMES, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, ({ source, action, info }) => {
+            if (action === 'musicUrl' && source === 'wy') {
+                return Promise.resolve('https://cdn.example.com/' + info.musicInfo.songmid + '_' + info.type + '.flac');
+            }
+            return Promise.reject(new Error('unsupported'));
+        });
+        send(EVENT_NAMES.inited, { sources: { wy: { qualitys: ['128k', '320k', 'flac'] } } });
+        """
+        let lxSources = await LXMusicJSRuntime.shared.supportedSources(key: "unit_lx", script: lxSampleScript)
+        XCTAssertEqual(lxSources["wy"], ["128k", "320k", "flac"])
+        let lxResolved = await LXMusicJSRuntime.shared.resolveMusicURL(
+            key: "unit_lx",
+            script: lxSampleScript,
+            source: "wy",
+            musicInfo: ["songmid": "999", "name": "Test"],
+            quality: "flac"
+        )
+        XCTAssertEqual(lxResolved, "https://cdn.example.com/999_flac.flac")
+
+        // 9) Paxsenix Apple Music Syllable JSON -> XML-escaped Space-Preserving TTML + LyricParser round-trip
+        let paxJSON = Data(#"""
+        {
+          "type": "Syllable",
+          "content": [
+            {
+              "timestamp": 1000,
+              "endtime": 3500,
+              "oppositeTurn": true,
+              "text": [
+                { "text": "Sun", "timestamp": 1000, "endtime": 1400, "part": true },
+                { "text": "shine", "timestamp": 1400, "endtime": 2000, "part": false },
+                { "text": "&", "timestamp": 2000, "endtime": 2500, "part": false },
+                { "text": "Rain", "timestamp": 2500, "endtime": 3500, "part": false }
+              ],
+              "backgroundText": [
+                { "text": "ooh", "timestamp": 2600, "endtime": 3400, "part": false }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let paxConv = MeineNativeMusicEngine.convertPaxsenixJSONToTTML(paxJSON)
+        XCTAssertNotNil(paxConv)
+        XCTAssertEqual(paxConv?.isWordSynced, true)
+        let ttml = paxConv?.ttml ?? ""
+        XCTAssertTrue(ttml.contains("ttm:agent=\"v2\""))
+        XCTAssertTrue(ttml.contains("&amp;"))
+        XCTAssertTrue(ttml.contains("ttm:role=\"x-bg\""))
+        // `Sun` has `part: true` so NO space before `shine`, while `shine` has `part: false` so space appears after `</span>`
+        XCTAssertTrue(ttml.contains(">Sun</span><span"))
+        XCTAssertTrue(ttml.contains(">shine</span> <span"))
+        let parsedPax = LyricParser.parseWithMode(ttml, formatHint: .ttml)
+        XCTAssertEqual(parsedPax.syncMode, .wordSynced)
+        XCTAssertEqual(parsedPax.lines.count, 1)
+
+        // 10) NetEase YRC + tlyric bilingual merge within ±350ms
+        let sampleYRC = "[1000,2000](1000,500,0)你(1500,500,0)好"
+        let sampleTLrc = "[00:01.10]Xin chào"
+        let mergedBi = MeineNativeMusicEngine.mergeNetEaseYRCAndTLyricToTTML(yrc: sampleYRC, tlyric: sampleTLrc)
+        XCTAssertNotNil(mergedBi)
+        XCTAssertTrue(mergedBi?.contains(#"<span ttm:role="x-translation">Xin chào</span>"#) == true)
+
+        // 11) AudioFormatSupport HLS safety & badge MIME normalization
+        XCTAssertNil(AudioFormatSupport.mimeType(forBadge: "SoundCloud · HLS", url: URL(string: "https://cf-hls.sndcdn.com/playlist.m3u8")))
+        XCTAssertEqual(AudioFormatSupport.mimeType(forBadge: "FLAC", url: URL(string: "https://cdn.example.com/stream?id=1")), "audio/flac")
+        XCTAssertEqual(AudioFormatSupport.mimeType(forBadge: "320k", url: URL(string: "https://cdn.example.com/stream?id=2")), "audio/mpeg")
+    }
 }
+
 
 
 

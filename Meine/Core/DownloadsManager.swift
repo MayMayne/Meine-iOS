@@ -479,6 +479,7 @@ final class OfflineDownloadManager {
             if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL { return true }
             return false
         default:
+            if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) { return true }
             guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return false }
             return url.pathExtension.lowercased() != "m3u8"
         }
@@ -698,6 +699,39 @@ final class OfflineDownloadManager {
                     for candidate in candidates {
                         guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                         var effectiveCandidate = candidate
+                        if MeineMusicUpstreamEngine.isTrackScheme(effectiveCandidate.absoluteString) {
+                            let quality = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
+                            let ups = source?.upstreams ?? []
+                            guard let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
+                                trackURL: effectiveCandidate.absoluteString,
+                                preferredQuality: quality,
+                                installedUpstreams: ups,
+                                forceRefresh: true
+                            ), let directURL = MediaLocator.url(for: resolvedMusic.streamURL) else {
+                                self.failedMessages[key] = "Không lấy được đường dẫn tải cho bài hát này."
+                                continue
+                            }
+                            if HLSAdCleaner.isHLSURL(directURL) {
+                                self.failedMessages[key] = "Nguồn này phát qua luồng HLS (.m3u8) chưa hỗ trợ tải tệp đơn."
+                                continue
+                            }
+                            if !resolvedMusic.headers.isEmpty {
+                                if let h = directURL.host {
+                                    CloudHTTPAuthRegistry.shared.register(
+                                        host: h,
+                                        headers: resolvedMusic.headers,
+                                        allowHTTP: directURL.scheme?.lowercased() == "http",
+                                        sourceID: sourceID.rawValue
+                                    )
+                                }
+                                CloudHTTPAuthRegistry.shared.register(
+                                    urlPrefix: resolvedMusic.streamURL,
+                                    headers: resolvedMusic.headers,
+                                    sourceID: sourceID.rawValue
+                                )
+                            }
+                            effectiveCandidate = directURL
+                        }
                         if CloudDriveResolver.isDeferredCloudURL(effectiveCandidate) {
                             let resolvedDeferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
                                 effectiveCandidate,

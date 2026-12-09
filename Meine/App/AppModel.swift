@@ -292,6 +292,16 @@ final class AppModel {
     static let defaultVaxMovieBundleID = SourceID(rawValue: "vax.meine.movie")
     static let defaultVaxAnimeBundleID = SourceID(rawValue: "vax.meine.anime")
     static let defaultVaxShortBundleID = SourceID(rawValue: "vax.meine.short")
+    nonisolated static let defaultMeineMusicBundleID = SourceID(rawValue: "meine.music.bundle")
+
+    private static let preferredMusicQualityDefaultsKey = "meine.audio.preferredQuality.v1"
+    var preferredMusicQuality: MeineMusicQuality = MeineMusicQuality(
+        rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? ""
+    ) ?? .high320 {
+        didSet {
+            UserDefaults.standard.set(preferredMusicQuality.rawValue, forKey: Self.preferredMusicQualityDefaultsKey)
+        }
+    }
 
     static func defaultVaxBundleID(for category: VaxRepoCategory) -> SourceID {
         switch category {
@@ -317,6 +327,27 @@ final class AppModel {
         return nil
     }
 
+    func defaultMeineMusicMergeTargetID() -> SourceID? {
+        if let existing = sources.first(where: { $0.id == Self.defaultMeineMusicBundleID }) {
+            return existing.id
+        }
+        return nil
+    }
+
+    /// Collects all enabled `.meineMusic` upstreams across every installed source (for shared LX failover & MusicFree lyrics waterfall).
+    func allInstalledMusicUpstreams() -> [UpstreamDescriptor] {
+        var out: [UpstreamDescriptor] = []
+        var seen: Set<String> = []
+        for src in sources {
+            for up in src.upstreams where up.enabled && up.kind == .meineMusic {
+                if seen.insert(up.id).inserted {
+                    out.append(up)
+                }
+            }
+        }
+        return out
+    }
+
     /// Picks the best existing manga source to merge newly added Keiyoushi sites into (preferring active manga source or default Keiyoushi bundle).
     func defaultKeiyoushiMergeTargetID() -> SourceID? {
         func isMangaBundle(_ src: SourceManifest) -> Bool {
@@ -324,7 +355,8 @@ final class AppModel {
                 || src.id == Self.defaultVaxNovelBundleID
                 || src.id == Self.defaultVaxMovieBundleID
                 || src.id == Self.defaultVaxAnimeBundleID
-                || src.id == Self.defaultVaxShortBundleID {
+                || src.id == Self.defaultVaxShortBundleID
+                || src.id == Self.defaultMeineMusicBundleID {
                 return false
             }
             return src.id.rawValue == "meine.manga.verified-bundle"
@@ -1945,7 +1977,10 @@ final class AppModel {
             let folderPath = (up.config["path"]?.string ?? up.config["folderID"]?.string ?? up.config["folderName"]?.string ?? "")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
                 .lowercased()
-            let scriptURL = (up.config["scriptURL"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let scriptURL = (up.config["scriptURL"]?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/")
             if !scriptURL.isEmpty {
                 return "\(up.kind.rawValue)|script|\(scriptURL)"
             }
@@ -5888,6 +5923,106 @@ final class AppModel {
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v518")
                     UserDefaults.standard.set(true, forKey: migratedV519Key)
                     UserDefaults.standard.set(false, forKey: "meine.migratedDefaults.v519.cachePurged")
+                    scheduleDebouncedPersist()
+                }
+
+                // One-time v5.27 migration: rebrand persisted Vax bundles -> Meine (keeping stable SourceIDs
+                // `vax.meine.{novel,movie,anime,short}` intact so progress/bookmarks stay 100% preserved),
+                // rewrite `/sources/vax/` -> `/sources/meine/`, and purge stale browse caches.
+                let migratedV527Key = "meine.migratedRebrand.v527"
+                if !UserDefaults.standard.bool(forKey: migratedV527Key) {
+                    let rebrandIDs: Set<String> = [
+                        Self.defaultVaxNovelBundleID.rawValue,
+                        Self.defaultVaxMovieBundleID.rawValue,
+                        Self.defaultVaxAnimeBundleID.rawValue,
+                        Self.defaultVaxShortBundleID.rawValue
+                    ]
+                    var rebrandedSIDs: [String] = []
+                    for sIdx in migratedSources.indices {
+                        let sid = migratedSources[sIdx].id.rawValue
+                        var changed = false
+                        if rebrandIDs.contains(sid) || migratedSources[sIdx].name.hasPrefix("Vax ") || migratedSources[sIdx].name.hasPrefix("VAX ") {
+                            let newName = migratedSources[sIdx].name
+                                .replacingOccurrences(of: "VAX ", with: "Meine ")
+                                .replacingOccurrences(of: "Vax ", with: "Meine ")
+                            if newName != migratedSources[sIdx].name {
+                                migratedSources[sIdx].name = newName
+                                changed = true
+                            }
+                            if var design = migratedSources[sIdx].design {
+                                var designChanged = false
+                                if let eyebrow = design.eyebrow {
+                                    let newEyebrow = eyebrow
+                                        .replacingOccurrences(of: "VAX ·", with: "MEINE ·")
+                                        .replacingOccurrences(of: "Vax ·", with: "MEINE ·")
+                                    if newEyebrow != eyebrow {
+                                        design.eyebrow = newEyebrow
+                                        designChanged = true
+                                    }
+                                }
+                                if let tagline = design.tagline {
+                                    let newTagline = tagline
+                                        .replacingOccurrences(of: "VAX", with: "Meine")
+                                        .replacingOccurrences(of: "Vax", with: "Meine")
+                                    if newTagline != tagline {
+                                        design.tagline = newTagline
+                                        designChanged = true
+                                    }
+                                }
+                                if designChanged {
+                                    migratedSources[sIdx].design = design
+                                    changed = true
+                                }
+                            }
+                        }
+                        var updatedUps = migratedSources[sIdx].upstreams
+                        var upsChanged = false
+                        for uIdx in updatedUps.indices where updatedUps[uIdx].kind == .vaxJS {
+                            if var obj = updatedUps[uIdx].config.object {
+                                var cfgMod = false
+                                for k in ["scriptURL", "repoRawBase"] {
+                                    if let val = obj[k]?.string, val.contains("/sources/vax/") {
+                                        obj[k] = .string(val.replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/"))
+                                        cfgMod = true
+                                    }
+                                }
+                                if cfgMod {
+                                    updatedUps[uIdx].config = .object(obj)
+                                    upsChanged = true
+                                }
+                            }
+                            if let upName = updatedUps[uIdx].name, (upName.hasPrefix("Vax ") || upName.hasPrefix("VAX ")) {
+                                updatedUps[uIdx].name = upName
+                                    .replacingOccurrences(of: "VAX ", with: "Meine ")
+                                    .replacingOccurrences(of: "Vax ", with: "Meine ")
+                                upsChanged = true
+                            }
+                        }
+                        if upsChanged {
+                            migratedSources[sIdx].upstreams = updatedUps
+                            changed = true
+                        }
+                        if changed {
+                            migratedSources[sIdx].catalog = []
+                            deferredCatalogIDs.removeAll { $0 == sid }
+                            pendingSplitCatalogIDs.remove(sid)
+                            let splitURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
+                            if FileManager.default.fileExists(atPath: splitURL.path) {
+                                try? FileManager.default.removeItem(at: splitURL)
+                            }
+                            dirtySourceIDs.insert(sid)
+                            rebrandedSIDs.append(sid)
+                        }
+                    }
+                    if !rebrandedSIDs.isEmpty {
+                        let toPurge = rebrandedSIDs
+                        Task {
+                            for sid in toPurge {
+                                await BrowsePageCache.shared.clear(sourceID: sid)
+                            }
+                        }
+                    }
+                    UserDefaults.standard.set(true, forKey: migratedV527Key)
                     scheduleDebouncedPersist()
                 }
                 sources = migratedSources

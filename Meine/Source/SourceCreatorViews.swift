@@ -485,6 +485,7 @@ struct SourceImportSheet: View {
         case vbookBrowser(VBookRepoIndex)
         case hentaiParkBrowser(HentaiParkRepoIndex)
         case vaxBrowser(VaxRepoIndex)
+        case meineMusicBrowser(MeineMusicRepoIndex)
         case installPicker(SourceManifest)
         case personalSourceBuilder
 
@@ -500,6 +501,7 @@ struct SourceImportSheet: View {
             case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
             case .hentaiParkBrowser(let repo): return "hentaipark:\(repo.repoURL)"
             case .vaxBrowser(let repo): return "vax:\(repo.id)"
+            case .meineMusicBrowser(let repo): return "meinemusic:\(repo.id)"
             case .installPicker(let m): return "installPicker:\(m.id.rawValue)"
             case .personalSourceBuilder: return "personalSourceBuilder"
             }
@@ -833,6 +835,16 @@ struct SourceImportSheet: View {
                     VaxRepoBrowserSheet(
                         repo: repo,
                         targetMergeSourceID: app.defaultVaxMergeTargetID(for: repo.category)
+                    ) { shouldCloseAll in
+                        if shouldCloseAll {
+                            activePicker = nil
+                            dismiss()
+                        }
+                    }
+                case .meineMusicBrowser(let repo):
+                    MeineMusicRepoBrowserSheet(
+                        repo: repo,
+                        targetMergeSourceID: app.defaultMeineMusicMergeTargetID()
                     ) { shouldCloseAll in
                         if shouldCloseAll {
                             activePicker = nil
@@ -3107,6 +3119,17 @@ struct SourceImportSheet: View {
             activePicker = .hentaiParkBrowser(repo)
             return
         }
+        if MeineMusicRepoParser.isMusicRepoURL(raw) {
+            vbookLoading = true
+            defer { vbookLoading = false }
+            do {
+                let repo = try await MeineMusicRepoParser.fetchRepoIndex(from: raw)
+                activePicker = .meineMusicBrowser(repo)
+            } catch {
+                inlineError = "Không tải được kho Nhạc Meine: \(error.localizedDescription)"
+            }
+            return
+        }
         if VaxRepoParser.isVaxRepoURL(raw) {
             vbookLoading = true
             defer { vbookLoading = false }
@@ -3114,7 +3137,7 @@ struct SourceImportSheet: View {
                 let repo = try await VaxRepoParser.fetchRepoIndex(from: raw)
                 activePicker = .vaxBrowser(repo)
             } catch {
-                inlineError = "Không tải được kho Vax: \(error.localizedDescription)"
+                inlineError = "Không tải được kho Meine: \(error.localizedDescription)"
             }
             return
         }
@@ -3146,8 +3169,10 @@ struct SourceImportSheet: View {
                 inlineError = "Không tải được kho tiện ích (HTTP \(code))."
                 return
             }
-            // Check VaxRepoParser & VBookRepoParser FIRST before legacy Mihon arrays
-            if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+            // Check MeineMusicRepoParser, VaxRepoParser & VBookRepoParser FIRST before legacy Mihon arrays
+            if let musicRepo = MeineMusicRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                activePicker = .meineMusicBrowser(musicRepo)
+            } else if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                 activePicker = .vaxBrowser(vaxRepo)
             } else if let repo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                 activePicker = .vbookBrowser(repo)
@@ -3155,10 +3180,10 @@ struct SourceImportSheet: View {
                 app.saveMihonRepo(name: mihonRepo.name, repoURL: url.absoluteString, shortName: mihonRepo.shortName)
                 activePicker = .keiyoushiBrowser(mihonRepo)
             } else {
-                inlineError = "Tệp JSON không phải định dạng kho plugin vBook (`plugin.json` / `video_plugin.json` / `audio.json`) hoặc Mihon/Keiyoushi."
+                inlineError = "Tệp JSON không phải định dạng kho plugin Meine / MusicFree / vBook hoặc Mihon/Keiyoushi."
             }
         } catch {
-            inlineError = "Lỗi tải kho vBook: \(error.localizedDescription)"
+            inlineError = "Lỗi tải kho plugin: \(error.localizedDescription)"
         }
     }
 
@@ -3450,7 +3475,19 @@ struct SourceImportSheet: View {
             activePicker = .hentaiParkBrowser(repo)
             return
         }
-        // 0b3) Vax Novel / Movie plugin repository (`sources/vax/novel.json`, `sources/vax/movie.json`, `meine-vax://novel|movie`)
+        // 0b2.5) Meine Music & Lyrics / MusicFree / NuclearPlayer / LX Music repository or direct .js plugin
+        if MeineMusicRepoParser.isMusicRepoURL(raw) {
+            busy = true
+            defer { busy = false }
+            do {
+                let repo = try await MeineMusicRepoParser.fetchRepoIndex(from: raw)
+                activePicker = .meineMusicBrowser(repo)
+            } catch {
+                inlineError = "Không đọc được kho Nhạc Meine: \(error.localizedDescription)"
+            }
+            return
+        }
+        // 0b3) Meine Novel / Movie / Anime / Short plugin repository (`sources/meine/*.json`, legacy `sources/vax/*.json`, `meine://...`)
         if VaxRepoParser.isVaxRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -3458,7 +3495,7 @@ struct SourceImportSheet: View {
                 let repo = try await VaxRepoParser.fetchRepoIndex(from: raw)
                 activePicker = .vaxBrowser(repo)
             } catch {
-                inlineError = "Không đọc được kho Vax: \(error.localizedDescription)"
+                inlineError = "Không đọc được kho Meine: \(error.localizedDescription)"
             }
             return
         }
@@ -3597,6 +3634,7 @@ struct SourceImportSheet: View {
             let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
 
             enum SniffedPayload: Sendable {
+                case meineMusicRepo(MeineMusicRepoIndex)
                 case vaxRepo(VaxRepoIndex)
                 case vbookRepo(VBookRepoIndex)
                 case mihonRepo(MihonRepoIndex)
@@ -3606,7 +3644,11 @@ struct SourceImportSheet: View {
             }
 
             let sniffed: SniffedPayload = await Task.detached(priority: .userInitiated) {
-                // 0) Vax Novel/Movie repo index JSON (`meine.vax.repo.v1`)
+                // 0a) Meine Music / MusicFree / NuclearPlayer / LX Music repo index or raw .js
+                if let musicRepo = MeineMusicRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                    return .meineMusicRepo(musicRepo)
+                }
+                // 0b) Meine Novel/Movie/Anime/Short repo index JSON (`meine.repo.v1` / legacy `meine.vax.repo.v1`)
                 if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                     return .vaxRepo(vaxRepo)
                 }
@@ -3656,6 +3698,9 @@ struct SourceImportSheet: View {
             }.value
 
             switch sniffed {
+            case .meineMusicRepo(let musicRepo):
+                activePicker = .meineMusicBrowser(musicRepo)
+                return
             case .vaxRepo(let vaxRepo):
                 activePicker = .vaxBrowser(vaxRepo)
                 return
@@ -5699,4 +5744,316 @@ struct VaxRepoBrowserSheet: View {
         .meineSheetPresentation()
     }
 }
+
+struct MeineMusicRepoBrowserSheet: View {
+    let repo: MeineMusicRepoIndex
+    var targetMergeSourceID: SourceID? = nil
+    var onFinished: (Bool) -> Void
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedTab: MeineMusicTab = .recommended
+    @State private var searchText = ""
+    @State private var selectedKeys: Set<String> = []
+    @State private var installedKeys: Set<String> = []
+    @State private var chosenTargetSourceID: SourceID? = nil
+
+    private var filteredEntries: [MeineMusicPluginEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let baseList: [MeineMusicPluginEntry] = {
+            if !q.isEmpty {
+                return repo.plugins
+            }
+            let tabbed = repo.plugins(for: selectedTab)
+            return tabbed.isEmpty ? repo.plugins : tabbed
+        }()
+        if q.isEmpty { return baseList }
+        return baseList.filter { entry in
+            let hay = "\(entry.name) \(entry.key) \(entry.origin) \(entry.role.displayLabel) \(entry.badges.joined(separator: " ")) \(entry.description)".lowercased()
+            return hay.contains(q)
+        }
+    }
+
+    private func roleColor(for role: MeineMusicRole) -> Color {
+        switch role {
+        case .audio: return Color(hex: "#0A84FF")
+        case .hybrid: return Color(hex: "#AF52DE")
+        case .resolver: return Color(hex: "#FF9F0A")
+        case .lyrics: return Color(hex: "#30D158")
+        }
+    }
+
+    private func install(entries: [MeineMusicPluginEntry], closeAfter: Bool) {
+        guard !entries.isEmpty else { return }
+        let upstreams = entries.map { $0.makeUpstream(repoRawBase: repo.rawBaseURL) }
+        let bundleID = chosenTargetSourceID
+            ?? targetMergeSourceID
+            ?? app.defaultMeineMusicMergeTargetID()
+            ?? AppModel.defaultMeineMusicBundleID
+
+        let destinationName: String
+        if let existing = app.source(byID: bundleID) {
+            destinationName = existing.name
+            app.appendUpstreams(
+                upstreams,
+                to: bundleID,
+                selectAdded: true,
+                showNSFWOverride: nil
+            )
+        } else {
+            destinationName = repo.name.isEmpty ? "Meine Nhạc" : repo.name
+            let manifest = SourceManifest(
+                id: bundleID,
+                name: destinationName,
+                version: "1.0",
+                design: SourceDesignTheme(
+                    eyebrow: "MEINE · NHẠC & LỜI",
+                    tagline: "\(entries.count) plugin Nhạc · Lossless · Lời từng chữ",
+                    iconSymbol: "music.note.list",
+                    accentHex: "#FF375F",
+                    fontStyle: "cleanSans",
+                    cardStyle: "glass",
+                    defaultLayout: "list"
+                ),
+                upstreams: upstreams,
+                catalog: []
+            )
+            app.importManifest(manifest)
+        }
+
+        for e in entries {
+            installedKeys.insert(e.key)
+            selectedKeys.remove(e.key)
+        }
+        HapticTap.medium()
+        app.showHUD("Đã thêm \(entries.count) plugin nhạc vào \(destinationName)")
+        if closeAfter {
+            dismiss()
+            onFinished(true)
+        }
+    }
+
+    var body: some View {
+        let rows = filteredEntries
+        let recommendedList = repo.recommendedPlugins
+        NavigationStack {
+            List {
+                if !recommendedList.isEmpty && searchText.isEmpty && selectedTab == .recommended {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                    .font(.headline)
+                                    .foregroundStyle(Color(hex: "#FF375F"))
+                                Text("Gói Nhạc & Lời Chuẩn (\(recommendedList.count) plugin)")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                            Text("Tự động cài đặt SoundCloud, Audius 320k, Deezer, NetEase + LX, Paxsenix Apple TTML, Boidu, lrc.red, KuGou KRC & LRCLIB đã kiểm thử 100%.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                install(entries: recommendedList, closeAfter: true)
+                            } label: {
+                                Label("Cài gói Nhạc Chuẩn (1 chạm)", systemImage: "arrow.down.circle.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(MeineButtonStyle(.primary, fullWidth: true, compact: true))
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Tìm plugin nhạc, LX hoặc lời bài hát…", text: $searchText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if !app.sources.isEmpty {
+                        Picker("Thêm vào nguồn", selection: $chosenTargetSourceID) {
+                            Text("Mặc định (Meine Nhạc)").tag(Optional<SourceID>.none)
+                            ForEach(app.sources) { src in
+                                Text(src.name).tag(Optional(src.id))
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+
+                    if repo.plugins.count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(MeineMusicTab.allCases) { tab in
+                                    let active = selectedTab == tab
+                                    Button {
+                                        HapticTap.selection()
+                                        selectedTab = tab
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: tab.symbol)
+                                                .font(.caption2)
+                                            Text(tab.title)
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .foregroundStyle(active ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(active ? app.theme.filledAccentColor : app.theme.chipUnselectedFill)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if !rows.isEmpty {
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                let visibleKeys = Set(rows.map(\.key))
+                                if selectedKeys.isSuperset(of: visibleKeys) {
+                                    selectedKeys.subtract(visibleKeys)
+                                } else {
+                                    selectedKeys.formUnion(visibleKeys)
+                                }
+                            } label: {
+                                Text(selectedKeys.isSuperset(of: Set(rows.map(\.key))) ? "Bỏ chọn" : "Chọn tất cả (\(rows.count))")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+
+                            Spacer()
+
+                            let picked = rows.filter { selectedKeys.contains($0.key) }
+                            if !picked.isEmpty {
+                                Button {
+                                    install(entries: picked, closeAfter: true)
+                                } label: {
+                                    Text("Cài đã chọn (\(picked.count))")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                            } else if rows.count > 1 {
+                                Button {
+                                    install(entries: rows, closeAfter: true)
+                                } label: {
+                                    Text("Cài tab này (\(rows.count))")
+                                }
+                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                            }
+                        }
+                    }
+                } header: {
+                    Text("\(repo.name) · \(repo.plugins.count) plugin đã kiểm thử")
+                }
+
+                Section("Danh sách plugin (\(rows.count))") {
+                    if rows.isEmpty {
+                        Text("Không có plugin khớp bộ lọc.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(rows) { entry in
+                            let selected = selectedKeys.contains(entry.key)
+                            let added = installedKeys.contains(entry.key)
+                            let tint = roleColor(for: entry.role)
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.selection()
+                                    if selected { selectedKeys.remove(entry.key) } else { selectedKeys.insert(entry.key) }
+                                } label: {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selected ? app.theme.filledAccentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(entry.role.displayLabel)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(tint)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(tint.opacity(0.14), in: Capsule())
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text(entry.origin)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        ForEach(entry.badges.prefix(2), id: \.self) { b in
+                                            Text(b)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                        }
+                                    }
+                                    if !entry.description.isEmpty {
+                                        Text(entry.description)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                Button {
+                                    install(entries: [entry], closeAfter: false)
+                                } label: {
+                                    Text(added ? "Đã thêm" : "Thêm")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(added ? .secondary : app.theme.filledAccentInkColor)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(added ? app.theme.chipUnselectedFill : app.theme.filledAccentColor)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(repo.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if chosenTargetSourceID == nil, let preset = targetMergeSourceID {
+                    chosenTargetSourceID = preset
+                }
+                if repo.recommendedPlugins.isEmpty {
+                    selectedTab = .international
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Đóng") {
+                        dismiss()
+                        onFinished(false)
+                    }
+                }
+            }
+        }
+        .meineSheetPresentation()
+    }
+}
+
 
