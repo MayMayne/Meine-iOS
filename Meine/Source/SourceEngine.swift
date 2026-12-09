@@ -332,12 +332,20 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             return [:]
         }
         let targetPath = Self.normalizePath(url.path)
+        let lowerPath = targetPath.lowercased()
+        let lowerQuery = (url.query ?? "").lowercased()
+        let stripBadgerAuth = lowerPath.contains("download.aspx") || lowerQuery.contains("tempauth=")
         for entry in bucket {
             guard entry.scheme == scheme, entry.port == port else { continue }
             if entry.pathPrefix.isEmpty
                 || targetPath == entry.pathPrefix
                 || targetPath.hasPrefix(entry.pathPrefixWithSlash) {
-                let result = entry.headers
+                var result = entry.headers
+                if stripBadgerAuth {
+                    for (k, v) in result where k.caseInsensitiveCompare("Authorization") == .orderedSame && v.lowercased().hasPrefix("badger ") {
+                        result.removeValue(forKey: k)
+                    }
+                }
                 lock.unlock()
                 return result
             }
@@ -705,7 +713,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
     case yandexDisk, mediaFire
     case mangadex, otruyen, cuutruyen, wpManga, stremioAddon
     case opds, iptvM3U, podcastRSS, suwayomi
-    case vbookJS, hentaiPark, xtreamCodes, directMedia, torrServer
+    case vbookJS, hentaiPark, vaxJS, xtreamCodes, directMedia, torrServer
     case local
 
     init(from decoder: Decoder) throws {
@@ -760,6 +768,8 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             self = .vbookJS
         case "hentaipark", "hentai_park", "hentai-park", "park", "parkjs", "park_js":
             self = .hentaiPark
+        case "vax", "vaxjs", "vax_js", "vax-js", "vaxplayer":
+            self = .vaxJS
         case "stremio", "stremioaddon", "stremio_addon", "stremio-addon":
             self = .stremioAddon
         case "opds", "opds1", "opds2", "ebook", "calibre", "komga", "kavita":
@@ -787,7 +797,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         switch self {
         case .rest, .graphql, .mangadex, .otruyen, .cuutruyen, .stremioAddon, .opds, .suwayomi:
             return .api
-        case .scraper, .wpManga, .vbookJS, .hentaiPark:
+        case .scraper, .wpManga, .vbookJS, .hentaiPark, .vaxJS:
             return .web
         case .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .torrServer:
             return .streamIPTV
@@ -805,7 +815,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
              .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire:
             return true
         case .scraper, .rest, .graphql, .local,
-             .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .stremioAddon,
+             .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon,
              .opds, .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .suwayomi, .torrServer:
             return false
         }
@@ -841,6 +851,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .wpManga: return "Manga Web"
         case .vbookJS: return "Tiện ích vBook / Plugin"
         case .hentaiPark: return "Hentai-Park Plugin"
+        case .vaxJS: return "Vax Plugin (JS)"
         case .stremioAddon: return "Stremio Addon"
         case .opds: return "OPDS Sách / Truyện chữ"
         case .iptvM3U: return "IPTV / M3U Playlist"
@@ -872,7 +883,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .yandexDisk: return "externaldrive.connected.to.line.below.fill"
         case .mediaFire: return "flame.fill"
         case .mangadex, .otruyen, .cuutruyen, .wpManga: return "books.vertical.fill"
-        case .vbookJS: return "puzzlepiece.extension.fill"
+        case .vbookJS, .vaxJS: return "puzzlepiece.extension.fill"
         case .hentaiPark: return "sparkles.rectangle.stack.fill"
         case .stremioAddon: return "film.stack.fill"
         case .opds: return "book.closed.fill"
@@ -1145,7 +1156,7 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
     func hasLiveAPISearch(includeNSFW: Bool = false) -> Bool {
         activeUpstreams(includeNSFW: includeNSFW).contains { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .stremioAddon, .suwayomi:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon, .suwayomi:
                 return true
             default:
                 let s = up.config["searchURL"]?.string
@@ -3513,6 +3524,53 @@ enum DrivePublicResolver {
         return rawCT.isEmpty ? nil : rawCT
     }
 
+    static func alternateDownloadURL(for url: URL, fileID: String?, resourceKey: String?) -> URL? {
+        guard let fid = (fileID?.isEmpty == false ? fileID : extractFileID(from: url)), !fid.isEmpty else {
+            return nil
+        }
+        let rkSuffix = resourceKey.map { "&resourcekey=\($0)" } ?? ""
+        let hostLow = (url.host ?? "").lowercased()
+        if hostLow.contains("usercontent") {
+            return URL(string: "https://drive.google.com/uc?export=download&confirm=t&id=\(fid)\(rkSuffix)")
+        }
+        return URL(string: "https://drive.usercontent.google.com/download?id=\(fid)&export=download&confirm=t\(rkSuffix)")
+    }
+
+    static func classifyError(statusCode: Int, html: String, finalHost: String, isOAuth: Bool) -> String? {
+        let lowerHTML = html.lowercased()
+        let hostLow = finalHost.lowercased()
+        if statusCode == 401 && isOAuth {
+            return "OAuth Access Token Google Drive đã hết hạn (60 phút). Hãy cập nhật token trong nguồn để nghe/xem tiếp."
+        }
+        if lowerHTML.contains("quota exceeded")
+            || lowerHTML.contains("too many users have viewed or downloaded")
+            || lowerHTML.contains("too many users have viewed")
+            || lowerHTML.contains("quá nhiều người dùng") {
+            return "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác."
+        }
+        if statusCode == 429 {
+            return "Google Drive đang tạm giới hạn tốc độ kết nối (HTTP 429). Hãy đợi vài giây rồi bấm Thử lại."
+        }
+        if statusCode == 404 {
+            return "Tệp Google Drive không tồn tại hoặc đã bị xoá (HTTP 404)."
+        }
+        if hostLow.contains("accounts.google.com") || lowerHTML.contains("servicelogin") || statusCode == 401 {
+            return "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'."
+        }
+        if statusCode == 403 && !lowerHTML.contains("download-form") && !lowerHTML.contains("confirm=") {
+            return "Không có quyền truy cập tệp Google Drive (HTTP 403). Hãy kiểm tra quyền chia sẻ công khai hoặc giới hạn tải."
+        }
+        return nil
+    }
+
+    private struct ConfirmProbeOutcome {
+        let contentType: String?
+        let statusCode: Int
+        let html: String
+        let finalHost: String
+        let ok: Bool
+    }
+
     /// Probes the confirmed Drive download URL via OOM-proof HTTP/3 BoundedPrefixFetcher (or Direct Stride Promotion when `playIntent == true`),
     /// capturing `hotCDNURL`, total `Content-Length`, magic-byte `DetectedType`, and MP4/MKV container headers!
     private static func probeConfirmedAndSeedBuffer(
@@ -3521,10 +3579,11 @@ enum DrivePublicResolver {
         filenameHint: String?,
         badgeHint: String?,
         playIntent: Bool,
-        profile: CloudMediaChunkBuffer.StreamProfile
-    ) async -> String? {
+        profile: CloudMediaChunkBuffer.StreamProfile,
+        sendRange: Bool = true
+    ) async -> ConfirmProbeOutcome {
         let probed: BoundedPrefixFetcher.Result?
-        if playIntent {
+        if playIntent && sendRange {
             probed = await CloudMediaChunkBuffer.shared.primePlayStream(
                 originalURL: originalURL,
                 targetURL: confirmedURL,
@@ -3537,17 +3596,20 @@ enum DrivePublicResolver {
                 url: confirmedURL,
                 maxBinaryBytes: 16_384,
                 maxHTMLBytes: 131_072,
-                timeout: 10
+                timeout: 10,
+                sendRange: sendRange
             )
         }
         guard let probed else {
-            return nil
+            return ConfirmProbeOutcome(contentType: nil, statusCode: 0, html: "", finalHost: "", ok: false)
         }
         let http = probed.response
         let data = probed.data
-        guard (200..<300).contains(http.statusCode),
-              !(http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/html") else {
-            return nil
+        let finalHost = (http.url?.host ?? confirmedURL.host ?? "").lowercased()
+        let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        guard (200..<300).contains(http.statusCode), !ctype.contains("text/html") else {
+            let htmlSnippet = String(data: data.prefix(131_072), encoding: .utf8) ?? ""
+            return ConfirmProbeOutcome(contentType: nil, statusCode: http.statusCode, html: htmlSnippet, finalHost: finalHost, ok: false)
         }
         let totalLen = CloudStreamResourceLoader.parseTotalContentLength(from: http)
         let sniffed = CloudMediaTypeSniffer.infer(
@@ -3570,7 +3632,8 @@ enum DrivePublicResolver {
             badgeHint: badgeHint,
             profile: profile
         )
-        return sniffed?.mimeType ?? inferredMediaContentType(from: http)
+        let mime = sniffed?.mimeType ?? inferredMediaContentType(from: http)
+        return ConfirmProbeOutcome(contentType: mime, statusCode: http.statusCode, html: "", finalHost: finalHost, ok: true)
     }
 
     /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (10-min actor cache),
@@ -3580,7 +3643,8 @@ enum DrivePublicResolver {
         filenameHint: String? = nil,
         badgeHint: String? = nil,
         playIntent: Bool = false,
-        profile: CloudMediaChunkBuffer.StreamProfile = .video
+        profile: CloudMediaChunkBuffer.StreamProfile = .video,
+        alternateFromURL: URL? = nil
     ) async -> (url: URL, contentType: String?, errorMessage: String?) {
         guard isGoogleDriveDownloadURL(url) else { return (url, nil, nil) }
         let fileID = extractFileID(from: url)
@@ -3588,8 +3652,22 @@ enum DrivePublicResolver {
         let fileIDKey = fileID.map { "gdrive:\($0)" }
         let lookupKeys = [cacheKey, fileIDKey].compactMap { $0 }
 
-        if let cached = await DriveDirectURLCache.shared.get(for: lookupKeys) {
+        if alternateFromURL == nil, let cached = await DriveDirectURLCache.shared.get(for: lookupKeys) {
             return (cached.url, cached.contentType ?? inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint), nil)
+        }
+
+        if alternateFromURL != nil {
+            return await resolveDirectPlayableURLUncached(
+                for: url,
+                fileID: fileID,
+                cacheKey: cacheKey,
+                fileIDKey: fileIDKey,
+                filenameHint: filenameHint,
+                badgeHint: badgeHint,
+                playIntent: playIntent,
+                profile: profile,
+                alternateFromURL: alternateFromURL
+            )
         }
 
         let coalesceKey = fileIDKey ?? cacheKey
@@ -3605,7 +3683,8 @@ enum DrivePublicResolver {
                 filenameHint: filenameHint,
                 badgeHint: badgeHint,
                 playIntent: playIntent,
-                profile: profile
+                profile: profile,
+                alternateFromURL: nil
             )
         }
     }
@@ -3618,44 +3697,21 @@ enum DrivePublicResolver {
         filenameHint: String?,
         badgeHint: String?,
         playIntent: Bool,
-        profile: CloudMediaChunkBuffer.StreamProfile
+        profile: CloudMediaChunkBuffer.StreamProfile,
+        alternateFromURL: URL?
     ) async -> (url: URL, contentType: String?, errorMessage: String?) {
         let rk = resourceKey(from: url.absoluteString)
-        let probeURL = (url.path.contains("/file/d/"), fileID)
+        let baseProbeURL = (url.path.contains("/file/d/"), fileID)
             .0 ? (fileID.flatMap { directDownload(fileID: $0, resourceKey: rk) } ?? url) : url
+        let probeURL = alternateFromURL.flatMap { alternateDownloadURL(for: $0, fileID: fileID, resourceKey: rk) } ?? baseProbeURL
         let hintedCType = inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint)
         let isOAuthGoogleAPI = (probeURL.host ?? "").lowercased() == "www.googleapis.com"
 
-        // Direct Stride Promotion on `playIntent` keeps the exact HTTP/3 QUIC stream open on binary hits (0 wasted RTT!),
-        // while still capping HTML virus-scan confirm forms to <= 131 KB!
-        let probed: BoundedPrefixFetcher.Result?
-        if playIntent {
-            probed = await CloudMediaChunkBuffer.shared.primePlayStream(
-                originalURL: url,
-                targetURL: probeURL,
-                filenameHint: filenameHint,
-                badgeHint: badgeHint,
-                profile: profile
-            )
-        } else {
-            probed = await CloudMediaChunkBuffer.shared.probePrefix(
-                url: probeURL,
-                maxBinaryBytes: 16_384,
-                maxHTMLBytes: 131_072,
-                timeout: 12
-            )
-        }
-        guard let probed else {
-            return (probeURL, hintedCType, nil)
-        }
-
-        let rawData = probed.data
-        let http = probed.response
-        let finalURL = http.url ?? probeURL
-        let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-
-        // Already a real binary/media stream (200 or 206 non-HTML)! Seed metadata immediately in 0 extra RTT!
-        if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
+        @Sendable
+        func seedAndCache(target: URL, probed: BoundedPrefixFetcher.Result) async -> (URL, String?) {
+            let rawData = probed.data
+            let http = probed.response
+            let finalURL = http.url ?? target
             let totalLen = CloudStreamResourceLoader.parseTotalContentLength(from: http)
             let sniffed = CloudMediaTypeSniffer.infer(
                 dataPrefix: rawData,
@@ -3669,7 +3725,7 @@ enum DrivePublicResolver {
             let hotCDN = CloudMediaTypeSniffer.isEphemeralRedirectURL(finalURL) ? finalURL : nil
             CloudMediaChunkBuffer.shared.seedPrefetchedData(
                 for: url,
-                resolvedURL: probeURL,
+                resolvedURL: target,
                 hotCDNURL: hotCDN,
                 contentLength: totalLen,
                 detectedType: sniffed,
@@ -3678,51 +3734,171 @@ enum DrivePublicResolver {
                 badgeHint: badgeHint,
                 profile: profile
             )
-            let storeKeys = [cacheKey, probeURL.absoluteString, fileIDKey].compactMap { $0 }
-            await DriveDirectURLCache.shared.set(probeURL, contentType: detectedCType, for: storeKeys)
-            return (probeURL, detectedCType, nil)
+            let storeKeys = [cacheKey, target.absoluteString, fileIDKey].compactMap { $0 }
+            await DriveDirectURLCache.shared.set(target, contentType: detectedCType, for: storeKeys)
+            return (target, detectedCType)
         }
 
-        // Google Drive returned an HTML page or HTTP error (virus-scan confirm form, quota exceeded, private/403, OAuth 401, or 404)
-        let data = rawData.count > 131_072 ? Data(rawData.prefix(131_072)) : rawData
-        let html = String(data: data, encoding: .utf8) ?? ""
-        let lowerHTML = html.lowercased()
-        let finalHost = (finalURL.host ?? "").lowercased()
+        @Sendable
+        func tryCandidate(_ target: URL, allowNoRangeRetry: Bool) async -> (url: URL, contentType: String?, errorMessage: String?, terminal: Bool) {
+            let probed: BoundedPrefixFetcher.Result?
+            if playIntent {
+                probed = await CloudMediaChunkBuffer.shared.primePlayStream(
+                    originalURL: url,
+                    targetURL: target,
+                    filenameHint: filenameHint,
+                    badgeHint: badgeHint,
+                    profile: profile
+                )
+            } else {
+                probed = await CloudMediaChunkBuffer.shared.probePrefix(
+                    url: target,
+                    maxBinaryBytes: 16_384,
+                    maxHTMLBytes: 131_072,
+                    timeout: 12,
+                    sendRange: true
+                )
+            }
+            guard let probed else {
+                return (target, hintedCType, nil, true)
+            }
 
-        if http.statusCode == 401 && isOAuthGoogleAPI {
-            return (probeURL, nil, "OAuth Access Token Google Drive đã hết hạn (60 phút). Hãy cập nhật token trong nguồn để nghe/xem tiếp.")
+            let http = probed.response
+            let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
+                let (savedURL, mime) = await seedAndCache(target: target, probed: probed)
+                return (savedURL, mime, nil, true)
+            }
+
+            let rawData = probed.data
+            let data = rawData.count > 131_072 ? Data(rawData.prefix(131_072)) : rawData
+            let html = String(data: data, encoding: .utf8) ?? ""
+            let lowerHTML = html.lowercased()
+            let finalURL = http.url ?? target
+            let finalHost = (finalURL.host ?? "").lowercased()
+
+            if http.statusCode == 401 && isOAuthGoogleAPI {
+                return (target, nil, classifyError(statusCode: 401, html: html, finalHost: finalHost, isOAuth: true), true)
+            }
+
+            // CRITICAL: Parse virus-scan confirm form FIRST before checking `servicelogin`.
+            if !isOAuthGoogleAPI, let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
+                let cRes = await probeConfirmedAndSeedBuffer(
+                    originalURL: url,
+                    confirmedURL: confirmed,
+                    filenameHint: filenameHint,
+                    badgeHint: badgeHint,
+                    playIntent: playIntent,
+                    profile: profile,
+                    sendRange: true
+                )
+                if cRes.ok {
+                    let confirmedCType = cRes.contentType ?? hintedCType
+                    let storeKeys = [cacheKey, confirmed.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
+                    await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: storeKeys)
+                    return (confirmed, confirmedCType, nil, true)
+                }
+                if [429, 401, 403].contains(cRes.statusCode) {
+                    let isQuotaPage = cRes.html.lowercased().contains("quota exceeded")
+                        || cRes.html.lowercased().contains("too many users have viewed")
+                        || cRes.html.lowercased().contains("quá nhiều người dùng")
+                    if !isQuotaPage {
+                        CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+                        let cRes2 = await probeConfirmedAndSeedBuffer(
+                            originalURL: url,
+                            confirmedURL: confirmed,
+                            filenameHint: filenameHint,
+                            badgeHint: badgeHint,
+                            playIntent: false,
+                            profile: profile,
+                            sendRange: false
+                        )
+                        if cRes2.ok {
+                            let confirmedCType = cRes2.contentType ?? hintedCType
+                            let storeKeys = [cacheKey, confirmed.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
+                            await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: storeKeys)
+                            return (confirmed, confirmedCType, nil, true)
+                        }
+                        let st = cRes2.statusCode > 0 ? cRes2.statusCode : cRes.statusCode
+                        let errMsg = classifyError(
+                            statusCode: st,
+                            html: cRes2.html.isEmpty ? cRes.html : cRes2.html,
+                            finalHost: cRes2.finalHost.isEmpty ? cRes.finalHost : cRes2.finalHost,
+                            isOAuth: false
+                        )
+                        return (confirmed, nil, errMsg, false)
+                    }
+                    let errMsg = classifyError(statusCode: cRes.statusCode, html: cRes.html, finalHost: cRes.finalHost, isOAuth: false)
+                    return (confirmed, nil, errMsg, true)
+                }
+            }
+
+            let isExplicitQuota = lowerHTML.contains("quota exceeded")
+                || lowerHTML.contains("too many users have viewed")
+                || lowerHTML.contains("quá nhiều người dùng")
+            if isExplicitQuota {
+                return (target, nil, classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: false), true)
+            }
+
+            if allowNoRangeRetry && !isOAuthGoogleAPI && [401, 403, 429].contains(http.statusCode) {
+                CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+                if let noRangeProbed = await CloudMediaChunkBuffer.shared.probePrefix(
+                    url: target,
+                    maxBinaryBytes: 16_384,
+                    maxHTMLBytes: 131_072,
+                    timeout: 12,
+                    sendRange: false
+                ) {
+                    let nrHTTP = noRangeProbed.response
+                    let nrCT = (nrHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    if (200..<300).contains(nrHTTP.statusCode), !nrCT.contains("text/html") {
+                        let (savedURL, mime) = await seedAndCache(target: target, probed: noRangeProbed)
+                        return (savedURL, mime, nil, true)
+                    }
+                    let nrHTML = String(data: noRangeProbed.data.prefix(131_072), encoding: .utf8) ?? ""
+                    let nrHost = (nrHTTP.url?.host ?? finalHost).lowercased()
+                    if let confirmed2 = parseConfirmDownloadURL(fromHTML: nrHTML, fallbackFileID: fileID, resourceKey: rk) {
+                        let cRes = await probeConfirmedAndSeedBuffer(
+                            originalURL: url,
+                            confirmedURL: confirmed2,
+                            filenameHint: filenameHint,
+                            badgeHint: badgeHint,
+                            playIntent: false,
+                            profile: profile,
+                            sendRange: false
+                        )
+                        if cRes.ok {
+                            let confirmedCType = cRes.contentType ?? hintedCType
+                            let storeKeys = [cacheKey, confirmed2.absoluteString, target.absoluteString, fileIDKey].compactMap { $0 }
+                            await DriveDirectURLCache.shared.set(confirmed2, contentType: confirmedCType, for: storeKeys)
+                            return (confirmed2, confirmedCType, nil, true)
+                        }
+                    }
+                    let nrErr = classifyError(statusCode: nrHTTP.statusCode, html: nrHTML, finalHost: nrHost, isOAuth: false)
+                    return (target, nil, nrErr, false)
+                }
+            }
+
+            let err = classifyError(statusCode: http.statusCode, html: html, finalHost: finalHost, isOAuth: isOAuthGoogleAPI)
+            return (target, hintedCType, err, http.statusCode == 404)
         }
 
-        // CRITICAL: Parse virus-scan confirm form FIRST before checking `servicelogin` (public Google pages include a Sign-In header link!).
-        if !isOAuthGoogleAPI, let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
-            let probedCType = await probeConfirmedAndSeedBuffer(
-                originalURL: url,
-                confirmedURL: confirmed,
-                filenameHint: filenameHint,
-                badgeHint: badgeHint,
-                playIntent: playIntent,
-                profile: profile
-            )
-            let confirmedCType = probedCType ?? hintedCType
-            let storeKeys = [cacheKey, confirmed.absoluteString, probeURL.absoluteString, fileIDKey].compactMap { $0 }
-            await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: storeKeys)
-            return (confirmed, confirmedCType, nil)
+        let first = await tryCandidate(probeURL, allowNoRangeRetry: true)
+        if first.errorMessage == nil {
+            return (first.url, first.contentType ?? hintedCType, nil)
         }
-
-        if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed or downloaded") || lowerHTML.contains("quá nhiều người dùng") || http.statusCode == 429 {
-            return (probeURL, nil, "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.")
+        if !first.terminal,
+           !isOAuthGoogleAPI,
+           let altURL = alternateDownloadURL(for: probeURL, fileID: fileID, resourceKey: rk),
+           altURL != probeURL {
+            CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+            let second = await tryCandidate(altURL, allowNoRangeRetry: true)
+            if second.errorMessage == nil {
+                return (second.url, second.contentType ?? hintedCType, nil)
+            }
+            return (second.url, nil, second.errorMessage ?? first.errorMessage)
         }
-        if http.statusCode == 404 {
-            return (probeURL, nil, "Tệp Google Drive không tồn tại hoặc đã bị xoá (HTTP 404).")
-        }
-        if finalHost.contains("accounts.google.com") || lowerHTML.contains("servicelogin") || http.statusCode == 401 {
-            return (probeURL, nil, "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.")
-        }
-        if http.statusCode == 403 && !lowerHTML.contains("download-form") && !lowerHTML.contains("confirm=") {
-            return (probeURL, nil, "Không có quyền truy cập tệp Google Drive (HTTP 403). Hãy kiểm tra quyền chia sẻ công khai hoặc giới hạn tải.")
-        }
-
-        return (probeURL, hintedCType, nil)
+        return (first.url, nil, first.errorMessage)
     }
 
     private static func shouldAttachDriveThumbnail(filename: String) -> Bool {
@@ -4663,6 +4839,7 @@ enum CloudDriveResolver {
             let expiresAt: Date
         }
         private var cache: [String: Entry] = [:]
+        private var invalidatedKeys: Set<String> = []
         private var dropboxTokens: [String: String] = [:]
 
         func setDropboxToken(_ token: String, forKey key: String) {
@@ -4671,6 +4848,15 @@ enum CloudDriveResolver {
 
         func dropboxToken(forKey key: String) -> String? {
             dropboxTokens[key]
+        }
+
+        func invalidate(for key: String) {
+            cache.removeValue(forKey: key)
+            invalidatedKeys.insert(key)
+        }
+
+        func consumeInvalidation(for key: String) -> Bool {
+            invalidatedKeys.remove(key) != nil
         }
 
         func get(for key: String) -> URL? {
@@ -4683,6 +4869,7 @@ enum CloudDriveResolver {
         }
 
         func set(_ url: URL, for key: String, ttl: TimeInterval = 300) {
+            invalidatedKeys.remove(key)
             cache[key] = Entry(url: url, expiresAt: Date().addingTimeInterval(ttl))
             if cache.count > 256 {
                 let now = Date()
@@ -4696,6 +4883,10 @@ enum CloudDriveResolver {
         await DeferredCloudURLCache.shared.setDropboxToken(token, forKey: sourceIDKey ?? "default")
     }
 
+    static func invalidateDeferredURL(_ url: URL) async {
+        await DeferredCloudURLCache.shared.invalidate(for: url.absoluteString)
+    }
+
     static func isDeferredCloudURLString(_ raw: String) -> Bool {
         raw.lowercased().hasPrefix("meine-cloud://")
     }
@@ -4704,7 +4895,7 @@ enum CloudDriveResolver {
         url.scheme?.lowercased() == "meine-cloud"
     }
 
-    /// Resolves deferred cloud links (`meine-cloud://dropbox|pcloud|mediafire`) lazily at play or download time.
+    /// Resolves deferred cloud links (`meine-cloud://dropbox|pcloud|mediafire|onedrive`) lazily at play or download time.
     static func resolveDeferredPlayableURLIfNeeded(_ url: URL, sourceIDKey: String? = nil) async -> (url: URL, errorMessage: String?) {
         guard isDeferredCloudURL(url),
               let host = url.host?.lowercased(),
@@ -4726,6 +4917,34 @@ enum CloudDriveResolver {
         }
 
         switch host {
+        case "onedrive":
+            let wasInvalidated = await DeferredCloudURLCache.shared.consumeInvalidation(for: cacheKey)
+            if !wasInvalidated,
+               let dlEnc = q("dl"),
+               let dlRaw = dec64(dlEnc),
+               let dlURL = URL(string: dlRaw),
+               let tsSec = q("ts").flatMap(Double.init) {
+                let age = Date().timeIntervalSince1970 - tsSec
+                if age >= 0 && age < 2700 {
+                    let ttl = max(60, 2700 - age)
+                    await DeferredCloudURLCache.shared.set(dlURL, for: cacheKey, ttl: ttl)
+                    return (dlURL, nil)
+                }
+            }
+            guard let shareEnc = q("share"),
+                  let shareURL = dec64(shareEnc),
+                  let itemID = q("item"), !itemID.isEmpty else {
+                return (url, "Liên kết OneDrive không hợp lệ.")
+            }
+            let driveID = q("drive")
+            let creds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey ?? "")
+                ?? CloudAuthCredentials()
+            if let fresh = await fetchOneDriveFreshDownloadURL(shareURLString: shareURL, itemID: itemID, driveID: driveID, creds: creds) {
+                await DeferredCloudURLCache.shared.set(fresh, for: cacheKey, ttl: 2700)
+                return (fresh, nil)
+            }
+            return (url, "Liên kết OneDrive đã hết hạn (401/403). Hãy bấm Quét lại nguồn hoặc thử lại.")
+
         case "pcloud":
             guard let apiHost = q("host"),
                   let codeRaw = q("code"),
@@ -5199,6 +5418,81 @@ enum CloudDriveResolver {
         case legacyV1
     }
 
+    private static func fetchOneDriveFreshDownloadURL(
+        shareURLString: String,
+        itemID: String,
+        driveID: String?,
+        creds: CloudAuthCredentials
+    ) async -> URL? {
+        let userHeaders = creds.resolvedHTTPHeaders()
+        let hasUserBearer = userHeaders["Authorization"] != nil
+        let shareTok = encodeOneDriveShareToken(shareURLString)
+        let badgerToken: String? = hasUserBearer ? nil : await fetchOneDriveBadgerToken()
+
+        var candidates: [(url: URL, auth: String?, prefer: Bool)] = []
+        if hasUserBearer {
+            if let driveID, !driveID.isEmpty,
+               let u = URL(string: "https://graph.microsoft.com/v1.0/drives/\(driveID)/items/\(itemID)") {
+                candidates.append((u, userHeaders["Authorization"], true))
+            }
+            if let u = URL(string: "https://graph.microsoft.com/v1.0/shares/\(shareTok)/items/\(itemID)") {
+                candidates.append((u, userHeaders["Authorization"], true))
+            }
+        }
+        if let badgerToken, !badgerToken.isEmpty {
+            if let driveID, !driveID.isEmpty,
+               let u = URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/drives/\(driveID)/items/\(itemID)") {
+                candidates.append((u, "Badger \(badgerToken)", true))
+            }
+            if let u = URL(string: "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/\(shareTok)/items/\(itemID)") {
+                candidates.append((u, "Badger \(badgerToken)", true))
+            }
+        }
+        if let driveID, !driveID.isEmpty,
+           let u = URL(string: "https://api.onedrive.com/v1.0/drives/\(driveID)/items/\(itemID)") {
+            candidates.append((u, hasUserBearer ? userHeaders["Authorization"] : nil, false))
+        }
+
+        for cand in candidates {
+            var req = URLRequest(url: cand.url)
+            req.timeoutInterval = 10
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+            for (k, v) in userHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            if let auth = cand.auth, req.value(forHTTPHeaderField: "Authorization") == nil {
+                req.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            if cand.prefer {
+                req.setValue("autoredeem", forHTTPHeaderField: "Prefer")
+            }
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  let freshDL = json["@content.downloadUrl"]?.string ?? json["@microsoft.graph.downloadUrl"]?.string,
+                  let resolved = URL(string: freshDL) else { continue }
+            return resolved
+        }
+
+        let entries = await fetchOneDriveEntries(shareURLString: shareURLString, creds: creds, maxDepth: 6)
+        if let match = entries.first(where: { $0.id == "od-\(itemID)" }) {
+            if let comps = URLComponents(string: match.url),
+               let dlEnc = comps.queryItems?.first(where: { $0.name == "dl" })?.value {
+                var b64 = dlEnc.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                let rem = b64.count % 4
+                if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+                if let d = Data(base64Encoded: b64),
+                   let dlRaw = String(data: d, encoding: .utf8),
+                   let resolved = URL(string: dlRaw) {
+                    return resolved
+                }
+            }
+            if let direct = URL(string: match.url), direct.scheme?.hasPrefix("http") == true {
+                return direct
+            }
+        }
+        return nil
+    }
+
     private static func fetchOneDriveEntries(
         shareURLString: String,
         creds: CloudAuthCredentials,
@@ -5428,15 +5722,14 @@ enum CloudDriveResolver {
             return []
         }
 
-        // Register required headers for `/content` fallback streams if activeMode uses Badger/cookies/Bearer
+        // Register required headers ONLY on `activeBase` (`/_api/v2.0`), NEVER root host, so signed `download.aspx?tempauth=` never gets `Authorization: Badger`!
         let contentHeaders = buildHeaders(for: activeMode)
-        if !contentHeaders.isEmpty, let originURL = URL(string: activeBase),
-           let scheme = originURL.scheme, let host = originURL.host {
+        if !contentHeaders.isEmpty, !activeBase.isEmpty {
             var regHeaders: [String: String] = [:]
             if let auth = contentHeaders["Authorization"] { regHeaders["Authorization"] = auth }
             if let cookie = contentHeaders["Cookie"] { regHeaders["Cookie"] = cookie }
             if !regHeaders.isEmpty {
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: "\(scheme)://\(host)", headers: regHeaders)
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: activeBase, headers: regHeaders)
             }
         }
 
@@ -5477,10 +5770,21 @@ enum CloudDriveResolver {
                 }
             }
             if let dl, !name.isEmpty, !dl.isEmpty {
+                var qItems: [String] = [
+                    "share=\(encodeDeferredBase64(shareURLString))",
+                    "item=\(itemID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? itemID)"
+                ]
+                if let dID = nodeDriveID, !dID.isEmpty,
+                   let dEnc = dID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                    qItems.append("drive=\(dEnc)")
+                }
+                qItems.append("dl=\(encodeDeferredBase64(dl))")
+                qItems.append("ts=\(Int(Date().timeIntervalSince1970))")
+                let deferredOneDriveURL = "meine-cloud://onedrive?\(qItems.joined(separator: "&"))"
                 entries.append(MediaFolderGrouper.RemoteFileEntry(
                     id: "od-\(itemID)",
                     filename: name,
-                    url: dl,
+                    url: deferredOneDriveURL,
                     mirrorURL: nil,
                     subfolder: subfolderPath,
                     thumbnailURL: extractThumb(node)
@@ -8418,6 +8722,10 @@ enum UpstreamRunner {
                 let res = await HentaiParkUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
+            case .vaxJS:
+                let res = await VaxUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+
             case .stremioAddon:
                 let res = await StremioAddonEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
@@ -8698,6 +9006,10 @@ enum UpstreamRunner {
                 let res = await HentaiParkUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
+            case .vaxJS:
+                let res = await VaxUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
             case .stremioAddon:
                 let res = await StremioAddonEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
@@ -8905,6 +9217,10 @@ enum UpstreamRunner {
         // 0a) Hentai-Park Plugin detail (`hentaipark://detail|<key>|<workID>|<scriptURL>`)
         if let detail = work.detailURL, detail.hasPrefix("hentaipark://detail|") {
             return await HentaiParkUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
+        }
+        // 0a2) Vax Plugin detail (`vax://detail|<category>|<key>|<itemID>|<scriptURL>|<datasend>`)
+        if let detail = work.detailURL, detail.hasPrefix("vax://detail|") {
+            return await VaxUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
         // 0b) Xtream Codes Series detail (`xtream://series|...`)
         if let detail = work.detailURL, detail.hasPrefix("xtream://series|") {
@@ -9238,7 +9554,7 @@ enum UpstreamRunner {
         source.activeUpstreams(includeNSFW: includeNSFW).contains { up in
             if !upstreamIDs.isEmpty && !upstreamIDs.contains(up.id) { return false }
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .hentaiPark:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .hentaiPark, .vaxJS:
                 return true
             case .vbookJS:
                 return up.config["nuvioScript"]?.bool != true
@@ -9383,7 +9699,7 @@ enum UpstreamRunner {
         }
         let browseable = allSelectedUpstreams.filter { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
                 return true
             default:
                 return false
@@ -9700,6 +10016,15 @@ enum UpstreamRunner {
                 genre: genre
             )
 
+        case .vaxJS:
+            return await VaxUpstreamEngine.fetchCatalogPage(
+                upstreamID: upstream.id,
+                config: upstream.config,
+                sort: sort,
+                page: page,
+                genre: genre
+            )
+
         case .stremioAddon:
             return await StremioAddonEngine.fetchCatalogPage(
                 upstreamID: upstream.id,
@@ -9934,6 +10259,8 @@ enum UpstreamRunner {
                             return await VBookUpstreamEngine.fetchGenres(config: upstream.config)
                         case .hentaiPark:
                             return []
+                        case .vaxJS:
+                            return await VaxUpstreamEngine.fetchGenres(config: upstream.config)
                         case .stremioAddon:
                             return StremioAddonEngine.genres(from: upstream.config)
                         case .suwayomi:
@@ -10090,6 +10417,8 @@ enum UpstreamRunner {
                 if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
             case .hentaiPark:
                 if let u = HentaiParkUpstreamEngine.webURL(forUpstream: up) { return u }
+            case .vaxJS:
+                if let u = VaxUpstreamEngine.webURL(forUpstream: up) { return u }
             case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
                 if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string, let u = URL(string: raw) { return u }
             case .rest, .graphql:
@@ -10406,7 +10735,7 @@ enum SourceDiagnosticRunner {
         let searchRes = await UpstreamRunner.search(source: hydrated, query: "a")
         let hasSearchConfig = source.upstreams.contains { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .suwayomi, .opds, .vbookJS, .hentaiPark:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .suwayomi, .opds, .vbookJS, .hentaiPark, .vaxJS:
                 return true
             case .rest, .graphql:
                 return DynamicAPIConfig.parse(from: up.config).searchURL?.isEmpty == false
@@ -15551,6 +15880,16 @@ enum MangaChapterPageResolver {
         return "\(scheme)://\(host)/"
     }
 
+    private static func isUniversalPublicImageHost(_ host: String) -> Bool {
+        let low = host.lowercased()
+        let universalDomains = [
+            "googleusercontent.com", "blogspot.com", "bp.blogspot.com",
+            "imgur.com", "pbs.twimg.com", "cdn.discordapp.com",
+            "media.discordapp.net", "gravatar.com"
+        ]
+        return universalDomains.contains { low == $0 || low.hasSuffix(".\($0)") }
+    }
+
     private static func registerImageHosts(_ urls: [String], referer: String, userAgent: String = browserUA) {
         var seenHosts = Set<String>()
         let hdrs = ["Referer": referer, "User-Agent": userAgent]
@@ -15561,6 +15900,10 @@ enum MangaChapterPageResolver {
             // NEVER overwrite MangaDex hosts (`uploads.mangadex.org` / `*.mangadex.network`) with browser UA or foreign Referer!
             if host == "mangadex.org" || host.hasSuffix(".mangadex.org") || host.hasSuffix(".mangadex.network") {
                 CloudHTTPAuthRegistry.shared.register(host: host, headers: ["User-Agent": mangaDexUA])
+                continue
+            }
+            // Never attach unrelated site Referers onto universal public CDNs (blogspot, imgur, googleusercontent, etc.)
+            if isUniversalPublicImageHost(host) {
                 continue
             }
             CloudHTTPAuthRegistry.shared.register(
@@ -15942,21 +16285,53 @@ enum MangaChapterPageResolver {
         }
 
         // Escalate to offscreen WKWebView canvas/DOM extractor (`dualeo_hook.js` + `dualeo_pages.js` pattern)
-        // whenever HTML scraping hits Cloudflare, canvas/SPA obfuscation without a matched reader container, or returns <= 1 page!
-        if bestPages.count <= 1
+        // whenever HTML scraping hits Cloudflare, canvas/SPA obfuscation, incoherent fallback URLs, or returns <= 2 pages!
+        let coherent = looksLikeCoherentChapterSeries(bestPages)
+        if bestPages.count <= 2
             || sawCloudflare
-            || (sawCanvasOrObfuscated && (!bestMatchedContainer || bestPages.count <= 2)) {
+            || (!bestMatchedContainer && !coherent)
+            || (sawCanvasOrObfuscated && (!bestMatchedContainer || bestPages.count <= 3)) {
             let effectiveRef = originString(for: effectivePageURL) ?? referer
             let wvPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
                 url: effectivePageURL,
                 referer: effectiveRef
             )
-            if (!bestMatchedContainer && wvPages.count >= 2) || wvPages.count > bestPages.count {
+            if (!bestMatchedContainer && wvPages.count >= 2)
+                || (wvPages.count >= 3 && !coherent)
+                || wvPages.count > bestPages.count {
                 registerImageHosts(wvPages, referer: effectiveRef)
                 return wvPages
             }
         }
         return bestPages
+    }
+
+    private static func looksLikeCoherentChapterSeries(_ pages: [String]) -> Bool {
+        guard pages.count >= 3 else { return false }
+        var parentCounts: [String: Int] = [:]
+        var numberedCount = 0
+        let numRx = try? NSRegularExpression(
+            pattern: #"(?:^|[\/_-])(?:p|page|img|chap|ch)?0*[0-9]{1,4}(?:\.(?:jpg|jpeg|png|webp|avif)|$|[\/_-])"#,
+            options: [.caseInsensitive]
+        )
+        for p in pages {
+            if let u = URL(string: p) {
+                let host = (u.host ?? "").lowercased()
+                let parent = (u.deletingLastPathComponent().path).lowercased()
+                let key = "\(host)\(parent)"
+                parentCounts[key, default: 0] += 1
+                let tail = u.lastPathComponent
+                if let numRx,
+                   numRx.firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)) != nil {
+                    numberedCount += 1
+                }
+            }
+        }
+        let topParentCount = parentCounts.values.max() ?? 0
+        if Double(topParentCount) / Double(pages.count) >= 0.6 {
+            return true
+        }
+        return numberedCount >= 2
     }
 
     private static func cleanJSONTrailingCommas(_ raw: String) -> String {
@@ -15973,7 +16348,9 @@ enum MangaChapterPageResolver {
         let referer = originString(for: pageURL) ?? pageURL.absoluteString
         var registeredHosts = Set<String>()
         func registerHostOnce(_ abs: URL) {
-            if let imgHost = abs.host?.lowercased(), registeredHosts.insert(imgHost).inserted {
+            if let imgHost = abs.host?.lowercased(),
+               !isUniversalPublicImageHost(imgHost),
+               registeredHosts.insert(imgHost).inserted {
                 CloudHTTPAuthRegistry.shared.register(
                     host: imgHost,
                     headers: ["Referer": referer, "User-Agent": browserUA],
@@ -16080,19 +16457,67 @@ enum MangaChapterPageResolver {
             }
             return false
         }
+        func isInsideExcludedNonReaderSubtree(_ img: HTMLNode) -> Bool {
+            let excludedTags: Set<String> = ["header", "footer", "nav", "aside", "form"]
+            let badSubtreeTokens = [
+                "comment", "disqus", "fb-comments", "cmt", "binhluan", "reply",
+                "sidebar", "widget", "footer", "header", "navbar", "menu",
+                "related", "recommend", "suggest", "popular", "trending", "ranking",
+                "banner", "advert", "adsbox", "popup", "modal",
+                "social", "share", "donate", "author-box", "user-info", "profile",
+                "breadcrumb", "pagination", "chap-nav", "chapter-nav"
+            ]
+            var cur: HTMLNode? = img.parent
+            var hops = 0
+            while let node = cur, hops < 10 {
+                if excludedTags.contains(node.tag.lowercased()) {
+                    return true
+                }
+                let idLow = node.attr("id").lowercased()
+                let clsLow = node.attr("class").lowercased()
+                let combined = "\(idLow) \(clsLow)"
+                if badSubtreeTokens.contains(where: { combined.contains($0) }) {
+                    return true
+                }
+                cur = node.parent
+                hops += 1
+            }
+            return false
+        }
         func isBannerOrPlaceholderImage(_ lowerURL: String) -> Bool {
             let strippedPath = lowerURL.components(separatedBy: "?").first ?? lowerURL
             if strippedPath.hasSuffix(".svg") || strippedPath.hasSuffix(".gif") { return true }
-            return lowerURL.contains("/upbia/")
-                || lowerURL.contains("upbia")
-                || lowerURL.contains("prod_loading")
-                || lowerURL.contains("no-image")
-                || lowerURL.contains("dualeotruyen.png")
-                || lowerURL.contains("nettruyenviet.webp")
-                || lowerURL.contains("googleg_standard_color")
-                || lowerURL.contains("donate")
-                || lowerURL.contains("credit")
-                || lowerURL.contains("discord")
+            let blockedSubstrings = [
+                "/upbia/", "upbia", "prod_loading", "no-image",
+                "dualeotruyen.png", "nettruyenviet.webp", "googleg_standard_color",
+                "donate", "credit", "discord",
+                "avatar", "emoji", "sticker", "emoticon", "smiley", "reaction",
+                "gravatar", "fbcdn.net/v/", "meme", "troll", "comment", "binhluan",
+                "watermark", "thongbao", "notice", "warning", "quangcao", "banner",
+                "recruit", "tuyendung", "fanpage", "facebook.com", "zalo", "tiktok", "youtube",
+                "loader", "spinner", "loading", "blank", "spacer", "pixel", "1x1",
+                "/themes/", "/assets/img/", "/icons/", "logo"
+            ]
+            return blockedSubstrings.contains(where: { lowerURL.contains($0) })
+        }
+        func isSuspiciousNonPageImg(_ img: HTMLNode, lowerURL: String) -> Bool {
+            let wRaw = img.attr("width").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !wRaw.isEmpty, let w = Int(wRaw.replacingOccurrences(of: "px", with: "")), w > 0, w < 160 {
+                return true
+            }
+            let hRaw = img.attr("height").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !hRaw.isEmpty, let h = Int(hRaw.replacingOccurrences(of: "px", with: "")), h > 0, h < 160 {
+                return true
+            }
+            let ownMeta = "\(img.attr("class")) \(img.attr("id")) \(img.attr("alt"))".lowercased()
+            let badOwnTokens = [
+                "avatar", "emoji", "sticker", "emoticon", "smiley", "meme",
+                "logo", "icon", "badge", "flag", "thumb", "cover", "poster", "banner", "ads"
+            ]
+            if badOwnTokens.contains(where: { ownMeta.contains($0) }) {
+                return true
+            }
+            return isBannerOrPlaceholderImage(lowerURL)
         }
 
         let doc = HTMLParser.parse(html, baseURL: pageURL)
@@ -16119,8 +16544,6 @@ enum MangaChapterPageResolver {
             ".chapter_content img",
             "#chapter-content img",
             "#image-list img",
-            "img.lozad",
-            "img.lazy",
             "img.wp-manga-chapter-img",
             "img.ts-main-image",
             ".box_doc img",
@@ -16133,13 +16556,13 @@ enum MangaChapterPageResolver {
             var scopedPages: [String] = []
             var seen = Set<String>()
             for img in nodes {
-                if isHiddenDecoyNode(img) { continue }
+                if isHiddenDecoyNode(img) || isInsideExcludedNonReaderSubtree(img) { continue }
                 let resolvedOpt = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL)
                     ?? LiveMangaSourceEngine.extractBackgroundImageURL(from: img, relativeTo: pageURL)
                 guard let resolved = resolvedOpt,
                       let abs = URL(string: resolved) else { continue }
                 let lower = resolved.lowercased()
-                if isBannerOrPlaceholderImage(lower) { continue }
+                if isSuspiciousNonPageImg(img, lowerURL: lower) { continue }
                 registerHostOnce(abs)
                 if seen.insert(abs.absoluteString).inserted {
                     scopedPages.append(abs.absoluteString)
@@ -16148,16 +16571,16 @@ enum MangaChapterPageResolver {
             if !scopedPages.isEmpty { return (scopedPages, true) }
         }
 
-        // Strategy D: Whole-page DOM `<img>` fallback with strict lazy-attr priority & ad/icon rejection (never blocks /uploads/)
+        // Strategy D: Whole-page DOM `<img>` fallback with strict lazy-attr priority, subtree exclusion & ad/icon rejection (never blocks /uploads/)
         var pages: [String] = []
         var seen = Set<String>()
         for img in doc.select("img") {
-            if isHiddenDecoyNode(img) { continue }
+            if isHiddenDecoyNode(img) || isInsideExcludedNonReaderSubtree(img) { continue }
             guard let resolved = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL),
                   let abs = URL(string: resolved) else { continue }
             let lower = resolved.lowercased()
             if CSSWebScraperEngine.isProbableAdAssetURL(lower)
-                || isBannerOrPlaceholderImage(lower)
+                || isSuspiciousNonPageImg(img, lowerURL: lower)
                 || lower.contains("favicon") {
                 continue
             }

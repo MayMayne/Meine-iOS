@@ -265,6 +265,8 @@ final class AppModel {
 
     /// Dedicated isolated bundle ID for Hentai-Park 18+ sources so they NEVER merge into Keiyoushi or safe SFW sources.
     static let defaultHentaiParkBundleID = SourceID(rawValue: "hentaipark.meine.bundle")
+    static let defaultVaxNovelBundleID = SourceID(rawValue: "vax.meine.novel")
+    static let defaultVaxMovieBundleID = SourceID(rawValue: "vax.meine.movie")
 
     func defaultHentaiParkMergeTargetID() -> SourceID? {
         if let existing = sources.first(where: { $0.id == Self.defaultHentaiParkBundleID }) {
@@ -273,10 +275,22 @@ final class AppModel {
         return nil
     }
 
+    func defaultVaxMergeTargetID(for category: VaxRepoCategory) -> SourceID? {
+        let targetID = (category == .novel) ? Self.defaultVaxNovelBundleID : Self.defaultVaxMovieBundleID
+        if let existing = sources.first(where: { $0.id == targetID }) {
+            return existing.id
+        }
+        return nil
+    }
+
     /// Picks the best existing manga source to merge newly added Keiyoushi sites into (preferring active manga source or default Keiyoushi bundle).
     func defaultKeiyoushiMergeTargetID() -> SourceID? {
         func isMangaBundle(_ src: SourceManifest) -> Bool {
-            if src.id == Self.defaultHentaiParkBundleID { return false }
+            if src.id == Self.defaultHentaiParkBundleID
+                || src.id == Self.defaultVaxNovelBundleID
+                || src.id == Self.defaultVaxMovieBundleID {
+                return false
+            }
             return src.id.rawValue == "meine.manga.verified-bundle"
                 || src.id.rawValue == "keiyoushi.meine.manga"
                 || src.upstreams.contains(where: {
@@ -309,18 +323,10 @@ final class AppModel {
     }
 
     func prewarmLeadingDriveVideos(for source: SourceManifest) {
+        // Intentional no-op: avoid firing speculative Google Drive download probes on folder open/tab switch,
+        // which triggered Google HTTP 429 rate limits on brand-new files!
         drivePrewarmTask?.cancel()
-        guard source.upstreams.contains(where: { $0.kind == .googleDrivePublic }),
-              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
-            drivePrewarmTask = nil
-            return
-        }
-        let itemsSnapshot = Array(source.catalog.prefix(24))
-        drivePrewarmTask = Task(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
-            await DrivePublicResolver.prewarmFirstItems(itemsSnapshot, limit: 2)
-        }
+        drivePrewarmTask = nil
     }
 
     func cancelBackgroundDrivePrewarm() {

@@ -1469,21 +1469,51 @@ enum CSSWebScraperEngine {
     }
 
     static func extractChapterImages(doc: HTMLNode, originURL: URL, selector: String) -> [String] {
+        let excludedContainers = ["header", "footer", "nav", "aside"]
+        let excludedTokens = [
+            "comment", "comments", "fb-comments", "disqus", "sidebar", "related",
+            "recommend", "same-author", "other-manga", "hot-manga", "list-truyen",
+            "manga-list", "box_list", "user-info", "avatar", "modal", "popup",
+            "advert", "navbar", "breadcrumb", "pagination", "social", "widget"
+        ]
+        func inExcludedSubtree(_ node: HTMLNode) -> Bool {
+            var cur: HTMLNode? = node
+            var hops = 0
+            while let n = cur, hops < 8 {
+                let tag = n.tagName.lowercased()
+                if excludedContainers.contains(tag) { return true }
+                let idCls = "\(n.attr("id")) \(n.attr("class"))".lowercased()
+                if !idCls.trimmingCharacters(in: .whitespaces).isEmpty,
+                   excludedTokens.contains(where: { idCls.contains($0) }) {
+                    return true
+                }
+                cur = n.parent
+                hops += 1
+            }
+            return false
+        }
         let imgNodes: [HTMLNode]
         if !selector.isEmpty {
             imgNodes = doc.select(selector)
         } else {
-            let containers = doc.select(".reading-content img, .chapter-content img, .page-break img, .reader-area img, .comic-content img, .list-image-detail img, #chapter-content img, #image-list img, img.wp-manga-chapter-img, img.ts-main-image, article img")
+            let containers = doc.select(".reading-content img, .chapter-content img, .page-break img, .reader-area img, .comic-content img, .list-image-detail img, #chapter-content img, #chapter_content img, #image-list img, img.wp-manga-chapter-img, img.ts-main-image")
             imgNodes = containers.isEmpty ? doc.select("img") : containers
         }
         var out: [String] = []
         var seen = Set<String>()
         for img in imgNodes {
+            if inExcludedSubtree(img) { continue }
             guard let raw = resolveImageSrc(from: img),
                   let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) else { continue }
-            if isProbableAdAssetURL(resolved.lowercased()) {
+            let lower = resolved.lowercased()
+            if isProbableAdAssetURL(lower)
+                || lower.contains("/avatar") || lower.contains("/comment") || lower.contains("/sticker")
+                || lower.contains("/emoji") || lower.contains("/meme") || lower.contains("/thumb/")
+                || lower.contains("gravatar.com") || lower.contains("fbcdn.net") || lower.contains("googleusercontent.com/a/") {
                 continue
             }
+            if let w = Int(img.attr("width").trimmingCharacters(in: .whitespacesAndNewlines)), w > 0 && w < 160 { continue }
+            if let h = Int(img.attr("height").trimmingCharacters(in: .whitespacesAndNewlines)), h > 0 && h < 160 { continue }
             if seen.insert(resolved).inserted {
                 out.append(resolved)
             }

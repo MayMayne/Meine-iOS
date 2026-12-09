@@ -312,9 +312,13 @@ final class CinemaSessionManager {
         outroStart: Double? = nil,
         currentBufferedAhead: Double = 15.0
     ) {
+        let isDriveNext: Bool = {
+            guard let nextItem, let raw = nextItem.streamURL, let u = MediaLocator.url(for: raw) else { return false }
+            return DrivePublicResolver.isGoogleDriveDownloadURL(u) || CloudMediaTypeSniffer.isGoogleHTTPSHost(u)
+        }()
         let reachedThreshold: Bool = {
-            if duration > 30 && currentSeconds / duration >= 0.80 { return true }
-            if let outroStart, outroStart > 20, currentSeconds >= outroStart - 15.0 { return true }
+            if duration > 30 && currentSeconds / duration >= (isDriveNext ? 0.92 : 0.80) { return true }
+            if let outroStart, outroStart > 20, currentSeconds >= outroStart - (isDriveNext ? 10.0 : 15.0) { return true }
             return false
         }()
         guard reachedThreshold,
@@ -340,7 +344,13 @@ final class CinemaSessionManager {
                 candidate = deferred.url
             }
             guard !Task.isCancelled else { return }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate) {
+                await CloudMediaChunkBuffer.shared.prewarm(
+                    url: candidate,
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint
+                )
+            } else if CloudMediaTypeSniffer.isCloudHost(candidate) {
                 await CloudMediaChunkBuffer.shared.prewarmHead(
                     url: candidate,
                     targetBytes: 1_572_864,

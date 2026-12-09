@@ -296,6 +296,16 @@ enum CloudMediaTypeSniffer {
         return host.contains("google.com") || host.contains("googleusercontent.com") || host.contains("googleapis.com")
     }
 
+    /// True only for unauthenticated public Google Drive / `googleusercontent.com` stream URLs
+    /// (excluding OAuth `googleapis.com` and any URL with explicit `CloudHTTPAuthRegistry` headers).
+    static func isPublicGoogleDriveStream(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if host.contains("googleapis.com") { return false }
+        let isGoogle = isGoogleHTTPSHost(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)
+        guard isGoogle else { return false }
+        return CloudHTTPAuthRegistry.shared.headers(for: url).isEmpty
+    }
+
     static func isLocalNetworkHost(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
@@ -566,7 +576,13 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
     }
 
     private final class DelegateAdapter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let tag: Int
         weak var owner: BoundedPrefixFetcher?
+
+        init(tag: Int) {
+            self.tag = tag
+            super.init()
+        }
 
         func urlSession(
             _ session: URLSession,
@@ -590,26 +606,33 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
-            owner?.handleDidReceiveResponse(dataTask: dataTask, response: response, completionHandler: completionHandler)
+            owner?.handleDidReceiveResponse(sessionTag: tag, dataTask: dataTask, response: response, completionHandler: completionHandler)
                 ?? completionHandler(.cancel)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            owner?.handleDidReceiveData(dataTask: dataTask, data: data)
+            owner?.handleDidReceiveData(sessionTag: tag, dataTask: dataTask, data: data)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            owner?.handleDidComplete(task: task, error: error)
+            owner?.handleDidComplete(sessionTag: tag, task: task, error: error)
         }
     }
 
     private let lock = NSLock()
-    private var probes: [Int: PendingProbe] = [:]
+    private var probes: [UInt64: PendingProbe] = [:]
     private let delegateAdapter: DelegateAdapter
+    private let publicDriveDelegateAdapter: DelegateAdapter
     private let session: URLSession
+    /// Isolated `.ephemeral` session for anonymous public Google Drive links (zero shared WebView Google cookie pollution!).
+    private let publicDriveSession: URLSession
+
+    private static func probeKey(sessionTag: Int, taskID: Int) -> UInt64 {
+        (UInt64(sessionTag) << 32) | UInt64(UInt32(bitPattern: Int32(truncatingIfNeeded: taskID)))
+    }
 
     private init() {
-        let adapter = DelegateAdapter()
+        let adapter = DelegateAdapter(tag: 0)
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -626,20 +649,49 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         self.delegateAdapter = adapter
         self.session = URLSession(configuration: cfg, delegate: adapter, delegateQueue: opQueue)
         adapter.owner = self
+
+        let pubAdapter = DelegateAdapter(tag: 1)
+        let pubCfg = URLSessionConfiguration.ephemeral
+        pubCfg.urlCache = nil
+        pubCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        pubCfg.httpShouldSetCookies = true
+        pubCfg.networkServiceType = .avStreaming
+        pubCfg.httpMaximumConnectionsPerHost = 2
+        pubCfg.timeoutIntervalForRequest = 12
+        pubCfg.timeoutIntervalForResource = 18
+        let pubQueue = OperationQueue()
+        pubQueue.name = "app.meine.cloud.prefix.publicdrive"
+        pubQueue.maxConcurrentOperationCount = 1
+        pubQueue.qualityOfService = .userInitiated
+        self.publicDriveDelegateAdapter = pubAdapter
+        self.publicDriveSession = URLSession(configuration: pubCfg, delegate: pubAdapter, delegateQueue: pubQueue)
+        pubAdapter.owner = self
+    }
+
+    func resetPublicDriveCookies() {
+        if let storage = publicDriveSession.configuration.httpCookieStorage {
+            for cookie in storage.cookies ?? [] {
+                storage.deleteCookie(cookie)
+            }
+        }
+        publicDriveSession.reset {}
     }
 
     func fetchPrefix(
         url: URL,
         maxBinaryBytes: Int = 16_384,
         maxHTMLBytes: Int = 131_072,
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        sendRange: Bool = true
     ) async -> Result? {
         if Task.isCancelled { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = timeout
-        req.setValue("bytes=0-\(max(1, maxBinaryBytes) - 1)", forHTTPHeaderField: "Range")
+        if sendRange {
+            req.setValue("bytes=0-\(max(1, maxBinaryBytes) - 1)", forHTTPHeaderField: "Range")
+        }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if CloudMediaTypeSniffer.isGoogleHTTPSHost(url) {
             req.assumesHTTP3Capable = true
@@ -652,9 +704,12 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
             )
         }
 
-        let task = session.dataTask(with: req)
+        let usePublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(url)
+        let sessionTag = usePublicDrive ? 1 : 0
+        let targetSession = usePublicDrive ? publicDriveSession : session
+        let task = targetSession.dataTask(with: req)
         task.priority = URLSessionTask.highPriority
-        let tid = task.taskIdentifier
+        let key = Self.probeKey(sessionTag: sessionTag, taskID: task.taskIdentifier)
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Result?, Never>) in
@@ -666,7 +721,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
                     probe.continuation = nil
                     cancelImmediately = true
                 } else {
-                    probes[tid] = probe
+                    probes[key] = probe
                 }
                 lock.unlock()
                 if cancelImmediately {
@@ -679,7 +734,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         } onCancel: {
             var contToResume: CheckedContinuation<Result?, Never>?
             self.lock.lock()
-            if let probe = self.probes.removeValue(forKey: tid), !probe.finished {
+            if let probe = self.probes.removeValue(forKey: key), !probe.finished {
                 probe.finished = true
                 contToResume = probe.continuation
                 probe.continuation = nil
@@ -691,6 +746,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
     }
 
     private func handleDidReceiveResponse(
+        sessionTag: Int,
         dataTask: URLSessionDataTask,
         response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
@@ -698,9 +754,10 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         let http = response as? HTTPURLResponse
         let ct = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let status = http?.statusCode ?? 0
+        let key = Self.probeKey(sessionTag: sessionTag, taskID: dataTask.taskIdentifier)
         var shouldCancel = false
         lock.lock()
-        if let probe = probes[dataTask.taskIdentifier], !probe.finished {
+        if let probe = probes[key], !probe.finished {
             probe.response = http
             probe.isHTMLOrError = ct.contains("text/html") || ct.contains("application/xhtml+xml") || status >= 400
             let cap = probe.isHTMLOrError ? probe.maxHTMLBytes : probe.maxBinaryBytes
@@ -712,13 +769,14 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         completionHandler(shouldCancel ? .cancel : .allow)
     }
 
-    private func handleDidReceiveData(dataTask: URLSessionDataTask, data: Data) {
+    private func handleDidReceiveData(sessionTag: Int, dataTask: URLSessionDataTask, data: Data) {
         var shouldCancel = false
         var finishResult: Result?
         var finishCont: CheckedContinuation<Result?, Never>?
+        let key = Self.probeKey(sessionTag: sessionTag, taskID: dataTask.taskIdentifier)
 
         lock.lock()
-        if let probe = probes[dataTask.taskIdentifier], !probe.finished {
+        if let probe = probes[key], !probe.finished {
             let cap = probe.isHTMLOrError ? probe.maxHTMLBytes : probe.maxBinaryBytes
             let rem = max(0, cap - probe.buffer.count)
             if rem > 0 {
@@ -732,7 +790,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
                 }
                 finishCont = probe.continuation
                 probe.continuation = nil
-                probes.removeValue(forKey: dataTask.taskIdentifier)
+                probes.removeValue(forKey: key)
             }
         }
         lock.unlock()
@@ -743,12 +801,13 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         finishCont?.resume(returning: finishResult)
     }
 
-    private func handleDidComplete(task: URLSessionTask, error: Error?) {
+    private func handleDidComplete(sessionTag: Int, task: URLSessionTask, error: Error?) {
         var finishResult: Result?
         var finishCont: CheckedContinuation<Result?, Never>?
+        let key = Self.probeKey(sessionTag: sessionTag, taskID: task.taskIdentifier)
 
         lock.lock()
-        if let probe = probes.removeValue(forKey: task.taskIdentifier), !probe.finished {
+        if let probe = probes.removeValue(forKey: key), !probe.finished {
             probe.finished = true
             if let resp = probe.response, (!probe.buffer.isEmpty || error == nil) {
                 finishResult = Result(data: probe.buffer, response: resp)
@@ -1779,19 +1838,24 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
     private let primaryDelegateAdapter: SessionDelegateAdapter
     private let turboDelegateAdapter: SessionDelegateAdapter
+    private let publicDriveDelegateAdapter: SessionDelegateAdapter
     /// Immutable primary + metadata session (HTTP/3 QUIC capable, shared cookie jar; initialized in `init()`, zero race!).
     private let primarySession: URLSession
+    /// Isolated `.ephemeral` session (`tag: 2`) for anonymous public Google Drive links (zero shared WebView cookie pollution!).
+    private let publicDriveSession: URLSession
     /// Independent second URLSession for True-Dual-Socket Adaptive Turbo Lane 1 (created strictly under `self.lock` on demand!).
     private var turboSessionStorage: URLSession?
 
-    private static func makeSession(name: String, delegate: URLSessionDataDelegate) -> URLSession {
-        let cfg = URLSessionConfiguration.default
+    private static func makeSession(name: String, delegate: URLSessionDataDelegate, ephemeral: Bool = false, maxConnections: Int = 6) -> URLSession {
+        let cfg = ephemeral ? URLSessionConfiguration.ephemeral : URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        if !ephemeral {
+            cfg.httpCookieStorage = HTTPCookieStorage.shared
+        }
         cfg.httpShouldSetCookies = true
         cfg.networkServiceType = .avStreaming
-        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.httpMaximumConnectionsPerHost = maxConnections
         cfg.timeoutIntervalForRequest = 24
         cfg.timeoutIntervalForResource = 86_400
         cfg.waitsForConnectivity = true
@@ -1817,11 +1881,20 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
     private init() {
         let pAdapter = SessionDelegateAdapter(tag: 0)
         let tAdapter = SessionDelegateAdapter(tag: 1)
+        let dAdapter = SessionDelegateAdapter(tag: 2)
         self.primaryDelegateAdapter = pAdapter
         self.turboDelegateAdapter = tAdapter
+        self.publicDriveDelegateAdapter = dAdapter
         self.primarySession = Self.makeSession(name: "app.meine.cloud.primary.net", delegate: pAdapter)
+        self.publicDriveSession = Self.makeSession(
+            name: "app.meine.cloud.publicdrive.net",
+            delegate: dAdapter,
+            ephemeral: true,
+            maxConnections: 2
+        )
         pAdapter.owner = self
         tAdapter.owner = self
+        dAdapter.owner = self
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -1829,6 +1902,16 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         ) { [weak self] _ in
             self?.handleMemoryWarning()
         }
+    }
+
+    func resetPublicDriveCookies() {
+        BoundedPrefixFetcher.shared.resetPublicDriveCookies()
+        if let storage = publicDriveSession.configuration.httpCookieStorage {
+            for cookie in storage.cookies ?? [] {
+                storage.deleteCookie(cookie)
+            }
+        }
+        publicDriveSession.reset {}
     }
 
     // MARK: - Public API
@@ -1858,18 +1941,20 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         return url.absoluteString
     }
 
-    /// Safe bounded prefix probe reusing HTTP/3 + cookie pool without ever OOMing on HTTP 200 full-file responses.
+    /// Safe bounded prefix probe reusing HTTP/3 + isolated Drive cookie pool without ever OOMing on HTTP 200 full-file responses.
     func probePrefix(
         url: URL,
         maxBinaryBytes: Int = 16_384,
         maxHTMLBytes: Int = 131_072,
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        sendRange: Bool = true
     ) async -> BoundedPrefixFetcher.Result? {
         await BoundedPrefixFetcher.shared.fetchPrefix(
             url: url,
             maxBinaryBytes: maxBinaryBytes,
             maxHTMLBytes: maxHTMLBytes,
-            timeout: timeout
+            timeout: timeout,
+            sendRange: sendRange
         )
     }
 
@@ -1959,13 +2044,16 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 fetch.primeMinBytes = 16_384
                 fetch.primeContinuation = cont
 
-                let task = primarySession.dataTask(with: req)
+                let usePublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
+                let sessionTag = usePublicDrive ? 2 : 0
+                let targetSession = usePublicDrive ? publicDriveSession : primarySession
+                let task = targetSession.dataTask(with: req)
                 task.priority = URLSessionTask.highPriority
                 fetch.task = task
                 fetch.taskID = task.taskIdentifier
-                fetch.sessionTag = 0
+                fetch.sessionTag = sessionTag
                 state.primaryFetch = fetch
-                fetchesByKey[fetchLookupKey(sessionTag: 0, taskID: task.taskIdentifier)] = fetch
+                fetchesByKey[fetchLookupKey(sessionTag: sessionTag, taskID: task.taskIdentifier)] = fetch
                 expectedGen = state.readerGeneration
                 taskRef = task
                 lock.unlock()
@@ -2572,14 +2660,17 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         for c in droppedPrimes { c.resume(returning: nil) }
     }
 
-    func cancelAllReadersAndPrefetches() {
+    func cancelAllReadersAndPrefetches(preservingStreamKey: String? = nil) {
         var tasksToCancel: [URLSessionDataTask] = []
         var workItems: [(DispatchQueue, () -> Void)] = []
         var droppedPrimes: [CheckedContinuation<BoundedPrefixFetcher.Result?, Never>] = []
         let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
 
         lock.lock()
-        for state in streams.values {
+        for (streamKey, state) in streams {
+            if let preserve = preservingStreamKey, streamKey == preserve {
+                continue
+            }
             state.readerGeneration &+= 1
             for r in state.readers.values where !r.finished {
                 r.cancelled = true
@@ -3138,12 +3229,14 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             state.last5xxAt = nil
         }
 
-        // C) Adaptive True-Dual-Socket Turbo Lane 1 (strictly max 2 sockets: primary + turbo, non-LAN, >= 1.0s past slow-start, < 4.0 MB/s!)
+        // C) Adaptive True-Dual-Socket Turbo Lane 1 (strictly max 2 sockets: primary + turbo, non-LAN, non-public-Drive, >= 1.0s past slow-start, < 4.0 MB/s!)
         if !isAudio,
            !isLowPower,
            !state.turboDisabledForStream,
            !state.had429Error,
            state.recentThrottleEvents == 0,
+           !CloudMediaTypeSniffer.isPublicGoogleDriveStream(state.originalURL),
+           !CloudMediaTypeSniffer.isPublicGoogleDriveStream(state.canonicalResolvedURL),
            !CloudMediaTypeSniffer.isLocalNetworkHost(state.canonicalResolvedURL),
            state.turboFetch == nil,
            let activePrimary = state.primaryFetch,
@@ -3321,7 +3414,19 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             retryCount: retryCount,
             didRecoverDrive: didRecoverDrive
         )
-        let targetSession: URLSession = (lane == .turbo) ? turboSessionLocked() : primarySession
+        let usePublicDrive = CloudMediaTypeSniffer.isPublicGoogleDriveStream(targetURL)
+        let sessionTag: Int
+        let targetSession: URLSession
+        if usePublicDrive {
+            sessionTag = 2
+            targetSession = publicDriveSession
+        } else if lane == .turbo {
+            sessionTag = 1
+            targetSession = turboSessionLocked()
+        } else {
+            sessionTag = 0
+            targetSession = primarySession
+        }
         let task = targetSession.dataTask(with: req)
         switch lane {
         case .primary: task.priority = URLSessionTask.highPriority
@@ -3330,7 +3435,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
         }
         fetch.task = task
         fetch.taskID = task.taskIdentifier
-        fetch.sessionTag = (lane == .turbo) ? 1 : 0
+        fetch.sessionTag = sessionTag
 
         switch lane {
         case .primary: state.primaryFetch = fetch
@@ -3958,9 +4063,14 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             return
         }
 
-        // 2) Public Google Drive returned HTML confirm page or 403/410 -> bounded deduplicated Drive recovery (Fix L5: max 2 attempts, Drive hosts only!)
-        if isGoogleDriveStream && !isOAuthGoogleAPI && (isHTML || status == 403 || status == 410) && !fetch.didRecoverDrive && state.driveRecoveryAttempts < 2 {
+        // 2) Public Google Drive returned HTML confirm page or 401/403/410/429 -> bounded deduplicated Drive recovery (max 2 attempts, Drive hosts only!)
+        if isGoogleDriveStream && !isOAuthGoogleAPI && (isHTML || status == 401 || status == 403 || status == 410 || status == 429) && !fetch.didRecoverDrive && state.driveRecoveryAttempts < 2 {
             state.driveRecoveryAttempts += 1
+            if status == 429 {
+                state.had429Error = true
+                state.recentThrottleEvents += 1
+                state.turboDisabledForStream = true
+            }
             state.hotCDNURL = nil
             state.hotCDNExpiresAt = .distantPast
             if !state.isResolvingDrive {
@@ -4158,7 +4268,18 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            if rec.status == 401 || rec.status == 403 || rec.status == 410 || rec.status == 429 {
+                self.resetPublicDriveCookies()
+            }
+            var previousResolvedURL: URL? = nil
+            self.lock.lock()
+            previousResolvedURL = self.streams[rec.streamKey]?.canonicalResolvedURL
+            self.lock.unlock()
+
             await DrivePublicResolver.invalidateCachedDirectURL(for: orig.absoluteString)
+            if let prev = previousResolvedURL {
+                await DrivePublicResolver.invalidateCachedDirectURL(for: prev.absoluteString)
+            }
             if let fid {
                 await DrivePublicResolver.invalidateCachedDirectURL(for: "gdrive:\(fid)")
             }
@@ -4170,7 +4291,8 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
                     for: cleanCanonical,
                     filenameHint: rec.filenameHint,
-                    badgeHint: rec.badgeHint
+                    badgeHint: rec.badgeHint,
+                    alternateFromURL: (rec.status == 429 || rec.status == 401 || rec.status == 403) ? (previousResolvedURL ?? orig) : nil
                 )
                 resolvedError = refreshed.errorMessage
                 nextURL = refreshed.url
@@ -4203,6 +4325,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 if !CloudMediaTypeSniffer.isEphemeralRedirectURL(retryURL) {
                     state.canonicalResolvedURL = retryURL
                 }
+                state.lastTerminalError = nil
                 state.isResolvingDrive = false
                 self.pumpAllReadersLocked(
                     state: state,
@@ -4286,15 +4409,26 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         CloudMediaChunkBuffer.shared.purgeAll()
     }
 
-    func cancelActiveTransfers() {
+    func cancelActiveTransfers(preservingURL: URL? = nil) {
+        let preserveKey = preservingURL.map { CloudMediaChunkBuffer.canonicalKey(for: $0) }
         stateLock.lock()
         activeTokens.removeAll()
-        let dropped = inFlightDriveProbes.values.flatMap { $0 }
-        inFlightDriveProbes.removeAll()
+        var dropped: [QueuedColdProbe] = []
+        if let preserveKey {
+            let kept = inFlightDriveProbes[preserveKey]
+            for (k, probes) in inFlightDriveProbes where k != preserveKey {
+                dropped.append(contentsOf: probes)
+            }
+            inFlightDriveProbes.removeAll()
+            if let kept { inFlightDriveProbes[preserveKey] = kept }
+        } else {
+            dropped = inFlightDriveProbes.values.flatMap { $0 }
+            inFlightDriveProbes.removeAll()
+        }
         stateLock.unlock()
 
         // Cancel all readers with NSURLErrorCancelled so pending AVAssetResourceLoadingRequests finish cleanly!
-        CloudMediaChunkBuffer.shared.cancelAllReadersAndPrefetches()
+        CloudMediaChunkBuffer.shared.cancelAllReadersAndPrefetches(preservingStreamKey: preserveKey)
 
         if !dropped.isEmpty {
             let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)

@@ -484,6 +484,7 @@ struct SourceImportSheet: View {
         case keiyoushiBrowser(MihonRepoIndex)
         case vbookBrowser(VBookRepoIndex)
         case hentaiParkBrowser(HentaiParkRepoIndex)
+        case vaxBrowser(VaxRepoIndex)
         case installPicker(SourceManifest)
 
         var id: String {
@@ -497,6 +498,7 @@ struct SourceImportSheet: View {
             case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
             case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
             case .hentaiParkBrowser(let repo): return "hentaipark:\(repo.repoURL)"
+            case .vaxBrowser(let repo): return "vax:\(repo.id)"
             case .installPicker(let m): return "installPicker:\(m.id.rawValue)"
             }
         }
@@ -774,6 +776,16 @@ struct SourceImportSheet: View {
                     HentaiParkRepoBrowserSheet(
                         repo: repo,
                         targetMergeSourceID: app.defaultHentaiParkMergeTargetID()
+                    ) { shouldCloseAll in
+                        if shouldCloseAll {
+                            activePicker = nil
+                            dismiss()
+                        }
+                    }
+                case .vaxBrowser(let repo):
+                    VaxRepoBrowserSheet(
+                        repo: repo,
+                        targetMergeSourceID: app.defaultVaxMergeTargetID(for: repo.category)
                     ) { shouldCloseAll in
                         if shouldCloseAll {
                             activePicker = nil
@@ -2342,37 +2354,6 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 1b) Hentai-Park Official Sources Browser (85+ Media Sources · Isolated Bundle · Explicit 18+ Opt-in)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles.rectangle.stack.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color(hex: "#EC4899"))
-                        Text("Kho nguồn Hentai-Park (85+ nguồn)")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    Text("Tích hợp trọn bộ nguồn Comic, Video, ASMR/Voice và Tiểu thuyết từ Hentai-Park (API v2). Luôn tách riêng vào gói riêng tư với tùy chọn 18+ & khóa FaceID.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Button {
-                        HapticTap.light()
-                        busy = true
-                        Task {
-                            let repo = await HentaiParkRepoParser.fetchIndex()
-                            busy = false
-                            activePicker = .hentaiParkBrowser(repo)
-                        }
-                    } label: {
-                        Label(busy ? "Đang tải kho Hentai-Park…" : "Mở kho Hentai-Park (Comic · Video · Novel · ASMR)", systemImage: "sparkles")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                    .disabled(busy)
-                }
-                .padding(14)
-                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-
                 // 2) Keiyoushi / Mihon / Komikku / Anikku / Aidoku Repo Browser (Persistent Saved Repos + 1-Tap Keiyoushi)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
@@ -3067,12 +3048,30 @@ struct SourceImportSheet: View {
         inlineError = nil
         let raw = vbookRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
+        if HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
+            vbookLoading = true
+            defer { vbookLoading = false }
+            let repo = await HentaiParkRepoParser.fetchIndex(from: raw)
+            activePicker = .hentaiParkBrowser(repo)
+            return
+        }
+        if VaxRepoParser.isVaxRepoURL(raw) {
+            vbookLoading = true
+            defer { vbookLoading = false }
+            do {
+                let repo = try await VaxRepoParser.fetchRepoIndex(from: raw)
+                activePicker = .vaxBrowser(repo)
+            } catch {
+                inlineError = "Không tải được kho Vax: \(error.localizedDescription)"
+            }
+            return
+        }
         if MihonRepoParser.isMihonRepoURL(raw) {
             await openMihonRepo(overrideURL: raw)
             return
         }
         guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
-            inlineError = "URL kho vBook không hợp lệ."
+            inlineError = "URL kho tiện ích không hợp lệ."
             return
         }
         vbookLoading = true
@@ -3092,11 +3091,13 @@ struct SourceImportSheet: View {
             let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
             guard (200..<300).contains(code) else {
-                inlineError = "Không tải được kho vBook (HTTP \(code))."
+                inlineError = "Không tải được kho tiện ích (HTTP \(code))."
                 return
             }
-            // Check VBookRepoParser FIRST so vBook's `data` array never collides with legacy Mihon arrays
-            if let repo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+            // Check VaxRepoParser & VBookRepoParser FIRST before legacy Mihon arrays
+            if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                activePicker = .vaxBrowser(vaxRepo)
+            } else if let repo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                 activePicker = .vbookBrowser(repo)
             } else if let mihonRepo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !mihonRepo.extensions.isEmpty {
                 app.saveMihonRepo(name: mihonRepo.name, repoURL: url.absoluteString, shortName: mihonRepo.shortName)
@@ -3397,6 +3398,18 @@ struct SourceImportSheet: View {
             activePicker = .hentaiParkBrowser(repo)
             return
         }
+        // 0b3) Vax Novel / Movie plugin repository (`sources/vax/novel.json`, `sources/vax/movie.json`, `meine-vax://novel|movie`)
+        if VaxRepoParser.isVaxRepoURL(raw) {
+            busy = true
+            defer { busy = false }
+            do {
+                let repo = try await VaxRepoParser.fetchRepoIndex(from: raw)
+                activePicker = .vaxBrowser(repo)
+            } catch {
+                inlineError = "Không đọc được kho Vax: \(error.localizedDescription)"
+            }
+            return
+        }
         // 0c) Mihon / Aidoku extension repository
         if MihonRepoParser.isMihonRepoURL(raw) {
             busy = true
@@ -3532,6 +3545,7 @@ struct SourceImportSheet: View {
             let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
 
             enum SniffedPayload: Sendable {
+                case vaxRepo(VaxRepoIndex)
                 case vbookRepo(VBookRepoIndex)
                 case mihonRepo(MihonRepoIndex)
                 case manifest(SourceManifest)
@@ -3540,6 +3554,10 @@ struct SourceImportSheet: View {
             }
 
             let sniffed: SniffedPayload = await Task.detached(priority: .userInitiated) {
+                // 0) Vax Novel/Movie repo index JSON (`meine.vax.repo.v1`)
+                if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                    return .vaxRepo(vaxRepo)
+                }
                 // 1) vBook repo index JSON (`plugin.json` / `video_plugin.json` / `audio.json`)
                 if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                     return .vbookRepo(vRepo)
@@ -3586,6 +3604,9 @@ struct SourceImportSheet: View {
             }.value
 
             switch sniffed {
+            case .vaxRepo(let vaxRepo):
+                activePicker = .vaxBrowser(vaxRepo)
+                return
             case .vbookRepo(let vRepo):
                 activePicker = .vbookBrowser(vRepo)
                 return
@@ -5275,6 +5296,306 @@ struct HentaiParkRepoBrowserSheet: View {
                 }
             }
             .navigationTitle("Kho nguồn Hentai-Park")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Đóng") {
+                        dismiss()
+                        onFinished(false)
+                    }
+                }
+            }
+        }
+        .meineSheetPresentation()
+    }
+}
+
+struct VaxRepoBrowserSheet: View {
+    let repo: VaxRepoIndex
+    var targetMergeSourceID: SourceID? = nil
+    var onFinished: (Bool) -> Void
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    enum SubFilter: String, CaseIterable, Identifiable {
+        case all = "Tất cả"
+        case novel = "Tiểu thuyết"
+        case movie = "Phim"
+        case anime = "Anime"
+        case shortFilm = "Phim ngắn"
+        case videoTV = "Video / TV"
+
+        var id: String { rawValue }
+
+        func matches(_ entry: VaxPluginEntry, category: VaxRepoCategory) -> Bool {
+            let t = entry.type.uppercased()
+            switch self {
+            case .all: return true
+            case .novel: return category == .novel || t == "NOVEL"
+            case .movie: return t == "MOVIE" || (category == .movie && t != "ANIME" && t != "SHORTFILM" && t != "SHORT" && t != "IPTV" && t != "VIDEO")
+            case .anime: return t == "ANIME"
+            case .shortFilm: return t == "SHORTFILM" || t == "SHORT"
+            case .videoTV: return t == "IPTV" || t == "VIDEO"
+            }
+        }
+    }
+
+    @State private var searchText = ""
+    @State private var selectedFilter: SubFilter = .all
+    @State private var showNSFW = false
+    @State private var selectedKeys: Set<String> = []
+    @State private var installedKeys: Set<String> = []
+
+    private var hasAnyNSFW: Bool {
+        repo.plugins.contains(where: \.effectiveNSFW)
+    }
+
+    private var availableFilters: [SubFilter] {
+        switch repo.category {
+        case .novel: return [.all, .novel]
+        case .movie: return [.all, .movie, .anime, .shortFilm, .videoTV]
+        }
+    }
+
+    private var filteredEntries: [VaxPluginEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return repo.plugins.filter { entry in
+            if !showNSFW && entry.effectiveNSFW { return false }
+            if !selectedFilter.matches(entry, category: repo.category) { return false }
+            if !q.isEmpty {
+                let hay = "\(entry.name) \(entry.key) \(entry.categoryLabel) \(entry.description ?? "")".lowercased()
+                if !hay.contains(q) { return false }
+            }
+            return true
+        }
+        .sorted { lhs, rhs in
+            if lhs.effectiveNSFW != rhs.effectiveNSFW { return !lhs.effectiveNSFW }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func badgeColor(for entry: VaxPluginEntry) -> Color {
+        switch entry.resolvedMediaKind(category: repo.category) {
+        case .novel: return Color(hex: "#D97706")
+        case .shortFilm: return Color(hex: "#7C3AED")
+        default: return Color(hex: "#2563EB")
+        }
+    }
+
+    private func install(entries: [VaxPluginEntry], closeAfter: Bool) {
+        guard !entries.isEmpty else { return }
+        let upstreams = entries.map { $0.makeUpstreamDescriptor(rawBase: repo.rawBaseURL, category: repo.category) }
+        let includesNSFW = entries.contains(where: \.effectiveNSFW)
+        let bundleID = targetMergeSourceID
+            ?? app.defaultVaxMergeTargetID(for: repo.category)
+            ?? (repo.category == .novel ? AppModel.defaultVaxNovelBundleID : AppModel.defaultVaxMovieBundleID)
+
+        if app.source(byID: bundleID) != nil {
+            app.appendUpstreams(
+                upstreams,
+                to: bundleID,
+                selectAdded: true,
+                showNSFWOverride: includesNSFW ? true : nil
+            )
+        } else {
+            let manifest = SourceManifest(
+                id: bundleID,
+                name: repo.category.displayTitle,
+                version: "1.0",
+                design: SourceDesignTheme(
+                    eyebrow: repo.category.eyebrow,
+                    tagline: "\(entries.count) plugin từ \(repo.category.displayTitle)",
+                    iconSymbol: repo.category.symbol,
+                    accentHex: repo.category.accentHex,
+                    fontStyle: "cleanSans",
+                    cardStyle: "glass",
+                    defaultLayout: "grid2"
+                ),
+                upstreams: upstreams,
+                catalog: []
+            )
+            app.importManifest(manifest, showNSFWOverride: includesNSFW ? true : nil)
+        }
+
+        for e in entries {
+            installedKeys.insert(e.key)
+            selectedKeys.remove(e.key)
+        }
+        HapticTap.medium()
+        app.showHUD("Đã thêm \(entries.count) nguồn vào \(repo.category.displayTitle)")
+        if closeAfter {
+            dismiss()
+            onFinished(true)
+        }
+    }
+
+    var body: some View {
+        let rows = filteredEntries
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            repo.category == .novel
+                                ? "Tìm nguồn truyện chữ (VD: TruyệnFull, MêTruyệnChữ…)"
+                                : "Tìm nguồn phim (VD: KKPhim, Rổ Phim, AnimeVietsub…)",
+                            text: $searchText
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if availableFilters.count > 2 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(availableFilters) { cat in
+                                    let active = selectedFilter == cat
+                                    Button {
+                                        HapticTap.selection()
+                                        selectedFilter = cat
+                                    } label: {
+                                        Text(cat.rawValue)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : .primary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                Capsule().fill(active ? app.theme.filledAccentColor : app.theme.chipUnselectedFill)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if hasAnyNSFW {
+                        Toggle(isOn: $showNSFW) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Hiển thị nguồn 18+ (NSFW)")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Mặc định ẩn nguồn 18+; chỉ hiện khi bạn chủ động bật.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(Color(hex: repo.category.accentHex))
+                    }
+
+                    if !rows.isEmpty {
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                let visibleKeys = Set(rows.map(\.key))
+                                if selectedKeys.isSuperset(of: visibleKeys) {
+                                    selectedKeys.subtract(visibleKeys)
+                                } else {
+                                    selectedKeys.formUnion(visibleKeys)
+                                }
+                            } label: {
+                                Text(selectedKeys.isSuperset(of: Set(rows.map(\.key))) ? "Bỏ chọn" : "Chọn tất cả (\(rows.count))")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+
+                            Spacer()
+
+                            let picked = rows.filter { selectedKeys.contains($0.key) }
+                            if !picked.isEmpty {
+                                Button {
+                                    install(entries: picked, closeAfter: true)
+                                } label: {
+                                    Text("Cài đã chọn (\(picked.count))")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                            }
+                        }
+                    }
+                } header: {
+                    Text("\(repo.name) · \(repo.plugins.count) plugin \(repo.category == .novel ? "tiểu thuyết" : "phim")")
+                }
+
+                Section("Danh sách plugin (\(rows.count))") {
+                    if rows.isEmpty {
+                        Text("Không có plugin khớp bộ lọc.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(rows) { entry in
+                            let selected = selectedKeys.contains(entry.key)
+                            let added = installedKeys.contains(entry.key)
+                            let tint = badgeColor(for: entry)
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.selection()
+                                    if selected { selectedKeys.remove(entry.key) } else { selectedKeys.insert(entry.key) }
+                                } label: {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selected ? app.theme.filledAccentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(entry.badgeText)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(tint)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(tint.opacity(0.14), in: Capsule())
+                                        if entry.effectiveNSFW {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    if let desc = entry.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                Button {
+                                    install(entries: [entry], closeAfter: false)
+                                } label: {
+                                    Text(added ? "Đã thêm" : "Thêm")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(added ? .secondary : app.theme.filledAccentInkColor)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(added ? app.theme.chipUnselectedFill : app.theme.filledAccentColor)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(repo.category.displayTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

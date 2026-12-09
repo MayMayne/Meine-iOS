@@ -6939,12 +6939,17 @@ struct AudioPlayerView: View {
                 }
                 playableItem.streamURL = resolved.streamURL
             }
+            var rawDeferredOrigin: URL? = nil
             if !Task.isCancelled,
                let raw = playableItem.streamURL,
                var url = MediaLocator.url(for: raw),
                !url.isFileURL {
+                // Stop previous playback immediately before probing/priming so active cloud stream gets 100% bandwidth
+                // and prior stop() can never cancel the freshly primed stream!
+                engine.stop()
                 PlaybackBandwidthGate.setActive(true)
                 if CloudDriveResolver.isDeferredCloudURL(url) {
+                    rawDeferredOrigin = url
                     let deferredRes = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sid.rawValue)
                     guard !Task.isCancelled, current.id == trackID else { return }
                     if let err = deferredRes.errorMessage {
@@ -6988,7 +6993,8 @@ struct AudioPlayerView: View {
                 bass: bassBoost,
                 replayGain: replayGainEnabled,
                 sourceIDKey: sid.rawValue,
-                alreadyResolved: true
+                alreadyResolved: true,
+                deferredOriginURL: rawDeferredOrigin
             ) { msg in
                 app.showHUD(msg)
             }
@@ -7017,15 +7023,24 @@ struct AudioPlayerView: View {
         let alreadyLocal = engine.isUsingLocalDSPEngine
         let automixOn = app.audioAutomixEnabled
         let nextTrack: CatalogItem? = nextIndex(forward: true).flatMap { queue.indices.contains($0) ? queue[$0] : nil }
+        let isGoogleDriveTrack = currentTrack.streamURL.flatMap(MediaLocator.url).map {
+            !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
+        } ?? false
         let isCloudTrack = currentTrack.streamURL.flatMap(MediaLocator.url).map {
             !$0.isFileURL && (CloudDriveResolver.isDeferredCloudURL($0) || DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isCloudHost($0))
+        } ?? false
+        let nextIsGoogleDrive = nextTrack?.streamURL.flatMap(MediaLocator.url).map {
+            !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
         } ?? false
 
         prefetchTask = Task(priority: .utility) {
             // Delay 4s so the active track starts & stabilizes with 100% of network bandwidth (0 T=0ms storm!)
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled, current.id == trackID else { return }
-            let needsLocalFile = engine.requiresLocalEngineFallback || automixOn
+            // Never launch a full background download just for Automix while streaming Google Drive actively!
+            let needsLocalFile = isGoogleDriveTrack
+                ? engine.requiresLocalEngineFallback
+                : (engine.requiresLocalEngineFallback || automixOn)
             if !alreadyLocal && (needsLocalFile || !isCloudTrack) {
                 let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack, sourceIDKey: sourceIDKey)
                 guard !Task.isCancelled else { return }
@@ -7040,7 +7055,7 @@ struct AudioPlayerView: View {
                     engine.preparingLocalDSP = false
                 }
             }
-            if !Task.isCancelled, let nextTrack, nextTrack.id != currentTrack.id {
+            if !Task.isCancelled, let nextTrack, nextTrack.id != currentTrack.id, !(isGoogleDriveTrack && nextIsGoogleDrive) {
                 await AudioStreamCache.shared.prefetchNext(item: nextTrack, sourceIDKey: sourceIDKey)
             }
         }
@@ -7927,6 +7942,8 @@ final class AudioPlaybackEngine {
 
     @ObservationIgnored private var remainingMirrors: [URL] = []
     @ObservationIgnored private var originalStreamURL: URL?
+    @ObservationIgnored private var deferredSourceURL: URL?
+    @ObservationIgnored private var deferredRetryGeneration: UInt64?
     @ObservationIgnored private var currentLocalEngineURL: URL?
     @ObservationIgnored private var streamGeneration: UInt64 = 0
     @ObservationIgnored private var engineGeneration: UInt64 = 0
@@ -8476,9 +8493,13 @@ final class AudioPlaybackEngine {
         replayGain: Bool,
         sourceIDKey: String? = nil,
         alreadyResolved: Bool = false,
+        deferredOriginURL: URL? = nil,
         hud: (String) -> Void
     ) {
-        stop()
+        let preserveKey: String? = alreadyResolved
+            ? item.streamURL.flatMap(MediaLocator.url).map { CloudMediaChunkBuffer.canonicalKey(for: $0) }
+            : nil
+        stop(preservingStreamKey: preserveKey)
         self.loadedItemID = item.id
         self.hasActiveSession = true
         self.duck = 1.0
@@ -8508,6 +8529,7 @@ final class AudioPlaybackEngine {
 
         let url = item.streamURL.flatMap(MediaLocator.url)
         self.originalStreamURL = url
+        self.deferredSourceURL = deferredOriginURL ?? url.flatMap { CloudDriveResolver.isDeferredCloudURL($0) ? $0 : nil }
         log("PLAY", "Start '\(item.title)' seek=\(String(format: "%.1f", seek))s scheme=\(url?.scheme ?? "none")")
 
         if let url,
@@ -8971,22 +8993,24 @@ final class AudioPlaybackEngine {
         deferredResolveTask?.cancel()
         deferredResolveTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrig) {
+                CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+            }
             if let fid = DrivePublicResolver.extractFileID(from: rawOrig) {
                 await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrig.absoluteString)
                 await DrivePublicResolver.invalidateCachedDirectURL(for: "gdrive:\(fid)")
                 guard !Task.isCancelled, self.streamGeneration == generation else { return }
             }
 
-            // Try remaining mirrors BEFORE aborting on terminal status — skip duplicates sharing the same failed canonicalKey
-            // (except allowing OAuth 401 -> public Google Drive mirror fallback!).
+            // Try remaining mirrors BEFORE aborting on terminal status — skip exact same host + canonicalKey duplicates
+            // while allowing host fallback (e.g. OAuth -> public Drive or uc <-> usercontent).
             var chosenMirror: URL?
             while !self.remainingMirrors.isEmpty {
                 let candidate = self.remainingMirrors.removeFirst()
                 let candKey = CloudMediaChunkBuffer.canonicalKey(for: candidate)
-                if candKey == failedKey {
-                    let candHost = (candidate.host ?? "").lowercased()
-                    let isOAuthToPublic = (capturedStatus == 401 && failedIsOAuth && !candHost.contains("googleapis.com"))
-                    if !isOAuthToPublic { continue }
+                let candHost = (candidate.host ?? "").lowercased()
+                if candKey == failedKey && candHost == failedHost {
+                    continue
                 }
                 chosenMirror = candidate
                 break
@@ -9017,6 +9041,41 @@ final class AudioPlaybackEngine {
                 }
                 self.startFastStreaming(url: resolvedMirror, badge: badgeHint, seek: seekSec)
                 return
+            }
+
+            if (capturedStatus == 401 || capturedStatus == 403),
+               self.deferredRetryGeneration != generation,
+               let deferredURL = self.deferredSourceURL ?? (CloudDriveResolver.isDeferredCloudURL(targetURL) ? targetURL : nil) {
+                self.deferredRetryGeneration = generation
+                self.log("FAILOVER", "Refreshing expired deferred cloud URL (\(deferredURL.host ?? "cloud"))")
+                await CloudDriveResolver.invalidateDeferredURL(deferredURL)
+                let refreshed = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(deferredURL, sourceIDKey: srcKey)
+                guard !Task.isCancelled, self.streamGeneration == generation else { return }
+                if refreshed.errorMessage == nil {
+                    self.startFastStreaming(url: refreshed.url, badge: badgeHint, seek: seekSec)
+                    return
+                }
+            }
+
+            if (capturedStatus == 401 || capturedStatus == 403 || capturedStatus == 429),
+               !failedIsOAuth,
+               self.deferredRetryGeneration != generation,
+               (DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrig)) {
+                self.deferredRetryGeneration = generation
+                self.log("FAILOVER", "Retrying public Google Drive via alternate endpoint")
+                let retried = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: rawOrig,
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint,
+                    playIntent: true,
+                    profile: .audio,
+                    alternateFromURL: rawOrig
+                )
+                guard !Task.isCancelled, self.streamGeneration == generation else { return }
+                if retried.errorMessage == nil {
+                    self.startFastStreaming(url: retried.url, badge: badgeHint, seek: seekSec)
+                    return
+                }
             }
 
             if let status = capturedStatus, [401, 403, 404, 429].contains(status) {
@@ -9267,7 +9326,7 @@ final class AudioPlaybackEngine {
         applyVolume(force: true)
     }
 
-    func stop() {
+    func stop(preservingStreamKey: String? = nil) {
         streamGeneration &+= 1
         engineGeneration &+= 1
         seekRequestID &+= 1
@@ -9278,11 +9337,13 @@ final class AudioPlaybackEngine {
         localEngineStartTask = nil
         deferredResolveTask?.cancel()
         deferredResolveTask = nil
-        if let orig = originalStreamURL, !orig.isFileURL {
+        if let orig = originalStreamURL, !orig.isFileURL,
+           preservingStreamKey != CloudMediaChunkBuffer.canonicalKey(for: orig) {
             CloudMediaChunkBuffer.shared.cancelStream(for: orig)
             LocalMediaHeaderProxy.shared.cancelRelays(for: orig)
         }
-        if let active = activeStreamURL, !active.isFileURL, active != originalStreamURL {
+        if let active = activeStreamURL, !active.isFileURL, active != originalStreamURL,
+           preservingStreamKey != CloudMediaChunkBuffer.canonicalKey(for: active) {
             CloudMediaChunkBuffer.shared.cancelStream(for: active)
             LocalMediaHeaderProxy.shared.cancelRelays(for: active)
         }
@@ -9314,6 +9375,8 @@ final class AudioPlaybackEngine {
         lastDeckBGainB = 0.0
         lastDeckBOffset = 0
         originalStreamURL = nil
+        deferredSourceURL = nil
+        deferredRetryGeneration = nil
         loadedItemID = nil
         hasActiveSession = false
         isAutomixing = false

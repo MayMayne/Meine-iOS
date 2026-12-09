@@ -504,7 +504,7 @@ struct CinemaPlayerView: View {
                     if playbackErrorMessage != nil {
                         Button {
                             HapticTap.selection()
-                            boot(for: activeItem)
+                            boot(for: activeItem, forceReload: true)
                         } label: {
                             Label("Thử lại", systemImage: "arrow.clockwise")
                                 .font(.caption.weight(.semibold))
@@ -4139,8 +4139,13 @@ struct CinemaPlayerView: View {
         cachedLiveChannelPoolItemID = target.id
         cachedLiveChannelPool = computeLiveChannelPool(for: target, targetIsLive: targetIsLive)
         cachedResolvedPlayURLItemID = target.id
-        cachedResolvedPlayURL = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id)
-            ?? MediaLocator.url(for: target.streamURL ?? "")
+        if forceReload {
+            cachedResolvedPlayURL = nil
+            cachedResolvedContentType = nil
+        } else {
+            cachedResolvedPlayURL = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id)
+                ?? MediaLocator.url(for: target.streamURL ?? "")
+        }
 
         if resumedExisting && resumeAt == nil {
             bindLiveSTTContext()
@@ -4233,6 +4238,25 @@ struct CinemaPlayerView: View {
             }
             await AudioSessionCoordinator.shared.request(.videoExclusive)
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+
+            if forceReload,
+               let rawStr = target.streamURL,
+               let rawURL = MediaLocator.url(for: rawStr),
+               !rawURL.isFileURL {
+                if CloudDriveResolver.isDeferredCloudURL(rawURL) {
+                    await CloudDriveResolver.invalidateDeferredURL(rawURL)
+                }
+                if DrivePublicResolver.isGoogleDriveDownloadURL(rawURL) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawURL) {
+                    CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
+                    await DrivePublicResolver.invalidateCachedDirectURL(for: rawURL.absoluteString)
+                    if let fid = DrivePublicResolver.extractFileID(from: rawURL) {
+                        await DrivePublicResolver.invalidateCachedDirectURL(for: "gdrive:\(fid)")
+                    }
+                    LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawURL)
+                    CloudMediaChunkBuffer.shared.invalidate(for: rawURL)
+                }
+                guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+            }
 
             var playable: URL
             var isTorrStream = false
@@ -4430,6 +4454,27 @@ struct CinemaPlayerView: View {
                     CloudHTTPAuthRegistry.shared.register(
                         urlPrefix: resolvedHP.streamURL,
                         headers: resolvedHP.headers,
+                        sourceID: sourceID.rawValue
+                    )
+                }
+                playable = url
+                cachedResolvedPlayURLItemID = target.id
+                cachedResolvedPlayURL = url
+            } else if let detail = target.detailURL, detail.hasPrefix("vax://video|"),
+                      let resolvedVax = await VaxUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
+                      let url = MediaLocator.url(for: resolvedVax.streamURL) {
+                if !resolvedVax.headers.isEmpty {
+                    if let hostName = url.host {
+                        CloudHTTPAuthRegistry.shared.register(
+                            host: hostName,
+                            headers: resolvedVax.headers,
+                            allowHTTP: url.scheme?.lowercased() == "http",
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: resolvedVax.streamURL,
+                        headers: resolvedVax.headers,
                         sourceID: sourceID.rawValue
                     )
                 }
@@ -5108,7 +5153,8 @@ struct CinemaPlayerView: View {
                     if liveFailoverAttempts == 1 && isCloudDriveURL {
                         let resumeSec = clock.seconds
                         let stayOnVLC = host.usingVLC
-                        if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) {
+                        if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isGoogleHTTPSHost(rawOrigURL) {
+                            CloudMediaChunkBuffer.shared.resetPublicDriveCookies()
                             await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrigURL.absoluteString)
                             if let fid = DrivePublicResolver.extractFileID(from: rawOrigURL) {
                                 await DrivePublicResolver.invalidateCachedDirectURL(for: "gdrive:\(fid)")
@@ -5121,6 +5167,7 @@ struct CinemaPlayerView: View {
                         var freshURL = rawOrigURL
                         var freshCType = cachedResolvedContentType
                         if CloudDriveResolver.isDeferredCloudURL(freshURL) {
+                            await CloudDriveResolver.invalidateDeferredURL(freshURL)
                             let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(freshURL, sourceIDKey: sourceID.rawValue)
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = d.errorMessage {
@@ -5137,7 +5184,8 @@ struct CinemaPlayerView: View {
                                 filenameHint: activeItem.title,
                                 badgeHint: activeItem.badge,
                                 playIntent: true,
-                                profile: .video
+                                profile: .video,
+                                alternateFromURL: rawOrigURL
                             )
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = dRes.errorMessage {

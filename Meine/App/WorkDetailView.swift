@@ -310,13 +310,14 @@ struct WorkDetailView: View {
         }()
 
         let isWorkLevelMangaPlaceholder: Bool = {
-            guard work.kind == .manga, work.episodes.count <= 1, let d = resumeTarget.item.detailURL else { return false }
+            guard work.kind == .manga || work.kind == .novel, work.episodes.count <= 1, let d = resumeTarget.item.detailURL else { return false }
             return d.hasPrefix("mangadex://manga/")
                 || d.hasPrefix("cuutruyen://manga/")
                 || d.hasPrefix("otruyen://manga/")
                 || d.hasPrefix("comick://manga|")
                 || d.hasPrefix("wpmanga://manga|")
                 || d.hasPrefix("hentaipark://detail|")
+                || d.hasPrefix("vax://detail|")
         }()
         let waitingForMangaChapters = loadingDetail && isWorkLevelMangaPlaceholder
 
@@ -962,6 +963,10 @@ struct WorkDetailView: View {
                 await LocalMediaHeaderProxy.shared.prewarmListener()
             }
             guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+            // Never fire speculative multi-MB Range + `moov`/`Cues` fetches against Google Drive before user taps Play!
+            if DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isGoogleHTTPSHost(url) {
+                return
+            }
             var candidate = url
             if CloudDriveResolver.isDeferredCloudURL(candidate) {
                 let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
@@ -969,7 +974,9 @@ struct WorkDetailView: View {
                 candidate = deferred.url
             }
             guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
+            if !DrivePublicResolver.isGoogleDriveDownloadURL(candidate),
+               !CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate),
+               CloudMediaTypeSniffer.isCloudHost(candidate) {
                 await CloudMediaChunkBuffer.shared.prewarmHead(
                     url: candidate,
                     targetBytes: 524_288,

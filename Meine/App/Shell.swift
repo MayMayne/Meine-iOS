@@ -3545,7 +3545,7 @@ enum Route: Hashable {
     }
 
     private static func shouldMusicOpenDetail(_ item: CatalogItem) -> Bool {
-        if let d = item.detailURL, (d.hasPrefix("hentaipark://detail|") || d.hasPrefix("vbook://detail|")) {
+        if let d = item.detailURL, (d.hasPrefix("hentaipark://detail|") || d.hasPrefix("vbook://detail|") || d.hasPrefix("vax://detail|")) {
             return true
         }
         return (item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)

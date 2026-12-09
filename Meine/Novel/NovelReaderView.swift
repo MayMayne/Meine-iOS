@@ -1985,6 +1985,13 @@ struct NovelReaderView: View {
             }
             return nil
         }
+        if trimmed.hasPrefix("vax://novel|") {
+            if let body = await VaxUpstreamEngine.fetchNovelText(novelSchemeURL: trimmed),
+               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return body
+            }
+            return nil
+        }
         guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" else {
             return nil
@@ -2041,7 +2048,7 @@ struct NovelReaderView: View {
             let remoteEpisodes = seriesEpisodes.filter { ep in
                 let d = ep.detailURL ?? ""
                 let s = ep.streamURL ?? ""
-                return d.hasPrefix("vbook://chap|") || d.hasPrefix("hentaipark://novel|") || d.hasPrefix("http://") || d.hasPrefix("https://")
+                return d.hasPrefix("vbook://chap|") || d.hasPrefix("hentaipark://novel|") || d.hasPrefix("vax://novel|") || d.hasPrefix("http://") || d.hasPrefix("https://")
                     || s.hasPrefix("http://") || s.hasPrefix("https://")
             }
             if !remoteEpisodes.isEmpty {
@@ -2053,7 +2060,7 @@ struct NovelReaderView: View {
                 applyRestoredChapters(mapped, overrideStartChapterIndex: startIdx)
                 return
             }
-            if let detail = item.detailURL, (detail.hasPrefix("vbook://chap|") || detail.hasPrefix("hentaipark://novel|")) {
+            if let detail = item.detailURL, (detail.hasPrefix("vbook://chap|") || detail.hasPrefix("hentaipark://novel|") || detail.hasPrefix("vax://novel|")) {
                 let single = [TextChapter(id: item.id, title: item.title, body: "", archiveEntryPath: detail)]
                 applyRestoredChapters(single, overrideStartChapterIndex: 0)
                 return
@@ -2174,7 +2181,7 @@ struct NovelReaderView: View {
     private func inflateLazyChapterIfNeeded(index: Int) {
         guard chapters.indices.contains(index), bodies.indices.contains(index) else { return }
         if bodies[index].isEmpty, let entryPath = chapters[index].archiveEntryPath {
-            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || entryPath.hasPrefix("vax://novel|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
                 let targetChapID = chapters[index].id
                 loadingRemoteNovel = true
                 remoteChapterError = nil
@@ -2235,7 +2242,7 @@ struct NovelReaderView: View {
 
         if bodies.indices.contains(nextIdx), bodies[nextIdx].isEmpty,
            let entryPath = chapters[nextIdx].archiveEntryPath {
-            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || entryPath.hasPrefix("vax://novel|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
                 if let body = await fetchDynamicChapterText(ref: entryPath),
                    chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
                     chapters[nextIdx].body = body

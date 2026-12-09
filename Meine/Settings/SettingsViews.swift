@@ -702,7 +702,7 @@ private struct EditableUpstreamDraft: Identifiable {
             setOrRemove(&dict, key: "sourceURL", value: sourceURL)
             setOrRemove(&dict, key: "pluginType", value: pluginType)
 
-        case .hentaiPark:
+        case .hentaiPark, .vaxJS:
             if !pURL.isEmpty { dict["scriptURL"] = .string(pURL) }
             setOrRemove(&dict, key: "homepage", value: sourceURL)
 
@@ -1491,7 +1491,7 @@ struct SourceDetailManagementView: View {
                 }
                 .font(.caption)
 
-            case .hentaiPark:
+            case .hentaiPark, .vaxJS:
                 monoField("URL script plugin (.js)", text: binding.primaryURL)
                 monoField("Trang web gốc (homepage)", text: binding.sourceURL)
 

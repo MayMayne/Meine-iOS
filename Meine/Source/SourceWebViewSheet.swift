@@ -622,13 +622,27 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
               file = parts.length ? parts[parts.length - 1] : '';
             } catch(e) {}
             if (path.endsWith('.gif') || path.endsWith('.svg') || path.endsWith('.ico')) return true;
-            if (/(^|\\/)(ads?|adverts?|banners?|avatars?|logos?|icons?|sponsors?|badges?)\\//.test(path)) return true;
-            if (/^(logo|avatar|icon|banner|ad|ads|blank|loading|spinner|placeholder|donate|discord)[._-]/.test(file)) return true;
+            if (/(^|\\/)(ads?|adverts?|banners?|avatars?|logos?|icons?|sponsors?|badges?|comments?|stickers?|emojis?|memes?|thumbs?)\\//.test(path)) return true;
+            if (/^(logo|avatar|icon|banner|ad|ads|blank|loading|spinner|placeholder|donate|discord|sticker|emoji|meme)[._-]/.test(file)) return true;
             return low.includes('upbia') || low.includes('donate') || low.includes('discord')
               || low.includes('blank.gif') || low.includes('googlesyndication') || low.includes('doubleclick')
-              || low.includes('gravatar.com');
+              || low.includes('gravatar.com') || low.includes('fbcdn.net') || low.includes('tenor.com')
+              || low.includes('giphy.com') || low.includes('googleusercontent.com/a/')
+              || low.includes('/uploads/user');
+          };
+          const isExcludedNode = (el) => {
+            if (!el || !el.closest) return false;
+            if (el.closest('header, footer, nav, aside, [id*="comment" i], [class*="comment" i], [id*="disqus"], [class*="disqus"], [class*="related" i], [class*="recommend" i], [class*="sidebar" i], [class*="avatar" i], [class*="ads" i], [class*="banner" i], [class*="popup" i], [class*="modal" i], [class*="widget" i]')) {
+              return true;
+            }
+            try {
+              const cs = window.getComputedStyle(el);
+              if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0)) return true;
+            } catch(e) {}
+            return false;
           };
           const imageSrc = (el) => {
+            if (isExcludedNode(el)) return null;
             let raw = el.currentSrc || el.src || el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || '';
             if (!raw && el.style && el.style.backgroundImage) {
               const m = el.style.backgroundImage.match(/url\\(["']?([^"')]+)["']?\\)/i);
@@ -638,14 +652,15 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             return isGarbage(raw) ? null : raw.trim();
           };
           const slotUrl = (el) => {
-            if (!el || !el.isConnected) return null;
+            if (!el || !el.isConnected || isExcludedNode(el)) return null;
             const bindings = window.__meineCanvasUrls;
             if (bindings && bindings.has(el)) {
               const bound = bindings.get(el);
               if (!isGarbage(bound)) return bound;
             }
             if (typeof el.naturalWidth === 'number') {
-              if (el.naturalWidth === 0 && el.width > 0 && el.width < 120) return null;
+              if (el.naturalWidth > 0 && (el.naturalWidth < 220 || (el.naturalHeight > 0 && el.naturalHeight < 220))) return null;
+              if (el.naturalWidth === 0 && el.width > 0 && el.width < 160) return null;
               const direct = imageSrc(el);
               if (direct) return direct;
             }
@@ -656,21 +671,26 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             }
             if (!el.querySelector) return null;
             const inner = el.querySelector('img, canvas');
-            if (!inner) return null;
+            if (!inner || isExcludedNode(inner)) return null;
             if (bindings && bindings.has(inner)) {
               const b = bindings.get(inner);
               if (!isGarbage(b)) return b;
             }
-            return typeof inner.naturalWidth === 'number' ? imageSrc(inner) : null;
+            if (typeof inner.naturalWidth === 'number') {
+              if (inner.naturalWidth > 0 && (inner.naturalWidth < 220 || (inner.naturalHeight > 0 && inner.naturalHeight < 220))) return null;
+              return imageSrc(inner);
+            }
+            return null;
           };
           const findContainer = () => {
-            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, .chapter-images, .list-image-detail');
-            if (known && known.querySelectorAll('img, canvas, .lazy[data-src]').length >= 2) return known;
+            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, #chapter_content, .read-content, .view-content, .manga-reading-content, .chapter-images, .list-image-detail, .chapter-c, .box_view, .view_chap, .content_chap, .reader-content, .story-see-content, .viewer-cnt, .comic_wraCon');
+            if (known && !isExcludedNode(known) && known.querySelectorAll('img, canvas, .lazy[data-src]').length >= 2) return known;
             let best = null;
             let bestCount = 3;
             document.querySelectorAll('img, canvas, .lazy[data-src]').forEach((el) => {
+              if (isExcludedNode(el)) return;
               const parent = el.parentElement;
-              if (!parent || parent === document.body || parent === document.documentElement) return;
+              if (!parent || parent === document.body || parent === document.documentElement || isExcludedNode(parent)) return;
               const count = parent.querySelectorAll('img, canvas, .lazy[data-src]').length;
               if (count > bestCount) { best = parent; bestCount = count; }
             });

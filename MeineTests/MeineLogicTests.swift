@@ -8395,5 +8395,166 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertFalse(directSongWork.shouldOpenDetailView, "Single direct-stream song must still launch AudioPlayerView directly")
     }
+
+    func testV523DriveCloudAuthQuotaMangaAndVaxPlugins() async throws {
+        // 1) OneDrive Badger auth header must NEVER leak onto download.aspx / tempauth= signed URLs
+        let odHost = "my.microsoftpersonalcontent.com"
+        let apiURL = URL(string: "https://\(odHost)/_api/v2.0")!
+        let rootURL = URL(string: "https://\(odHost)")!
+        CloudHTTPAuthRegistry.shared.register(urlPrefix: rootURL.absoluteString, headers: ["Authorization": "Badger testtoken123"])
+        CloudHTTPAuthRegistry.shared.register(urlPrefix: apiURL.absoluteString, headers: ["Authorization": "Badger testtoken123"])
+        defer {
+            CloudHTTPAuthRegistry.shared.unregister(urlPrefix: rootURL.absoluteString)
+            CloudHTTPAuthRegistry.shared.unregister(urlPrefix: apiURL.absoluteString)
+        }
+
+        let tempAuthDownloadURL = URL(string: "https://\(odHost)/personal/abc/_layouts/15/download.aspx?tempauth=eyJ0eXAiOiJKV1QifQ.sig")!
+        XCTAssertNil(CloudHTTPAuthRegistry.shared.headers(for: tempAuthDownloadURL)["Authorization"])
+
+        let driveItemAPIURL = URL(string: "https://\(odHost)/_api/v2.0/shares/u!abc/driveItem")!
+        XCTAssertEqual(CloudHTTPAuthRegistry.shared.headers(for: driveItemAPIURL)["Authorization"], "Badger testtoken123")
+
+        // 2) Drive 429 rate-limit must be distinct from explicit 24h file quota HTML + alternate uc <-> usercontent + OAuth exclusion
+        let rateLimitMsg = DrivePublicResolver.classifyError(
+            statusCode: 429,
+            html: "<html><body>Too Many Requests</body></html>",
+            finalHost: "drive.usercontent.google.com",
+            isOAuth: false
+        )
+        XCTAssertEqual(rateLimitMsg?.contains("HTTP 429"), true)
+        XCTAssertEqual(rateLimitMsg?.contains("24 giờ"), false)
+
+        let explicitQuotaMsg = DrivePublicResolver.classifyError(
+            statusCode: 200,
+            html: "Sorry, you can't view or download this file at this time. Too many users have viewed or downloaded this file recently.",
+            finalHost: "drive.google.com",
+            isOAuth: false
+        )
+        XCTAssertEqual(explicitQuotaMsg?.contains("24 giờ"), true)
+
+        let ucAlt = DrivePublicResolver.alternateDownloadURL(
+            for: URL(string: "https://drive.usercontent.google.com/download?id=TestFile123456&export=download&confirm=t")!,
+            fileID: "TestFile123456",
+            resourceKey: nil
+        )
+        XCTAssertEqual(ucAlt?.host, "drive.google.com")
+
+        let ugcAlt = DrivePublicResolver.alternateDownloadURL(
+            for: URL(string: "https://drive.google.com/uc?export=download&id=TestFile123456")!,
+            fileID: "TestFile123456",
+            resourceKey: nil
+        )
+        XCTAssertEqual(ugcAlt?.host, "drive.usercontent.google.com")
+
+        XCTAssertTrue(CloudMediaTypeSniffer.isPublicGoogleDriveStream(URL(string: "https://drive.usercontent.google.com/download?id=TestFile123456")!))
+        XCTAssertFalse(CloudMediaTypeSniffer.isPublicGoogleDriveStream(URL(string: "https://www.googleapis.com/drive/v3/files/TestFile123456?alt=media")!))
+
+        // 3) Manga chapter extractor must reject #comments memes, header logos, and hidden CSS decoy nodes
+        let dirtyHTML = """
+        <html>
+        <head><style>.decoy99{display:none!important}</style></head>
+        <body>
+          <header><img class="lazy" src="https://manga.example/logo.png"></header>
+          <div class="reading-content">
+            <img src="https://cdn.manga.example/ch1/001.jpg">
+            <img class="decoy99" src="https://cdn.manga.example/ch1/honeypot.jpg">
+            <img src="https://cdn.manga.example/ch1/002.jpg">
+            <img src="https://cdn.manga.example/ch1/003.jpg">
+          </div>
+          <div id="comments">
+            <img class="lazy" data-src="https://manga.example/meme-troll.jpg">
+          </div>
+        </body>
+        </html>
+        """
+        let cleanPages = MangaChapterPageResolver.extractHTMLChapterImages(
+            html: dirtyHTML,
+            pageURL: URL(string: "https://manga.example/truyen/test/chap-1")!
+        )
+        XCTAssertEqual(cleanPages, [
+            "https://cdn.manga.example/ch1/001.jpg",
+            "https://cdn.manga.example/ch1/002.jpg",
+            "https://cdn.manga.example/ch1/003.jpg"
+        ])
+
+        let fallbackHTML = """
+        <html><body>
+          <header><img class="lazy" src="https://manga.example/site-logo.png"></header>
+          <div>
+            <img src="https://cdn.manga.example/ch2/001.jpg">
+            <img src="https://cdn.manga.example/ch2/002.jpg">
+          </div>
+          <section class="comment-list"><img class="lazy" data-src="https://img.example/sticker-laugh.jpg"></section>
+        </body></html>
+        """
+        let fallbackPages = MangaChapterPageResolver.extractHTMLChapterImages(
+            html: fallbackHTML,
+            pageURL: URL(string: "https://manga.example/truyen/test/chap-2")!
+        )
+        XCTAssertEqual(fallbackPages, [
+            "https://cdn.manga.example/ch2/001.jpg",
+            "https://cdn.manga.example/ch2/002.jpg"
+        ])
+
+        // 4) Vax split Novel & Movie pasteable repo parser + JS runtime evaluation
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultNovelRepoURL))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultMovieRepoURL))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("meine-vax://novel"))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("meine-vax://movie"))
+        XCTAssertNotEqual(AppModel.defaultVaxNovelBundleID, AppModel.defaultVaxMovieBundleID)
+
+        let sampleMovieRepoJSON = """
+        {
+          "schema": "meine.vax.repo.v1",
+          "category": "movie",
+          "name": "Vax Phim",
+          "description": "Movie test repo",
+          "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/movie",
+          "plugins": [
+            {
+              "key": "kkphim",
+              "id": "kkphim",
+              "name": "KKPhim",
+              "version": "1.0.0",
+              "type": "MOVIE",
+              "file": "kkphim_plugin.js",
+              "baseUrl": "https://phimapi.com",
+              "isNSFW": false
+            },
+            {
+              "key": "4kav",
+              "id": "4kav",
+              "name": "4KAV",
+              "version": "1.0.0",
+              "type": "MOVIE",
+              "file": "4kav_plugin.js",
+              "baseUrl": "https://4kav.example",
+              "isNSFW": true
+            }
+          ]
+        }
+        """
+        let movieRepo = VaxRepoParser.parseRepoIndex(
+            data: Data(sampleMovieRepoJSON.utf8),
+            repoURL: VaxRepoParser.defaultMovieRepoURL
+        )
+        XCTAssertEqual(movieRepo?.category, .movie)
+        XCTAssertEqual(movieRepo?.plugins.count, 2)
+        XCTAssertEqual(movieRepo?.plugins.last?.effectiveNSFW, true)
+        let kkUpstream = movieRepo?.plugins.first?.makeUpstreamDescriptor(
+            rawBase: VaxRepoCategory.movie.defaultRawBaseURL,
+            category: .movie
+        )
+        XCTAssertEqual(kkUpstream?.kind, .vaxJS)
+
+        let sampleJS = """
+        function getManifest() {
+          return JSON.stringify({ key: "vaxtest", name: "Vax Test", version: "1.0.0", type: "MOVIE", baseUrl: "https://example.com" });
+        }
+        """
+        let manifestOut = await VaxJSRuntime.shared.invoke(script: sampleJS, fn: "getManifest", args: [])
+        let manifestJSON = manifestOut.flatMap { $0.data(using: .utf8) }.flatMap { JSONValue.decodeFast(from: $0) }
+        XCTAssertEqual(manifestJSON?["key"]?.string, "vaxtest")
+    }
 }
 
