@@ -2194,7 +2194,7 @@ final class VaxJSRuntime: @unchecked Sendable {
               var eq = parts[i].indexOf('=');
               var key = eq >= 0 ? decodeURIComponent(parts[i].slice(0, eq)) : decodeURIComponent(parts[i]);
               if (key === String(k || '')) {
-                return eq >= 0 ? decodeURIComponent(parts[i].slice(eq + 1).replace(/\+/g, ' ')) : '';
+                return eq >= 0 ? decodeURIComponent(parts[i].slice(eq + 1).replace(/\\+/g, ' ')) : '';
               }
             }
           } catch (e) {}
@@ -2209,7 +2209,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             .replace(/&lt;/g, '<')
             .replace(/&gt;/g, '>')
             .replace(/&nbsp;/g, ' ')
-            .replace(/&#(\d+);/g, function(_, n) { return String.fromCharCode(parseInt(n, 10) || 32); })
+            .replace(/&#(\\d+);/g, function(_, n) { return String.fromCharCode(parseInt(n, 10) || 32); })
             .replace(/&#x([0-9a-fA-F]+);/g, function(_, h) { return String.fromCharCode(parseInt(h, 16) || 32); });
         }
         function __VaxJQ(ids, prev) {
