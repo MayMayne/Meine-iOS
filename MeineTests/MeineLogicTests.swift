@@ -9617,7 +9617,7 @@ final class MeineLogicTests: XCTestCase {
         <div class="box"><a href="/a1">First</a><a href="/a2">Second</a></div>
         <div class="box"><a href="/b1">Third</a><a href="/b2">Fourth</a></div>
         """
-        let doc = HTMLDOMEngine.parse(html)
+        let doc = HTMLParser.parse(html)
         let firstLinks = doc.select("div.box a:first")
         XCTAssertEqual(firstLinks.count, 1)
         XCTAssertEqual(firstLinks.first?.text(), "First")
