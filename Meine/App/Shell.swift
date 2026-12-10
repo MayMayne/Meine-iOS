@@ -215,8 +215,6 @@ struct RootTabView: View {
                     .frame(width: 160, height: 90)
                 ShortsPiPAnchorView(pool: shortsPool)
                     .frame(width: 90, height: 160)
-                MusicPiPAnchorView(controller: app.musicPiP)
-                    .frame(width: 160, height: 90)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -764,11 +762,11 @@ struct NowPlayingMiniBarSlot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func stopMusicPlayback() {
-        app.musicPiP.stopPiPIfActive()
         app.audioEngine.stop()
         app.activeLyrics.reset()
         app.activeAudioItem = nil
         app.activeAudioArtwork = nil
+        app.syncHomeScreenWidgets(forceImmediate: true)
     }
 
     var body: some View {
@@ -845,16 +843,6 @@ struct NowPlayingMiniBarSlot: View {
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                     .accessibilityLabel("Mở trình phát nhạc \(track.title)")
 
-                    if AVPictureInPictureController.isPictureInPictureSupported() {
-                        IconButton(
-                            systemName: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter",
-                            tooltip: app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc & lời",
-                            isActive: app.musicPiP.isPiPActive
-                        ) {
-                            app.toggleMusicPiP(widget: nil)
-                        }
-                    }
-
                     IconButton(
                         systemName: app.audioEngine.playing ? "pause.fill" : "play.fill",
                         tooltip: app.audioEngine.playing ? "Tạm dừng" : "Tiếp tục"
@@ -878,13 +866,6 @@ struct NowPlayingMiniBarSlot: View {
             .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
             .padding(.horizontal, 14)
             .contextMenu {
-                if AVPictureInPictureController.isPictureInPictureSupported() {
-                    Button {
-                        app.toggleMusicPiP(widget: nil)
-                    } label: {
-                        Label(app.musicPiP.isPiPActive ? "Tắt PiP nhạc" : "Bật PiP nhạc nổi", systemImage: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter")
-                    }
-                }
                 Button {
                     app.playNextAudioTrack()
                 } label: {

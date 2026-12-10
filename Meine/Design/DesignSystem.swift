@@ -7633,7 +7633,10 @@ enum MediaLocator {
             }
             return nil
         }
-        if lower.hasPrefix("meine-music://") {
+        if lower.hasPrefix("meine-music://")
+            || lower.hasPrefix("meine-hls-inline://")
+            || lower.hasPrefix("meine-hls://")
+            || lower.hasPrefix("meine-hlss://") {
             return URL(string: trimmed)
         }
         // Reject dangerous or non-media schemes (javascript:, data:, tel:, mailto:, etc.)

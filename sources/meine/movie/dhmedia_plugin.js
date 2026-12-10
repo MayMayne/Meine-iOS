@@ -56,10 +56,20 @@ function getUrlHome() {
 }
 
 function getUrlList(category, page, filtersJson) {
-    var p = parseInt(page, 10) || 1;
     var filters = {};
-    try { filters = JSON.parse(filtersJson || "{}"); } catch (e) {}
-    var cat = category || filters.category || "home";
+    var p = 1;
+    if (typeof page === "string" && page.trim().charAt(0) === "{") {
+        try { filters = JSON.parse(page); } catch (e) {}
+        p = parseInt(filters.page || filters.pageNumber, 10) || 1;
+    } else if (page && typeof page === "object") {
+        filters = page;
+        p = parseInt(filters.page || filters.pageNumber, 10) || 1;
+    } else {
+        try { filters = JSON.parse(filtersJson || "{}"); } catch (e) {}
+        p = parseInt(page, 10) || parseInt(filters.page || filters.pageNumber, 10) || 1;
+    }
+    var cat = String(category || filters.category || "home").trim();
+    if (!cat || cat === "phim-moi" || cat === "all") cat = "home";
     return D1_API + "/api/list?plugin=dhmedia&category=" + encodeURIComponent(cat) + "&page=" + p;
 }
 

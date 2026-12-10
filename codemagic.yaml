@@ -46,6 +46,11 @@ workflows:
           set -euo pipefail
           mkdir -p "$CM_BUILD_DIR/export/Payload"
           cp -R "$CM_BUILD_DIR/Meine.xcarchive/Products/Applications/"*.app "$CM_BUILD_DIR/export/Payload/"
+          APP_DIR=$(find "$CM_BUILD_DIR/export/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -d "$APP_DIR/PlugIns/MeineWidgets.appex" ]; then
+            codesign --force --sign - --entitlements MeineWidgets/MeineWidgets.entitlements "$APP_DIR/PlugIns/MeineWidgets.appex"
+          fi
+          codesign --force --sign - --entitlements Meine/Meine.entitlements "$APP_DIR"
           cd "$CM_BUILD_DIR/export"
           zip -qry Meine-v2-unsigned.ipa Payload
           mkdir -p "$CM_BUILD_DIR/artifacts"

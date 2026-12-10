@@ -456,7 +456,7 @@ struct AudioPlayerView: View {
             }
             .onChange(of: engine.playing) { _, nowPlaying in
                 if !nowPlaying { vinylClock.pause() }
-                app.syncMusicPiPSnapshot()
+                app.syncHomeScreenWidgets(forceImmediate: true)
             }
             .onChange(of: customCoverItem) { _, picked in
                 handlePickedCustomCover(picked)
@@ -824,7 +824,7 @@ struct AudioPlayerView: View {
             let rk = DrivePublicResolver.resourceKey(from: rawStr)
             GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
         case .widgetStudio:
-            MusicWidgetStudioSheet(editingWidget: app.activePiPMusicWidget())
+            MusicWidgetStudioSheet(editingWidget: app.activeHomeMusicWidget())
         }
     }
 
@@ -884,14 +884,6 @@ struct AudioPlayerView: View {
                 let nextSleep = computeSleepLeft(now: now)
                 if nextSleep != sleepLeftText {
                     sleepLeftText = nextSleep
-                }
-                if app.musicPiP.isPiPActive {
-                    app.musicPiP.updatePlaybackState(
-                        isPlaying: engine.playing,
-                        seconds: engine.effectiveAudioSeconds,
-                        duration: engine.duration,
-                        rate: Double(engine.effectiveVarispeedRate)
-                    )
                 }
             }
             if engine.needsAutoFallbackUpgrade && dspCacheTask == nil {
@@ -2590,24 +2582,6 @@ struct AudioPlayerView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Thu gọn trình phát")
-
-        if AVPictureInPictureController.isPictureInPictureSupported() {
-            Button {
-                HapticTap.light()
-                syncActiveLyricsToApp()
-                app.toggleMusicPiP(widget: nil)
-            } label: {
-                Image(systemName: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(app.musicPiP.isPiPActive ? Color(hex: app.theme.darkFilledAccentHex) : stageInk)
-                    .frame(width: 40, height: 40)
-                    .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: glassTint)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc & lời")
-        }
     }
 
     @ViewBuilder
@@ -2683,7 +2657,7 @@ struct AudioPlayerView: View {
                 syncActiveLyricsToApp()
                 activeModal = .widgetStudio
             } label: {
-                Label("Widget & PiP tùy chỉnh", systemImage: "square.grid.2x2")
+                Label("Widget âm nhạc tùy chỉnh", systemImage: "square.grid.2x2")
             }
             Button {
                 activeModal = .style
@@ -7796,7 +7770,7 @@ struct AudioPlayerView: View {
             provider: resolvedMusicProvider,
             isPreview: resolvedMusicIsPreview
         )
-        app.syncMusicPiPSnapshot()
+        app.syncHomeScreenWidgets()
     }
 
     private func updateNowPlaying() {
@@ -7811,7 +7785,7 @@ struct AudioPlayerView: View {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        app.syncMusicPiPSnapshot()
+        app.syncHomeScreenWidgets()
     }
 
     private func rebuildOrder() {

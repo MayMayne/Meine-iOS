@@ -136,27 +136,31 @@ enum MeineWidgetAppGroup {
     private static let cachedGroupID: String? = discoverAppGroupID()
 
     /// Discovers the best available App Group identifier in priority order:
-    /// 1) `embedded.mobileprovision` Entitlements `com.apple.security.application-groups`
-    /// 2) `"group.\(hostBundleID)"` (stripping `.widgets` in the extension)
+    /// 1) All non-wildcard `com.apple.security.application-groups` entries in `embedded.mobileprovision`
+    /// 2) `"group.\(hostBundleID)"` (stripping any extension suffix when running inside `.appex`)
     /// 3) `"group.app.meine.ios"`
     static func discoverAppGroupID() -> String? {
         // 1. Parse embedded.mobileprovision if present (handles sideload re-signers that rewrite App Group IDs!)
-        if let provisioned = parseProvisionedAppGroupID(),
-           FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: provisioned) != nil {
-            return provisioned
+        for provisioned in parseProvisionedAppGroupIDs() {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: provisioned) != nil {
+                return provisioned
+            }
         }
 
-        // 2. Derive host bundle ID (strip `.widgets` when running inside MeineWidgets.appex)
+        // 2. Derive host bundle ID (strip last component when running inside any .appex extension)
         if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
-            let hostBundleID: String
-            if bundleID.hasSuffix(".widgets") {
-                hostBundleID = String(bundleID.dropLast(".widgets".count))
-            } else {
-                hostBundleID = bundleID
+            var candidates: [String] = ["group.\(bundleID)"]
+            let isExtension = Bundle.main.bundlePath.hasSuffix(".appex") || bundleID.hasSuffix(".widgets")
+            if isExtension, let dotIdx = bundleID.lastIndex(of: ".") {
+                let hostBundleID = String(bundleID[..<dotIdx])
+                if !hostBundleID.isEmpty {
+                    candidates.insert("group.\(hostBundleID)", at: 0)
+                }
             }
-            let derived = "group.\(hostBundleID)"
-            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
-                return derived
+            for derived in candidates {
+                if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
+                    return derived
+                }
             }
         }
 
@@ -168,7 +172,7 @@ enum MeineWidgetAppGroup {
         return nil
     }
 
-    static func parseProvisionedAppGroupID(from data: Data? = nil) -> String? {
+    static func parseProvisionedAppGroupIDs(from data: Data? = nil) -> [String] {
         let rawData: Data
         if let data {
             rawData = data
@@ -176,21 +180,27 @@ enum MeineWidgetAppGroup {
                   let loaded = try? Data(contentsOf: url) {
             rawData = loaded
         } else {
-            return nil
+            return []
         }
 
         // Extract embedded XML plist between `<plist` and `</plist>` inside the CMS envelope
         guard let startRange = rawData.range(of: Data("<plist".utf8)),
               let endRange = rawData.range(of: Data("</plist>".utf8), options: .backwards, in: startRange.lowerBound..<rawData.endIndex) else {
-            return nil
+            return []
         }
         let plistData = rawData.subdata(in: startRange.lowerBound..<endRange.upperBound)
         guard let obj = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
               let entitlements = obj["Entitlements"] as? [String: Any],
               let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
-            return nil
+            return []
         }
-        return groups.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        return groups
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.contains("*") }
+    }
+
+    static func parseProvisionedAppGroupID(from data: Data? = nil) -> String? {
+        parseProvisionedAppGroupIDs(from: data).first
     }
 
     static func sharedContainerDirectory() -> URL {
@@ -343,6 +353,7 @@ struct MeineTogglePlayPauseIntent: AudioPlaybackIntent {
         await MainActor.run {
             MeineWidgetCommandRouter.shared.dispatch(.togglePlayPause)
         }
+        try? await Task.sleep(for: .milliseconds(220))
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -359,6 +370,7 @@ struct MeineNextTrackIntent: AudioPlaybackIntent {
         await MainActor.run {
             MeineWidgetCommandRouter.shared.dispatch(.nextTrack)
         }
+        try? await Task.sleep(for: .milliseconds(250))
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -375,6 +387,7 @@ struct MeinePreviousTrackIntent: AudioPlaybackIntent {
         await MainActor.run {
             MeineWidgetCommandRouter.shared.dispatch(.previousTrack)
         }
+        try? await Task.sleep(for: .milliseconds(250))
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }

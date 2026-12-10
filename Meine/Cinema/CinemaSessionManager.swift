@@ -15,7 +15,6 @@ enum PiPOwner: String, Sendable, Hashable {
     case none
     case cinema
     case shorts
-    case music
 }
 
 @MainActor
@@ -302,6 +301,7 @@ final class CinemaSessionManager {
     @ObservationIgnored private var pipPossibleObs: NSKeyValueObservation? = nil
     @ObservationIgnored private var pipActiveObs: NSKeyValueObservation? = nil
     @ObservationIgnored private var timeControlStatusObs: NSKeyValueObservation? = nil
+    @ObservationIgnored private var currentItemObs: NSKeyValueObservation? = nil
     @ObservationIgnored private var pendingPiPStartDeadline: Date? = nil
     @ObservationIgnored private var pendingPiPRestoreCompletion: ((Bool) -> Void)? = nil
     @ObservationIgnored private nonisolated(unsafe) var audioPolicyObserver: NSObjectProtocol? = nil
@@ -309,6 +309,7 @@ final class CinemaSessionManager {
 
     init() {
         playerLayer.player = host.player
+        host.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         host.bind(layer: playerLayer, createPiP: false)
 
         PiPCoordinator.shared.register(owner: .cinema) { [weak self] in
@@ -354,15 +355,25 @@ final class CinemaSessionManager {
             }
         }
 
+        currentItemObs = host.player.observe(\.currentItem, options: [.new]) { [weak self] player, _ in
+            let hasItem = (player.currentItem != nil)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if hasItem && !self.host.usingVLC {
+                    self.configurePiPIfNeeded(forceRebind: true)
+                } else {
+                    self.refreshAutoPiPEligibility()
+                }
+            }
+        }
+
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            // Synchronously strip GPU CoreImage videoComposition BEFORE iOS enters background/PiP (prevents background GPU crash!)
             MainActor.assumeIsolated {
                 guard let self, !self.host.usingVLC else { return }
-                self.host.suspendVideoCompositionForBackground()
                 self.refreshAutoPiPEligibility()
             }
         }
@@ -407,14 +418,16 @@ final class CinemaSessionManager {
     }
 
     func refreshAutoPiPEligibility() {
-        let isPlayingNow = (host.player.timeControlStatus == .playing)
+        let isActivePlayback = (host.player.timeControlStatus == .playing)
+            || (host.player.timeControlStatus == .waitingToPlayAtSpecifiedRate && host.isPlaying)
+            || host.player.rate > 0
         let eligible = !host.usingVLC
             && activeItem != nil
             && host.player.currentItem != nil
-            && isPlayingNow
+            && isActivePlayback
             && PiPCoordinator.shared.activeOwner == .cinema
         pipController?.canStartPictureInPictureAutomaticallyFromInline = eligible
-        if isPlayingNow && activeItem != nil {
+        if isActivePlayback && activeItem != nil {
             publishCinemaNowPlayingInfo()
         }
     }
@@ -500,6 +513,24 @@ final class CinemaSessionManager {
         isPiPActive = false
     }
 
+    private func tearDownPiPController() {
+        pipPossibleObs?.invalidate()
+        pipPossibleObs = nil
+        pipActiveObs?.invalidate()
+        pipActiveObs = nil
+        if let pip = pipController {
+            pip.canStartPictureInPictureAutomaticallyFromInline = false
+            if pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            }
+            pip.delegate = nil
+        }
+        pipController = nil
+        pipDelegateProxy = nil
+        isPiPPossible = false
+        isPiPActive = false
+    }
+
     func dismissCompletely() {
         prewarmTask?.cancel()
         prewarmTask = nil
@@ -512,8 +543,7 @@ final class CinemaSessionManager {
             pendingPiPRestoreCompletion = nil
             done(false)
         }
-        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
-        pipController?.stopPictureInPicture()
+        tearDownPiPController()
         host.stopAll()
         PlaybackBandwidthGate.setActive(false)
         PiPCoordinator.shared.release(.cinema)
@@ -545,9 +575,13 @@ final class CinemaSessionManager {
     }
 
     func handlePiPFailedToStart() {
-        isPiPActive = false
         pendingPiPStart = false
         pendingPiPStartDeadline = nil
+        tearDownPiPController()
+        // Rebind fresh controller if we still have a live onscreen item
+        if !host.usingVLC && host.player.currentItem != nil && surfaceView.window != nil {
+            configurePiPIfNeeded(forceRebind: true)
+        }
     }
 
     func handlePiPRestoreUI(completion: @escaping (Bool) -> Void) {
@@ -594,7 +628,7 @@ final class CinemaSessionManager {
         }
     }
 
-    func configurePiPIfNeeded() {
+    func configurePiPIfNeeded(forceRebind: Bool = false) {
         guard !host.usingVLC else {
             pipController?.canStartPictureInPictureAutomaticallyFromInline = false
             return
@@ -602,22 +636,26 @@ final class CinemaSessionManager {
         PiPCoordinator.shared.claim(.cinema)
         MediaRemoteCoordinator.shared.activate(.cinema)
         AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
+        host.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
 
         if playerLayer.player !== host.player {
             playerLayer.player = host.player
-        }
-
-        // Only park into PiP dock if surfaceView is not already inside a live onscreen host view
-        if surfaceView.window == nil && pipAnchorView.window != nil {
-            reparentSurfaceToPiPDockIfNeeded()
         }
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             isPiPPossible = false
             return
         }
-        // Never bind prematurely before surfaceView is in a live UIWindow, and never recreate while PiP is active!
-        guard surfaceView.window != nil else { return }
+
+        // Never bind prematurely before surfaceView is in a live onscreen UIWindow and an AVPlayerItem is attached!
+        guard surfaceView.window != nil, host.player.currentItem != nil else {
+            refreshAutoPiPEligibility()
+            return
+        }
+
+        if let existing = pipController, forceRebind, !existing.isPictureInPictureActive, !existing.isPictureInPicturePossible {
+            tearDownPiPController()
+        }
 
         if pipController == nil {
             guard let pip = AVPictureInPictureController(playerLayer: playerLayer) else { return }
@@ -633,11 +671,11 @@ final class CinemaSessionManager {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPiPPossible = possible
+                    self.refreshAutoPiPEligibility()
                     if possible && self.pendingPiPStart && !self.host.usingVLC {
                         if let deadline = self.pendingPiPStartDeadline, Date() <= deadline {
                             self.pendingPiPStart = false
                             self.pendingPiPStartDeadline = nil
-                            self.host.suspendVideoCompositionForBackground()
                             if let p = self.pipController, !p.isPictureInPictureActive, p.isPictureInPicturePossible {
                                 p.startPictureInPicture()
                             }
@@ -666,7 +704,7 @@ final class CinemaSessionManager {
             return false
         }
         PiPCoordinator.shared.claim(.cinema)
-        configurePiPIfNeeded()
+        configurePiPIfNeeded(forceRebind: true)
         guard let pip = pipController else {
             pendingPiPStart = true
             pendingPiPStartDeadline = Date().addingTimeInterval(4.0)
@@ -680,7 +718,6 @@ final class CinemaSessionManager {
         } else if pip.isPictureInPicturePossible {
             pendingPiPStart = false
             pendingPiPStartDeadline = nil
-            host.suspendVideoCompositionForBackground()
             pip.startPictureInPicture()
             return true
         } else {
@@ -917,7 +954,7 @@ final class PersistentVideoHostUIView: UIView {
             session.surfaceView.frame = bounds
             addSubview(session.surfaceView)
         }
-        session.configurePiPIfNeeded()
+        session.configurePiPIfNeeded(forceRebind: true)
         session.completePendingPiPRestoreIfNeeded()
         setNeedsLayout()
     }
@@ -1021,7 +1058,7 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
                 view.addSubview(session.surfaceView)
             }
             if view.window != nil {
-                session.configurePiPIfNeeded()
+                session.configurePiPIfNeeded(forceRebind: true)
             }
             if session.vlcDrawableView.superview === view {
                 session.vlcDrawableView.removeFromSuperview()

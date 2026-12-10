@@ -211,12 +211,18 @@ function parseCountriesResponse() { return "[]"; }
 function parseYearsResponse() { return "[]"; }
 
 function getUrlList(slug, filtersJson) {
-    var path = String(slug || "/category/new");
+    var path = String(slug || "/category/new").trim();
+    if (!path || path === "home" || path === "phim-moi" || path === "all") {
+        path = "/category/new";
+    } else if (!/^https?:\/\//i.test(path) && path.charAt(0) !== "/") {
+        path = "/" + path;
+    }
+    var base = /^https?:\/\//i.test(path) ? path : (FS_BASE + path);
     var page = fsPage(filtersJson);
-    if (page <= 1) return FS_BASE + path;
-    var clean = path.replace(/([?&])page=\d+/i, "").replace(/[?&]$/, "");
+    if (page <= 1) return base;
+    var clean = base.replace(/([?&])page=\d+/i, "").replace(/[?&]$/, "");
     var sep = clean.indexOf("?") > -1 ? "&" : "?";
-    return FS_BASE + clean + sep + "page=" + page;
+    return clean + sep + "page=" + page;
 }
 
 function getUrlSearch(keyword, filtersJson) {

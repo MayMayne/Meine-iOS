@@ -382,7 +382,10 @@ final class ShortsPlayerPool {
 
     private func syncAutoPiPFlag() {
         let playingNow = activePlayer.timeControlStatus == .playing || activePlayer.rate > 0
-        let shouldAuto = allowInlineAutoPiP && activePlayer.currentItem != nil && playingNow
+        let shouldAuto = allowInlineAutoPiP
+            && activePlayer.currentItem != nil
+            && playingNow
+            && PiPCoordinator.shared.activeOwner == .shorts
         if pipController?.canStartPictureInPictureAutomaticallyFromInline != shouldAuto {
             pipController?.canStartPictureInPictureAutomaticallyFromInline = shouldAuto
         }

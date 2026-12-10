@@ -9415,29 +9415,7 @@ final class MeineLogicTests: XCTestCase {
         let cleanBuf = MangaPageAnalysisBuffer(width: bw, height: bh, rgba: cleanRGBA)
         XCTAssertFalse(cleanBuf.hasDarkBarrier(between: leftBox, and: rightBox, pageSize: CGSize(width: 80, height: 80)))
 
-        // 5) Track 2 — MusicPiPPlaybackSnapshot host-clock anchored CMTimeRange math
-        let hostBase = 1000.0
-        let playingSnap = MusicPiPPlaybackSnapshot(
-            isPlaying: true,
-            anchorSeconds: 30.0,
-            anchorHostTime: hostBase,
-            duration: 210.0,
-            rate: 1.0
-        )
-        let rangePlaying = playingSnap.playbackTimeRange(atHostTime: hostBase + 12.5)
-        XCTAssertEqual(rangePlaying.start.seconds, (hostBase + 12.5) - 42.5, accuracy: 0.05)
-        XCTAssertEqual(rangePlaying.duration.seconds, 210.0, accuracy: 0.05)
-
-        let pausedSnap = MusicPiPPlaybackSnapshot(
-            isPlaying: false,
-            anchorSeconds: 45.0,
-            anchorHostTime: hostBase,
-            duration: 180.0,
-            rate: 1.0
-        )
-        XCTAssertEqual(pausedSnap.currentTrackSeconds(atHostTime: hostBase + 60.0), 45.0, accuracy: 0.01)
-
-        // 6) Track 3 — Customizable Music Widgets (2 Families: 6 Music Cards + 5 Time-Synced Lyrics)
+        // 5) Track 3 — Customizable Music Widgets (2 Families: 6 Music Cards + 5 Time-Synced Lyrics)
         let cardStyles = MusicWidgetStyle.styles(for: .musicCard)
         let lyricStyles = MusicWidgetStyle.styles(for: .timeSyncedLyrics)
         XCTAssertEqual(cardStyles.count, 6)

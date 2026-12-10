@@ -1402,7 +1402,6 @@ struct MusicWidgetCardView: View {
     var fallbackItem: CatalogItem? = nil
     var isPreviewMode: Bool = false
     var onEdit: (() -> Void)? = nil
-    var onTogglePiP: (() -> Void)? = nil
 
     private var snapshot: MusicWidgetTrackSnapshot {
         if let active = app.activeAudioItem {
@@ -1472,11 +1471,10 @@ struct MusicWidgetCardView: View {
         )
         let fontDesign = config.fontStyle.resolvedDesign(appDesign: app.theme.effectiveDisplayFontDesign)
         let radius = CGFloat(config.cornerRadius)
-        let isPiPForThis = app.musicPiP.isPiPActive && app.activeMusicPiPWidgetID == config.id
         let shouldSpin = config.animateSpin && snap.isPlaying && !app.presentMiniPlayer && !app.isInMediaPlayer
 
         ZStack {
-            cardContent(snap: snap, palette: palette, fontDesign: fontDesign, shouldSpin: shouldSpin, isPiPForThis: isPiPForThis)
+            cardContent(snap: snap, palette: palette, fontDesign: fontDesign, shouldSpin: shouldSpin)
         }
         .padding(config.size == .small ? 12 : 14)
         .frame(maxWidth: .infinity)
@@ -1507,7 +1505,7 @@ struct MusicWidgetCardView: View {
         .overlay {
             if !palette.useSystemScrollCard {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(isPiPForThis ? palette.accentColor.opacity(0.85) : palette.borderColor, lineWidth: isPiPForThis ? 1.5 : 0.85)
+                    .strokeBorder(palette.borderColor, lineWidth: 0.85)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
@@ -1526,14 +1524,13 @@ struct MusicWidgetCardView: View {
         snap: MusicWidgetTrackSnapshot,
         palette: MusicWidgetResolvedPalette,
         fontDesign: Font.Design,
-        shouldSpin: Bool,
-        isPiPForThis: Bool
+        shouldSpin: Bool
     ) -> some View {
         switch config.family {
         case .musicCard:
-            musicCardBody(snap: snap, palette: palette, fontDesign: fontDesign, shouldSpin: shouldSpin, isPiPForThis: isPiPForThis)
+            musicCardBody(snap: snap, palette: palette, fontDesign: fontDesign, shouldSpin: shouldSpin)
         case .timeSyncedLyrics:
-            lyricsCardBody(snap: snap, palette: palette, fontDesign: fontDesign, isPiPForThis: isPiPForThis)
+            lyricsCardBody(snap: snap, palette: palette, fontDesign: fontDesign)
         }
     }
 
@@ -1542,8 +1539,7 @@ struct MusicWidgetCardView: View {
         snap: MusicWidgetTrackSnapshot,
         palette: MusicWidgetResolvedPalette,
         fontDesign: Font.Design,
-        shouldSpin: Bool,
-        isPiPForThis: Bool
+        shouldSpin: Bool
     ) -> some View {
         switch config.style {
         case .cdCrystal, .vinylDisc:
@@ -1595,9 +1591,7 @@ struct MusicWidgetCardView: View {
                                 qualityPill(badge, palette: palette)
                             }
                             Spacer(minLength: 0)
-                            if let onTogglePiP {
-                                pipCornerButton(isPiPActive: isPiPForThis, palette: palette, action: onTogglePiP)
-                            }
+
                         }
                         Text(snap.title)
                             .font(.system(.headline, design: fontDesign).weight(.bold))
@@ -1635,9 +1629,7 @@ struct MusicWidgetCardView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    if let onTogglePiP {
-                        pipCornerButton(isPiPActive: isPiPForThis, palette: palette, action: onTogglePiP)
-                    }
+
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -1718,9 +1710,7 @@ struct MusicWidgetCardView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        if let onTogglePiP {
-                            pipCornerButton(isPiPActive: isPiPForThis, palette: palette, action: onTogglePiP)
-                        }
+
                     }
                     if config.showProgress && snap.isLiveActive {
                         widgetProgressBar(palette: palette)
@@ -1760,9 +1750,7 @@ struct MusicWidgetCardView: View {
                             qualityPill(badge, palette: palette)
                         }
                         Spacer(minLength: 0)
-                        if let onTogglePiP {
-                            pipCornerButton(isPiPActive: isPiPForThis, palette: palette, action: onTogglePiP)
-                        }
+
                     }
                 }
                 .padding(10)
@@ -1863,9 +1851,7 @@ struct MusicWidgetCardView: View {
                         qualityPill(badge, palette: palette)
                     }
                     Spacer(minLength: 0)
-                    if let onTogglePiP {
-                        pipCornerButton(isPiPActive: isPiPForThis, palette: palette, action: onTogglePiP)
-                    }
+
                     if config.showControls {
                         playPauseCircle(snap: snap, palette: palette, size: 44)
                     }
@@ -1880,8 +1866,7 @@ struct MusicWidgetCardView: View {
     private func lyricsCardBody(
         snap: MusicWidgetTrackSnapshot,
         palette: MusicWidgetResolvedPalette,
-        fontDesign: Font.Design,
-        isPiPForThis: Bool
+        fontDesign: Font.Design
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1893,13 +1878,6 @@ struct MusicWidgetCardView: View {
                     .foregroundStyle(palette.secondaryInkColor)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if config.size != .small, let onTogglePiP {
-                    pipCornerButton(isPiPActive: isPiPForThis, palette: palette, action: onTogglePiP)
-                } else if config.size == .small && isPiPForThis {
-                    Image(systemName: "pip.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(palette.accentColor)
-                }
             }
 
             MusicWidgetLiveLyricsBody(
@@ -2006,27 +1984,6 @@ struct MusicWidgetCardView: View {
         }
     }
 
-    private func pipCornerButton(isPiPActive: Bool, palette: MusicWidgetResolvedPalette, action: @escaping () -> Void) -> some View {
-        Button {
-            guard !isPreviewMode else { return }
-            HapticTap.selection()
-            action()
-        } label: {
-            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(isPiPActive ? palette.accentInkColor : palette.primaryInkColor)
-                .frame(width: 32, height: 32)
-                .background(
-                    isPiPActive ? palette.accentColor : palette.primaryInkColor.opacity(0.12),
-                    in: Circle()
-                )
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isPiPActive ? "Tắt PiP nổi" : "Bật PiP nổi cho widget này")
-    }
-
     private func widgetProgressBar(palette: MusicWidgetResolvedPalette) -> some View {
         let dur = max(app.audioEngine.duration, 1.0)
         let frac = min(1.0, max(0.0, app.audioEngine.effectiveAudioSeconds / dur))
@@ -2043,7 +2000,13 @@ struct MusicWidgetCardView: View {
 
     private func handlePlayPause(snap: MusicWidgetTrackSnapshot) {
         if snap.isLiveActive {
+            if !app.audioEngine.playing {
+                AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                MediaRemoteCoordinator.shared.activate(.music)
+            }
             app.audioEngine.toggle()
+            app.publishBackgroundNowPlaying()
+            app.syncHomeScreenWidgets(forceImmediate: true)
         } else if let sid = snap.sourceID, let item = snap.item {
             app.startMusicPlaybackFromWidget(sourceID: sid, item: item)
         } else {
@@ -2093,28 +2056,6 @@ struct MusicWidgetHomeShelfView: View {
                     .font(.headline.weight(.bold))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 4)
-
-                Button {
-                    HapticTap.selection()
-                    app.toggleMusicPiP(widget: nil)
-                } label: {
-                    Label(
-                        app.musicPiP.isPiPActive ? "Đang PiP" : "Bật PiP",
-                        systemImage: app.musicPiP.isPiPActive ? "pip.exit" : "pip.enter"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(app.musicPiP.isPiPActive ? Color.contrastingInk(forHex: accent.toHexString()) : accent)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(
-                        app.musicPiP.isPiPActive ? accent : accent.opacity(0.14),
-                        in: Capsule()
-                    )
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(app.musicPiP.isPiPActive ? "Tắt cửa sổ PiP nhạc" : "Bật cửa sổ PiP nhạc nổi")
 
                 Button {
                     HapticTap.light()
@@ -2181,16 +2122,9 @@ struct MusicWidgetHomeShelfView: View {
             config: widget,
             fallbackSourceID: fallbackSourceID,
             fallbackItem: fallbackItem,
-            onEdit: { onOpenStudio(widget) },
-            onTogglePiP: { app.toggleMusicPiP(widget: widget) }
+            onEdit: { onOpenStudio(widget) }
         )
         .contextMenu {
-            Button {
-                app.toggleMusicPiP(widget: widget)
-            } label: {
-                let isThis = app.musicPiP.isPiPActive && app.activeMusicPiPWidgetID == widget.id
-                Label(isThis ? "Tắt PiP nổi" : "Bật PiP nổi bằng widget này", systemImage: isThis ? "pip.exit" : "pip.enter")
-            }
             Button {
                 onOpenStudio(widget)
             } label: {
@@ -2286,15 +2220,11 @@ struct MusicWidgetStudioSheet: View {
                     Button {
                         HapticTap.medium()
                         app.upsertMusicWidget(draft)
-                        app.activeMusicPiPWidgetID = draft.id
+                        app.syncHomeScreenWidgets(forceImmediate: true)
                         app.persistSoon()
                         dismiss()
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 240_000_000)
-                            app.startMusicPiP(widget: draft)
-                        }
                     } label: {
-                        Label("Lưu & Bật PiP nổi ngay", systemImage: "pip.enter")
+                        Label("Lưu & Đồng bộ Widget", systemImage: "checkmark.circle.fill")
                             .font(.subheadline.weight(.bold))
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: 44)
@@ -2529,14 +2459,6 @@ struct MusicWidgetStudioSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    if app.activeMusicPiPWidgetID == item.id && app.musicPiP.isPiPActive {
-                                        Text("PiP")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(app.theme.filledAccentColor, in: Capsule())
-                                    }
                                     Button("Sửa") {
                                         HapticTap.selection()
                                         draft = item

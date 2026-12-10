@@ -10,6 +10,7 @@ function getManifest() {
         "version": "1.0.2",
         "info": "Xem phim trực tuyến chất lượng cao từ nguồn bluphim.",
         "BASEURL": BASEURL,
+        "baseUrl": BASEURL,
         "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bluphim.png",
         "headers": {
             "Referer": "https://freetube.com.mx/",

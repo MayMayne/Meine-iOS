@@ -85,19 +85,6 @@
       "isNSFW": false
     },
     {
-      "key": "chophim",
-      "id": "chophim",
-      "name": "Chợ Phim TV",
-      "version": "1.0.3",
-      "type": "MOVIE",
-      "file": "chophim_plugin.js",
-      "baseUrl": "https://chophim.sbs",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/tv/img/vaxtv_1.jpg",
-      "author": "Alo Dev",
-      "description": "Phim bộ, phim chiếu rạp & TV Series Vietsub cập nhật mỗi ngày.",
-      "isNSFW": false
-    },
-    {
       "key": "tophim",
       "id": "tophim",
       "name": "Tô Phim",

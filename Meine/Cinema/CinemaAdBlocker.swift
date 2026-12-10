@@ -856,8 +856,37 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         if !safeHeaders.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = safeHeaders
         }
-        if !isInline, let cookies = HTTPCookieStorage.shared.cookies(for: upstreamURL), !cookies.isEmpty {
-            options[AVURLAssetHTTPCookiesKey] = cookies
+        if let ua = effectiveHeaders.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value, !ua.isEmpty {
+            options[AVURLAssetHTTPUserAgentKey] = ua
+        }
+        var collectedCookies: [HTTPCookie] = isInline ? [] : (HTTPCookieStorage.shared.cookies(for: upstreamURL) ?? [])
+        if let rawCookie = effectiveHeaders.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,
+           !rawCookie.isEmpty {
+            let cookieHost: String? = {
+                if !isInline { return normalizedURL.host }
+                let id = normalizedURL.deletingPathExtension().lastPathComponent
+                return stateLock.withLock { inlinePlaylists[id]?.baseURL?.host }
+            }()
+            if let host = cookieHost, !host.isEmpty {
+                for pair in rawCookie.split(separator: ";") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    guard kv.count == 2 else { continue }
+                    let cName = String(kv[0]).trimmingCharacters(in: .whitespaces)
+                    let cVal = String(kv[1]).trimmingCharacters(in: .whitespaces)
+                    guard !cName.isEmpty else { continue }
+                    var props: [HTTPCookiePropertyKey: Any] = [
+                        .domain: host,
+                        .path: "/",
+                        .name: cName,
+                        .value: cVal
+                    ]
+                    if normalizedURL.scheme?.lowercased() == "https" || isInline { props[.secure] = "TRUE" }
+                    if let c = HTTPCookie(properties: props) { collectedCookies.append(c) }
+                }
+            }
+        }
+        if !collectedCookies.isEmpty {
+            options[AVURLAssetHTTPCookiesKey] = collectedCookies
         }
         let asset = AVURLAsset(url: targetAssetURL, options: options.isEmpty ? nil : options)
         asset.resourceLoader.setDelegate(self, queue: loaderQueue)
@@ -879,15 +908,36 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
 
         if scheme == "meine-hls-inline" {
             let id = url.deletingPathExtension().lastPathComponent
-            let hit: String? = stateLock.withLock {
+            let hitEntry: InlinePlaylistEntry? = stateLock.withLock {
                 guard var entry = inlinePlaylists[id] else { return nil }
                 entry.touchedAt = Date()
                 inlinePlaylists[id] = entry
-                return entry.body
+                return entry
             }
-            if let body = hit {
-                let data = Data(body.utf8)
-                finishSuccess(box: box, data: data, contentType: "application/vnd.apple.mpegurl")
+            if let entry = hitEntry {
+                let needsRelay = Self.playlistNeedsSegmentProxy(entry.body, headers: entry.headers)
+                if needsRelay {
+                    let task = Task.detached(priority: .userInitiated) { [weak self] in
+                        guard let self else { return }
+                        defer { _ = self.stateLock.withLock { self.activeTasks.removeValue(forKey: reqID) } }
+                        let port = await LocalMediaHeaderProxy.shared.ensureStarted()
+                        let outBody: String
+                        if port > 0, let base = entry.baseURL ?? URL(string: "https://local.invalid/") {
+                            outBody = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+                                entry.body,
+                                baseURL: base,
+                                port: port,
+                                registerHeaders: entry.headers
+                            )
+                        } else {
+                            outBody = entry.body
+                        }
+                        self.finishSuccess(box: box, data: Data(outBody.utf8), contentType: UTType.m3uPlaylist.identifier)
+                    }
+                    stateLock.withLock { activeTasks[reqID] = task }
+                } else {
+                    finishSuccess(box: box, data: Data(entry.body.utf8), contentType: UTType.m3uPlaylist.identifier)
+                }
             } else {
                 loadingRequest.finishLoading(with: URLError(.fileDoesNotExist))
             }
@@ -1047,17 +1097,61 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 } else {
                     resolvedMedia = LocalHLSProxyServer.resolveRelativeHLSURIs(unwrapped, baseURL: effectiveBase)
                 }
-                // ONLY rewrite `#EXT-X-KEY` URIs to `meine-key(s)://`; keep ALL `.ts`/`.m4s`/`#EXT-X-MAP` segments as real `https://`!
-                finalPlaylist = Self.rewriteKeyURIsInMediaPlaylist(resolvedMedia, baseURL: effectiveBase)
-                if !inherited.isEmpty {
-                    registerPlaylistHosts(in: finalPlaylist, baseURL: effectiveBase, headers: inherited)
+                if Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited) {
+                    if !inherited.isEmpty {
+                        registerPlaylistHosts(in: resolvedMedia, baseURL: effectiveBase, headers: inherited)
+                    }
+                    let port = await LocalMediaHeaderProxy.shared.ensureStarted()
+                    if port > 0 {
+                        finalPlaylist = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+                            resolvedMedia,
+                            baseURL: effectiveBase,
+                            port: port,
+                            registerHeaders: inherited
+                        )
+                    } else {
+                        finalPlaylist = Self.rewriteKeyURIsInMediaPlaylist(resolvedMedia, baseURL: effectiveBase)
+                    }
+                } else {
+                    // Clean normal `.ts`/`.m4s` playlist without special headers: keep segments direct `https://` for zero-overhead PiP!
+                    finalPlaylist = Self.rewriteKeyURIsInMediaPlaylist(resolvedMedia, baseURL: effectiveBase)
+                    if !inherited.isEmpty {
+                        registerPlaylistHosts(in: finalPlaylist, baseURL: effectiveBase, headers: inherited)
+                    }
                 }
             }
 
-            finishSuccess(box: box, data: Data(finalPlaylist.utf8), contentType: "application/vnd.apple.mpegurl")
+            finishSuccess(box: box, data: Data(finalPlaylist.utf8), contentType: UTType.m3uPlaylist.identifier)
         } catch {
             finishError(box: box, error: error)
         }
+    }
+
+    static func playlistNeedsSegmentProxy(_ playlist: String, headers: [String: String]) -> Bool {
+        // 1) Any custom Origin / Cookie / Authorization / Referer header requires LocalMediaHeaderProxy so CoreMedia/VLC never drops them cross-origin!
+        for (k, v) in headers where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lk = k.lowercased()
+            if lk == "referer" || lk == "origin" || lk == "cookie" || lk == "authorization" || lk.hasPrefix("x-") {
+                return true
+            }
+        }
+        // 2) Any segment disguised as an image/web asset (.png/.jpg/.jpeg/.webp/.gif/.bmp/.ico/.js/.css/.html) MUST be relayed for PNG-header stripping & video/mp2t MIME!
+        let low = playlist.lowercased()
+        if low.contains(".png") || low.contains(".jpg") || low.contains(".jpeg")
+            || low.contains(".webp") || low.contains(".gif") || low.contains(".bmp")
+            || low.contains(".ico") || low.contains(".js") {
+            for line in low.split(separator: "\n") {
+                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.isEmpty || t.hasPrefix("#") { continue }
+                let noQuery = t.split(separator: "?").first.map(String.init) ?? t
+                if noQuery.hasSuffix(".png") || noQuery.hasSuffix(".jpg") || noQuery.hasSuffix(".jpeg")
+                    || noQuery.hasSuffix(".webp") || noQuery.hasSuffix(".gif") || noQuery.hasSuffix(".bmp")
+                    || noQuery.hasSuffix(".ico") || noQuery.hasSuffix(".js") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func registerPlaylistHosts(in playlist: String, baseURL: URL?, headers: [String: String]) {
@@ -1177,17 +1271,17 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         guard port > 0 else { return nil }
 
         let cleanedLocal = Self.unwrapVaxLocalHLSURIs(rawM3U8)
-        let rewritten: String
+        let baseResolved: String
         if let baseURL {
             if HLSAdCleaner.isMasterPlaylist(cleanedLocal) {
-                rewritten = HLSAdCleaner.rewriteMasterPlaylist(cleanedLocal, baseURL: baseURL) { variant in
+                baseResolved = HLSAdCleaner.rewriteMasterPlaylist(cleanedLocal, baseURL: baseURL) { variant in
                     variant
                 }
             } else {
-                rewritten = Self.resolveRelativeHLSURIs(cleanedLocal, baseURL: baseURL)
+                baseResolved = Self.resolveRelativeHLSURIs(cleanedLocal, baseURL: baseURL)
             }
         } else {
-            rewritten = cleanedLocal
+            baseResolved = cleanedLocal
         }
 
         // Register required Referer/Origin/User-Agent headers on every segment/key host referenced inside the playlist
@@ -1201,7 +1295,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                     allowHTTP: baseURL?.scheme?.lowercased() == "http"
                 )
             }
-            for line in rewritten.components(separatedBy: .newlines) {
+            for line in baseResolved.components(separatedBy: .newlines) {
                 let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !t.isEmpty else { continue }
                 var candidateURLs: [URL] = []
@@ -1225,6 +1319,24 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                     }
                 }
             }
+        }
+
+        // Relay segments/keys through LocalMediaHeaderProxy when headers or disguised (.png/.jpg) TS segments are present!
+        let rewritten: String
+        if MeineHLSResourceLoader.playlistNeedsSegmentProxy(baseResolved, headers: headers) {
+            let relayPort = await LocalMediaHeaderProxy.shared.ensureStarted()
+            if relayPort > 0, let effBase = baseURL ?? URL(string: "https://local.invalid/") {
+                rewritten = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+                    baseResolved,
+                    baseURL: effBase,
+                    port: relayPort,
+                    registerHeaders: headers
+                )
+            } else {
+                rewritten = baseResolved
+            }
+        } else {
+            rewritten = baseResolved
         }
 
         let id = String(StableHash.sha256Hex(of: "\(baseURL?.absoluteString ?? "")|\(rewritten.prefix(512))|\(rewritten.count)").prefix(16))
@@ -1979,9 +2091,12 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
             let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let startsAtByteZero = LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader)
+            let isDisguisedSegment = rawCT.hasPrefix("image/")
+                || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
+                || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
             let needsSniff = relay.method == "GET"
                 && startsAtByteZero
-                && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download") || rawCT.contains("text/plain"))
+                && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download") || rawCT.contains("text/plain") || isDisguisedSegment)
             relay.lock.lock()
             relay.responseHTTP = http
             if relay.expectedBodyLength == nil {
@@ -2038,32 +2153,48 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             completionHandler(relay.method == "HEAD" ? .cancel : .allow)
         }
 
-        private func buildHTTPHeaderBlob(from http: HTTPURLResponse, relay: ActiveRelay, sniffBytes: Data?) -> Data {
+        private func buildHTTPHeaderBlob(
+            from http: HTTPURLResponse,
+            relay: ActiveRelay,
+            sniffBytes: Data?,
+            forcedContentType: String? = nil,
+            strippedPrefixBytes: Int = 0
+        ) -> Data {
             let statusReason = LocalMediaHeaderProxy.asciiHTTPReasonPhrase(for: http.statusCode)
             var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
             let disp = http.value(forHTTPHeaderField: "Content-Disposition")
             let rawCT = http.value(forHTTPHeaderField: "Content-Type")
-            let sniffed = CloudMediaTypeSniffer.infer(
-                dataPrefix: LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader) ? sniffBytes : nil,
-                serverContentType: rawCT,
-                contentDisposition: disp,
-                filenameHint: relay.filenameHint,
-                badgeHint: relay.badgeHint,
-                upstreamURL: relay.upstream
-            )
-            if let mime = sniffed?.mimeType {
-                headerLines.append("Content-Type: \(mime)")
-            } else if let rawCT, !rawCT.isEmpty {
-                headerLines.append("Content-Type: \(rawCT)")
+            if let forcedContentType, !forcedContentType.isEmpty {
+                headerLines.append("Content-Type: \(forcedContentType)")
             } else {
-                headerLines.append("Content-Type: video/mp4")
+                let sniffed = CloudMediaTypeSniffer.infer(
+                    dataPrefix: LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader) ? sniffBytes : nil,
+                    serverContentType: rawCT,
+                    contentDisposition: disp,
+                    filenameHint: relay.filenameHint,
+                    badgeHint: relay.badgeHint,
+                    upstreamURL: relay.upstream
+                )
+                if let mime = sniffed?.mimeType {
+                    headerLines.append("Content-Type: \(mime)")
+                } else if let rawCT, !rawCT.isEmpty {
+                    headerLines.append("Content-Type: \(rawCT)")
+                } else {
+                    headerLines.append("Content-Type: video/mp4")
+                }
             }
 
             let forwardHeaders = ["Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
             var hasAcceptRanges = false
             for key in forwardHeaders {
                 if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
-                    headerLines.append("\(key): \(val)")
+                    if strippedPrefixBytes > 0 && key.lowercased() == "content-length", let cl = Int64(val), cl > Int64(strippedPrefixBytes) {
+                        headerLines.append("Content-Length: \(cl - Int64(strippedPrefixBytes))")
+                    } else if strippedPrefixBytes > 0 && key.lowercased() == "content-range" {
+                        continue
+                    } else {
+                        headerLines.append("\(key): \(val)")
+                    }
                     if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
                 }
             }
@@ -2120,13 +2251,34 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
+            var outgoingData = data
             var prefixBlobToSend: Data? = nil
             if !relay.headersSent, let http = relay.responseHTTP {
                 relay.headersSent = true
-                prefixBlobToSend = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: data)
+                let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let disguised = rawCT.hasPrefix("image/")
+                    || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
+                    || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
+                var forcedCT: String? = nil
+                var stripped = 0
+                if disguised && LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader),
+                   let tsOffset = LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: data) {
+                    forcedCT = "video/mp2t"
+                    if tsOffset > 0 && tsOffset < data.count {
+                        outgoingData = data.subdata(in: tsOffset..<data.count)
+                        stripped = tsOffset
+                    }
+                }
+                prefixBlobToSend = buildHTTPHeaderBlob(
+                    from: http,
+                    relay: relay,
+                    sniffBytes: outgoingData,
+                    forcedContentType: forcedCT,
+                    strippedPrefixBytes: stripped
+                )
             }
-            relay.segmentBytesForwarded += Int64(data.count)
-            relay.inFlightBytes += data.count
+            relay.segmentBytesForwarded += Int64(outgoingData.count)
+            relay.inFlightBytes += outgoingData.count
             // Tight 2 MB high-water / 512 KB low-water backpressure keeps seeks snappy and prevents Google zero-window drops
             let shouldSuspend = relay.inFlightBytes > 2_097_152 && !relay.isSuspended
             if shouldSuspend { relay.isSuspended = true }
@@ -2138,13 +2290,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let chunkPayload: Data
             if let prefixBlobToSend {
                 var combined = prefixBlobToSend
-                combined.append(data)
+                combined.append(outgoingData)
                 chunkPayload = combined
             } else {
-                chunkPayload = data
+                chunkPayload = outgoingData
             }
 
-            let byteCount = data.count
+            let byteCount = outgoingData.count
             relay.sessionBox.sendQueue.async { [weak self] in
                 guard let self else { return }
                 relay.conn.send(content: chunkPayload, completion: .contentProcessed { [weak self] err in
@@ -2442,8 +2594,38 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         originalStart + priorBytesForwarded + segmentBytesForwarded
     }
 
+    static let disguisedSegmentExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "js", "css", "html", "txt"
+    ]
+
+    static func isDisguisedSegmentExtension(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return !ext.isEmpty && disguisedSegmentExtensions.contains(ext)
+    }
+
+    /// Detects MPEG-TS sync packets (`0x47` repeated every 188 bytes) inside a disguised `.png`/`.jpg` HLS segment
+    /// and returns the byte offset where valid MPEG-TS begins (0 if pure TS with fake image Content-Type, >0 if fake image header prepended).
+    static func detectDisguisedMPEGTSOffset(in data: Data) -> Int? {
+        let count = data.count
+        guard count >= 189 else { return nil }
+        return data.withUnsafeBytes { rawBuf -> Int? in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let limit = min(count - 189, 4096)
+            for i in 0...limit {
+                if ptr[i] == 0x47 && ptr[i + 188] == 0x47 {
+                    if i + 376 < count {
+                        if ptr[i + 376] == 0x47 { return i }
+                    } else {
+                        return i
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
     /// Rewrites relative & absolute variant/segment/key URIs in a relayed HLS playlist back through `LocalMediaHeaderProxy`,
-    /// propagating channel auth/Referer/Cookie headers onto any cross-host CDN segments so header-gated IPTV streams work cleanly.
+    /// propagating channel auth/Referer/Cookie headers onto any cross-host CDN segments so header-gated IPTV & PNG-disguised streams work cleanly.
     static func rewriteRelayedHLSPlaylist(
         _ raw: String,
         baseURL: URL,
@@ -2466,7 +2648,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
             let rawExt = target.pathExtension.lowercased()
             let ext: String
-            if !rawExt.isEmpty && rawExt.count <= 6 && rawExt.allSatisfy(\.isASCII) {
+            if disguisedSegmentExtensions.contains(rawExt) {
+                ext = "ts"
+            } else if !rawExt.isEmpty && rawExt.count <= 6 && rawExt.allSatisfy(\.isASCII) {
                 ext = rawExt
             } else if HLSAdCleaner.isHLSURL(target) {
                 ext = "m3u8"
@@ -2708,7 +2892,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         for cont in waiting { cont.resume(returning: 0) }
     }
 
-    private func ensureStarted() async -> UInt16 {
+    func ensureStarted() async -> UInt16 {
         let existing: UInt16 = stateLock.withLock { listeningPort }
         if existing > 0 { return existing }
 

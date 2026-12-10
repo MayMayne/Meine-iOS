@@ -188,6 +188,23 @@ jobs:
           # Remove macOS finder metadata junk
           find "$APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
 
+          # Ad-hoc embed App Group entitlements so sideloaders (AltStore, SideStore, Sideloadly, ESign, Feather, TrollStore)
+          # automatically provision and preserve com.apple.security.application-groups on both Meine.app and MeineWidgets.appex!
+          if [ -d "$APP_DIR/Frameworks" ]; then
+            for fw in "$APP_DIR/Frameworks/"*.framework; do
+              [ -d "$fw" ] || continue
+              codesign --force --sign - "$fw" 2>/dev/null || true
+            done
+          fi
+          if [ -d "$APP_DIR/PlugIns/MeineWidgets.appex" ]; then
+            codesign --force --sign - --entitlements MeineWidgets/MeineWidgets.entitlements "$APP_DIR/PlugIns/MeineWidgets.appex"
+            echo "=== MeineWidgets.appex entitlements ==="
+            codesign -d --entitlements - "$APP_DIR/PlugIns/MeineWidgets.appex" 2>&1 || true
+          fi
+          codesign --force --sign - --entitlements Meine/Meine.entitlements "$APP_DIR"
+          echo "=== Meine.app entitlements ==="
+          codesign -d --entitlements - "$APP_DIR" 2>&1 || true
+
           echo "=== App bundle AFTER IPA optimization ==="
           du -sh "$APP_DIR"
           ls -lh "$APP_DIR"

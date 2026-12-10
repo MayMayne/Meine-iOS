@@ -516,9 +516,7 @@ final class AppModel {
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
     let activeLyrics = ActiveLyricsSession()
-    let musicPiP = MusicPiPController()
     var musicWidgets: [MusicWidgetConfig] = MusicWidgetConfig.defaultPair
-    var activeMusicPiPWidgetID: String? = nil
     let downloads = OfflineDownloadManager()
     var activeAudioArtwork: UIImage? = nil
     var isInMediaPlayer = false
@@ -584,6 +582,7 @@ final class AppModel {
 
     @ObservationIgnored private var lastWidgetReloadAt: Date = .distantPast
     @ObservationIgnored private var widgetReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var widgetWriteTask: Task<Void, Never>?
     @ObservationIgnored private var lastWidgetArtworkSignature: String = ""
     @ObservationIgnored private var widgetArtworkRevision: Int = 0
     @ObservationIgnored private var lastWidgetTrackID: String = ""
@@ -1100,14 +1099,6 @@ final class AppModel {
         let effectiveCrossfade = audioAutomixEnabled ? 0 : audioCrossfade
         audioEngine.tick(date: now, crossfade: effectiveCrossfade, replayGain: audioReplayGainEnabled)
         audioEngine.syncAutomixState()
-        if musicPiP.isPiPActive {
-            musicPiP.updatePlaybackState(
-                isPlaying: audioEngine.playing,
-                seconds: audioEngine.effectiveAudioSeconds,
-                duration: audioEngine.duration,
-                rate: Double(audioEngine.effectiveVarispeedRate)
-            )
-        }
 
         if let deadline = sleepTimer.deadline {
             let remaining = deadline.timeIntervalSince(now)
@@ -1336,75 +1327,26 @@ final class AppModel {
         } else {
             musicWidgets.append(sanitized)
         }
-        if activeMusicPiPWidgetID == sanitized.id || (musicPiP.isPiPActive && activeMusicPiPWidgetID == nil) {
-            activeMusicPiPWidgetID = sanitized.id
-            syncMusicPiPSnapshot()
-        }
+        syncHomeScreenWidgets(forceImmediate: true)
         persistSoon()
     }
 
     func removeMusicWidget(id: String) {
         musicWidgets.removeAll { $0.id == id }
-        if activeMusicPiPWidgetID == id {
-            activeMusicPiPWidgetID = musicWidgets.first?.id
-            if musicPiP.isPiPActive {
-                syncMusicPiPSnapshot()
-            }
-        }
+        syncHomeScreenWidgets(forceImmediate: true)
         persistSoon()
     }
 
     func moveMusicWidgets(from source: IndexSet, to destination: Int) {
         musicWidgets.move(fromOffsets: source, toOffset: destination)
+        syncHomeScreenWidgets(forceImmediate: true)
         persistSoon()
     }
 
-    func activePiPMusicWidget() -> MusicWidgetConfig {
-        if let id = activeMusicPiPWidgetID, let found = musicWidgets.first(where: { $0.id == id }) {
-            return found
-        }
-        return musicWidgets.first(where: { $0.family == .timeSyncedLyrics })
+    func activeHomeMusicWidget() -> MusicWidgetConfig {
+        return musicWidgets.first(where: { $0.family == .musicCard })
             ?? musicWidgets.first
-            ?? .defaultPiPLyrics
-    }
-
-    func syncMusicPiPSnapshot() {
-        let widget = activePiPMusicWidget()
-        let colorScheme: ColorScheme = theme.isDarkCanvas ? .dark : .light
-        let palette = MusicWidgetResolvedPalette.resolve(
-            config: widget,
-            theme: theme,
-            colorScheme: colorScheme,
-            artworkPalette: activeLyrics.artworkPalette,
-            artworkLuminance: activeLyrics.artworkLuminance,
-            isPiPRender: true,
-            reduceTransparency: true
-        )
-        let title = activeAudioItem?.title ?? (activeLyrics.title.isEmpty ? "Chưa phát bài hát" : activeLyrics.title)
-        let artist = activeAudioItem?.artist ?? activeAudioItem?.subtitle ?? activeLyrics.artist
-        let quality: String? = activeLyrics.resolvedIsPreview
-            ? "Preview"
-            : (activeLyrics.resolvedQuality?.badge ?? activeAudioItem?.badge)
-        musicPiP.updatePlaybackState(
-            isPlaying: audioEngine.playing,
-            seconds: audioEngine.effectiveAudioSeconds,
-            duration: audioEngine.duration,
-            rate: Double(audioEngine.effectiveVarispeedRate)
-        )
-        musicPiP.updateVisualState(
-            widget: widget,
-            title: title,
-            artist: artist,
-            qualityBadge: quality,
-            artwork: activeAudioArtwork,
-            palette: palette,
-            lines: activeLyrics.lines,
-            syncMode: activeLyrics.syncMode,
-            aiTranslations: activeLyrics.aiTranslations,
-            showAITranslation: activeLyrics.showAITranslation,
-            timeOffset: activeLyrics.timeOffset
-        )
-        syncHomeScreenWidgets()
+            ?? .defaultCDCard
     }
 
     /// Publishes the latest Now Playing metadata, downsampled `<= 240px` artwork, and bounded `<= 35` upcoming
@@ -1508,34 +1450,37 @@ final class AppModel {
             currentLyricLine: curLine,
             nextLyricLine: nextLine,
             currentLyricTranslation: curTrans,
-            activeCardStyleRaw: activePiPMusicWidget().style.rawValue
+            activeCardStyleRaw: activeHomeMusicWidget().style.rawValue
         )
 
         let capturedArtwork = artworkChanged ? artwork : nil
         let shouldRemoveArtwork = artworkChanged && artwork == nil
+        let previousWrite = widgetWriteTask
 
-        Task.detached(priority: .utility) {
-            var jpegData: Data? = nil
-            if let img = capturedArtwork {
-                jpegData = Self.downsampleWidgetArtworkJPEG(img, maxPixelDimension: 240)
-            }
+        widgetWriteTask = Task(priority: .utility) { [weak self] in
+            // Serialize writes so an older artwork downsample can never overwrite a newer track snapshot
+            await previousWrite?.value
+            let jpegData: Data? = capturedArtwork.flatMap { Self.downsampleWidgetArtworkJPEG($0, maxPixelDimension: 240) }
             MeineWidgetAppGroup.saveSnapshot(snapshot, artworkJPEG: jpegData, removeArtwork: shouldRemoveArtwork)
-        }
 
-        // Debounce WidgetCenter reloads >= 0.8s so seek/lyric ticks never exhaust WidgetKit's daily budget!
-        let now = Date()
-        if importantTransition && now.timeIntervalSince(lastWidgetReloadAt) >= 0.8 {
-            lastWidgetReloadAt = now
-            widgetReloadTask?.cancel()
-            WidgetCenter.shared.reloadAllTimelines()
-        } else if widgetReloadTask == nil || importantTransition {
-            widgetReloadTask?.cancel()
-            widgetReloadTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(850))
-                guard !Task.isCancelled, let self else { return }
-                self.lastWidgetReloadAt = Date()
-                self.widgetReloadTask = nil
-                WidgetCenter.shared.reloadAllTimelines()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                let now = Date()
+                if importantTransition && now.timeIntervalSince(self.lastWidgetReloadAt) >= 0.35 {
+                    self.lastWidgetReloadAt = now
+                    self.widgetReloadTask?.cancel()
+                    self.widgetReloadTask = nil
+                    WidgetCenter.shared.reloadAllTimelines()
+                } else if self.widgetReloadTask == nil || importantTransition {
+                    self.widgetReloadTask?.cancel()
+                    self.widgetReloadTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(importantTransition ? 350 : 850))
+                        guard !Task.isCancelled, let self else { return }
+                        self.lastWidgetReloadAt = Date()
+                        self.widgetReloadTask = nil
+                        WidgetCenter.shared.reloadAllTimelines()
+                    }
+                }
             }
         }
     }
@@ -1557,44 +1502,6 @@ final class AppModel {
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
         return resized.jpegData(compressionQuality: 0.72)
-    }
-
-    func toggleMusicPiP(widget: MusicWidgetConfig? = nil) {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else {
-            showHUD("Thiết bị không hỗ trợ PiP")
-            return
-        }
-        if let widget {
-            if musicPiP.isPiPActive && activeMusicPiPWidgetID == widget.id {
-                musicPiP.stopPiPIfActive()
-                return
-            }
-            startMusicPiP(widget: widget)
-            return
-        }
-        if musicPiP.isPiPActive {
-            musicPiP.stopPiPIfActive()
-        } else {
-            let target = activePiPMusicWidget()
-            startMusicPiP(widget: target)
-        }
-    }
-
-    func startMusicPiP(widget: MusicWidgetConfig) {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else {
-            showHUD("Thiết bị không hỗ trợ PiP")
-            return
-        }
-        cinemaSession.stopPiPIfActive()
-        ShortsPlayerPool.shared.stopPiPIfActive()
-        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
-        MediaRemoteCoordinator.shared.activate(.music)
-        activeMusicPiPWidgetID = widget.id
-        syncMusicPiPSnapshot()
-        let started = musicPiP.startOrTogglePiP(forceStart: true)
-        if !started {
-            showHUD("Không thể khởi động PiP nhạc lúc này")
-        }
     }
 
     func installGlobalMusicRemoteCommands() {
@@ -1671,10 +1578,10 @@ final class AppModel {
             },
             onLyricsLoaded: { [weak self] in
                 guard let self, self.activeAudioItem?.id == trackID else { return }
-                self.syncMusicPiPSnapshot()
+                self.syncHomeScreenWidgets()
             }
         )
-        syncMusicPiPSnapshot()
+        syncHomeScreenWidgets(forceImmediate: true)
 
         backgroundAdvanceTask = Task {
             let offlineURL = downloads.localMediaURL(sourceID: sid, itemID: trackID)
@@ -1787,7 +1694,7 @@ final class AppModel {
             }
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
-        syncMusicPiPSnapshot()
+        syncHomeScreenWidgets()
     }
 
     init() {
@@ -1806,38 +1713,6 @@ final class AppModel {
             guard let self else { return nil }
             return await self.refreshExpiredCloudItem(sourceIDKey: sourceIDKey, itemID: itemID, titleHint: titleHint)
         }
-        musicPiP.configureCallbacks(
-            onSetPlaying: { [weak self] shouldPlay in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if shouldPlay {
-                        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
-                        MediaRemoteCoordinator.shared.activate(.music)
-                        self.audioEngine.resume()
-                    } else {
-                        self.audioEngine.pause()
-                    }
-                    self.publishBackgroundNowPlaying()
-                }
-            },
-            onSkipInterval: { [weak self] delta in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let dur = max(self.audioEngine.duration, 0)
-                    let target = min(max(0, self.audioEngine.effectiveAudioSeconds + delta), dur > 0 ? dur : .greatestFiniteMagnitude)
-                    self.audioEngine.seek(to: target)
-                    self.publishBackgroundNowPlaying()
-                }
-            },
-            onRestoreUI: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if !self.isAudioPlayerVisible && !self.presentMiniPlayer && self.activeAudioItem != nil {
-                        self.presentMiniPlayer = true
-                    }
-                }
-            }
-        )
         MeineWidgetCommandRouter.shared.register { [weak self] cmd in
             guard let self else { return }
             switch cmd {
@@ -6608,7 +6483,6 @@ final class AppModel {
             theme.glassTintHex = blob.glassTintHex
             if let studio = blob.uiStudio { theme.uiStudio = studio }
             if let savedWidgets = blob.musicWidgets { musicWidgets = savedWidgets }
-            activeMusicPiPWidgetID = blob.activeMusicPiPWidgetID
             if let markers = blob.seriesSkipMarkers { seriesSkipMarkers = markers }
             if let cam = blob.cinemaAudioMode { cinemaAudioMode = cam }
             if let cvb = blob.cinemaVolumeBoost { cinemaVolumeBoost = min(max(cvb, 1.0), 2.0) }
@@ -7239,7 +7113,6 @@ final class AppModel {
             savedMihonRepos: savedMihonRepos,
             uiStudio: theme.uiStudio,
             musicWidgets: musicWidgets,
-            activeMusicPiPWidgetID: activeMusicPiPWidgetID,
             audioLyricAlignment: audioLyricAlignment,
             audioLyricDeviceOffsets: audioLyricDeviceOffsets.isEmpty ? nil : audioLyricDeviceOffsets,
             disabledLyricsTrackIDs: disabledLyricsTrackIDs.isEmpty ? nil : Array(disabledLyricsTrackIDs)
@@ -7636,7 +7509,6 @@ struct LibraryBlob: Codable, Sendable {
     var savedMihonRepos: [SavedMihonRepo]?
     var uiStudio: UIStudioConfig?
     var musicWidgets: [MusicWidgetConfig]?
-    var activeMusicPiPWidgetID: String?
     var audioLyricAlignment: LyricTextAlignment?
     var audioLyricDeviceOffsets: [String: Double]?
     var disabledLyricsTrackIDs: [String]?

@@ -2237,18 +2237,20 @@ struct CinemaPlayerView: View {
                     }
                     .buttonStyle(MeineButtonStyle(landscapeLocked ? .primary : .secondary, compact: true))
 
-                    Button {
-                        if app.cinemaSession.isPiPActive {
-                            togglePiP()
-                            activeModal = nil
-                        } else {
-                            pendingPiPAfterSheetDismiss = true
-                            activeModal = nil
+                    if !host.usingVLC {
+                        Button {
+                            if app.cinemaSession.isPiPActive {
+                                togglePiP()
+                                activeModal = nil
+                            } else {
+                                pendingPiPAfterSheetDismiss = true
+                                activeModal = nil
+                            }
+                        } label: {
+                            Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
                         }
-                    } label: {
-                        Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
+                        .buttonStyle(MeineButtonStyle(pipWanted ? .primary : .secondary, compact: true))
                     }
-                    .buttonStyle(MeineButtonStyle(pipWanted ? .primary : .secondary, compact: true))
 
                     CinemaAirPlayButton(tint: UIColor.label, activeTint: UIColor(app.theme.filledAccentColor))
                         .frame(width: 48, height: 44)
@@ -5360,12 +5362,10 @@ struct CinemaPlayerView: View {
             if let err = driveRes.errorMessage { return (out, err) }
             out = driveRes.url
         }
-        if !isLiveChannel && app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(out) {
-            return (await LocalHLSProxyServer.shared.proxiedURL(for: out), nil)
-        }
         if !out.isFileURL {
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: out)
-            let useChunkBuf = !isLiveChannel && !HLSAdCleaner.isHLSURL(out)
+            let isHLS = HLSAdCleaner.isHLSURL(out)
+            let useChunkBuf = !isLiveChannel && !isHLS
                 && (DrivePublicResolver.isGoogleDriveDownloadURL(out) || CloudMediaTypeSniffer.isCloudHost(out))
             if LocalMediaHeaderProxy.needsRelay(for: out, headers: hdrs, includeReferer: true) || useChunkBuf {
                 return (
@@ -5377,6 +5377,9 @@ struct CinemaPlayerView: View {
                     ),
                     nil
                 )
+            }
+            if !isLiveChannel && app.cinemaHLSAdBlockEnabled && isHLS {
+                return (await LocalHLSProxyServer.shared.proxiedURL(for: out), nil)
             }
         }
         return (out, nil)
