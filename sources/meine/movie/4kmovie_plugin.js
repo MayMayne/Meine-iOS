@@ -47,9 +47,9 @@ function getManifest() {
   function getHomeSections() {
       /* localStorage.clear(); // disabled: làm mất lịch sử/cache */
       return JSON.stringify([
-          {"slug": "/api/themoviedb?endpoint=movie/now_playing&language=vi-VN","title": "Phim Chiếu Rạp","type": "Horizontal"},
-          {"slug": "/api/themoviedb?endpoint=tv/top_rated&language=vi-VN","title": "TV SHOW Hot","type": "Horizontal"},
           {"slug": "/api/themoviedb?endpoint=movie/top_rated&language=vi-VN","title": "Phim Lẻ Hot","type": "Horizontal"},
+          {"slug": "/api/themoviedb?endpoint=movie/popular&language=vi-VN","title": "Phim Chiếu Rạp","type": "Horizontal"},
+          {"slug": "/api/themoviedb?endpoint=tv/top_rated&language=vi-VN","title": "TV SHOW Hot","type": "Horizontal"},
            {"slug": "/api/themoviedb?endpoint=trending/movie/day&language=vi-VN","title": "Phim Mới","type": "Grid"},
       ]);
   }

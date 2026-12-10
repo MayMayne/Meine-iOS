@@ -2,10 +2,208 @@
   "schema": "meine.music.repo.v1",
   "category": "music",
   "name": "Meine Nhạc",
-  "description": "Kho nguồn Nhạc đầy đủ (87 nguồn từ SoundCloud, Audius, Deezer, NetEase, MusicFree, ZongZi & LX Music) — toàn bộ 17 API lời bài hát tự động đồng bộ ngầm",
+  "description": "Kho nguồn Nhạc đầy đủ (87 nguồn nhạc + 13 API lời bài hát tự động gồm LrcMux, Megalobiz, Paxsenix, NetEase, KuGou & MusicFree)",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
   "verifiedAt": "2026-12-10",
   "plugins": [
+    {
+      "key": "mf_lrcmux",
+      "name": "LrcMux (Word-Synced)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · LrcMux",
+      "version": "1.0.0",
+      "file": "mf_lrcmux.js",
+      "badges": [
+        "Word-Sync",
+        "ELRC",
+        "Global"
+      ],
+      "description": "API lời bài hát đồng bộ từng chữ từ api.lrcmux.dev (hỗ trợ nhạc Việt, US-UK, K-Pop, J-Pop)."
+    },
+    {
+      "key": "mf_megalobiz",
+      "name": "Megalobiz Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · Megalobiz",
+      "version": "1.0.0",
+      "file": "mf_megalobiz.js",
+      "badges": [
+        "Synced LRC",
+        "Global"
+      ],
+      "description": "Kho lời bài hát LRC đồng bộ thời gian từ api.megalobiz.com."
+    },
+    {
+      "key": "mf_geciqianxun",
+      "name": "GeciQianXun Lyrics (歌词千寻)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "0.0.0",
+      "file": "mf_geciqianxun.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (GeciQianXun Lyrics (歌词千寻))."
+    },
+    {
+      "key": "mf_geciwang",
+      "name": "GeciWang Lyrics (歌词网)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "0.0.0",
+      "file": "mf_geciwang.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (GeciWang Lyrics (歌词网))."
+    },
+    {
+      "key": "mf_lrc_migu",
+      "name": "MiGu Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "1.0.0",
+      "file": "mf_lrc_migu.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (MiGu Lyrics)."
+    },
+    {
+      "key": "mf_lrc_netease",
+      "name": "NetEase Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "1.0.0",
+      "file": "mf_lrc_netease.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (NetEase Lyrics)."
+    },
+    {
+      "key": "mf_lrc_qishui",
+      "name": "QiShui Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "1.0.0",
+      "file": "mf_lrc_qishui.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (QiShui Lyrics)."
+    },
+    {
+      "key": "mf_lrc_streetvoice",
+      "name": "StreetVoice Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "1.0.0",
+      "file": "mf_lrc_streetvoice.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (StreetVoice Lyrics)."
+    },
+    {
+      "key": "mf_lrc_udio",
+      "name": "Udio Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "0.0.0",
+      "file": "mf_lrc_udio.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (Udio Lyrics)."
+    },
+    {
+      "key": "mf_lrc_wangyi",
+      "name": "WangYi Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "2025.09.14",
+      "file": "mf_lrc_wangyi.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (WangYi Lyrics)."
+    },
+    {
+      "key": "mf_lrc_xiaogou",
+      "name": "XiaoGou Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "0.3.0",
+      "file": "mf_lrc_xiaogou.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (XiaoGou Lyrics)."
+    },
+    {
+      "key": "mf_lrc_xiaoyun",
+      "name": "XiaoYun Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "0.3.0",
+      "file": "mf_lrc_xiaoyun.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (XiaoYun Lyrics)."
+    },
+    {
+      "key": "mf_lrc_zongzi",
+      "name": "ZongZi Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "MusicFree · Lyrics",
+      "version": "20.10.38",
+      "file": "mf_lrc_zongzi.js",
+      "badges": [
+        "Synced LRC"
+      ],
+      "description": "API lời bài hát tự động đồng bộ (ZongZi Lyrics)."
+    },
     {
       "key": "soundcloud",
       "name": "SoundCloud",

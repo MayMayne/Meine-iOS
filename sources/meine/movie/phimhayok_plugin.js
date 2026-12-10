@@ -1,6 +1,5 @@
 var iddomain = "phimhayok"
-BASEURL = "https://vkey.vn/" + iddomain;
-//BASEURL = "https://phimhayok5.site";
+BASEURL = "https://phimhayok5.site";
 BASEAPI = "https://api-client.phimhayok.net"
 var popup_html = "";
 
@@ -40,17 +39,17 @@ function getManifest() {
 }
 
 if (typeof httpRequest === "function") {
-  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {method: "POST"});
+  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
   if (res && res.isSuccessful) {
     var resobj = JSON.parse(res.body);
-    BASEURL = resobj[iddomain].new;   
+    if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;   
   } else {
     BASEURL = "https://phimhayok5.site"
-    BASEURL = "https://vkey.vn/" + iddomain;
+    BASEURL = "https://phimhayok5.site";
   }
 } else {
   BASEURL = "https://phimhayok5.site"
-  BASEURL = "https://vkey.vn/" + iddomain;
+  BASEURL = "https://phimhayok5.site";
 }
 
 BASELINK = BASEURL;

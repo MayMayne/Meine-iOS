@@ -547,35 +547,104 @@
   }
 
 function parseDetailResponse(html, url) {
-  console.log("parseDetailResponse [Tầng 1]: " + url);
+  console.log("parseDetailResponse [Direct 4-tier]: " + url);
   try {
+    var regex = /<iframe\b[^>]*\bid=["']iframeStream["'][^>]*\bsrc=["']([^"']+)["']/i;
+    var match = String(html || "").match(regex);
+    if (!match) {
+      match = String(html || "").match(/<iframe\b[^>]*\bsrc=["'](https?:\/\/[^"']*embed[^"']*)["']/i);
+    }
+    var src = match ? match[1].replace(/&amp;/g, "&").trim() : "";
+    if (!src) {
+      return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
+    }
+    var ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-// Bắt thẻ <iframe ... id="iframeStream" ... src="..."
-const regex = /<iframe\b[^>]*\bid=["']iframeStream["'][^>]*\bsrc=["']([^"']+)["']/i;
+    if (typeof httpRequest === "function") {
+      try {
+        var r1 = httpRequest(src, { method: "GET", headers: { "User-Agent": ua, "Referer": BASEURL + "/" } });
+        var h1 = (r1 && r1.body) ? String(r1.body) : "";
+        var videoIdMatch = h1.match(/var\s+videoId\s*=\s*['"]([^'"]+)['"]/i) || src.match(/[?&]id=([^&]+)/i);
+        var videoId = videoIdMatch ? videoIdMatch[1] : "";
+        var subIdMatch = h1.match(/var\s+subId\s*=\s*['"]([^'"]*)['"]/i);
+        var subId = subIdMatch ? subIdMatch[1] : "";
+        var webMatch = h1.match(/var\s+web\s*=\s*['"]([^'"]+)['"]/i);
+        var web = webMatch ? webMatch[1] : "phimfun.net";
+        var cdnMatch = h1.match(/var\s+cdn\s*=\s*['"]([^'"]+)['"]/i);
+        var cdn = cdnMatch ? cdnMatch[1] : "https://cdn4.bitluna.shop";
+        var langMatch = h1.match(/var\s+lang\s*=\s*['"]([^'"]+)['"]/i);
+        var lang = langMatch ? langMatch[1] : "vi";
+        var domMatch = src.match(/^(https?:\/\/[^\/]+)/i);
+        var targetDomain = domMatch ? domMatch[1] : "https://moviking.neuronix.sbs";
 
-const match = html.match(regex);
-const src = match ? match[1] : null;
+        if (videoId) {
+          var postBody = "renderer=" + encodeURIComponent("ANGLE (Software, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0)") +
+                         "&id=" + encodeURIComponent(videoId) +
+                         "&videoId=" + encodeURIComponent(videoId) +
+                         "&domain=" + encodeURIComponent(src);
+          var r2 = httpRequest(targetDomain + "/geturl", {
+            method: "POST",
+            headers: {
+              "User-Agent": ua,
+              "Referer": targetDomain + "/",
+              "Origin": targetDomain,
+              "Content-Type": "application/x-www-form-urlencoded",
+              "X-Requested-With": "XMLHttpRequest"
+            },
+            body: postBody
+          });
+          var tokenData = (r2 && r2.body) ? String(r2.body).trim() : "";
+          if (tokenData && tokenData.indexOf("<html") === -1) {
+            var finalStreamUrl = cdn + "/streaming?id=" + videoId +
+                                 "&subId=" + subId +
+                                 "&web=" + web +
+                                 "&" + tokenData +
+                                 "&cdn=" + encodeURIComponent(cdn) +
+                                 "&lang=" + lang;
+            var r3 = httpRequest(finalStreamUrl, {
+              method: "GET",
+              headers: { "User-Agent": ua, "Referer": targetDomain + "/", "Origin": targetDomain }
+            });
+            var h3 = (r3 && r3.body) ? String(r3.body) : "";
+            if (h3) {
+              var result = extractMediaInfo(h3, finalStreamUrl);
+              if (result && result.link) {
+                var cdnOrigin = cdn;
+                var cm = result.link.match(/^(https?:\/\/[^\/]+)/i);
+                if (cm) cdnOrigin = cm[1];
+                var subtitlesOut = [];
+                if (result.sub) {
+                  subtitlesOut.push({ lang: "Vietnamese", url: result.sub, mimeType: "text/vtt" });
+                }
+                return JSON.stringify({
+                  url: result.link,
+                  mimeType: "application/x-mpegURL",
+                  isEmbed: false,
+                  headers: { "User-Agent": ua, "Referer": cdnOrigin + "/", "Origin": cdnOrigin },
+                  subtitles: subtitlesOut
+                });
+              }
+            }
+          }
+        }
+      } catch (eDirect) {
+        console.log("[phimfun direct resolve fallback]", eDirect);
+      }
+    }
 
-console.log(src);
-// Kết quả: https://moviking.neuronix.sbs/embed?id=0979bf3465cb4047ad3e36e05dff77d7&amp;web=phimfun.net&amp;lang=vi      
-         return JSON.stringify({
-          url: src,
-          isEmbed: true, // Bật isEmbed để App tiếp tục chuỗi Fetch
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://moviking.neuronix.sbs/",
-            "Origin": "https://moviking.neuronix.sbs"
-          },
-          datasend: 1
-        });
-
+    return JSON.stringify({
+      url: src,
+      isEmbed: true,
+      headers: {
+        "User-Agent": ua,
+        "Referer": "https://moviking.neuronix.sbs/",
+        "Origin": "https://moviking.neuronix.sbs",
+        "Sniffer": "true"
+      }
+    });
   } catch (e) {
     console.log("[Lỗi parseDetailResponse]", e);
-      return JSON.stringify({ 
-        url: "https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4", 
-        mimeType: "video/mp4", 
-        isEmbed: false, headers: {}, subtitles: [] 
-      });
+    return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
   }
 }
 

@@ -4,11 +4,11 @@ var iddomain = "chophim";
 var NEWDOMAIN = true;
 if (NEWDOMAIN && typeof httpRequest === "function") {
     try {
-        var _vaxDomainRes = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", { method: "POST" });
+        var _vaxDomainRes = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
         if (_vaxDomainRes && _vaxDomainRes.isSuccessful) {
             var _vaxDomainObj = JSON.parse(_vaxDomainRes.body);
             if (_vaxDomainObj && _vaxDomainObj[iddomain] && _vaxDomainObj[iddomain].new) {
-                BASEURL = _vaxDomainObj[iddomain].new;
+                if (_vaxDomainObj && _vaxDomainObj[iddomain] && _vaxDomainObj[iddomain].new && String(_vaxDomainObj[iddomain].new).indexOf("http") === 0) BASEURL = _vaxDomainObj[iddomain].new;
             }
         }
     } catch (e) {}

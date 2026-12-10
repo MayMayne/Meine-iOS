@@ -1,3 +1,89 @@
+/* Meine v5.28 JavaScriptCore DOMParser polyfill backed by native _$() */
+if (typeof DOMParser === "undefined") {
+  function __MNode(jq) {
+    this._jq = jq;
+  }
+  __MNode.prototype.querySelector = function(sel) {
+    if (!this._jq || !this._jq.length) return null;
+    var r = this._jq.find(sel);
+    return (r && r.length > 0) ? new __MNode(r.first()) : null;
+  };
+  __MNode.prototype.querySelectorAll = function(sel) {
+    if (!this._jq || !this._jq.length) return [];
+    var r = this._jq.find(sel);
+    if (!r || !r.length) return [];
+    var out = [];
+    for (var i = 0; i < r.length; i++) out.push(new __MNode(r.eq(i)));
+    return out;
+  };
+  __MNode.prototype.getElementById = function(id) {
+    return this.querySelector("#" + String(id || "").replace(/^#/, ""));
+  };
+  __MNode.prototype.getAttribute = function(k) {
+    if (!this._jq || !this._jq.length) return null;
+    var v = this._jq.attr(k);
+    return (v === undefined || v === null || v === "") ? null : String(v);
+  };
+  __MNode.prototype.remove = function() {
+    if (this._jq && this._jq.remove) this._jq.remove();
+  };
+  Object.defineProperty(__MNode.prototype, "textContent", {
+    get: function() { return this._jq ? String(this._jq.text() || "") : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "innerHTML", {
+    get: function() { return this._jq ? String(this._jq.html() || "") : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "tagName", {
+    get: function() { return (this._jq && this._jq.tagName) ? String(this._jq.tagName() || "").toUpperCase() : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "className", {
+    get: function() { return this.getAttribute("class") || ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "classList", {
+    get: function() {
+      var cls = (this.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+      return {
+        contains: function(c) { return cls.indexOf(c) >= 0; },
+        length: cls.length
+      };
+    }
+  });
+  Object.defineProperty(__MNode.prototype, "id", {
+    get: function() { return this.getAttribute("id") || ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "attributes", {
+    get: function() {
+      var list = [];
+      try {
+        var oh = (this._jq && this._jq.outerHtml) ? String(this._jq.outerHtml() || "") : "";
+        var openTag = oh.match(/^<[^\s>]+([^>]*)>/);
+        if (openTag && openTag[1]) {
+          var re = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+          var m;
+          while ((m = re.exec(openTag[1])) !== null) {
+            list.push({ name: m[1], value: m[2] !== undefined ? m[2] : (m[3] || "") });
+          }
+        }
+      } catch (e) {}
+      return list;
+    }
+  });
+  Object.defineProperty(__MNode.prototype, "children", {
+    get: function() {
+      if (!this._jq || !this._jq.children) return [];
+      var ch = this._jq.children();
+      var out = [];
+      for (var i = 0; i < ch.length; i++) out.push(new __MNode(ch.eq(i)));
+      return out;
+    }
+  });
+  function DOMParser() {}
+  DOMParser.prototype.parseFromString = function(html) {
+    var root = (typeof _$ === "function") ? _$(String(html || "")) : null;
+    return new __MNode(root);
+  };
+}
+
 /* ═══════════════════════════════════════════════════════════════
    METRUYENHOTVN.COM — VAAPP NOVEL PLUGIN
    Type: NOVEL — Mode: pattern (chuong-N, linear 1→N)
@@ -46,9 +132,10 @@ function _qText(root, sel) {
 function _getParagraphText(el) {
   if (!el) return '';
 
-  /* Tìm attribute không phải class / style */
+  /* Tìm attribute dữ liệu (bỏ qua class / style / id / on*) */
   for (const attr of el.attributes) {
-    if (attr.name !== 'class' && attr.name !== 'style') {
+    const an = String(attr.name || '').toLowerCase();
+    if (an !== 'class' && an !== 'style' && an !== 'id' && an.indexOf('on') !== 0) {
       const v = attr.value;
       if (v && v.trim()) return v.trim();
     }
@@ -398,7 +485,7 @@ function parseMovieDetail(html, apiUrl, datasend) {
    PARSE DETAIL RESPONSE — giải obfuscated content
    ═══════════════════════════════════════════════════════════════ */
 
-async function parseDetailResponse(html, apiUrl, datasend) {
+function parseDetailResponse(html, apiUrl, datasend) {
   try {
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const chapterC = doc.querySelector('.chapter-c');
@@ -460,7 +547,7 @@ async function parseDetailResponse(html, apiUrl, datasend) {
 
     if (!content || content.length < 50) {
       console.log('[metruyenhot] content too short: ' + content.length);
-      return {};
+      return JSON.stringify({});
     }
 
     /* Title chương */
@@ -475,14 +562,14 @@ async function parseDetailResponse(html, apiUrl, datasend) {
 
     console.log('[metruyenhot] content: ' + content.length + ' chars');
 
-    return {
+    return JSON.stringify({
       isEmbed: false,
       content,
       title,
       bookTitle
-    };
+    });
   } catch (e) {
     console.log('[metruyenhot] parseDetailResponse err: ' + e.message);
-    return {};
+    return JSON.stringify({});
   }
 }

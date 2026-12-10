@@ -613,9 +613,11 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
       console.log("Stream:\n" + stream)
         return JSON.stringify({
             url: stream,
-            mimeType: "video/mp4",
+            isEmbed: true,
             headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer": "https://abysscdn.com/",
+                "Sniffer": "true"
             }
         });
     } catch (error) {

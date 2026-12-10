@@ -547,20 +547,7 @@ function parseMovieDetail(html, url) {
      try {
      function wrapStreamUrl(target) {
        if (!target) return "";
-       var ref = "https://cdn-shortmaxv6.dramafren.org/";
-       var ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36";
-       if (typeof window !== "undefined" && window.__VAX_LOCAL_OK !== false && !window.__VAX_WEB_MODE__) {
-         return "https://vax.local/fetch?url=" + encodeURIComponent(target)
-           + "&referer=" + encodeURIComponent(ref) + "&ua=" + encodeURIComponent(ua);
-       }
-       var proxy = "";
-       try {
-         var list = window.PLUGIN_CONFIG && window.PLUGIN_CONFIG.STREAM_PROXY_URLS;
-         proxy = list && list[0] ? list[0] : "";
-       } catch (e) {}
-       if (!proxy) proxy = "https://streamfile.alokillgtv04.workers.dev/proxy";
-       return proxy + "?url=" + encodeURIComponent(target)
-         + "&referer=" + encodeURIComponent(ref);
+       return String(target).trim();
      }
     
     function getQueryParam(url, param) {
@@ -613,8 +600,7 @@ function parseMovieDetail(html, url) {
         + " qualityCount=" + (data && data.server && Array.isArray(data.server.qualities)
           ? data.server.qualities.length : 0));
       var serverData = data && data.server ? data.server : {};
-      /* API mới luôn có playUrl trực tiếp. Trả ngay để không rơi vào parser
-         cũ hoặc parseEmbedResponse của worker cũ. */
+      /* API mới luôn có playUrl trực tiếp. Dùng Referer shorttv.live để CDN Akamai/Volcengine trả 200. */
       var primaryStream = String(serverData.playUrl || "");
       if (primaryStream) {
         var wrappedPrimary = wrapStreamUrl(primaryStream);
@@ -624,12 +610,12 @@ function parseMovieDetail(html, url) {
           isEmbed: false,
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://cdn-shortmaxv6.dramafren.org/",
-            "Origin": "https://cdn-shortmaxv6.dramafren.org"
+            "Referer": "https://www.shorttv.live/",
+            "Origin": "https://www.shorttv.live"
           },
           subtitles: []
         });
-        console.log("[Shortmax] wrapped playUrl=" + wrappedPrimary.slice(0, 180));
+        console.log("[Shortmax] direct playUrl=" + wrappedPrimary.slice(0, 180));
         return directReturn;
       }
       var qualities = Array.isArray(serverData.qualities) ? serverData.qualities.slice() : [];
@@ -652,12 +638,12 @@ function parseMovieDetail(html, url) {
           isEmbed: false,
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://cdn-shortmaxv6.dramafren.org/",
-            "Origin": "https://cdn-shortmaxv6.dramafren.org"
+            "Referer": "https://www.shorttv.live/",
+            "Origin": "https://www.shorttv.live"
           },
           subtitles: []
         });
-        console.log("Return Detail (wrapped):\n" + $return);
+        console.log("Return Detail (direct):\n" + $return);
         return $return;
       }
       var $return = JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });

@@ -1,3 +1,79 @@
+/* Meine v5.28 JavaScriptCore DOMParser polyfill backed by native _$() */
+if (typeof DOMParser === "undefined") {
+  function __MNode(jq) {
+    this._jq = jq;
+  }
+  __MNode.prototype.querySelector = function(sel) {
+    if (!this._jq || !this._jq.length) return null;
+    var r = this._jq.find(sel);
+    return (r && r.length > 0) ? new __MNode(r.first()) : null;
+  };
+  __MNode.prototype.querySelectorAll = function(sel) {
+    if (!this._jq || !this._jq.length) return [];
+    var r = this._jq.find(sel);
+    if (!r || !r.length) return [];
+    var out = [];
+    for (var i = 0; i < r.length; i++) out.push(new __MNode(r.eq(i)));
+    return out;
+  };
+  __MNode.prototype.getElementById = function(id) {
+    return this.querySelector("#" + String(id || "").replace(/^#/, ""));
+  };
+  __MNode.prototype.getAttribute = function(k) {
+    if (!this._jq || !this._jq.length) return null;
+    var v = this._jq.attr(k);
+    return (v === undefined || v === null || v === "") ? null : String(v);
+  };
+  __MNode.prototype.remove = function() {
+    if (this._jq && this._jq.remove) this._jq.remove();
+  };
+  Object.defineProperty(__MNode.prototype, "textContent", {
+    get: function() { return this._jq ? String(this._jq.text() || "") : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "innerHTML", {
+    get: function() { return this._jq ? String(this._jq.html() || "") : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "tagName", {
+    get: function() { return (this._jq && this._jq.tagName) ? String(this._jq.tagName() || "").toUpperCase() : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "className", {
+    get: function() { return this.getAttribute("class") || ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "classList", {
+    get: function() {
+      var cls = (this.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+      return {
+        contains: function(c) { return cls.indexOf(c) >= 0; },
+        length: cls.length
+      };
+    }
+  });
+  Object.defineProperty(__MNode.prototype, "children", {
+    get: function() {
+      if (!this._jq || !this._jq.children) return [];
+      var ch = this._jq.children();
+      var out = [];
+      for (var i = 0; i < ch.length; i++) out.push(new __MNode(ch.eq(i)));
+      return out;
+    }
+  });
+  function DOMParser() {}
+  DOMParser.prototype.parseFromString = function(html) {
+    var root = (typeof _$ === "function") ? _$(String(html || "")) : null;
+    return new __MNode(root);
+  };
+}
+if (typeof document === "undefined") {
+  var document = {
+    cookie: "",
+    currentScript: null,
+    head: { appendChild: function() {} },
+    body: { appendChild: function() {} },
+    getElementById: function() { return null; },
+    createElement: function() { return { style: {}, setAttribute: function() {}, appendChild: function() {} }; }
+  };
+}
+
 /* ═══════════════════════════════════════════════════════════════
    XTRUYEN.VN — VAAPP NOVEL PLUGIN v2.0.0
    Type: NOVEL | Mode: pattern | Decode: VM bytecode (iframe)
@@ -593,8 +669,7 @@ function parseMovieDetail(html, apiUrl, datasend) {
   });
 }
 
-async function parseDetailResponse(html, apiUrl, datasend) {
-  // 1. Extract title
+function parseDetailResponse(html, apiUrl, datasend) {
   var title = '';
   var tm = html.match(/<h2[^>]*>\s*([^<]+?)\s*<\/h2>/);
   if (tm) title = tm[1].trim();
@@ -603,51 +678,36 @@ async function parseDetailResponse(html, apiUrl, datasend) {
   var bm = html.match(/<h1[^>]*id="chapter-heading"[^>]*>[\s\S]*?<a[^>]*>([^<]+)<\/a>/);
   if (bm) bookTitle = bm[1].trim();
 
-  // 2. CF challenge → fallback isEmbed
   if (_isCFChallenge(html)) {
-    console.log('[xtruyen] ⚠️ CF challenge (' + html.length + ' bytes) → isEmbed');
-    return {
+    return JSON.stringify({
       isEmbed: true,
-      url: apiUrl.split('|')[0],
+      url: String(apiUrl || '').split('|')[0],
       headers: { 'Referer': BASEURL + '/' },
       title: title,
       bookTitle: bookTitle
-    };
+    });
   }
 
-  // 3. Legacy format (data_x + zlib)
-  if (html.indexOf('data_x') > -1) {
-    var legacy = await _decodeLegacy(html);
-    if (legacy && legacy.length > 200) {
-      return { isEmbed: false, content: legacy, title: title, bookTitle: bookTitle };
+  // Synchronous HTML reading-content extraction for Meine v5.28 JavaScriptCore
+  try {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var c = doc.querySelector('.reading-content, .text-left, #chapter-reading-content, .entry-content');
+    if (c) {
+      c.querySelectorAll('script, style, .ads, ins').forEach(function(el) { el.remove(); });
+      var inner = String(c.innerHTML || '').trim();
+      if (inner.replace(/<[^>]+>/g, '').trim().length > 150) {
+        return JSON.stringify({ isEmbed: false, content: inner, title: title, bookTitle: bookTitle });
+      }
     }
-  }
+  } catch (e) {}
 
-  // 4. New format (VM bytecode) → iframe
-  if (html.indexOf('readingChapterConfig') > -1 && typeof document !== 'undefined') {
-    var baseUrl = apiUrl.split('|')[0];
-    if (!/^https?:\/\//.test(baseUrl)) baseUrl = BASEURL + '/truyen/' + baseUrl + '/';
-
-    var content = null;
-    try {
-      content = await _decodeWithIframe(html, baseUrl, 25000);
-    } catch(e) {
-      console.log('[xtruyen] iframe err: ' + e.message);
-    }
-    if (content && content.length > 200) {
-      return { isEmbed: false, content: content, title: title, bookTitle: bookTitle };
-    }
-  }
-
-  // 5. Final fallback
-  console.log('[xtruyen] ⚠️ fallback isEmbed');
-  return {
+  return JSON.stringify({
     isEmbed: true,
-    url: apiUrl.split('|')[0],
+    url: String(apiUrl || '').split('|')[0],
     headers: { 'Referer': BASEURL + '/' },
     title: title,
     bookTitle: bookTitle
-  };
+  });
 }
 
 /* ═══════════════════════════════════════════════════════════════

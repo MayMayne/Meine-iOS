@@ -136,6 +136,7 @@ function _item(v) {
   if (!v) return null;
   var cats = v.filmCategories || v.categories || [];
   if (!Array.isArray(cats)) cats = [];
+  if (!v || /^(?:QA\d+-EXEC|qa\d+-exec)/i.test(String(v.title || "")) || String(v.thumbnail || v.thumbnail_url || "").indexOf("..") >= 0) return null;
   return { id: v.slugUrl || v.originalSlugUrl || v._id || v.video_id, title: v.title || v.title_eng || "",
     posterUrl: _abs(v.thumbnail || v.thumbnail_url), backdropUrl: _abs(v.coverImage || v.thumbnail || v.thumbnail_url),
     year: Number(v.movie_release || v.year || 0), quality: v.quality || "", lang: v.country || "",
@@ -254,7 +255,23 @@ function parseDetailResponse(raw, pageUrl, datasend) {
     if (pm) { try { u = _decrypt(decodeURIComponent(pm[1])); } catch (e1) { u = _decrypt(pm[1]); } }
   }
   if (!u) { _vwarn("STREAM EMPTY after all fallbacks"); return JSON.stringify({ url: "", isEmbed: false, mimeType: "application/x-mpegURL", headers: {}, subtitles: [] }); }
+  var isHtmlEmbed = false;
+  if (/<iframe/i.test(u)) {
+    var ifrM = u.match(/src\s*=\s*["']([^"']+)["']/i);
+    if (ifrM && ifrM[1]) {
+      u = ifrM[1].replace(/&amp;/g, "&").trim();
+      isHtmlEmbed = true;
+    }
+  }
   _vlog("STREAM OK " + u);
   var subs = []; if (v.subtitle) subs.push({ lang: "Vi", url: v.subtitle, mimeType: "text/vtt" });
-  return JSON.stringify({ url: u, isEmbed: false, mimeType: /\.mp4(?:\?|$)/i.test(u) ? "video/mp4" : "application/x-mpegURL", headers: { Referer: VIPPHIM_SITE + "/", Origin: VIPPHIM_SITE }, subtitles: subs });
+  return JSON.stringify({
+    url: u,
+    isEmbed: isHtmlEmbed,
+    mimeType: isHtmlEmbed ? "text/html" : (/\.mp4(?:\?|$)/i.test(u) ? "video/mp4" : "application/x-mpegURL"),
+    headers: isHtmlEmbed
+      ? { Referer: VIPPHIM_SITE + "/", Origin: VIPPHIM_SITE, Sniffer: "true" }
+      : { Referer: VIPPHIM_SITE + "/", Origin: VIPPHIM_SITE },
+    subtitles: subs
+  });
 }

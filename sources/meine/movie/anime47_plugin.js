@@ -8,15 +8,13 @@ var popup_html = "";
 NEWDOMAIN = true;
 if (NEWDOMAIN) {
     if (typeof httpRequest === "function") {
-        var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {
-            method: "POST"
-        });
+        var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
         if (res && res.isSuccessful) {
             console.log("Lấy đc data")
             var resobj = JSON.parse(res.body);
             if (resobj[iddomain]) {
                 console.log("Lấy đc domain")
-                BASEURL = resobj[iddomain].new;
+                if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;
             }
         } 
     } 
@@ -481,52 +479,49 @@ function parseDetailResponse(html, url) {
 }
 
 function parseEmbedResponse(html, url) {
-    log("parseEmbedResponse [url]: " + url);
+    console.log("parseEmbedResponse [url]: " + url);
     try {
-        var customJS = clearJS(rawJS);
-        var m3u8Content = html;
+        var m3u8Content = String(html || "");
 
         // 1. Tách lấy đường dẫn /m3u8/... từ nội dung html
         var parts = m3u8Content.split(/\s+/);
         var targetPath = "";
         for (var i = 0; i < parts.length; i++) {
             var item = parts[i].trim();
-            if (item.indexOf("/m3u8/") === 0 || item.indexOf("http") === 0) {
+            if (item.indexOf("/m3u8/") === 0 || (item.indexOf("http") === 0 && /\.m3u8|\/m3u8\/|\/file\//i.test(item))) {
                 targetPath = item;
                 break;
             }
         }
 
-        // 2. Tạo link full m3u8 HTTP
-        var realM3u8Url = targetPath.indexOf("http") === 0 ? targetPath : "https://pl.vlogphim.net" + targetPath;
+        // 2. Tạo link full m3u8 HTTP (nếu html đã là #EXTM3U hợp lệ thì giữ nguyên url hiện tại)
+        var realM3u8Url = "";
+        if (targetPath) {
+            realM3u8Url = targetPath.indexOf("http") === 0 ? targetPath : "https://pl.vlogphim.net" + targetPath;
+        } else if (m3u8Content.indexOf("#EXTM3U") >= 0 && url && String(url).indexOf("http") === 0) {
+            realM3u8Url = String(url).split("|")[0];
+        } else if (url && String(url).indexOf("http") === 0) {
+            realM3u8Url = String(url).split("|")[0];
+        }
 
         // --- BỔ SUNG: Đọc danh sách phụ đề từ localStorage ---
         var subsObject = [];
         try {
-            // Thử trích xuất ID từ URL embed nếu có (ví dụ: .../file/8a93...)
-            var urlMatch = url.match(/\/file\/([a-zA-Z0-9]+)/);
+            var urlMatch = String(url || "").match(/\/file\/([a-zA-Z0-9]+)/);
             var fileId = urlMatch ? urlMatch[1] : "";
-            
             var savedSubs = null;
-            if (fileId) {
-                savedSubs = localStorage.getItem("subtitles_" + fileId);
+            if (typeof localStorage !== "undefined") {
+                if (fileId) savedSubs = localStorage.getItem("subtitles_" + fileId);
+                if (!savedSubs) savedSubs = localStorage.getItem("latest_subtitles");
             }
-            
-            // Nếu không tìm thấy theo ID, lấy từ key phụ đề mới nhất
-            if (!savedSubs) {
-                savedSubs = localStorage.getItem("latest_subtitles");
-            }
-
-            if (savedSubs) {
-                subsObject = JSON.parse(savedSubs);
-            }
+            if (savedSubs) subsObject = JSON.parse(savedSubs);
         } catch (subErr) {
             console.log("[Lỗi đọc subtitles từ localStorage]:", subErr);
         }
 
         console.log("Link stream HTTP gửi Player:", realM3u8Url);
 
-        // 3. Trả về JSON hoàn chỉnh kèm phụ đề đã lưu
+        // 3. Trả về JSON hoàn chỉnh kèm phụ đề đã lưu (không gắn Custom-Js cho link HLS trực tiếp)
         return JSON.stringify({
             url: realM3u8Url,
             mimeType: "application/x-mpegURL",
@@ -535,22 +530,19 @@ function parseEmbedResponse(html, url) {
                 "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
                 "Referer": "https://anime47.best/",
                 "Origin": "https://anime47.best",
-                "Accept-Language": "vi-VN",
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "cross-site",
-                "Block-Ads": false,
-                "Block-Css": "",
-                "Custom-Js": customJS
+                "Accept-Language": "vi-VN"
             },
             subtitles: subsObject
         });
     } catch (e) {
         console.log("[Lỗi parseEmbedResponse]", e);
-        return JSON.stringify({ 
-          url: "https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4", 
-          mimeType: "video/mp4", 
-          isEmbed: false, headers: {}, subtitles: [] 
+        var fbUrl = (url && String(url).indexOf("http") === 0) ? String(url).split("|")[0] : "";
+        return JSON.stringify({
+            url: fbUrl,
+            mimeType: fbUrl ? "application/x-mpegURL" : "",
+            isEmbed: false,
+            headers: { "Referer": "https://anime47.best/", "Origin": "https://anime47.best" },
+            subtitles: []
         });
     }
 }

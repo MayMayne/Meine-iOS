@@ -5,7 +5,7 @@
 
 var iddomain = "hh3d";
 var BASEURL = "https://hoathinh3d.pw";
-var DEFAULT_URL = "https://hoathinh3d.pw";
+var DEFAULT_URL = "https://hoathinh3d.si";
 
 if (typeof httpRequest === "function") {
     try {
@@ -13,7 +13,7 @@ if (typeof httpRequest === "function") {
         if (resDomain && resDomain.isSuccessful && resDomain.body) {
             var domObj = JSON.parse(resDomain.body);
             if (domObj[iddomain] && domObj[iddomain].new) {
-                BASEURL = domObj[iddomain].new;
+                if (domObj && domObj[iddomain] && domObj[iddomain].new && String(domObj[iddomain].new).indexOf("http") === 0) BASEURL = domObj[iddomain].new;
             } else {
                 // vkey.vn/hh3d là domain fallback cũ, hiện trả 403.
                 // Khi domain.json chưa có key hh3d, giữ domain chính đang hoạt động.

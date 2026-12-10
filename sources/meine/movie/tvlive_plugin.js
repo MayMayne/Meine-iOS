@@ -689,6 +689,22 @@ function tlvRenderChannels(groupId) {
 function getUrlDetail(slug, datasend) {
     var s = String(slug || "").split("|")[0];
 
+    /* Bấm nhóm kênh (tvlive:group:all hoặc tvlive:group:<id>) → trả thẳng MovieDetail gồm toàn bộ kênh của nhóm */
+    if (s.indexOf("tvlive:group:") === 0) {
+        var gid0 = s.substring("tvlive:group:".length);
+        tlvLoadData();
+        var listCh = [];
+        if (gid0 === "all") {
+            tlvGroupsSorted().forEach(function (x) { listCh = listCh.concat(x.channels || []); });
+        } else if (TVLIVE_GROUP[gid0] && TVLIVE_GROUP[gid0].channels) {
+            listCh = TVLIVE_GROUP[gid0].channels;
+        }
+        if (listCh.length > 0 && listCh[0] && listCh[0].id) {
+            return tlvChannelDetailJson(listCh[0].id, gid0 === "all" ? "all" : "");
+        }
+        return "";
+    }
+
     /* Bấm kênh trong nhóm → trả MovieDetail JSON (có episodes = cả nhóm)
        để App mở màn chi tiết + playlist next/prev. */
     if (s.indexOf("tvlive:channel:") === 0) {

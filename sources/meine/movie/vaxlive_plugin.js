@@ -64,10 +64,7 @@ var STREAMFREE_SPORTS = {
 var NEWDOMAIN = true;
 if (NEWDOMAIN && typeof httpRequest === "function") {
     try {
-        var _dr = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {
-            method: "POST",
-            timeout: 2500
-        });
+        var _dr = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
         if (_dr && _dr.isSuccessful) {
             var _dj = JSON.parse(_dr.body);
             if (_dj[idgavang1] && _dj[idgavang1].new) {

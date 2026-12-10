@@ -222,17 +222,15 @@ function _getEffectiveCookie() {
 var isLogin = true;
 var popHTML = "";
 var _initialCk = _getNativeCookie();
-if (!_initialCk) {
-  _initialCk = _loginSharedAccount();
-}
 if (_initialCk) {
   isLogin = true;
   POPUP_HTML = "";
   console.log("[xem20] Sẵn sàng phục vụ (Đã đăng nhập)");
 } else {
-  isLogin = false;
-  popHTML = POPUP_HTML;
-  console.log("[xem20] Chưa có phiên đăng nhập");
+  // Lazy login: chỉ gọi _loginSharedAccount() khi parseList/Detail/Stream cần cookie
+  isLogin = true;
+  POPUP_HTML = "";
+  console.log("[xem20] Lazy auth mode (tự động đăng nhập khi tải phim)");
 }
 
 // ============ MANIFEST ============ 

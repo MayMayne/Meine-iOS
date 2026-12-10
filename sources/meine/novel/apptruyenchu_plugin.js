@@ -15,10 +15,7 @@ var iddomain = "apptruyenchu";
 (function(){
   if (typeof httpRequest === "function") {
     try {
-      var _res = httpRequest(
-        "https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323",
-        { method: "POST" }
-      );
+      var _res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
       if (_res && _res.isSuccessful) {
         var _resobj = JSON.parse(_res.body);
         var _d = (_resobj && _resobj[iddomain]) || (_resobj && _resobj[iddomain + "hd"]);
@@ -156,6 +153,21 @@ function _extractBookId(html) {
 
 /* ═══ SYNC POST qua proxy ═══ */
 function _syncPostViaProxy(proxyHost, targetUrl, customHeaders, requestBody) {
+  /* Direct native httpRequest POST first (zero CORS in Meine iOS VaxPluginEngine!) */
+  if (typeof httpRequest === "function") {
+    try {
+      var dr = httpRequest(targetUrl, { method: "POST", headers: customHeaders || {}, body: requestBody });
+      if (dr && dr.isSuccessful && dr.body && dr.body.length > 100) return dr.body;
+    } catch (eDirect) {}
+    try {
+      var pBody = JSON.stringify({ targetUrl: targetUrl, method: "POST", customHeaders: customHeaders, requestBody: requestBody, fallbackOnError: true });
+      var pr = httpRequest(proxyHost, { method: "POST", headers: { "Content-Type": "application/json" }, body: pBody });
+      if (pr && pr.isSuccessful && pr.body) {
+        try { var pw = JSON.parse(pr.body); if (pw && typeof pw === "object" && "data" in pw) return typeof pw.data === "string" ? pw.data : JSON.stringify(pw.data); } catch(e2) {}
+        return pr.body;
+      }
+    } catch (eProxy) {}
+  }
   try {
     var payload = JSON.stringify({
       targetUrl: targetUrl,
