@@ -927,25 +927,13 @@ struct CinemaPlayerView: View {
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // TOP OPTICAL GLASS BAR (Slim layout + LIVE badge, Movie Edition Switcher & Channel Zapping!)
-                HStack(spacing: 4) {
+                // TOP OPTICAL GLASS BAR (Decluttered: Back, LIVE/Title, conditional Drive Quality & Edition, Episodes/Channels, Options)
+                HStack(spacing: 6) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
                         if !app.cinemaSession.isPiPActive && !app.cinemaSession.pendingPiPStart {
                             app.cinemaSession.dismissCompletely()
                         }
-                        dismiss()
-                    }
-                    IconButton(
-                        systemName: "arrow.down.right.and.arrow.up.left",
-                        tooltip: "Thu nhỏ góc màn hình",
-                        hierarchical: false,
-                        activeColor: hudCyan
-                    ) {
-                        persist()
-                        app.cinemaSession.aspectMode = aspectMode
-                        app.cinemaSession.videoSize = videoSize
-                        app.cinemaSession.minimizeToMiniPlayer()
                         dismiss()
                     }
                     if isLiveChannel {
@@ -965,27 +953,6 @@ struct CinemaPlayerView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if !isLiveChannel && hlsAdBlockedStats.segments > 0 {
-                        Image(systemName: "shield.checkmark.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(app.theme.successColor)
-                            .padding(.leading, 2)
-                            .accessibilityLabel("Đã chặn \(hlsAdBlockedStats.segments) quảng cáo")
-                    }
-                    if let torrStatsLabel {
-                        HStack(spacing: 4) {
-                            Image(systemName: "externaldrive.connected.to.line.below")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(hudCyan)
-                            Text(torrStatsLabel)
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.10), in: Capsule())
-                    }
                     Spacer(minLength: 8)
                     if !isLiveChannel,
                        let driveFast = app.cinemaSession.driveFastPlaybackByItemID[activeItem.id],
@@ -1126,20 +1093,6 @@ struct CinemaPlayerView: View {
                             presentModal(.channels)
                         }
                     }
-                    IconButton(
-                        systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
-                        tooltip: "Thư viện riêng",
-                        isActive: app.inVault(sourceID: sourceID, item: activeItem),
-                        hierarchical: false,
-                        activeColor: hudCyan
-                    ) {
-                        app.toggleVault(sourceID: sourceID, item: activeItem)
-                    }
-                    if wideChrome {
-                        CinemaAirPlayButton(activeTint: UIColor(hudCyan))
-                            .frame(width: 44, height: 44)
-                            .accessibilityLabel("AirPlay")
-                    }
                     IconButton(systemName: "ellipsis.circle", tooltip: "Tùy chọn", hierarchical: false, activeColor: hudCyan) {
                         presentModal(.options)
                     }
@@ -1150,6 +1103,9 @@ struct CinemaPlayerView: View {
                 .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .hud)
                 .padding(.horizontal, barHPad)
                 .padding(.top, max(insets.top, 10) + 6)
+                .opacity(clock.isSliderScrubbing ? 0 : 1)
+                .allowsHitTesting(!clock.isSliderScrubbing)
+                .animation(.easeOut(duration: 0.16), value: clock.isSliderScrubbing)
 
                 if subtitleTranslator.isTranslating {
                     Button {
@@ -1170,11 +1126,12 @@ struct CinemaPlayerView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .opacity(clock.isSliderScrubbing ? 0 : 1)
                 }
 
                 Spacer()
 
-                // CENTER PLAY/PAUSE + ±10s SEEK (Hidden while resolving stream, buffering/opening, or displaying error recovery card)
+                // CENTER PLAY/PAUSE + ±10s SEEK (Hidden while resolving, buffering/opening, error, or scrubbing!)
                 if playbackErrorMessage == nil
                     && !isResolvingStream
                     && playURL != nil
@@ -1262,6 +1219,9 @@ struct CinemaPlayerView: View {
                         }
                     }
                     .foregroundStyle(.white)
+                    .opacity(clock.isSliderScrubbing ? 0 : 1)
+                    .allowsHitTesting(!clock.isSliderScrubbing)
+                    .animation(.easeOut(duration: 0.16), value: clock.isSliderScrubbing)
                 }
 
                 Spacer()
@@ -1279,11 +1239,11 @@ struct CinemaPlayerView: View {
 
     private func bottomTransport(wideChrome: Bool) -> some View {
         let panelShape = app.theme.uiTemplate.cardShape()
-        let pillShape = app.theme.uiTemplate.pillShape()
         let speedLabel = playbackRate == 1.0 ? "1x" : String(format: "%.2gx", playbackRate)
+        let isScrubbing = clock.isSliderScrubbing
 
-        return VStack(alignment: .leading, spacing: 6) {
-            // Row 1: Live IPTV EPG bar OR full-width VOD timeline scrubber
+        return VStack(alignment: .leading, spacing: 4) {
+            // Row 1: Live IPTV EPG bar OR full-width VOD timeline scrubber with IMG_5186 floating mini-preview
             if isLiveChannel {
                 HStack(spacing: 10) {
                     HStack(spacing: 5) {
@@ -1335,6 +1295,11 @@ struct CinemaPlayerView: View {
                     clock: clock,
                     hudCyan: hudCyan,
                     skipMarkers: activeSkipMarkers,
+                    fallbackPosterURL: activeItem.backdropURL ?? activeItem.coverURL,
+                    wideLayout: wideChrome,
+                    onRequestPreviewFrame: { sec in
+                        await host.generateThumbnail(at: sec)
+                    },
                     onScrubPreview: { target in
                         // Avoid firing 15+ HTTP Range requests per drag on remote/Drive streams; live preview local files only
                         guard !host.usingVLC, playURL?.isFileURL == true else { return }
@@ -1357,8 +1322,8 @@ struct CinemaPlayerView: View {
                 )
             }
 
-            // Row 2: Unified Quick Player Actions — ALWAYS includes 1-tap Khóa ngang (Landscape Lock) in bottom-right with zero 375pt truncation!
-            HStack(spacing: 2) {
+            // Row 2: Decluttered Quick Player Actions (Speed, Subtitles, Aspect | PiP, Rotate Lock)
+            HStack(spacing: 4) {
                 Menu {
                     ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                         Button {
@@ -1395,16 +1360,6 @@ struct CinemaPlayerView: View {
                 }
 
                 IconButton(
-                    systemName: "camera.filters",
-                    tooltip: "Bộ lọc màu",
-                    isActive: !effectiveColorPreset.isNeutral,
-                    hierarchical: false,
-                    activeColor: hudCyan
-                ) {
-                    openColorStudio()
-                }
-
-                IconButton(
                     systemName: aspectMode.symbol,
                     tooltip: aspectMode.title,
                     hierarchical: false,
@@ -1427,45 +1382,32 @@ struct CinemaPlayerView: View {
                     }
                 }
 
-                // 1-Tap Always-Visible Landscape Lock (right where thumbs expect fullscreen/rotate!)
-                Button {
+                IconButton(
+                    systemName: landscapeLocked ? "lock.rotation" : "rotate.right",
+                    tooltip: landscapeLocked ? "Mở khóa xoay màn hình" : "Khóa xoay ngang",
+                    isActive: landscapeLocked,
+                    hierarchical: false,
+                    activeColor: hudCyan
+                ) {
                     toggleLandscapeLock()
                     armHide()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: landscapeLocked ? "lock.rotation" : "rotate.right")
-                            .font(.caption.weight(.bold))
-                        Text(landscapeLocked ? "Đang khóa" : "Xoay ngang")
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.84)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(landscapeLocked ? hudCyan : .white)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 36)
-                    .background(
-                        landscapeLocked ? hudCyan.opacity(0.20) : Color.white.opacity(0.12),
-                        in: pillShape
-                    )
-                    .overlay(
-                        pillShape.strokeBorder(
-                            landscapeLocked ? hudCyan.opacity(0.75) : Color.white.opacity(0.20),
-                            lineWidth: landscapeLocked ? 1.0 : 0.7
-                        )
-                    )
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(landscapeLocked ? "Mở khóa xoay màn hình" : "Khóa xoay ngang để xem phim")
-                .accessibilityAddTraits(landscapeLocked ? .isSelected : [])
             }
+            .opacity(isScrubbing ? 0 : 1)
+            .allowsHitTesting(!isScrubbing)
+            .animation(.easeOut(duration: 0.16), value: isScrubbing)
         }
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 6)
-        .meinePlayerGlass(in: panelShape, cornerRadius: 20, tone: .hud)
+        .background {
+            if !isScrubbing {
+                Color.clear
+                    .meinePlayerGlass(in: panelShape, cornerRadius: 20, tone: .hud)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: isScrubbing)
     }
 
     // MARK: - In-Context Drawer 1: Subtitles, Box Styling, OpenSubtitles & Floating Comments
@@ -2263,6 +2205,41 @@ struct CinemaPlayerView: View {
                                 .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
                         )
                         .accessibilityLabel("AirPlay")
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        HapticTap.light()
+                        activeModal = nil
+                        persist()
+                        app.cinemaSession.aspectMode = aspectMode
+                        app.cinemaSession.videoSize = videoSize
+                        app.cinemaSession.minimizeToMiniPlayer()
+                        dismiss()
+                    } label: {
+                        Label("Thu nhỏ góc", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                    let isSavedInVault = app.inVault(sourceID: sourceID, item: activeItem)
+                    Button {
+                        HapticTap.selection()
+                        app.toggleVault(sourceID: sourceID, item: activeItem)
+                    } label: {
+                        Label(isSavedInVault ? "Đã lưu" : "Thư viện riêng", systemImage: isSavedInVault ? "bookmark.fill" : "bookmark")
+                    }
+                    .buttonStyle(MeineButtonStyle(isSavedInVault ? .primary : .secondary, compact: true))
+                }
+
+                if let torrStatsLabel {
+                    HStack(spacing: 8) {
+                        Image(systemName: "externaldrive.connected.to.line.below")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("TorrServer: \(torrStatsLabel)")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Button {
@@ -4667,6 +4644,7 @@ struct CinemaPlayerView: View {
 
             var playable: URL
             var isTorrStream = false
+            var resolvedMimeTypeHint: String? = nil
             if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
                 playable = offline
             } else if let linkedDeferred = linkedDeferredCandidate {
@@ -4920,6 +4898,7 @@ struct CinemaPlayerView: View {
                     }
                 }
                 playable = url
+                resolvedMimeTypeHint = resolvedVax.mimeType
                 cachedResolvedPlayURLItemID = target.id
                 cachedResolvedPlayURL = url
             } else if let detail = target.detailURL, VaxUpstreamEngine.isDetailScheme(detail) {
@@ -4980,6 +4959,7 @@ struct CinemaPlayerView: View {
                             }
                         }
                         playable = url
+                        resolvedMimeTypeHint = resolvedVax.mimeType
                         cachedResolvedPlayURLItemID = target.id
                         cachedResolvedPlayURL = url
                     } else {
@@ -5055,7 +5035,7 @@ struct CinemaPlayerView: View {
             // Tier-0 Google Drive Fast-Start Edge CDN (`*.c.drive.google.com/videoplayback` + HLS, `moov` at byte 24,
             // zero 24h `/download` quota walls) — Option A: Default to Fast Stream + hardware AVPlayer for ALL Drive
             // videos (MP4 & MKV), with 1-tap series-remembered "Bản gốc (Raw · VLC)" for embedded MKV ASS/multi-audio!
-            var driveContentType: String?
+            var driveContentType: String? = resolvedMimeTypeHint
             var usingDriveFastStream = CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(playable)
             let origDriveURL = target.streamURL.flatMap(MediaLocator.url)
             let linkedGoogleDriveFileID: String? = {
@@ -5211,6 +5191,8 @@ struct CinemaPlayerView: View {
             }
 
             let isHLS = HLSAdCleaner.isHLSURL(playable)
+                || MeineHLSResourceLoader.isCustomHLSScheme(playable)
+                || (driveContentType?.lowercased().contains("mpegurl") ?? false)
             let isExtensionlessLive = targetIsLive && playable.pathExtension.isEmpty && !isHLS
             let needsExtendedContainer = CinemaFormatSupport.requiresExtendedDecoder(playable, badge: target.badge, contentType: driveContentType)
             let preferVLC: Bool
@@ -6263,11 +6245,12 @@ struct CinemaPlayerView: View {
                             let rawMirror = activeItem.mirrors[activeMirrorIndex]
                             activeMirrorIndex += 1
                             var mirrorURL: URL?
+                            var mirrorMimeType: String? = nil
                             if VaxUpstreamEngine.isVideoScheme(rawMirror) {
                                 if let resolvedMirror = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
                                     videoSchemeURL: rawMirror,
                                     mirrors: [],
-                                    allowWebViewSniff: false
+                                    allowWebViewSniff: true
                                 ), let parsedURL = MediaLocator.url(for: resolvedMirror.streamURL) {
                                     if !resolvedMirror.headers.isEmpty {
                                         if let h = parsedURL.host {
@@ -6285,29 +6268,40 @@ struct CinemaPlayerView: View {
                                         )
                                     }
                                     mirrorURL = parsedURL
+                                    mirrorMimeType = resolvedMirror.mimeType
                                 }
                             } else {
                                 mirrorURL = MediaLocator.url(for: rawMirror)
                             }
                             guard !Task.isCancelled && bootGeneration == failGen else { break }
                             guard let validMirror = mirrorURL else { continue }
+                            let mirrorIsHLS = HLSAdCleaner.isHLSURL(validMirror)
+                                || MeineHLSResourceLoader.isCustomHLSScheme(validMirror)
+                                || (mirrorMimeType?.lowercased().contains("mpegurl") ?? false)
                             let mirrorNeedsVLC = effectiveEngineMode == .ffmpegVLC
-                                || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(validMirror, badge: activeItem.badge))
+                                || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(validMirror, badge: activeItem.badge, contentType: mirrorMimeType))
                             let loadURL: URL
                             if mirrorNeedsVLC {
                                 let prep = await prepareVLCURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                                 guard !Task.isCancelled && bootGeneration == failGen else { break }
                                 loadURL = prep.url
+                            } else if !mirrorIsHLS
+                                && !MeineHLSResourceLoader.isCustomHLSScheme(validMirror)
+                                && CloudStreamResourceLoader.shouldUseResourceLoader(for: validMirror, isLive: false, isHLS: false) {
+                                loadURL = await prepareCinemaAVURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { break }
                             } else {
                                 loadURL = validMirror
                             }
                             cachedResolvedPlayURLItemID = activeItem.id
                             cachedResolvedPlayURL = validMirror
+                            cachedResolvedContentType = mirrorMimeType
                             host.load(
                                 url: loadURL,
                                 preferVLC: mirrorNeedsVLC,
                                 isLive: false,
                                 badge: activeItem.badge,
+                                contentType: mirrorMimeType,
                                 isDriveStream: false,
                                 startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil,
                                 cleanHLSAds: app.cinemaHLSAdBlockEnabled
@@ -7287,6 +7281,9 @@ private struct CinemaTimelineScrubber: View {
     var clock: CinemaPlaybackClock
     var hudCyan: Color
     var skipMarkers: SeriesSkipMarkers? = nil
+    var fallbackPosterURL: String? = nil
+    var wideLayout: Bool = false
+    var onRequestPreviewFrame: ((Double) async -> UIImage?)? = nil
     var onScrubPreview: ((Double) -> Void)? = nil
     var onSeekCommit: (Double) -> Void
 
@@ -7297,33 +7294,58 @@ private struct CinemaTimelineScrubber: View {
     @State private var lastAnchorLocationX: CGFloat = 0
     @State private var accumulatedDeltaSeconds: Double = 0
     @State private var lastPreviewSeekAt: Date = .distantPast
+    @State private var previewFrame: UIImage? = nil
+    @State private var lastFrameBucket: Int = -1
+    @State private var frameFetchTask: Task<Void, Never>? = nil
+
+    private func schedulePreviewFrame(for seconds: Double) {
+        guard let onRequestPreviewFrame else { return }
+        let bucket = max(0, Int((seconds / 2.0).rounded()))
+        if bucket == lastFrameBucket && previewFrame != nil { return }
+        lastFrameBucket = bucket
+        frameFetchTask?.cancel()
+        frameFetchTask = Task { @MainActor in
+            // 55ms micro-debounce keeps drag 120Hz while fetching crisp keyframes immediately on pause/glide
+            try? await Task.sleep(nanoseconds: 55_000_000)
+            guard !Task.isCancelled else { return }
+            if let img = await onRequestPreviewFrame(seconds), !Task.isCancelled {
+                previewFrame = img
+            }
+        }
+    }
 
     var body: some View {
         let len = max(clock.length, 1)
         let shownSeconds = min(max(sliderPreview ?? clock.seconds, 0), len)
         let fraction = CGFloat(min(max(shownSeconds / len, 0), 1))
         let bufferedFrac = CGFloat(min(max(clock.bufferedSeconds / len, 0), 1))
-        let trackH: CGFloat = isScrubbing ? 8 : 5
+        let trackH: CGFloat = isScrubbing ? 7 : 4.5
+        let previewW: CGFloat = wideLayout ? 164 : 144
+        let previewH: CGFloat = wideLayout ? 92 : 81
 
         HStack(spacing: 10) {
             Text(TimeCodes.format(shownSeconds))
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: 50, alignment: .leading)
+                .opacity(isScrubbing ? 0 : 1)
 
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
                 let thumbX = width * fraction
-                let thumbW: CGFloat = isScrubbing ? 28 : 14
-                let thumbH: CGFloat = isScrubbing ? 18 : 14
+                let thumbW: CGFloat = isScrubbing ? 24 : 13
+                let thumbH: CGFloat = isScrubbing ? 16 : 13
+                let halfPreview = previewW * 0.5
+                let clampedPreviewX = min(max(thumbX, halfPreview), max(halfPreview, width - halfPreview))
+
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.20))
+                        .fill(Color.white.opacity(0.22))
                         .frame(height: trackH)
 
                     if bufferedFrac > fraction {
                         Capsule()
-                            .fill(Color.white.opacity(0.36))
+                            .fill(Color.white.opacity(0.38))
                             .frame(width: max(4, width * bufferedFrac), height: trackH)
                     }
 
@@ -7353,64 +7375,75 @@ private struct CinemaTimelineScrubber: View {
                     Capsule()
                         .fill(
                             LinearGradient(
-                                colors: [hudCyan.opacity(0.85), hudCyan],
+                                colors: [hudCyan.opacity(0.88), hudCyan],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )
                         )
                         .frame(width: max(4, thumbX), height: trackH)
 
-                    // Crisp 120Hz crystal expanding lens thumb (zero live backdrop blur over 60fps video while dragging!)
+                    // Crisp 120Hz expanding scrub thumb
                     Capsule()
-                        .fill(
-                            isScrubbing
-                                ? AnyShapeStyle(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.56), Color.white.opacity(0.22), hudCyan.opacity(0.30)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                : AnyShapeStyle(Color.white)
-                        )
+                        .fill(Color.white)
                         .overlay(
-                            Capsule().strokeBorder(
-                                LinearGradient(
-                                    colors: [.white.opacity(0.95), .white.opacity(0.35), hudCyan.opacity(0.65)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: isScrubbing ? 1.2 : 0.6
-                            )
+                            Capsule().strokeBorder(hudCyan.opacity(isScrubbing ? 0.85 : 0.3), lineWidth: isScrubbing ? 1.2 : 0.5)
                         )
                         .frame(width: thumbW, height: thumbH)
-                        .shadow(color: hudCyan.opacity(isScrubbing ? 0.55 : 0.35), radius: isScrubbing ? 8 : 3, y: 1)
+                        .shadow(color: Color.black.opacity(0.45), radius: isScrubbing ? 6 : 2, y: 1)
                         .offset(x: min(max(thumbX - thumbW * 0.5, 0), max(0, width - thumbW)))
-                        .animation(.spring(duration: 0.24, bounce: 0.28), value: isScrubbing)
+                        .animation(.spring(duration: 0.22, bounce: 0.24), value: isScrubbing)
                 }
                 .frame(height: 44)
                 .contentShape(Rectangle())
                 .overlay(alignment: .top) {
                     if isScrubbing {
-                        HStack(spacing: 5) {
-                            Text(TimeCodes.format(shownSeconds))
-                                .font(.caption2.monospacedDigit().weight(.bold))
-                            if scrubSpeedTier < 0.99 {
-                                Text("·")
-                                Text(scrubSpeedTier <= 0.3 ? "Siêu mịn 0.25×" : "Tua vừa 0.5×")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(hudCyan)
+                        VStack(spacing: 6) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.black.opacity(0.85))
+                                if let img = previewFrame {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else if let poster = fallbackPosterURL, !poster.isEmpty {
+                                    CachedCoverImage(urlString: poster, fallbackSymbol: "film")
+                                        .opacity(0.78)
+                                } else {
+                                    Image(systemName: "film")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                }
                             }
+                            .frame(width: previewW, height: previewH)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.62), radius: 14, y: 6)
+
+                            HStack(spacing: 4) {
+                                Text(TimeCodes.format(shownSeconds))
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(.white)
+                                Text("/ \(TimeCodes.format(clock.length))")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.72))
+                                if scrubSpeedTier < 0.99 {
+                                    Text(scrubSpeedTier <= 0.3 ? "· 0.25×" : "· 0.5×")
+                                        .font(.caption2.monospacedDigit().weight(.bold))
+                                        .foregroundStyle(hudCyan)
+                                }
+                            }
+                            .shadow(color: .black.opacity(0.85), radius: 4, y: 1)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .meinePlayerGlassCapsule(tone: .pill)
                         .fixedSize()
-                        .position(x: min(max(thumbX, 56), max(56, width - 56)), y: -16)
+                        .position(x: clampedPreviewX, y: -(previewH * 0.5 + 24))
+                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
                         .allowsHitTesting(false)
                     }
                 }
+                .animation(.spring(duration: 0.2, bounce: 0.18), value: isScrubbing)
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .onChanged { value in
@@ -7432,6 +7465,7 @@ private struct CinemaTimelineScrubber: View {
                                 accumulatedDeltaSeconds = 0
                                 lastAnchorLocationX = value.location.x
                                 sliderPreview = tappedSec
+                                schedulePreviewFrame(for: tappedSec)
                                 HapticTap.light()
                             } else {
                                 if newTier != scrubSpeedTier {
@@ -7445,6 +7479,7 @@ private struct CinemaTimelineScrubber: View {
                                 let base = anchorSeconds ?? shownSeconds
                                 let candidate = min(max(base + accumulatedDeltaSeconds, 0), len)
                                 sliderPreview = candidate
+                                schedulePreviewFrame(for: candidate)
                                 let now = Date()
                                 if let onScrubPreview, now.timeIntervalSince(lastPreviewSeekAt) >= 0.11 {
                                     lastPreviewSeekAt = now
@@ -7454,6 +7489,8 @@ private struct CinemaTimelineScrubber: View {
                         }
                         .onEnded { value in
                             let target = sliderPreview ?? min(max(Double(value.location.x / width) * len, 0), len)
+                            frameFetchTask?.cancel()
+                            frameFetchTask = nil
                             isScrubbing = false
                             clock.isSliderScrubbing = false
                             scrubSpeedTier = 1.0
@@ -7466,6 +7503,8 @@ private struct CinemaTimelineScrubber: View {
                 )
             }
             .onDisappear {
+                frameFetchTask?.cancel()
+                frameFetchTask = nil
                 clock.isSliderScrubbing = false
             }
             .frame(height: 44)
@@ -7476,6 +7515,7 @@ private struct CinemaTimelineScrubber: View {
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.white.opacity(0.84))
                 .frame(width: 50, alignment: .trailing)
+                .opacity(isScrubbing ? 0 : 1)
         }
     }
 }
@@ -8005,6 +8045,8 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private weak var boundLayer: AVPlayerLayer?
     @ObservationIgnored private var activeAsset: AVURLAsset?
     @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
+    @ObservationIgnored private var thumbnailCache: [Int: UIImage] = [:]
+    @ObservationIgnored private var thumbnailCacheOrder: [Int] = []
     @ObservationIgnored private var avVideoOutput: AVPlayerItemVideoOutput?
     @ObservationIgnored let ocrBox = CinemaOCRGeneratorBox()
     #if canImport(VLCKitSPM)
@@ -8332,7 +8374,9 @@ final class CinemaPlaybackHost {
         stablePlayingSince = nil
 
         loadedUpstreamURL = headerLookupURL
-        loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL)
+        let isHLSByMime = (contentType?.lowercased().contains("mpegurl") ?? false)
+        loadedURLIsHLS = isHLSByMime
+            || HLSAdCleaner.isHLSURL(headerLookupURL)
             || MeineHLSResourceLoader.isCustomHLSScheme(url)
             || url.absoluteString.contains("/proxy.m3u8")
             || url.absoluteString.contains("/inline.m3u8")
@@ -8417,7 +8461,7 @@ final class CinemaPlaybackHost {
             && !isPublicDriveFastVideo
             && !url.isFileURL
             && !CloudMediaTypeSniffer.isLocalNetworkHost(url)
-            && (MeineHLSResourceLoader.isCustomHLSScheme(url) || HLSAdCleaner.isHLSURL(url))
+            && (isHLSByMime || MeineHLSResourceLoader.isCustomHLSScheme(url) || HLSAdCleaner.isHLSURL(url))
         let asset: AVURLAsset
         if url.isFileURL {
             asset = AVURLAsset(url: url)
@@ -8489,12 +8533,15 @@ final class CinemaPlaybackHost {
             asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
         }
         activeAsset = asset
+        thumbnailCache.removeAll()
+        thumbnailCacheOrder.removeAll()
 
-        let suppressThumbGenerator = isLive || isDriveStream || isResourceLoaderStream || MeineHLSResourceLoader.isCustomHLSScheme(asset.url)
-        if !suppressThumbGenerator {
+        if !isLive {
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 320, height: 180)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
             imageGenerator = gen
         } else {
             imageGenerator = nil
@@ -9006,13 +9053,28 @@ final class CinemaPlaybackHost {
     }
 
     func generateThumbnail(at seconds: Double) async -> UIImage? {
-        guard let imageGenerator else { return nil }
-        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        return await withCheckedContinuation { cont in
-            imageGenerator.generateCGImageAsynchronously(for: time) { cgImage, _, _ in
-                cont.resume(returning: cgImage.map { UIImage(cgImage: $0) })
+        guard seconds.isFinite, seconds >= 0, let imageGenerator else { return nil }
+        let bucket = max(0, Int((seconds / 2.0).rounded()))
+        if let cached = thumbnailCache[bucket] {
+            return cached
+        }
+        let targetAsset = activeAsset
+        imageGenerator.cancelAllCGImageGeneration()
+        let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+        let cgImage: CGImage? = await withCheckedContinuation { cont in
+            imageGenerator.generateCGImageAsynchronously(for: time) { cg, _, _ in
+                cont.resume(returning: cg)
             }
         }
+        guard let cgImage, activeAsset === targetAsset else { return nil }
+        let img = UIImage(cgImage: cgImage)
+        thumbnailCache[bucket] = img
+        thumbnailCacheOrder.append(bucket)
+        if thumbnailCacheOrder.count > 48 {
+            let oldest = thumbnailCacheOrder.removeFirst()
+            thumbnailCache.removeValue(forKey: oldest)
+        }
+        return img
     }
 
     /// Captures the currently displayed video frame (MUST be called BEFORE `pause()`!).

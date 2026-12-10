@@ -165,25 +165,11 @@ struct AppleMusicStageView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isBookmarked ? accent : stageInk)
                         .frame(width: 40, height: 40)
-                        .background(stageInk.opacity(0.12), in: Circle())
+                        .background(stageInk.opacity(0.10), in: Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.65))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Lưu vào thư viện riêng")
-
-                Button {
-                    HapticTap.light()
-                    onOpenAudioMode()
-                } label: {
-                    Image(systemName: "waveform")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(stageInk)
-                        .frame(width: 40, height: 40)
-                        .background(stageInk.opacity(0.12), in: Circle())
-                        .overlay(Circle().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.65))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Chế độ âm thanh & FX")
             }
 
             Spacer(minLength: 4)

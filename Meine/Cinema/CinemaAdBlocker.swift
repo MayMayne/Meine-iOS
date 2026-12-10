@@ -104,8 +104,9 @@ enum HLSAdCleaner {
                 continue
             }
             if trimmed.hasPrefix("#EXT-X-MEDIA") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
-                let isDemuxedAudio = trimmed.hasPrefix("#EXT-X-MEDIA") && trimmed.uppercased().contains("TYPE=AUDIO")
-                out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: isDemuxedAudio, proxyURLBuilder: proxyURLBuilder))
+                let upper = trimmed.uppercased()
+                let isSubPlaylistRendition = trimmed.hasPrefix("#EXT-X-MEDIA") && (upper.contains("TYPE=AUDIO") || upper.contains("TYPE=SUBTITLES"))
+                out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: isSubPlaylistRendition, proxyURLBuilder: proxyURLBuilder))
                 continue
             }
             if expectVariantURL && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
@@ -560,7 +561,7 @@ enum HLSAdCleaner {
             let uriRange = match.range(at: 1)
             let rawURI = ns.substring(with: uriRange)
             guard let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL else { continue }
-            let target = (proxySubPlaylists && isHLSURL(resolved)) ? proxyURLBuilder(resolved) : resolved
+            let target = proxySubPlaylists ? proxyURLBuilder(resolved) : resolved
             if let swiftRange = Range(uriRange, in: result) {
                 result.replaceSubrange(swiftRange, with: target.absoluteString)
             }
@@ -589,6 +590,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         var body: String
         var baseURL: URL?
         var headers: [String: String]
+        var forceSegmentProxy: Bool
         var touchedAt: Date
     }
 
@@ -687,6 +689,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     /// Registers an inline `#EXTM3U` payload in-process (zero socket startup, background-PiP-proof!).
     func registerInlinePlaylist(_ rawM3U8: String, baseURL: URL?, headers: [String: String]) -> URL? {
         guard rawM3U8.contains("#EXTM3U") else { return nil }
+        let hadVaxLocal = rawM3U8.lowercased().contains("vax.local/")
         let unwrapped = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawM3U8)
         let rewritten: String
         if let baseURL {
@@ -707,7 +710,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
 
         let id = String(StableHash.sha256Hex(of: "\(baseURL?.absoluteString ?? "")|\(rewritten.prefix(512))|\(rewritten.count)").prefix(16))
         stateLock.withLock {
-            inlinePlaylists[id] = InlinePlaylistEntry(body: rewritten, baseURL: baseURL, headers: headers, touchedAt: Date())
+            inlinePlaylists[id] = InlinePlaylistEntry(body: rewritten, baseURL: baseURL, headers: headers, forceSegmentProxy: hadVaxLocal, touchedAt: Date())
             if inlinePlaylists.count > 32 {
                 let oldest = inlinePlaylists.sorted { $0.value.touchedAt < $1.value.touchedAt }.prefix(inlinePlaylists.count - 32)
                 for (k, _) in oldest { inlinePlaylists.removeValue(forKey: k) }
@@ -915,7 +918,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 return entry
             }
             if let entry = hitEntry {
-                let needsRelay = Self.playlistNeedsSegmentProxy(entry.body, headers: entry.headers)
+                let needsRelay = entry.forceSegmentProxy || Self.playlistNeedsSegmentProxy(entry.body, headers: entry.headers)
                 if needsRelay {
                     let task = Task.detached(priority: .userInitiated) { [weak self] in
                         guard let self else { return }
@@ -1065,6 +1068,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             let hostKey = effectiveBase.host?.lowercased() ?? "default"
             let knownSigs: Set<String> = stateLock.withLock { learnedSignaturesByHost[hostKey] ?? [] }
 
+            let hadVaxLocal = rawText.lowercased().contains("vax.local/")
             let unwrapped = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
             let finalPlaylist: String
             if HLSAdCleaner.isMasterPlaylist(unwrapped) {
@@ -1073,8 +1077,12 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         self.cleanAdsPreferenceByURL[variantURL.absoluteString] = shouldCleanAds
                     }
                     if !inherited.isEmpty, let vh = variantURL.host?.lowercased() {
-                        let safe = Self.segmentSafeHeaders(from: inherited, for: variantURL)
-                        CloudHTTPAuthRegistry.shared.register(host: vh, headers: safe, allowHTTP: variantURL.scheme?.lowercased() == "http")
+                        // Preserve Cookie on variant playlists (only strip pre-signed auth conflicts & control pseudo-headers)
+                        var variantHdrs = Self.segmentSafeHeaders(from: inherited, for: variantURL)
+                        if let cookie = inherited.first(where: { $0.key.lowercased() == "cookie" })?.value, !cookie.isEmpty {
+                            variantHdrs["Cookie"] = cookie
+                        }
+                        CloudHTTPAuthRegistry.shared.register(host: vh, headers: variantHdrs, allowHTTP: variantURL.scheme?.lowercased() == "http")
                     }
                     return Self.customPlaylistURL(for: variantURL) ?? variantURL
                 }
@@ -1097,7 +1105,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 } else {
                     resolvedMedia = LocalHLSProxyServer.resolveRelativeHLSURIs(unwrapped, baseURL: effectiveBase)
                 }
-                if Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited) {
+                if hadVaxLocal || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited) {
                     if !inherited.isEmpty {
                         registerPlaylistHosts(in: resolvedMedia, baseURL: effectiveBase, headers: inherited)
                     }
@@ -1135,19 +1143,36 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 return true
             }
         }
-        // 2) Any segment disguised as an image/web asset (.png/.jpg/.jpeg/.webp/.gif/.bmp/.ico/.js/.css/.html) MUST be relayed for PNG-header stripping & video/mp2t MIME!
-        let low = playlist.lowercased()
-        if low.contains(".png") || low.contains(".jpg") || low.contains(".jpeg")
-            || low.contains(".webp") || low.contains(".gif") || low.contains(".bmp")
-            || low.contains(".ico") || low.contains(".js") {
-            for line in low.split(separator: "\n") {
-                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if t.isEmpty || t.hasPrefix("#") { continue }
-                let noQuery = t.split(separator: "?").first.map(String.init) ?? t
-                if noQuery.hasSuffix(".png") || noQuery.hasSuffix(".jpg") || noQuery.hasSuffix(".jpeg")
-                    || noQuery.hasSuffix(".webp") || noQuery.hasSuffix(".gif") || noQuery.hasSuffix(".bmp")
-                    || noQuery.hasSuffix(".ico") || noQuery.hasSuffix(".js") {
+        // 2) Any segment disguised as an image/web asset OR extensionless segment OR host with registered auth headers MUST be relayed!
+        var checkedFirstSeg = false
+        for rawLine in playlist.split(separator: "\n") {
+            let t = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || t.hasPrefix("#") { continue }
+            let low = t.lowercased()
+            let noQuery = low.split(separator: "?").first.map(String.init) ?? low
+            if let dot = noQuery.lastIndex(of: ".") {
+                let ext = String(noQuery[noQuery.index(after: dot)...])
+                if LocalMediaHeaderProxy.disguisedSegmentExtensions.contains(ext) {
                     return true
+                }
+                // Extensionless or non-standard segment path (e.g. `/segment/<hash>` with no known media ext)
+                if ext.contains("/") || ext.count > 6 {
+                    return true
+                }
+            } else {
+                // Completely extensionless segment URI — relay to ensure video/mp2t MIME & header stripping
+                return true
+            }
+            if !checkedFirstSeg {
+                checkedFirstSeg = true
+                if let segURL = URL(string: t) {
+                    let segHdrs = CloudHTTPAuthRegistry.shared.headers(for: segURL)
+                    for (k, v) in segHdrs where !v.isEmpty {
+                        let lk = k.lowercased()
+                        if lk == "referer" || lk == "origin" || lk == "cookie" || lk == "authorization" || lk.hasPrefix("x-") {
+                            return true
+                        }
+                    }
                 }
             }
         }
@@ -1842,9 +1867,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var isSuspended = false
         var isInspectingHTMLOrError = false
         var isBufferingHLSPlaylist = false
+        var isBufferingSniffProbe = false
         var responseHTTP: HTTPURLResponse?
         var errorHTMLBuffer = Data()
         var hlsPlaylistBuffer = Data()
+        var sniffBuffer = Data()
 
         init(
             taskID: Int,
@@ -2044,16 +2071,6 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 completionHandler(.allow)
                 return
             }
-            if ctype.contains("text/html") && (200..<300).contains(http.statusCode) {
-                _ = remove(dataTask.taskIdentifier)
-                if !relay.skipHeadersOnResume {
-                    LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
-                } else {
-                    relay.conn.cancel()
-                }
-                completionHandler(.cancel)
-                return
-            }
 
             // On a transparent mid-stream Range-resume, verify the server honored 206 Partial Content;
             // headers were already transmitted on the initial response so just stream body bytes seamlessly!
@@ -2092,6 +2109,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let startsAtByteZero = LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader)
             let isDisguisedSegment = rawCT.hasPrefix("image/")
+                || rawCT.contains("text/html")
                 || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
                 || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
             let needsSniff = relay.method == "GET"
@@ -2108,6 +2126,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
             if needsSniff {
+                relay.isBufferingSniffProbe = true
                 relay.lock.unlock()
                 completionHandler(.allow)
                 return
@@ -2167,7 +2186,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if let forcedContentType, !forcedContentType.isEmpty {
                 headerLines.append("Content-Type: \(forcedContentType)")
             } else {
-                let sniffed = CloudMediaTypeSniffer.infer(
+                let isLikelyAESKey = (relay.upstream.pathExtension.lowercased() == "key")
+                    || (sniffBytes?.count == 16 && (relay.expectedBodyLength == nil || relay.expectedBodyLength == 16))
+                let sniffed = isLikelyAESKey ? nil : CloudMediaTypeSniffer.infer(
                     dataPrefix: LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader) ? sniffBytes : nil,
                     serverContentType: rawCT,
                     contentDisposition: disp,
@@ -2175,7 +2196,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     badgeHint: relay.badgeHint,
                     upstreamURL: relay.upstream
                 )
-                if let mime = sniffed?.mimeType {
+                if isLikelyAESKey {
+                    headerLines.append("Content-Type: application/octet-stream")
+                } else if let mime = sniffed?.mimeType {
                     headerLines.append("Content-Type: \(mime)")
                 } else if let rawCT, !rawCT.isEmpty {
                     headerLines.append("Content-Type: \(rawCT)")
@@ -2214,6 +2237,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U")
         }
 
+        private static func looksLikeHTMLPagePrefix(_ data: Data) -> Bool {
+            let sample = data.prefix(256)
+            guard let text = String(data: sample, encoding: .utf8) ?? String(data: sample, encoding: .isoLatin1) else {
+                return false
+            }
+            let low = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low.hasPrefix("<!doctype html") || low.hasPrefix("<html") || low.hasPrefix("<head") || low.hasPrefix("<?xml")
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard !data.isEmpty, let relay = lookup(dataTask.taskIdentifier) else { return }
             relay.lock.lock()
@@ -2232,9 +2264,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
 
-            // Extensionless IPTV HLS playlist sniffed via `#EXTM3U` magic bytes on first chunk
-            if !relay.headersSent && !relay.isBufferingHLSPlaylist && Self.looksLikeHLSPlaylistPrefix(data) {
+            // Extensionless or text/html-disguised HLS playlist sniffed via `#EXTM3U` magic bytes
+            if !relay.headersSent && !relay.isBufferingHLSPlaylist && relay.sniffBuffer.isEmpty && Self.looksLikeHLSPlaylistPrefix(data) {
                 relay.isBufferingHLSPlaylist = true
+                relay.isBufferingSniffProbe = false
             }
             if relay.isBufferingHLSPlaylist {
                 let maxPlaylistBytes = 2_097_152
@@ -2254,28 +2287,74 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             var outgoingData = data
             var prefixBlobToSend: Data? = nil
             if !relay.headersSent, let http = relay.responseHTTP {
-                relay.headersSent = true
-                let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                let disguised = rawCT.hasPrefix("image/")
-                    || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
-                    || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
-                var forcedCT: String? = nil
-                var stripped = 0
-                if disguised && LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader),
-                   let tsOffset = LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: data) {
-                    forcedCT = "video/mp2t"
-                    if tsOffset > 0 && tsOffset < data.count {
-                        outgoingData = data.subdata(in: tsOffset..<data.count)
-                        stripped = tsOffset
+                if relay.isBufferingSniffProbe {
+                    relay.sniffBuffer.append(data)
+                    let buffered = relay.sniffBuffer
+                    let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    if Self.looksLikeHLSPlaylistPrefix(buffered) {
+                        relay.isBufferingSniffProbe = false
+                        relay.isBufferingHLSPlaylist = true
+                        relay.hlsPlaylistBuffer = buffered
+                        relay.sniffBuffer.removeAll(keepingCapacity: false)
+                        relay.lock.unlock()
+                        return
                     }
+                    let disguised = rawCT.hasPrefix("image/")
+                        || rawCT.contains("text/html")
+                        || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
+                        || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
+                    let tsOffset = (disguised && LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader))
+                        ? LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: buffered)
+                        : nil
+                    let expectedLen = relay.expectedBodyLength ?? Int64.max
+                    let reachedExpected = Int64(buffered.count) >= expectedLen
+                    if disguised && tsOffset == nil && buffered.count < 32_768 && !reachedExpected {
+                        if rawCT.contains("text/html") && buffered.count >= 64 && Self.looksLikeHTMLPagePrefix(buffered) {
+                            relay.finished = true
+                            relay.sniffBuffer.removeAll(keepingCapacity: false)
+                            relay.lock.unlock()
+                            dataTask.cancel()
+                            LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                            return
+                        }
+                        relay.lock.unlock()
+                        return
+                    }
+                    relay.isBufferingSniffProbe = false
+                    relay.sniffBuffer.removeAll(keepingCapacity: false)
+                    if rawCT.contains("text/html") && tsOffset == nil && Self.looksLikeHTMLPagePrefix(buffered) {
+                        relay.finished = true
+                        relay.lock.unlock()
+                        dataTask.cancel()
+                        LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                        return
+                    }
+                    relay.headersSent = true
+                    var forcedCT: String? = nil
+                    var stripped = 0
+                    outgoingData = buffered
+                    if let tsOffset {
+                        forcedCT = "video/mp2t"
+                        if tsOffset > 0 && tsOffset < buffered.count {
+                            outgoingData = buffered.subdata(in: tsOffset..<buffered.count)
+                            stripped = tsOffset
+                        }
+                    }
+                    prefixBlobToSend = buildHTTPHeaderBlob(
+                        from: http,
+                        relay: relay,
+                        sniffBytes: outgoingData,
+                        forcedContentType: forcedCT,
+                        strippedPrefixBytes: stripped
+                    )
+                } else {
+                    relay.headersSent = true
+                    prefixBlobToSend = buildHTTPHeaderBlob(
+                        from: http,
+                        relay: relay,
+                        sniffBytes: outgoingData
+                    )
                 }
-                prefixBlobToSend = buildHTTPHeaderBlob(
-                    from: http,
-                    relay: relay,
-                    sniffBytes: outgoingData,
-                    forcedContentType: forcedCT,
-                    strippedPrefixBytes: stripped
-                )
             }
             relay.segmentBytesForwarded += Int64(outgoingData.count)
             relay.inFlightBytes += outgoingData.count
@@ -2323,9 +2402,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             guard let relay = remove(task.taskIdentifier) else { return }
             relay.lock.lock()
             let inspecting = relay.isInspectingHTMLOrError
-            let bufferingHLS = relay.isBufferingHLSPlaylist
+            var bufferingHLS = relay.isBufferingHLSPlaylist
             let htmlData = relay.errorHTMLBuffer
-            let hlsData = relay.hlsPlaylistBuffer
+            var hlsData = relay.hlsPlaylistBuffer
+            let pendingSniff = relay.sniffBuffer
+            relay.sniffBuffer.removeAll(keepingCapacity: false)
+            if !bufferingHLS && !pendingSniff.isEmpty && Self.looksLikeHLSPlaylistPrefix(pendingSniff) {
+                bufferingHLS = true
+                hlsData = pendingSniff
+            }
             let sentHeaders = relay.headersSent
             let wasFinished = relay.finished
             let httpResp = relay.responseHTTP
@@ -2423,9 +2508,32 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             guard !wasFinished else { return }
             if !sentHeaders {
                 if let httpResp, relay.method == "GET", error == nil {
-                    let blob = buildHTTPHeaderBlob(from: httpResp, relay: relay, sniffBytes: nil)
+                    let rawCT = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    if rawCT.contains("text/html") && !pendingSniff.isEmpty && Self.looksLikeHTMLPagePrefix(pendingSniff) {
+                        LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                        return
+                    }
+                    var bodyData = pendingSniff
+                    var forcedCT: String? = nil
+                    var stripped = 0
+                    if !pendingSniff.isEmpty,
+                       let tsOffset = LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: pendingSniff) {
+                        forcedCT = "video/mp2t"
+                        if tsOffset > 0 && tsOffset < pendingSniff.count {
+                            bodyData = pendingSniff.subdata(in: tsOffset..<pendingSniff.count)
+                            stripped = tsOffset
+                        }
+                    }
+                    var packet = buildHTTPHeaderBlob(
+                        from: httpResp,
+                        relay: relay,
+                        sniffBytes: bodyData.isEmpty ? nil : bodyData,
+                        forcedContentType: forcedCT,
+                        strippedPrefixBytes: stripped
+                    )
+                    if !bodyData.isEmpty { packet.append(bodyData) }
                     relay.sessionBox.sendQueue.async {
-                        relay.conn.send(content: blob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        relay.conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                             relay.conn.cancel()
                         })
                     }
@@ -2595,7 +2703,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     }
 
     static let disguisedSegmentExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "js", "css", "html", "txt"
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "js", "css", "html", "txt", "svg", "avif", "woff", "woff2"
     ]
 
     static func isDisguisedSegmentExtension(_ url: URL) -> Bool {
@@ -2603,14 +2711,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         return !ext.isEmpty && disguisedSegmentExtensions.contains(ext)
     }
 
-    /// Detects MPEG-TS sync packets (`0x47` repeated every 188 bytes) inside a disguised `.png`/`.jpg` HLS segment
-    /// and returns the byte offset where valid MPEG-TS begins (0 if pure TS with fake image Content-Type, >0 if fake image header prepended).
+    /// Detects MPEG-TS sync packets (`0x47` repeated every 188 bytes) inside a disguised `.png`/`.jpg`/`.html` HLS segment
+    /// and returns the byte offset where valid MPEG-TS begins (0 if pure TS with fake image Content-Type, >0 if fake header prepended).
     static func detectDisguisedMPEGTSOffset(in data: Data) -> Int? {
         let count = data.count
         guard count >= 189 else { return nil }
         return data.withUnsafeBytes { rawBuf -> Int? in
             guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
-            let limit = min(count - 189, 4096)
+            let limit = min(count - 189, 32_768)
             for i in 0...limit {
                 if ptr[i] == 0x47 && ptr[i + 188] == 0x47 {
                     if i + 376 < count {

@@ -571,12 +571,19 @@ enum CSSSelectorEngine {
         case notSimple(SimpleSelector)
     }
 
+    private enum ResultFilter {
+        case first
+        case last
+        case eq(Int)
+    }
+
     private struct SimpleSelector {
         var tag: String? = nil
         var id: String? = nil
         var classes: [String] = []
         var attrs: [AttrCheck] = []
         var pseudos: [PseudoCheck] = []
+        var resultFilters: [ResultFilter] = []
 
         func matches(_ node: HTMLNode) -> Bool {
             guard node.isElement else { return false }
@@ -641,6 +648,80 @@ enum CSSSelectorEngine {
 
     private struct ComplexSelector {
         var parts: [(combinator: Combinator?, simple: SimpleSelector)]
+
+        var hasResultFilters: Bool {
+            parts.contains { !$0.simple.resultFilters.isEmpty }
+        }
+    }
+
+    private static func applyResultFilters(_ nodes: [HTMLNode], filters: [ResultFilter]) -> [HTMLNode] {
+        var current = nodes
+        for f in filters {
+            guard !current.isEmpty else { return [] }
+            switch f {
+            case .first:
+                current = [current[0]]
+            case .last:
+                current = [current[current.count - 1]]
+            case .eq(let idx):
+                current = (idx >= 0 && idx < current.count) ? [current[idx]] : []
+            }
+        }
+        return current
+    }
+
+    private static func selectComplexWithFilters(_ sel: ComplexSelector, in root: HTMLNode) -> [HTMLNode] {
+        var currentSet: [HTMLNode] = [root]
+        for (idx, part) in sel.parts.enumerated() {
+            var next: [HTMLNode] = []
+            var seen = Set<ObjectIdentifier>()
+            let comb = idx == 0 ? (part.combinator ?? .descendant) : (part.combinator ?? .descendant)
+
+            func collectDescendants(of base: HTMLNode) {
+                for ch in base.children where ch.isElement {
+                    if part.simple.matches(ch), seen.insert(ObjectIdentifier(ch)).inserted {
+                        next.append(ch)
+                    }
+                    collectDescendants(of: ch)
+                }
+            }
+
+            for base in currentSet {
+                switch comb {
+                case .descendant:
+                    collectDescendants(of: base)
+                case .child:
+                    for ch in base.children where ch.isElement {
+                        if part.simple.matches(ch), seen.insert(ObjectIdentifier(ch)).inserted {
+                            next.append(ch)
+                        }
+                    }
+                case .adjacentSibling:
+                    if let sibs = base.parent?.elementChildren,
+                       let pos = sibs.firstIndex(where: { $0 === base }),
+                       pos + 1 < sibs.count {
+                        let cand = sibs[pos + 1]
+                        if part.simple.matches(cand), seen.insert(ObjectIdentifier(cand)).inserted {
+                            next.append(cand)
+                        }
+                    }
+                case .generalSibling:
+                    if let sibs = base.parent?.elementChildren,
+                       let pos = sibs.firstIndex(where: { $0 === base }),
+                       pos + 1 < sibs.count {
+                        for k in (pos + 1)..<sibs.count {
+                            let cand = sibs[k]
+                            if part.simple.matches(cand), seen.insert(ObjectIdentifier(cand)).inserted {
+                                next.append(cand)
+                            }
+                        }
+                    }
+                }
+            }
+            currentSet = part.simple.resultFilters.isEmpty ? next : applyResultFilters(next, filters: part.simple.resultFilters)
+            if currentSet.isEmpty { return [] }
+        }
+        return currentSet
     }
 
     static func selectFirst(_ rawSelector: String, in root: HTMLNode) -> HTMLNode? {
@@ -649,6 +730,10 @@ enum CSSSelectorEngine {
         let groups = splitTopLevel(trimmed, by: ",")
         let parsedGroups = groups.compactMap { parseComplexSelector($0) }
         guard !parsedGroups.isEmpty else { return nil }
+
+        if parsedGroups.contains(where: \.hasResultFilters) {
+            return select(rawSelector, in: root).first
+        }
 
         func visitFirst(_ node: HTMLNode) -> HTMLNode? {
             for child in node.children where child.isElement {
@@ -672,6 +757,33 @@ enum CSSSelectorEngine {
         let groups = splitTopLevel(trimmed, by: ",")
         let parsedGroups = groups.compactMap { parseComplexSelector($0) }
         guard !parsedGroups.isEmpty else { return [] }
+
+        if parsedGroups.contains(where: \.hasResultFilters) {
+            var results: [HTMLNode] = []
+            var seenIDs = Set<ObjectIdentifier>()
+            for sel in parsedGroups {
+                let hits: [HTMLNode]
+                if sel.hasResultFilters {
+                    hits = selectComplexWithFilters(sel, in: root)
+                } else {
+                    var sub: [HTMLNode] = []
+                    func visitSub(_ node: HTMLNode) {
+                        for ch in node.children where ch.isElement {
+                            if matchesComplex(ch, selector: sel, stopAt: root) {
+                                sub.append(ch)
+                            }
+                            visitSub(ch)
+                        }
+                    }
+                    visitSub(root)
+                    hits = sub
+                }
+                for h in hits where seenIDs.insert(ObjectIdentifier(h)).inserted {
+                    results.append(h)
+                }
+            }
+            return results
+        }
 
         var results: [HTMLNode] = []
         var seenIDs = Set<ObjectIdentifier>()
@@ -930,10 +1042,14 @@ enum CSSSelectorEngine {
                     if i < n && chars[i] == ")" { i += 1 }
                 }
                 switch pName {
-                case "first-child", "first":
+                case "first-child":
                     sel.pseudos.append(.firstChild)
-                case "last-child", "last":
+                case "first":
+                    sel.resultFilters.append(.first)
+                case "last-child":
                     sel.pseudos.append(.lastChild)
+                case "last":
+                    sel.resultFilters.append(.last)
                 case "first-of-type":
                     sel.pseudos.append(.firstOfType)
                 case "last-of-type":
@@ -962,7 +1078,7 @@ enum CSSSelectorEngine {
                     }
                 case "eq":
                     if let arg = pArg, let idx = Int(arg), idx >= 0 {
-                        sel.pseudos.append(.nthChild(idx + 1))
+                        sel.resultFilters.append(.eq(idx))
                     }
                 case "contains", "containsown", "content":
                     if let arg = pArg {

@@ -65,6 +65,7 @@ struct ShortsFeedView: View {
         var upstream: URL?
         var expiresAt: Date?
         var subtitles: [VaxSubtitleTrack]
+        var mimeType: String? = nil
 
         var isExpired: Bool {
             if let expiresAt { return Date() >= expiresAt }
@@ -75,6 +76,8 @@ struct ShortsFeedView: View {
     @State private var resolvedStreams: [String: ResolvedShortStream] = [:]
     @State private var hydratedSeriesByKey: [String: [CatalogItem]] = [:]
     @State private var resolutionStatusByID: [String: ShortResolutionStatus] = [:]
+    @State private var attemptedMirrorIndexByEntry: [String: Int] = [:]
+    @State private var resolvedMirrorsByEntry: [String: [String]] = [:]
     @State private var resolveTask: Task<Void, Never>?
     @State private var preResolveTask: Task<Void, Never>?
     @State private var discoveryTask: Task<Void, Never>?
@@ -180,6 +183,15 @@ struct ShortsFeedView: View {
                                     },
                                     onHold2xChanged: { holding in
                                         handleHold2xChanged(holding)
+                                    },
+                                    onSetCleanMode: { targetClean in
+                                        setCleanMode(targetClean)
+                                    },
+                                    onOpenActionMenu: {
+                                        openLongPressActionMenu()
+                                    },
+                                    onRequestPreviewFrame: { sec in
+                                        await pool.generatePreviewFrame(at: sec)
                                     },
                                     onRetryResolve: {
                                         attach(entry.id, resume: false)
@@ -370,8 +382,11 @@ struct ShortsFeedView: View {
                         app.showHUD(autoScrollNext ? "Tự lướt sang video tiếp theo khi hết" : "Lặp lại video hiện tại")
                     },
                     onToggleCleanMode: {
-                        cleanMode.toggle()
                         activeModal = nil
+                        setCleanMode(!cleanMode)
+                    },
+                    onOpenComments: {
+                        activeModal = .comments
                     },
                     onToggleVault: {
                         if let e = currentEntry {
@@ -597,20 +612,6 @@ struct ShortsFeedView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(pool.isPiPActive ? "Tắt cửa sổ PiP" : "Xem dạng cửa sổ nổi PiP")
                     }
-
-                    Button {
-                        HapticTap.light()
-                        openLongPressActionMenu()
-                    } label: {
-                        Image(systemName: hasActiveSubtitleFeature ? "captions.bubble.fill" : "ellipsis")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(hasActiveSubtitleFeature ? feedAccent : .white)
-                            .frame(width: 40, height: 40)
-                            .background(Color.black.opacity(0.34), in: Circle())
-                            .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Menu hành động, phụ đề & dịch thuật")
                 }
                 .foregroundStyle(.white)
                 .padding(.leading, max(insets.leading, isLandscape ? 24 : 12))
@@ -627,10 +628,7 @@ struct ShortsFeedView: View {
             HStack {
                 Spacer()
                 Button {
-                    HapticTap.light()
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                        cleanMode = false
-                    }
+                    setCleanMode(false)
                 } label: {
                     Image(systemName: "eye.fill")
                         .font(.subheadline.weight(.semibold))
@@ -644,6 +642,17 @@ struct ShortsFeedView: View {
                 .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 16))
                 .padding(.bottom, max(insets.bottom, 16) + 8)
             }
+        }
+    }
+
+    private func setCleanMode(_ enabled: Bool) {
+        guard cleanMode != enabled else { return }
+        HapticTap.selection()
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+            cleanMode = enabled
+        }
+        if enabled {
+            app.showHUD("Chế độ sạch · Chụm 2 ngón hoặc chạm biểu tượng mắt để hiện lại")
         }
     }
 
@@ -1502,6 +1511,9 @@ struct ShortsFeedView: View {
         pool.onPlayToEnd = {
             advanceToNextShort()
         }
+        pool.onItemFailed = { failedEntryID, reason in
+            handleActiveShortPlaybackFailure(entryID: failedEntryID ?? activeEntryID, reason: reason)
+        }
 
         // In normal discovery mode, shuffle tail cards (keep tapped start card first!) so every visit feels fresh!
         let startEntry = feedEntries.first(where: { $0.item.id == startID }) ?? feedEntries.first
@@ -1531,6 +1543,87 @@ struct ShortsFeedView: View {
         }
     }
 
+    private func handleActiveShortPlaybackFailure(entryID: String?, reason: String) {
+        guard let entryID,
+              entryID == activeEntryID,
+              let entry = feedEntries.first(where: { $0.id == entryID }) else { return }
+
+        let allMirrors = resolvedMirrorsByEntry[entryID] ?? entry.item.mirrors
+        let nextMirrorIdx = attemptedMirrorIndexByEntry[entryID] ?? 0
+        if nextMirrorIdx < allMirrors.count {
+            let rawMirror = allMirrors[nextMirrorIdx]
+            attemptedMirrorIndexByEntry[entryID] = nextMirrorIdx + 1
+            resolutionStatusByID[entryID] = .resolving
+            resolveTask?.cancel()
+            resolveGen &+= 1
+            let myGen = resolveGen
+            app.showHUD("Đang chuyển luồng dự phòng (\(nextMirrorIdx + 1)/\(allMirrors.count))…")
+            resolveTask = Task { @MainActor in
+                var mirrorURL: URL?
+                var mirrorMime: String?
+                var mirrorSubs: [VaxSubtitleTrack] = []
+                if VaxUpstreamEngine.isVideoScheme(rawMirror) {
+                    if let res = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                        videoSchemeURL: rawMirror,
+                        mirrors: [],
+                        allowWebViewSniff: true
+                    ), let parsed = MediaLocator.url(for: res.streamURL) {
+                        if !res.headers.isEmpty {
+                            if let hostName = parsed.host {
+                                CloudHTTPAuthRegistry.shared.register(
+                                    host: hostName,
+                                    headers: res.headers,
+                                    allowHTTP: parsed.scheme?.lowercased() == "http",
+                                    sourceID: entry.sourceID.rawValue
+                                )
+                            }
+                            CloudHTTPAuthRegistry.shared.register(
+                                urlPrefix: res.streamURL,
+                                headers: res.headers,
+                                sourceID: entry.sourceID.rawValue
+                            )
+                        }
+                        mirrorURL = parsed
+                        mirrorMime = res.mimeType
+                        mirrorSubs = res.subtitles
+                    }
+                } else {
+                    mirrorURL = MediaLocator.url(for: rawMirror)
+                }
+                guard !Task.isCancelled, resolveGen == myGen, activeEntryID == entryID else { return }
+                guard let validURL = mirrorURL else {
+                    handleActiveShortPlaybackFailure(entryID: entryID, reason: reason)
+                    return
+                }
+                resolvedStreams[entryID] = ResolvedShortStream(
+                    url: validURL,
+                    upstream: validURL,
+                    expiresAt: nil,
+                    subtitles: mirrorSubs,
+                    mimeType: mirrorMime
+                )
+                resolutionStatusByID.removeValue(forKey: entryID)
+                if !mirrorSubs.isEmpty {
+                    applySubtitlesForActiveEntry(entry, tracks: mirrorSubs)
+                }
+                pool.attach(
+                    url: validURL,
+                    upstreamURL: validURL,
+                    cacheKey: ShortsPreloader.cacheKey("\(entry.id)_m\(nextMirrorIdx)"),
+                    entryID: entry.id,
+                    mimeType: mirrorMime
+                ) {
+                    pool.setRate(playbackRate)
+                    pool.play()
+                }
+            }
+            return
+        }
+
+        resolvedStreams.removeValue(forKey: entryID)
+        resolutionStatusByID[entryID] = .failed(reason.isEmpty ? "Không thể phát luồng video ngắn này." : reason)
+    }
+
     private func attach(_ entryID: String, resume: Bool) {
         pausedIndicator = false
         resolveTask?.cancel()
@@ -1538,6 +1631,7 @@ struct ShortsFeedView: View {
         resolveGen &+= 1
         let myGen = resolveGen
         playbackClockState.duration = 0
+        attemptedMirrorIndexByEntry[entryID] = 0
 
         guard let entry = feedEntries.first(where: { $0.id == entryID }) else {
             if !pool.isPiPActive {
@@ -1548,14 +1642,16 @@ struct ShortsFeedView: View {
 
         if let readyURL = resolvedPlayURL(for: entry) {
             resolutionStatusByID.removeValue(forKey: entryID)
-            let upstream = resolvedStreams[entryID]?.upstream ?? readyURL
-            let tracks = resolvedStreams[entryID]?.subtitles ?? []
+            let cached = resolvedStreams[entryID]
+            let upstream = cached?.upstream ?? readyURL
+            let tracks = cached?.subtitles ?? []
             applySubtitlesForActiveEntry(entry, tracks: tracks)
             pool.attach(
                 url: readyURL,
                 upstreamURL: upstream,
                 cacheKey: ShortsPreloader.cacheKey(entry.id),
-                entryID: entry.id
+                entryID: entry.id,
+                mimeType: cached?.mimeType
             ) {
                 if resume {
                     applyResume(entry)
@@ -1594,15 +1690,20 @@ struct ShortsFeedView: View {
                 url: resolved.playable,
                 upstream: resolved.upstream,
                 expiresAt: resolved.expiresAt,
-                subtitles: resolved.subtitles
+                subtitles: resolved.subtitles,
+                mimeType: resolved.mimeType
             )
+            if !resolved.mirrors.isEmpty {
+                resolvedMirrorsByEntry[entryID] = resolved.mirrors
+            }
             resolutionStatusByID.removeValue(forKey: entryID)
             applySubtitlesForActiveEntry(entry, tracks: resolved.subtitles)
             pool.attach(
                 url: resolved.playable,
                 upstreamURL: resolved.upstream ?? resolved.playable,
                 cacheKey: ShortsPreloader.cacheKey(entry.id),
-                entryID: entry.id
+                entryID: entry.id,
+                mimeType: resolved.mimeType
             ) {
                 if resume {
                     applyResume(entry)
@@ -1623,12 +1724,12 @@ struct ShortsFeedView: View {
         for entry: ShortFeedEntry,
         updateSeriesCache: Bool,
         allowWebViewSniff: Bool = true
-    ) async -> (playable: URL, upstream: URL?, expiresAt: Date?, subtitles: [VaxSubtitleTrack])? {
+    ) async -> (playable: URL, upstream: URL?, expiresAt: Date?, subtitles: [VaxSubtitleTrack], mimeType: String?, mirrors: [String])? {
         if let local = app.downloads.localMediaURL(sourceID: entry.sourceID, itemID: entry.item.id) {
-            return (local, local, nil, [])
+            return (local, local, nil, [], nil, [])
         }
         if let cached = resolvedStreams[entry.id], !cached.isExpired {
-            return (cached.url, cached.upstream ?? cached.url, cached.expiresAt, cached.subtitles)
+            return (cached.url, cached.upstream ?? cached.url, cached.expiresAt, cached.subtitles, cached.mimeType, resolvedMirrorsByEntry[entry.id] ?? entry.item.mirrors)
         }
 
         var workingItem = entry.item
@@ -1694,7 +1795,7 @@ struct ShortsFeedView: View {
                 )
             }
             // Pass upstreamURL directly — `ShortsPlayerPool` automatically uses zero-socket in-process `MeineHLSResourceLoader` for HLS!
-            return (upstreamURL, upstreamURL, nil, resolvedVax.subtitles)
+            return (upstreamURL, upstreamURL, nil, resolvedVax.subtitles, resolvedVax.mimeType, workingItem.mirrors)
         }
 
         // 3) Direct, `.linkedOnly`, or deferred cloud / Google Drive URL
@@ -1715,7 +1816,7 @@ struct ShortsFeedView: View {
                     .queryItems?.first(where: { $0.name.caseInsensitiveCompare("resourcekey") == .orderedSame })?.value
                 if let fast = await DrivePlaybackResolver.shared.resolveFastVideoStreams(fileID: fid, resourceKey: rk),
                    let opt = fast.bestProgressive {
-                    return (opt.url, opt.url, fast.expiresAt, [])
+                    return (opt.url, opt.url, fast.expiresAt, [], opt.mimeType, workingItem.mirrors)
                 }
             }
             let drive = await DrivePublicResolver.resolveDirectPlayableURL(
@@ -1729,7 +1830,7 @@ struct ShortsFeedView: View {
             candidate = drive.url
             expiresAt = Date().addingTimeInterval(20 * 60)
         }
-        return (candidate, candidate, expiresAt, [])
+        return (candidate, candidate, expiresAt, [], nil, workingItem.mirrors)
     }
 
     private func applyResume(_ entry: ShortFeedEntry) {
@@ -1773,12 +1874,14 @@ struct ShortsFeedView: View {
         let nextEntry = feedEntries[nextIdx]
 
         if let ready = resolvedPlayURL(for: nextEntry) {
-            let upstream = resolvedStreams[nextEntry.id]?.upstream ?? ready
+            let cached = resolvedStreams[nextEntry.id]
+            let upstream = cached?.upstream ?? ready
             pool.prewarmNext(
                 entryID: nextEntry.id,
                 url: ready,
                 upstreamURL: upstream,
-                cacheKey: ShortsPreloader.cacheKey(nextEntry.id)
+                cacheKey: ShortsPreloader.cacheKey(nextEntry.id),
+                mimeType: cached?.mimeType
             )
             return
         }
@@ -1793,15 +1896,20 @@ struct ShortsFeedView: View {
                         url: resolved.playable,
                         upstream: resolved.upstream,
                         expiresAt: resolved.expiresAt,
-                        subtitles: resolved.subtitles
+                        subtitles: resolved.subtitles,
+                        mimeType: resolved.mimeType
                     )
+                    if !resolved.mirrors.isEmpty {
+                        resolvedMirrorsByEntry[nextEntry.id] = resolved.mirrors
+                    }
                     let key = ShortsPreloader.cacheKey(nextEntry.id)
                     Task { await ShortsPreloader.preload(url: resolved.playable, key: key) }
                     pool.prewarmNext(
                         entryID: nextEntry.id,
                         url: resolved.playable,
                         upstreamURL: resolved.upstream ?? resolved.playable,
-                        cacheKey: key
+                        cacheKey: key,
+                        mimeType: resolved.mimeType
                     )
                 }
             }
@@ -1950,6 +2058,9 @@ private struct ShortCardView: View {
     var onTapVideo: (CGPoint) -> Void
     var onCenterLongPress: () -> Void
     var onHold2xChanged: (Bool) -> Void
+    var onSetCleanMode: (Bool) -> Void
+    var onOpenActionMenu: () -> Void
+    var onRequestPreviewFrame: (Double) async -> UIImage?
     var onRetryResolve: () -> Void
     var onToggleLike: () -> Void
     var onOpenComments: () -> Void
@@ -1993,13 +2104,16 @@ private struct ShortCardView: View {
             // Native UIKit gesture layer strictly underneath buttons/rails (zero scroll interference!):
             //   - Single tap: Play / Pause
             //   - Double tap: Heart burst
+            //   - 2-finger pinch-out: Enter Clear Mode (hide all menus) / pinch-in: Restore UI
             //   - Long press outer <22% / >78%: Hold-to-2x speed
             //   - Long press center 22%...78%: TikTok Action Menu (Subtitles, AI Translate, OCR, TTS, Speed, PiP...)
             if snapshot.isCurrent {
                 ShortsLongPressOverlay(
+                    cleanMode: snapshot.cleanMode,
                     onTap: onTapVideo,
                     onCenterLongPress: onCenterLongPress,
-                    onHold2xChanged: onHold2xChanged
+                    onHold2xChanged: onHold2xChanged,
+                    onSetCleanMode: onSetCleanMode
                 )
             }
 
@@ -2107,7 +2221,10 @@ private struct ShortCardView: View {
                         savedFraction: snapshot.savedFraction,
                         width: snapshot.size.width,
                         safeBottom: snapshot.showBottomPlaylistBar ? 0 : snapshot.insets.bottom,
+                        isLandscape: snapshot.isLandscape,
+                        fallbackPosterURL: item.coverURL,
                         reduceMotion: reduceMotion,
+                        onRequestPreviewFrame: onRequestPreviewFrame,
                         onCommitSeek: onCommitSeek
                     )
 
@@ -2154,7 +2271,7 @@ private struct ShortCardView: View {
     }
 
     private func bottomInfoBlock(accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             if !snapshot.showBottomPlaylistBar && snapshot.episodesCount > 1 {
                 Button {
                     HapticTap.light()
@@ -2207,30 +2324,17 @@ private struct ShortCardView: View {
             if !item.subtitle.isEmpty && !snapshot.isLandscape {
                 Text(item.subtitle)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.84))
+                    .foregroundStyle(.white.opacity(0.80))
                     .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
-                    .lineLimit(2)
-            }
-
-            HStack(spacing: 6) {
-                Image(systemName: "music.note")
-                    .font(.caption2.weight(.semibold))
-                Text("Âm thanh gốc · \(item.artist ?? item.title)")
-                    .font(.caption2.weight(.medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(.white.opacity(0.84))
-            .padding(.top, 2)
         }
         .frame(maxWidth: snapshot.isLandscape ? 360 : .infinity, alignment: .leading)
     }
 
+    // Decluttered 5-Action Rail: Like, Subtitles, Clear Mode (1-Tap), Share, More (opens Action Menu with Comments/Save/Download/Speed/Playlist)
     private func rightActionRail(accent: Color) -> some View {
-        VStack(spacing: snapshot.isLandscape ? 8 : 11) {
-            if !snapshot.isLandscape {
-                creatorAvatarBadge(accent: accent)
-            }
-
+        VStack(spacing: snapshot.isLandscape ? 10 : 14) {
             ShortsRailButton(
                 symbol: snapshot.isLiked ? "heart.fill" : "heart",
                 tint: snapshot.isLiked ? Color(hex: "#FF3B6B") : .white,
@@ -2238,15 +2342,6 @@ private struct ShortCardView: View {
                 badge: snapshot.likeCount > 0 ? "\(snapshot.likeCount)" : nil,
                 compact: snapshot.isLandscape,
                 action: onToggleLike
-            )
-
-            ShortsRailButton(
-                symbol: "bubble.right.fill",
-                tint: .white,
-                tooltip: "Bình luận",
-                badge: snapshot.commentCount > 0 ? "\(snapshot.commentCount)" : nil,
-                compact: snapshot.isLandscape,
-                action: onOpenComments
             )
 
             ShortsRailButton(
@@ -2259,24 +2354,13 @@ private struct ShortCardView: View {
             )
 
             ShortsRailButton(
-                symbol: "rectangle.stack.badge.play",
-                tint: snapshot.episodesCount > 1 ? accent : .white,
-                tooltip: snapshot.episodesCount > 1 ? "Trọn bộ (\(snapshot.episodesCount) tập)" : "Lưu Playlist",
-                badge: snapshot.episodesCount > 1 ? "\(snapshot.episodesCount) tập" : nil,
-                compact: snapshot.isLandscape,
-                action: onOpenSeriesPlaylist
-            )
-
-            ShortsRailButton(
-                symbol: snapshot.isSaved ? "bookmark.fill" : "bookmark",
-                tint: snapshot.isSaved ? accent : .white,
-                tooltip: snapshot.isSaved ? "Đã lưu" : "Lưu",
+                symbol: "eye.slash",
+                tint: .white,
+                tooltip: "Ẩn menu (Chế độ sạch)",
                 badge: nil,
                 compact: snapshot.isLandscape,
-                action: onToggleVault
+                action: { onSetCleanMode(true) }
             )
-
-            downloadRailButton
 
             if !snapshot.isLandscape {
                 ShortsRailButton(
@@ -2287,80 +2371,17 @@ private struct ShortCardView: View {
                     compact: false,
                     action: onShare
                 )
-
-                ShortsSpinningDisc(coverURL: item.coverURL, spinning: snapshot.isCurrent && !snapshot.pausedIndicator && !reduceMotion)
-                    .padding(.top, 2)
             }
-        }
-    }
 
-    private func creatorAvatarBadge(accent: Color) -> some View {
-        let initial = String((item.artist ?? item.title).trimmingCharacters(in: CharacterSet(charactersIn: "@ ")).prefix(1)).uppercased()
-        return Button {
-            HapticTap.light()
-            onOpenSeriesPlaylist()
-        } label: {
-            ZStack(alignment: .bottom) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: ArtworkColorExtractor.deterministicPalette(for: item.artist ?? item.title),
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    if item.coverURL != nil {
-                        CachedCoverImage(urlString: item.coverURL, fallbackSymbol: "person.fill")
-                            .clipShape(Circle())
-                    } else {
-                        Text(initial.isEmpty ? "M" : initial)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                .frame(width: 44, height: 44)
-                .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
-
-                if snapshot.episodesCount > 1 {
-                    Image(systemName: "rectangle.stack.fill")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 18, height: 18)
-                        .background(accent, in: Circle())
-                        .offset(y: 7)
-                }
-            }
-            .padding(.bottom, 6)
+            ShortsRailButton(
+                symbol: "ellipsis",
+                tint: .white,
+                tooltip: "Thêm tuỳ chọn",
+                badge: nil,
+                compact: snapshot.isLandscape,
+                action: onOpenActionMenu
+            )
         }
-        .buttonStyle(.plain)
-    }
-
-    private var downloadRailButton: some View {
-        Button {
-            onDownload()
-        } label: {
-            ZStack {
-                switch snapshot.downloadStatus {
-                case .downloading(let progress):
-                    DownloadProgressRing(progress: progress, tint: .white, size: 22, lineWidth: 2.5)
-                case .completed:
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Color(hex: "#4ADE80"))
-                case .idle, .failed:
-                    Image(systemName: "arrow.down.circle")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .frame(width: snapshot.isLandscape ? 42 : 46, height: snapshot.isLandscape ? 42 : 46)
-            .background(Color.black.opacity(0.32), in: Circle())
-            .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
-            .frame(minWidth: 44, minHeight: 44)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(snapshot.downloadStatus == .completed ? "Đã tải offline" : "Tải video offline")
     }
 
     private func bottomEpisodePlaylistBar(accent: Color, leadPad: CGFloat, trailPad: CGFloat) -> some View {
@@ -2384,12 +2405,12 @@ private struct ShortCardView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.72))
                         } else if snapshot.totalEps > 1 {
-                            Text("Đang xem Tập \(snapshot.epNumber)/\(snapshot.totalEps) · Nhấn để chọn tập tiếp theo")
+                            Text("Tập \(snapshot.epNumber)/\(snapshot.totalEps) · Nhấn để chọn tập")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.76))
                                 .lineLimit(1)
                         } else {
-                            Text("Nhấn giữ giữa màn hình mở Menu dịch thuật · Nhấn mở Playlist")
+                            Text("Phóng 2 ngón ẩn menu · Nhấn mở Playlist")
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.74))
                                 .lineLimit(1)
@@ -2412,8 +2433,8 @@ private struct ShortCardView: View {
                         .foregroundStyle(.white.opacity(0.84))
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(minHeight: 46)
+                .padding(.vertical, 9)
+                .frame(minHeight: 44)
                 .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.20), lineWidth: 0.5))
             }
@@ -2426,20 +2447,29 @@ private struct ShortCardView: View {
     }
 }
 
-// MARK: - Native UIKit Long-Press & Tap Overlay (Zero Scroll Interference)
+// MARK: - Native UIKit Long-Press, Tap & 2-Finger Pinch Clear-Mode Overlay (Zero Scroll Interference)
 
 private struct ShortsLongPressOverlay: UIViewRepresentable {
+    var cleanMode: Bool
     var onTap: (CGPoint) -> Void
     var onCenterLongPress: () -> Void
     var onHold2xChanged: (Bool) -> Void
+    var onSetCleanMode: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onTap: onTap, onCenterLongPress: onCenterLongPress, onHold2xChanged: onHold2xChanged)
+        Coordinator(
+            cleanMode: cleanMode,
+            onTap: onTap,
+            onCenterLongPress: onCenterLongPress,
+            onHold2xChanged: onHold2xChanged,
+            onSetCleanMode: onSetCleanMode
+        )
     }
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
@@ -2453,38 +2483,89 @@ private struct ShortsLongPressOverlay: UIViewRepresentable {
         lp.delegate = context.coordinator
         view.addGestureRecognizer(lp)
 
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.cancelsTouchesInView = false
+        pinch.delegate = context.coordinator
+        view.addGestureRecognizer(pinch)
+
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.cleanMode = cleanMode
         context.coordinator.onTap = onTap
         context.coordinator.onCenterLongPress = onCenterLongPress
         context.coordinator.onHold2xChanged = onHold2xChanged
+        context.coordinator.onSetCleanMode = onSetCleanMode
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var cleanMode: Bool
         var onTap: (CGPoint) -> Void
         var onCenterLongPress: () -> Void
         var onHold2xChanged: (Bool) -> Void
+        var onSetCleanMode: (Bool) -> Void
         private var activeHold2x = false
+        private var isPinching = false
+        private var pinchTriggered = false
+        private var lastPinchEndedAt: Date = .distantPast
 
         init(
+            cleanMode: Bool,
             onTap: @escaping (CGPoint) -> Void,
             onCenterLongPress: @escaping () -> Void,
-            onHold2xChanged: @escaping (Bool) -> Void
+            onHold2xChanged: @escaping (Bool) -> Void,
+            onSetCleanMode: @escaping (Bool) -> Void
         ) {
+            self.cleanMode = cleanMode
             self.onTap = onTap
             self.onCenterLongPress = onCenterLongPress
             self.onHold2xChanged = onHold2xChanged
+            self.onSetCleanMode = onSetCleanMode
+        }
+
+        @objc func handlePinch(_ gr: UIPinchGestureRecognizer) {
+            switch gr.state {
+            case .began:
+                isPinching = true
+                pinchTriggered = false
+                if activeHold2x {
+                    activeHold2x = false
+                    onHold2xChanged(false)
+                }
+            case .changed:
+                guard !pinchTriggered else { return }
+                if !cleanMode && gr.scale >= 1.15 {
+                    pinchTriggered = true
+                    onSetCleanMode(true)
+                } else if cleanMode && gr.scale <= 0.86 {
+                    pinchTriggered = true
+                    onSetCleanMode(false)
+                }
+            case .ended, .cancelled, .failed:
+                isPinching = false
+                pinchTriggered = false
+                lastPinchEndedAt = Date()
+            default:
+                break
+            }
         }
 
         @objc func handleTap(_ gr: UITapGestureRecognizer) {
             guard gr.state == .ended, let v = gr.view else { return }
+            if isPinching || Date().timeIntervalSince(lastPinchEndedAt) < 0.28 { return }
             onTap(gr.location(in: v))
         }
 
         @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
             guard let v = gr.view else { return }
+            if isPinching || Date().timeIntervalSince(lastPinchEndedAt) < 0.28 {
+                if activeHold2x {
+                    activeHold2x = false
+                    onHold2xChanged(false)
+                }
+                return
+            }
             switch gr.state {
             case .began:
                 let loc = gr.location(in: v)
@@ -2511,6 +2592,10 @@ private struct ShortsLongPressOverlay: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
+            // 2-finger pinch takes clean priority over paging pan, tap, and hold-2x!
+            if gestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIPinchGestureRecognizer {
+                return false
+            }
             // Allow SwiftUI ScrollView vertical pan to win immediately when dragging vertically!
             return otherGestureRecognizer is UIPanGestureRecognizer
         }
@@ -2538,6 +2623,7 @@ private struct ShortsActionMenuSheet: View {
     var onOpenPlaylist: () -> Void
     var onToggleAutoScroll: () -> Void
     var onToggleCleanMode: () -> Void
+    var onOpenComments: () -> Void
     var onToggleVault: () -> Void
     var onDownload: () -> Void
     var onRandomizeFeed: () -> Void
@@ -2652,6 +2738,13 @@ private struct ShortsActionMenuSheet: View {
                             active: cleanMode,
                             accent: accent,
                             action: onToggleCleanMode
+                        )
+                        actionTile(
+                            icon: "bubble.right.fill",
+                            title: "Bình luận",
+                            active: false,
+                            accent: accent,
+                            action: onOpenComments
                         )
                         actionTile(
                             icon: isSaved ? "bookmark.fill" : "bookmark",
@@ -3198,13 +3291,34 @@ private struct ShortsBottomScrubBar: View {
     var savedFraction: Double
     var width: CGFloat
     var safeBottom: CGFloat
+    var isLandscape: Bool = false
+    var fallbackPosterURL: String? = nil
     var reduceMotion: Bool
+    var onRequestPreviewFrame: ((Double) async -> UIImage?)? = nil
     var onCommitSeek: (Double) -> Void
 
     @GestureState private var scrubGestureActive = false
+    @State private var previewFrame: UIImage? = nil
+    @State private var lastFrameBucket: Int = -1
+    @State private var frameFetchTask: Task<Void, Never>? = nil
 
     private var activeScrub: Bool {
         isCurrent && scrubGestureActive && clock.scrubPreviewSeconds != nil
+    }
+
+    private func schedulePreviewFrame(for seconds: Double) {
+        guard let onRequestPreviewFrame else { return }
+        let bucket = max(0, Int((seconds / 1.5).rounded()))
+        if bucket == lastFrameBucket && previewFrame != nil { return }
+        lastFrameBucket = bucket
+        frameFetchTask?.cancel()
+        frameFetchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 55_000_000)
+            guard !Task.isCancelled else { return }
+            if let img = await onRequestPreviewFrame(seconds), !Task.isCancelled {
+                previewFrame = img
+            }
+        }
     }
 
     var body: some View {
@@ -3213,44 +3327,74 @@ private struct ShortsBottomScrubBar: View {
         let fraction = isCurrent
             ? min(1, max(0, displayedSec / total))
             : savedFraction
-        let barHeight: CGFloat = activeScrub ? 8 : 3
+        let barHeight: CGFloat = activeScrub ? 7 : 3
+        let previewW: CGFloat = isLandscape ? 142 : 84
+        let previewH: CGFloat = isLandscape ? 80 : 126
+        let thumbX = width * fraction
+        let clampedX = min(max(thumbX, previewW * 0.5 + 12), max(previewW * 0.5 + 12, width - previewW * 0.5 - 12))
 
         VStack(spacing: 6) {
-            if activeScrub {
-                HStack(spacing: 6) {
-                    Text(TimeCodes.format(displayedSec))
-                        .foregroundStyle(.white)
-                    Text("/")
-                        .foregroundStyle(.white.opacity(0.55))
-                    Text(TimeCodes.format(total))
-                        .foregroundStyle(.white.opacity(0.75))
-                }
-                .font(.callout.monospacedDigit().weight(.bold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.62), in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.5))
-                .transition(.opacity)
-            }
-
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(.white.opacity(0.28))
                     .frame(height: barHeight)
                 Capsule()
                     .fill(.white)
-                    .frame(width: max(barHeight, width * fraction), height: barHeight)
+                    .frame(width: max(barHeight, thumbX), height: barHeight)
                 if activeScrub {
                     Circle()
                         .fill(.white)
                         .frame(width: 14, height: 14)
-                        .shadow(color: .black.opacity(0.4), radius: 4)
-                        .offset(x: min(max(0, width * fraction - 7), max(0, width - 14)))
+                        .shadow(color: .black.opacity(0.45), radius: 4)
+                        .offset(x: min(max(0, thumbX - 7), max(0, width - 14)))
                 }
             }
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: activeScrub)
             .frame(height: 44, alignment: .bottom)
             .contentShape(Rectangle())
+            .overlay(alignment: .top) {
+                if activeScrub {
+                    VStack(spacing: 6) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.black.opacity(0.86))
+                            if let img = previewFrame {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFill()
+                            } else if let poster = fallbackPosterURL, !poster.isEmpty {
+                                CachedCoverImage(urlString: poster, fallbackSymbol: "film")
+                                    .opacity(0.80)
+                            } else {
+                                Image(systemName: "film")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.5))
+                            }
+                        }
+                        .frame(width: previewW, height: previewH)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+
+                        HStack(spacing: 4) {
+                            Text(TimeCodes.format(displayedSec))
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(.white)
+                            Text("/ \(TimeCodes.format(total))")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.white.opacity(0.74))
+                        }
+                        .shadow(color: .black.opacity(0.85), radius: 4, y: 1)
+                    }
+                    .fixedSize()
+                    .position(x: clampedX, y: -(previewH * 0.5 + 10))
+                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+                    .allowsHitTesting(false)
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 6)
                     .updating($scrubGestureActive) { value, state, _ in
@@ -3262,12 +3406,16 @@ private struct ShortsBottomScrubBar: View {
                         guard isCurrent,
                               abs(value.translation.width) >= abs(value.translation.height) else { return }
                         let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
-                        clock.scrubPreviewSeconds = ratio * total
+                        let sec = ratio * total
+                        clock.scrubPreviewSeconds = sec
+                        schedulePreviewFrame(for: sec)
                         if !clock.isScrubbing {
                             clock.isScrubbing = true
                         }
                     }
                     .onEnded { value in
+                        frameFetchTask?.cancel()
+                        frameFetchTask = nil
                         guard isCurrent, clock.scrubPreviewSeconds != nil else {
                             clock.clearScrub()
                             return
@@ -3283,8 +3431,14 @@ private struct ShortsBottomScrubBar: View {
         }
         .onChange(of: scrubGestureActive) { _, active in
             if !active && isCurrent {
+                frameFetchTask?.cancel()
+                frameFetchTask = nil
                 clock.clearScrub()
             }
+        }
+        .onDisappear {
+            frameFetchTask?.cancel()
+            frameFetchTask = nil
         }
         .accessibilityLabel("Thanh tiến trình video ngắn")
     }

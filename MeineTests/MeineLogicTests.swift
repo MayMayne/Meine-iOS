@@ -9610,4 +9610,81 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(MeineWidgetAppGroup.parseProvisionedAppGroupID(from: fakeProvision), "group.com.sidestore.meine.custom")
         XCTAssertEqual(MeineWidgetIntentRegistry.registerAll().count, 3)
     }
+
+    func testV530StreamTransportLyricsAndPlayerSuite() throws {
+        // 1) HTMLDOMEngine: `:first`, `:last`, `:eq(N)` slice the matched result set (NOT :first-child/:last-child!)
+        let html = """
+        <div class="box"><a href="/a1">First</a><a href="/a2">Second</a></div>
+        <div class="box"><a href="/b1">Third</a><a href="/b2">Fourth</a></div>
+        """
+        let doc = HTMLDOMEngine.parse(html)
+        let firstLinks = doc.select("div.box a:first")
+        XCTAssertEqual(firstLinks.count, 1)
+        XCTAssertEqual(firstLinks.first?.text(), "First")
+        let lastLinks = doc.select("div.box a:last")
+        XCTAssertEqual(lastLinks.count, 1)
+        XCTAssertEqual(lastLinks.first?.text(), "Fourth")
+        let eqLink = doc.select("div.box a:eq(2)")
+        XCTAssertEqual(eqLink.count, 1)
+        XCTAssertEqual(eqLink.first?.text(), "Third")
+
+        // 2) VaxHTTPReqSpec: `vax.local/p?d=<base64JSON>` preserves POST method + body, and `parsePipeSpec` handles newline headers & ignores non-header tags
+        let payloadJSON = #"{"url":"https://api.stream.test/issue","method":"POST","body":"{\"action\":\"issue\"}","headers":{"Referer":"https://embed.stream.test/"}}"#
+        let b64 = Data(payloadJSON.utf8).base64EncodedString()
+        let unwrapped = VaxHTTPReqSpec.unwrapVaxLocal("https://vax.local/p?d=\(b64)")
+        XCTAssertEqual(unwrapped.url, "https://api.stream.test/issue")
+        XCTAssertEqual(unwrapped.method, "POST")
+        XCTAssertEqual(unwrapped.body, #"{"action":"issue"}"#)
+        XCTAssertEqual(unwrapped.headers["Referer"], "https://embed.stream.test/")
+
+        let piped = VaxHTTPReqSpec.parsePipeSpec("https://cdn.movie.test/ep1.mp4|header:Referer: https://site.test/\nOrigin: https://site.test|sv:1|audio:vi")
+        XCTAssertEqual(piped.url, "https://cdn.movie.test/ep1.mp4")
+        XCTAssertEqual(piped.headers["Referer"], "https://site.test/")
+        XCTAssertEqual(piped.headers["Origin"], "https://site.test")
+        XCTAssertNil(piped.headers["sv"])
+        XCTAssertNil(piped.headers["audio"])
+
+        // 3) CloudStreamResourceLoader routes progressive MP4s with Referer headers through LocalMediaHeaderProxy
+        let refMP4 = try XCTUnwrap(URL(string: "https://media-v530.cdn.test/video/clip.mp4"))
+        CloudHTTPAuthRegistry.shared.register(host: "media-v530.cdn.test", headers: ["Referer": "https://origin.test/"], allowHTTP: false)
+        XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: refMP4, isLive: false, isHLS: false))
+
+        // 4) KRC two-pass parser attaches `[language:...]` translations even when located at EOF
+        let langJSON = #"{"content":[{"type":1,"lyricContent":[["Xin chào thế giới"]]}]}"#
+        let langB64 = Data(langJSON.utf8).base64EncodedString()
+        let krc = """
+        [1000,2000]<0,500,0>Hello <500,700,0>world
+        [language:\(langB64)]
+        """
+        let krcLines = LyricParser.parse(krc)
+        XCTAssertEqual(krcLines.count, 1)
+        XCTAssertEqual(krcLines[0].words.count, 2)
+        XCTAssertEqual(krcLines[0].translation, "Xin chào thế giới")
+
+        // 5) TTML parser supports `dur="..."`, missing `<p begin>`, skips `ttm:role="x-roman"`, and resolves background vocal word endTimes
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p ttm:agent="v1">
+              <span begin="00:01.000" dur="0.45s">Shine</span> <span begin="00:01.500" end="00:02.200">bright</span>
+              <span ttm:role="x-roman">shain brait</span>
+              <span ttm:role="x-bg"><span begin="00:02.300">oh</span> <span begin="00:02.700" end="00:03.200">yeah</span></span>
+            </p>
+          </div></body>
+        </tt>
+        """
+        let ttmlLines = LyricParser.parse(ttml)
+        XCTAssertEqual(ttmlLines.count, 1)
+        XCTAssertEqual(ttmlLines[0].text, "Shine bright")
+        XCTAssertEqual(ttmlLines[0].words.count, 2)
+        XCTAssertEqual(ttmlLines[0].words[0].endTime ?? 0, 1.45, accuracy: 0.01)
+        XCTAssertEqual(ttmlLines[0].backgroundLines.count, 1)
+        XCTAssertEqual(ttmlLines[0].backgroundLines[0].words.count, 2)
+        XCTAssertEqual(ttmlLines[0].backgroundLines[0].words[0].endTime ?? 0, 2.70, accuracy: 0.01)
+
+        // 6) LyricsAPIResolver prioritizes word-synced formats (`ttml`, `yrc.lyric`, `krc`, `qrc`) over line-synced LRC
+        let apiPayload = Data(#"{"lrc":{"lyric":"[00:01.00]Plain LRC"},"yrc":{"lyric":"[1000,1500](1000,500,0)Word (1500,500,0)Sync"}}"#.utf8)
+        let extracted = LyricsAPIResolver.extractLyrics(from: apiPayload)
+        XCTAssertEqual(extracted, "[1000,1500](1000,500,0)Word (1500,500,0)Sync")
+    }
 }

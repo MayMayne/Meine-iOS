@@ -5131,7 +5131,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             }
             return true
         }
-        return LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs)
+        return LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs, includeReferer: true)
     }
 
     static func resourceLoaderURL(

@@ -136,7 +136,9 @@ final class ShortsPlayerPool {
     @ObservationIgnored private var standbyLoadedIsHLS: Bool = false
     @ObservationIgnored private var currentVolume: Float = 1.0
     @ObservationIgnored private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
+    @ObservationIgnored private var activeItemStatusObs: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
     @ObservationIgnored private var pipController: AVPictureInPictureController?
@@ -155,9 +157,14 @@ final class ShortsPlayerPool {
     @ObservationIgnored private weak var boundCanvas: ShortsPlayerCanvas?
     @ObservationIgnored private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
     @ObservationIgnored private var aspectTask: Task<Void, Never>?
+    @ObservationIgnored private var previewGenerator: AVAssetImageGenerator?
+    @ObservationIgnored private var previewGeneratorAsset: AVAsset?
+    @ObservationIgnored private var previewCache: [Int: UIImage] = [:]
+    @ObservationIgnored private var previewCacheOrder: [Int] = []
     @ObservationIgnored var autoLoop: Bool = true
     @ObservationIgnored var onPlayToEnd: (@MainActor () -> Void)?
     @ObservationIgnored var onAutoLoopSeek: (@MainActor () -> Void)?
+    @ObservationIgnored var onItemFailed: (@MainActor (_ entryID: String?, _ message: String) -> Void)?
 
     /// Active playback slot count (kept `1` for strict single-active-audio invariant & unit test compatibility).
     var count: Int { 1 }
@@ -234,6 +241,22 @@ final class ShortsPlayerPool {
             }
         }
 
+        failedEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let failedItem = note.object as? AVPlayerItem
+            let errText = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
+                ?? "Luồng phát video ngắn bị gián đoạn."
+            MainActor.assumeIsolated {
+                guard let self,
+                      let failedItem,
+                      failedItem === self.activePlayer.currentItem else { return }
+                self.onItemFailed?(self.activeEntryID, errText)
+            }
+        }
+
         policyObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("meine.audio.policy"),
             object: nil,
@@ -266,6 +289,9 @@ final class ShortsPlayerPool {
     deinit {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let failedEndObserver {
+            NotificationCenter.default.removeObserver(failedEndObserver)
         }
         if let policyObserver {
             NotificationCenter.default.removeObserver(policyObserver)
@@ -563,7 +589,8 @@ final class ShortsPlayerPool {
         entryID: String,
         url: URL,
         upstreamURL: URL? = nil,
-        cacheKey: String? = nil
+        cacheKey: String? = nil,
+        mimeType: String? = nil
     ) {
         guard !isPiPActive,
               UIApplication.shared.applicationState == .active,
@@ -576,7 +603,12 @@ final class ShortsPlayerPool {
 
         prewarmTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let built = await self.buildPlayerItem(url: url, upstreamURL: upstreamURL, cacheKey: cacheKey)
+            let built = await self.buildPlayerItem(
+                url: url,
+                upstreamURL: upstreamURL,
+                cacheKey: cacheKey,
+                mimeType: mimeType
+            )
             guard !Task.isCancelled,
                   self.prewarmGeneration == gen,
                   !self.isPiPActive,
@@ -598,11 +630,78 @@ final class ShortsPlayerPool {
         }
     }
 
+    private func installActiveItemStatusObserver(on item: AVPlayerItem?, entryID: String?) {
+        activeItemStatusObs?.invalidate()
+        activeItemStatusObs = nil
+        guard let item else { return }
+        if item.status == .failed {
+            let msg = item.error?.localizedDescription ?? "Không thể phát luồng video ngắn."
+            Task { @MainActor [weak self] in
+                guard let self, self.activePlayer.currentItem === item else { return }
+                self.onItemFailed?(entryID, msg)
+            }
+            return
+        }
+        activeItemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            guard observed.status == .failed else { return }
+            let msg = observed.error?.localizedDescription ?? "Không thể phát luồng video ngắn."
+            Task { @MainActor [weak self] in
+                guard let self, self.activePlayer.currentItem === observed else { return }
+                self.onItemFailed?(entryID, msg)
+            }
+        }
+    }
+
+    private func resetPreviewGenerator(for asset: AVAsset?) {
+        previewGenerator?.cancelAllCGImageGeneration()
+        previewGenerator = nil
+        previewGeneratorAsset = asset
+        previewCache.removeAll()
+        previewCacheOrder.removeAll()
+        guard let asset else { return }
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 240, height: 320)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+        previewGenerator = gen
+    }
+
+    /// Generates and caches a quantized scrub-preview thumbnail frame for the active Short.
+    func generatePreviewFrame(at seconds: Double) async -> UIImage? {
+        guard seconds.isFinite, seconds >= 0, let asset = activePlayer.currentItem?.asset else { return nil }
+        if previewGeneratorAsset !== asset {
+            resetPreviewGenerator(for: asset)
+        }
+        let bucket = max(0, Int((seconds / 1.5).rounded()))
+        if let hit = previewCache[bucket] {
+            return hit
+        }
+        guard let gen = previewGenerator else { return nil }
+        gen.cancelAllCGImageGeneration()
+        let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+        let cgImage: CGImage? = await withCheckedContinuation { continuation in
+            gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
+                continuation.resume(returning: cg)
+            }
+        }
+        guard let cgImage, previewGeneratorAsset === asset else { return nil }
+        let img = UIImage(cgImage: cgImage)
+        previewCache[bucket] = img
+        previewCacheOrder.append(bucket)
+        if previewCacheOrder.count > 36 {
+            let oldest = previewCacheOrder.removeFirst()
+            previewCache.removeValue(forKey: oldest)
+        }
+        return img
+    }
+
     func attach(
         url: URL?,
         upstreamURL: URL? = nil,
         cacheKey: String? = nil,
         entryID: String? = nil,
+        mimeType: String? = nil,
         onReadyToPlay: (@MainActor () -> Void)? = nil
     ) {
         attachGeneration &+= 1
@@ -615,6 +714,9 @@ final class ShortsPlayerPool {
 
         guard let url else {
             if isPiPActive { return }
+            activeItemStatusObs?.invalidate()
+            activeItemStatusObs = nil
+            resetPreviewGenerator(for: nil)
             activePlayer.replaceCurrentItem(with: nil)
             activeLoader?.cancelAll()
             activeLoader = nil
@@ -657,6 +759,8 @@ final class ShortsPlayerPool {
             CATransaction.commit()
 
             installTimeControlObserver(on: activePlayer)
+            installActiveItemStatusObserver(on: prewarmedItem, entryID: entryID)
+            resetPreviewGenerator(for: prewarmedItem.asset)
 
             oldActive.replaceCurrentItem(with: nil)
             oldActiveLoader?.cancelAll()
@@ -669,11 +773,17 @@ final class ShortsPlayerPool {
         }
 
         // Fast Path B: Same URL already loaded on activePlayer
-        let canonicalTarget = MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
+        let canonicalTarget = MeineHLSResourceLoader.decodeOriginalURL(from: url)
+            ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
+            ?? url
         if let existingAsset = activePlayer.currentItem?.asset as? AVURLAsset {
-            let existingOrig = MeineHLSResourceLoader.decodeOriginalURL(from: existingAsset.url) ?? existingAsset.url
-            if existingAsset.url == url || existingOrig == canonicalTarget {
+            let existingOrig = MeineHLSResourceLoader.decodeOriginalURL(from: existingAsset.url)
+                ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: existingAsset.url)
+                ?? existingAsset.url
+            if (existingAsset.url == url || existingOrig == canonicalTarget),
+               activePlayer.currentItem?.status != .failed {
                 activeEntryID = entryID ?? activeEntryID
+                installActiveItemStatusObserver(on: activePlayer.currentItem, entryID: activeEntryID)
                 onReadyToPlay?()
                 return
             }
@@ -687,7 +797,12 @@ final class ShortsPlayerPool {
         // Standard Path: Build AVPlayerItem off-main-thread for disk prefix lookup, then replaceCurrentItem on activePlayer
         attachTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let built = await self.buildPlayerItem(url: url, upstreamURL: upstreamURL, cacheKey: cacheKey)
+            let built = await self.buildPlayerItem(
+                url: url,
+                upstreamURL: upstreamURL,
+                cacheKey: cacheKey,
+                mimeType: mimeType
+            )
             guard !Task.isCancelled, self.attachGeneration == gen else {
                 built.loader?.cancelAll()
                 return
@@ -700,6 +815,8 @@ final class ShortsPlayerPool {
             self.activePlayer.volume = self.currentVolume
             self.activePlayer.automaticallyWaitsToMinimizeStalling = built.waitsToMinimizeStalling
             self.activePlayer.replaceCurrentItem(with: built.item)
+            self.installActiveItemStatusObserver(on: built.item, entryID: entryID)
+            self.resetPreviewGenerator(for: built.asset)
             self.inspectNaturalAspect(for: built.asset, generation: gen)
             onReadyToPlay?()
         }
@@ -716,16 +833,18 @@ final class ShortsPlayerPool {
     private func buildPlayerItem(
         url: URL,
         upstreamURL: URL?,
-        cacheKey: String?
+        cacheKey: String?,
+        mimeType: String? = nil
     ) async -> BuiltShortItem {
         let headerTarget = upstreamURL ?? MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
         let isCustomHLS = MeineHLSResourceLoader.isCustomHLSScheme(url)
-        let isHLS = isCustomHLS || HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
+        let isHLSByMime = (mimeType?.lowercased().contains("mpegurl") ?? false)
+        let isHLS = isCustomHLS || isHLSByMime || HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
         let isLocalNet = CloudMediaTypeSniffer.isLocalNetworkHost(headerTarget)
         let lowerScheme = url.scheme?.lowercased() ?? ""
         let isVaxScheme = lowerScheme == "vax" || lowerScheme == "meine"
 
-        // Tier 1: Zero-socket in-process HLS resource loader (background-PiP-proof + ad-cleaned!)
+        // Tier 1: Zero-socket in-process HLS resource loader (background-PiP-proof + ad-cleaned + extensionless HLS!)
         if isHLS, !url.isFileURL, !isLocalNet, !isVaxScheme {
             let hlsInputURL = (lowerScheme == "meine-hls-inline") ? url : headerTarget
             let hlsHeaders = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
@@ -771,7 +890,37 @@ final class ShortsPlayerPool {
             )
         }
 
-        // Tier 3: Direct AVURLAsset (local file, Drive transcoded, LAN, or progressive MP4)
+        // Tier 3: Relay progressive streams that carry Referer/Origin/Cookie/Auth through LocalMediaHeaderProxy
+        // so cross-origin 302 redirects NEVER drop headers and trigger HTTP 403!
+        if !url.isFileURL,
+           !isHLS,
+           !isLocalNet,
+           !isVaxScheme,
+           !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) {
+            let hdrs = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
+            let isCloudOrDrive = DrivePublicResolver.isGoogleDriveDownloadURL(headerTarget)
+                || CloudMediaTypeSniffer.isCloudHost(headerTarget)
+            if isCloudOrDrive || LocalMediaHeaderProxy.needsRelay(for: headerTarget, headers: hdrs, includeReferer: true) {
+                let relayed = await LocalMediaHeaderProxy.shared.relayedURL(
+                    for: headerTarget,
+                    useChunkBuffer: isCloudOrDrive
+                )
+                if relayed.host == "127.0.0.1" {
+                    let asset = AVURLAsset(url: relayed)
+                    let item = AVPlayerItem(asset: asset)
+                    item.preferredForwardBufferDuration = 4
+                    return BuiltShortItem(
+                        asset: asset,
+                        item: item,
+                        loader: nil,
+                        isHLS: false,
+                        waitsToMinimizeStalling: true
+                    )
+                }
+            }
+        }
+
+        // Tier 4: Direct AVURLAsset (local file, Drive transcoded, LAN, or header-free progressive MP4)
         let assetOptions = CloudHTTPAuthRegistry.shared.avAssetOptions(for: headerTarget)
         let asset = AVURLAsset(url: url, options: assetOptions.isEmpty ? nil : assetOptions)
         let item = AVPlayerItem(asset: asset)
@@ -990,27 +1139,37 @@ enum ShortsPreloader {
         var request = URLRequest(url: url)
         request.setValue("bytes=0-\(byteBudget - 1)", forHTTPHeaderField: "Range")
         CloudHTTPAuthRegistry.shared.apply(to: &request)
-        request.timeoutInterval = 20
+        request.timeoutInterval = 15
         do {
-            let (data, response) = try await MeineNetwork.apiSession.data(for: request)
-            let clipped = Data(data.prefix(byteBudget))
-            guard !clipped.isEmpty else { return }
+            let (bytes, response) = try await MeineNetwork.apiSession.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { return }
+            let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            // Skip HLS / HTML error responses from progressive MP4 byte-prefix cache
+            if ctype.contains("mpegurl") || ctype.contains("text/html") { return }
 
             var validTotalLength: Int64?
-            if let http = response as? HTTPURLResponse {
-                if http.statusCode == 206,
-                   let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
-                   let slash = rangeHeader.split(separator: "/").last,
-                   let parsedTotal = Int64(slash), parsedTotal > 0 {
-                    validTotalLength = parsedTotal
-                } else if http.statusCode == 200,
-                          http.expectedContentLength > 0,
-                          Int64(data.count) >= http.expectedContentLength,
-                          Int64(clipped.count) == http.expectedContentLength {
-                    validTotalLength = http.expectedContentLength
-                }
+            if http.statusCode == 206,
+               let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = rangeHeader.split(separator: "/").last,
+               let parsedTotal = Int64(slash), parsedTotal > 0 {
+                validTotalLength = parsedTotal
+            } else if http.statusCode == 200,
+                      http.expectedContentLength > 0,
+                      http.expectedContentLength <= Int64(byteBudget) {
+                validTotalLength = http.expectedContentLength
             }
             guard let totalLength = validTotalLength, totalLength > 0 else { return }
+
+            var clipped = Data()
+            clipped.reserveCapacity(min(byteBudget, Int(min(totalLength, Int64(byteBudget)))))
+            for try await b in bytes {
+                clipped.append(b)
+                if clipped.count >= byteBudget { break }
+            }
+            guard !clipped.isEmpty else { return }
+            if http.statusCode == 200 && Int64(clipped.count) != totalLength {
+                return
+            }
             await Task.detached(priority: .utility) {
                 try? clipped.write(to: dest, options: .atomic)
                 try? "\(totalLength)".write(to: meta, atomically: true, encoding: .utf8)
@@ -1030,6 +1189,7 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
     private let lock = NSLock()
     private var handlers: [Int: (onData: (Int, Data) -> Void, onComplete: (Int, Error?) -> Void)] = [:]
     private var tasks: [Int: URLSessionDataTask] = [:]
+    private var preservedHeaders: [Int: [String: String]] = [:]
     private var session: URLSession!
 
     private override init() {
@@ -1050,9 +1210,11 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
     ) -> Int {
         let task = session.dataTask(with: request)
         let id = task.taskIdentifier
+        let hdrs = request.allHTTPHeaderFields ?? [:]
         lock.lock()
         handlers[id] = (onData, onComplete)
         tasks[id] = task
+        preservedHeaders[id] = hdrs
         lock.unlock()
         // Register caller mapping BEFORE task.resume() so fast responses never race activeTasks!
         onCreated(id)
@@ -1063,9 +1225,35 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
     func cancel(taskID: Int) {
         lock.lock()
         handlers.removeValue(forKey: taskID)
+        preservedHeaders.removeValue(forKey: taskID)
         let task = tasks.removeValue(forKey: taskID)
         lock.unlock()
         task?.cancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let id = task.taskIdentifier
+        lock.lock()
+        let orig = preservedHeaders[id] ?? [:]
+        lock.unlock()
+        var forwarded = request
+        for (k, v) in orig {
+            let lower = k.lowercased()
+            if lower == "referer" || lower == "origin" || lower == "user-agent"
+                || lower == "cookie" || lower == "authorization" || lower == "range" {
+                if forwarded.value(forHTTPHeaderField: k) == nil {
+                    forwarded.setValue(v, forHTTPHeaderField: k)
+                }
+            }
+        }
+        CloudHTTPAuthRegistry.shared.apply(to: &forwarded)
+        completionHandler(forwarded)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1081,6 +1269,7 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
         lock.lock()
         let cb = handlers.removeValue(forKey: id)?.onComplete
         tasks.removeValue(forKey: id)
+        preservedHeaders.removeValue(forKey: id)
         lock.unlock()
         cb?(id, error)
     }
@@ -1142,7 +1331,11 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     ) -> Bool {
         if let infoReq = loadingRequest.contentInformationRequest {
             infoReq.isByteRangeAccessSupported = true
-            infoReq.contentType = "public.mpeg-4"
+            infoReq.contentType = CloudMediaTypeSniffer.infer(
+                filenameHint: nil,
+                badgeHint: nil,
+                upstreamURL: originalURL
+            )?.uti ?? "public.mpeg-4"
             infoReq.contentLength = totalLength
         }
 

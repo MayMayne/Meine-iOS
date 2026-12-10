@@ -1,7 +1,6 @@
 //BASEURL = "https://animevietsub.work"
-BASEURL = "https://animevietsub.news"
-var iddomain = "animevietsub"
-BASEURL = "https://animevietsub.news";
+BASEURL = "https://animevietsub.sale";
+var iddomain = "animevietsub";
 
 BASESOURCE = "";
 var popup_html = "";
@@ -47,18 +46,11 @@ if (typeof httpRequest === "function") {
   if (res && res.isSuccessful) {
     try {
       var resobj = JSON.parse(res.body);
-      if (resobj && resobj[iddomain] && resobj[iddomain].new) {
-        if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;
-        if (/animevietsub\.(?:sale|work|tv|fan)/i.test(BASEURL)) {
-          BASEURL = "https://animevietsub.news";
-        }
+      if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) {
+        BASEURL = resobj[iddomain].new;
       }
     } catch(e) {}
-  } else {
-    BASEURL = "https://animevietsub.news";
   }
-} else {
-  BASEURL = "https://animevietsub.news";
 }
 
 BASELINK = BASEURL;

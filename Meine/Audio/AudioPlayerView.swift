@@ -355,9 +355,6 @@ struct AudioPlayerView: View {
         // Interactive Kinetic Lyrics View (10 animated lyric effects + 1-tap Full-Screen preserving exact effect)
         let effectStyle = activeLyricEffect
         lyricsPinnedHeaderBar
-            .padding(.bottom, 4)
-
-        lyricStyleStrip
             .padding(.bottom, 6)
 
         if let lyricTranslationError {
@@ -927,7 +924,12 @@ struct AudioPlayerView: View {
                 persist()
                 pollClock.lastSaved = now
             }
-            let sleepNanos: UInt64 = (engine.playing || engine.isBuffering || scrubState.isScrubbing) ? 200_000_000 : 400_000_000
+            let sleepNanos: UInt64 = {
+                if lyricsFull && engine.playing && lyricsAreSynced {
+                    return 70_000_000
+                }
+                return (engine.playing || engine.isBuffering || scrubState.isScrubbing) ? 180_000_000 : 400_000_000
+            }()
             try? await Task.sleep(nanoseconds: sleepNanos)
         }
     }
@@ -2230,23 +2232,66 @@ struct AudioPlayerView: View {
 
             Spacer(minLength: 4)
 
-            // 1-Tap Immersive Full-Screen Lyrics (preserves the exact selected lyric animation effect!)
+            // Compact 3-Orb Lyrics Controls: Effect & Color Menu · Settings · Close
             MeineGlassContainer(spacing: 8) {
                 HStack(spacing: 6) {
-                    Button {
-                        HapticTap.selection()
-                        enterImmersiveFullScreenLyrics()
+                    Menu {
+                        Section("Hiệu ứng chạy lời") {
+                            ForEach(LyricDisplayStyle.effectStyles) { style in
+                                Button {
+                                    switchLyricStyle(to: style)
+                                } label: {
+                                    if activeLyricEffect == style {
+                                        Label(style.title, systemImage: "checkmark")
+                                    } else {
+                                        Label(style.title, systemImage: style.symbol)
+                                    }
+                                }
+                            }
+                        }
+                        Section("Màu & Toàn màn hình") {
+                            Menu("Màu hiệu ứng lời") {
+                                ForEach(LyricEffectColorMode.allCases) { mode in
+                                    Button {
+                                        HapticTap.selection()
+                                        app.audioLyricEffectColorMode = mode
+                                        app.persistSoon()
+                                        if mode == .custom {
+                                            activeModal = .lyricColor
+                                        }
+                                    } label: {
+                                        if app.audioLyricEffectColorMode == mode {
+                                            Label(mode.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(mode.title)
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    HapticTap.light()
+                                    activeModal = .lyricColor
+                                } label: {
+                                    Label("Bảng màu chi tiết…", systemImage: "paintpalette")
+                                }
+                            }
+                            Button {
+                                HapticTap.selection()
+                                enterImmersiveFullScreenLyrics()
+                            } label: {
+                                Label("Lời toàn màn hình", systemImage: "arrow.up.left.and.arrow.down.right")
+                            }
+                        }
                     } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(stageInk)
+                        Image(systemName: activeLyricEffect.symbol)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(lyricHighlightAccent)
                             .frame(width: 44, height: 44)
                             .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Xem lời toàn màn hình giữ nguyên hiệu ứng đang chọn")
+                    .accessibilityLabel("Chọn hiệu ứng chạy lời và màu chữ")
 
-                    // 1-Tap Lyrics Settings Drawer (Compact 44x44 icon + 6pt sync dot preserves generous title room on 375pt!)
+                    // 1-Tap Lyrics Settings Drawer (Sources, Font, Chibi, Blur, Offset)
                     Button {
                         HapticTap.light()
                         activeModal = .lyricsSettings
@@ -2265,7 +2310,7 @@ struct AudioPlayerView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Tuỳ chỉnh lời bài hát, độ mờ nền, font chữ và dịch AI")
+                    .accessibilityLabel("Tuỳ chỉnh lời bài hát, nguồn lời, font chữ và dịch AI")
 
                     Button {
                         closeFullLyrics()
@@ -2292,105 +2337,6 @@ struct AudioPlayerView: View {
         )
     }
 
-    private var lyricColorMenuButton: some View {
-        Menu {
-            Section("Màu hiệu ứng lời") {
-                ForEach(LyricEffectColorMode.allCases) { mode in
-                    Button {
-                        HapticTap.selection()
-                        app.audioLyricEffectColorMode = mode
-                        app.persistSoon()
-                        if mode == .custom {
-                            activeModal = .lyricColor
-                        }
-                    } label: {
-                        if app.audioLyricEffectColorMode == mode {
-                            Label(mode.title, systemImage: "checkmark")
-                        } else {
-                            Label(
-                                mode.title,
-                                systemImage: mode == .custom ? "eyedropper" : (mode == .artworkAuto ? "sparkles" : "circle.fill")
-                            )
-                        }
-                    }
-                }
-            }
-            Section {
-                Button {
-                    HapticTap.light()
-                    activeModal = .lyricColor
-                } label: {
-                    Label("Bảng màu chi tiết…", systemImage: "paintpalette")
-                }
-            }
-        } label: {
-            Image(systemName: "paintpalette.fill")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(lyricHighlightAccent)
-                .frame(width: 34, height: 34)
-                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
-                .overlay(
-                    Circle()
-                        .strokeBorder(lyricHighlightAccent.opacity(0.55), lineWidth: 1)
-                )
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Đổi màu hiệu ứng chạy lời")
-    }
-
-    private var lyricStyleStrip: some View {
-        HStack(spacing: 6) {
-            lyricColorMenuButton
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(LyricDisplayStyle.effectStyles) { style in
-                        let active = activeLyricEffect == style
-                        Button {
-                            switchLyricStyle(to: style)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: style.symbol)
-                                    .font(.caption2.weight(.semibold))
-                                Text(style.title)
-                                    .font(.caption2.weight(active ? .bold : .medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(active ? stageInverseInk : stageInk.opacity(0.88))
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
-                            .background {
-                                if active {
-                                    Capsule().fill(stageInk)
-                                } else {
-                                    Capsule()
-                                        .fill(Color.white.opacity(isLightStageBackdrop ? 0.36 : 0.12))
-                                        .overlay(
-                                            Capsule().strokeBorder(
-                                                LinearGradient(
-                                                    colors: [Color.white.opacity(isLightStageBackdrop ? 0.85 : 0.40), Color.white.opacity(0.10)],
-                                                    startPoint: .topLeading,
-                                                    endPoint: .bottomTrailing
-                                                ),
-                                                lineWidth: 0.8
-                                            )
-                                        )
-                                }
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Kiểu chạy lời: \(style.title)")
-                        .accessibilityAddTraits(active ? .isSelected : [])
-                    }
-                }
-            }
-        }
-    }
-
     private func adjustLyricOffset(by delta: Double) {
         setLyricOffset(min(max(lyricTimeOffset + delta, -5.0), 5.0))
     }
@@ -2410,24 +2356,9 @@ struct AudioPlayerView: View {
         return VStack(spacing: 8) {
             timeline
 
-            MeineGlassContainer(spacing: 8) {
-                HStack(spacing: 6) {
-                    Button {
-                        closeFullLyrics()
-                    } label: {
-                        Label("Nhạc", systemImage: "music.note")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                            .foregroundStyle(stageInk)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 44)
-                            .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true, tint: stageGlassTint)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Quay lại trình phát nhạc")
-
-                    // 1-Tap AI Lyric Translation Toggle (Calm Luminous Glass — ZERO 375pt overflow!)
+            MeineGlassContainer(spacing: 12) {
+                HStack(spacing: 10) {
+                    // 1-Tap AI Lyric Translation Toggle
                     Button {
                         HapticTap.light()
                         if !aiTranslatedLines.isEmpty {
@@ -2452,9 +2383,9 @@ struct AudioPlayerView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(stageInk)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.82)
+                                .minimumScaleFactor(0.84)
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .frame(minHeight: 44)
                         .meinePlayerGlass(
                             in: pillShape,
@@ -2473,36 +2404,6 @@ struct AudioPlayerView: View {
                     .disabled(lines.isEmpty || translatingLyrics)
                     .accessibilityLabel("Dịch lời bài hát bằng AI")
 
-                    Button {
-                        let targetIdx = (activeLine >= 0 && lines.indices.contains(activeLine)) ? activeLine : 0
-                        if lines.indices.contains(targetIdx) {
-                            requestAILyricGloss(line: lines[targetIdx])
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isLoadingGloss {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(stageInk)
-                            } else {
-                                Image(systemName: "text.bubble")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(stageInk)
-                            }
-                            Text("Giải thích")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(stageInk)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true, tint: stageGlassTint)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(lines.isEmpty || isLoadingGloss)
-                    .accessibilityLabel("Giải thích nghĩa câu hát bằng AI")
-
                     Spacer(minLength: 4)
 
                     Button {
@@ -2516,11 +2417,13 @@ struct AudioPlayerView: View {
                             .contentTransition(.symbolEffect(.replace))
                             .offset(x: engine.playing ? 0 : 1.5)
                             .foregroundStyle(stageInk)
-                            .frame(width: 46, height: 46)
+                            .frame(width: 48, height: 48)
                             .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true, tint: stageGlassTint)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
+
+                    Spacer(minLength: 4)
 
                     Button {
                         HapticTap.light()
@@ -2555,9 +2458,6 @@ struct AudioPlayerView: View {
                     topChromeLeadingButtons
                     Spacer(minLength: 4)
                     topChromeTrailingButtons
-                }
-                .overlay(alignment: .center) {
-                    topChromeCenterPills
                 }
             }
         }
@@ -2852,11 +2752,11 @@ struct AudioPlayerView: View {
     }
 
     private var bottomChrome: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             bottomDockButton(
                 symbol: "quote.bubble",
                 activeSymbol: "quote.bubble.fill",
-                label: "Lời",
+                label: "Lời bài hát",
                 hasIndicator: !lines.isEmpty
             ) {
                 openLyrics(style: app.audioLyricDisplayStyle)
@@ -2865,39 +2765,23 @@ struct AudioPlayerView: View {
             bottomDockButton(
                 symbol: "waveform",
                 activeSymbol: "waveform.circle.fill",
-                label: activeDSPBadgeText ?? "Chế độ",
+                label: activeDSPBadgeText ?? "Chế độ âm thanh & FX",
                 hasIndicator: spatialMode != .normal || vibeMode != .none || app.audioAutomixEnabled || bassBoost > 0.5 || bands.contains(where: { abs($0) > 0.5 })
             ) {
                 activeModal = .audioMode
             }
 
-            VStack(spacing: 3) {
-                AirPlayRoutePickerButton(
-                    tintColor: UIColor(stageInk.opacity(0.86)),
-                    activeTintColor: UIColor(stageAccent)
-                )
-                .frame(width: 28, height: 22)
-                Text("AirPlay")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(stageInk.opacity(0.74))
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, minHeight: 46)
+            AirPlayRoutePickerButton(
+                tintColor: UIColor(stageInk.opacity(0.86)),
+                activeTintColor: UIColor(stageAccent)
+            )
+            .frame(maxWidth: .infinity, minHeight: 44)
             .accessibilityLabel("Chọn thiết bị phát AirPlay")
-
-            bottomDockButton(
-                symbol: "sparkles",
-                activeSymbol: "sparkles",
-                label: "Giao diện",
-                hasIndicator: backdropMode.usesPaletteTint || customCoverImage != nil || customBackdropImage != nil
-            ) {
-                activeModal = .style
-            }
 
             bottomDockButton(
                 symbol: "list.bullet",
                 activeSymbol: "list.bullet",
-                label: "Hàng đợi",
+                label: "Hàng đợi phát",
                 isSelected: showQueue
             ) {
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
@@ -2905,7 +2789,7 @@ struct AudioPlayerView: View {
                 }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .meinePlayerGlass(
             in: app.theme.uiTemplate.pillShape(),
@@ -2945,28 +2829,18 @@ struct AudioPlayerView: View {
             HapticTap.light()
             action()
         } label: {
-            VStack(spacing: 3) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: (isSelected || hasIndicator) ? (activeSymbol ?? symbol) : symbol)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(isSelected ? stageInk : stageInk.opacity(0.84))
-                        .frame(height: 22)
-                    if hasIndicator && !isSelected {
-                        Circle()
-                            .fill(stageAccent)
-                            .frame(width: 5, height: 5)
-                            .offset(x: 5, y: -1)
-                    }
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: (isSelected || hasIndicator) ? (activeSymbol ?? symbol) : symbol)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(isSelected ? stageInk : stageInk.opacity(0.86))
+                if hasIndicator && !isSelected {
+                    Circle()
+                        .fill(stageAccent)
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: 6, y: -2)
                 }
-                Text(label)
-                    .font(.caption2.weight(isSelected ? .bold : .medium))
-                    .foregroundStyle(stageInk.opacity(isSelected ? 1.0 : 0.74))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
             }
-            .frame(maxWidth: .infinity, minHeight: 46)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background {
                 if isSelected {
                     Capsule().fill(stageInk.opacity(0.16))
@@ -2975,6 +2849,7 @@ struct AudioPlayerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     // MARK: - 10 Multi-Template Stage View with Smooth Morphing Transitions
@@ -3422,25 +3297,30 @@ struct AudioPlayerView: View {
                 }
             }
 
-            // Center Spotlight Active Verse
+            // Center Spotlight Active Verse (60Hz Word-by-Word Kinetic Renderer)
             Group {
                 if let active = activeObj {
-                    let heroFont = CustomFontManager.resolvedFont(
-                        choice: app.theme.lyricFontName,
-                        size: (fullScreen ? 34 : 30) * lyricFontScale,
-                        fallbackDesign: .default
-                    )
-                    VStack(spacing: 12) {
-                        karaokeSweepText(line: active, font: heroFont, centered: true, showGlowBar: true)
-
-                        if let trans = effectiveTranslation(for: active), !trans.isEmpty {
-                            Text(trans)
-                                .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(14, (fullScreen ? 21 : 19) * lyricFontScale), fallbackDesign: .default).weight(.medium))
-                                .foregroundStyle(lyricHighlightAccent.opacity(0.95))
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: false, vertical: true)
+                    ActiveKineticLyricRowView(
+                        line: active,
+                        nextLineTime: nextLine1?.time,
+                        translation: effectiveTranslation(for: active),
+                        displayStyle: .karaokeSweep,
+                        syncMode: lyricSyncMode,
+                        chibi: app.audioLyricChibi,
+                        customChibiID: app.audioCustomChibiID,
+                        isPlaying: engine.playing,
+                        accent: lyricHighlightAccent,
+                        stageInk: stageInk,
+                        secondaryInk: stageSecondaryInk,
+                        fontName: app.theme.lyricFontName,
+                        fontSize: (fullScreen ? 32 : 28) * lyricFontScale,
+                        centered: true,
+                        isSecondaryDuetAgent: false,
+                        userAlignment: .center,
+                        liveTimeProvider: { date in
+                            (scrubState.previewSeconds ?? engine.currentLiveSeconds(at: date)) + effectiveLyricTimeOffset
                         }
-                    }
+                    )
                     .padding(.horizontal, 14)
                     .padding(.vertical, fullScreen ? 22 : 18)
                     .frame(maxWidth: .infinity)
@@ -3617,30 +3497,6 @@ struct AudioPlayerView: View {
                     } else {
                         Color.clear.frame(height: fullScreenFlow ? 130 : (lyricsFull ? 14 : 6))
 
-                        if !fullScreenFlow {
-                            if lyricsFull && availableLyricOptions.count > 1 {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(availableLyricOptions) { opt in
-                                            let isPicked = opt.id == selectedLyricOptionID
-                                            Button {
-                                                HapticTap.selection()
-                                                selectLyricOption(opt)
-                                            } label: {
-                                                Text(opt.label)
-                                                    .font(.caption2.weight(isPicked ? .bold : .medium))
-                                                    .foregroundStyle(isPicked ? stageInverseInk : stageInk)
-                                                    .padding(.horizontal, 14)
-                                                    .frame(minHeight: 44)
-                                                    .background(isPicked ? stageInk : stageInk.opacity(0.12), in: Capsule())
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
                         if let loop = lyricLoopRange {
                             HStack(spacing: 8) {
                                 Image(systemName: "repeat")
@@ -3778,7 +3634,9 @@ struct AudioPlayerView: View {
             }
             .onChange(of: currentActive) { _, id in
                 guard lyricsAreSynced, id >= 0 else { return }
-                proxy.scrollTo(id, anchor: .center)
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.20) : .spring(response: 0.44, dampingFraction: 0.88)) {
+                    proxy.scrollTo(id, anchor: .center)
+                }
             }
         }
     }

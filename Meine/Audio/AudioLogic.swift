@@ -1878,17 +1878,25 @@ enum LyricParser {
         let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
         let wordRegex = try? NSRegularExpression(pattern: #"<(\d+),(\d+),\d+>([^<\r\n]*)"#)
         let langRegex = try? NSRegularExpression(pattern: #"^\[language:([A-Za-z0-9+/=]+)\]$"#, options: [.caseInsensitive])
+        let rawLines = raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline)
 
-        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
+        // Pass 1: Scan anywhere (header OR footer) for `[language:<base64>]` translation block.
+        for rawLine in rawLines {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            let ns = line as NSString
+            if let lgm = langRegex?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+               lgm.numberOfRanges >= 2 {
+                let b64 = ns.substring(with: lgm.range(at: 1))
+                translations = decodeKRCLanguageTranslations(base64: b64)
+                if !translations.isEmpty { break }
+            }
+        }
+
+        // Pass 2: Parse word-timed lines and attach translations cleanly by line index.
+        for rawLine in rawLines {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
             let ns = line as NSString
             let range = NSRange(location: 0, length: ns.length)
-
-            if let lgm = langRegex?.firstMatch(in: line, range: range), lgm.numberOfRanges >= 2 {
-                let b64 = ns.substring(with: lgm.range(at: 1))
-                translations = decodeKRCLanguageTranslations(base64: b64)
-                continue
-            }
 
             guard let lm = lineRegex?.firstMatch(in: line, range: range), lm.numberOfRanges >= 4 else { continue }
             let startMs = Double(ns.substring(with: lm.range(at: 1))) ?? 0
@@ -2081,7 +2089,7 @@ enum LyricParser {
         return finalizeOrder(lines, mergeBilingual: true)
     }
 
-    // MARK: - TTML (Streaming XMLParser supporting ttm:agent duets + nested ttm:role="x-bg" + word spans)
+    // MARK: - TTML (Streaming XMLParser supporting ttm:agent duets + nested ttm:role="x-bg" + dur + word spans)
 
     private static func parseTTML(_ raw: String) -> [LyricLine] {
         if let data = raw.data(using: .utf8) {
@@ -2098,7 +2106,7 @@ enum LyricParser {
 
     private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
         struct PendingParagraph {
-            var time: Double
+            var time: Double?
             var endTime: Double?
             var agent: String?
             var words: [LyricWord] = []
@@ -2110,6 +2118,7 @@ enum LyricParser {
         struct SpanFrame {
             var isBackgroundGroup: Bool
             var isTranslation: Bool
+            var isRomanization: Bool
             var beginTime: Double?
             var endTime: Double?
             var buffer: String = ""
@@ -2129,27 +2138,41 @@ enum LyricParser {
         ) {
             let tag = localName(elementName).lowercased()
             if tag == "p" {
-                guard let beginRaw = attr("begin", in: attributeDict) else {
-                    currentParagraph = nil
-                    return
-                }
-                let endRaw = attr("end", in: attributeDict)
+                let beginTime = attr("begin", in: attributeDict).map(LyricParser.clockTime)
+                let endTime: Double? = {
+                    if let endRaw = attr("end", in: attributeDict) {
+                        return LyricParser.clockTime(endRaw)
+                    }
+                    if let durRaw = attr("dur", in: attributeDict), let b = beginTime {
+                        return b + LyricParser.clockTime(durRaw)
+                    }
+                    return nil
+                }()
                 let agentRaw = attr("agent", in: attributeDict)
                 currentParagraph = PendingParagraph(
-                    time: LyricParser.clockTime(beginRaw),
-                    endTime: endRaw.map(LyricParser.clockTime),
+                    time: beginTime,
+                    endTime: endTime,
                     agent: agentRaw?.isEmpty == false ? agentRaw : nil
                 )
                 spanStack.removeAll(keepingCapacity: true)
             } else if tag == "span", currentParagraph != nil {
                 let role = attr("role", in: attributeDict)?.lowercased() ?? ""
-                let beginRaw = attr("begin", in: attributeDict)
-                let endRaw = attr("end", in: attributeDict)
+                let beginTime = attr("begin", in: attributeDict).map(LyricParser.clockTime)
+                let endTime: Double? = {
+                    if let endRaw = attr("end", in: attributeDict) {
+                        return LyricParser.clockTime(endRaw)
+                    }
+                    if let durRaw = attr("dur", in: attributeDict), let b = beginTime {
+                        return b + LyricParser.clockTime(durRaw)
+                    }
+                    return nil
+                }()
                 spanStack.append(SpanFrame(
                     isBackgroundGroup: role == "x-bg",
                     isTranslation: role.contains("translation"),
-                    beginTime: beginRaw.map(LyricParser.clockTime),
-                    endTime: endRaw.map(LyricParser.clockTime)
+                    isRomanization: role.contains("roman"),
+                    beginTime: beginTime,
+                    endTime: endTime
                 ))
             } else if tag == "br", currentParagraph != nil {
                 if !spanStack.isEmpty {
@@ -2166,7 +2189,7 @@ enum LyricParser {
             if !spanStack.isEmpty {
                 let topIdx = spanStack.count - 1
                 spanStack[topIdx].buffer.append(string)
-                if hasWhitespace && spanStack[topIdx].isBackgroundGroup && !spanStack[topIdx].words.isEmpty {
+                if hasWhitespace && !spanStack[topIdx].words.isEmpty {
                     let wIdx = spanStack[topIdx].words.count - 1
                     spanStack[topIdx].words[wIdx].trailingSpace = true
                 }
@@ -2189,6 +2212,12 @@ enum LyricParser {
                 guard let frame = spanStack.popLast(), var para = currentParagraph else { return }
                 let trimmed = frame.buffer.trimmingCharacters(in: .whitespacesAndNewlines)
 
+                if frame.isRomanization {
+                    // Skip Apple Music `ttm:role="x-roman"` pronunciation overlays so main lyric stays clean
+                    currentParagraph = para
+                    return
+                }
+
                 if frame.isTranslation {
                     if !trimmed.isEmpty {
                         para.translationParts.append(trimmed)
@@ -2203,7 +2232,7 @@ enum LyricParser {
                         ? trimmed
                         : bgWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
                     if !bgText.isEmpty {
-                        let bgStart = frame.beginTime ?? bgWords.first?.time ?? para.time
+                        let bgStart = frame.beginTime ?? bgWords.first?.time ?? para.time ?? 0
                         let bgEnd = frame.endTime ?? bgWords.last?.endTime ?? para.endTime
                         let bgLine = LyricLine(
                             id: para.backgroundLines.count,
@@ -2219,7 +2248,20 @@ enum LyricParser {
                     return
                 }
 
+                // Preserve child timed spans inside wrapper spans (e.g. `<span ttm:role="x-word"><span begin="...">...</span></span>`)
                 let insideBackground = spanStack.contains(where: { $0.isBackgroundGroup })
+                if !frame.words.isEmpty {
+                    if insideBackground, let bgIdx = spanStack.lastIndex(where: { $0.isBackgroundGroup }) {
+                        spanStack[bgIdx].words.append(contentsOf: frame.words)
+                    } else if let parentIdx = spanStack.indices.last {
+                        spanStack[parentIdx].words.append(contentsOf: frame.words)
+                    } else {
+                        para.words.append(contentsOf: frame.words)
+                    }
+                    currentParagraph = para
+                    return
+                }
+
                 if let wBegin = frame.beginTime, !trimmed.isEmpty {
                     let hasLeadingSpace = frame.buffer.first?.isWhitespace == true
                     let hasTrailingSpace = frame.buffer.last?.isWhitespace == true
@@ -2229,6 +2271,11 @@ enum LyricParser {
                             spanStack[bgIdx].words[spanStack[bgIdx].words.count - 1].trailingSpace = true
                         }
                         spanStack[bgIdx].words.append(word)
+                    } else if let parentIdx = spanStack.indices.last, !spanStack[parentIdx].isBackgroundGroup {
+                        if hasLeadingSpace && !spanStack[parentIdx].words.isEmpty {
+                            spanStack[parentIdx].words[spanStack[parentIdx].words.count - 1].trailingSpace = true
+                        }
+                        spanStack[parentIdx].words.append(word)
                     } else {
                         if hasLeadingSpace && !para.words.isEmpty {
                             para.words[para.words.count - 1].trailingSpace = true
@@ -2255,16 +2302,20 @@ enum LyricParser {
                     currentParagraph = nil
                     spanStack.removeAll(keepingCapacity: true)
                 }
+                guard let resolvedStart = para.time ?? para.words.first?.time ?? para.backgroundLines.first?.time else {
+                    return
+                }
                 let text = para.words.isEmpty
                     ? para.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
                     : para.words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { return }
+                let resolvedEnd = para.endTime ?? para.words.last?.endTime ?? para.backgroundLines.last?.endTime
                 let translation = para.translationParts.isEmpty ? nil : para.translationParts.joined(separator: " ")
                 lines.append(
                     LyricLine(
                         id: lines.count,
-                        time: para.time,
-                        endTime: para.endTime,
+                        time: resolvedStart,
+                        endTime: resolvedEnd,
                         text: text,
                         words: para.words,
                         translation: translation,
@@ -2300,13 +2351,12 @@ enum LyricParser {
 
         for match in matches where match.numberOfRanges >= 3 {
             let attrs = ns.substring(with: match.range(at: 1))
-            guard let beginStr = xmlAttr("begin", in: attrs) else { continue }
+            let beginStr = xmlAttr("begin", in: attrs)
             let endStr = xmlAttr("end", in: attrs)
+            let durStr = xmlAttr("dur", in: attrs)
             let agent = xmlAttr("ttm:agent", in: attrs)
             let rawInner = ns.substring(with: match.range(at: 2))
 
-            let time = clockTime(beginStr)
-            let endTime = endStr.map(clockTime)
             var words: [LyricWord] = []
             var translationParts: [String] = []
             var primaryInner = rawInner
@@ -2318,13 +2368,20 @@ enum LyricParser {
                     let wAttrs = innerNS.substring(with: wm.range(at: 1))
                     let rawSpanText = stripTags(innerNS.substring(with: wm.range(at: 2)))
                     let wBody = rawSpanText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let role = xmlAttr("ttm:role", in: wAttrs)?.lowercased(), role.contains("translation") {
-                        if !wBody.isEmpty { translationParts.append(wBody) }
-                        primaryInner = primaryInner.replacingOccurrences(of: innerNS.substring(with: wm.range), with: "")
-                        continue
+                    if let role = xmlAttr("ttm:role", in: wAttrs)?.lowercased() {
+                        if role.contains("translation") {
+                            if !wBody.isEmpty { translationParts.append(wBody) }
+                            primaryInner = primaryInner.replacingOccurrences(of: innerNS.substring(with: wm.range), with: "")
+                            continue
+                        }
+                        if role.contains("roman") {
+                            primaryInner = primaryInner.replacingOccurrences(of: innerNS.substring(with: wm.range), with: "")
+                            continue
+                        }
                     }
                     guard let wBegin = xmlAttr("begin", in: wAttrs), !wBody.isEmpty else { continue }
-                    let wEnd = xmlAttr("end", in: wAttrs).map(clockTime)
+                    let wStart = clockTime(wBegin)
+                    let wEnd = xmlAttr("end", in: wAttrs).map(clockTime) ?? xmlAttr("dur", in: wAttrs).map { wStart + clockTime($0) }
                     if rawSpanText.first?.isWhitespace == true, !words.isEmpty {
                         words[words.count - 1].trailingSpace = true
                     }
@@ -2337,10 +2394,12 @@ enum LyricParser {
                         hasInterSpanSpace = false
                     }
                     let hasTrailingSpace = (rawSpanText.last?.isWhitespace == true) || hasInterSpanSpace
-                    words.append(LyricWord(time: clockTime(wBegin), endTime: wEnd, text: wBody, trailingSpace: hasTrailingSpace))
+                    words.append(LyricWord(time: wStart, endTime: wEnd, text: wBody, trailingSpace: hasTrailingSpace))
                 }
             }
 
+            guard let time = beginStr.map(clockTime) ?? words.first?.time else { continue }
+            let endTime = endStr.map(clockTime) ?? durStr.map { time + clockTime($0) } ?? words.last?.endTime
             let text = words.isEmpty
                 ? stripTags(primaryInner).trimmingCharacters(in: .whitespacesAndNewlines)
                 : words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2362,6 +2421,16 @@ enum LyricParser {
         let clean = rawToken.trimmingCharacters(in: .whitespaces)
         guard !clean.isEmpty else { return }
         words.append(LyricWord(time: time, endTime: endTime, text: clean, trailingSpace: hasTrailing))
+    }
+
+    private static func resolveWordEndTimes(_ words: [LyricWord], lineEnd: Double) -> [LyricWord] {
+        words.enumerated().map { wIdx, w in
+            if let existingEnd = w.endTime, existingEnd > w.time {
+                return w
+            }
+            let fallbackEnd = wIdx + 1 < words.count ? words[wIdx + 1].time : lineEnd
+            return LyricWord(time: w.time, endTime: max(w.time + 0.08, fallbackEnd), text: w.text, trailingSpace: w.trailingSpace)
+        }
     }
 
     private static func finalizeOrder(_ raw: [LyricLine], mergeBilingual: Bool) -> [LyricLine] {
@@ -2388,12 +2457,18 @@ enum LyricParser {
         return merged.enumerated().map { idx, line in
             let nextTime = idx + 1 < merged.count ? merged[idx + 1].time : (line.endTime ?? (line.time + 3.5))
             let resolvedEnd = line.endTime ?? max(line.time + 0.4, nextTime)
-            let resolvedWords: [LyricWord] = line.words.enumerated().map { wIdx, w in
-                if let existingEnd = w.endTime, existingEnd > w.time {
-                    return w
-                }
-                let fallbackEnd = wIdx + 1 < line.words.count ? line.words[wIdx + 1].time : resolvedEnd
-                return LyricWord(time: w.time, endTime: max(w.time + 0.08, fallbackEnd), text: w.text, trailingSpace: w.trailingSpace)
+            let resolvedWords = resolveWordEndTimes(line.words, lineEnd: resolvedEnd)
+            let resolvedBG: [LyricLine] = line.backgroundLines.enumerated().map { bgIdx, bg in
+                let bgEnd = bg.endTime ?? max(bg.time + 0.35, resolvedEnd)
+                return LyricLine(
+                    id: bgIdx,
+                    time: bg.time,
+                    endTime: bgEnd,
+                    text: bg.text,
+                    words: resolveWordEndTimes(bg.words, lineEnd: bgEnd),
+                    translation: bg.translation,
+                    agent: bg.agent
+                )
             }
             return LyricLine(
                 id: idx,
@@ -2403,7 +2478,7 @@ enum LyricParser {
                 words: resolvedWords,
                 translation: line.translation,
                 agent: line.agent,
-                backgroundLines: line.backgroundLines
+                backgroundLines: resolvedBG
             )
         }
     }
@@ -3149,6 +3224,19 @@ enum LyricsAPIResolver {
         }
 
         if let dict = jsonObj as? [String: Any] {
+            // 0) Prefer rich word-synced formats first (Apple Music TTML, NetEase YRC, Kugou KRC, QQ QRC, ELRC)
+            for wordKey in [
+                "ttml", "data.ttml",
+                "yrc.lyric", "data.yrc.lyric", "yrc", "data.yrc",
+                "krc", "data.krc",
+                "qrc", "data.qrc",
+                "elrc", "data.elrc",
+                "klyric.lyric", "data.klyric.lyric"
+            ] {
+                if let rich = cleanNonEmpty(value(atKeyPath: wordKey, in: dict)) {
+                    return rich
+                }
+            }
             // 1) LRCLIB single-track object or `data` wrapper
             if let synced = cleanNonEmpty(dict["syncedLyrics"]) ?? cleanNonEmpty(value(atKeyPath: "data.syncedLyrics", in: dict)) {
                 return synced
@@ -3186,6 +3274,12 @@ enum LyricsAPIResolver {
                 }
             }
         } else if let arr = jsonObj as? [[String: Any]] {
+            // Prefer word-synced entries first if an API search returns mixed formats
+            for row in arr {
+                for k in ["ttml", "yrc", "krc", "qrc", "elrc"] {
+                    if let rich = cleanNonEmpty(row[k]) { return rich }
+                }
+            }
             // LRCLIB `/api/search` returns an array — prefer first entry with `syncedLyrics`
             for row in arr {
                 if let synced = cleanNonEmpty(row["syncedLyrics"]) { return synced }

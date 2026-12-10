@@ -9248,6 +9248,17 @@ enum StreamResolver {
         }
         if mirrors.isEmpty { return preferred }
         let chain = await MirrorFailoverCache.shared.preferredOrder(primary: preferred, mirrors: mirrors)
+        // Fast path: if preferred/top candidate is a signed/tokenized URL (which can reject probes or burn one-time tokens)
+        // or was already proven healthy in MirrorFailoverCache, start playback immediately with 0ms probe delay.
+        if let first = chain.first {
+            let lowerQuery = (first.query ?? "").lowercased()
+            let hasSignedToken = lowerQuery.contains("token=") || lowerQuery.contains("sign=")
+                || lowerQuery.contains("sig=") || lowerQuery.contains("expires=")
+                || lowerQuery.contains("exp=") || lowerQuery.contains("auth=")
+            if first != preferred || hasSignedToken {
+                return first
+            }
+        }
         for candidate in chain {
             if candidate.isFileURL { return candidate }
             if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
@@ -9258,34 +9269,40 @@ enum StreamResolver {
                 }
                 continue
             }
-            var req = URLRequest(url: candidate)
-            req.httpMethod = "HEAD"
-            req.timeoutInterval = 5
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (_, response) = try? await MeineNetwork.apiSession.data(for: req),
+            // Single fast streaming Range probe (1.8s, reads max 256 bytes, supports disguised text/html HLS playlists!)
+            var getReq = URLRequest(url: candidate)
+            getReq.setValue("bytes=0-255", forHTTPHeaderField: "Range")
+            getReq.timeoutInterval = 1.8
+            getReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            CloudHTTPAuthRegistry.shared.apply(to: &getReq)
+            if let (bytes, response) = try? await MeineNetwork.apiSession.bytes(for: getReq),
                let http = response as? HTTPURLResponse {
-                let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                let isHTML = ctype.contains("text/html")
-                if !isHTML && (http.statusCode == 200 || http.statusCode == 206 || (200..<400).contains(http.statusCode)) {
-                    let finalURL = http.url ?? candidate
-                    await MirrorFailoverCache.shared.recordHealthy(candidate, forPrimary: preferred)
-                    return finalURL
-                }
-                if http.statusCode == 400 || http.statusCode == 403 || http.statusCode == 405 || isHTML {
-                    var getReq = URLRequest(url: candidate)
-                    getReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-                    getReq.timeoutInterval = 5
-                    getReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                    CloudHTTPAuthRegistry.shared.apply(to: &getReq)
-                    if let (_, getResp) = try? await MeineNetwork.apiSession.data(for: getReq),
-                       let getHTTP = getResp as? HTTPURLResponse,
-                       (200..<400).contains(getHTTP.statusCode),
-                       !(getHTTP.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
-                        let finalURL = getHTTP.url ?? candidate
+                if (200..<400).contains(http.statusCode) {
+                    let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    var head = Data()
+                    head.reserveCapacity(256)
+                    do {
+                        for try await b in bytes {
+                            head.append(b)
+                            if head.count >= 256 { break }
+                        }
+                    } catch { }
+                    let textPrefix = String(data: head, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased() ?? ""
+                    let looksLikeMedia = textPrefix.hasPrefix("#extm3u")
+                        || head.first == 0x47
+                        || (head.count >= 8 && head[4] == 0x66 && head[5] == 0x74 && head[6] == 0x79 && head[7] == 0x70)
+                    let looksLikeHTML = textPrefix.hasPrefix("<!doctype") || textPrefix.hasPrefix("<html")
+                    let isHTMLOnly = ctype.contains("text/html") && !looksLikeMedia && (looksLikeHTML || head.isEmpty)
+                    if !isHTMLOnly {
+                        let finalURL = http.url ?? candidate
                         await MirrorFailoverCache.shared.recordHealthy(candidate, forPrimary: preferred)
                         return finalURL
                     }
+                } else if http.statusCode == 416 || http.statusCode == 400 {
+                    // Range rejected on valid media host — let player open directly without wasting another RTT
+                    return candidate
                 }
             }
             await MirrorFailoverCache.shared.invalidate(forPrimary: preferred)
