@@ -76,7 +76,7 @@ struct VBookPluginManifest: Codable, Sendable {
         for (k, v) in obj {
             if let defVal = v["default"]?.stringified {
                 out[k] = defVal
-            } else if let s = v.stringified, !v.isObject {
+            } else if v.object == nil, v.array == nil, let s = v.stringified {
                 out[k] = s
             }
         }
