@@ -7213,6 +7213,7 @@ struct AudioPlayerView: View {
                 let resolvedArtist = embeddedArtist ?? track.artist
                 let trackDuration = track.duration
 
+                @MainActor
                 func registerAPILyrics(_ rawText: String, idPrefix: String, sourceLabel: String, explicitFormat: String? = nil) -> Bool {
                     let hint = explicitFormat.flatMap { LyricFormat(rawValue: $0.lowercased()) }
                     let parsed = LyricParser.parseWithMode(rawText, formatHint: hint)

@@ -5252,7 +5252,7 @@ struct CinemaPlayerView: View {
                 let vlcPrep = await prepareVLCURL(from: playable, filenameHint: target.title, badgeHint: target.badge)
                 if let err = vlcPrep.errorMessage {
                     isResolvingStream = false
-                    streamError = err
+                    playbackErrorMessage = err
                     return
                 }
                 effectiveURL = vlcPrep.url
