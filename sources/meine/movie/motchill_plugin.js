@@ -549,11 +549,110 @@ function parseMovieDetail(html, url) {
     }
 }
 
+function _mcResolveStreamc(embedUrl) {
+    if (typeof httpRequest !== "function") return null;
+    var api = String(embedUrl || "").split("|")[0];
+    if (!/^https?:\/\/[^/]*streamc\.xyz\/embed\.php/i.test(api)) return null;
+    var ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    var originM = api.match(/^(https?:\/\/[^/]+)/i);
+    var apiOrigin = originM ? originM[1] : "https://embed.streamc.xyz";
+    var refs = ["https://embed.streamc.xyz/", "https://phim.nguonc.com/", BASEURL + "/"];
+    var boot = null;
+    for (var ri = 0; ri < refs.length; ri++) {
+        try {
+            var ref = refs[ri];
+            var rOrg = ref.replace(/\/+$/, "");
+            var br = httpRequest(api, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/plain, */*",
+                    "User-Agent": ua,
+                    "Referer": ref,
+                    "Origin": apiOrigin
+                },
+                body: JSON.stringify({
+                    action: "bootstrap",
+                    referrer: ref,
+                    frame_origins: [rOrg],
+                    request_grant: true,
+                    playlist_format: "hls",
+                    bootstrap_format: "json",
+                    pretty_url: true,
+                    path_chunks: true
+                })
+            });
+            if (br && br.status === 200 && br.body) {
+                var jb = JSON.parse(br.body);
+                if (jb && !jb.turnstileEnabled && jb.bootstrap) { boot = jb; break; }
+            }
+        } catch (e) {}
+    }
+    if (!boot) return null;
+    var reqApi = boot.api || api;
+    var ir = httpRequest(reqApi, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": ua,
+            "Referer": "https://embed.streamc.xyz/",
+            "Origin": apiOrigin
+        },
+        body: JSON.stringify({
+            action: "issue",
+            bootstrap: boot.bootstrap,
+            turnstile_response: "",
+            playlist_format: "hls",
+            pretty_url: true,
+            path_chunks: true,
+            frame_origins: ["https://embed.streamc.xyz"]
+        })
+    });
+    if (!ir || ir.status !== 200 || !ir.body) return null;
+    var ji = JSON.parse(ir.body);
+    if (!ji || !ji.playlist) return null;
+    var plOrgM = String(ji.playlist).match(/^(https?:\/\/[^/]+)/i);
+    var plOrigin = plOrgM ? plOrgM[1] : apiOrigin;
+    var pr = httpRequest(ji.playlist, {
+        method: "GET",
+        headers: { "Accept": "*/*", "User-Agent": ua, "Referer": "https://embed.streamc.xyz/", "Origin": apiOrigin }
+    });
+    if (!pr || pr.status !== 200 || !pr.body) return null;
+    var m3u8 = String(pr.body).replace(/^\uFEFF/, "").trim();
+    if (m3u8.indexOf("#EXTM3U") !== 0) return null;
+    var baseDir = ji.playlist.substring(0, ji.playlist.lastIndexOf("/") + 1);
+    var lines = m3u8.split(/\r?\n/);
+    for (var li = 0; li < lines.length; li++) {
+        var t = lines[li].trim();
+        if (!t) continue;
+        if (t.charAt(0) !== "#" && !/^(https?:|data:|blob:)/i.test(t)) {
+            lines[li] = t.charAt(0) === "/" ? (plOrigin + t) : (baseDir + t);
+        }
+    }
+    return {
+        m3u8Content: lines.join("\n"),
+        baseUrl: ji.playlist,
+        url: ji.playlist,
+        mimeType: "application/x-mpegURL",
+        isEmbed: false,
+        headers: { "User-Agent": ua, "Referer": plOrigin + "/", "Origin": plOrigin, "Accept": "*/*" },
+        subtitles: []
+    };
+}
+
 function parseDetailResponse(html, url) {
     try {
         log("parseDetailResponse[url]: \n" + url);
 
-        /* Tìm URL player streamvsmov trong HTML trang tập phim */
+        /* 1. Ưu tiên giải mã trực tiếp embed*.streamc.xyz (không cần WebView/Sniffer!) */
+        var streamcMatch = String(html || "").match(/(https?:\/\/embed\d*\.streamc\.xyz\/embed\.php\?hash=[a-zA-Z0-9]+)/i);
+        if (streamcMatch && streamcMatch[1]) {
+            var directSC = _mcResolveStreamc(streamcMatch[1]);
+            if (directSC) return JSON.stringify(directSC);
+        }
+
+        /* 2. Tìm URL player streamvsmov trong HTML trang tập phim */
         var playerMatch = html.match(/(https:\/\/v\d+\.streamvsmov\.com\/video\/[a-f0-9\-]+)/i);
         if (!playerMatch) {
             var directM3u8 = html.match(/(https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*)/i);

@@ -39,7 +39,7 @@
       "version": "2.5",
       "type": "MOVIE",
       "file": "rophim_plugin.js",
-      "baseUrl": "",
+      "baseUrl": "https://www.roteam.net",
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/rophim.png",
       "author": "Alokillgtv",
       "description": "Kho phim chất lượng cao Full HD/4K, đa server Vietsub, Thuyết minh & Lồng tiếng.",
@@ -130,7 +130,7 @@
       "version": "2.5",
       "type": "MOVIE",
       "file": "phimlongtieng_plugin.js",
-      "baseUrl": "https://www.phimlongtieng.link",
+      "baseUrl": "https://www.baprangtv.com",
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimlongtieng.png",
       "author": "Alokillgtv",
       "description": "Chuyên phim bộ TVB, Hoa ngữ & phim lẻ bản Lồng Tiếng / Thuyết Minh.",
@@ -147,19 +147,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vn2c.png",
       "author": "Alokillgtv",
       "description": "Phim bộ, phim lẻ Vietsub & Lồng tiếng ổn định từ VN2C.",
-      "isNSFW": false
-    },
-    {
-      "key": "4kmovie",
-      "id": "4kmovie",
-      "name": "4K Movie",
-      "version": "2.7",
-      "type": "MOVIE",
-      "file": "4kmovie_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/4kmovie.png",
-      "author": "Alokillgtv",
-      "description": "Phim chiếu rạp & Series chuẩn 4K/Full HD phụ đề đa ngôn ngữ.",
       "isNSFW": false
     },
     {
@@ -358,19 +345,6 @@
       "isNSFW": false
     },
     {
-      "key": "vaxlive",
-      "id": "vaxlive",
-      "name": "Gà Vàng Live (Thể Thao)",
-      "version": "1.16.1",
-      "type": "VIDEO",
-      "file": "vaxlive_plugin.js",
-      "baseUrl": "https://gavangtv.page",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vaxlive.png",
-      "author": "alokillgtv",
-      "description": "Trực tiếp bóng đá, thể thao & sự kiện trực tuyến chất lượng HD.",
-      "isNSFW": false
-    },
-    {
       "key": "hdvnn",
       "id": "hdvnn",
       "name": "HDVNN",
@@ -381,19 +355,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hdvnn.png",
       "author": "Alokillgtv",
       "description": "Phim điện ảnh HD/Full HD, phụ đề Việt chuẩn từ HDVNN.",
-      "isNSFW": false
-    },
-    {
-      "key": "tvlive",
-      "id": "tvlive",
-      "name": "IPTV Truyền Hình",
-      "version": "1.0.4",
-      "type": "VIDEO",
-      "file": "tvlive_plugin.js",
-      "baseUrl": "https://freem3u.xyz",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/tvlive.png",
-      "author": "Alokillgtv",
-      "description": "Danh sách kênh truyền hình trực tiếp IPTV trong nước & quốc tế.",
       "isNSFW": false
     },
     {
@@ -420,19 +381,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/langlangson.png",
       "author": "alokillgtv",
       "description": "Phim bộ, cổ trang & tiên hiệp chọn lọc chất lượng cao.",
-      "isNSFW": false
-    },
-    {
-      "key": "vaxtv",
-      "id": "vaxtv",
-      "name": "Meine TV Tổng Hợp",
-      "version": "2.6.0",
-      "type": "VIDEO",
-      "file": "vaxtv_plugin.js",
-      "baseUrl": "",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vaxtv.png",
-      "author": "Alokillgtv",
-      "description": "Phim tổng hợp đa thể loại Vietsub & Thuyết minh ổn định.",
       "isNSFW": false
     },
     {
@@ -524,19 +472,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/toomva.png",
       "author": "alokillgtv",
       "description": "Phim song ngữ Anh - Việt hỗ trợ học tiếng Anh qua phim.",
-      "isNSFW": false
-    },
-    {
-      "key": "tv360",
-      "id": "tv360",
-      "name": "TV360 Live",
-      "version": "1.1.1",
-      "type": "IPTV",
-      "file": "tv360_plugin.js",
-      "baseUrl": "https://tv360.vn",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/tv/img/vaxtv_1.jpg?v=7",
-      "author": "Alokillgtv",
-      "description": "Kênh truyền hình trực tiếp & giải trí Việt Nam từ TV360.",
       "isNSFW": false
     },
     {

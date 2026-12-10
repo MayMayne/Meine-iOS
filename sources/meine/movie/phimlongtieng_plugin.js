@@ -7,11 +7,11 @@ function getManifest() {
   try{
     return JSON.stringify({
       "id": "phimlongtieng",
-      "name": "Phim Lồng Tiếng [MOVIE]",
-      "version": "2.5",
+      "name": "Phim Lồng Tiếng",
+      "version": "2.6",
       "author": "Alokillgtv",
       "info": "",
-      "baseUrl": "https://www.1phim23.com",
+      "baseUrl": BASEURL,
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimlongtieng.png",
       "isEnabled": true,
       "isAdult": false,
