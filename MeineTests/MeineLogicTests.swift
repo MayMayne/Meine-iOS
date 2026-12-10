@@ -9485,4 +9485,151 @@ final class MeineLogicTests: XCTestCase {
             XCTAssertNotEqual(pal.bgStart, pal.primaryInk)
         }
     }
+
+    @MainActor
+    func testV528SourcesPiPShortsWidgetsAndLyrics() throws {
+        // 1) Clean-slate defaults: zero built-in sources & zero built-in Mihon/Keiyoushi repos
+        let freshApp = AppModel()
+        XCTAssertTrue(freshApp.sources.isEmpty, "Fresh install must start with zero built-in default sources")
+        XCTAssertTrue(freshApp.savedMihonRepos.isEmpty, "Fresh install must start with zero built-in Keiyoushi repos")
+
+        // 2) v5.28 pollution cleanup preserves user sources while removing defaults, polluted music in movie, and lyrics-only music plugins
+        let pollutedMovie = SourceManifest(
+            id: AppModel.defaultVaxMovieBundleID,
+            name: "Meine Phim",
+            upstreams: [
+                UpstreamDescriptor(id: "vax-film1", kind: .vaxJS, config: .object(["key": .string("film1"), "category": .string("movie")])),
+                UpstreamDescriptor(id: "music-polluted", kind: .meineMusic, config: .object(["key": .string("soundcloud"), "role": .string("audio")]))
+            ]
+        )
+        let pollutedMusic = SourceManifest(
+            id: AppModel.defaultMeineMusicBundleID,
+            name: "Meine Nhạc",
+            upstreams: [
+                UpstreamDescriptor(id: "music-sc", kind: .meineMusic, config: .object(["key": .string("soundcloud"), "role": .string("audio")])),
+                UpstreamDescriptor(id: "music-lrc", kind: .meineMusic, config: .object(["key": .string("lrclib"), "role": .string("lyrics")])),
+                UpstreamDescriptor(id: "music-res", kind: .meineMusic, config: .object(["key": .string("lx-res"), "role": .string("resolver")]))
+            ]
+        )
+        let userCustom = SourceManifest(
+            id: SourceID(rawValue: "user.custom.drive"),
+            name: "My Drive",
+            upstreams: [UpstreamDescriptor(id: "drv-1", kind: .googleDrivePublic, config: .object([:]))]
+        )
+        let cleaned = AppModel.cleanV528Sources([
+            MeineStarterSources.kkPhimLive(),
+            MeineStarterSources.keiyoushiDefaultManga(),
+            pollutedMovie,
+            pollutedMusic,
+            userCustom
+        ])
+        XCTAssertTrue(cleaned.changed)
+        XCTAssertTrue(cleaned.removedSourceIDs.contains("meine.live.kkphim"))
+        XCTAssertTrue(cleaned.removedSourceIDs.contains("meine.manga.verified-bundle"))
+        XCTAssertEqual(cleaned.sources.count, 3)
+        let cleanedMovie = try XCTUnwrap(cleaned.sources.first(where: { $0.id == AppModel.defaultVaxMovieBundleID }))
+        XCTAssertEqual(cleanedMovie.upstreams.map(\.id), ["vax-film1"])
+        let cleanedMusic = try XCTUnwrap(cleaned.sources.first(where: { $0.id == AppModel.defaultMeineMusicBundleID }))
+        XCTAssertEqual(cleanedMusic.upstreams.map(\.id), ["music-sc", "music-res"])
+        // browsableUpstreams hides resolver & lyrics-only music plugins from Home site pickers!
+        XCTAssertEqual(cleanedMusic.browsableUpstreams(includeNSFW: true).map(\.id), ["music-sc"])
+
+        // 3) Full HTML5 Vietnamese/Latin entity decoding (IMG_5162 MeTruyenHot fix)
+        let decodedTitle = MediaFolderGrouper.decodeHTMLEntities("Ch&uacute;ng Ta L&agrave; &ldquo;Thi&ecirc;n T&agrave;i&rdquo; &mdash; T&#7853;p &#x1EC7; &#148;")
+        XCTAssertEqual(decodedTitle, "Chúng Ta Là “Thiên Tài” — Tập ệ ”")
+
+        // 4) HLS fragment fix (nartodrama video.mp4#.m3u8) + blankvd.mp4 sentinel blocker + S3 Authorization stripping
+        let fakeFragURL = try XCTUnwrap(URL(string: "https://cdn.nartodrama.test/video.mp4#.m3u8"))
+        XCTAssertFalse(HLSAdCleaner.isHLSURL(fakeFragURL), "#.m3u8 fragment must NOT misclassify progressive MP4 as HLS")
+        let realHLSURL = try XCTUnwrap(URL(string: "https://cdn.example.com/live/master.m3u8?token=abc"))
+        XCTAssertTrue(HLSAdCleaner.isHLSURL(realHLSURL))
+        XCTAssertTrue(LiveAnimeSourceEngine.isBlockedSentinelStreamURL("https://static.badhost.net/assets/blankvd.mp4?t=1"))
+        XCTAssertFalse(LiveAnimeSourceEngine.isBlockedSentinelStreamURL("https://cdn.example.com/ep01/index.m3u8"))
+
+        let presignedS3 = try XCTUnwrap(URL(string: "https://bucket.s3.amazonaws.com/seg01.ts?X-Amz-Signature=deadbeef&X-Amz-Credential=abc"))
+        let segHdrs = MeineHLSResourceLoader.segmentSafeHeaders(
+            from: ["Authorization": "Bearer secret", "Referer": "https://origin.test/", "User-Agent": "Meine/2"],
+            for: presignedS3
+        )
+        XCTAssertNil(segHdrs["Authorization"], "Pre-signed S3/R2 segment requests must strip Authorization header")
+        XCTAssertEqual(segHdrs["Referer"], "https://origin.test/")
+
+        // 5) Music radio_dj normalization + Cloud/Drive-only Audio chunkBuffer gate
+        XCTAssertEqual(MeineMusicTab.fromRaw("radio_dj"), .radio)
+        let scMP3 = try XCTUnwrap(URL(string: "https://cf-media.sndcdn.com/track123.mp3?Policy=xyz"))
+        let driveMP3 = try XCTUnwrap(URL(string: "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz"))
+        XCTAssertFalse(AudioPlaybackEngine.shouldUseChunkBuffer(for: scMP3))
+        XCTAssertTrue(AudioPlaybackEngine.shouldUseChunkBuffer(for: driveMP3))
+
+        // 6) Shorts 2-player prewarm pool + cross-source ShortFeedEntry + ShortsDiscoveryCrawler interleaving + HardsubCropZone
+        XCTAssertEqual(ShortsPlayerPool.shared.count, 1)
+        XCTAssertEqual(ShortsPlayerPool.shared.poolSlotCapacity, 2)
+        let e1 = ShortFeedEntry(sourceID: SourceID(rawValue: "s1"), item: CatalogItem(id: "42", title: "A", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
+        let e2 = ShortFeedEntry(sourceID: SourceID(rawValue: "s2"), item: CatalogItem(id: "42", title: "B", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
+        XCTAssertNotEqual(e1.id, e2.id)
+        let e3 = ShortFeedEntry(sourceID: SourceID(rawValue: "s1"), item: CatalogItem(id: "43", title: "C", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
+        let interleaved = ShortsDiscoveryCrawler.interleaveAndShuffle(buckets: [[e1, e3], [e2]], limit: 3)
+        XCTAssertEqual(interleaved.map(\.id), [e1.id, e2.id, e3.id])
+        XCTAssertEqual(HardsubCropZone.shortsMidBottom.normalizedTopLeftRect, CGRect(x: 0.04, y: 0.56, width: 0.92, height: 0.30))
+
+        // 7) IMG_5168 Lyrics alignment, per-device delay, disable-track toggle & LyricTrackOption metadata
+        freshApp.audioLyricOffset = 0.2
+        freshApp.setDeviceLyricOffset(-0.5, forDeviceKey: "BluetoothA2DPOutput::airpods pro")
+        XCTAssertEqual(freshApp.effectiveLyricOffset(forDeviceKey: "BluetoothA2DPOutput::airpods pro"), -0.3, accuracy: 0.001)
+        XCTAssertEqual(freshApp.effectiveLyricOffset(forDeviceKey: "builtin::speaker"), 0.2, accuracy: 0.001)
+        freshApp.setLyricsDisabled(true, forTrackID: "track-99")
+        XCTAssertTrue(freshApp.isLyricsDisabled(forTrackID: "track-99"))
+        freshApp.setLyricsDisabled(false, forTrackID: "track-99")
+        XCTAssertFalse(freshApp.isLyricsDisabled(forTrackID: "track-99"))
+        let legacyOptJSON = Data(#"{"id":"l1","label":"LRCLIB","formatRaw":"lrc","isEmbedded":false}"#.utf8)
+        let decodedOpt = try JSONDecoder().decode(LyricTrackOption.self, from: legacyOptJSON)
+        XCTAssertEqual(decodedOpt.id, "l1")
+        XCTAssertFalse(decodedOpt.isWordSynced)
+        XCTAssertNil(decodedOpt.providerName)
+
+        // 8) WidgetKit shared snapshot scheduling (<=35 entries, >=1.5s spacing), App Group mobileprovision parsing & Intent registry
+        let now = Date()
+        let denseCues = (0..<80).map { i in
+            MeineWidgetLyricCue(time: Double(i) * 0.8, text: "Line \(i)", translation: "Dịch \(i)")
+        }
+        let wSnap = MeineWidgetPlaybackSnapshot(
+            trackID: "t1",
+            title: "Night Sky",
+            artist: "Meine Artist",
+            album: "OST",
+            sourceName: "Meine Nhạc",
+            isPlaying: true,
+            elapsedSeconds: 10.0,
+            durationSeconds: 200.0,
+            snapshotDate: now,
+            accentHex: "#6366F1",
+            secondaryHex: "#EC4899",
+            hasArtworkFile: false,
+            artworkRevision: 1,
+            lyricCues: denseCues,
+            currentLyricLine: "Line 12",
+            nextLyricLine: "Line 13",
+            currentLyricTranslation: "Dịch 12",
+            activeCardStyleRaw: "cd"
+        )
+        let scheduled = MeineWidgetPlaybackSnapshot.buildScheduledLyricDates(for: wSnap, from: now, maxEntries: 35, minSpacingSeconds: 1.5)
+        XCTAssertLessThanOrEqual(scheduled.count, 35)
+        XCTAssertGreaterThan(scheduled.count, 10)
+        for i in 1..<scheduled.count {
+            XCTAssertGreaterThanOrEqual(scheduled[i].timeIntervalSince(scheduled[i - 1]), 1.49)
+        }
+        let pairAt20 = wSnap.lyricPair(at: now.addingTimeInterval(10.0))
+        XCTAssertEqual(pairAt20.current, "Line 25")
+        XCTAssertEqual(pairAt20.translation, "Dịch 25")
+
+        let fakeProvision = Data("""
+        CMS_PREFIX<?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict><key>Entitlements</key><dict>
+        <key>com.apple.security.application-groups</key>
+        <array><string>group.com.sidestore.meine.custom</string></array>
+        </dict></dict></plist>CMS_SUFFIX
+        """.utf8)
+        XCTAssertEqual(MeineWidgetAppGroup.parseProvisionedAppGroupID(from: fakeProvision), "group.com.sidestore.meine.custom")
+        XCTAssertEqual(MeineWidgetIntentRegistry.registerAll().count, 3)
+    }
 }

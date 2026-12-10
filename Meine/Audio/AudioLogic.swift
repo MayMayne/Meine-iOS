@@ -1,6 +1,7 @@
 import Compression
 import CryptoKit
 import Foundation
+import SwiftUI
 
 struct LyricLine: Identifiable, Hashable, Sendable {
     var id: Int
@@ -559,6 +560,32 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
 
     static func defaultStyle(for format: LyricFormat, syncMode: LyricSyncMode) -> LyricDisplayStyle {
         recommendedStyles(for: format, syncMode: syncMode).first ?? .standard
+    }
+}
+
+extension LyricTextAlignment {
+    var swiftUIAlignment: HorizontalAlignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    var textAlignment: TextAlignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    var frameAlignment: Alignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
     }
 }
 

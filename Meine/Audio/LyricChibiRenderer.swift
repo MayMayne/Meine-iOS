@@ -361,6 +361,7 @@ struct ActiveKineticLyricRowView: View {
     var fontSize: Double
     var centered: Bool
     var isSecondaryDuetAgent: Bool
+    var userAlignment: LyricTextAlignment? = nil
     var liveTimeProvider: @MainActor (Date) -> Double
 
     @State private var wordFrames: [Int: CGRect] = [:]
@@ -378,11 +379,13 @@ struct ActiveKineticLyricRowView: View {
 
     private var flowHorizontalAlignment: HorizontalAlignment {
         if isSecondaryDuetAgent { return .trailing }
+        if let userAlignment { return userAlignment.swiftUIAlignment }
         return centered ? .center : .leading
     }
 
     private var textAlignment: TextAlignment {
         if isSecondaryDuetAgent { return .trailing }
+        if let userAlignment { return userAlignment.textAlignment }
         return centered ? .center : .leading
     }
 

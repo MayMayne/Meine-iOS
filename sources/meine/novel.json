@@ -1,10 +1,10 @@
 {
   "schema": "meine.repo.v1",
   "category": "novel",
-  "name": "Meine Tiểu thuyết",
-  "description": "Kho plugin Truyện chữ & Tiểu thuyết đã kiểm thử đọc chương 100% cho Meine iOS",
+  "name": "Meine Truyện chữ",
+  "description": "Kho nguồn Tiểu thuyết & Truyện chữ tiếng Việt đã kiểm thử đọc chương 100% cho Meine iOS",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/novel",
-  "verifiedAt": "2026-12-09",
+  "verifiedAt": "2026-12-10",
   "plugins": [
     {
       "key": "akaytruyen",
@@ -15,34 +15,8 @@
       "file": "akaytruyen_plugin.js",
       "baseUrl": "https://akaytruyen.com",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/akaytruyen.png",
-      "author": "Meine",
+      "author": "VAAPP Plugin",
       "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "doctruyen14",
-      "id": "doctruyen14",
-      "name": "DocTruyen14",
-      "version": "1.0.2",
-      "type": "NOVEL",
-      "file": "doctruyen14_plugin.js",
-      "baseUrl": "https://doctruyen14.net",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/doctruyen14.png",
-      "author": "Meine",
-      "description": "Đọc truyện sex, truyện ma, truyện teen, truyện tình cảm",
-      "isNSFW": true
-    },
-    {
-      "key": "lmvn",
-      "id": "lmvn",
-      "name": "LMVN Truyện",
-      "version": "1.0.1",
-      "type": "NOVEL",
-      "file": "lmvn_plugin.js",
-      "baseUrl": "https://lmvn.com/truyen",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/lmvn.png",
-      "author": "Meine",
-      "description": "Kho truyện online tổng hợp — Liên Mạng Việt Nam (LMVN)",
       "isNSFW": false
     },
     {
@@ -54,7 +28,46 @@
       "file": "metruyenhot_plugin.js",
       "baseUrl": "https://metruyenhot.me",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/metruyenhot.png",
-      "author": "Meine",
+      "author": "VAAPP",
+      "description": "MeTruyenHot - Đọc truyện chữ online miễn phí",
+      "isNSFW": false
+    },
+    {
+      "key": "truyenfull",
+      "id": "truyenfull",
+      "name": "TruyenFull",
+      "version": "1.2.1",
+      "type": "NOVEL",
+      "file": "truyenfull_plugin.js",
+      "baseUrl": "https://truyenfull.live",
+      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenfull.png",
+      "author": "VAAPP Plugin",
+      "description": "",
+      "isNSFW": false
+    },
+    {
+      "key": "truyendich",
+      "id": "truyendich",
+      "name": "TruyenDich.AI",
+      "version": "1.3.1",
+      "type": "NOVEL",
+      "file": "truyendich_plugin.js",
+      "baseUrl": "https://truyendich.space",
+      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyendich.png",
+      "author": "VAAPP Plugin",
+      "description": "",
+      "isNSFW": false
+    },
+    {
+      "key": "vivutruyen",
+      "id": "vivutruyen",
+      "name": "Vivu Truyện",
+      "version": "8.0.1",
+      "type": "NOVEL",
+      "file": "vivutruyen_plugin.js",
+      "baseUrl": "https://vivutruyen.com",
+      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vivutruyen.png",
+      "author": "VAAPP Plugin",
       "description": "",
       "isNSFW": false
     },
@@ -68,20 +81,7 @@
       "baseUrl": "https://sottruyen.com",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/sottruyen.png",
       "author": "Alokillgtv",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "storya",
-      "id": "storya",
-      "name": "Storya",
-      "version": "6.0.1",
-      "type": "NOVEL",
-      "file": "storya_plugin.js",
-      "baseUrl": "https://storya.click",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/storya.png",
-      "author": "Meine",
-      "description": "",
+      "description": "Đọc truyện chữ từ SotTruyen.com — dùng Laravel API, nội dung chương base64 decode ra text.",
       "isNSFW": false
     },
     {
@@ -93,8 +93,34 @@
       "file": "truyen4u_plugin.js",
       "baseUrl": "https://truyen4u.com",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyen4u.png",
-      "author": "Meine",
+      "author": "VAAPP",
       "description": "Đọc truyện chữ online tổng hợp — Truyen4U.Com",
+      "isNSFW": false
+    },
+    {
+      "key": "lmvn",
+      "id": "lmvn",
+      "name": "LMVN Truyện",
+      "version": "1.0.1",
+      "type": "NOVEL",
+      "file": "lmvn_plugin.js",
+      "baseUrl": "https://lmvn.com/truyen",
+      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/lmvn.png",
+      "author": "VAAPP",
+      "description": "Kho truyện online tổng hợp — Liên Mạng Việt Nam (LMVN)",
+      "isNSFW": false
+    },
+    {
+      "key": "webnovel",
+      "id": "webnovel",
+      "name": "WebNovel.vn",
+      "version": "1.4.0",
+      "type": "NOVEL",
+      "file": "webnovel_plugin.js",
+      "baseUrl": "https://webnovel.vn",
+      "iconUrl": "https://cdn.webnovel.vn/assets/images/webnovel.svg",
+      "author": "VAAPP Plugin",
+      "description": "",
       "isNSFW": false
     },
     {
@@ -106,61 +132,22 @@
       "file": "truyenc_plugin.js",
       "baseUrl": "https://truyenc.com",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenc.png",
-      "author": "Meine",
+      "author": "VAAPP",
       "description": "Đọc truyện online miễn phí — TruyenC.Com",
       "isNSFW": true
     },
     {
-      "key": "truyendich",
-      "id": "truyendich",
-      "name": "TruyenDich.AI",
-      "version": "1.3.1",
+      "key": "doctruyen14",
+      "id": "doctruyen14",
+      "name": "DocTruyen14",
+      "version": "1.0.2",
       "type": "NOVEL",
-      "file": "truyendich_plugin.js",
-      "baseUrl": "https://truyendich.space",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyendich.png",
-      "author": "Meine",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "truyenfull",
-      "id": "truyenfull",
-      "name": "TruyenFull",
-      "version": "1.2.1",
-      "type": "NOVEL",
-      "file": "truyenfull_plugin.js",
-      "baseUrl": "https://truyenfull.live",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenfull.png",
-      "author": "Meine",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "vivutruyen",
-      "id": "vivutruyen",
-      "name": "Vivu Truyện",
-      "version": "8.0.1",
-      "type": "NOVEL",
-      "file": "vivutruyen_plugin.js",
-      "baseUrl": "https://vivutruyen.com",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vivutruyen.png",
-      "author": "Meine",
-      "description": "",
-      "isNSFW": false
-    },
-    {
-      "key": "webnovel",
-      "id": "webnovel",
-      "name": "WebNovel.vn",
-      "version": "1.4.1",
-      "type": "NOVEL",
-      "file": "webnovel_plugin.js",
-      "baseUrl": "https://webnovel.vn",
-      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/webnovel.png",
-      "author": "Meine",
-      "description": "",
-      "isNSFW": false
+      "file": "doctruyen14_plugin.js",
+      "baseUrl": "https://doctruyen14.net",
+      "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/doctruyen14.png",
+      "author": "VAAPP",
+      "description": "Đọc truyện sex, truyện ma, truyện teen, truyện tình cảm",
+      "isNSFW": true
     }
   ]
 }

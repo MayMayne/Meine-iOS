@@ -105,7 +105,13 @@ struct AudioPlayerView: View {
     @State private var showHalfLyrics = false
     @State private var lyricFontScale: Double = 1.0
     @State private var lyricTimeOffset: Double = 0
+    @State private var isSearchingAllLyricsAPIs = false
     @State private var backdropMode: AudioBackdropMode = .blurredArtwork
+
+    private var effectiveLyricTimeOffset: Double {
+        let dev = app.deviceLyricOffset(forDeviceKey: engine.currentOutputDeviceKey)
+        return min(max(lyricTimeOffset + dev, -8.0), 8.0)
+    }
     @State private var effectPalette: AudioEffectPalette = .albumAuto
     @State private var customCoverItem: PhotosPickerItem?
     @State private var customCoverImage: UIImage?
@@ -950,8 +956,8 @@ struct AudioPlayerView: View {
 
     private func syncTrackedActiveLine(at pos: Double? = nil) {
         let next: Int
-        if lyricsAreSynced && !parsedLines.isEmpty {
-            let livePos = (pos ?? scrubState.previewSeconds ?? engine.effectiveAudioSeconds) + lyricTimeOffset
+        if lyricsAreSynced && !parsedLines.isEmpty && !app.isLyricsDisabled(forTrackID: current.id) {
+            let livePos = (pos ?? scrubState.previewSeconds ?? engine.effectiveAudioSeconds) + effectiveLyricTimeOffset
             next = LyricParser.activeLineIndex(in: parsedLines, at: livePos)
         } else {
             next = -1
@@ -3424,7 +3430,7 @@ struct AudioPlayerView: View {
                             closeFullLyrics()
                         } else {
                             HapticTap.light()
-                            seekTrack(to: max(0, prev.time - lyricTimeOffset))
+                            seekTrack(to: max(0, prev.time - effectiveLyricTimeOffset))
                         }
                     } label: {
                         Text(prev.text)
@@ -3510,7 +3516,7 @@ struct AudioPlayerView: View {
                             closeFullLyrics()
                         } else {
                             HapticTap.light()
-                            seekTrack(to: max(0, next1.time - lyricTimeOffset))
+                            seekTrack(to: max(0, next1.time - effectiveLyricTimeOffset))
                         }
                     } label: {
                         Text(next1.text)
@@ -3530,7 +3536,7 @@ struct AudioPlayerView: View {
                             closeFullLyrics()
                         } else {
                             HapticTap.light()
-                            seekTrack(to: max(0, next2.time - lyricTimeOffset))
+                            seekTrack(to: max(0, next2.time - effectiveLyricTimeOffset))
                         }
                     } label: {
                         Text(next2.text)
@@ -3569,8 +3575,32 @@ struct AudioPlayerView: View {
 
         return ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
-                LazyVStack(alignment: effectiveCentered ? .center : .leading, spacing: rowSpacing) {
-                    if loadingLyrics && lines.isEmpty {
+                LazyVStack(alignment: app.audioLyricAlignment.swiftUIAlignment, spacing: rowSpacing) {
+                    if app.isLyricsDisabled(forTrackID: current.id) {
+                        VStack(spacing: 12) {
+                            Image(systemName: "text.badge.xmark")
+                                .font(.title2)
+                                .foregroundStyle(stageSecondaryInk.opacity(0.75))
+                            Text("Đã tắt lời cho bài hát này")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(stageSecondaryInk)
+                            Button {
+                                HapticTap.light()
+                                app.setLyricsDisabled(false, forTrackID: current.id)
+                                syncActiveLyricsToApp()
+                            } label: {
+                                Label("Bật lại lời bài hát", systemImage: "text.quote")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(stageInk)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 40)
+                                    .background(stageInk.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, fullScreenFlow ? 140 : 48)
+                    } else if loadingLyrics && lines.isEmpty {
                         HStack(spacing: 8) {
                             ProgressView().tint(stageInk)
                             Text("Đang tải lời bài hát…")
@@ -3704,14 +3734,14 @@ struct AudioPlayerView: View {
                             )
                             .padding(.horizontal, fullScreenFlow ? 10 : 4)
                             .opacity(lineOpacity)
-                            .frame(maxWidth: .infinity, alignment: isSecondaryDuet ? .trailing : (effectiveCentered ? .center : .leading))
+                            .frame(maxWidth: .infinity, alignment: isSecondaryDuet ? .trailing : app.audioLyricAlignment.frameAlignment)
                             .id(line.id)
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if let onTapBackground {
                                     if lyricsAreSynced {
                                         HapticTap.light()
-                                        seekTrack(to: max(0, line.time - lyricTimeOffset))
+                                        seekTrack(to: max(0, line.time - effectiveLyricTimeOffset))
                                     } else {
                                         onTapBackground()
                                     }
@@ -3719,7 +3749,7 @@ struct AudioPlayerView: View {
                                     closeFullLyrics()
                                 } else if lyricsAreSynced {
                                     HapticTap.light()
-                                    seekTrack(to: max(0, line.time - lyricTimeOffset))
+                                    seekTrack(to: max(0, line.time - effectiveLyricTimeOffset))
                                 }
                             }
                             .contextMenu {
@@ -3727,7 +3757,7 @@ struct AudioPlayerView: View {
                                     Button {
                                         toggleLyricLoop(line: line, nextLineTime: nextTime)
                                     } label: {
-                                        let isThisLoop = lyricLoopRange.map { abs($0.start - max(0, line.time - lyricTimeOffset)) < 0.1 } ?? false
+                                        let isThisLoop = lyricLoopRange.map { abs($0.start - max(0, line.time - effectiveLyricTimeOffset)) < 0.1 } ?? false
                                         Label(isThisLoop ? "Tắt lặp câu (A–B)" : "Lặp câu này (A–B)", systemImage: "repeat")
                                     }
                                 }
@@ -3814,8 +3844,9 @@ struct AudioPlayerView: View {
                 fontSize: scaledSize,
                 centered: centered,
                 isSecondaryDuetAgent: isSecondaryDuetAgent,
+                userAlignment: app.audioLyricAlignment,
                 liveTimeProvider: { date in
-                    (scrubState.previewSeconds ?? engine.currentLiveSeconds(at: date)) + lyricTimeOffset
+                    (scrubState.previewSeconds ?? engine.currentLiveSeconds(at: date)) + effectiveLyricTimeOffset
                 }
             )
 
@@ -3839,8 +3870,8 @@ struct AudioPlayerView: View {
                     .padding(.vertical, 4)
             }
         } else {
-            let inactiveAlign: HorizontalAlignment = isSecondaryDuetAgent ? .trailing : (centered && displayStyle != .editorialWave && displayStyle != .bilingualFocus ? .center : .leading)
-            let inactiveTextAlign: TextAlignment = isSecondaryDuetAgent ? .trailing : (centered && displayStyle != .editorialWave && displayStyle != .bilingualFocus ? .center : .leading)
+            let inactiveAlign: HorizontalAlignment = isSecondaryDuetAgent ? .trailing : app.audioLyricAlignment.swiftUIAlignment
+            let inactiveTextAlign: TextAlignment = isSecondaryDuetAgent ? .trailing : app.audioLyricAlignment.textAlignment
 
             VStack(alignment: inactiveAlign, spacing: 6) {
                 Text(line.text)
@@ -3876,7 +3907,7 @@ struct AudioPlayerView: View {
     private func waveRippleText(line: LyricLine, font: Font) -> some View {
         let accent = lyricHighlightAccent
         if lyricSyncMode == .wordSynced && !line.words.isEmpty {
-            let liveNow = (scrubState.previewSeconds ?? engine.seconds) + lyricTimeOffset
+            let liveNow = (scrubState.previewSeconds ?? engine.seconds) + effectiveLyricTimeOffset
             wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
@@ -3912,7 +3943,7 @@ struct AudioPlayerView: View {
     @ViewBuilder
     private func liquidPulseText(line: LyricLine, font: Font) -> some View {
         let accent = lyricHighlightAccent
-        let liveNow = (scrubState.previewSeconds ?? engine.seconds) + lyricTimeOffset
+        let liveNow = (scrubState.previewSeconds ?? engine.seconds) + effectiveLyricTimeOffset
         Group {
             if lyricSyncMode == .wordSynced && !line.words.isEmpty {
                 wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
@@ -3938,7 +3969,7 @@ struct AudioPlayerView: View {
     @ViewBuilder
     private func karaokeSweepText(line: LyricLine, font: Font, centered: Bool, showGlowBar: Bool) -> some View {
         let accent = lyricHighlightAccent
-        let liveNow = (scrubState.previewSeconds ?? engine.seconds) + lyricTimeOffset
+        let liveNow = (scrubState.previewSeconds ?? engine.seconds) + effectiveLyricTimeOffset
         VStack(alignment: centered ? .center : .leading, spacing: 8) {
             if lyricSyncMode == .wordSynced && !line.words.isEmpty {
                 wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
@@ -4631,6 +4662,10 @@ struct AudioPlayerView: View {
             }
         )
 
+        let devKey = engine.currentOutputDeviceKey
+        let devOffset = app.deviceLyricOffset(forDeviceKey: devKey)
+        let isDisabledHere = app.isLyricsDisabled(forTrackID: current.id)
+
         return VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Text("Tuỳ chỉnh lời bài hát")
@@ -4643,6 +4678,89 @@ struct AudioPlayerView: View {
                     .padding(.vertical, 4)
                     .background(app.theme.chipUnselectedFill, in: pillShape)
             }
+
+            // IMG_5168 Quick Controls: Alignment + Search All APIs, Size Presets, Delay + Per-Device Delay, Stacked API Picker
+            LyricsQuickControlTopBar(
+                alignment: app.audioLyricAlignment,
+                isSearching: isSearchingAllLyricsAPIs,
+                accent: app.theme.filledAccentColor,
+                ink: app.theme.inkColor,
+                selectedInk: app.theme.filledAccentInkColor,
+                chipFill: app.theme.chipUnselectedFill,
+                borderColor: app.theme.hairlineBorderColor,
+                onSelectAlignment: { align in
+                    app.audioLyricAlignment = align
+                    app.persistSoon()
+                },
+                onSearchAllAPIs: {
+                    searchAllLyricsAPIsForCurrentTrack()
+                }
+            )
+
+            LyricsSizePresetRow(
+                fontScale: lyricFontScale,
+                accent: app.theme.filledAccentColor,
+                ink: app.theme.inkColor,
+                selectedInk: app.theme.filledAccentInkColor,
+                chipFill: app.theme.chipUnselectedFill,
+                borderColor: app.theme.hairlineBorderColor,
+                onSelectScale: { scale in
+                    let clamped = min(max(scale, 0.85), 1.35)
+                    lyricFontScale = clamped
+                    app.audioLyricFontScale = clamped
+                    app.persistSoon()
+                }
+            )
+
+            LyricsDelayAndDeviceCard(
+                globalDelay: lyricTimeOffset,
+                deviceName: engine.currentOutputDeviceName,
+                deviceSymbol: engine.currentOutputDeviceSymbol,
+                deviceDelay: devOffset,
+                accent: app.theme.filledAccentColor,
+                ink: app.theme.inkColor,
+                chipFill: app.theme.chipUnselectedFill,
+                borderColor: app.theme.hairlineBorderColor,
+                onStepGlobal: { delta in
+                    adjustLyricOffset(by: delta)
+                },
+                onResetGlobal: {
+                    setLyricOffset(0)
+                },
+                onStepDevice: { delta in
+                    app.setDeviceLyricOffset(devOffset + delta, forDeviceKey: devKey)
+                    syncActiveLyricsToApp()
+                },
+                onResetDevice: {
+                    app.setDeviceLyricOffset(0, forDeviceKey: devKey)
+                    syncActiveLyricsToApp()
+                }
+            )
+
+            LyricsAPICandidatePickerCard(
+                options: availableLyricOptions,
+                selectedID: selectedLyricOptionID,
+                isDisabledForTrack: isDisabledHere,
+                accent: app.theme.filledAccentColor,
+                ink: app.theme.inkColor,
+                chipFill: app.theme.chipUnselectedFill,
+                borderColor: app.theme.hairlineBorderColor,
+                onSelectOption: { opt in
+                    if app.isLyricsDisabled(forTrackID: current.id) {
+                        app.setLyricsDisabled(false, forTrackID: current.id)
+                    }
+                    selectLyricOption(opt)
+                },
+                onToggleDisableForTrack: { disabled in
+                    app.setLyricsDisabled(disabled, forTrackID: current.id)
+                    syncActiveLyricsToApp()
+                },
+                onImportFile: {
+                    activeLyricsSubSheet = .lyricPicker
+                }
+            )
+
+            Divider()
 
             // 1. Format-Matched Kinetic Lyric Effects + Chibi Companion
             let recommendedSet = Set(LyricDisplayStyle.recommendedStyles(for: lyricFormat, syncMode: lyricSyncMode))
@@ -5200,58 +5318,6 @@ struct AudioPlayerView: View {
                 }
                 .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 .disabled(lines.isEmpty || translatingLyrics)
-            }
-
-            Divider()
-
-            // 6. Lyric Sources & Import
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Nguồn lời bài hát")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Button {
-                        HapticTap.light()
-                        activeLyricsSubSheet = .lyricPicker
-                    } label: {
-                        Label("Nhập tệp lời", systemImage: "doc.badge.plus")
-                    }
-                    .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
-                }
-
-                if availableLyricOptions.isEmpty {
-                    Text("Chưa tìm thấy tệp lời cho bài hát này")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(availableLyricOptions) { opt in
-                                let picked = opt.id == selectedLyricOptionID
-                                Button {
-                                    HapticTap.selection()
-                                    selectLyricOption(opt)
-                                } label: {
-                                    Text(opt.label)
-                                        .font(.caption.weight(picked ? .semibold : .medium))
-                                        .lineLimit(1)
-                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                        .padding(.horizontal, 14)
-                                        .frame(minHeight: 44)
-                                        .background(
-                                            picked ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                            in: controlShape
-                                        )
-                                        .overlay(
-                                            controlShape
-                                                .strokeBorder(picked ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: picked ? 1 : 0.65)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
             }
         }
         .sheet(item: $activeLyricsSubSheet) { sub in
@@ -6155,6 +6221,7 @@ struct AudioPlayerView: View {
             app.activeAudioQueue = queue
             app.activeAudioQueueIndex = queueIndex
             AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+        MediaRemoteCoordinator.shared.activate(.music)
             if app.activeLyrics.trackID == current.id {
                 if !app.activeLyrics.lines.isEmpty && parsedLines.isEmpty {
                     parsedLines = app.activeLyrics.lines
@@ -6187,6 +6254,7 @@ struct AudioPlayerView: View {
         }
 
         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+        MediaRemoteCoordinator.shared.activate(.music)
         let seekTo = restoreProgress()
         playCurrent(seek: seekTo)
     }
@@ -6374,14 +6442,14 @@ struct AudioPlayerView: View {
 
     private func toggleLyricLoop(line: LyricLine, nextLineTime: Double?) {
         HapticTap.selection()
-        let start = max(0, line.time - lyricTimeOffset)
+        let start = max(0, line.time - effectiveLyricTimeOffset)
         if let existing = lyricLoopRange, abs(existing.start - start) < 0.1 {
             lyricLoopRange = nil
             app.showHUD("Đã tắt lặp câu (A–B)")
             return
         }
         let rawEnd = line.endTime ?? nextLineTime ?? (line.time + 5.0)
-        let end = max(start + 0.8, rawEnd - lyricTimeOffset)
+        let end = max(start + 0.8, rawEnd - effectiveLyricTimeOffset)
         automixPrepTask?.cancel()
         automixPrepTask = nil
         automixArmedTrackID = nil
@@ -7149,13 +7217,19 @@ struct AudioPlayerView: View {
                     let hint = explicitFormat.flatMap { LyricFormat(rawValue: $0.lowercased()) }
                     let parsed = LyricParser.parseWithMode(rawText, formatHint: hint)
                     guard !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID else { return false }
+                    let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                    let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
                     let opt = LyricTrackOption(
                         id: "\(idPrefix):\(track.id)",
                         label: sourceLabel,
                         formatRaw: parsed.format.rawValue,
                         url: nil,
                         inlineText: rawText,
-                        isEmbedded: false
+                        isEmbedded: false,
+                        providerName: sourceLabel,
+                        isWordSynced: parsed.syncMode == .wordSynced,
+                        hasTranslation: hasTrans,
+                        previewLine: preview
                     )
                     if !availableLyricOptions.contains(where: { $0.id == opt.id }) {
                         availableLyricOptions.append(opt)
@@ -7211,6 +7285,70 @@ struct AudioPlayerView: View {
                         _ = registerAPILyrics(cand.text, idPrefix: cand.id, sourceLabel: cand.label, explicitFormat: cand.formatRaw)
                     }
                 }
+            }
+        }
+    }
+
+    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs (Apple Music TTML, Paxsenix, Boidu, NetEase YRC, LRCLIB, KuGou KRC, lrc.red…)
+    /// so the user can pick any API result directly inside the Lyrics Settings sheet (matching IMG_5168).
+    private func searchAllLyricsAPIsForCurrentTrack() {
+        guard !isSearchingAllLyricsAPIs else { return }
+        let track = current
+        let trackID = track.id
+        let resolvedTitle = embeddedTitle ?? track.title
+        let resolvedArtist = embeddedArtist ?? track.artist
+        let trackDuration = track.duration
+        let installedMusic = app.allInstalledMusicUpstreams()
+        let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
+            : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+
+        isSearchingAllLyricsAPIs = true
+        Task { @MainActor in
+            defer { isSearchingAllLyricsAPIs = false }
+            let candidates = await MeineMusicUpstreamEngine.resolveTrackLyrics(
+                title: resolvedTitle,
+                artist: resolvedArtist,
+                album: track.album,
+                duration: trackDuration,
+                trackURL: musicSchemeRef,
+                installedUpstreams: installedMusic,
+                includeAllStages: true
+            )
+            guard current.id == trackID else { return }
+            var added = 0
+            for cand in candidates {
+                let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
+                let parsed = LyricParser.parseWithMode(cand.text, formatHint: hint)
+                guard !parsed.lines.isEmpty else { continue }
+                let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
+                let opt = LyricTrackOption(
+                    id: "\(cand.id):\(trackID)",
+                    label: cand.label,
+                    formatRaw: parsed.format.rawValue,
+                    url: nil,
+                    inlineText: cand.text,
+                    isEmbedded: false,
+                    providerName: cand.label,
+                    isWordSynced: parsed.syncMode == .wordSynced,
+                    hasTranslation: hasTrans,
+                    previewLine: preview
+                )
+                if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == opt.id }) {
+                    availableLyricOptions[existingIdx] = opt
+                } else {
+                    availableLyricOptions.append(opt)
+                    added += 1
+                }
+            }
+            availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+            if parsedLines.isEmpty, let first = availableLyricOptions.first {
+                selectLyricOption(first)
+            }
+            if candidates.isEmpty {
+                app.showHUD("Không tìm thấy thêm nguồn lời từ các API")
+            } else {
+                app.showHUD("Đã tìm thấy \(availableLyricOptions.count) bản lời từ API (\(added) mới)")
             }
         }
     }
@@ -7644,7 +7782,7 @@ struct AudioPlayerView: View {
             format: lyricFormat,
             aiTranslations: aiTranslatedLines,
             showAITranslation: showAITranslation,
-            timeOffset: lyricTimeOffset
+            timeOffset: effectiveLyricTimeOffset
         )
         app.activeLyrics.updateVisuals(
             trackID: track.id,
@@ -8517,6 +8655,9 @@ final class AudioPlaybackEngine {
     @ObservationIgnored private var pendingSeekTarget: Double?
     @ObservationIgnored private var pendingSeekDeadline: Date?
     @ObservationIgnored private var seekRequestID: UInt64 = 0
+    var currentOutputDeviceKey: String = "builtin::speaker"
+    var currentOutputDeviceName: String = "Loa iPhone"
+    var currentOutputDeviceSymbol: String = "iphone.radiowaves.left.and.right"
     @ObservationIgnored private var cachedOutputLatencySeconds: Double = 0.02
     @ObservationIgnored private var lastDeckBGainA: Float = 1.0
     @ObservationIgnored private var lastDeckBGainB: Float = 0.0
@@ -8618,10 +8759,53 @@ final class AudioPlaybackEngine {
         activeDSPProcessor.snapshotSpectrumBars()
     }
 
-    /// Reads hardware DAC / AirPods latency from AVAudioSession ONLY on lifecycle & route events (zero hot-path XPC!).
+    /// Gates CloudMediaChunkBuffer strictly to Cloud/Drive progressive streams (never third-party music plugin MP3/M4A!).
+    nonisolated static func shouldUseChunkBuffer(for url: URL) -> Bool {
+        guard !url.isFileURL, !HLSAdCleaner.isHLSURL(url) else { return false }
+        return CloudDriveResolver.isDeferredCloudURL(url)
+            || DrivePublicResolver.isGoogleDriveDownloadURL(url)
+            || CloudMediaTypeSniffer.isCloudHost(url)
+    }
+
+    /// Reads hardware DAC / AirPods latency & active output device from AVAudioSession ONLY on lifecycle & route events (zero hot-path XPC!).
     private func refreshOutputLatencyCache() {
         let session = AVAudioSession.sharedInstance()
         cachedOutputLatencySeconds = max(0, session.outputLatency) + max(0, session.ioBufferDuration) + 0.005
+
+        if let out = session.currentRoute.outputs.first {
+            let rawName = out.portName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pType = out.portType
+            let displayName: String
+            let symbol: String
+            switch pType {
+            case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
+                displayName = rawName.isEmpty ? "Tai nghe Bluetooth" : rawName
+                symbol = rawName.lowercased().contains("airpods") ? "airpodspro" : "headphones"
+            case .headphones, .usbAudio:
+                displayName = rawName.isEmpty ? "Tai nghe có dây" : rawName
+                symbol = "headphones"
+            case .airPlay:
+                displayName = rawName.isEmpty ? "AirPlay" : rawName
+                symbol = "airplayaudio"
+            case .carAudio:
+                displayName = rawName.isEmpty ? "CarPlay" : rawName
+                symbol = "car.fill"
+            case .builtInSpeaker, .builtInReceiver:
+                displayName = "Loa iPhone"
+                symbol = "iphone.radiowaves.left.and.right"
+            default:
+                displayName = rawName.isEmpty ? "Thiết bị âm thanh" : rawName
+                symbol = "hifispeaker.fill"
+            }
+            let key = "\(pType.rawValue)::\(displayName.lowercased())"
+            if currentOutputDeviceKey != key { currentOutputDeviceKey = key }
+            if currentOutputDeviceName != displayName { currentOutputDeviceName = displayName }
+            if currentOutputDeviceSymbol != symbol { currentOutputDeviceSymbol = symbol }
+        } else {
+            if currentOutputDeviceKey != "builtin::speaker" { currentOutputDeviceKey = "builtin::speaker" }
+            if currentOutputDeviceName != "Loa iPhone" { currentOutputDeviceName = "Loa iPhone" }
+            if currentOutputDeviceSymbol != "iphone.radiowaves.left.and.right" { currentOutputDeviceSymbol = "iphone.radiowaves.left.and.right" }
+        }
     }
 
     private func currentEngineOutputLatencySeconds() -> Double {
@@ -9165,7 +9349,7 @@ final class AudioPlaybackEngine {
                             filenameHint: targetTitle,
                             badgeHint: targetBadge,
                             isAudio: true,
-                            useChunkBuffer: !HLSAdCleaner.isHLSURL(vlcURL)
+                            useChunkBuffer: Self.shouldUseChunkBuffer(for: vlcURL)
                         )
                         guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
                     }
@@ -9197,7 +9381,7 @@ final class AudioPlaybackEngine {
                         filenameHint: targetTitle,
                         badgeHint: targetBadge,
                         isAudio: true,
-                        useChunkBuffer: !HLSAdCleaner.isHLSURL(url)
+                        useChunkBuffer: Self.shouldUseChunkBuffer(for: url)
                     )
                     guard let self, !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
                     self.startVLC(url: relayed, seek: seek, bands: bandsCopy, bass: bassCopy)
@@ -9624,7 +9808,7 @@ final class AudioPlaybackEngine {
                             filenameHint: titleHint,
                             badgeHint: badge,
                             isAudio: true,
-                            useChunkBuffer: !HLSAdCleaner.isHLSURL(vlcURL)
+                            useChunkBuffer: Self.shouldUseChunkBuffer(for: vlcURL)
                         )
                         guard !Task.isCancelled, self.streamGeneration == generation else { return }
                     }
@@ -9855,7 +10039,7 @@ final class AudioPlaybackEngine {
                     filenameHint: titleHint,
                     badgeHint: badgeHint,
                     isAudio: true,
-                    useChunkBuffer: !HLSAdCleaner.isHLSURL(finalURL)
+                    useChunkBuffer: Self.shouldUseChunkBuffer(for: finalURL)
                 )
                 guard !Task.isCancelled, self.streamGeneration == generation else { return }
             }
@@ -10047,6 +10231,7 @@ final class AudioPlaybackEngine {
 
     func resume() {
         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+        MediaRemoteCoordinator.shared.activate(.music)
         refreshOutputLatencyCache()
         #if canImport(VLCKitSPM)
         if usingVLC {
@@ -10890,6 +11075,314 @@ private struct AudioLiveShaderBackdropView: View {
             }
     }
 }
+
+// MARK: - IMG_5168 Decomposed Lyrics Control & API Candidate Picker Subviews
+
+private struct LyricsQuickControlTopBar: View {
+    var alignment: LyricTextAlignment
+    var isSearching: Bool
+    var accent: Color
+    var ink: Color
+    var selectedInk: Color
+    var chipFill: Color
+    var borderColor: Color
+    var onSelectAlignment: (LyricTextAlignment) -> Void
+    var onSearchAllAPIs: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(LyricTextAlignment.allCases) { align in
+                    let selected = alignment == align
+                    Button {
+                        HapticTap.selection()
+                        onSelectAlignment(align)
+                    } label: {
+                        Image(systemName: align.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(selected ? selectedInk : ink)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(selected ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Căn lời \(align.title)")
+                }
+            }
+            .padding(4)
+            .background(chipFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(borderColor, lineWidth: 0.65))
+
+            Button {
+                HapticTap.light()
+                onSearchAllAPIs()
+            } label: {
+                HStack(spacing: 6) {
+                    if isSearching {
+                        ProgressView().controlSize(.small).tint(selectedInk)
+                    } else {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    Text(isSearching ? "Đang tìm…" : "Tìm lời")
+                        .font(.caption.weight(.bold))
+                }
+                .foregroundStyle(selectedInk)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 46)
+                .background(accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(isSearching)
+            .accessibilityLabel("Tìm tất cả nguồn lời từ các API")
+        }
+    }
+}
+
+private struct LyricsSizePresetRow: View {
+    var fontScale: Double
+    var accent: Color
+    var ink: Color
+    var selectedInk: Color
+    var chipFill: Color
+    var borderColor: Color
+    var onSelectScale: (Double) -> Void
+
+    private static let presets: [(label: String, scale: Double)] = [
+        ("Nhỏ", 0.88),
+        ("Vừa", 1.00),
+        ("Lớn", 1.16),
+        ("Rất lớn", 1.32)
+    ]
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Self.presets, id: \.label) { preset in
+                let selected = abs(fontScale - preset.scale) <= 0.06
+                Button {
+                    HapticTap.selection()
+                    onSelectScale(preset.scale)
+                } label: {
+                    Text(preset.label)
+                        .font(.caption.weight(selected ? .bold : .medium))
+                        .foregroundStyle(selected ? selectedInk : ink)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(selected ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(chipFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(borderColor, lineWidth: 0.65))
+    }
+}
+
+private struct LyricsDelayAndDeviceCard: View {
+    var globalDelay: Double
+    var deviceName: String
+    var deviceSymbol: String
+    var deviceDelay: Double
+    var accent: Color
+    var ink: Color
+    var chipFill: Color
+    var borderColor: Color
+    var onStepGlobal: (Double) -> Void
+    var onResetGlobal: () -> Void
+    var onStepDevice: (Double) -> Void
+    var onResetDevice: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            delayRow(
+                icon: "clock.arrow.circlepath",
+                label: "Độ trễ lời",
+                value: globalDelay,
+                onMinus: { onStepGlobal(-0.1) },
+                onReset: onResetGlobal,
+                onPlus: { onStepGlobal(0.1) }
+            )
+            Divider().opacity(0.4)
+            delayRow(
+                icon: deviceSymbol,
+                label: deviceName,
+                value: deviceDelay,
+                onMinus: { onStepDevice(-0.1) },
+                onReset: onResetDevice,
+                onPlus: { onStepDevice(0.1) }
+            )
+        }
+        .padding(12)
+        .background(chipFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(borderColor, lineWidth: 0.65))
+    }
+
+    private func delayRow(
+        icon: String,
+        label: String,
+        value: Double,
+        onMinus: @escaping () -> Void,
+        onReset: @escaping () -> Void,
+        onPlus: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accent)
+                .frame(width: 20)
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ink)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                HapticTap.selection()
+                onMinus()
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ink)
+                    .frame(width: 32, height: 32)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                HapticTap.selection()
+                onReset()
+            } label: {
+                Text(String(format: "%+.1f s", value))
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(abs(value) >= 0.05 ? accent : ink)
+                    .frame(minWidth: 52)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                HapticTap.selection()
+                onPlus()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ink)
+                    .frame(width: 32, height: 32)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct LyricsAPICandidatePickerCard: View {
+    var options: [LyricTrackOption]
+    var selectedID: String?
+    var isDisabledForTrack: Bool
+    var accent: Color
+    var ink: Color
+    var chipFill: Color
+    var borderColor: Color
+    var onSelectOption: (LyricTrackOption) -> Void
+    var onToggleDisableForTrack: (Bool) -> Void
+    var onImportFile: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Nguồn lời từ API (\(options.count))", systemImage: "text.quote")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ink)
+                Spacer()
+                Button {
+                    HapticTap.light()
+                    onImportFile()
+                } label: {
+                    Label("Nhập tệp", systemImage: "doc.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if options.isEmpty {
+                Text("Chưa có lời từ API — nhấn \"Tìm lời\" ở trên để quét Apple TTML, Paxsenix, LRCLIB, NetEase, KuGou…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(options.enumerated()), id: \.element.id) { idx, opt in
+                        let picked = opt.id == selectedID && !isDisabledForTrack
+                        Button {
+                            HapticTap.selection()
+                            onSelectOption(opt)
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(opt.providerName ?? opt.label)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(ink)
+                                            .lineLimit(1)
+                                        Text(opt.isWordSynced ? "\(opt.formatRaw.uppercased()) · Từng chữ" : opt.formatRaw.uppercased())
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(opt.isWordSynced ? accent : .secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(accent.opacity(opt.isWordSynced ? 0.16 : 0.08), in: Capsule())
+                                        if opt.hasTranslation {
+                                            Text("Dịch")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.green)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(Color.green.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    if let preview = opt.previewLine, !preview.isEmpty {
+                                        Text(preview)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if picked {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(accent)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx + 1 < options.count {
+                            Divider().padding(.leading, 12).opacity(0.45)
+                        }
+                    }
+                }
+                .background(chipFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(borderColor, lineWidth: 0.65))
+            }
+
+            Toggle(isOn: Binding(
+                get: { isDisabledForTrack },
+                set: { onToggleDisableForTrack($0) }
+            )) {
+                Text("Tắt lời cho bài hát này")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ink)
+            }
+            .tint(accent)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(chipFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(borderColor, lineWidth: 0.65))
+        }
+    }
+}
+
 
 
 

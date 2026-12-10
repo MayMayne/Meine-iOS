@@ -1205,7 +1205,8 @@ struct MusicPiPAnchorView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: MusicPiPDisplayHostUIView, context: Context) {
-        controller.ensureControllerBoundIfReady()
+        // Lazy PiP controller creation: NEVER instantiate AVPictureInPictureController at app launch
+        // (avoids competing with Cinema / Shorts Video PiP!). Only created when user invokes Music PiP.
     }
 }
 
@@ -1218,7 +1219,7 @@ final class MusicPiPController {
     var isPiPPossible: Bool = false
     var pendingPiPStart: Bool = false
 
-    @ObservationIgnored let hostView = MusicPiPDisplayHostUIView(frame: CGRect(x: 0, y: 0, width: 16, height: 9))
+    @ObservationIgnored let hostView = MusicPiPDisplayHostUIView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
     @ObservationIgnored private let stateBox = MusicPiPStateBox()
     @ObservationIgnored private let renderer = MusicPiPCoreGraphicsRenderer()
     @ObservationIgnored private let renderQueue = DispatchQueue(label: "app.meine.music.pip.render", qos: .userInitiated)
@@ -1236,6 +1237,10 @@ final class MusicPiPController {
     @ObservationIgnored private var pendingForcedRender: Bool = false
 
     init() {
+        PiPCoordinator.shared.register(owner: .music) { [weak self] in
+            self?.stopPiPIfActive()
+        }
+
         flushObserver = NotificationCenter.default.addObserver(
             forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
             object: hostView.displayLayer.sampleBufferRenderer,
@@ -1285,6 +1290,18 @@ final class MusicPiPController {
             onSkipInterval: onSkipInterval,
             onRestoreUI: onRestoreUI
         )
+    }
+
+    private func tearDownController() {
+        possibleObs?.invalidate()
+        possibleObs = nil
+        activeObs?.invalidate()
+        activeObs = nil
+        pipController?.delegate = nil
+        pipController = nil
+        delegateProxy = nil
+        isPiPPossible = false
+        PiPCoordinator.shared.release(.music)
     }
 
     func ensureControllerBoundIfReady() {
@@ -1403,6 +1420,7 @@ final class MusicPiPController {
     @discardableResult
     func startOrTogglePiP(forceStart: Bool = false) -> Bool {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return false }
+        PiPCoordinator.shared.claim(.music)
         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
         ensureControllerBoundIfReady()
 
@@ -1429,6 +1447,7 @@ final class MusicPiPController {
             pip.stopPictureInPicture()
         }
         isPiPActive = false
+        tearDownController()
     }
 
     private func prewarmFramesThenStart() {
@@ -1503,6 +1522,7 @@ final class MusicPiPController {
         pendingStartDeadline = nil
         pendingForcedRender = false
         stopTimer()
+        tearDownController()
     }
 
     fileprivate func handlePiPFailedToStart() {
@@ -1511,6 +1531,7 @@ final class MusicPiPController {
         pendingStartDeadline = nil
         pendingForcedRender = false
         stopTimer()
+        tearDownController()
     }
 
     // MARK: - Adaptive Background-Safe Frame Pump (0 Hz Paused / 2 Hz Line / 6–10 Hz Spin & Karaoke)

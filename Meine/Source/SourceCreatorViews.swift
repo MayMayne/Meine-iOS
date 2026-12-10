@@ -2418,27 +2418,19 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 2) Keiyoushi / Mihon / Komikku / Anikku / Aidoku Repo Browser (Persistent Saved Repos + 1-Tap Keiyoushi)
+                // 2) Generic Plugin / Repo Browser (User-pasted index.json / index.pb / tachiyomi:// repos — zero built-in default repo)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "books.vertical.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Kho Keiyoushi / Mihon / Aidoku")
+                        Text("Kho nguồn tiện ích (JSON / PB)")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text("Mở kho 1.700+ trang truyện tranh (100+ trang Tiếng Việt) hoặc dán URL index.json / index.pb / tachiyomi://.")
+                    Text("Dán URL kho nguồn bên thứ ba (index.json, index.pb hoặc tachiyomi://) để tự duyệt và chọn trang bạn muốn cài.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-
-                    Button {
-                        Task { await openMihonRepo(overrideURL: SavedMihonRepo.officialKeiyoushi.repoURL) }
-                    } label: {
-                        Label(busy ? "Đang tải kho Keiyoushi…" : "Mở kho Keiyoushi (1.700+ nguồn · 100+ trang VI)", systemImage: "sparkles")
-                    }
-                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                    .disabled(busy)
 
                     if !app.savedMihonRepos.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -2477,19 +2469,17 @@ struct SourceImportSheet: View {
                                     .buttonStyle(.plain)
                                     .disabled(busy)
 
-                                    if saved.id != SavedMihonRepo.officialKeiyoushi.id {
-                                        Button {
-                                            HapticTap.light()
-                                            app.removeMihonRepo(id: saved.id)
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 30, height: 30)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Xoá kho \(saved.name)")
+                                    Button {
+                                        HapticTap.light()
+                                        app.removeMihonRepo(id: saved.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 30, height: 30)
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Xoá kho \(saved.name)")
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
@@ -5846,10 +5836,10 @@ struct MeineMusicRepoBrowserSheet: View {
                                 Image(systemName: "sparkles")
                                     .font(.headline)
                                     .foregroundStyle(Color(hex: "#FF375F"))
-                                Text("Gói Nhạc & Lời Chuẩn (\(recommendedList.count) plugin)")
+                                Text("Gói Nhạc Chuẩn (\(recommendedList.count) nguồn)")
                                     .font(.subheadline.weight(.bold))
                             }
-                            Text("Tự động cài đặt SoundCloud, Audius 320k, Deezer, NetEase + LX, Paxsenix Apple TTML, Boidu, lrc.red, KuGou KRC & LRCLIB đã kiểm thử 100%.")
+                            Text("Tự động cài đặt SoundCloud, Audius 320k, Deezer, NetEase & các nguồn nhạc đã kiểm thử. API lời bài hát (Apple TTML, Paxsenix, LRCLIB, KuGou…) được tự động tích hợp sẵn trong trình phát nhạc.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Button {
@@ -5868,7 +5858,7 @@ struct MeineMusicRepoBrowserSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                        TextField("Tìm plugin nhạc, LX hoặc lời bài hát…", text: $searchText)
+                        TextField("Tìm nguồn nhạc (SoundCloud, Audius, Deezer…)", text: $searchText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                         if !searchText.isEmpty {
@@ -5890,10 +5880,13 @@ struct MeineMusicRepoBrowserSheet: View {
                         .font(.subheadline)
                     }
 
-                    if repo.plugins.count > 1 {
+                    let availableTabs = MeineMusicTab.allCases.filter { tab in
+                        !repo.plugins(for: tab).isEmpty
+                    }
+                    if repo.plugins.count > 1 && availableTabs.count > 1 {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(MeineMusicTab.allCases) { tab in
+                                ForEach(availableTabs) { tab in
                                     let active = selectedTab == tab
                                     Button {
                                         HapticTap.selection()

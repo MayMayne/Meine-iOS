@@ -438,93 +438,51 @@ struct PersonalSourceBuilderSheet: View {
 
     @ViewBuilder
     private var pluginQuickAddFields: some View {
-        Text("Cài trực tiếp plugin từ kho Meine / Keiyoushi vào nguồn cá nhân này:")
+        Text("Dán URL kho nguồn (.json / index.pb / tachiyomi://) để nạp trực tiếp plugin vào nguồn cá nhân này:")
             .font(.caption)
             .foregroundStyle(.secondary)
 
         if existingSourceID == nil {
-            Text("Mẹo: Hãy nhấn \"Tạo nguồn\" trước hoặc thêm ít nhất 1 mục, sau đó bạn có thể duyệt kho Meine / Keiyoushi để nạp hàng loạt vào đúng nguồn cá nhân này.")
+            Text("Mẹo: Hãy nhấn \"Tạo nguồn\" trước hoặc thêm ít nhất 1 mục, sau đó bạn có thể dán URL kho nguồn để nạp hàng loạt vào đúng nguồn cá nhân này.")
                 .font(.caption2)
                 .foregroundStyle(.orange)
         }
 
+        TextField("https://.../movie.json, music.json hoặc index.json", text: $entryURL)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(true)
+
         Button {
-            openVaxRepo(VaxRepoParser.defaultMovieRepoURL)
-        } label: {
-            Label("Kho Meine · Phim thường", systemImage: "film.stack.fill")
-        }
-        .disabled(loadingPluginRepo)
-        Button {
-            openVaxRepo(VaxRepoParser.defaultAnimeRepoURL)
-        } label: {
-            Label("Kho Meine · Anime", systemImage: "sparkles.tv.fill")
-        }
-        .disabled(loadingPluginRepo)
-        Button {
-            openVaxRepo(VaxRepoParser.defaultShortRepoURL)
-        } label: {
-            Label("Kho Meine · Short (lướt dọc)", systemImage: "play.rectangle.on.rectangle.fill")
-        }
-        .disabled(loadingPluginRepo)
-        Button {
-            openVaxRepo(VaxRepoParser.defaultNovelRepoURL)
-        } label: {
-            Label("Kho Meine · Tiểu thuyết", systemImage: "book.closed.fill")
-        }
-        .disabled(loadingPluginRepo)
-        Button {
-            openMeineMusicRepo(MeineMusicRepoParser.defaultRepoURL)
-        } label: {
-            Label("Kho Meine · Nhạc & Lời bài hát", systemImage: "music.note.list")
-        }
-        .disabled(loadingPluginRepo)
-        Button {
-            openKeiyoushiRepo()
+            openPastedPluginRepo(entryURL)
         } label: {
             HStack {
-                Label("Kho Keiyoushi / Mihon · Truyện tranh", systemImage: "books.vertical.fill")
+                Label("Mở kho nguồn từ URL", systemImage: "square.and.arrow.down.on.square")
                 Spacer()
                 if loadingPluginRepo { ProgressView().controlSize(.small) }
             }
         }
-        .disabled(loadingPluginRepo)
+        .disabled(loadingPluginRepo || entryURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
-    private func openVaxRepo(_ urlString: String) {
+    private func openPastedPluginRepo(_ rawURL: String) {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         loadingPluginRepo = true
         Task { @MainActor in
             defer { loadingPluginRepo = false }
-            do {
-                let repo = try await VaxRepoParser.fetchRepoIndex(from: urlString)
-                activePluginSheet = .vax(repo)
-            } catch {
-                app.showHUD("Không tải được kho Meine: \(error.localizedDescription)")
+            if let musicRepo = try? await MeineMusicRepoParser.fetchRepoIndex(from: trimmed), !musicRepo.plugins.isEmpty {
+                activePluginSheet = .meineMusic(musicRepo)
+                return
             }
-        }
-    }
-
-    private func openMeineMusicRepo(_ urlString: String) {
-        loadingPluginRepo = true
-        Task { @MainActor in
-            defer { loadingPluginRepo = false }
-            do {
-                let repo = try await MeineMusicRepoParser.fetchRepoIndex(from: urlString)
-                activePluginSheet = .meineMusic(repo)
-            } catch {
-                app.showHUD("Không tải được kho Nhạc Meine: \(error.localizedDescription)")
+            if let vaxRepo = try? await VaxRepoParser.fetchRepoIndex(from: trimmed), !vaxRepo.plugins.isEmpty {
+                activePluginSheet = .vax(vaxRepo)
+                return
             }
-        }
-    }
-
-    private func openKeiyoushiRepo() {
-        loadingPluginRepo = true
-        Task { @MainActor in
-            defer { loadingPluginRepo = false }
             do {
-                let repo = try await MihonRepoParser.fetchAndParse(from: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json")
-                activePluginSheet = .keiyoushi(repo)
+                let mihonRepo = try await MihonRepoParser.fetchAndParse(from: trimmed)
+                activePluginSheet = .keiyoushi(mihonRepo)
             } catch {
-                app.showHUD("Không tải được kho Keiyoushi: \(error.localizedDescription)")
+                app.showHUD("Không tải được kho nguồn từ URL này: \(error.localizedDescription)")
             }
         }
     }

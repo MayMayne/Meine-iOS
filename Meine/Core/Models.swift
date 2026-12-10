@@ -493,6 +493,30 @@ struct ThemeBackupSnapshot: Codable, Equatable, Sendable {
     var uiStudio: UIStudioConfig
 }
 
+enum LyricTextAlignment: String, Codable, CaseIterable, Identifiable, Sendable {
+    case leading
+    case center
+    case trailing
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .leading: return "text.alignleft"
+        case .center: return "text.aligncenter"
+        case .trailing: return "text.alignright"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .leading: return "Trái"
+        case .center: return "Giữa"
+        case .trailing: return "Phải"
+        }
+    }
+}
+
 struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var label: String
@@ -500,6 +524,10 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
     var url: String?
     var inlineText: String?
     var isEmbedded: Bool
+    var providerName: String?
+    var isWordSynced: Bool
+    var hasTranslation: Bool
+    var previewLine: String?
 
     init(
         id: String,
@@ -507,7 +535,11 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         formatRaw: String,
         url: String? = nil,
         inlineText: String? = nil,
-        isEmbedded: Bool = false
+        isEmbedded: Bool = false,
+        providerName: String? = nil,
+        isWordSynced: Bool = false,
+        hasTranslation: Bool = false,
+        previewLine: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -515,10 +547,15 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         self.url = url
         self.inlineText = inlineText
         self.isEmbedded = isEmbedded
+        self.providerName = providerName
+        self.isWordSynced = isWordSynced
+        self.hasTranslation = hasTranslation
+        self.previewLine = previewLine
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, label, formatRaw, url, inlineText, isEmbedded
+        case providerName, isWordSynced, hasTranslation, previewLine
     }
 
     init(from decoder: Decoder) throws {
@@ -529,6 +566,10 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         self.url = try c.decodeIfPresent(String.self, forKey: .url)
         self.inlineText = try c.decodeIfPresent(String.self, forKey: .inlineText)
         self.isEmbedded = try c.decodeIfPresent(Bool.self, forKey: .isEmbedded) ?? false
+        self.providerName = try c.decodeIfPresent(String.self, forKey: .providerName)
+        self.isWordSynced = try c.decodeIfPresent(Bool.self, forKey: .isWordSynced) ?? false
+        self.hasTranslation = try c.decodeIfPresent(Bool.self, forKey: .hasTranslation) ?? false
+        self.previewLine = try c.decodeIfPresent(String.self, forKey: .previewLine)
     }
 }
 

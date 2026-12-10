@@ -43,6 +43,23 @@ enum MeineMusicTab: String, Codable, Hashable, Sendable, CaseIterable, Identifia
 
     var id: String { rawValue }
 
+    static func fromRaw(_ raw: String?) -> MeineMusicTab {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "recommended", "featured", "hot": return .recommended
+        case "international", "global": return .international
+        case "lossless", "cn", "hifi": return .lossless
+        case "radio", "radio_dj", "radio-dj", "dj", "podcast", "fm": return .radio
+        case "lyrics", "lyric", "lrc": return .lyrics
+        default: return .international
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? "international"
+        self = Self.fromRaw(raw)
+    }
+
     var title: String {
         switch self {
         case .recommended: return "Đề xuất"
@@ -296,7 +313,7 @@ enum MeineMusicRepoParser {
                       let name = row["name"]?.string, !name.isEmpty else { continue }
                 let engine = MeineMusicEngineKind(rawValue: (row["engine"]?.string ?? "musicfree").lowercased()) ?? .musicfree
                 let role = MeineMusicRole(rawValue: (row["role"]?.string ?? "audio").lowercased()) ?? .audio
-                let tab = MeineMusicTab(rawValue: (row["tab"]?.string ?? "international").lowercased()) ?? .international
+                let tab = MeineMusicTab.fromRaw(row["tab"]?.string)
                 let platforms = row["platforms"]?.array?.compactMap(\.string) ?? []
                 let badges = row["badges"]?.array?.compactMap(\.string) ?? []
                 entries.append(MeineMusicPluginEntry(
@@ -446,15 +463,12 @@ enum MeineMusicRepoParser {
         let plugins: [MeineMusicPluginEntry] = [
             MeineMusicPluginEntry(key: "soundcloud", name: "SoundCloud", engine: .native, role: .audio, tab: .international, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["HLS", "Quốc tế"], description: "Tìm kiếm & phát nhạc SoundCloud"),
             MeineMusicPluginEntry(key: "deezer", name: "Deezer Charts", engine: .native, role: .audio, tab: .international, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["Charts", "Cross-Match"], description: "Bảng xếp hạng Deezer toàn cầu + phát full track"),
-            MeineMusicPluginEntry(key: "netease-native", name: "NetEase Cloud Music (Nhạc + YRC)", engine: .native, role: .hybrid, tab: .lossless, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: ["wy"], badges: ["320k", "YRC"], description: "Nhạc NetEase + lời bài hát YRC song ngữ"),
-            MeineMusicPluginEntry(key: "lrcred-ttml", name: "lrc.red · Word-Synced TTML", engine: .native, role: .lyrics, tab: .lyrics, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["TTML Từng chữ"], description: "Kho lời bài hát TTML từng chữ từ NuclearPlayer"),
-            MeineMusicPluginEntry(key: "kugou-krc", name: "KuGou · KRC Word-Synced", engine: .native, role: .lyrics, tab: .lyrics, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["KRC Từng chữ"], description: "Lời bài hát KRC từng chữ từ KuGou"),
-            MeineMusicPluginEntry(key: "lrclib", name: "LRCLIB · Synced LRC", engine: .native, role: .lyrics, tab: .lyrics, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: [], badges: ["LRC Đồng bộ"], description: "Cơ sở dữ liệu lời bài hát LRC mở")
+            MeineMusicPluginEntry(key: "netease-native", name: "NetEase Cloud Music (Nhạc + YRC)", engine: .native, role: .hybrid, tab: .lossless, recommended: true, origin: "NuclearPlayer", version: "1.0", file: nil, directScriptURL: nil, platforms: ["wy"], badges: ["320k", "YRC"], description: "Nhạc NetEase + lời bài hát YRC song ngữ")
         ]
         return MeineMusicRepoIndex(
             schema: "meine.music.nuclear.v1",
             name: "NuclearPlayer Plugins",
-            description: "Các plugin Nhạc & Lời bài hát từ NuclearPlayer được tích hợp gốc trên Meine",
+            description: "Các nguồn nhạc NuclearPlayer (lời bài hát tự động đồng bộ qua API)",
             repoURL: repoURL,
             rawBaseURL: MeineMusicRepoIndex.defaultRawBaseURL,
             plugins: plugins
@@ -603,17 +617,22 @@ private enum MusicPluginHTTPBridge {
         let snap = box.snapshot()
         let status = snap.response?.statusCode ?? 0
         var respHeaders: [String: Any] = [:]
-        if let fields = snap.response?.allHeaderFields {
-            for (k, v) in fields {
-                let keyLower = String(describing: k).lowercased()
+        if let httpResp = snap.response {
+            var strFields: [String: String] = [:]
+            for (k, v) in httpResp.allHeaderFields {
+                let keyStr = String(describing: k)
+                let keyLower = keyStr.lowercased()
                 let valStr = String(describing: v)
-                if keyLower == "set-cookie" {
-                    // Expose Set-Cookie as JS array to match Axios/Node convention
-                    let cookies = valStr.components(separatedBy: ", ")
-                    respHeaders["set-cookie"] = cookies
-                } else {
+                strFields[keyStr] = valStr
+                if keyLower != "set-cookie" {
                     respHeaders[keyLower] = valStr
                 }
+            }
+            let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: strFields, for: httpResp.url ?? url)
+            if !parsedCookies.isEmpty {
+                respHeaders["set-cookie"] = parsedCookies.map { "\($0.name)=\($0.value)" }
+            } else if let rawSC = strFields.first(where: { $0.key.lowercased() == "set-cookie" })?.value {
+                respHeaders["set-cookie"] = [rawSC]
             }
         }
         let data = snap.data ?? Data()
@@ -645,7 +664,7 @@ private enum MusicPluginHTTPBridge {
 
 // MARK: - Native Crypto Helpers for MusicFree (`crypto-js`) & LX (`lx.utils.crypto`)
 
-private enum MusicCryptoBridge {
+enum MusicCryptoBridge {
     static func md5Hex(_ data: Data) -> String {
         Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -742,33 +761,7 @@ private enum MusicCryptoBridge {
     }
 
     static func htmlDecode(_ raw: String) -> String {
-        guard raw.contains("&") else { return raw }
-        var out = raw
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-        if let rx = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#) {
-            let matches = rx.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed()
-            for m in matches {
-                guard let fullRange = Range(m.range, in: out),
-                      let codeRange = Range(m.range(at: 1), in: out) else { continue }
-                let token = String(out[codeRange])
-                let scalarVal: UInt32?
-                if token.lowercased().hasPrefix("x") {
-                    scalarVal = UInt32(token.dropFirst(), radix: 16)
-                } else {
-                    scalarVal = UInt32(token, radix: 10)
-                }
-                if let v = scalarVal, let scalar = UnicodeScalar(v) {
-                    out.replaceSubrange(fullRange, with: String(scalar))
-                }
-            }
-        }
-        return out
+        MediaFolderGrouper.decodeHTMLEntities(raw)
     }
 }
 
@@ -1174,6 +1167,12 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             return node.rawDataText()
         }
         ctx.setObject(cheerioText, forKeyedSubscript: "__mfCheerioText" as NSString)
+
+        let cheerioInnerHTML: @convention(block) (Int) -> String = { nodeID in
+            guard let node = domStore.nodes[nodeID] else { return "" }
+            return node.innerHTML()
+        }
+        ctx.setObject(cheerioInnerHTML, forKeyedSubscript: "__mfCheerioInnerHTML" as NSString)
 
         let cheerioAttr: @convention(block) (Int, String) -> String? = { nodeID, name in
             guard let node = domStore.nodes[nodeID] else { return nil }
@@ -1687,7 +1686,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                     for (var i = 0; i < arr.length; i++) parts.push(__mfCheerioText(arr[i]));
                     return parts.join('');
                 },
-                html: function() { return arr.length ? __mfCheerioText(arr[0]) : ''; },
+                html: function() { return arr.length ? __mfCheerioInnerHTML(arr[0]) : ''; },
                 attr: function(name) {
                     if (!arr.length || !name) return undefined;
                     var v = __mfCheerioAttr(arr[0], String(name));
@@ -1800,7 +1799,10 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                     var ids = __mfCheerioSelect(root, String(sel || ''));
                     return makeCheerioCollection(docID, ids);
                 };
-                $.html = function() { return __mfCheerioText(docID); };
+                $.html = function(node) {
+                    if (node && node._ids && node._ids.length) return __mfCheerioInnerHTML(node._ids[0]);
+                    return __mfCheerioInnerHTML(docID);
+                };
                 $.text = function() { return __mfCheerioText(docID); };
                 $.root = function() { return makeCheerioCollection(docID, [docID]); };
                 return $;
@@ -2447,13 +2449,15 @@ actor LXAudioResolverPool {
 // MARK: - Native Music & Lyrics Engines (SoundCloud, Audius, Deezer, NetEase, Paxsenix, Boidu, lrc.red, KuGou KRC)
 
 enum MeineNativeMusicEngine {
-    // MARK: SoundCloud (7-day cached reverse-chunk client_id + auto-rotate on 401/403)
+    // MARK: SoundCloud (7-day cached reverse-chunk client_id + in-flight coalescing + auto-rotate on 401/403)
     private actor SoundCloudClientIDStore {
         static let shared = SoundCloudClientIDStore()
         private let udKey = "meine.soundcloud.client_id.v1"
         private let udTimeKey = "meine.soundcloud.client_id.ts.v1"
+        private static let chromeUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private var cachedID: String?
         private var cachedAt: Date = .distantPast
+        private var inFlightTask: Task<String?, Never>?
 
         func getClientID(forceRefresh: Bool = false) async -> String? {
             if !forceRefresh {
@@ -2470,11 +2474,30 @@ enum MeineNativeMusicEngine {
                     }
                 }
             }
-            // Scrape SoundCloud web homepage and inspect JS chunks in reverse order (client_id lives in last app-*.js)
+            if let existing = inFlightTask {
+                return await existing.value
+            }
+            let scrapeTask = Task<String?, Never> {
+                await Self.scrapeClientIDFromWeb()
+            }
+            inFlightTask = scrapeTask
+            let fresh = await scrapeTask.value
+            inFlightTask = nil
+            if let fresh, !fresh.isEmpty {
+                cachedID = fresh
+                cachedAt = Date()
+                UserDefaults.standard.set(fresh, forKey: udKey)
+                UserDefaults.standard.set(cachedAt.timeIntervalSince1970, forKey: udTimeKey)
+                return fresh
+            }
+            return cachedID
+        }
+
+        private static func scrapeClientIDFromWeb() async -> String? {
             guard let homeURL = URL(string: "https://soundcloud.com") else { return nil }
             var req = URLRequest(url: homeURL)
             req.timeoutInterval = 10
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+            req.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
             guard let (htmlData, _) = try? await MeineNetwork.apiSession.data(for: req),
                   let html = String(data: htmlData, encoding: .utf8) else { return nil }
 
@@ -2484,90 +2507,168 @@ enum MeineNativeMusicEngine {
                 Range(m.range, in: html).map { String(html[$0]) }
             }
             let cidRx = try? NSRegularExpression(pattern: #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']"#)
-            for jsURLStr in scriptURLs.reversed().prefix(8) {
+            for jsURLStr in scriptURLs.reversed().prefix(10) {
                 guard let u = URL(string: jsURLStr) else { continue }
                 var jReq = URLRequest(url: u)
                 jReq.timeoutInterval = 8
+                jReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
                 guard let (jData, _) = try? await MeineNetwork.apiSession.data(for: jReq),
                       let js = String(data: jData, encoding: .utf8) else { continue }
                 if let m = cidRx?.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
                    m.numberOfRanges >= 2,
                    let r = Range(m.range(at: 1), in: js) {
-                    let cid = String(js[r])
-                    cachedID = cid
-                    cachedAt = Date()
-                    UserDefaults.standard.set(cid, forKey: udKey)
-                    UserDefaults.standard.set(cachedAt.timeIntervalSince1970, forKey: udTimeKey)
-                    return cid
+                    return String(js[r])
                 }
             }
             return nil
         }
     }
 
+    private static func mapSoundCloudTrackObject(_ trackObj: JSONValue) -> CatalogItem? {
+        guard let idNum = trackObj["id"]?.stringified, !idNum.isEmpty,
+              let title = trackObj["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+        let artist = trackObj["user"]?["username"]?.string ?? "SoundCloud"
+        let rawArt = trackObj["artwork_url"]?.string ?? trackObj["user"]?["avatar_url"]?.string
+        let art = rawArt?.replacingOccurrences(of: "-large.", with: "-t500x500.")
+        let durSec = (trackObj["duration"]?.double ?? 0) / 1000.0
+        let transcodings = trackObj["media"]?["transcodings"]?.array ?? []
+        var progressiveMP3: String?
+        var hlsAACorMP3: String?
+        for t in transcodings {
+            let proto = (t["format"]?["protocol"]?.string ?? "").lowercased()
+            let mime = (t["format"]?["mime_type"]?.string ?? "").lowercased()
+            let u = t["url"]?.string ?? ""
+            guard !u.isEmpty else { continue }
+            // iOS AVPlayer cannot decode Ogg/Opus streams — filter out `audio/ogg` / `opus` transcodings!
+            if mime.contains("ogg") || mime.contains("opus") { continue }
+            if proto == "progressive" && progressiveMP3 == nil {
+                progressiveMP3 = u
+            } else if proto == "hls" && hlsAACorMP3 == nil {
+                hlsAACorMP3 = u
+            }
+        }
+        let transcodeTarget = progressiveMP3 ?? hlsAACorMP3 ?? ""
+        guard !transcodeTarget.isEmpty else { return nil }
+        let payload = MeineMusicTrackPayload(
+            engine: .native,
+            pluginKey: "soundcloud",
+            scriptURL: nil,
+            trackID: idNum,
+            platform: "sc",
+            title: title,
+            artist: artist,
+            album: nil,
+            duration: durSec > 0 ? durSec : nil,
+            artwork: art,
+            extraURL: transcodeTarget,
+            rawItemJSON: nil
+        )
+        let streamScheme = MeineMusicUpstreamEngine.buildTrackURL(payload)
+        return CatalogItem(
+            id: "sc_\(idNum)",
+            title: title,
+            subtitle: artist,
+            kind: .music,
+            symbol: "music.note",
+            streamURL: streamScheme,
+            coverURL: art,
+            badge: progressiveMP3 != nil ? "SoundCloud · MP3" : "SoundCloud · HLS",
+            duration: durSec > 0 ? durSec : nil,
+            artist: artist,
+            album: "SoundCloud",
+            detailURL: streamScheme
+        )
+    }
+
     static func fetchSoundCloudCatalog(page: Int, query: String?) async -> [CatalogItem] {
         guard let cid = await SoundCloudClientIDStore.shared.getClientID() else { return [] }
         let limit = 25
         let offset = max(0, (page - 1) * limit)
-        let urlStr: String
-        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-            urlStr = "https://api-v2.soundcloud.com/search/tracks?q=\(q)&client_id=\(cid)&limit=\(limit)&offset=\(offset)"
-        } else {
-            urlStr = "https://api-v2.soundcloud.com/charts?kind=top&genre=soundcloud%3Agenres%3Aall-music&client_id=\(cid)&limit=\(limit)&offset=\(offset)"
+        let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Direct search path (or page > 1 browse fallback)
+        if !trimmedQuery.isEmpty {
+            var comps = URLComponents(string: "https://api-v2.soundcloud.com/search/tracks")
+            comps?.queryItems = [
+                URLQueryItem(name: "q", value: trimmedQuery),
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "offset", value: String(offset))
+            ]
+            guard let urlStr = comps?.url?.absoluteString,
+                  let data = await fetchWithSoundCloudRetry(urlStr: urlStr),
+                  let root = JSONValue.decodeFast(from: data) else { return [] }
+            let rows = root["collection"]?.array ?? []
+            return rows.compactMap { mapSoundCloudTrackObject($0["track"] ?? $0) }
         }
-        guard let data = await fetchWithSoundCloudRetry(urlStr: urlStr),
-              let root = JSONValue.decodeFast(from: data) else { return [] }
-        let rows = root["collection"]?.array ?? []
-        return rows.compactMap { row -> CatalogItem? in
-            let trackObj = row["track"] ?? row
-            guard let idNum = trackObj["id"]?.stringified, !idNum.isEmpty,
-                  let title = trackObj["title"]?.string, !title.isEmpty else { return nil }
-            let artist = trackObj["user"]?["username"]?.string ?? "SoundCloud"
-            let rawArt = trackObj["artwork_url"]?.string ?? trackObj["user"]?["avatar_url"]?.string
-            let art = rawArt?.replacingOccurrences(of: "-large.", with: "-t500x500.")
-            let durSec = (trackObj["duration"]?.double ?? 0) / 1000.0
-            let transcodings = trackObj["media"]?["transcodings"]?.array ?? []
-            var progressiveURL: String?
-            var hlsURL: String?
-            for t in transcodings {
-                let proto = t["format"]?["protocol"]?.string ?? ""
-                let u = t["url"]?.string ?? ""
-                if proto == "progressive" && progressiveURL == nil { progressiveURL = u }
-                else if proto == "hls" && hlsURL == nil { hlsURL = u }
+
+        // Home browse: SoundCloud retired `/charts` (404) — use `/mixed-selections` + hydrate stub track IDs via `/tracks?ids=`
+        if page <= 1 {
+            var comps = URLComponents(string: "https://api-v2.soundcloud.com/mixed-selections")
+            comps?.queryItems = [
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "limit", value: "12")
+            ]
+            if let urlStr = comps?.url?.absoluteString,
+               let data = await fetchWithSoundCloudRetry(urlStr: urlStr),
+               let root = JSONValue.decodeFast(from: data) {
+                var hydrated: [CatalogItem] = []
+                var seenIDs: Set<String> = []
+                var stubIDs: [String] = []
+                for selection in root["collection"]?.array ?? [] {
+                    for playlist in selection["items"]?["collection"]?.array ?? [] {
+                        for track in playlist["tracks"]?.array ?? [] {
+                            guard let tid = track["id"]?.stringified, !tid.isEmpty, seenIDs.insert(tid).inserted else { continue }
+                            if let item = mapSoundCloudTrackObject(track) {
+                                hydrated.append(item)
+                            } else if stubIDs.count < 35 {
+                                stubIDs.append(tid)
+                            }
+                            if hydrated.count >= limit { break }
+                        }
+                        if hydrated.count >= limit { break }
+                    }
+                    if hydrated.count >= limit { break }
+                }
+                if hydrated.count < limit && !stubIDs.isEmpty {
+                    let batch = stubIDs.prefix(30).joined(separator: ",")
+                    var hydComps = URLComponents(string: "https://api-v2.soundcloud.com/tracks")
+                    hydComps?.queryItems = [
+                        URLQueryItem(name: "ids", value: batch),
+                        URLQueryItem(name: "client_id", value: cid)
+                    ]
+                    if let hydURL = hydComps?.url?.absoluteString,
+                       let hydData = await fetchWithSoundCloudRetry(urlStr: hydURL),
+                       let arr = JSONValue.decodeFast(from: hydData)?.array {
+                        for row in arr {
+                            if let item = mapSoundCloudTrackObject(row) {
+                                hydrated.append(item)
+                                if hydrated.count >= limit { break }
+                            }
+                        }
+                    }
+                }
+                if !hydrated.isEmpty {
+                    return hydrated
+                }
             }
-            let transcodeTarget = progressiveURL ?? hlsURL ?? ""
-            guard !transcodeTarget.isEmpty else { return nil }
-            let payload = MeineMusicTrackPayload(
-                engine: .native,
-                pluginKey: "soundcloud",
-                scriptURL: nil,
-                trackID: idNum,
-                platform: "sc",
-                title: title,
-                artist: artist,
-                album: nil,
-                duration: durSec > 0 ? durSec : nil,
-                artwork: art,
-                extraURL: transcodeTarget,
-                rawItemJSON: nil
-            )
-            let streamScheme = MeineMusicUpstreamEngine.buildTrackURL(payload)
-            return CatalogItem(
-                id: "sc_\(idNum)",
-                title: title,
-                subtitle: artist,
-                kind: .music,
-                symbol: "music.note",
-                streamURL: streamScheme,
-                coverURL: art,
-                badge: progressiveURL != nil ? "SoundCloud · MP3" : "SoundCloud · HLS",
-                duration: durSec > 0 ? durSec : nil,
-                artist: artist,
-                album: "SoundCloud",
-                detailURL: streamScheme
-            )
         }
+
+        // Page 2+ or fallback if mixed-selections returns empty: curated trending search query
+        let fallbackTerms = ["trending hits", "chill lofi beats", "electronic pop", "vietnam remix"]
+        let term = fallbackTerms[max(0, page - 1) % fallbackTerms.count]
+        var fbComps = URLComponents(string: "https://api-v2.soundcloud.com/search/tracks")
+        fbComps?.queryItems = [
+            URLQueryItem(name: "q", value: term),
+            URLQueryItem(name: "client_id", value: cid),
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset))
+        ]
+        guard let fbURL = fbComps?.url?.absoluteString,
+              let fbData = await fetchWithSoundCloudRetry(urlStr: fbURL),
+              let fbRoot = JSONValue.decodeFast(from: fbData) else { return [] }
+        return (fbRoot["collection"]?.array ?? []).compactMap { mapSoundCloudTrackObject($0["track"] ?? $0) }
     }
 
     static func resolveSoundCloudStream(transcodeURL: String) async -> MeineResolvedAudioStream? {
@@ -2640,14 +2741,26 @@ enum MeineNativeMusicEngine {
         let host = await AudiusHostCache.shared.discoveryHost()
         let limit = 25
         let offset = max(0, (page - 1) * limit)
-        let urlStr: String
+        let targetURL: URL?
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-            urlStr = "\(host)/v1/tracks/search?query=\(q)&app_name=Meine&limit=\(limit)&offset=\(offset)"
+            var comps = URLComponents(string: "\(host)/v1/tracks/search")
+            comps?.queryItems = [
+                URLQueryItem(name: "query", value: query.trimmingCharacters(in: .whitespacesAndNewlines)),
+                URLQueryItem(name: "app_name", value: "Meine"),
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "offset", value: String(offset))
+            ]
+            targetURL = comps?.url
         } else {
-            urlStr = "\(host)/v1/tracks/trending?app_name=Meine&limit=\(limit)&offset=\(offset)"
+            var comps = URLComponents(string: "\(host)/v1/tracks/trending")
+            comps?.queryItems = [
+                URLQueryItem(name: "app_name", value: "Meine"),
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "offset", value: String(offset))
+            ]
+            targetURL = comps?.url
         }
-        guard let url = URL(string: urlStr),
+        guard let url = targetURL,
               let (data, resp) = try? await MeineNetwork.apiSession.data(from: url),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let rows = JSONValue.decodeFast(from: data)?["data"]?.array else { return [] }
@@ -2695,14 +2808,24 @@ enum MeineNativeMusicEngine {
     static func fetchDeezerCatalog(page: Int, query: String?) async -> [CatalogItem] {
         let limit = 25
         let index = max(0, (page - 1) * limit)
-        let urlStr: String
+        let targetURL: URL?
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-            urlStr = "https://api.deezer.com/search?q=\(q)&limit=\(limit)&index=\(index)"
+            var comps = URLComponents(string: "https://api.deezer.com/search")
+            comps?.queryItems = [
+                URLQueryItem(name: "q", value: query.trimmingCharacters(in: .whitespacesAndNewlines)),
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "index", value: String(index))
+            ]
+            targetURL = comps?.url
         } else {
-            urlStr = "https://api.deezer.com/chart/0/tracks?limit=\(limit)&index=\(index)"
+            var comps = URLComponents(string: "https://api.deezer.com/chart/0/tracks")
+            comps?.queryItems = [
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "index", value: String(index))
+            ]
+            targetURL = comps?.url
         }
-        guard let url = URL(string: urlStr),
+        guard let url = targetURL,
               let (data, resp) = try? await MeineNetwork.apiSession.data(from: url),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let rows = JSONValue.decodeFast(from: data)?["data"]?.array else { return [] }
@@ -3727,7 +3850,8 @@ enum MeineMusicUpstreamEngine {
         album: String?,
         duration: Double?,
         trackURL: String?,
-        installedUpstreams: [UpstreamDescriptor]
+        installedUpstreams: [UpstreamDescriptor],
+        includeAllStages: Bool = false
     ) async -> [MeineResolvedLyricCandidate] {
         let payload = trackURL.flatMap(parseTrackURL)
         let neSongID: String? = (payload?.pluginKey == "netease-native" || payload?.platform == "wy") ? payload?.trackID : nil
@@ -3777,15 +3901,15 @@ enum MeineMusicUpstreamEngine {
             return out
         }
 
-        // Stage 2 (Conditional): Only if Stage 1 yielded NO word-synced candidate -> query lrc.red TTML + KuGou KRC + top 3 installed MusicFree lyrics plugins!
+        // Stage 2: Runs automatically if Stage 1 had no word-synced lyrics, OR always when `includeAllStages == true` (manual API picker!)
         let hasWordSynced = stage1.contains(where: \.isWordSynced)
-        if !hasWordSynced {
+        if includeAllStages || !hasWordSynced {
             let lyricsPlugins = installedUpstreams.filter { u in
                 guard u.enabled && u.kind == .meineMusic else { return false }
                 let eng = (u.config["engine"]?.string ?? "").lowercased()
                 let role = (u.config["role"]?.string ?? "").lowercased()
                 return eng == "musicfree" && (role == "lyrics" || role == "hybrid") && (u.config["scriptURL"]?.string?.isEmpty == false)
-            }.prefix(3)
+            }.prefix(includeAllStages ? 5 : 3)
 
             let stage2: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
                 group.addTask {

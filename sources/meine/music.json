@@ -2,9 +2,9 @@
   "schema": "meine.music.repo.v1",
   "category": "music",
   "name": "Meine Nhạc",
-  "description": "Kho nguồn Nhạc & Lời bài hát tổng hợp từ NuclearPlayer, Paxsenix, MusicFree & LX Music (kiểm thử trực tiếp 100%)",
+  "description": "Kho nguồn Nhạc tổng hợp (SoundCloud, Audius, Deezer, NetEase, MusicFree & LX Audio) — lời bài hát tự động đồng bộ qua API",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
-  "verifiedAt": "2026-12-09",
+  "verifiedAt": "2026-12-10",
   "plugins": [
     {
       "key": "soundcloud",
@@ -69,82 +69,6 @@
         "Song ngữ"
       ],
       "description": "Tìm kiếm & bảng xếp hạng NetEase kết hợp bộ giải mã LX 320k và lời bài hát YRC/song ngữ"
-    },
-    {
-      "key": "paxsenix-apple",
-      "name": "Paxsenix · Apple Music Lyrics",
-      "engine": "native",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": true,
-      "origin": "Paxsenix",
-      "version": "1.0",
-      "badges": [
-        "TTML Từng chữ",
-        "V-Pop & US-UK",
-        "Song ca"
-      ],
-      "description": "Lời bài hát Apple Music từng chữ (Syllable TTML, hỗ trợ cả nhạc Việt, US-UK, K-Pop)"
-    },
-    {
-      "key": "boidu-apple",
-      "name": "Boidu · Apple Music TTML",
-      "engine": "native",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": true,
-      "origin": "Apple TTML",
-      "version": "1.0",
-      "badges": [
-        "TTML Từng chữ",
-        "Dự phòng"
-      ],
-      "description": "Nguồn lời bài hát Apple Music TTML từng chữ dự phòng tốc độ cao"
-    },
-    {
-      "key": "lrcred-ttml",
-      "name": "lrc.red · Word-Synced TTML",
-      "engine": "native",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": true,
-      "origin": "NuclearPlayer",
-      "version": "1.0",
-      "badges": [
-        "TTML Từng chữ",
-        "ISRC"
-      ],
-      "description": "Kho lời bài hát TTML từng chữ độ chính xác cao từ NuclearPlayer (lrc.red)"
-    },
-    {
-      "key": "kugou-krc",
-      "name": "KuGou · KRC Word-Synced",
-      "engine": "native",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": true,
-      "origin": "NuclearPlayer",
-      "version": "1.0",
-      "badges": [
-        "KRC Từng chữ",
-        "C-Pop"
-      ],
-      "description": "Lời bài hát KRC từng chữ giải mã nhị phân gốc của KuGou (NuclearPlayer)"
-    },
-    {
-      "key": "lrclib",
-      "name": "LRCLIB · Synced LRC",
-      "engine": "native",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": true,
-      "origin": "NuclearPlayer",
-      "version": "1.0",
-      "badges": [
-        "LRC Đồng bộ",
-        "Mở rộng"
-      ],
-      "description": "Cơ sở dữ liệu lời bài hát LRC đồng bộ mở lớn nhất thế giới"
     },
     {
       "key": "lx_feichangdao",
@@ -298,7 +222,7 @@
       "name": "MissEvan FM (猫耳FM)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "maotoumao",
       "version": "0.1.4",
@@ -346,7 +270,7 @@
       "name": "MeiLi DJ (魅力DJ)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.0.4",
@@ -362,7 +286,7 @@
       "name": "73 DJ",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.1.0",
@@ -378,7 +302,7 @@
       "name": "QQ DJ",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.3",
@@ -394,7 +318,7 @@
       "name": "Mix DJ",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.1.1",
@@ -410,7 +334,7 @@
       "name": "36 DJ",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.3.1",
@@ -426,7 +350,7 @@
       "name": "DJ 766",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.4.3",
@@ -442,7 +366,7 @@
       "name": "Nhạc Không Lời (好听轻音乐)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.3",
@@ -458,7 +382,7 @@
       "name": "HeiSe Audio (黑色音频)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.0",
@@ -474,7 +398,7 @@
       "name": "WoShi DJ (我是DJ)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.0",
@@ -490,7 +414,7 @@
       "name": "Space DJ",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.1.2",
@@ -506,7 +430,7 @@
       "name": "PiGou DJ (皮狗DJ)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.0",
@@ -522,7 +446,7 @@
       "name": "DianYinGe EDM (电音阁)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.0",
@@ -538,7 +462,7 @@
       "name": "CCTV Audio",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.0.4",
@@ -570,7 +494,7 @@
       "name": "DJ CSJ",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.0.1",
@@ -586,7 +510,7 @@
       "name": "Ximalaya FM (喜马拉雅)",
       "engine": "musicfree",
       "role": "audio",
-      "tab": "radio_dj",
+      "tab": "radio",
       "recommended": false,
       "origin": "hebijunge",
       "version": "1.2.3",
@@ -679,198 +603,6 @@
         "Charts"
       ],
       "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_lrc_udio",
-      "name": "Udio Lyrics (maotoumao)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "maotoumao",
-      "version": "0.0.0",
-      "file": "mf_lrc_udio.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (maotoumao) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_migu",
-      "name": "Migu Lyrics (咪咕歌词)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.9.38",
-      "file": "mf_lrc_migu.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (hebijunge) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_netease",
-      "name": "NetEase Lyrics (hebijunge)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.9.62",
-      "file": "mf_lrc_netease.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (hebijunge) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_5sing",
-      "name": "5sing Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.0.2",
-      "file": "mf_lrc_5sing.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (hebijunge) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_qishui",
-      "name": "QiShui Lyrics (汽水音乐)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.9.52",
-      "file": "mf_lrc_qishui.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (hebijunge) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_streetvoice",
-      "name": "StreetVoice Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.1.1",
-      "file": "mf_lrc_streetvoice.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (hebijunge) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_huawei",
-      "name": "Huawei Music Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.0.4",
-      "file": "mf_lrc_huawei.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (hebijunge) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_xiaowo",
-      "name": "XiaoWo Lyrics (meerl)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "meerl",
-      "version": "0.0.4",
-      "file": "mf_lrc_xiaowo.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (meerl) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_wangyi",
-      "name": "WangYi Lyrics (mfhub)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "mfhub",
-      "version": "2025.09.14",
-      "file": "mf_lrc_wangyi.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (mfhub) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_zongzi",
-      "name": "Zongzi Lyrics (粽子音源)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "zongzi",
-      "version": "4.13.0",
-      "file": "mf_lrc_zongzi.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (zongzi) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_xiaogou",
-      "name": "XiaoGou Lyrics (meerl)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "meerl",
-      "version": "0.3.0",
-      "file": "mf_lrc_xiaogou.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (meerl) đã kiểm thử trực tiếp"
-    },
-    {
-      "key": "mf_lrc_xiaoyun",
-      "name": "XiaoYun Lyrics (meerl)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "meerl",
-      "version": "0.3.0",
-      "file": "mf_lrc_xiaoyun.js",
-      "badges": [
-        "Lời đồng bộ",
-        "MusicFree"
-      ],
-      "description": "Nguồn lời bài hát MusicFree (meerl) đã kiểm thử trực tiếp"
     }
   ]
 }

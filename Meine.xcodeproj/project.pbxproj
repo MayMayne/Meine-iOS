@@ -8,6 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		M0000000000000000000001E /* VLCKitSPM in Frameworks */ = {isa = PBXBuildFile; productRef = M0000000000000000000001D /* VLCKitSPM */; };
+		M0000000000000000000002C /* MeineWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = M00000000000000000000025 /* MeineWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		M0000000000000000000002E /* MeineWidgetSharedBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = M0000000000000000000002D /* MeineWidgetSharedBridge.swift */; };
+		M0000000000000000000002F /* MeineWidgetSharedBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = M0000000000000000000002D /* MeineWidgetSharedBridge.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -18,7 +21,28 @@
 			remoteGlobalIDString = M00000000000000000000002;
 			remoteInfo = Meine;
 		};
+		M0000000000000000000002A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = M00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = M0000000000000000000001F;
+			remoteInfo = MeineWidgets;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		M0000000000000000000002B /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				M0000000000000000000002C /* MeineWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
 		M00000000000000000000018 /* Exceptions for "Meine" folder in "Synchronize Root Group" */ = {
@@ -29,6 +53,13 @@
 			);
 			target = M00000000000000000000002 /* Meine */;
 		};
+		M00000000000000000000021 /* Exceptions for "MeineWidgets" folder in "Synchronize Root Group" */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = M0000000000000000000001F /* MeineWidgets */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -38,6 +69,14 @@
 				M00000000000000000000018 /* Exceptions for "Meine" folder in "Synchronize Root Group" */,
 			);
 			path = Meine;
+			sourceTree = "<group>";
+		};
+		M00000000000000000000020 /* MeineWidgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				M00000000000000000000021 /* Exceptions for "MeineWidgets" folder in "Synchronize Root Group" */,
+			);
+			path = MeineWidgets;
 			sourceTree = "<group>";
 		};
 		M00000000000000000000004 /* MeineTests */ = {
@@ -56,6 +95,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		M00000000000000000000023 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		M0000000000000000000001A /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -67,7 +113,9 @@
 
 /* Begin PBXFileReference section */
 		M00000000000000000000008 /* Meine.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Meine.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		M00000000000000000000025 /* MeineWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MeineWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		M00000000000000000000009 /* MeineTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MeineTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		M0000000000000000000002D /* MeineWidgetSharedBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeineShared/MeineWidgetSharedBridge.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -75,6 +123,8 @@
 			isa = PBXGroup;
 			children = (
 				M00000000000000000000003 /* Meine */,
+				M00000000000000000000020 /* MeineWidgets */,
+				M0000000000000000000002D /* MeineWidgetSharedBridge.swift */,
 				M00000000000000000000004 /* MeineTests */,
 				M0000000000000000000000B /* Products */,
 			);
@@ -84,6 +134,7 @@
 			isa = PBXGroup;
 			children = (
 				M00000000000000000000008 /* Meine.app */,
+				M00000000000000000000025 /* MeineWidgets.appex */,
 				M00000000000000000000009 /* MeineTests.xctest */,
 			);
 			name = Products;
@@ -99,10 +150,12 @@
 				M00000000000000000000005 /* Sources */,
 				M00000000000000000000007 /* Frameworks */,
 				M00000000000000000000006 /* Resources */,
+				M0000000000000000000002B /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				M00000000000000000000029 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				M00000000000000000000003 /* Meine */,
@@ -114,6 +167,28 @@
 			productName = Meine;
 			productReference = M00000000000000000000008 /* Meine.app */;
 			productType = "com.apple.product-type.application";
+		};
+		M0000000000000000000001F /* MeineWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = M00000000000000000000026 /* Build configuration list for PBXNativeTarget "MeineWidgets" */;
+			buildPhases = (
+				M00000000000000000000022 /* Sources */,
+				M00000000000000000000023 /* Frameworks */,
+				M00000000000000000000024 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				M00000000000000000000020 /* MeineWidgets */,
+			);
+			name = MeineWidgets;
+			packageProductDependencies = (
+			);
+			productName = MeineWidgets;
+			productReference = M00000000000000000000025 /* MeineWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 		M00000000000000000000015 /* MeineTests */ = {
 			isa = PBXNativeTarget;
@@ -151,6 +226,9 @@
 					M00000000000000000000002 = {
 						CreatedOnToolsVersion = 16.0;
 					};
+					M0000000000000000000001F = {
+						CreatedOnToolsVersion = 16.0;
+					};
 					M00000000000000000000015 = {
 						CreatedOnToolsVersion = 16.0;
 						TestTargetID = M00000000000000000000002;
@@ -175,6 +253,7 @@
 			projectRoot = "";
 			targets = (
 				M00000000000000000000002 /* Meine */,
+				M0000000000000000000001F /* MeineWidgets */,
 				M00000000000000000000015 /* MeineTests */,
 			);
 		};
@@ -182,6 +261,13 @@
 
 /* Begin PBXResourcesBuildPhase section */
 		M00000000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		M00000000000000000000024 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -202,6 +288,15 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				M0000000000000000000002E /* MeineWidgetSharedBridge.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		M00000000000000000000022 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				M0000000000000000000002F /* MeineWidgetSharedBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -219,6 +314,11 @@
 			isa = PBXTargetDependency;
 			target = M00000000000000000000002 /* Meine */;
 			targetProxy = M00000000000000000000017 /* PBXContainerItemProxy */;
+		};
+		M00000000000000000000029 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = M0000000000000000000001F /* MeineWidgets */;
+			targetProxy = M0000000000000000000002A /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -312,6 +412,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
 				CURRENT_PROJECT_VERSION = 2;
+				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -320,10 +421,80 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				LLVM_LTO = NO;
 				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				STRIP_STYLE = all;
+				STRIP_INSTALLED_PRODUCT = NO;
+				STRIP_STYLE = "non-global";
+				STRIP_SWIFT_SYMBOLS = NO;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		M00000000000000000000027 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MeineWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		M00000000000000000000028 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 2;
+				DEPLOYMENT_POSTPROCESSING = NO;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MeineWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				LLVM_LTO = NO;
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRIP_INSTALLED_PRODUCT = NO;
+				STRIP_STYLE = "non-global";
+				STRIP_SWIFT_SYMBOLS = NO;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -399,6 +570,15 @@
 			buildConfigurations = (
 				M00000000000000000000011 /* Debug */,
 				M00000000000000000000012 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		M00000000000000000000026 /* Build configuration list for PBXNativeTarget "MeineWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				M00000000000000000000027 /* Debug */,
+				M00000000000000000000028 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

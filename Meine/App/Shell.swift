@@ -31,6 +31,7 @@ struct MeineApp: App {
 
     init() {
         CustomFontManager.registerBundledComicFonts()
+        _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
             let once = BGTaskCompletionOnce(task)
             let work = Task {
@@ -207,14 +208,15 @@ struct RootTabView: View {
         .background {
             BackgroundAudioTickerHost()
             ClipboardAlertHost()
-            // Permanent non-interactive window anchors keep Cinema, Shorts & Music/Lyrics PiP layers attached to UIWindow!
+            // Permanent non-interactive full-opacity window docks tucked cleanly behind MetallicCanvasBackground
+            // so AVPictureInPictureController always has valid hardware-composited frames when leaving the app!
             ZStack {
                 CinemaPiPAnchorView(session: app.cinemaSession)
-                    .frame(width: 16, height: 9)
+                    .frame(width: 160, height: 90)
                 ShortsPiPAnchorView(pool: shortsPool)
-                    .frame(width: 9, height: 16)
+                    .frame(width: 90, height: 160)
                 MusicPiPAnchorView(controller: app.musicPiP)
-                    .frame(width: 16, height: 9)
+                    .frame(width: 160, height: 90)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -1033,7 +1035,7 @@ struct HomeView: View {
                 .meineSheetPresentation()
         case .sitePicker(let sid):
             let currentUps = app.source(byID: sid).map { src in
-                let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
                 let inter = selectedUpstreamIDs.intersection(valid)
                 return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
             } ?? selectedUpstreamIDs
@@ -1046,13 +1048,6 @@ struct HomeView: View {
                         try? await Task.sleep(for: .milliseconds(220))
                         activeSheet = .webView(webURL, title, sid)
                     }
-                },
-                onBrowseKeiyoushi: {
-                    activeSheet = nil
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
-                        openKeiyoushiRepoBrowser(for: sid)
-                    }
                 }
             ) { committedIDs in
                 if let src = app.source(byID: sid) {
@@ -1064,7 +1059,7 @@ struct HomeView: View {
             .meineSheetPresentation()
         case .genrePicker(let sid):
             if let src = app.source(byID: sid) {
-                let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
                 let activeIDs = {
                     let inter = selectedUpstreamIDs.intersection(valid)
                     return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
@@ -1089,7 +1084,7 @@ struct HomeView: View {
                     await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
                     let effectiveUps: Set<String> = {
                         guard let src = app.source(byID: sid) else { return selectedUpstreamIDs }
-                        let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                        let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
                         let scoped = selectedUpstreamIDs.intersection(valid)
                         return scoped.isEmpty ? app.effectiveUpstreamIDs(for: src) : scoped
                     }()
@@ -1133,12 +1128,12 @@ struct HomeView: View {
         let homeReloadKey: String = {
             guard let src = activeSource else { return "none" }
             let incNSFW = app.effectiveShowNSFW(for: src.id)
-            let activeUpIDs = src.activeUpstreams(includeNSFW: incNSFW).map(\.id).joined(separator: ",")
+            let activeUpIDs = src.browsableUpstreams(includeNSFW: incNSFW).map(\.id).joined(separator: ",")
             return "\(src.id.rawValue)|\(incNSFW ? 1 : 0)|\(activeUpIDs)"
         }()
         let effectiveHomeUpstreamIDs: Set<String> = {
             guard !app.isMergedHome, let src = activeSource else { return [] }
-            let activeUps = src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
+            let activeUps = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
             guard activeUps.count > 1 else { return [] }
             let valid = Set(activeUps.map(\.id))
             let inter = selectedUpstreamIDs.intersection(valid)
@@ -1146,7 +1141,7 @@ struct HomeView: View {
         }()
         let activeSiteName: String? = {
             guard !app.isMergedHome, let src = activeSource, !effectiveHomeUpstreamIDs.isEmpty else { return nil }
-            let activeUps = src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
+            let activeUps = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
             let valid = activeUps.filter { effectiveHomeUpstreamIDs.contains($0.id) }
             if valid.count == 1 { return valid[0].displayTitle }
             if valid.count > 1 { return "\(valid.count) trang đã chọn" }
@@ -1204,7 +1199,7 @@ struct HomeView: View {
             .refreshable {
                 await app.syncDocumentsLibrarySources(force: false)
                 if let active = app.selectedHomeSource {
-                    let activeUps = active.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: active.id))
+                    let activeUps = active.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: active.id))
                     let validUps = Set(activeUps.map(\.id))
                     let scoped = selectedUpstreamIDs.intersection(validUps)
                     let effectiveUps = scoped.isEmpty ? app.effectiveUpstreamIDs(for: active) : scoped
@@ -1528,7 +1523,7 @@ struct HomeView: View {
     @ViewBuilder
     private func isolatedSourceBody(_ source: SourceManifest, viewportWidth: CGFloat) -> some View {
         let includeNSFW = app.effectiveShowNSFW(for: source.id)
-        let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+        let activeUps = source.browsableUpstreams(includeNSFW: includeNSFW)
         let validUpIDs = Set(activeUps.map(\.id))
         let activeUpstreamIDs: Set<String> = {
             guard activeUps.count > 1 else { return [] }
@@ -1801,7 +1796,7 @@ struct HomeView: View {
 
         if usingLiveBrowse {
             if let err = browseState.errorMessage, browseState.items.isEmpty {
-                let activeUpsAll = source.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
+                let activeUpsAll = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
                 let siblingSites = activeUpsAll.filter { !activeUpstreamIDs.contains($0.id) }
                 VStack(spacing: 14) {
                     VStack(spacing: 8) {
@@ -1887,26 +1882,6 @@ struct HomeView: View {
                             }
                         }
                     }
-
-                    Button {
-                        HapticTap.light()
-                        openKeiyoushiRepoBrowser(for: source.id)
-                    } label: {
-                        HStack(spacing: 6) {
-                            if loadingKeiyoushiRepo {
-                                ProgressView().controlSize(.mini).tint(accent)
-                            } else {
-                                Image(systemName: "plus.circle.fill")
-                            }
-                            Text("Mở kho Keiyoushi (100+ trang VI)")
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(accent)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(loadingKeiyoushiRepo)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(16)
@@ -2286,33 +2261,6 @@ struct HomeView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-
-                        Button {
-                            HapticTap.light()
-                            openKeiyoushiRepoBrowser(for: source.id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                if loadingKeiyoushiRepo {
-                                    ProgressView().controlSize(.mini).tint(accent)
-                                } else {
-                                    Image(systemName: "plus.circle.fill")
-                                        .font(.caption.weight(.bold))
-                                }
-                                Text("Kho Keiyoushi")
-                                    .font(.caption.weight(.bold))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(accent)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 38)
-                            .background(accent.opacity(0.13), in: pillShape)
-                            .overlay(pillShape.strokeBorder(accent.opacity(0.42), lineWidth: 0.8))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(loadingKeiyoushiRepo)
-                        .accessibilityLabel("Mở kho Keiyoushi để thêm trang truyện")
                     }
                 }
             }
@@ -2530,7 +2478,7 @@ struct HomeView: View {
 
     private func applySiteSelection(for source: SourceManifest, upstreamIDs: Set<String>) {
         let includeNSFW = app.effectiveShowNSFW(for: source.id)
-        let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+        let activeUps = source.browsableUpstreams(includeNSFW: includeNSFW)
         let validSet = Set(activeUps.map(\.id))
         var clamped = upstreamIDs.intersection(validSet)
         if clamped.isEmpty, let first = activeUps.first { clamped = Set([first.id]) }
@@ -2707,7 +2655,7 @@ struct HomeView: View {
                 let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: selectedUpstreamIDs)
                 let siteName: String = {
                     if selectedUpstreamIDs.count == 1, let uid = selectedUpstreamIDs.first {
-                        return source.activeUpstreams(includeNSFW: includeNSFW).first(where: { $0.id == uid })?.displayTitle ?? source.name
+                        return source.browsableUpstreams(includeNSFW: includeNSFW).first(where: { $0.id == uid })?.displayTitle ?? source.name
                     }
                     return source.name
                 }()
@@ -2717,7 +2665,7 @@ struct HomeView: View {
                     Button {
                         HapticTap.light()
                         refreshingSourceID = source.id
-                        let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+                        let activeUps = source.browsableUpstreams(includeNSFW: includeNSFW)
                         let validUps = Set(activeUps.map(\.id))
                         let scoped = selectedUpstreamIDs.intersection(validUps)
                         let effectiveUps = scoped.isEmpty ? app.effectiveUpstreamIDs(for: source) : scoped
@@ -3871,7 +3819,7 @@ struct GenreExploreView: View {
     private var scopedUpstreamIDsForSource: Set<String> {
         guard !scopeAllSources, let sid = initialSourceID, let src = app.source(byID: sid) else { return [] }
         let incNSFW = app.effectiveShowNSFW(for: src.id)
-        let activeUps = src.activeUpstreams(includeNSFW: incNSFW)
+        let activeUps = src.browsableUpstreams(includeNSFW: incNSFW)
         let valid = Set(activeUps.map(\.id))
         let inter = initialUpstreamIDs.intersection(valid)
         return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
@@ -3943,7 +3891,7 @@ struct GenreExploreView: View {
         let filteredLocalByUpstream: [(sourceID: SourceID, work: CatalogWork)] = {
             guard !scopeAllSources, !scopedUps.isEmpty, let sid = initialSourceID,
                   let src = app.source(byID: sid),
-                  src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id)).count > 1 else {
+                  src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id)).count > 1 else {
                 return rawLocalHits
             }
             return rawLocalHits.filter { hit in
@@ -7567,7 +7515,7 @@ private struct SourceSitePickerSheet: View {
             Group {
                 if let source {
                     let includeNSFW = app.effectiveShowNSFW(for: source.id)
-                    let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+                    let activeUps = source.browsableUpstreams(includeNSFW: includeNSFW)
                     let validIDs = Set(activeUps.map(\.id))
                     let effectiveDraft: Set<String> = {
                         let intersected = draftUpstreamIDs.intersection(validIDs)
@@ -7664,19 +7612,6 @@ private struct SourceSitePickerSheet: View {
                             Text("Trang web & API (\(filteredUpstreams.count))")
                         } footer: {
                             Text("Chọn 1 hoặc nhiều trang / API để hiển thị, hoặc bấm biểu tượng la bàn để mở trực tiếp trang web.")
-                        }
-
-                        if let onBrowseKeiyoushi {
-                            Section {
-                                Button {
-                                    HapticTap.light()
-                                    onBrowseKeiyoushi()
-                                } label: {
-                                    Label("Duyệt thêm trang từ kho Keiyoushi / Mihon (100+ trang VI)", systemImage: "books.vertical.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(accent)
-                                }
-                            }
                         }
                     }
                     .listStyle(.insetGrouped)

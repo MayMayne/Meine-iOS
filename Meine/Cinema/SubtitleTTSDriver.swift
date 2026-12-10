@@ -38,6 +38,7 @@ final class SubtitleTTSDriver {
         delegateProxy.onAudioPlayerEnded = { [weak self] pid in
             self?.handleAudioPlayerEnded(pid)
         }
+        synthesizer.usesApplicationAudioSession = true
         synthesizer.delegate = delegateProxy
     }
 

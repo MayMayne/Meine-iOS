@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import Foundation
+import MediaPlayer
 import Observation
 import SwiftUI
 import UIKit
@@ -8,11 +9,190 @@ import UIKit
 import VLCKitSPM
 #endif
 
+// MARK: - Single-Owner System PiP Coordinator (Cinema / Shorts / Music)
+
+enum PiPOwner: String, Sendable, Hashable {
+    case none
+    case cinema
+    case shorts
+    case music
+}
+
+@MainActor
+final class PiPCoordinator {
+    static let shared = PiPCoordinator()
+    private(set) var activeOwner: PiPOwner = .none
+    private var yieldHandlers: [PiPOwner: @MainActor () -> Void] = [:]
+
+    private init() {}
+
+    func register(owner: PiPOwner, onYield: @escaping @MainActor () -> Void) {
+        yieldHandlers[owner] = onYield
+    }
+
+    /// Claims exclusive System PiP & inline-auto-PiP ownership, synchronously yielding all other owners.
+    func claim(_ owner: PiPOwner) {
+        for (other, yieldFn) in yieldHandlers where other != owner {
+            yieldFn()
+        }
+        activeOwner = owner
+    }
+
+    func release(_ owner: PiPOwner) {
+        if activeOwner == owner {
+            activeOwner = .none
+        }
+    }
+}
+
+// MARK: - Unified Media Remote Command Coordinator (Prevents AirPods / Control Center from Hijacking Video PiP)
+
+enum MediaRemoteOwner: String, Sendable, Hashable {
+    case none
+    case music
+    case cinema
+    case shorts
+}
+
+@MainActor
+final class MediaRemoteCoordinator {
+    struct Handlers {
+        var onPlay: @MainActor () -> Void
+        var onPause: @MainActor () -> Void
+        var onToggle: @MainActor () -> Void
+        var onNext: (@MainActor () -> Void)?
+        var onPrevious: (@MainActor () -> Void)?
+        var onSeek: (@MainActor (Double) -> Void)?
+    }
+
+    static let shared = MediaRemoteCoordinator()
+    private(set) var activeOwner: MediaRemoteOwner = .none
+    private var registered: [MediaRemoteOwner: Handlers] = [:]
+    private var installed = false
+
+    private init() {}
+
+    func register(owner: MediaRemoteOwner, handlers: Handlers) {
+        registered[owner] = handlers
+        installCenterTargetsIfNeeded()
+        if activeOwner == owner {
+            syncEnabledState()
+        }
+    }
+
+    func activate(_ owner: MediaRemoteOwner) {
+        activeOwner = owner
+        installCenterTargetsIfNeeded()
+        syncEnabledState()
+    }
+
+    func deactivate(_ owner: MediaRemoteOwner, fallback: MediaRemoteOwner = .none) {
+        guard activeOwner == owner else { return }
+        activeOwner = (fallback != .none && registered[fallback] != nil) ? fallback : .none
+        syncEnabledState()
+    }
+
+    private func currentHandlers() -> Handlers? {
+        if activeOwner != .none, let h = registered[activeOwner] {
+            return h
+        }
+        return registered[.music]
+    }
+
+    private func syncEnabledState() {
+        let center = MPRemoteCommandCenter.shared()
+        let h = currentHandlers()
+        center.playCommand.isEnabled = (h != nil)
+        center.pauseCommand.isEnabled = (h != nil)
+        center.togglePlayPauseCommand.isEnabled = (h != nil)
+        center.nextTrackCommand.isEnabled = (h?.onNext != nil)
+        center.previousTrackCommand.isEnabled = (h?.onPrevious != nil)
+        center.changePlaybackPositionCommand.isEnabled = (h?.onSeek != nil)
+    }
+
+    private func installCenterTargetsIfNeeded() {
+        guard !installed else { return }
+        installed = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.removeTarget(nil)
+        center.pauseCommand.removeTarget(nil)
+        center.togglePlayPauseCommand.removeTarget(nil)
+        center.nextTrackCommand.removeTarget(nil)
+        center.previousTrackCommand.removeTarget(nil)
+        center.changePlaybackPositionCommand.removeTarget(nil)
+
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onPlay()
+            }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onPause()
+            }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onToggle()
+            }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onNext?()
+            }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onPrevious?()
+            }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let target = posEvent.positionTime
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onSeek?(target)
+            }
+            return .success
+        }
+    }
+}
+
 enum MiniPlayerCorner: String, CaseIterable, Sendable {
     case topLeading
     case topTrailing
     case bottomLeading
     case bottomTrailing
+}
+
+/// Dedicated `AVPlayerLayer`-backed `UIView` owned persistently by `CinemaSessionManager`
+/// so AVKit's Picture-in-Picture session binds to a stable, hardware-composited player surface.
+final class CinemaPlayerSurfaceView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        isUserInteractionEnabled = false
+        playerLayer.videoGravity = .resizeAspect
+        playerLayer.backgroundColor = UIColor.black.cgColor
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        backgroundColor = .black
+        isUserInteractionEnabled = false
+        playerLayer.videoGravity = .resizeAspect
+        playerLayer.backgroundColor = UIColor.black.cgColor
+    }
 }
 
 private final class CinemaPiPDelegateProxy: NSObject, AVPictureInPictureControllerDelegate {
@@ -23,14 +203,14 @@ private final class CinemaPiPDelegateProxy: NSObject, AVPictureInPictureControll
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in
-            self?.manager?.handlePiPWillStart()
+        MainActor.assumeIsolated {
+            self.manager?.handlePiPWillStart()
         }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in
-            self?.manager?.handlePiPDidStop()
+        MainActor.assumeIsolated {
+            self.manager?.handlePiPDidStop()
         }
     }
 
@@ -38,8 +218,8 @@ private final class CinemaPiPDelegateProxy: NSObject, AVPictureInPictureControll
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
-        Task { @MainActor [weak self] in
-            self?.manager?.handlePiPFailedToStart()
+        MainActor.assumeIsolated {
+            self.manager?.handlePiPFailedToStart()
         }
     }
 
@@ -63,19 +243,22 @@ final class CinemaSessionManager {
     let host = CinemaPlaybackHost()
     let clock = CinemaPlaybackClock()
 
-    let playerLayer: AVPlayerLayer = {
-        let layer = AVPlayerLayer()
-        layer.videoGravity = .resizeAspect
-        layer.backgroundColor = UIColor.black.cgColor
-        return layer
-    }()
+    /// Persistent `AVPlayerLayer`-backed UIView moved seamlessly between Fullscreen, MiniPlayer, and the PiP-only window dock.
+    @ObservationIgnored let surfaceView = CinemaPlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
 
-    /// Always-mounted non-interactive window anchor keeping `playerLayer` alive in the UIWindow hierarchy during PiP transitions.
+    var playerLayer: AVPlayerLayer {
+        surfaceView.playerLayer
+    }
+
+    /// Full-opacity (`alpha = 1.0`) PiP-only dock tucked behind `MetallicCanvasBackground` in the root UIWindow.
+    /// Keeps `surfaceView` inside a live visible window ONLY when a host view leaves the window during active/pending PiP!
     @ObservationIgnored let pipAnchorView: UIView = {
-        let v = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 9))
+        let v = UIView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
         v.backgroundColor = .clear
         v.isUserInteractionEnabled = false
-        v.alpha = 0.015
+        v.isHidden = false
+        v.alpha = 1.0
+        v.clipsToBounds = true
         return v
     }()
 
@@ -118,13 +301,72 @@ final class CinemaSessionManager {
     @ObservationIgnored private var pipDelegateProxy: CinemaPiPDelegateProxy? = nil
     @ObservationIgnored private var pipPossibleObs: NSKeyValueObservation? = nil
     @ObservationIgnored private var pipActiveObs: NSKeyValueObservation? = nil
+    @ObservationIgnored private var timeControlStatusObs: NSKeyValueObservation? = nil
     @ObservationIgnored private var pendingPiPStartDeadline: Date? = nil
     @ObservationIgnored private var pendingPiPRestoreCompletion: ((Bool) -> Void)? = nil
     @ObservationIgnored private nonisolated(unsafe) var audioPolicyObserver: NSObjectProtocol? = nil
+    @ObservationIgnored private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol? = nil
 
     init() {
         playerLayer.player = host.player
         host.bind(layer: playerLayer, createPiP: false)
+
+        PiPCoordinator.shared.register(owner: .cinema) { [weak self] in
+            self?.yieldPiPOwnership()
+        }
+
+        MediaRemoteCoordinator.shared.register(
+            owner: .cinema,
+            handlers: .init(
+                onPlay: { [weak self] in
+                    guard let self, self.activeItem != nil else { return }
+                    AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
+                    self.host.play()
+                    self.refreshAutoPiPEligibility()
+                },
+                onPause: { [weak self] in
+                    guard let self else { return }
+                    self.host.pause()
+                    self.refreshAutoPiPEligibility()
+                },
+                onToggle: { [weak self] in
+                    guard let self, self.activeItem != nil else { return }
+                    if self.host.isPlaying {
+                        self.host.pause()
+                    } else {
+                        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
+                        self.host.play()
+                    }
+                    self.refreshAutoPiPEligibility()
+                },
+                onNext: nil,
+                onPrevious: nil,
+                onSeek: { [weak self] seconds in
+                    guard let self, !self.host.isLoadedURLLive else { return }
+                    self.host.seek(to: seconds)
+                }
+            )
+        )
+
+        timeControlStatusObs = host.player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAutoPiPEligibility()
+            }
+        }
+
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // Synchronously strip GPU CoreImage videoComposition BEFORE iOS enters background/PiP (prevents background GPU crash!)
+            MainActor.assumeIsolated {
+                guard let self, !self.host.usingVLC else { return }
+                self.host.suspendVideoCompositionForBackground()
+                self.refreshAutoPiPEligibility()
+            }
+        }
+
         audioPolicyObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("meine.audio.policy"),
             object: nil,
@@ -152,6 +394,45 @@ final class CinemaSessionManager {
         if let obs = audioPolicyObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        if let obs = resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func yieldPiPOwnership() {
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+        if isPiPActive || pendingPiPStart {
+            stopPiPIfActive()
+        }
+    }
+
+    func refreshAutoPiPEligibility() {
+        let isPlayingNow = (host.player.timeControlStatus == .playing)
+        let eligible = !host.usingVLC
+            && activeItem != nil
+            && host.player.currentItem != nil
+            && isPlayingNow
+            && PiPCoordinator.shared.activeOwner == .cinema
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = eligible
+        if isPlayingNow && activeItem != nil {
+            publishCinemaNowPlayingInfo()
+        }
+    }
+
+    func publishCinemaNowPlayingInfo() {
+        guard let item = activeItem else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: item.title,
+            MPMediaItemPropertyArtist: item.subtitle.isEmpty ? "Meine Cinema" : item.subtitle,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: host.currentSeconds(),
+            MPNowPlayingInfoPropertyPlaybackRate: host.isPlaying ? Double(host.player.rate > 0 ? host.player.rate : 1.0) : 0.0,
+            MPNowPlayingInfoPropertyIsLiveStream: host.isLoadedURLLive
+        ]
+        let dur = host.durationSeconds()
+        if dur > 0 && dur.isFinite && !host.isLoadedURLLive {
+            info[MPMediaItemPropertyPlaybackDuration] = dur
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     func beginOrResumeSession(sourceID: SourceID, item: CatalogItem) -> Bool {
@@ -177,7 +458,8 @@ final class CinemaSessionManager {
         activeSourceID = sourceID
         activeItem = item
         isMiniPlayerActive = false
-        ShortsPlayerPool.shared.stopPiPIfActive()
+        PiPCoordinator.shared.claim(.cinema)
+        MediaRemoteCoordinator.shared.activate(.cinema)
         AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
         configurePiPIfNeeded()
         return alreadyActive
@@ -188,6 +470,8 @@ final class CinemaSessionManager {
         activeItem = item
         isMiniPlayerActive = false
         isFullscreenPresented = true
+        PiPCoordinator.shared.claim(.cinema)
+        MediaRemoteCoordinator.shared.activate(.cinema)
         configurePiPIfNeeded()
     }
 
@@ -209,6 +493,7 @@ final class CinemaSessionManager {
     func stopPiPIfActive() {
         pendingPiPStart = false
         pendingPiPStartDeadline = nil
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         if let pip = pipController, pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
         }
@@ -227,9 +512,12 @@ final class CinemaSessionManager {
             pendingPiPRestoreCompletion = nil
             done(false)
         }
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         pipController?.stopPictureInPicture()
         host.stopAll()
         PlaybackBandwidthGate.setActive(false)
+        PiPCoordinator.shared.release(.cinema)
+        MediaRemoteCoordinator.shared.deactivate(.cinema, fallback: .music)
         isPiPActive = false
         isMiniPlayerActive = false
         isFullscreenPresented = false
@@ -242,8 +530,10 @@ final class CinemaSessionManager {
         isPiPActive = true
         pendingPiPStart = false
         pendingPiPStartDeadline = nil
+        MediaRemoteCoordinator.shared.activate(.cinema)
         // Detach Metal CoreImage AVVideoComposition before backgrounding/PiP to prevent iOS background GPU crash!
         host.suspendVideoCompositionForBackground()
+        publishCinemaNowPlayingInfo()
     }
 
     func handlePiPDidStop() {
@@ -251,6 +541,7 @@ final class CinemaSessionManager {
         if UIApplication.shared.applicationState == .active {
             host.restoreVideoCompositionIfNeeded(isPiPActive: false)
         }
+        refreshAutoPiPEligibility()
     }
 
     func handlePiPFailedToStart() {
@@ -291,42 +582,45 @@ final class CinemaSessionManager {
         done(true)
     }
 
-    /// Safely park `playerLayer` inside the permanently mounted window anchor whenever a host view is leaving the window during PiP!
-    func reparentPlayerLayerToAnchorIfNeeded() {
+    /// Safely parks `surfaceView` inside the full-opacity PiP-only window dock ONLY when a host view leaves the UIWindow during active/pending PiP!
+    func reparentSurfaceToPiPDockIfNeeded() {
         guard !host.usingVLC else { return }
         guard pipAnchorView.window != nil else { return }
-        if playerLayer.superlayer !== pipAnchorView.layer {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.removeFromSuperlayer()
-            playerLayer.frame = pipAnchorView.bounds
-            pipAnchorView.layer.addSublayer(playerLayer)
-            CATransaction.commit()
+        if surfaceView.superview !== pipAnchorView {
+            surfaceView.removeFromSuperview()
+            surfaceView.frame = pipAnchorView.bounds
+            surfaceView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            pipAnchorView.addSubview(surfaceView)
         }
     }
 
     func configurePiPIfNeeded() {
+        guard !host.usingVLC else {
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+            return
+        }
+        PiPCoordinator.shared.claim(.cinema)
+        MediaRemoteCoordinator.shared.activate(.cinema)
         AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
 
         if playerLayer.player !== host.player {
             playerLayer.player = host.player
         }
 
-        // Ensure playerLayer is attached to a windowed layer before binding AVPictureInPictureController
-        if playerLayer.superlayer == nil && pipAnchorView.window != nil {
-            reparentPlayerLayerToAnchorIfNeeded()
+        // Only park into PiP dock if surfaceView is not already inside a live onscreen host view
+        if surfaceView.window == nil && pipAnchorView.window != nil {
+            reparentSurfaceToPiPDockIfNeeded()
         }
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             isPiPPossible = false
             return
         }
-        // Never bind prematurely before layer is in the window hierarchy, and never recreate while PiP is active!
-        guard playerLayer.superlayer != nil else { return }
+        // Never bind prematurely before surfaceView is in a live UIWindow, and never recreate while PiP is active!
+        guard surfaceView.window != nil else { return }
 
         if pipController == nil {
             guard let pip = AVPictureInPictureController(playerLayer: playerLayer) else { return }
-            pip.canStartPictureInPictureAutomaticallyFromInline = !host.usingVLC
             let proxy = CinemaPiPDelegateProxy(manager: self)
             pip.delegate = proxy
             pipDelegateProxy = proxy
@@ -360,9 +654,8 @@ final class CinemaSessionManager {
                     self?.isPiPActive = active
                 }
             }
-        } else {
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = !host.usingVLC && (activeItem != nil)
         }
+        refreshAutoPiPEligibility()
     }
 
     @discardableResult
@@ -372,7 +665,7 @@ final class CinemaSessionManager {
             pendingPiPStartDeadline = nil
             return false
         }
-        ShortsPlayerPool.shared.stopPiPIfActive()
+        PiPCoordinator.shared.claim(.cinema)
         configurePiPIfNeeded()
         guard let pip = pipController else {
             pendingPiPStart = true
@@ -419,23 +712,26 @@ final class CinemaSessionManager {
                 let titleHint = activeItem?.title
                 let badgeHint = activeItem?.badge
                 let isDrive = host.isLoadedURLDriveStream
+                let useCB = loadedURL.query?.contains("cb=1") ?? (isDrive || CloudMediaTypeSniffer.isCloudHost(upstream))
                 Task { @MainActor [weak self] in
                     guard let self, !self.host.usingVLC, self.activeItem != nil else { return }
                     let rebound = await LocalMediaHeaderProxy.shared.relayedURL(
                         for: upstream,
                         filenameHint: titleHint,
                         badgeHint: badgeHint,
-                        useChunkBuffer: true
+                        useChunkBuffer: useCB
                     )
                     let effective: URL
                     if rebound.host == "127.0.0.1" {
                         effective = rebound
-                    } else {
+                    } else if useCB {
                         effective = CloudStreamResourceLoader.resourceLoaderURL(
                             for: upstream,
                             filenameHint: titleHint,
                             badgeHint: badgeHint
                         )
+                    } else {
+                        effective = upstream
                     }
                     self.host.load(
                         url: effective,
@@ -449,7 +745,10 @@ final class CinemaSessionManager {
                         self.pendingSeekDeadline = Date().addingTimeInterval(3.5)
                         self.host.seek(to: resumeSec, tolerance: CMTime(seconds: 1.0, preferredTimescale: 600))
                     }
-                    if wasPlaying { self.host.play() }
+                    if wasPlaying {
+                        self.host.play()
+                        self.configurePiPIfNeeded()
+                    }
                 }
             }
         }
@@ -565,7 +864,7 @@ final class CinemaSessionManager {
     }
 }
 
-// MARK: - Persistent Layer Reparenting Surface (Zero Frame Tear Fullscreen <-> MiniPlayer <-> PiP)
+// MARK: - Persistent Surface Reparenting Host (Zero Frame Tear Fullscreen <-> MiniPlayer <-> PiP)
 
 struct CinemaPiPAnchorView: UIViewRepresentable {
     var session: CinemaSessionManager
@@ -575,7 +874,8 @@ struct CinemaPiPAnchorView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        if session.activeItem != nil && !session.host.usingVLC {
+        // Lazy PiP binding: only bind when Cinema actually has an active AVPlayer item
+        if session.activeItem != nil && !session.host.usingVLC && PiPCoordinator.shared.activeOwner == .cinema {
             session.configurePiPIfNeeded()
         }
     }
@@ -603,22 +903,19 @@ final class PersistentVideoHostUIView: UIView {
         super.willMove(toWindow: newWindow)
         // Synchronous reparent BEFORE leaving UIWindow so iOS PiP never sees a detached AVPlayerLayer!
         if newWindow == nil, !useVLC, let session,
-           session.playerLayer.superlayer === self.layer,
+           session.surfaceView.superview === self,
            (session.isPiPActive || session.pendingPiPStart) {
-            session.reparentPlayerLayerToAnchorIfNeeded()
+            session.reparentSurfaceToPiPDockIfNeeded()
         }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard window != nil, !useVLC, let session else { return }
-        if session.playerLayer.superlayer !== self.layer {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            session.playerLayer.removeFromSuperlayer()
-            self.layer.addSublayer(session.playerLayer)
-            session.playerLayer.frame = bounds
-            CATransaction.commit()
+        if session.surfaceView.superview !== self {
+            session.surfaceView.removeFromSuperview()
+            session.surfaceView.frame = bounds
+            addSubview(session.surfaceView)
         }
         session.configurePiPIfNeeded()
         session.completePendingPiPRestoreIfNeeded()
@@ -629,14 +926,15 @@ final class PersistentVideoHostUIView: UIView {
         super.layoutSubviews()
         guard let session else { return }
         if !useVLC {
-            let layer = session.playerLayer
-            guard layer.superlayer === self.layer else { return }
+            let surf = session.surfaceView
+            guard surf.superview === self else { return }
+            let layer = surf.playerLayer
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             switch aspectMode {
             case .fit:
                 layer.videoGravity = .resizeAspect
-                layer.frame = bounds
+                surf.frame = bounds
             case .smartCrop:
                 layer.videoGravity = .resizeAspectFill
                 let vidW = max(videoSize.width, 1)
@@ -646,12 +944,12 @@ final class PersistentVideoHostUIView: UIView {
                 let vidRatio = vidW / vidH
                 let viewRatio = viewW / viewH
                 if abs(vidRatio - viewRatio) < 0.05 {
-                    layer.frame = bounds
+                    surf.frame = bounds
                 } else {
                     let scale = min(max(viewW / vidW, viewH / vidH), min(viewW / vidW, viewH / vidH) * 1.18)
                     let targetW = vidW * scale
                     let targetH = vidH * scale
-                    layer.frame = CGRect(
+                    surf.frame = CGRect(
                         x: (viewW - targetW) * 0.5,
                         y: (viewH - targetH) * 0.5,
                         width: targetW,
@@ -660,7 +958,7 @@ final class PersistentVideoHostUIView: UIView {
                 }
             case .fill:
                 layer.videoGravity = .resizeAspectFill
-                layer.frame = bounds
+                surf.frame = bounds
             }
             CATransaction.commit()
         } else {
@@ -701,7 +999,7 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
             || (uiView.aspectMode != aspectMode)
             || (abs(uiView.videoSize.width - videoSize.width) > 0.5)
             || (abs(uiView.videoSize.height - videoSize.height) > 0.5)
-            || (!useVLC && session.playerLayer.superlayer !== uiView.layer)
+            || (!useVLC && session.surfaceView.superview !== uiView)
             || vlcDrawableDetached
         guard surfaceChanged else { return }
         uiView.session = session
@@ -717,13 +1015,10 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
             if session.playerLayer.player !== session.host.player {
                 session.playerLayer.player = session.host.player
             }
-            if session.playerLayer.superlayer !== view.layer {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                session.playerLayer.removeFromSuperlayer()
-                view.layer.addSublayer(session.playerLayer)
-                session.playerLayer.frame = view.bounds
-                CATransaction.commit()
+            if session.surfaceView.superview !== view {
+                session.surfaceView.removeFromSuperview()
+                session.surfaceView.frame = view.bounds
+                view.addSubview(session.surfaceView)
             }
             if view.window != nil {
                 session.configurePiPIfNeeded()
@@ -733,11 +1028,8 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
             }
         } else {
             #if canImport(VLCKitSPM)
-            if session.playerLayer.superlayer === view.layer {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                session.playerLayer.removeFromSuperlayer()
-                CATransaction.commit()
+            if session.surfaceView.superview === view {
+                session.surfaceView.removeFromSuperview()
             }
             let drawable = session.vlcDrawableView
             if drawable.superview !== view {

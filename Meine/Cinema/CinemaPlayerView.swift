@@ -5244,24 +5244,22 @@ struct CinemaPlayerView: View {
 
             PlaybackBandwidthGate.setActive(!playable.isFileURL)
 
-            // Tier 1: Route VOD HLS .m3u8 playlists through our Ad Cleaner Proxy (NEVER intercept Live IPTV or Drive Fast HLS!)
-            // Direct Google Drive fast-start `videoplayback`/HLS bypasses both `LocalMediaHeaderProxy` and `CloudMediaChunkBuffer`
-            // so `AVPlayer` streams straight from Google's edge CDN with native HTTP 206 range scrubbing.
+            // Tier 1: AVPlayer VOD HLS uses zero-socket in-process `MeineHLSResourceLoader` (background-PiP-proof!).
+            // VLCKit uses `LocalHLSProxyServer` (bridging `meine-hls-inline://` if needed) + `LocalMediaHeaderProxy` with Referer support.
+            // Direct Google Drive fast-start `videoplayback`/HLS bypasses both proxies for native GGC HTTP/2 range scrubbing.
             var effectiveURL = playable
-            if !targetIsLive && !isTorrStream && !usingDriveFastStream && app.cinemaHLSAdBlockEnabled && isHLS {
-                effectiveURL = await LocalHLSProxyServer.shared.proxiedURL(for: playable)
-            } else if preferVLC && !playable.isFileURL {
-                let hdrs = CloudHTTPAuthRegistry.shared.headers(for: playable)
-                let useChunkBuf = !targetIsLive && !isHLS && !usingDriveFastStream && (isDriveSource || CloudMediaTypeSniffer.isCloudHost(playable))
-                if LocalMediaHeaderProxy.needsRelay(for: playable, headers: hdrs) || useChunkBuf {
-                    effectiveURL = await LocalMediaHeaderProxy.shared.relayedURL(
-                        for: playable,
-                        filenameHint: target.title,
-                        badgeHint: target.badge,
-                        useChunkBuffer: useChunkBuf
-                    )
+            if preferVLC {
+                let vlcPrep = await prepareVLCURL(from: playable, filenameHint: target.title, badgeHint: target.badge)
+                if let err = vlcPrep.errorMessage {
+                    isResolvingStream = false
+                    streamError = err
+                    return
                 }
-            } else if !preferVLC && !usingDriveFastStream && CloudStreamResourceLoader.shouldUseResourceLoader(for: playable, isLive: targetIsLive, isHLS: isHLS) {
+                effectiveURL = vlcPrep.url
+            } else if !usingDriveFastStream
+                && !MeineHLSResourceLoader.isCustomHLSScheme(playable)
+                && !isHLS
+                && CloudStreamResourceLoader.shouldUseResourceLoader(for: playable, isLive: targetIsLive, isHLS: isHLS) {
                 effectiveURL = await prepareCinemaAVURL(
                     from: playable,
                     filenameHint: target.title,
@@ -5280,7 +5278,8 @@ struct CinemaPlayerView: View {
                 badge: target.badge,
                 contentType: driveContentType,
                 isDriveStream: isDriveSource,
-                startTime: nil
+                startTime: nil,
+                cleanHLSAds: app.cinemaHLSAdBlockEnabled
             )
             host.setVolume(Float(volume))
             host.setRate(targetIsLive ? 1.0 : playbackRate)
@@ -5294,6 +5293,9 @@ struct CinemaPlayerView: View {
                 if let toast = mark.toast { app.showHUD(toast) }
             }
             host.play()
+            if !host.usingVLC {
+                app.cinemaSession.configurePiPIfNeeded()
+            }
             armHide()
             if !host.usingVLC && !targetIsLive {
                 await host.attachAudioMixIfPossible()
@@ -5309,27 +5311,37 @@ struct CinemaPlayerView: View {
         }
     }
 
-    /// Routes progressive Drive/Cloud VOD streams for Cinema `AVPlayer` via pull-paced `LocalMediaHeaderProxy` (`127.0.0.1` + `&cb=1`)
-    /// for automatic OS kernel TCP backpressure (zero `FigByteStream` RAM bloat while paused), falling back to `meine-stream://` if loopback fails.
+    /// Routes progressive Drive/Cloud VOD streams for Cinema `AVPlayer` via pull-paced `LocalMediaHeaderProxy` (`127.0.0.1` + `&cb=1`),
+    /// strictly gating `&cb=1` chunk buffering to Cloud/Drive hosts (never generic plugin MP4s!).
     private func prepareCinemaAVURL(from upstream: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> URL {
+        let isCloudOrDrive = DrivePublicResolver.isGoogleDriveDownloadURL(upstream)
+            || CloudMediaTypeSniffer.isCloudHost(upstream)
         let relayed = await LocalMediaHeaderProxy.shared.relayedURL(
             for: upstream,
             filenameHint: filenameHint,
             badgeHint: badgeHint,
-            useChunkBuffer: true
+            useChunkBuffer: isCloudOrDrive
         )
         if relayed.host == "127.0.0.1" {
             return relayed
         }
-        return CloudStreamResourceLoader.resourceLoaderURL(
-            for: upstream,
-            filenameHint: filenameHint,
-            badgeHint: badgeHint
-        )
+        if isCloudOrDrive {
+            return CloudStreamResourceLoader.resourceLoaderURL(
+                for: upstream,
+                filenameHint: filenameHint,
+                badgeHint: badgeHint
+            )
+        }
+        return upstream
     }
 
     private func prepareVLCURL(from url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> (url: URL, errorMessage: String?) {
-        var out = LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
+        if url.scheme?.lowercased() == "meine-hls-inline" {
+            let bridged = await MeineHLSResourceLoader.shared.bridgeInlineURLForVLC(url)
+            return (bridged, nil)
+        }
+        var out = MeineHLSResourceLoader.decodeOriginalURL(from: url)
+            ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
             ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
             ?? url
         if CloudDriveResolver.isDeferredCloudURL(out) {
@@ -5355,7 +5367,7 @@ struct CinemaPlayerView: View {
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: out)
             let useChunkBuf = !isLiveChannel && !HLSAdCleaner.isHLSURL(out)
                 && (DrivePublicResolver.isGoogleDriveDownloadURL(out) || CloudMediaTypeSniffer.isCloudHost(out))
-            if LocalMediaHeaderProxy.needsRelay(for: out, headers: hdrs) || useChunkBuf {
+            if LocalMediaHeaderProxy.needsRelay(for: out, headers: hdrs, includeReferer: true) || useChunkBuf {
                 return (
                     await LocalMediaHeaderProxy.shared.relayedURL(
                         for: out,
@@ -6276,13 +6288,10 @@ struct CinemaPlayerView: View {
                             }
                             guard !Task.isCancelled && bootGeneration == failGen else { break }
                             guard let validMirror = mirrorURL else { continue }
-                            let mirrorIsHLS = HLSAdCleaner.isHLSURL(validMirror) || validMirror.absoluteString.contains("/inline.m3u8")
                             let mirrorNeedsVLC = effectiveEngineMode == .ffmpegVLC
                                 || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(validMirror, badge: activeItem.badge))
                             let loadURL: URL
-                            if !mirrorNeedsVLC && app.cinemaHLSAdBlockEnabled && mirrorIsHLS && !CloudMediaTypeSniffer.isLocalNetworkHost(validMirror) {
-                                loadURL = await LocalHLSProxyServer.shared.proxiedURL(for: validMirror)
-                            } else if mirrorNeedsVLC {
+                            if mirrorNeedsVLC {
                                 let prep = await prepareVLCURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                                 guard !Task.isCancelled && bootGeneration == failGen else { break }
                                 loadURL = prep.url
@@ -6297,11 +6306,15 @@ struct CinemaPlayerView: View {
                                 isLive: false,
                                 badge: activeItem.badge,
                                 isDriveStream: false,
-                                startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil
+                                startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil,
+                                cleanHLSAds: app.cinemaHLSAdBlockEnabled
                             )
                             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                             if !mirrorNeedsVLC && resumeSec > 1 { host.seek(to: resumeSec) }
                             host.play()
+                            if !mirrorNeedsVLC {
+                                app.cinemaSession.configurePiPIfNeeded()
+                            }
                             app.showHUD("Đã chuyển server dự phòng (\(activeMirrorIndex)/\(activeItem.mirrors.count))")
                             switchedMirror = true
                             break
@@ -8287,10 +8300,12 @@ final class CinemaPlaybackHost {
         contentType: String? = nil,
         isDriveStream: Bool = false,
         startTime: Double? = nil,
-        liveReconnectAttempt: Int = 0
+        liveReconnectAttempt: Int = 0,
+        cleanHLSAds: Bool = true
     ) {
         // Compute upstream URL BEFORE `stopAll(preservingURL:)` so freshly primed Drive streams & `moov`/`Cues` prefetches survive!
-        let headerLookupURL = LocalHLSProxyServer.decodeUpstreamURL(from: url)
+        let headerLookupURL = MeineHLSResourceLoader.decodeOriginalURL(from: url)
+            ?? LocalHLSProxyServer.decodeUpstreamURL(from: url)
             ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
             ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
             ?? url
@@ -8315,6 +8330,7 @@ final class CinemaPlaybackHost {
 
         loadedUpstreamURL = headerLookupURL
         loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL)
+            || MeineHLSResourceLoader.isCustomHLSScheme(url)
             || url.absoluteString.contains("/proxy.m3u8")
             || url.absoluteString.contains("/inline.m3u8")
         loadedURLIsRemote = !headerLookupURL.isFileURL
@@ -8332,6 +8348,7 @@ final class CinemaPlaybackHost {
             ocrBox.set(nil)
             let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: headerLookupURL)
             let isCustomLoaderScheme = url.scheme?.lowercased() == CloudStreamResourceLoader.customScheme
+                || MeineHLSResourceLoader.isCustomHLSScheme(url)
             let targetVLCURL = (!isCustomLoaderScheme && headerLookupURL != url) ? url : vlcResolved.url
             let media = VLCMedia(url: targetVLCURL)
             for opt in vlcResolved.options { media?.addOption(opt) }
@@ -8391,14 +8408,27 @@ final class CinemaPlaybackHost {
         if usingVLC { usingVLC = false }
         let isResourceLoaderStream = url.scheme?.lowercased() == CloudStreamResourceLoader.customScheme
         let isPublicDriveFastVideo = CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(headerLookupURL)
+        let customHdrs = CloudHTTPAuthRegistry.shared.headers(for: headerLookupURL)
+        let useInProcessHLSLoader = !isLive
+            && !isDriveStream
+            && !isPublicDriveFastVideo
+            && !url.isFileURL
+            && !CloudMediaTypeSniffer.isLocalNetworkHost(url)
+            && (MeineHLSResourceLoader.isCustomHLSScheme(url) || HLSAdCleaner.isHLSURL(url))
         let asset: AVURLAsset
         if url.isFileURL {
             asset = AVURLAsset(url: url)
         } else if isResourceLoaderStream {
             asset = AVURLAsset(url: url, options: nil)
             asset.resourceLoader.setDelegate(CloudStreamResourceLoader.shared, queue: CloudStreamResourceLoader.shared.loaderQueue)
+        } else if useInProcessHLSLoader,
+                  let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(
+                      for: url,
+                      headers: customHdrs,
+                      cleanAds: cleanHLSAds
+                  ) {
+            asset = hlsAsset
         } else {
-            let customHdrs = CloudHTTPAuthRegistry.shared.headers(for: headerLookupURL)
             let customUA = customHdrs.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
             var baseOpts: [String: Any] = [
                 AVURLAssetHTTPUserAgentKey: customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -8457,7 +8487,7 @@ final class CinemaPlaybackHost {
         }
         activeAsset = asset
 
-        let suppressThumbGenerator = isLive || isDriveStream || isResourceLoaderStream
+        let suppressThumbGenerator = isLive || isDriveStream || isResourceLoaderStream || MeineHLSResourceLoader.isCustomHLSScheme(asset.url)
         if !suppressThumbGenerator {
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true

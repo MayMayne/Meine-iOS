@@ -314,8 +314,8 @@ function _parseStoryList(html) {
 
         items.push({
             id: id,
-            title: "",
-            posterUrl: _makeCoverSvg(title),
+            title: title,
+            posterUrl: "",
             casts: author,
             quality: catName,
             datasend: JSON.stringify({ total: total })
@@ -483,8 +483,8 @@ function parseMovieDetail(html, apiUrl, datasend) {
         return JSON.stringify({
             id: slug,
             title: title,
-            posterUrl: _makeCoverSvg(title),
-            backdropUrl: _makeCoverSvg(title),
+            posterUrl: "",
+            backdropUrl: "",
             description: description,
             category: "",
             casts: "",

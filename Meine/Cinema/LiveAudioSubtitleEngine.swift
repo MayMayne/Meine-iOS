@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import Speech
 import Synchronization
+import UIKit
 
 // MARK: - Live Audio-to-Subtitle Speech-to-Text Engine (Lock-Free Ring Tap + VAD + Mic Fallback + AI Translation + Whisper)
 
@@ -129,9 +130,14 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         return Double(now - last) / 1_000_000.0
     }
 
+    private let isDrainingActive = Atomic<Bool>(false)
+
     func startDraining(ring: SpeechAudioRingBuffer) {
         stopDraining()
+        lock.lock()
         boundRing = ring
+        lock.unlock()
+        isDrainingActive.store(true, ordering: .relaxed)
         vadHangoverRemainingMs = 1_200
         lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
 
@@ -140,20 +146,29 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             self?.drainOnce()
         }
+        lock.lock()
         drainTimer = timer
+        lock.unlock()
         timer.resume()
     }
 
+    /// Non-blocking drain teardown (safe to call synchronously on MainActor during swipe or willResignActive!).
     func stopDraining() {
-        drainQueue.sync {
-            drainTimer?.cancel()
-            drainTimer = nil
-            boundRing = nil
-        }
+        isDrainingActive.store(false, ordering: .relaxed)
+        lock.lock()
+        let oldTimer = drainTimer
+        drainTimer = nil
+        boundRing = nil
+        lock.unlock()
+        oldTimer?.cancel()
     }
 
     private func drainOnce() {
-        guard let ring = boundRing else { return }
+        guard isDrainingActive.load(ordering: .relaxed) else { return }
+        lock.lock()
+        let ring = boundRing
+        lock.unlock()
+        guard let ring else { return }
         let (count, sr) = ring.read(into: &rawScratch, maxCount: 8192)
         guard count > 0, sr >= 8_000 else { return }
 
@@ -292,9 +307,32 @@ final class LiveAudioSubtitleEngine {
     @ObservationIgnored private var timeProvider: (@MainActor () -> Double)?
     @ObservationIgnored private var playingProvider: (@MainActor () -> Bool)?
     @ObservationIgnored private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
+    @ObservationIgnored var allowMicrophoneFallback: Bool = true
+    @ObservationIgnored var sessionOwner: AudioSessionOwner = .cinema
     @ObservationIgnored private weak var boundDSP: CinemaAudioDSPProcessor?
     @ObservationIgnored private var usedMicrophoneAudioSession = false
     @ObservationIgnored private var notificationObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
+
+    init() {
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // Synchronously release .playAndRecord Mic session BEFORE entering background/PiP so Video PiP is never blocked!
+            MainActor.assumeIsolated {
+                guard let self, self.usedMicrophoneAudioSession || self.micEngine != nil else { return }
+                self.stop(dsp: self.boundDSP)
+            }
+        }
+    }
+
+    deinit {
+        if let obs = resignObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     /// Updates playback state gate from CinemaPlayerView's play/pause transitions.
     func setPlaybackActive(_ playing: Bool) {
@@ -625,9 +663,7 @@ final class LiveAudioSubtitleEngine {
 
         if usedMicrophoneAudioSession {
             usedMicrophoneAudioSession = false
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-            try? session.setActive(true)
+            AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: sessionOwner)
         }
     }
 
@@ -643,7 +679,9 @@ final class LiveAudioSubtitleEngine {
             let playing = self.playingProvider?() ?? true
             guard playing else { return }
             if dsp.speechFramesCaptured == startFrames {
-                if Self.isHeadphoneOutputActive() {
+                if !self.allowMicrophoneFallback {
+                    self.statusMessage = "Đang bật Thuyết minh — không dùng Micro để tránh vòng lặp tiếng"
+                } else if Self.isHeadphoneOutputActive() {
                     self.statusMessage = "Luồng HLS không hỗ trợ tách âm nội bộ — hãy rút tai nghe để dùng Micro hoặc nạp phụ đề"
                 } else {
                     self.statusMessage = "Luồng không xuất PCM nội bộ — tự động chuyển sang Micro…"

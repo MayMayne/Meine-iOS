@@ -65,11 +65,60 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
         sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
-        let keepCookie = !isDowngrade && (sameOrigin || Self.isTrustedSameProviderCDNRedirect(from: oldHost, to: newHost))
+        let keepCookie = !isDowngrade && (
+            sameOrigin
+            || RegistrableDomain.isSameSite(oldHost, newHost)
+            || Self.isTrustedSameProviderCDNRedirect(from: oldHost, to: newHost)
+        )
         if !keepCookie {
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
+    }
+
+    /// Public-suffix-aware eTLD+1 helper so multi-part suffixes (`workers.dev`, `com.vn`, `co.uk`, `dpdns.org`, `r2.dev`, etc.)
+    /// are never treated as same-site domains, while real subdomains (`www.site.com` <-> `cdn.site.com`) match safely.
+    enum RegistrableDomain {
+        private static let multiPartPublicSuffixes: Set<String> = [
+            "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn", "info.vn", "biz.vn", "ac.vn", "pro.vn",
+            "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+            "com.au", "net.au", "org.au", "edu.au",
+            "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+            "com.tw", "org.tw", "net.tw", "com.hk", "com.sg", "com.my", "co.kr", "co.th", "co.id",
+            "com.br", "com.mx", "com.tr", "com.ua", "co.nz", "co.in",
+            "workers.dev", "pages.dev", "r2.dev", "dpdns.org", "github.io", "gitlab.io",
+            "vercel.app", "netlify.app", "web.app", "firebaseapp.com", "appspot.com",
+            "herokuapp.com", "blogspot.com", "wordpress.com", "cloudfront.net",
+            "googleapis.com", "googleusercontent.com", "amazonaws.com", "azurewebsites.net",
+            "b-cdn.net", "cdn77.org", "fastly.net", "akamaized.net"
+        ]
+
+        static func etldPlusOne(for rawHost: String) -> String {
+            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !host.isEmpty else { return "" }
+            // IPv4 / IPv6 literal
+            if host.contains(":") || host.allSatisfy({ $0.isNumber || $0 == "." }) {
+                return host
+            }
+            let parts = host.split(separator: ".").map(String.init)
+            guard parts.count >= 2 else { return host }
+            let last2 = parts.suffix(2).joined(separator: ".")
+            if multiPartPublicSuffixes.contains(last2) {
+                guard parts.count >= 3 else { return host }
+                return parts.suffix(3).joined(separator: ".")
+            }
+            return last2
+        }
+
+        static func isSameSite(_ hostA: String, _ hostB: String) -> Bool {
+            let a = etldPlusOne(for: hostA)
+            let b = etldPlusOne(for: hostB)
+            guard !a.isEmpty, !b.isEmpty else { return false }
+            // Never treat bare public suffix as a shared site
+            if multiPartPublicSuffixes.contains(a) || multiPartPublicSuffixes.contains(b) { return false }
+            return a == b
+        }
     }
 
     /// Detects pre-authenticated cloud download URLs (OneDrive `download.aspx?tempauth=`, S3/GCS/Azure SAS, Live CDN)
@@ -1492,6 +1541,16 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         upstreams.filter { $0.enabled && (includeNSFW || !$0.isNSFW) }
     }
 
+    /// Returns enabled upstreams that actually expose browsable/searchable catalogs (excluding lyrics-only & stream-resolver-only music plugins).
+    func browsableUpstreams(includeNSFW: Bool) -> [UpstreamDescriptor] {
+        activeUpstreams(includeNSFW: includeNSFW).filter { up in
+            if up.kind == .meineMusic {
+                return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
+            }
+            return true
+        }
+    }
+
     var hasNSFWUpstreams: Bool {
         upstreams.contains(where: \.isNSFW)
     }
@@ -2779,30 +2838,78 @@ enum MediaFolderGrouper {
         return (nil, stripTwoDigitTrackPrefix(decoded))
     }
 
+    private static let namedHTMLEntityRegex = try? NSRegularExpression(pattern: #"&([A-Za-z][A-Za-z0-9]{1,12});"#)
+
+    private static let htmlNamedEntities: [String: String] = [
+        "amp": "&", "quot": "\"", "apos": "'", "lt": "<", "gt": ">", "nbsp": " ",
+        "ndash": "\u{2013}", "mdash": "\u{2014}", "hellip": "\u{2026}",
+        "lsquo": "\u{2018}", "rsquo": "\u{2019}", "sbquo": "\u{201A}",
+        "ldquo": "\u{201C}", "rdquo": "\u{201D}", "bdquo": "\u{201E}",
+        "laquo": "\u{00AB}", "raquo": "\u{00BB}", "bull": "\u{2022}", "middot": "\u{00B7}",
+        "copy": "\u{00A9}", "reg": "\u{00AE}", "trade": "\u{2122}", "times": "\u{00D7}", "divide": "\u{00F7}",
+        "deg": "\u{00B0}", "plusmn": "\u{00B1}", "euro": "\u{20AC}", "pound": "\u{00A3}", "yen": "\u{00A5}", "cent": "\u{00A2}",
+        "shy": "", "zwj": "\u{200D}", "zwnj": "\u{200C}", "ensp": " ", "emsp": " ", "thinsp": " ",
+        // Latin-1 / Vietnamese accented letters
+        "Agrave": "\u{00C0}", "Aacute": "\u{00C1}", "Acirc": "\u{00C2}", "Atilde": "\u{00C3}", "Auml": "\u{00C4}", "Aring": "\u{00C5}", "AElig": "\u{00C6}",
+        "Ccedil": "\u{00C7}", "Egrave": "\u{00C8}", "Eacute": "\u{00C9}", "Ecirc": "\u{00CA}", "Euml": "\u{00CB}",
+        "Igrave": "\u{00CC}", "Iacute": "\u{00CD}", "Icirc": "\u{00CE}", "Iuml": "\u{00CF}",
+        "ETH": "\u{00D0}", "Ntilde": "\u{00D1}",
+        "Ograve": "\u{00D2}", "Oacute": "\u{00D3}", "Ocirc": "\u{00D4}", "Otilde": "\u{00D5}", "Ouml": "\u{00D6}", "Oslash": "\u{00D8}",
+        "Ugrave": "\u{00D9}", "Uacute": "\u{00DA}", "Ucirc": "\u{00DB}", "Uuml": "\u{00DC}", "Yacute": "\u{00DD}", "THORN": "\u{00DE}", "szlig": "\u{00DF}",
+        "agrave": "\u{00E0}", "aacute": "\u{00E1}", "acirc": "\u{00E2}", "atilde": "\u{00E3}", "auml": "\u{00E4}", "aring": "\u{00E5}", "aelig": "\u{00E6}",
+        "ccedil": "\u{00E7}", "egrave": "\u{00E8}", "eacute": "\u{00E9}", "ecirc": "\u{00EA}", "euml": "\u{00EB}",
+        "igrave": "\u{00EC}", "iacute": "\u{00ED}", "icirc": "\u{00EE}", "iuml": "\u{00EF}",
+        "eth": "\u{00F0}", "ntilde": "\u{00F1}",
+        "ograve": "\u{00F2}", "oacute": "\u{00F3}", "ocirc": "\u{00F4}", "otilde": "\u{00F5}", "ouml": "\u{00F6}", "oslash": "\u{00F8}",
+        "ugrave": "\u{00F9}", "uacute": "\u{00FA}", "ucirc": "\u{00FB}", "uuml": "\u{00FC}", "yacute": "\u{00FD}", "thorn": "\u{00FE}", "yuml": "\u{00FF}",
+        "OElig": "\u{0152}", "oelig": "\u{0153}", "Scaron": "\u{0160}", "scaron": "\u{0161}", "Yuml": "\u{0178}",
+        "Dstrok": "\u{0110}", "dstrok": "\u{0111}", "Abreve": "\u{0102}", "abreve": "\u{0103}"
+    ]
+
+    private static let windows1252Map: [UInt32: UInt32] = [
+        128: 0x20AC, 130: 0x201A, 131: 0x0192, 132: 0x201E, 133: 0x2026, 134: 0x2020, 135: 0x2021,
+        136: 0x02C6, 137: 0x2030, 138: 0x0160, 139: 0x2039, 140: 0x0152, 142: 0x017D,
+        145: 0x2018, 146: 0x2019, 147: 0x201C, 148: 0x201D, 149: 0x2022, 150: 0x2013, 151: 0x2014,
+        152: 0x02DC, 153: 0x2122, 154: 0x0161, 155: 0x203A, 156: 0x0153, 158: 0x017E, 159: 0x0178
+    ]
+
     static func decodeHTMLEntities(_ text: String) -> String {
         guard text.contains("&") else { return text }
         var out = text
         for _ in 0..<3 {
             let before = out
-            out = out
-                .replacingOccurrences(of: "&amp;", with: "&")
-                .replacingOccurrences(of: "&quot;", with: "\"")
-                .replacingOccurrences(of: "&#39;", with: "'")
-                .replacingOccurrences(of: "&apos;", with: "'")
-                .replacingOccurrences(of: "&lt;", with: "<")
-                .replacingOccurrences(of: "&gt;", with: ">")
-                .replacingOccurrences(of: "&nbsp;", with: " ")
             if out.contains("&#"), let regex = htmlEntityRegex {
-                let matches = regex.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length)).reversed()
-                for match in matches where match.numberOfRanges >= 2 {
-                    let ns = out as NSString
-                    let codeStr = ns.substring(with: match.range(at: 1))
-                    let scalarVal: UInt32? = codeStr.lowercased().hasPrefix("x")
-                        ? UInt32(codeStr.dropFirst(), radix: 16)
-                        : UInt32(codeStr, radix: 10)
-                    if let val = scalarVal, let scalar = UnicodeScalar(val) {
-                        out = ns.replacingCharacters(in: match.range, with: String(Character(scalar)))
+                let ns = out as NSString
+                let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+                if !matches.isEmpty {
+                    let mutable = NSMutableString(string: out)
+                    for match in matches.reversed() where match.numberOfRanges >= 2 {
+                        let codeStr = ns.substring(with: match.range(at: 1))
+                        let rawVal: UInt32? = codeStr.lowercased().hasPrefix("x")
+                            ? UInt32(codeStr.dropFirst(), radix: 16)
+                            : UInt32(codeStr, radix: 10)
+                        if let rawVal {
+                            let mapped = windows1252Map[rawVal] ?? rawVal
+                            if let scalar = UnicodeScalar(mapped) {
+                                mutable.replaceCharacters(in: match.range, with: String(Character(scalar)))
+                            }
+                        }
                     }
+                    out = mutable as String
+                }
+            }
+            if out.contains("&"), let namedRx = namedHTMLEntityRegex {
+                let ns = out as NSString
+                let matches = namedRx.matches(in: out, range: NSRange(location: 0, length: ns.length))
+                if !matches.isEmpty {
+                    let mutable = NSMutableString(string: out)
+                    for match in matches.reversed() where match.numberOfRanges >= 2 {
+                        let name = ns.substring(with: match.range(at: 1))
+                        if let replacement = htmlNamedEntities[name] ?? htmlNamedEntities[name.lowercased()] {
+                            mutable.replaceCharacters(in: match.range, with: replacement)
+                        }
+                    }
+                    out = mutable as String
                 }
             }
             if out == before { break }
@@ -17502,22 +17609,68 @@ enum LiveMangaSourceEngine {
         return updated
     }
 
+    /// Blocks sentinel error/abort videos (e.g. `blankvd.mp4` 30-second error slate, `google.com` abort redirect, `example.com/qa.mp4`)
+    /// so broken mirrors fail over automatically instead of playing an error video.
+    static func isBlockedSentinelStreamURL(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        if lower.contains("blankvd.mp4") || lower.contains("example.com/qa.mp4") {
+            return true
+        }
+        if let u = URL(string: raw), let host = u.host?.lowercased() {
+            if host == "google.com" || host == "www.google.com" || host == "example.com" {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Resolves an Anikku/Aniyomi HTML anime episode page (`wpmanga://anime-ep|<url>`) into a playable `.m3u8`/`.mp4` stream URL
     /// by inspecting `<video><source>`, inline JS stream strings, query-param player embeds, and one-hop player `<iframe>` embeds.
-    static func resolveAnimeEpisodeStream(detailSchemeURL: String) async -> (streamURL: String, headers: [String: String])? {
+    static func resolveAnimeEpisodeStream(
+        detailSchemeURL: String,
+        initialHeaders: [String: String] = [:]
+    ) async -> (streamURL: String, headers: [String: String])? {
         let pageURLStr = detailSchemeURL.hasPrefix("wpmanga://anime-ep|")
             ? String(detailSchemeURL.dropFirst("wpmanga://anime-ep|".count))
             : detailSchemeURL
         guard let pageURL = URL(string: pageURLStr) else { return nil }
         let originReferer = (pageURL.scheme != nil && pageURL.host != nil) ? "\(pageURL.scheme!)://\(pageURL.host!)/" : pageURLStr
 
+        func mergeHeadersCaseInsensitively(_ base: [String: String], override: [String: String]) -> [String: String] {
+            var out: [String: String] = [:]
+            var keyMap: [String: String] = [:]
+            for (k, v) in base where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let low = k.lowercased()
+                if let existing = keyMap[low] { out.removeValue(forKey: existing) }
+                keyMap[low] = k
+                out[k] = v
+            }
+            for (k, v) in override where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let low = k.lowercased()
+                if let existing = keyMap[low] { out.removeValue(forKey: existing) }
+                keyMap[low] = k
+                out[k] = v
+            }
+            return out
+        }
+
+        func headerValue(_ name: String, in dict: [String: String]) -> String? {
+            let low = name.lowercased()
+            return dict.first(where: { $0.key.lowercased() == low })?.value
+        }
+
         func normalizeMatchedStream(_ raw: String, base: URL) -> String? {
             let decoded = MediaFolderGrouper.decodeHTMLEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !decoded.isEmpty else { return nil }
+            let resolved: String
             if decoded.hasPrefix("//") {
-                return "\(base.scheme ?? "https"):\(decoded)"
+                resolved = "\(base.scheme ?? "https"):\(decoded)"
+            } else {
+                resolved = URL(string: decoded, relativeTo: base)?.absoluteURL.absoluteString ?? decoded
             }
-            return URL(string: decoded, relativeTo: base)?.absoluteURL.absoluteString ?? decoded
+            guard !isBlockedSentinelStreamURL(resolved) else { return nil }
+            return resolved
         }
 
         func extractQueryEmbeddedStream(from url: URL) -> String? {
@@ -17529,7 +17682,9 @@ enum LiveMangaSourceEngine {
                    !val.isEmpty {
                     let lower = val.lowercased()
                     if lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mkv") {
-                        return normalizeMatchedStream(val, base: url)
+                        if let normalized = normalizeMatchedStream(val, base: url) {
+                            return normalized
+                        }
                     }
                 }
             }
@@ -17552,27 +17707,46 @@ enum LiveMangaSourceEngine {
                 pattern: #"(?:https?:)?//[^"'\s<>]+\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?"#,
                 options: [.caseInsensitive]
             )
-            if let streamRx,
-               let m = streamRx.firstMatch(in: unescaped, range: NSRange(location: 0, length: (unescaped as NSString).length)) {
-                let matched = (unescaped as NSString).substring(with: m.range)
-                return normalizeMatchedStream(matched, base: base)
+            if let streamRx {
+                let ns = unescaped as NSString
+                for m in streamRx.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+                    let matched = ns.substring(with: m.range)
+                    if let resolved = normalizeMatchedStream(matched, base: base) {
+                        return resolved
+                    }
+                }
             }
             return nil
         }
 
-        func fetchHTML(_ target: URL, referer: String) async -> String? {
+        func fetchHTML(_ target: URL, fallbackReferer: String, extraHeaders: [String: String]) async -> String? {
             var req = URLRequest(url: target)
             req.timeoutInterval = 10
-            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-            req.setValue(referer, forHTTPHeaderField: "Referer")
+            // Apply caller & registered auth headers FIRST so plugin Referer/User-Agent are never overwritten!
+            for (k, v) in extraHeaders {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            }
+            if req.value(forHTTPHeaderField: "Referer") == nil {
+                req.setValue(fallbackReferer, forHTTPHeaderField: "Referer")
+            }
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else { return nil }
             return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
         }
 
-        func registerAndReturn(_ stream: String, referer: String) -> (streamURL: String, headers: [String: String]) {
-            let headers = ["Referer": referer, "User-Agent": browserUA]
+        func registerAndReturn(_ stream: String, referer: String, forceIframeReferer: Bool = false) -> (streamURL: String, headers: [String: String]) {
+            let defaults: [String: String] = [
+                "Referer": referer,
+                "User-Agent": browserUA
+            ]
+            var headers = mergeHeadersCaseInsensitively(defaults, override: initialHeaders)
+            if forceIframeReferer {
+                headers = mergeHeadersCaseInsensitively(headers, override: ["Referer": referer])
+            }
             if let sURL = URL(string: stream), let host = sURL.host?.lowercased() {
                 CloudHTTPAuthRegistry.shared.register(
                     host: host,
@@ -17583,9 +17757,10 @@ enum LiveMangaSourceEngine {
             return (stream, headers)
         }
 
-        guard let html = await fetchHTML(pageURL, referer: originReferer) else { return nil }
+        let initialReferer = headerValue("Referer", in: initialHeaders) ?? originReferer
+        guard let html = await fetchHTML(pageURL, fallbackReferer: initialReferer, extraHeaders: initialHeaders) else { return nil }
         if let direct = extractDirectStream(from: html, base: pageURL) {
-            return registerAndReturn(direct, referer: originReferer)
+            return registerAndReturn(direct, referer: initialReferer)
         }
 
         // One-hop iframe embed extraction
@@ -17601,11 +17776,12 @@ enum LiveMangaSourceEngine {
             }
             let frameRef = (frameURL.scheme != nil && frameURL.host != nil) ? "\(frameURL.scheme!)://\(frameURL.host!)/" : originReferer
             if let queryStream = extractQueryEmbeddedStream(from: frameURL) {
-                return registerAndReturn(queryStream, referer: frameRef)
+                return registerAndReturn(queryStream, referer: frameRef, forceIframeReferer: true)
             }
-            if let frameHTML = await fetchHTML(frameURL, referer: pageURL.absoluteString),
+            let frameHeaders = mergeHeadersCaseInsensitively(initialHeaders, override: ["Referer": pageURL.absoluteString])
+            if let frameHTML = await fetchHTML(frameURL, fallbackReferer: pageURL.absoluteString, extraHeaders: frameHeaders),
                let stream = extractDirectStream(from: frameHTML, base: frameURL) {
-                return registerAndReturn(stream, referer: frameRef)
+                return registerAndReturn(stream, referer: frameRef, forceIframeReferer: true)
             }
         }
         return nil

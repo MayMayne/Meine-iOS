@@ -12,6 +12,7 @@ import Vision
 enum HardsubCropZone: String, Codable, CaseIterable, Identifiable, Sendable {
     case bottom24 = "bottom24"
     case bottom34 = "bottom34"
+    case shortsMidBottom = "shortsMidBottom"
     case top22 = "top22"
 
     var id: String { rawValue }
@@ -20,6 +21,7 @@ enum HardsubCropZone: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .bottom24: return "Dưới (24%)"
         case .bottom34: return "Dưới rộng (34%)"
+        case .shortsMidBottom: return "Shorts (giữa-dưới)"
         case .top22: return "Trên (22%)"
         }
     }
@@ -31,6 +33,8 @@ enum HardsubCropZone: String, Codable, CaseIterable, Identifiable, Sendable {
             return CGRect(x: 0.04, y: 0.74, width: 0.92, height: 0.24)
         case .bottom34:
             return CGRect(x: 0.04, y: 0.64, width: 0.92, height: 0.34)
+        case .shortsMidBottom:
+            return CGRect(x: 0.04, y: 0.56, width: 0.92, height: 0.30)
         case .top22:
             return CGRect(x: 0.04, y: 0.02, width: 0.92, height: 0.22)
         }
@@ -217,10 +221,26 @@ enum HardsubOCRHelper {
         return joined.isEmpty ? nil : joined
     }
 
-    static func cgImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
-        let ci = CIImage(cvPixelBuffer: pixelBuffer)
-        let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
-        return sharedCIContext.createCGImage(ci, from: rect)
+    static func cgImage(from pixelBuffer: CVPixelBuffer, preferredTransform: CGAffineTransform = .identity) -> CGImage? {
+        var ci = CIImage(cvPixelBuffer: pixelBuffer)
+        if !preferredTransform.isIdentity {
+            let angle = atan2(preferredTransform.b, preferredTransform.a)
+            let deg = ((angle * 180.0 / .pi).rounded() + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let orientation: CGImagePropertyOrientation
+            if abs(deg - 90) < 20 {
+                orientation = .right
+            } else if abs(deg - 180) < 20 {
+                orientation = .down
+            } else if abs(deg - 270) < 20 {
+                orientation = .left
+            } else {
+                orientation = .up
+            }
+            if orientation != .up {
+                ci = ci.oriented(orientation)
+            }
+        }
+        return sharedCIContext.createCGImage(ci, from: ci.extent)
     }
 
     /// Fast 16x4 grayscale luma fingerprint of the hardsub ROI to skip Vision OCR on unchanged video frames.
@@ -330,12 +350,66 @@ final class CinemaHardsubOCREngine {
     @ObservationIgnored private var batchTask: Task<Void, Never>?
     @ObservationIgnored private var videoOutput: AVPlayerItemVideoOutput?
     @ObservationIgnored private weak var attachedItem: AVPlayerItem?
+    @ObservationIgnored private var attachedTransform: CGAffineTransform = .identity
     @ObservationIgnored private var lastFingerprint: [UInt8] = []
     @ObservationIgnored private var translationCache: [String: String] = [:]
+    @ObservationIgnored private var translationOrder: [String] = []
     @ObservationIgnored private var translateTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
+
+    init() {
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // Synchronously halt Metal CIContext OCR BEFORE iOS enters background/PiP (prevents background GPU SIGKILL!)
+            MainActor.assumeIsolated {
+                guard let self, self.isLiveRunning else { return }
+                self.stopLive()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = resignObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func cacheTranslation(_ translated: String, for original: String) {
+        if translationCache[original] == nil {
+            translationOrder.append(original)
+            if translationOrder.count > 256 {
+                let evict = translationOrder.removeFirst()
+                translationCache.removeValue(forKey: evict)
+            }
+        }
+        translationCache[original] = translated
+    }
 
     func startLive(
         player: AVPlayer,
+        usingVLC: @escaping @MainActor () -> Bool,
+        vlcDrawable: @escaping @MainActor () -> UIView?,
+        currentTime: @escaping @MainActor () -> Double,
+        isPlaying: @escaping @MainActor () -> Bool,
+        aiConfigProvider: @escaping @MainActor () async -> AIGatewayConfig,
+        onCueDiscovered: @escaping @MainActor (SubtitleCue, String?) -> Void
+    ) {
+        startLive(
+            playerProvider: { player },
+            usingVLC: usingVLC,
+            vlcDrawable: vlcDrawable,
+            currentTime: currentTime,
+            isPlaying: isPlaying,
+            aiConfigProvider: aiConfigProvider,
+            onCueDiscovered: onCueDiscovered
+        )
+    }
+
+    func startLive(
+        playerProvider: @escaping @MainActor () -> AVPlayer,
         usingVLC: @escaping @MainActor () -> Bool,
         vlcDrawable: @escaping @MainActor () -> UIView?,
         currentTime: @escaping @MainActor () -> Double,
@@ -351,7 +425,7 @@ final class CinemaHardsubOCREngine {
         statusMessage = "Đang quét phụ đề cứng (Hardsub OCR)…"
 
         if !usingVLC() {
-            attachVideoOutputIfNeeded(to: player.currentItem)
+            attachVideoOutputIfNeeded(to: playerProvider().currentItem)
         }
 
         liveTask = Task { [weak self] in
@@ -363,6 +437,7 @@ final class CinemaHardsubOCREngine {
             while !Task.isCancelled && self.isLiveRunning {
                 try? await Task.sleep(nanoseconds: 550_000_000)
                 guard !Task.isCancelled && self.isLiveRunning else { break }
+                guard UIApplication.shared.applicationState == .active else { continue }
                 guard isPlaying() else { continue }
 
                 let t = currentTime()
@@ -379,12 +454,17 @@ final class CinemaHardsubOCREngine {
                         frameCG = img.cgImage
                     }
                 } else {
-                    self.attachVideoOutputIfNeeded(to: player.currentItem)
+                    let curItem = playerProvider().currentItem
+                    self.attachVideoOutputIfNeeded(to: curItem)
+                    if let curItem, let track = try? await curItem.asset.loadTracks(withMediaType: .video).first,
+                       let tr = try? await track.load(.preferredTransform) {
+                        self.attachedTransform = tr
+                    }
                     if let output = self.videoOutput {
                         let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
                         if output.hasNewPixelBuffer(forItemTime: hostTime),
                            let pb = output.copyPixelBuffer(forItemTime: hostTime, itemTimeForDisplay: nil) {
-                            frameCG = HardsubOCRHelper.cgImage(from: pb)
+                            frameCG = HardsubOCRHelper.cgImage(from: pb, preferredTransform: self.attachedTransform)
                         }
                     }
                 }
@@ -499,7 +579,7 @@ final class CinemaHardsubOCREngine {
                     translated = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 }
                 guard !Task.isCancelled, !translated.isEmpty else { return }
-                self.translationCache[line] = translated
+                self.cacheTranslation(translated, for: line)
                 if self.liveOriginalText == line {
                     self.liveTranslatedText = translated
                     self.liveCaptionKey = "hs-tr-\(cue.id)"
@@ -517,6 +597,7 @@ final class CinemaHardsubOCREngine {
         liveTask = nil
         translateTask?.cancel()
         translateTask = nil
+        attachedTransform = .identity
         detachVideoOutput()
         liveOriginalText = ""
         liveTranslatedText = ""

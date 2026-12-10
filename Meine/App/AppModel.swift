@@ -4,6 +4,8 @@ import Foundation
 import MediaPlayer
 import Observation
 import SwiftUI
+import UIKit
+import WidgetKit
 
 struct SleepTimerState: Equatable {
     var deadline: Date?
@@ -224,7 +226,7 @@ final class AppModel {
     var mergedTemplate: MergedHomeTemplate = .shelf
     var mergedSourceIDs: Set<String> = []
     var activeUpstreamIDsBySource: [String: [String]] = [:]
-    var savedMihonRepos: [SavedMihonRepo] = [SavedMihonRepo.officialKeiyoushi]
+    var savedMihonRepos: [SavedMihonRepo] = []
     var pendingMihonRepoURL: String? = nil
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
     @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
@@ -288,11 +290,11 @@ final class AppModel {
     }
 
     /// Dedicated isolated bundle ID for Hentai-Park 18+ sources so they NEVER merge into Keiyoushi or safe SFW sources.
-    static let defaultHentaiParkBundleID = SourceID(rawValue: "hentaipark.meine.bundle")
-    static let defaultVaxNovelBundleID = SourceID(rawValue: "vax.meine.novel")
-    static let defaultVaxMovieBundleID = SourceID(rawValue: "vax.meine.movie")
-    static let defaultVaxAnimeBundleID = SourceID(rawValue: "vax.meine.anime")
-    static let defaultVaxShortBundleID = SourceID(rawValue: "vax.meine.short")
+    nonisolated static let defaultHentaiParkBundleID = SourceID(rawValue: "hentaipark.meine.bundle")
+    nonisolated static let defaultVaxNovelBundleID = SourceID(rawValue: "vax.meine.novel")
+    nonisolated static let defaultVaxMovieBundleID = SourceID(rawValue: "vax.meine.movie")
+    nonisolated static let defaultVaxAnimeBundleID = SourceID(rawValue: "vax.meine.anime")
+    nonisolated static let defaultVaxShortBundleID = SourceID(rawValue: "vax.meine.short")
     nonisolated static let defaultMeineMusicBundleID = SourceID(rawValue: "meine.music.bundle")
 
     private static let preferredMusicQualityDefaultsKey = "meine.audio.preferredQuality.v1"
@@ -404,7 +406,7 @@ final class AppModel {
     }
 
     func effectiveUpstreamIDs(for source: SourceManifest) -> Set<String> {
-        let activeUps = source.activeUpstreams(includeNSFW: effectiveShowNSFW(for: source.id))
+        let activeUps = source.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: source.id))
         guard activeUps.count > 1 else { return [] }
         let validSet = Set(activeUps.map(\.id))
         let saved = (activeUpstreamIDsBySource[source.id.rawValue] ?? []).filter { validSet.contains($0) }
@@ -416,7 +418,7 @@ final class AppModel {
 
     func setSelectedUpstreamIDs(_ ids: Set<String>, for sourceID: SourceID, autoHydrate: Bool = true) {
         guard let src = source(byID: sourceID) else { return }
-        let activeUps = src.activeUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
+        let activeUps = src.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
         guard activeUps.count > 1 else { return }
         let validSet = Set(activeUps.map(\.id))
         var clamped = ids.intersection(validSet)
@@ -560,10 +562,13 @@ final class AppModel {
     var audioCustomBackdropGlobal: Bool = false
     var audioLyricDisplayStyle: LyricDisplayStyle = .standard
     var audioLyricFontScale: Double = 1.0
+    var audioLyricAlignment: LyricTextAlignment = .leading
     var audioLyricEffectColorMode: LyricEffectColorMode = .artworkAuto
     var audioLyricEffectColorHex: String = "#7DD3FC"
     var audioEffectPalette: AudioEffectPalette = .albumAuto
     var audioLyricOffset: Double = 0
+    var audioLyricDeviceOffsets: [String: Double] = [:]
+    var disabledLyricsTrackIDs: Set<String> = []
     var audioLyricChibi: LyricChibiMascot = .none
     var audioCustomChibiID: String? = nil
     var audioAutomixEnabled: Bool = false
@@ -576,6 +581,46 @@ final class AppModel {
     var pendingPlaylistEntries: [AudioQueueEntry]? = nil
     var forceResumeOnPlayerOpen: Bool = false
     var activeAutomixNextIndex: Int? = nil
+
+    @ObservationIgnored private var lastWidgetReloadAt: Date = .distantPast
+    @ObservationIgnored private var widgetReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var lastWidgetArtworkSignature: String = ""
+    @ObservationIgnored private var widgetArtworkRevision: Int = 0
+    @ObservationIgnored private var lastWidgetTrackID: String = ""
+    @ObservationIgnored private var lastWidgetWasPlaying: Bool = false
+
+    func deviceLyricOffset(forDeviceKey key: String) -> Double {
+        audioLyricDeviceOffsets[key] ?? 0
+    }
+
+    func effectiveLyricOffset(forDeviceKey key: String) -> Double {
+        let global = min(max(audioLyricOffset, -5.0), 5.0)
+        let dev = min(max(audioLyricDeviceOffsets[key] ?? 0, -5.0), 5.0)
+        return min(max(global + dev, -8.0), 8.0)
+    }
+
+    func setDeviceLyricOffset(_ value: Double, forDeviceKey key: String) {
+        let clamped = (min(max(value, -5.0), 5.0) * 10).rounded() / 10
+        if abs(clamped) < 0.01 {
+            audioLyricDeviceOffsets.removeValue(forKey: key)
+        } else {
+            audioLyricDeviceOffsets[key] = clamped
+        }
+        persistSoon()
+    }
+
+    func isLyricsDisabled(forTrackID trackID: String) -> Bool {
+        disabledLyricsTrackIDs.contains(trackID)
+    }
+
+    func setLyricsDisabled(_ disabled: Bool, forTrackID trackID: String) {
+        if disabled {
+            disabledLyricsTrackIDs.insert(trackID)
+        } else {
+            disabledLyricsTrackIDs.remove(trackID)
+        }
+        persistSoon()
+    }
 
     // Persistence dirty flags, auto-dismiss tasks & debounced background save handle (non-observed)
     @ObservationIgnored private var passwordsDirty = false
@@ -1359,6 +1404,159 @@ final class AppModel {
             showAITranslation: activeLyrics.showAITranslation,
             timeOffset: activeLyrics.timeOffset
         )
+        syncHomeScreenWidgets()
+    }
+
+    /// Publishes the latest Now Playing metadata, downsampled `<= 240px` artwork, and bounded `<= 35` upcoming
+    /// time-synced lyric cues into the shared App Group container so iOS Home Screen & Lock Screen widgets stay live.
+    func syncHomeScreenWidgets(forceImmediate: Bool = false) {
+        let track = activeAudioItem
+        let trackID = track?.id ?? ""
+        let title = track?.title ?? (activeLyrics.title.isEmpty ? "Chưa phát bài hát nào" : activeLyrics.title)
+        let artist = track?.artist ?? track?.subtitle ?? (activeLyrics.artist.isEmpty ? "Mở Meine để bắt đầu nghe nhạc" : activeLyrics.artist)
+        let sourceName: String = {
+            if let sid = activeAudioSourceID, let src = source(byID: sid) {
+                return src.name
+            }
+            return "Meine Music"
+        }()
+        let isPlaying = audioEngine.playing
+        let elapsed = max(0, audioEngine.effectiveAudioSeconds)
+        let duration = max(0, audioEngine.duration)
+        let palette = activeLyrics.artworkPalette
+        let accentHex = (palette.first ?? theme.filledAccentColor).toHexString()
+        let secondaryHex = (palette.dropFirst().first ?? palette.first ?? Color(hex: "#EC4899")).toHexString()
+
+        let lyricsDisabled = !trackID.isEmpty && isLyricsDisabled(forTrackID: trackID)
+        let offset = activeLyrics.timeOffset
+        var widgetCues: [MeineWidgetLyricCue] = []
+        var curLine = ""
+        var curTrans = ""
+        var nextLine = ""
+
+        if !lyricsDisabled && !activeLyrics.lines.isEmpty {
+            let lines = activeLyrics.lines
+            let isSynced = activeLyrics.syncMode != .unsynced
+            if isSynced {
+                let effectiveT = elapsed + offset
+                var activeIdx = 0
+                for (idx, line) in lines.enumerated() {
+                    if line.time <= effectiveT + 0.15 {
+                        activeIdx = idx
+                    } else {
+                        break
+                    }
+                }
+                let startSlice = max(0, activeIdx)
+                var lastAddedTime: Double = -.greatestFiniteMagnitude
+                for idx in startSlice..<lines.count {
+                    guard widgetCues.count < 35 else { break }
+                    let line = lines[idx]
+                    let cleanText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanText.isEmpty else { continue }
+                    let adjustedTime = max(0, line.time - offset)
+                    if widgetCues.isEmpty || (adjustedTime - lastAddedTime) >= 1.5 {
+                        let trans: String? = activeLyrics.showAITranslation
+                            ? (activeLyrics.aiTranslations[line.id] ?? line.translation)
+                            : nil
+                        widgetCues.append(MeineWidgetLyricCue(time: adjustedTime, text: cleanText, translation: trans))
+                        lastAddedTime = adjustedTime
+                    }
+                }
+                if lines.indices.contains(activeIdx) {
+                    curLine = lines[activeIdx].text
+                    if activeLyrics.showAITranslation {
+                        curTrans = activeLyrics.aiTranslations[lines[activeIdx].id] ?? lines[activeIdx].translation ?? ""
+                    }
+                    if activeIdx + 1 < lines.count {
+                        nextLine = lines[activeIdx + 1].text
+                    }
+                }
+            } else {
+                curLine = lines.first?.text ?? ""
+                nextLine = lines.dropFirst().first?.text ?? ""
+            }
+        }
+
+        let artwork = activeAudioArtwork
+        let artSig = artwork.map { "\(trackID):\(ObjectIdentifier($0).hashValue)" } ?? "\(trackID):none"
+        let artworkChanged = artSig != lastWidgetArtworkSignature
+        if artworkChanged {
+            lastWidgetArtworkSignature = artSig
+            widgetArtworkRevision &+= 1
+        }
+        let rev = widgetArtworkRevision
+        let importantTransition = forceImmediate || (trackID != lastWidgetTrackID) || (isPlaying != lastWidgetWasPlaying) || artworkChanged
+        lastWidgetTrackID = trackID
+        lastWidgetWasPlaying = isPlaying
+
+        let snapshot = MeineWidgetPlaybackSnapshot(
+            trackID: trackID,
+            title: title,
+            artist: artist,
+            album: track?.subtitle ?? "",
+            sourceName: sourceName,
+            isPlaying: isPlaying,
+            elapsedSeconds: elapsed,
+            durationSeconds: duration,
+            snapshotDate: Date(),
+            accentHex: accentHex,
+            secondaryHex: secondaryHex,
+            hasArtworkFile: artwork != nil,
+            artworkRevision: rev,
+            lyricCues: widgetCues,
+            currentLyricLine: curLine,
+            nextLyricLine: nextLine,
+            currentLyricTranslation: curTrans,
+            activeCardStyleRaw: activePiPMusicWidget().style.rawValue
+        )
+
+        let capturedArtwork = artworkChanged ? artwork : nil
+        let shouldRemoveArtwork = artworkChanged && artwork == nil
+
+        Task.detached(priority: .utility) {
+            var jpegData: Data? = nil
+            if let img = capturedArtwork {
+                jpegData = Self.downsampleWidgetArtworkJPEG(img, maxPixelDimension: 240)
+            }
+            MeineWidgetAppGroup.saveSnapshot(snapshot, artworkJPEG: jpegData, removeArtwork: shouldRemoveArtwork)
+        }
+
+        // Debounce WidgetCenter reloads >= 0.8s so seek/lyric ticks never exhaust WidgetKit's daily budget!
+        let now = Date()
+        if importantTransition && now.timeIntervalSince(lastWidgetReloadAt) >= 0.8 {
+            lastWidgetReloadAt = now
+            widgetReloadTask?.cancel()
+            WidgetCenter.shared.reloadAllTimelines()
+        } else if widgetReloadTask == nil || importantTransition {
+            widgetReloadTask?.cancel()
+            widgetReloadTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(850))
+                guard !Task.isCancelled, let self else { return }
+                self.lastWidgetReloadAt = Date()
+                self.widgetReloadTask = nil
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+        }
+    }
+
+    private nonisolated static func downsampleWidgetArtworkJPEG(_ image: UIImage, maxPixelDimension: CGFloat) -> Data? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let maxSide = max(size.width, size.height)
+        let scale = maxSide > maxPixelDimension ? (maxPixelDimension / maxSide) : 1.0
+        let targetSize = CGSize(
+            width: max(1, (size.width * scale).rounded()),
+            height: max(1, (size.height * scale).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return resized.jpegData(compressionQuality: 0.72)
     }
 
     func toggleMusicPiP(widget: MusicWidgetConfig? = nil) {
@@ -1390,6 +1588,7 @@ final class AppModel {
         cinemaSession.stopPiPIfActive()
         ShortsPlayerPool.shared.stopPiPIfActive()
         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+        MediaRemoteCoordinator.shared.activate(.music)
         activeMusicPiPWidgetID = widget.id
         syncMusicPiPSnapshot()
         let started = musicPiP.startOrTogglePiP(forceStart: true)
@@ -1399,70 +1598,45 @@ final class AppModel {
     }
 
     func installGlobalMusicRemoteCommands() {
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.togglePlayPauseCommand.removeTarget(nil)
-        center.nextTrackCommand.removeTarget(nil)
-        center.previousTrackCommand.removeTarget(nil)
-        center.changePlaybackPositionCommand.removeTarget(nil)
-
-        center.playCommand.isEnabled = true
-        center.pauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.isEnabled = true
-        center.nextTrackCommand.isEnabled = true
-        center.previousTrackCommand.isEnabled = true
-        center.changePlaybackPositionCommand.isEnabled = true
-
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
-                self.audioEngine.resume()
-                self.publishBackgroundNowPlaying()
-            }
-            return .success
-        }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.audioEngine.pause()
-                self.publishBackgroundNowPlaying()
-            }
-            return .success
-        }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !self.audioEngine.playing {
+        MediaRemoteCoordinator.shared.register(
+            owner: .music,
+            handlers: MediaRemoteCoordinator.Handlers(
+                onPlay: { [weak self] in
+                    guard let self else { return }
                     AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                    MediaRemoteCoordinator.shared.activate(.music)
+                    self.audioEngine.resume()
+                    self.publishBackgroundNowPlaying()
+                },
+                onPause: { [weak self] in
+                    guard let self else { return }
+                    self.audioEngine.pause()
+                    self.publishBackgroundNowPlaying()
+                },
+                onToggle: { [weak self] in
+                    guard let self else { return }
+                    if !self.audioEngine.playing {
+                        AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                        MediaRemoteCoordinator.shared.activate(.music)
+                    }
+                    self.audioEngine.toggle()
+                    self.publishBackgroundNowPlaying()
+                },
+                onNext: { [weak self] in
+                    self?.playNextAudioTrack()
+                },
+                onPrevious: { [weak self] in
+                    self?.playPreviousAudioTrack()
+                },
+                onSeek: { [weak self] target in
+                    guard let self else { return }
+                    self.audioEngine.seek(to: target)
+                    self.publishBackgroundNowPlaying()
                 }
-                self.audioEngine.toggle()
-                self.publishBackgroundNowPlaying()
-            }
-            return .success
-        }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.playNextAudioTrack()
-            }
-            return .success
-        }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.playPreviousAudioTrack()
-            }
-            return .success
-        }
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            let target = posEvent.positionTime
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.audioEngine.seek(to: target)
-                self.publishBackgroundNowPlaying()
-            }
-            return .success
+            )
+        )
+        if MediaRemoteCoordinator.shared.activeOwner == .none {
+            MediaRemoteCoordinator.shared.activate(.music)
         }
     }
 
@@ -1477,9 +1651,10 @@ final class AppModel {
         cinemaSession.stopPiPIfActive()
         ShortsPlayerPool.shared.stopPiPIfActive()
         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+        MediaRemoteCoordinator.shared.activate(.music)
 
         let trackID = track.id
-        let sid = activeAudioSourceID ?? sources.first?.id ?? SourceID(rawValue: "meine.live.kkphim")
+        let sid = activeAudioSourceID ?? sources.first?.id ?? Self.cloudTransientSourceID
         activeAudioArtwork = nil
 
         // Hydrate artwork + time-synced lyrics in background so Widgets, MiniBar, Lock Screen, and Music PiP stay alive even when AudioPlayerView is closed!
@@ -1599,22 +1774,25 @@ final class AppModel {
 
     func publishBackgroundNowPlaying() {
         guard let track = activeAudioItem else { return }
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.artist ?? track.subtitle,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.effectiveAudioSeconds,
-            MPMediaItemPropertyPlaybackDuration: audioEngine.duration,
-            MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? Double(audioEngine.effectiveVarispeedRate) : 0.0
-        ]
-        if let art = activeAudioArtwork {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+        if MediaRemoteCoordinator.shared.activeOwner == .music || (!cinemaSession.isPiPActive && !ShortsPlayerPool.shared.isPiPActive) {
+            var info: [String: Any] = [
+                MPMediaItemPropertyTitle: track.title,
+                MPMediaItemPropertyArtist: track.artist ?? track.subtitle,
+                MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.effectiveAudioSeconds,
+                MPMediaItemPropertyPlaybackDuration: audioEngine.duration,
+                MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? Double(audioEngine.effectiveVarispeedRate) : 0.0
+            ]
+            if let art = activeAudioArtwork {
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+            }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         syncMusicPiPSnapshot()
     }
 
     init() {
-        sources = MeineStarterSources.defaultSources()
+        // v5.28 Clean Slate: zero built-in default sources; users paste/add only the sources they want!
+        sources = []
         presets = AIPresetTemplate.defaultLibrary()
         audioEngine.onHUDMessage = { [weak self] msg in
             self?.showHUD(msg)
@@ -1634,6 +1812,7 @@ final class AppModel {
                     guard let self else { return }
                     if shouldPlay {
                         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                        MediaRemoteCoordinator.shared.activate(.music)
                         self.audioEngine.resume()
                     } else {
                         self.audioEngine.pause()
@@ -1659,6 +1838,22 @@ final class AppModel {
                 }
             }
         )
+        MeineWidgetCommandRouter.shared.register { [weak self] cmd in
+            guard let self else { return }
+            switch cmd {
+            case .togglePlayPause:
+                if !self.audioEngine.playing {
+                    AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                    MediaRemoteCoordinator.shared.activate(.music)
+                }
+                self.audioEngine.toggle()
+                self.publishBackgroundNowPlaying()
+            case .nextTrack:
+                self.playNextAudioTrack()
+            case .previousTrack:
+                self.playPreviousAudioTrack()
+            }
+        }
         downloads.activeLinkedProfileProvider = { [weak self] in
             self?.activeLinkedStorageProfile
         }
@@ -1675,6 +1870,7 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             loadPersisted()
             installGlobalMusicRemoteCommands()
+            syncHomeScreenWidgets(forceImmediate: true)
             Task {
                 await AIGatewayClient.shared.setAuthRefreshHandler { [weak self] in
                     guard let self else { return nil }
@@ -3601,6 +3797,17 @@ final class AppModel {
                 return
             }
             if scheme == "meine" {
+                let host = url.host?.lowercased() ?? ""
+                if host == "widget" {
+                    if activeAudioItem != nil {
+                        if !isAudioPlayerVisible {
+                            presentMiniPlayer = true
+                        }
+                    } else {
+                        activeRootTab = 0
+                    }
+                    return
+                }
                 let handled = AIProviderOAuthSession.shared.handleDeepLinkCallback(url)
                 if handled {
                     showHUD("Đã nhận phản hồi đăng nhập OAuth")
@@ -4077,7 +4284,7 @@ final class AppModel {
         rec.showNSFWOverride = show
         sourceRuntimeByID[key] = rec
         if let src = source(byID: sourceID), var sel = activeUpstreamIDsBySource[key] {
-            let validIDs = Set(src.activeUpstreams(includeNSFW: show).map(\.id))
+            let validIDs = Set(src.browsableUpstreams(includeNSFW: show).map(\.id))
             sel.removeAll { !validIDs.contains($0) }
             if sel.isEmpty {
                 activeUpstreamIDsBySource.removeValue(forKey: key)
@@ -5565,7 +5772,7 @@ final class AppModel {
                 failedSet.insert(failedID)
                 failedBrowseUpstreamsBySource[sourceID.rawValue] = failedSet
                 if failedSet.count <= 3 {
-                    let activeUps = src.activeUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
+                    let activeUps = src.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
                     let mangaKinds: Set<UpstreamKind> = [.mangadex, .cuutruyen, .wpManga]
                     let candidates = activeUps.filter { !failedSet.contains($0.id) && mangaKinds.contains($0.kind) }
                     // When an API fails, prioritize a working Web site first (or another healthy API if none);
@@ -6091,7 +6298,7 @@ final class AppModel {
             mergedTemplate = blob.mergedTemplate ?? .shelf
             mergedSourceIDs = Set(blob.mergedSourceIDs ?? [])
 
-            if !blob.sources.isEmpty {
+            do {
                 let decoder = JSONDecoder()
                 let isSplit = blob.splitSourceCatalogs == true
                 var migratedSources = blob.sources
@@ -6125,7 +6332,7 @@ final class AppModel {
                     }
                 }
 
-                // One-time v5.13 migration: remove test source `meine.demo` and ensure default KKPhim & Keiyoushi sources exist.
+                // Legacy demo cleanup (v5.28: NEVER auto-inject built-in KKPhim or Keiyoushi sources!)
                 let migratedDefaultsKey = "meine.migratedDefaults.v513"
                 if !UserDefaults.standard.bool(forKey: migratedDefaultsKey) {
                     migratedSources.removeAll { $0.id.rawValue == "meine.demo" }
@@ -6138,27 +6345,17 @@ final class AppModel {
                     if FileManager.default.fileExists(atPath: demoCatURL.path) {
                         try? FileManager.default.removeItem(at: demoCatURL)
                     }
-
-                    if !migratedSources.contains(where: { $0.id.rawValue == "meine.live.kkphim" }) {
-                        let kk = MeineStarterSources.kkPhimLive()
-                        migratedSources.insert(kk, at: 0)
-                        dirtySourceIDs.insert(kk.id.rawValue)
-                    }
-                    if !migratedSources.contains(where: { $0.id.rawValue == "meine.manga.verified-bundle" }) {
-                        let kei = MeineStarterSources.keiyoushiDefaultManga()
-                        migratedSources.append(kei)
-                        dirtySourceIDs.insert(kei.id.rawValue)
-                    }
-                    if activeHomeSourceID == nil || activeHomeSourceID == "meine.demo" ||
-                        !migratedSources.contains(where: { $0.id.rawValue == activeHomeSourceID }) {
+                    if activeHomeSourceID == "meine.demo" ||
+                        (activeHomeSourceID != nil && !migratedSources.contains(where: { $0.id.rawValue == activeHomeSourceID })) {
                         let nextActive = migratedSources.first?.id.rawValue
                         activeHomeSourceID = nextActive
                         if let nextActive {
                             UserDefaults.standard.set(nextActive, forKey: Self.activeHomeSourceDefaultsKey)
+                        } else {
+                            UserDefaults.standard.removeObject(forKey: Self.activeHomeSourceDefaultsKey)
                         }
                     }
                     UserDefaults.standard.set(true, forKey: migratedDefaultsKey)
-                    scheduleDebouncedPersist()
                 }
 
                 // One-time v5.19 migration: upgrade default Keiyoushi packs (`meine.manga.verified-bundle`,
@@ -6446,6 +6643,7 @@ final class AppModel {
             if let cGlob = blob.audioCustomBackdropGlobal { audioCustomBackdropGlobal = cGlob }
             if let lds = blob.audioLyricDisplayStyle { audioLyricDisplayStyle = lds }
             if let lfs = blob.audioLyricFontScale { audioLyricFontScale = min(max(lfs, 0.85), 1.35) }
+            if let lAlign = blob.audioLyricAlignment { audioLyricAlignment = lAlign }
             if let lcm = blob.audioLyricEffectColorMode { audioLyricEffectColorMode = lcm }
             if let lch = blob.audioLyricEffectColorHex { audioLyricEffectColorHex = LyricEffectColorMode.normalizeHex(lch) }
             if let nAmb = blob.novelAmbientSound { novelAmbientSound = nAmb }
@@ -6454,6 +6652,8 @@ final class AppModel {
             if let nVoice = blob.novelAIVoiceOverride { novelAIVoiceOverride = nVoice }
             if let ep = blob.audioEffectPalette { audioEffectPalette = ep }
             if let lo = blob.audioLyricOffset { audioLyricOffset = min(max(lo, -5.0), 5.0) }
+            if let ldo = blob.audioLyricDeviceOffsets { audioLyricDeviceOffsets = ldo }
+            if let dis = blob.disabledLyricsTrackIDs { disabledLyricsTrackIDs = Set(dis) }
             if let lc = blob.audioLyricChibi { audioLyricChibi = lc }
             audioCustomChibiID = blob.audioCustomChibiID
             if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
@@ -6483,16 +6683,12 @@ final class AppModel {
                 offlineTTSVoiceID = novelSystemVoiceID
             }
             if let upMap = blob.activeUpstreamIDsBySource { activeUpstreamIDsBySource = upMap }
-            if let repos = blob.savedMihonRepos {
-                savedMihonRepos = repos.isEmpty ? [SavedMihonRepo.officialKeiyoushi] : repos
-            } else {
-                savedMihonRepos = [SavedMihonRepo.officialKeiyoushi]
-            }
-            // Prune any persisted upstream selections that no longer exist or are temporarily disabled on the source
+            savedMihonRepos = blob.savedMihonRepos ?? []
+            // Prune any persisted upstream selections that no longer exist, are disabled, or are lyrics/resolver-only
             for src in sources {
                 let sid = src.id.rawValue
                 if var sel = activeUpstreamIDsBySource[sid] {
-                    let validIDs = Set(src.upstreams.filter(\.enabled).map(\.id))
+                    let validIDs = Set(src.browsableUpstreams(includeNSFW: true).map(\.id))
                     sel.removeAll { !validIDs.contains($0) }
                     if sel.isEmpty {
                         activeUpstreamIDsBySource.removeValue(forKey: sid)
@@ -6509,6 +6705,72 @@ final class AppModel {
                 ambientLayer: audioAmbientLayer,
                 ambientLevel: audioAmbientLevel
             )
+
+            // One-time v5.28 Clean-Slate & Pollution Cleanup Migration — runs STRICTLY AFTER ALL blob.*
+            // fields are restored so persisting NEVER clobbers progress, vault, AI providers, or theme!
+            let migratedV528Key = "meine.migratedCleanSlate.v528"
+            if !UserDefaults.standard.bool(forKey: migratedV528Key) {
+                let cleaned = Self.cleanV528Sources(sources)
+                var changed = cleaned.changed
+                if cleaned.changed {
+                    sources = cleaned.sources
+                    for sid in cleaned.removedSourceIDs {
+                        pendingSplitCatalogIDs.remove(sid)
+                        deferredCatalogIDs.removeAll { $0 == sid }
+                        dirtySourceIDs.remove(sid)
+                        removedSourceIDs.insert(sid)
+                        let splitURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
+                        try? FileManager.default.removeItem(at: splitURL)
+                    }
+                    for sid in cleaned.modifiedSourceIDs {
+                        pendingSplitCatalogIDs.remove(sid)
+                        deferredCatalogIDs.removeAll { $0 == sid }
+                        dirtySourceIDs.insert(sid)
+                        let splitURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
+                        try? FileManager.default.removeItem(at: splitURL)
+                    }
+                    let purgeIDs = Array(cleaned.removedSourceIDs.union(cleaned.modifiedSourceIDs))
+                    if !purgeIDs.isEmpty {
+                        Task {
+                            for sid in purgeIDs {
+                                await BrowsePageCache.shared.clear(sourceID: sid)
+                                await SourceGenreCache.shared.clear(sourceID: sid)
+                            }
+                        }
+                    }
+                }
+                let beforeRepos = savedMihonRepos.count
+                savedMihonRepos.removeAll { $0.id == SavedMihonRepo.officialKeiyoushi.id }
+                if savedMihonRepos.count != beforeRepos {
+                    changed = true
+                }
+                if let active = activeHomeSourceID, !sources.contains(where: { $0.id.rawValue == active }) {
+                    activeHomeSourceID = sources.first?.id.rawValue
+                    if let nextActive = activeHomeSourceID {
+                        UserDefaults.standard.set(nextActive, forKey: Self.activeHomeSourceDefaultsKey)
+                    } else {
+                        UserDefaults.standard.removeObject(forKey: Self.activeHomeSourceDefaultsKey)
+                    }
+                    changed = true
+                }
+                for src in sources {
+                    let sid = src.id.rawValue
+                    if var sel = activeUpstreamIDsBySource[sid] {
+                        let validIDs = Set(src.browsableUpstreams(includeNSFW: true).map(\.id))
+                        sel.removeAll { !validIDs.contains($0) }
+                        if sel.isEmpty {
+                            activeUpstreamIDsBySource.removeValue(forKey: sid)
+                        } else {
+                            activeUpstreamIDsBySource[sid] = sel
+                        }
+                    }
+                }
+                rebuildSourceIndex()
+                UserDefaults.standard.set(true, forKey: migratedV528Key)
+                if changed {
+                    persistSoon(immediate: true)
+                }
+            }
         } else {
             rebuildSourceIndex()
         }
@@ -6977,7 +7239,10 @@ final class AppModel {
             savedMihonRepos: savedMihonRepos,
             uiStudio: theme.uiStudio,
             musicWidgets: musicWidgets,
-            activeMusicPiPWidgetID: activeMusicPiPWidgetID
+            activeMusicPiPWidgetID: activeMusicPiPWidgetID,
+            audioLyricAlignment: audioLyricAlignment,
+            audioLyricDeviceOffsets: audioLyricDeviceOffsets.isEmpty ? nil : audioLyricDeviceOffsets,
+            disabledLyricsTrackIDs: disabledLyricsTrackIDs.isEmpty ? nil : Array(disabledLyricsTrackIDs)
         )
 
         let dir = supportDir()
@@ -7372,6 +7637,74 @@ struct LibraryBlob: Codable, Sendable {
     var uiStudio: UIStudioConfig?
     var musicWidgets: [MusicWidgetConfig]?
     var activeMusicPiPWidgetID: String?
+    var audioLyricAlignment: LyricTextAlignment?
+    var audioLyricDeviceOffsets: [String: Double]?
+    var disabledLyricsTrackIDs: [String]?
+}
+
+extension AppModel {
+    struct V528SourceCleanResult: Sendable {
+        var sources: [SourceManifest]
+        var removedSourceIDs: Set<String>
+        var modifiedSourceIDs: Set<String>
+        var changed: Bool
+    }
+
+    /// Pure testable v5.28 clean-slate & pollution cleanup:
+    /// 1. Removes un-customized built-in KKPhim (`meine.live.kkphim`) & Keiyoushi (`meine.manga.verified-bundle`, `keiyoushi.meine.manga`) defaults.
+    /// 2. Purges polluted `.meineMusic` upstreams inside `vax.meine.movie` (IMG_5160/IMG_5161).
+    /// 3. Purges `role == .lyrics` plugins from `meine.music.bundle` (lyrics APIs auto-wire in the player).
+    nonisolated static func cleanV528Sources(_ input: [SourceManifest]) -> V528SourceCleanResult {
+        let builtInKKIDs: Set<String> = Set(MeineStarterSources.kkPhimLive().upstreams.map(\.id))
+        let builtInKeiIDs: Set<String> = Set(MeineStarterSources.keiyoushiDefaultManga().upstreams.map(\.id))
+        let legacyBuiltInKeiPrefixes = ["keiyoushi-", "manga-"]
+
+        var out: [SourceManifest] = []
+        var removed: Set<String> = []
+        var modified: Set<String> = []
+        var changed = false
+
+        for var src in input {
+            let sid = src.id.rawValue
+            if sid == "meine.live.kkphim" {
+                let hasUserCustom = src.upstreams.contains { !builtInKKIDs.contains($0.id) }
+                if !hasUserCustom {
+                    removed.insert(sid)
+                    changed = true
+                    continue
+                }
+            } else if sid == "meine.manga.verified-bundle" || sid == "keiyoushi.meine.manga" {
+                let hasUserCustom = src.upstreams.contains { up in
+                    !builtInKeiIDs.contains(up.id) && !legacyBuiltInKeiPrefixes.contains(where: { up.id.hasPrefix($0) })
+                }
+                if !hasUserCustom {
+                    removed.insert(sid)
+                    changed = true
+                    continue
+                }
+            } else if sid == Self.defaultVaxMovieBundleID.rawValue {
+                let before = src.upstreams.count
+                src.upstreams.removeAll { $0.kind == .meineMusic }
+                if src.upstreams.count != before {
+                    src.catalog = []
+                    modified.insert(sid)
+                    changed = true
+                }
+            } else if sid == Self.defaultMeineMusicBundleID.rawValue {
+                let before = src.upstreams.count
+                src.upstreams.removeAll { up in
+                    up.kind == .meineMusic && MeineMusicUpstreamEngine.role(for: up.config) == .lyrics
+                }
+                if src.upstreams.count != before {
+                    src.catalog = []
+                    modified.insert(sid)
+                    changed = true
+                }
+            }
+            out.append(src)
+        }
+        return V528SourceCleanResult(sources: out, removedSourceIDs: removed, modifiedSourceIDs: modified, changed: changed)
+    }
 }
 
 struct SavedMihonRepo: Codable, Identifiable, Hashable, Sendable {
