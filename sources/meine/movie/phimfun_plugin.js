@@ -575,7 +575,7 @@ function parseDetailResponse(html, url) {
         var langMatch = h1.match(/var\s+lang\s*=\s*['"]([^'"]+)['"]/i);
         var lang = langMatch ? langMatch[1] : "vi";
         var domMatch = src.match(/^(https?:\/\/[^\/]+)/i);
-        var targetDomain = domMatch ? domMatch[1] : "https://moviking.neuronix.sbs";
+        var targetDomain = domMatch ? domMatch[1] : "https://moviking.ayama.fun";
 
         if (videoId) {
           var postBody = "renderer=" + encodeURIComponent("ANGLE (Software, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0)") +
@@ -632,13 +632,15 @@ function parseDetailResponse(html, url) {
       }
     }
 
+    var srcOriginMatch = src.match(/^(https?:\/\/[^\/]+)/i);
+    var srcOrigin = srcOriginMatch ? srcOriginMatch[1] : "https://moviking.ayama.fun";
     return JSON.stringify({
       url: src,
       isEmbed: true,
       headers: {
         "User-Agent": ua,
-        "Referer": "https://moviking.neuronix.sbs/",
-        "Origin": "https://moviking.neuronix.sbs",
+        "Referer": srcOrigin + "/",
+        "Origin": srcOrigin,
         "Sniffer": "true"
       }
     });
@@ -676,13 +678,32 @@ function parseEmbedResponse(html, url, datasend) {
     var langMatch = html.match(/var\s+lang\s*=\s*['"]([^'"]+)['"]/i);
     var lang = langMatch ? langMatch[1] : "vi";
 
+    // Nếu trang embed3rd bọc tiếp <iframe id="embedIframe" src="https://cdn.kaxate.shop/streaming3rd?...">
+    var nestedIfrm = html.match(/<iframe[^>]*id=["']embedIframe["'][^>]*src=["']([^"']+)["']/i)
+                  || html.match(/<iframe[^>]*src=["'](https?:\/\/[^"']*streaming[^"']*)["']/i);
+    if (nestedIfrm && nestedIfrm[1]) {
+      var nestedUrl = nestedIfrm[1].replace(/&amp;/g, "&").trim();
+      if (nestedUrl.indexOf("//") === 0) nestedUrl = "https:" + nestedUrl;
+      var domM = url.match(/^(https?:\/\/[^\/]+)/);
+      var refDom = domM ? domM[1] + "/" : "https://moviking.ayama.fun/";
+      return JSON.stringify({
+        url: nestedUrl,
+        isEmbed: true,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Referer": refDom
+        },
+        datasend: 3
+      });
+    }
+
     if (!videoId) {
       console.log("❌ Lỗi: Không bóc được videoId!");
       return JSON.stringify({ url: "", isEmbed: false, headers: {} });
     }
 
     var domainMatch = url.match(/^(https?:\/\/[^\/]+)/);
-    var targetDomain = "https://moviking.neuronix.sbs";
+    var targetDomain = domainMatch ? domainMatch[1] : "https://moviking.ayama.fun";
 
     // 2. MẸO: Đóng gói metadata vào Query String để Tầng 2 đọc lại
     var nextUrl = targetDomain + "/geturl" + 
@@ -706,8 +727,8 @@ function parseEmbedResponse(html, url, datasend) {
       postBody: postBody,
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Referer": "https://moviking.neuronix.sbs/",
-        "Origin": "https://moviking.neuronix.sbs",
+        "Referer": targetDomain + "/",
+        "Origin": targetDomain,
          "X-Requested-With": "XMLHttpRequest"
       },
       datasend: 2
@@ -747,17 +768,15 @@ function parseEmbedResponse(html, url, datasend) {
 
     console.log("🎯 Final Stream Bitluna URL:", finalStreamUrl);
 
-    // 4. Mã Interceptor chèn vào WebView/Player của App để sửa file M3U8
-    
-    // 5. Trả về isEmbed: false -> Báo App dừng chuỗi Fetch và đưa link cho Player phát!
-
+      var m3DomMatch = cdn.match(/^(https?:\/\/[^\/]+)/i);
+      var m3Origin = m3DomMatch ? m3DomMatch[1] : "https://cdn4.bitluna.shop";
       return JSON.stringify({
         url: finalStreamUrl,
         isEmbed: true,
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Referer": "https://moviking.neuronix.sbs/",
-          "Origin": "https://moviking.neuronix.sbs"
+          "Referer": m3Origin + "/",
+          "Origin": m3Origin
         },
         datasend: 3
       });
@@ -768,15 +787,20 @@ function parseEmbedResponse(html, url, datasend) {
       console.log("Link stream: " + result.link);
       console.log("Link sub: " + result.sub);
 
-      // ⭐ Referer/Origin phải trỏ về chính CDN (không phải moviking)
-      var cdnOrigin = "https://cdn4.bitluna.shop";
+      if (!result.link) {
+        return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
+      }
+
+      // ⭐ Referer/Origin phải trỏ về chính CDN hoặc player host
+      var cdnOrigin = "https://cdn.kaxate.shop";
       var cdnMatch = result.link.match(/^(https?:\/\/[^\/]+)/);
       if (cdnMatch) cdnOrigin = cdnMatch[1];
 
-      // ⭐ Dùng proxy vax.local để App tự thêm Referer đúng + rewrite m3u8
-      var proxiedUrl = "https://vax.local/fetch?url=" + encodeURIComponent(result.link)
-                     + "&referer=" + encodeURIComponent(cdnOrigin + "/")
-                     + "&origin=" + encodeURIComponent(cdnOrigin);
+      var outStreamUrl = /bitluna|neuronix/i.test(result.link)
+        ? ("https://vax.local/fetch?url=" + encodeURIComponent(result.link)
+            + "&referer=" + encodeURIComponent(cdnOrigin + "/")
+            + "&origin=" + encodeURIComponent(cdnOrigin))
+        : result.link;
 
       var subtitlesOut = [];
       if (result.sub) {
@@ -788,7 +812,7 @@ function parseEmbedResponse(html, url, datasend) {
       }
 
       return JSON.stringify({
-        url: proxiedUrl,
+        url: outStreamUrl,
         mimeType: "application/x-mpegURL",
         isEmbed: false,
         headers: {
@@ -808,6 +832,7 @@ function parseEmbedResponse(html, url, datasend) {
     });
   }
 }
+
 function extractMediaInfo(htmlString, baseUrl) {
     // 1. Bóc tách tất cả các biến JS (var, let, const) trong HTML vào Map
     var varsMap = {};
@@ -821,14 +846,11 @@ function extractMediaInfo(htmlString, baseUrl) {
     var targetCdn = "";
     if (varsMap["cdn"]) {
         targetCdn = varsMap["cdn"].trim();
-        // Nếu CDN thiếu protocol (vd: "cdn4.bitluna.shop") -> Bổ sung https://
         if (!/^https?:\/\//i.test(targetCdn)) {
             targetCdn = "https://" + targetCdn;
         }
-        // Xóa dấu / ở cuối CDN nếu có
         targetCdn = targetCdn.replace(/\/+$/, "");
     } else if (baseUrl) {
-        // Dự phòng nếu HTML không có var cdn -> Lấy Domain từ baseUrl
         var originMatch = baseUrl.match(/^(https?:\/\/[^\/]+)/i);
         targetCdn = originMatch ? originMatch[1] : "";
     }
@@ -838,22 +860,25 @@ function extractMediaInfo(htmlString, baseUrl) {
     var urlLineMatch = htmlString.match(/var\s+url\s*=\s*([^;\r\n]+)/);
 
     if (urlLineMatch) {
-        var expr = urlLineMatch[1];
+        var expr = urlLineMatch[1].trim();
         var parts = expr.split("+");
         var assembled = "";
 
         for (var i = 0; i < parts.length; i++) {
             var part = parts[i].trim();
-            // Nếu là chuỗi hằng số ('https://No/segment/'...)
             var strMatch = part.match(/^["']([^"']*)["']$/);
             if (strMatch) {
                 assembled += strMatch[1];
             } else if (varsMap[part] !== undefined) {
-                // Nếu là tên biến (videoId, token1, token3...)
                 assembled += varsMap[part];
             }
         }
         rawLink = assembled;
+    }
+
+    if (!rawLink) {
+        var directM3u8 = htmlString.match(/https?:\/\/[^"'\s<>]+\.m3u8(?:\?[^"'\s<>]*)?/i);
+        if (directM3u8 && directM3u8[0]) rawLink = directM3u8[0];
     }
 
     // 4. GỘP CDN: Thay thế 'https://No', 'http://No', '//No' bằng targetCdn
@@ -861,7 +886,6 @@ function extractMediaInfo(htmlString, baseUrl) {
     if (rawLink) {
         finalStreamUrl = rawLink.replace(/^(https?:)?\/\/(No|undefined|null)(?=\/|$)/i, targetCdn);
 
-        // Trường hợp link là đường dẫn tương đối (/segment/...)
         if (/^\//.test(finalStreamUrl)) {
             finalStreamUrl = targetCdn + finalStreamUrl;
         }

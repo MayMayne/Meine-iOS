@@ -703,6 +703,22 @@ function parseD1List(html, apiUrl) {
             datasend: payloadFor(base, m.key)
         });
     }
+    if (!items.length) {
+        var fallbacks = [
+            function () { return safeJson(parsePitsportList("", "live", 1, "PitSport • LIVE NOW"), null); },
+            function () { return safeJson(parseStrmfreeList("", "live", 1, "StreamFree • LIVE"), null); },
+            function () { return safeJson(parsePitsportList("", "upcoming", 1, "PitSport • UPCOMING LIVE"), null); },
+            function () { return safeJson(motomundoList(), null); }
+        ];
+        for (var fi = 0; fi < fallbacks.length; fi++) {
+            try {
+                var fb = fallbacks[fi]();
+                if (fb && isArray(fb.items) && fb.items.length) {
+                    return JSON.stringify(fb);
+                }
+            } catch (eFb) {}
+        }
+    }
     return JSON.stringify({
         items: items,
         pagination: { currentPage: 1, totalPages: 1, totalItems: items.length, itemsPerPage: 60 }

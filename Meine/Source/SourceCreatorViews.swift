@@ -3188,6 +3188,82 @@ struct SourceImportSheet: View {
         let destURL = destDir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(url.lastPathComponent)")
         do {
             try FileManager.default.copyItem(at: url, to: destURL)
+            if let entries = try? ZIPStreamArchive.indexEntries(at: destURL) {
+                let manifests = entries.filter { !$0.isDirectory && !$0.isSystemJunk && ($0.name as NSString).lastPathComponent == "plugin.json" }
+                if manifests.count >= 2 {
+                    busy = true
+                    let zipFileName = url.lastPathComponent
+                    Task {
+                        defer { busy = false }
+                        let outcome: (entries: [VBookRepoEntry], error: String?) = await Task.detached(priority: .userInitiated) {
+                            let packRoot = destDir.appendingPathComponent("pack-\(UUID().uuidString.prefix(8))", isDirectory: true)
+                            try? FileManager.default.createDirectory(at: packRoot, withIntermediateDirectories: true)
+                            var prefixes: [(prefix: String, manifestEntry: ZIPEntry, slug: String)] = []
+                            for (idx, mEntry) in manifests.enumerated() {
+                                let norm = mEntry.name.replacingOccurrences(of: "\\", with: "/")
+                                let prefix: String
+                                if let slash = norm.lastIndex(of: "/") {
+                                    prefix = String(norm[...slash])
+                                } else {
+                                    prefix = ""
+                                }
+                                prefixes.append((prefix, mEntry, "p\(idx)"))
+                            }
+                            var repoEntries: [VBookRepoEntry] = []
+                            for p in prefixes {
+                                let pluginDir = packRoot.appendingPathComponent(p.slug, isDirectory: true)
+                                try? FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
+                                let mData = try? ZIPStreamArchive.readEntry(p.manifestEntry, from: destURL)
+                                if let mData {
+                                    try? mData.write(to: pluginDir.appendingPathComponent("plugin.json"), options: .atomic)
+                                }
+                                let decoded = mData.flatMap { try? JSONDecoder().decode(VBookPluginManifest.self, from: $0) }
+                                let srcURL = decoded?.metadata.source ?? ""
+                                let author = decoded?.metadata.author ?? "vBook"
+                                let srcDir = pluginDir.appendingPathComponent("src", isDirectory: true)
+                                try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+                                for e in entries where !e.isDirectory && !e.isSystemJunk && (p.prefix.isEmpty || e.name.replacingOccurrences(of: "\\", with: "/").hasPrefix(p.prefix)) {
+                                    let fileName = (e.name.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+                                    guard fileName.lowercased().hasSuffix(".js"),
+                                          let fd = try? ZIPStreamArchive.readEntry(e, from: destURL) else { continue }
+                                    let rawStr = String(data: fd, encoding: .utf8) ?? String(data: fd, encoding: .isoLatin1) ?? ""
+                                    let plainStr = VBookPackageStore.decryptEncryptedVBookScriptIfNeeded(rawStr, source: srcURL, author: author)
+                                    if let outD = plainStr.data(using: .utf8) {
+                                        try? outD.write(to: srcDir.appendingPathComponent(fileName), options: .atomic)
+                                    }
+                                }
+                                if let meta = decoded?.metadata {
+                                    repoEntries.append(VBookRepoEntry(
+                                        name: meta.name,
+                                        author: meta.author ?? "vBook",
+                                        path: pluginDir.absoluteString,
+                                        version: meta.version ?? 1,
+                                        source: meta.source ?? "",
+                                        icon: nil,
+                                        description: meta.description ?? "",
+                                        type: meta.type ?? "novel",
+                                        locale: meta.locale ?? "vi_VN",
+                                        tag: meta.tag
+                                    ))
+                                }
+                            }
+                            return (repoEntries, repoEntries.isEmpty ? "Không tìm thấy plugin hợp lệ trong tệp ZIP này." : nil)
+                        }.value
+                        if !outcome.entries.isEmpty {
+                            let repo = VBookRepoIndex(
+                                repoURL: zipFileName,
+                                author: "vBook Bundle",
+                                description: "\(outcome.entries.count) tiện ích mở rộng từ \(zipFileName)",
+                                entries: outcome.entries
+                            )
+                            activePicker = .vbookBrowser(repo)
+                        } else if let err = outcome.error {
+                            inlineError = err
+                        }
+                    }
+                    return
+                }
+            }
             let manifest = VBookRepoParser.makeManifestFromPluginZipURL(destURL, customName: url.deletingPathExtension().lastPathComponent)
             app.importManifest(manifest)
             dismiss()
@@ -5445,6 +5521,7 @@ struct VaxRepoBrowserSheet: View {
         case .anime: return [.all, .anime]
         case .short: return [.all, .shortFilm]
         case .movie: return [.all, .movie, .anime, .shortFilm, .videoTV]
+        case .tv: return [.all, .videoTV]
         }
     }
 
@@ -5454,6 +5531,7 @@ struct VaxRepoBrowserSheet: View {
         case .movie: return "Tìm nguồn phim (VD: KKPhim, Rổ Phim, PhimMoi…)"
         case .anime: return "Tìm nguồn Anime (VD: AnimeVietsub, AnimeHay, Anime47…)"
         case .short: return "Tìm nguồn Phim ngắn (VD: ShortMax, DramaBox, ReelShort…)"
+        case .tv: return "Tìm kênh Truyền hình / IPTV (VD: VTV, TV360, Live…)"
         }
     }
 
@@ -5463,6 +5541,7 @@ struct VaxRepoBrowserSheet: View {
         case .movie: return "phim"
         case .anime: return "anime"
         case .short: return "phim ngắn"
+        case .tv: return "truyền hình / IPTV"
         }
     }
 

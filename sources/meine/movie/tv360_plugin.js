@@ -151,7 +151,7 @@ function parseSearchResponse(html, url) {
 }
 
 function parseMovieDetail(html, url) {
-  var ch = getParam(url, "ch"), slug = getSlugFromUrl(url);
+  var ch = getParam(url, "ch"), slug = getParam(url, "slug") || getSlugFromUrl(url);
   try {
     var json = JSON.parse(html);
     var d = json && json.data && json.data.detail;
@@ -232,12 +232,83 @@ function getDirectLink(ch, slug, pageUrl) {
         "resolution": "1920x1080"
       }
     });
-    if (!res || !res.isSuccessful) return "";
-    var j = JSON.parse(res.body || "{}");
-    return findStreamUrl(j && (j.data || j), 0);
-  } catch (e) {
-    return "";
-  }
+    if (res && res.isSuccessful) {
+      var j = JSON.parse(res.body || "{}");
+      var u = findStreamUrl(j && (j.data || j), 0);
+      if (u) return u;
+    }
+  } catch (e) {}
+  // Fallback: live TV360/VN channels index (already verified live HTTP 200 M3U8)
+  try {
+    var chRes = httpRequest("https://vaxplugins.alokillgtv05.workers.dev/tv/data/channels.json", {
+      method: "GET",
+      headers: { "User-Agent": UA, "Accept": "application/json" }
+    });
+    if (chRes && chRes.isSuccessful && chRes.body) {
+      var chJson = JSON.parse(chRes.body);
+      var list = chJson && chJson.channels ? chJson.channels : (Array.isArray(chJson) ? chJson : []);
+      var effSlug = slug;
+      if ((!effSlug || /^\d+$/.test(effSlug)) && ch) {
+        try {
+          var hRes = httpRequest(HOME_API, { method: "GET", headers: { "User-Agent": UA, "Referer": BASEURL + "/tv" } });
+          if (hRes && hRes.isSuccessful && hRes.body) {
+            var hj = JSON.parse(hRes.body);
+            (hj.data || []).forEach(function (sec) {
+              var pool = [];
+              if (sec.contentPlaying && sec.contentPlaying.detail) pool.push(sec.contentPlaying.detail);
+              if (Array.isArray(sec.content)) pool = pool.concat(sec.content);
+              pool.forEach(function (d) {
+                if (d && String(d.id) === String(ch)) effSlug = d.slug || d.name || effSlug;
+              });
+            });
+          }
+        } catch (eLookup) {}
+      }
+      var normSlug = normalize(effSlug).replace(/-/g, "");
+      for (var pass = 0; pass < 2; pass++) {
+        for (var i = 0; i < list.length; i++) {
+          var row = list[i];
+          if (!row) continue;
+          var rId = normalize(row.tvgId || row.id || "").replace(/[^a-z0-9]/g, "");
+          var rName = normalize(row.name || "").replace(/[^a-z0-9]/g, "");
+          var srvs = row.servers || row.sources || row.urls || [];
+          var matched = pass === 0 ? (normSlug && (rId === normSlug || rName === normSlug || (rId && normSlug.indexOf(rId) === 0) || (rName && rName.indexOf(normSlug) === 0))) : /tv360\.vn/i.test(JSON.stringify(srvs));
+          if (!matched) continue;
+          for (var si = 0; si < srvs.length; si++) {
+            var item = srvs[si];
+            var su = typeof item === "string" ? item : (item && item.url);
+            if (su && /^https?:\/\//i.test(su) && !/shaka\.html|play\.json|\.mpd/i.test(su)) {
+              var pr = httpRequest(su, { method: "GET", headers: { "User-Agent": UA } });
+              if (pr && (pr.statusCode === 200 || pr.statusCode === 206) && String(pr.body || "").indexOf("#EXTM3U") !== -1) {
+                return su;
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (e2) {}
+  // Secondary fallback: live verified Meine IPTV M3U
+  try {
+    var m3Res = httpRequest("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u", {
+      method: "GET",
+      headers: { "User-Agent": UA }
+    });
+    if (m3Res && m3Res.isSuccessful && m3Res.body) {
+      var lines = String(m3Res.body).split(/\r?\n/);
+      var want = normalize(slug).replace(/[^a-z0-9]/g, "");
+      for (var li = 0; li < lines.length - 1; li++) {
+        if (lines[li].indexOf("#EXTINF") === 0) {
+          var meta = normalize(lines[li]).replace(/[^a-z0-9]/g, "");
+          var cand = String(lines[li + 1] || "").trim();
+          if (cand && /^https?:\/\//i.test(cand) && (!want || /^\d+$/.test(want) || meta.indexOf(want) !== -1)) {
+            return cand;
+          }
+        }
+      }
+    }
+  } catch (e3) {}
+  return "";
 }
 
 function parseDetailResponse(html, url) {
@@ -269,14 +340,17 @@ function parseDetailResponse(html, url) {
       return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
     }
     log("direct OK #" + ch + " " + direct.slice(0, 100));
+    var isTv360Host = /tv360\.vn/i.test(direct);
     return JSON.stringify({
       url: direct,
       mimeType: /\.mpd(\?|$)/i.test(direct) ? "application/dash+xml" : "application/x-mpegURL",
       isEmbed: false,
-      headers: {
+      headers: isTv360Host ? {
         "User-Agent": UA,
         "Referer": liveUrl,
         "Origin": BASEURL
+      } : {
+        "User-Agent": UA
       },
       subtitles: []
     });

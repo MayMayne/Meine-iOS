@@ -84,9 +84,9 @@ function apiPath(path) {
 
 function getHomeSections() {
   return JSON.stringify([
-    { slug: "https://example.com/?cate=true", title: "Nguồn Phim", type: "Grid" },
     { slug: "/api/catalog/dramas?sort=popular&limit=30&offset=0", title: "Phổ biến", type: "Horizontal" },
-    { slug: "/api/catalog/dramas?limit=30&offset=0", title: "Mới cập nhật", type: "Grid" }
+    { slug: "/api/catalog/dramas?limit=30&offset=0", title: "Mới cập nhật", type: "Grid" },
+    { slug: "https://example.com/?cate=true", title: "Nguồn Phim", type: "Horizontal" }
   ]);
 }
 

@@ -1,3 +1,5 @@
+import CommonCrypto
+import CryptoKit
 import Foundation
 import JavaScriptCore
 
@@ -66,6 +68,20 @@ struct VBookPluginManifest: Codable, Sendable {
 
     var metadata: Metadata
     var script: [String: String]
+    var config: JSONValue? = nil
+
+    var defaultConfigValues: [String: String] {
+        guard let obj = config?.object else { return [:] }
+        var out: [String: String] = [:]
+        for (k, v) in obj {
+            if let defVal = v["default"]?.stringified {
+                out[k] = defVal
+            } else if let s = v.stringified, !v.isObject {
+                out[k] = s
+            }
+        }
+        return out
+    }
 }
 
 struct VBookJSResult: Sendable {
@@ -81,6 +97,7 @@ enum VBookRepoParser {
     static func isLikelyVBookRepoURL(_ raw: String) -> Bool {
         let lower = raw.lowercased()
         if lower.contains("vbook") && lower.hasSuffix(".json") { return true }
+        if lower.contains("/vbook.json") || lower.contains("/tyt.json") || (lower.contains("tyt") && lower.hasSuffix(".json")) { return true }
         if lower.hasSuffix("/plugin.json") || lower.hasSuffix("/video_plugin.json")
             || lower.hasSuffix("/audio.json") || lower.hasSuffix("/chinese_plugin.json") {
             return true
@@ -311,6 +328,14 @@ actor VBookPackageStore {
                 return diskPkg
             }
             guard let url = URL(string: clean) else { return nil }
+            if url.isFileURL {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    if let folderPkg = Self.readPackageFromDisk(dir: url, pluginID: key) {
+                        return folderPkg
+                    }
+                }
+            }
             let zipData: Data
             if url.isFileURL {
                 guard let d = try? Data(contentsOf: url) else { return nil }
@@ -329,28 +354,20 @@ actor VBookPackageStore {
             guard let entries = try? ZIPStreamArchive.indexEntries(in: zipData) else { return nil }
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-            var scripts: [String: String] = [:]
+            var rawScripts: [(normPath: String, fileName: String, data: Data)] = []
             var manifestData: Data?
 
-            for entry in entries where !entry.isDirectory {
+            for entry in entries where !entry.isDirectory && !entry.isSystemJunk {
                 let normPath = entry.name.replacingOccurrences(of: "\\", with: "/")
                 let fileName = (normPath as NSString).lastPathComponent
-                if fileName == "plugin.json" {
+                if fileName == "plugin.json", manifestData == nil {
                     if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData) {
                         manifestData = d
                         try? d.write(to: dir.appendingPathComponent("plugin.json"), options: .atomic)
                     }
                 } else if fileName.lowercased().hasSuffix(".js") {
-                    if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData),
-                       let code = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1) {
-                        scripts[fileName] = code
-                        if let srcRange = normPath.range(of: "src/") {
-                            let rel = String(normPath[srcRange.lowerBound...])
-                            scripts[rel] = code
-                        }
-                        let srcDir = dir.appendingPathComponent("src", isDirectory: true)
-                        try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
-                        try? d.write(to: srcDir.appendingPathComponent(fileName), options: .atomic)
+                    if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData) {
+                        rawScripts.append((normPath, fileName, d))
                     }
                 }
             }
@@ -358,6 +375,25 @@ actor VBookPackageStore {
             guard let manifestData,
                   let manifest = try? JSONDecoder().decode(VBookPluginManifest.self, from: manifestData) else {
                 return nil
+            }
+
+            let srcURL = manifest.metadata.source ?? ""
+            let author = manifest.metadata.author ?? ""
+            var scripts: [String: String] = [:]
+            let srcDir = dir.appendingPathComponent("src", isDirectory: true)
+            try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+
+            for item in rawScripts {
+                let rawText = String(data: item.data, encoding: .utf8) ?? String(data: item.data, encoding: .isoLatin1) ?? ""
+                let code = Self.decryptEncryptedVBookScriptIfNeeded(rawText, source: srcURL, author: author)
+                scripts[item.fileName] = code
+                if let srcRange = item.normPath.range(of: "src/") {
+                    let rel = String(item.normPath[srcRange.lowerBound...])
+                    scripts[rel] = code
+                }
+                if let outData = code.data(using: .utf8) {
+                    try? outData.write(to: srcDir.appendingPathComponent(item.fileName), options: .atomic)
+                }
             }
             return LoadedVBookPackage(pluginID: key, manifest: manifest, scripts: scripts)
         }
@@ -374,19 +410,180 @@ actor VBookPackageStore {
               let manifest = try? JSONDecoder().decode(VBookPluginManifest.self, from: mData) else {
             return nil
         }
-        let srcDir = dir.appendingPathComponent("src", isDirectory: true)
-        guard let files = try? FileManager.default.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: nil) else {
-            return nil
-        }
+        let srcURL = manifest.metadata.source ?? ""
+        let author = manifest.metadata.author ?? ""
         var scripts: [String: String] = [:]
-        for file in files where file.pathExtension.lowercased() == "js" {
-            if let text = try? String(contentsOf: file, encoding: .utf8) {
-                scripts[file.lastPathComponent] = text
-                scripts["src/\(file.lastPathComponent)"] = text
+        let srcDir = dir.appendingPathComponent("src", isDirectory: true)
+        for scanDir in [srcDir, dir] {
+            if let files = try? FileManager.default.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil) {
+                for file in files where file.pathExtension.lowercased() == "js" {
+                    if let rawText = try? String(contentsOf: file, encoding: .utf8) {
+                        let code = decryptEncryptedVBookScriptIfNeeded(rawText, source: srcURL, author: author)
+                        scripts[file.lastPathComponent] = code
+                        scripts["src/\(file.lastPathComponent)"] = code
+                    }
+                }
             }
         }
         guard !scripts.isEmpty else { return nil }
         return LoadedVBookPackage(pluginID: pluginID, manifest: manifest, scripts: scripts)
+    }
+
+    nonisolated static func decryptEncryptedVBookScriptIfNeeded(_ rawText: String, source: String, author: String) -> String {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("x0P1Xx") || trimmed.contains("x0P2Xx") || trimmed.contains("x0P3Xx") else {
+            return rawText
+        }
+        let b64Clean = trimmed
+            .replacingOccurrences(of: "x0P1Xx", with: "+")
+            .replacingOccurrences(of: "x0P2Xx", with: "/")
+            .replacingOccurrences(of: "x0P3Xx", with: "=")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+        let padNeeded = (4 - (b64Clean.count % 4)) % 4
+        let padded = b64Clean + String(repeating: "=", count: padNeeded)
+        guard let rawBytes = Data(base64Encoded: padded), !rawBytes.isEmpty else {
+            return rawText
+        }
+
+        let v2Magic = Data([0xA7, 0xE4, 0x1D, 0x02])
+        if rawBytes.count >= 52 && rawBytes.prefix(4) == v2Magic {
+            if let pt = decryptV2(rawBytes, source: source, author: author) {
+                return pt
+            }
+        }
+        if rawBytes.count % 16 == 0 {
+            if let pt = decryptV1(rawBytes, source: source, author: author) {
+                return pt
+            }
+        }
+        return rawText
+    }
+
+    private nonisolated static func decryptV1(_ raw: Data, source: String, author: String) -> String? {
+        var mdInput = Data("com.vbook.app".utf8)
+        mdInput.append(contentsOf: source.utf8)
+        mdInput.append(contentsOf: author.utf8)
+        let md5Hex = Insecure.MD5.hash(data: mdInput).map { String(format: "%02x", $0) }.joined()
+        let key = Data(SHA256.hash(data: Data(md5Hex.utf8)))
+        var out = Data(count: raw.count + kCCBlockSizeAES128)
+        var numOut = 0
+        let status = out.withUnsafeMutableBytes { outBuf in
+            raw.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    CCCrypt(
+                        CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionPKCS7Padding),
+                        keyBuf.baseAddress, kCCKeySizeAES256,
+                        nil,
+                        inBuf.baseAddress, raw.count,
+                        outBuf.baseAddress, outBuf.count,
+                        &numOut
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return String(data: out.prefix(numOut), encoding: .utf8)
+    }
+
+    private nonisolated static func decryptV2(_ raw: Data, source: String, author: String) -> String? {
+        guard raw.count >= 52 else { return nil }
+        let iv = raw.subdata(in: 4..<20)
+        let ct = raw.subdata(in: 20..<(raw.count - 32))
+        let mac = raw.subdata(in: (raw.count - 32)..<raw.count)
+
+        let baseKeyHex = "a973cd842ce755bffa18d66e9b3288c10da6db4ff7209d69e43f76b229c58ad3"
+        let postSeedHex = "73259fee57f43b69a20dd62e4188641cff5aa336dd0748912a60ceb57ceb12af"
+        guard let baseKey = hexToData(baseKeyHex), let postSeed = hexToData(postSeedHex) else { return nil }
+
+        let srcData = Data(source.utf8)
+        let autData = Data(author.utf8)
+        var info = Data("vbook-src-v2".utf8)
+        info.append(srcData)
+        info.append(autData)
+
+        var ikmInput = Data(baseKey)
+        ikmInput.append(srcData)
+        ikmInput.append(autData)
+        let ikm = Data(SHA256.hash(data: ikmInput))
+        let prk = Data(HMAC<SHA256>.authenticationCode(for: ikm, using: SymmetricKey(data: iv)))
+
+        var encInput = Data(info)
+        encInput.append(0x01)
+        let encKey = Data(HMAC<SHA256>.authenticationCode(for: encInput, using: SymmetricKey(data: prk)))
+
+        var macInput = Data(encKey)
+        macInput.append(info)
+        macInput.append(0x02)
+        let macKey = Data(HMAC<SHA256>.authenticationCode(for: macInput, using: SymmetricKey(data: prk)))
+
+        let calcMac = Data(HMAC<SHA256>.authenticationCode(for: raw.subdata(in: 0..<(raw.count - 32)), using: SymmetricKey(data: macKey)))
+        guard calcMac == mac else { return nil }
+
+        var cryptor: CCCryptorRef?
+        let createSt = iv.withUnsafeBytes { ivBuf in
+            encKey.withUnsafeBytes { keyBuf in
+                CCCryptorCreateWithMode(
+                    CCOperation(kCCDecrypt),
+                    CCMode(kCCModeCTR),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding),
+                    ivBuf.baseAddress,
+                    keyBuf.baseAddress,
+                    kCCKeySizeAES256,
+                    nil, 0, 0,
+                    CCModeOptions(kCCModeOptionCTR_BE),
+                    &cryptor
+                )
+            }
+        }
+        guard createSt == kCCSuccess, let cryptor else { return nil }
+        defer { CCCryptorRelease(cryptor) }
+
+        var pt = Data(count: ct.count)
+        var outLen = 0
+        let upSt = ct.withUnsafeBytes { inBuf in
+            pt.withUnsafeMutableBytes { outBuf in
+                CCCryptorUpdate(cryptor, inBuf.baseAddress, ct.count, outBuf.baseAddress, ct.count, &outLen)
+            }
+        }
+        guard upSt == kCCSuccess else { return nil }
+        pt = pt.prefix(outLen)
+
+        var skInput = Data(postSeed)
+        skInput.append(srcData)
+        skInput.append(autData)
+        skInput.append(iv)
+        let streamKey = Data(SHA256.hash(data: skInput))
+
+        let blockCount = (pt.count + 31) / 32
+        for blk in 0..<blockCount {
+            var ksIn = Data(streamKey)
+            var le = UInt32(blk).littleEndian
+            withUnsafeBytes(of: &le) { ksIn.append(contentsOf: $0) }
+            let ks = Data(SHA256.hash(data: ksIn))
+            let start = blk * 32
+            let end = min(start + 32, pt.count)
+            for j in 0..<(end - start) {
+                pt[start + j] ^= ks[j]
+            }
+        }
+        return String(data: pt, encoding: .utf8)
+    }
+
+    private nonisolated static func hexToData(_ hex: String) -> Data? {
+        guard hex.count % 2 == 0 else { return nil }
+        var out = Data(capacity: hex.count / 2)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let b = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            out.append(b)
+            idx = next
+        }
+        return out
     }
 }
 
@@ -441,7 +638,8 @@ enum VBookJSRuntime {
                     code: expandedCode,
                     pluginID: package.pluginID,
                     baseHost: package.baseHost,
-                    arguments: arguments
+                    arguments: arguments,
+                    configDefaults: package.manifest.defaultConfigValues
                 )
                 cont.resume(returning: result)
             }
@@ -462,6 +660,7 @@ enum VBookJSRuntime {
         pluginID: String,
         baseHost: String,
         arguments: [String] = [],
+        configDefaults: [String: String] = [:],
         mockFetch: ((String, [String: Any]) -> (status: Int, url: String, headers: [String: String], body: Data))? = nil
     ) -> VBookJSResult {
         guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
@@ -599,7 +798,9 @@ enum VBookJSRuntime {
             }
 
             let http = box.response as? HTTPURLResponse
-            let status = http?.statusCode ?? (box.data != nil ? 200 : 504)
+            var status = http?.statusCode ?? (box.data != nil ? 200 : 504)
+            var finalData = box.data ?? Data()
+            var resolvedURLString = http?.url?.absoluteString ?? finalURL.absoluteString
             var respHeaders: [String: String] = [:]
             if let all = http?.allHeaderFields {
                 var strFields: [String: String] = [:]
@@ -614,13 +815,81 @@ enum VBookJSRuntime {
                     for c in newCookies { HTTPCookieStorage.shared.setCookie(c) }
                 }
             }
+
+            let rawText = TextEncodingDecoder.decode(finalData)
+                ?? String(data: finalData, encoding: .utf8)
+                ?? ""
+            let cfMitigated = (respHeaders["cf-mitigated"] ?? "").lowercased().contains("challenge")
+            let looksCF = (status == 403 || status == 503 || cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rawText, title: ""))
+            if looksCF, method == "GET" {
+                let wantsJSON = (respHeaders["content-type"] ?? "").lowercased().contains("json")
+                    || (req.value(forHTTPHeaderField: "Accept") ?? "").lowercased().contains("json")
+                    || finalURL.path.lowercased().contains("/api/")
+                let sameHostOrigin = URL(string: "\(finalURL.scheme ?? "https")://\(finalURL.host ?? "")/") ?? finalURL
+                let refererHeader = req.value(forHTTPHeaderField: "Referer")
+                let cfSem = DispatchSemaphore(value: 0)
+                final class CFBox: @unchecked Sendable {
+                    var status: Int?
+                    var url: String?
+                    var data: Data?
+                }
+                let cfBox = CFBox()
+                Task.detached(priority: .userInitiated) {
+                    if wantsJSON,
+                       let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(
+                           url: finalURL,
+                           origin: sameHostOrigin,
+                           timeout: 14.0
+                       ),
+                       !jsonData.isEmpty {
+                        cfBox.status = 200
+                        cfBox.url = finalURL.absoluteString
+                        cfBox.data = jsonData
+                    } else if case .html(let renderedHTML, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                        url: finalURL,
+                        referer: refererHeader,
+                        timeout: 14.0
+                    ), !renderedHTML.isEmpty {
+                        var payloadText = renderedHTML
+                        if wantsJSON,
+                           let preStart = payloadText.range(of: "<pre", options: .caseInsensitive),
+                           let gt = payloadText[preStart.upperBound...].firstIndex(of: ">"),
+                           let preEnd = payloadText.range(of: "</pre>", options: .caseInsensitive, range: payloadText.index(after: gt)..<payloadText.endIndex) {
+                            let inner = String(payloadText[payloadText.index(after: gt)..<preEnd.lowerBound])
+                                .replacingOccurrences(of: "&quot;", with: "\"")
+                                .replacingOccurrences(of: "&amp;", with: "&")
+                                .replacingOccurrences(of: "&lt;", with: "<")
+                                .replacingOccurrences(of: "&gt;", with: ">")
+                            if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                payloadText = inner
+                            }
+                        }
+                        if let d = payloadText.data(using: .utf8) {
+                            cfBox.status = 200
+                            cfBox.url = navURL.absoluteString
+                            cfBox.data = d
+                        }
+                    }
+                    cfSem.signal()
+                }
+                _ = cfSem.wait(timeout: .now() + 16.0)
+                if let cfStatus = cfBox.status, let cfData = cfBox.data, !cfData.isEmpty {
+                    status = cfStatus
+                    finalData = cfData
+                    resolvedURLString = cfBox.url ?? resolvedURLString
+                    if wantsJSON {
+                        respHeaders["content-type"] = "application/json; charset=utf-8"
+                    }
+                }
+            }
+
             let out: [String: Any] = [
                 "ok": (200..<300).contains(status),
                 "status": status,
                 "statusText": HTTPURLResponse.localizedString(forStatusCode: status),
-                "url": http?.url?.absoluteString ?? finalURL.absoluteString,
+                "url": resolvedURLString,
                 "headers": respHeaders,
-                "bodyBase64": (box.data ?? Data()).base64EncodedString()
+                "bodyBase64": finalData.base64EncodedString()
             ]
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
                 return s
@@ -775,6 +1044,9 @@ enum VBookJSRuntime {
 
         // 5) Inject vBook JS Standard Library Prelude (`Response`, `Html`, `fetch`, `Http`, `UserAgent`, `Console`, `Log`, `localStorage`, `Base64`, `sleep`, `Engine`)
         ctx.evaluateScript(Self.vbookPreludeJS)
+        for (cfgKey, cfgVal) in configDefaults {
+            ctx.setObject(cfgVal, forKeyedSubscript: cfgKey as NSString)
+        }
 
         // 6) Evaluate plugin script and invoke `execute(...arguments)`
         ctx.evaluateScript(code)
@@ -825,9 +1097,9 @@ enum VBookJSRuntime {
         android: function() { return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"; },
         chrome: function() { return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"; }
     };
-    var Console = { log: function() {}, error: function() {} };
-    var Log = { log: function() {}, error: function() {} };
-    var console = { log: function() {}, warn: function() {}, error: function() {} };
+    var Console = { log: function() {}, d: function() {}, i: function() {}, w: function() {}, e: function() {}, error: function() {} };
+    var Log = { log: function() {}, d: function() {}, i: function() {}, w: function() {}, e: function() {}, error: function() {} };
+    var console = { log: function() {}, debug: function() {}, info: function() {}, warn: function() {}, error: function() {} };
     var localStorage = {
         getItem: function(k) { var v = __storeGet(String(k)); return v === null ? null : String(v); },
         setItem: function(k, v) { __storeSet(String(k), String(v)); },
@@ -903,6 +1175,7 @@ enum VBookJSRuntime {
     __VElement.prototype.first = function() { return this; };
     __VElement.prototype.last = function() { return this; };
     __VElement.prototype.eq = function(i) { return (i === 0) ? this : new __VElement(0); };
+    __VElement.prototype.isEmpty = function() { return !this._id; };
     __VElement.prototype.toString = function() { return this.html(); };
 
     function __VElements(list) {
@@ -1011,14 +1284,17 @@ enum VBookJSRuntime {
             var _html = "";
             var _url = "";
             return {
+                setUserAgent: function() { return this; },
+                block: function() { return this; },
+                urls: function() { return []; },
                 launch: function(url, timeout) {
                     _url = String(url || "");
-                    var res = fetch(_url, { method: "GET", timeout: timeout || 10000 });
+                    var res = fetch(_url, { method: "GET", headers: { "Accept": "text/html,application/xhtml+xml,application/json,*/*" }, timeout: timeout || 12000 });
                     _html = res.text("utf-8") || "";
                     _doc = Html.parse(_html, res.url || _url);
                     return this;
                 },
-                launchAsync: function(url) { return this.launch(url, 10000); },
+                launchAsync: function(url) { return this.launch(url, 12000); },
                 callJs: function() { return ""; },
                 waitUrl: function() { return _url; },
                 html: function() { return _doc; },

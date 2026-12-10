@@ -1,3 +1,5 @@
+/* __meine_env_guard__ */
+if (typeof globalThis.env === "undefined") { globalThis.env = { getUserVariables: function () { return {}; } }; }
 "use strict";
 Object.defineProperty(exports, "__esModule", {
     value: true
@@ -832,3 +834,49 @@ module.exports = {
     getLyric,
     getMusicComments,
 };
+/* __meine_wangyi_media_lrc_wrap__ */
+(function () {
+  var mod = module.exports;
+  if (!mod) return;
+  var axiosRef = require("axios");
+  var origSearch = mod.search;
+  var origGetMedia = mod.getMediaSource;
+  if (typeof origSearch === "function") {
+    mod.search = async function (query, page, type) {
+      var res = null;
+      try { res = await origSearch(query, page, type); } catch (e) {}
+      if ((!res || !Array.isArray(res.data) || !res.data.length) && type === "lyric") {
+        try { res = await origSearch(query, page, "music"); } catch (e2) {}
+      }
+      return res || { isEnd: true, data: [] };
+    };
+  }
+  mod.getMediaSource = async function (musicItem, quality) {
+    try {
+      if (typeof origGetMedia === "function") {
+        var r = await origGetMedia(musicItem, quality);
+        if (r && r.url && /^https?:\/\//i.test(String(r.url))) return r;
+      }
+    } catch (e) {}
+    var id = musicItem && musicItem.id;
+    if (id && /^\d+$/.test(String(id))) {
+      var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
+      for (var q of ["320k", "128k"]) {
+        try {
+          var kr = await axiosRef.get("https://yy.kxwa.top/lx/api/", { params: { source: "wy", id: String(id), quality: q }, headers: { "User-Agent": UA }, timeout: 6000 });
+          var kd = kr.data;
+          if (typeof kd === "string") { try { kd = JSON.parse(kd.trim()); } catch (e) {} }
+          if (kd && Number(kd.code) === 200 && kd.url && /^https?:\/\//i.test(String(kd.url))) {
+            return { url: String(kd.url), headers: { "User-Agent": UA } };
+          }
+        } catch (e) {}
+      }
+      try {
+        var br = await axiosRef.get("https://api.bileizhen.top/api/netease", { params: { id: String(id), level: "exhigh" }, headers: { "User-Agent": UA }, maxRedirects: 0, validateStatus: function () { return true; }, timeout: 6000 });
+        var loc = br.headers && (br.headers.location || br.headers.Location);
+        if (loc && /^https?:\/\//i.test(String(loc))) return { url: String(loc), headers: { "User-Agent": UA } };
+      } catch (e) {}
+    }
+    return null;
+  };
+})();

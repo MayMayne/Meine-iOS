@@ -368,6 +368,28 @@ function parseListResponse(html, $url) {
 // ===== HÀM TẠO KHỐI LIST PHIM END ======
 
 // ===== HÀM TẠO KHỐI CHI TIẾT PHIM BEGIN ======
+function decodeHTMLtext(str) {
+    if (!str) return "";
+    return String(str)
+        .replace(/&#(\d+);/g, function (_, dec) { return String.fromCharCode(parseInt(dec, 10)); })
+        .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) { return String.fromCharCode(parseInt(hex, 16)); })
+        .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+        .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").trim();
+}
+function getparam(url, key) {
+    try {
+        var q = String(url || "").split("?")[1] || "";
+        q = q.split("#")[0];
+        var parts = q.split("&");
+        for (var i = 0; i < parts.length; i++) {
+            var eq = parts[i].indexOf("=");
+            var k = eq >= 0 ? decodeURIComponent(parts[i].slice(0, eq)) : decodeURIComponent(parts[i]);
+            if (k === key) return eq >= 0 ? decodeURIComponent(parts[i].slice(eq + 1).replace(/\+/g, " ")) : "";
+        }
+    } catch (e) {}
+    return "";
+}
+
 function parseMovieDetail(html, url) {
     log("parseMovieDetail[url]: \n" + url);
     try {

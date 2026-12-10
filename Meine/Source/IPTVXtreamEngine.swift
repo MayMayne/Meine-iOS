@@ -1081,12 +1081,30 @@ actor IPTVEPGStore {
             return
         }
         let task = Task<Void, Never> {
+            var fetchedData: Data? = nil
             var req = URLRequest(url: url)
             req.timeoutInterval = 22
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            guard let (rawData, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                  rawData.count <= 28 * 1024 * 1024 else { return }
+            if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               let status = (resp as? HTTPURLResponse)?.statusCode,
+               (200..<300).contains(status),
+               d.count <= 28 * 1024 * 1024 {
+                let prefix = String(decoding: d.prefix(2048), as: UTF8.self)
+                if !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: prefix, title: "") {
+                    fetchedData = d
+                }
+            }
+            if fetchedData == nil {
+                if let cfData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: url, timeout: 14.0),
+                   cfData.count <= 28 * 1024 * 1024 {
+                    fetchedData = cfData
+                } else if case .html(let rendered, _) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: nil, timeout: 12.0),
+                          let d = rendered.data(using: .utf8),
+                          d.count <= 28 * 1024 * 1024 {
+                    fetchedData = d
+                }
+            }
+            guard let rawData = fetchedData, rawData.count <= 28 * 1024 * 1024 else { return }
             let decompressed = IPTVExtendedParser.gunzipIfNeeded(rawData, maxOutputBytes: 48 * 1024 * 1024)
             let rawText = String(data: decompressed, encoding: .utf8) ?? String(data: decompressed, encoding: .isoLatin1) ?? ""
             guard rawText.contains("<programme") else { return }

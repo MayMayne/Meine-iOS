@@ -264,10 +264,7 @@ function parseDetailResponse(apiResponseJson, url) {
         mimeType: "application/x-mpegURL",
         isEmbed: false,
         headers: { "User-Agent": "Mozilla/5.0", "Referer": "https://phimapi.com" },
-       skipTimes: [
-     // Bỏ qua 30s quảng cáo ở phút 2:00 -> 2:30
-          { start: 890, end: 935, type: "ad" }     // Bỏ qua 28s quảng cáo ở phút 15:00 -> 15:28
-        ],
+        skipTimes: [],
       subtitles: []
     });
   } catch (e){

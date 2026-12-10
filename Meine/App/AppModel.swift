@@ -295,6 +295,7 @@ final class AppModel {
     nonisolated static let defaultVaxMovieBundleID = SourceID(rawValue: "vax.meine.movie")
     nonisolated static let defaultVaxAnimeBundleID = SourceID(rawValue: "vax.meine.anime")
     nonisolated static let defaultVaxShortBundleID = SourceID(rawValue: "vax.meine.short")
+    nonisolated static let defaultVaxTVBundleID = SourceID(rawValue: "vax.meine.tv")
     nonisolated static let defaultMeineMusicBundleID = SourceID(rawValue: "meine.music.bundle")
 
     private static let preferredMusicQualityDefaultsKey = "meine.audio.preferredQuality.v1"
@@ -312,6 +313,7 @@ final class AppModel {
         case .movie: return defaultVaxMovieBundleID
         case .anime: return defaultVaxAnimeBundleID
         case .short: return defaultVaxShortBundleID
+        case .tv: return defaultVaxTVBundleID
         }
     }
 
@@ -359,6 +361,7 @@ final class AppModel {
                 || src.id == Self.defaultVaxMovieBundleID
                 || src.id == Self.defaultVaxAnimeBundleID
                 || src.id == Self.defaultVaxShortBundleID
+                || src.id == Self.defaultVaxTVBundleID
                 || src.id == Self.defaultMeineMusicBundleID {
                 return false
             }
@@ -6352,7 +6355,8 @@ final class AppModel {
                         Self.defaultVaxNovelBundleID.rawValue,
                         Self.defaultVaxMovieBundleID.rawValue,
                         Self.defaultVaxAnimeBundleID.rawValue,
-                        Self.defaultVaxShortBundleID.rawValue
+                        Self.defaultVaxShortBundleID.rawValue,
+                        Self.defaultVaxTVBundleID.rawValue
                     ]
                     var rebrandedSIDs: [String] = []
                     for sIdx in migratedSources.indices {

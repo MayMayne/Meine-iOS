@@ -7,6 +7,58 @@
   "verifiedAt": "2026-12-10",
   "plugins": [
     {
+      "id": "spotify_vn_charts",
+      "key": "spotify_vn",
+      "name": "Spotify (Việt Nam & Global · Full Track)",
+      "author": "Meine Audio Team",
+      "version": "1.0.0",
+      "engine": "musicfree",
+      "kind": "music",
+      "file": "sources/meine/music/mf_spotify.js",
+      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_spotify.js",
+      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_spotify.js",
+      "description": "Spotify Top 50 Việt Nam, Viral 50 VN & Global Top 50 · Tự động tìm Hi-Fi Full Track (Không Preview 30s)"
+    },
+    {
+      "id": "apple_music_charts",
+      "key": "apple_music_vn",
+      "name": "Apple Music (Việt Nam & Toàn Cầu · Full Track)",
+      "author": "Meine Audio Team",
+      "version": "1.0.1",
+      "engine": "musicfree",
+      "kind": "music",
+      "file": "sources/meine/music/mf_apple_music.js",
+      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_apple_music.js",
+      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_apple_music.js",
+      "description": "BXH Apple Music Việt Nam, US-UK, UK, K-Pop, J-Pop · Hi-Fi 320k/FLAC (Không Preview 30s)"
+    },
+    {
+      "id": "youtube_music_vn",
+      "key": "youtube_music_vn",
+      "name": "YouTube Music (V-Pop Hot & Global · Full Audio)",
+      "author": "Meine Audio Team",
+      "version": "1.0.1",
+      "engine": "musicfree",
+      "kind": "music",
+      "file": "sources/meine/music/mf_youtube_music.js",
+      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_youtube_music.js",
+      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_youtube_music.js",
+      "description": "V-Pop Thịnh Hành YouTube VN, Remix & Ballad Chill · Full Audio 320k/FLAC"
+    },
+    {
+      "id": "deezer_charts_vn",
+      "key": "deezer_charts_vn",
+      "name": "Deezer Charts (Việt Nam & Global · Full Track)",
+      "author": "Meine Audio Team",
+      "version": "1.0.0",
+      "engine": "musicfree",
+      "kind": "music",
+      "file": "sources/meine/music/mf_deezer_charts.js",
+      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_deezer_charts.js",
+      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_deezer_charts.js",
+      "description": "Deezer Top Vietnam & Global Top 50 · Full Track 320k/FLAC (Không Preview 30s)"
+    },
+    {
       "key": "mf_lrcmux",
       "name": "LrcMux (Word-Synced)",
       "engine": "musicfree",

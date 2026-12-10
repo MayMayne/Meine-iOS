@@ -9687,4 +9687,120 @@ final class MeineLogicTests: XCTestCase {
         let extracted = LyricsAPIResolver.extractLyrics(from: apiPayload)
         XCTAssertEqual(extracted, "[1000,1500](1000,500,0)Word (1500,500,0)Sync")
     }
+
+    @MainActor
+    func testV531TVRepoAndVBookTYTAndMusicPolyfills() async throws {
+        // 1) VaxRepoParser recognizes `tv.json`, `meine://tv`, and `AppModel.defaultVaxTVBundleID`
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL(VaxRepoParser.defaultTVRepoURL))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("meine://tv"))
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/tv.json"))
+        XCTAssertEqual(VaxRepoParser.normalizedIndexURL(from: "meine://tv"), VaxRepoParser.defaultTVRepoURL)
+        XCTAssertEqual(AppModel.defaultVaxBundleID(for: .tv), AppModel.defaultVaxTVBundleID)
+
+        let tvJSON = """
+        {
+          "schema": "meine.repo.v1",
+          "category": "tv",
+          "name": "Meine Truyền Hình & IPTV",
+          "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
+          "plugins": [
+            {
+              "key": "meine_iptv_m3u",
+              "id": "meine_iptv_m3u",
+              "name": "IPTV Việt Nam + EPG",
+              "version": "1.0.0",
+              "type": "iptvM3U",
+              "kind": "iptvM3U",
+              "m3uUrl": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u",
+              "epgUrl": "https://lichphatsong.io.vn/epg.xml"
+            },
+            {
+              "key": "tv360",
+              "id": "tv360",
+              "name": "TV360 Live",
+              "version": "1.1.1",
+              "type": "TV",
+              "file": "tv360_plugin.js",
+              "baseUrl": "https://tv360.vn"
+            }
+          ]
+        }
+        """
+        let tvRepo = try XCTUnwrap(VaxRepoParser.parseRepoIndex(
+            data: Data(tvJSON.utf8),
+            repoURL: VaxRepoParser.defaultTVRepoURL
+        ))
+        XCTAssertEqual(tvRepo.category, .tv)
+        XCTAssertEqual(tvRepo.plugins.count, 2)
+        let m3uUpstream = tvRepo.plugins[0].makeUpstreamDescriptor(rawBase: tvRepo.rawBaseURL, category: tvRepo.category)
+        XCTAssertEqual(m3uUpstream.kind, .iptvM3U)
+        XCTAssertEqual(m3uUpstream.config["m3uURL"]?.string, "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u")
+        XCTAssertEqual(m3uUpstream.config["epgURL"]?.string, "https://lichphatsong.io.vn/epg.xml")
+        let tv360Upstream = tvRepo.plugins[1].makeUpstreamDescriptor(rawBase: tvRepo.rawBaseURL, category: tvRepo.category)
+        XCTAssertEqual(tv360Upstream.kind, .vaxJS)
+        XCTAssertEqual(tv360Upstream.config["category"]?.string, "tv")
+
+        // 2) VaxJSRuntime exposes `getparam`, `getParam`, and `decodeHTMLtext` polyfills
+        let vaxPolyScript = """
+        function checkPoly(u, html) {
+          return JSON.stringify({
+            p1: getparam(u, "slug"),
+            p2: getParam(u, "ep"),
+            dec: decodeHTMLtext(html)
+          });
+        }
+        """
+        let vaxPolyOut = await VaxJSRuntime.shared.invoke(
+            script: vaxPolyScript,
+            fn: "checkPoly",
+            args: ["https://tv360.vn/watch?slug=vtv1&ep=02", "A &amp; B &#x27;C&#x27;"]
+        )
+        let vaxPolyJSON = vaxPolyOut.flatMap { $0.data(using: .utf8) }.flatMap { JSONValue.decodeFast(from: $0) }
+        XCTAssertEqual(vaxPolyJSON?["p1"]?.string, "vtv1")
+        XCTAssertEqual(vaxPolyJSON?["p2"]?.string, "02")
+        XCTAssertEqual(vaxPolyJSON?["dec"]?.string, "A & B 'C'")
+
+        // 3) VBook repo URL recognition (`vbook.json`, `tyt.json`), plaintext fallback, config defaults & `__VElement.isEmpty`
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook.json"))
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/tyt.json"))
+        XCTAssertEqual(
+            VBookPackageStore.decryptEncryptedVBookScriptIfNeeded("function execute() { return Response.success([]); }", source: "https://example.com", author: "Me"),
+            "function execute() { return Response.success([]); }"
+        )
+        let vbScript = """
+        function execute(arg) {
+          Log.d("testing");
+          Console.d("ok");
+          var doc = Html.parse("<div><p>Hello</p></div>");
+          var missing = doc.select(".nope").first().isEmpty();
+          var present = doc.select("p").first().isEmpty();
+          var b = Engine.newBrowser();
+          b.setUserAgent("UA").block(["ads"]);
+          return Response.success({ domain: typeof DOMAIN !== "undefined" ? DOMAIN : "", missing: missing, present: present, arg: arg });
+        }
+        """
+        let vbRes = VBookJSRuntime.runSynchronously(
+            code: vbScript,
+            pluginID: "test.v531",
+            baseHost: "https://example.com",
+            arguments: ["vbook"],
+            configDefaults: ["DOMAIN": "https://novel.example.com"]
+        )
+        XCTAssertTrue(vbRes.ok)
+        XCTAssertEqual(vbRes.dataJSON["domain"]?.string, "https://novel.example.com")
+        XCTAssertEqual(vbRes.dataJSON["missing"]?.bool, true)
+        XCTAssertEqual(vbRes.dataJSON["present"]?.bool, false)
+        XCTAssertEqual(vbRes.dataJSON["arg"]?.string, "vbook")
+
+        // 4) MusicFreeJSRuntime injects globalThis.env.getUserVariables()
+        let mfEnvTest = await MusicFreeJSRuntime.shared.evaluateForTesting("""
+            return {
+                hasEnv: typeof globalThis.env === 'object' && typeof globalThis.env.getUserVariables === 'function',
+                varsType: typeof globalThis.env.getUserVariables()
+            };
+        """)
+        XCTAssertEqual(mfEnvTest?["ok"]?.bool, true)
+        XCTAssertEqual(mfEnvTest?["value"]?["hasEnv"]?.bool, true)
+        XCTAssertEqual(mfEnvTest?["value"]?["varsType"]?.string, "object")
+    }
 }

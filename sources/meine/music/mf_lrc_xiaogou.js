@@ -413,3 +413,147 @@ module.exports = {
     getAlbumInfo,
     importMusicSheet,
 };
+
+/* __meine_lyric_resilient_wrap__ */
+(function () {
+  var mod = module.exports;
+  if (!mod || typeof mod !== "object") return;
+  var axiosRef = require("axios");
+  var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
+  if (Array.isArray(mod.supportedSearchType) && mod.supportedSearchType.indexOf("lyric") < 0) {
+    mod.supportedSearchType.push("lyric");
+  }
+  var origSearch = mod.search;
+  var origGetLyric = mod.getLyric;
+  var origGetMedia = mod.getMediaSource;
+  async function searchNetEaseFallback(q) {
+    try {
+      var res = await axiosRef.post(
+        "https://music.163.com/api/cloudsearch/pc",
+        "s=" + encodeURIComponent(String(q || "")) + "&type=1&offset=0&limit=10",
+        { headers: { "User-Agent": UA, "Referer": "https://music.163.com/", "Content-Type": "application/x-www-form-urlencoded" }, timeout: 6000 }
+      );
+      var d = res.data;
+      if (typeof d === "string") { try { d = JSON.parse(d.trim()); } catch (e) {} }
+      var songs = (d && d.result && Array.isArray(d.result.songs)) ? d.result.songs : [];
+      return songs.map(function (s) {
+        return {
+          id: "ne_fb_" + String(s.id || ""),
+          title: String(s.name || ""),
+          artist: (s.ar || s.artists || []).map(function (a) { return a.name; }).join(", "),
+          album: (s.al && s.al.name) || "",
+          duration: Math.round(Number(s.dt || 0) / 1000),
+          _neFallbackId: String(s.id || "")
+        };
+      });
+    } catch (e) { return []; }
+  }
+  async function resolveWyAudio(wyId) {
+    if (!wyId) return null;
+    for (var q of ["320k", "128k"]) {
+      try {
+        var kr = await axiosRef.get("https://yy.kxwa.top/lx/api/", { params: { source: "wy", id: String(wyId), quality: q }, headers: { "User-Agent": UA }, timeout: 6000 });
+        var kd = kr.data;
+        if (typeof kd === "string") { try { kd = JSON.parse(kd.trim()); } catch (e) {} }
+        if (kd && Number(kd.code) === 200 && kd.url && /^https?:\/\//i.test(String(kd.url))) {
+          return { url: String(kd.url), headers: { "User-Agent": UA } };
+        }
+      } catch (e) {}
+    }
+    try {
+      var br = await axiosRef.get("https://api.bileizhen.top/api/netease", { params: { id: String(wyId), level: "exhigh" }, headers: { "User-Agent": UA }, maxRedirects: 0, validateStatus: function () { return true; }, timeout: 6000 });
+      var loc = br.headers && (br.headers.location || br.headers.Location);
+      if (loc && /^https?:\/\//i.test(String(loc))) return { url: String(loc), headers: { "User-Agent": UA } };
+    } catch (e) {}
+    return null;
+  }
+  if (typeof origSearch === "function") {
+    mod.search = async function (query, page, type) {
+      var res = null;
+      try { res = await origSearch(query, page, type); } catch (e) {}
+      if ((!res || !Array.isArray(res.data) || !res.data.length) && type === "lyric") {
+        try { res = await origSearch(query, page, "music"); } catch (e2) {}
+      }
+      if ((!res || !Array.isArray(res.data) || !res.data.length)) {
+        var fb = await searchNetEaseFallback(query);
+        if (fb.length) return { isEnd: true, data: fb };
+      }
+      return res || { isEnd: true, data: [] };
+    };
+  }
+  mod.getMediaSource = async function (musicItem, quality) {
+    if (musicItem && musicItem._neFallbackId) {
+      var u0 = await resolveWyAudio(musicItem._neFallbackId);
+      if (u0) return u0;
+    }
+    if (typeof origGetMedia === "function") {
+      try {
+        var r = await origGetMedia(musicItem, quality);
+        if (r && r.url && /^https?:\/\//i.test(String(r.url))) return r;
+      } catch (e) {}
+    }
+    if (musicItem && (musicItem.title || musicItem.name)) {
+      var q = String(musicItem.title || musicItem.name || "") + " " + String(musicItem.artist || "");
+      var fb = await searchNetEaseFallback(q);
+      if (fb.length && fb[0]._neFallbackId) {
+        var u1 = await resolveWyAudio(fb[0]._neFallbackId);
+        if (u1) return u1;
+      }
+    }
+    return null;
+  };
+  mod.getLyric = async function (musicItem) {
+    if (musicItem && musicItem._neFallbackId) {
+      try {
+        var lr0 = await axiosRef.get("https://music.163.com/api/song/lyric", {
+          params: { id: musicItem._neFallbackId, lv: -1, tv: -1, yv: -1 },
+          headers: { "User-Agent": UA, "Referer": "https://music.163.com/" },
+          timeout: 6000
+        });
+        var lrc0 = (lr0.data && lr0.data.yrc && lr0.data.yrc.lyric) || (lr0.data && lr0.data.lrc && lr0.data.lrc.lyric) || "";
+        if (lrc0 && lrc0.length > 15) return { rawLrc: String(lrc0) };
+      } catch (e) {}
+    }
+    if (typeof origGetLyric === "function") {
+      try {
+        var r = await origGetLyric(musicItem);
+        var txt = r && (r.rawLrc || r.lyric || "");
+        if (txt && String(txt).length > 15) return r;
+      } catch (e) {}
+    }
+    if (musicItem && (musicItem.title || musicItem.name)) {
+      var t = String(musicItem.title || musicItem.name || "");
+      var a = String(musicItem.artist || "");
+      try {
+        var lm = await axiosRef.get("https://api.lrcmux.dev/api/lyrics", {
+          params: { title: t, artist: a },
+          headers: { "User-Agent": UA },
+          timeout: 6000
+        });
+        var ld = lm.data;
+        var lt = (ld && (ld.syncedLyrics || ld.elrc || ld.lrc || ld.plainLyrics)) || "";
+        if (lt && String(lt).length > 15) return { rawLrc: String(lt) };
+      } catch (e2) {}
+      try {
+        var lm2 = await axiosRef.get("https://api.lrcmux.dev/api/lyrics", { params: { title: t }, headers: { "User-Agent": UA }, timeout: 6000 });
+        var ld2 = lm2.data;
+        var lt2 = (ld2 && (ld2.syncedLyrics || ld2.elrc || ld2.lrc || ld2.plainLyrics)) || "";
+        if (lt2 && String(lt2).length > 15) return { rawLrc: String(lt2) };
+      } catch (e2b) {}
+      var fb = await searchNetEaseFallback(t + " " + a);
+      if (!fb.length) fb = await searchNetEaseFallback(t);
+      if (fb.length) {
+        try {
+          var lr2 = await axiosRef.get("https://music.163.com/api/song/lyric", {
+            params: { id: fb[0]._neFallbackId, lv: -1, tv: -1 },
+            headers: { "User-Agent": UA, "Referer": "https://music.163.com/" },
+            timeout: 6000
+          });
+          var lrc2 = (lr2.data && lr2.data.yrc && lr2.data.yrc.lyric) || (lr2.data && lr2.data.lrc && lr2.data.lrc.lyric) || "";
+          if (lrc2 && lrc2.length > 15) return { rawLrc: String(lrc2) };
+        } catch (e3) {}
+      }
+    }
+    return { rawLrc: "" };
+  };
+})();

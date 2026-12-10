@@ -534,16 +534,28 @@ function parseMovieDetail(html, $url) {
 function parseDetailResponse(html, url) {
     log("parseDetailResponse[url]: \n" + url);
     try {
-        var $stream = "";
-        var $type = "application/x-mpegURL";
-        if(url.indexOf("embed") > -1){
-            $stream = url;
-            $type = "";
+        var rawUrl = String(url || "").split("|")[0].trim();
+        var isDirectMedia = /\.(m3u8|mp4|mkv|webm|ts)(\?|$)/i.test(rawUrl);
+        if (isDirectMedia) {
+            return JSON.stringify({
+                "url": rawUrl,
+                "mimeType": /\.mp4(\?|$)/i.test(rawUrl) ? "video/mp4" : "application/x-mpegURL",
+                "isEmbed": false,
+                "headers": {
+                    "Referer": BASEURL + "/",
+                    "Origin": BASEURL,
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                },
+                "subtitles": []
+            });
         }
+        var $stream = rawUrl;
+        var $type = "";
         var customjs = runJS(BASEURL);
         return JSON.stringify({
             "url": $stream,
             "mimeType": $type,
+            "isEmbed": true,
             "headers": {
                 "Referer": BASEURL,
                 "Origin": BASEURL,

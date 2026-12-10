@@ -1968,6 +1968,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             'qs': qsModule,
             'big-integer': BigIntBox
         };
+        g.env = { getUserVariables: function() { return {}; } };
         g.require = function(name) {
             var clean = String(name || '').replace(/^node:/, '').trim();
             if (moduleMap[clean]) return moduleMap[clean];
@@ -2330,13 +2331,8 @@ actor LXAudioResolverPool {
 
     /// Default verified LX resolvers hosted under `sources/meine/music/` as automatic fallback when user only installed NetEase/Deezer!
     private static let builtInFallbackResolvers: [ResolverDescriptor] = [
-        ResolverDescriptor(key: "lx_hyw", name: "LX · HYW (320k)", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_hyw.js", platforms: ["wy", "tx", "kw"]),
-        ResolverDescriptor(key: "lx_fish", name: "LX · Fish", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_fish.js", platforms: ["wy", "tx", "mg"]),
-        ResolverDescriptor(key: "lx_jiexiang", name: "LX · JieXiang", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_jiexiang.js", platforms: ["tx", "kw"]),
-        ResolverDescriptor(key: "lx_suyin", name: "LX · SuYin (320k)", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_suyin.js", platforms: ["kw"]),
-        ResolverDescriptor(key: "lx_feichangdao", name: "LX · FeiChangDao", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_feichangdao.js", platforms: ["kw"]),
-        ResolverDescriptor(key: "lx_helloworld", name: "LX · HelloWorld", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_helloworld.js", platforms: ["tx", "mg"]),
-        ResolverDescriptor(key: "lx_xinglan", name: "LX · XingLan", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_xinglan.js", platforms: ["tx", "kw"])
+        ResolverDescriptor(key: "lx_meine_hifi", name: "LX · Meine Hi-Fi (Multi-Source)", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_meine_hifi.js", platforms: ["wy", "tx", "kw", "kg", "mg"]),
+        ResolverDescriptor(key: "lx_xinghai", name: "LX · XingHai (KuWo/NetEase)", scriptURL: "\(MeineMusicRepoIndex.defaultRawBaseURL)/lx_xinghai.js", platforms: ["kw", "wy"])
     ]
 
     func resolve(
@@ -4018,7 +4014,7 @@ enum MeineMusicUpstreamEngine {
             budgetSeconds: 6.5
         )
         let searchRes: JSONValue?
-        if let lyricSearch {
+        if let lyricSearch, !(lyricSearch["data"]?.array ?? lyricSearch.array ?? []).isEmpty {
             searchRes = lyricSearch
         } else {
             searchRes = await MusicFreeJSRuntime.shared.invoke(

@@ -749,18 +749,53 @@ function parseDetailResponse(html, url) {
         var pageHtml = html || "";
         var refUrl = getCleanReferer(url || "");
 
-        // Thu thập tất cả các candidate server từ các thẻ data-link
+        // Thu thập tất cả các candidate server từ các thẻ data-link VÀ giải mã realObj (_0xS)
         var servers = [];
+        var seenLinks = {};
+        function _addServer(sName, sLink) {
+            if (!sLink || sLink.indexOf("http") !== 0 || seenLinks[sLink]) return;
+            seenLinks[sLink] = 1;
+            servers.push({ name: sName || "Server", link: sLink });
+        }
         var tagMatch = pageHtml.match(/<a[^>]*data-link=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi) || [];
         for (var i = 0; i < tagMatch.length; i++) {
             var t = tagMatch[i];
             var lMatch = t.match(/data-link=["']([^"']+)["']/i);
             if (lMatch && lMatch[1]) {
-                var sLink = lMatch[1].trim();
-                var sName = t.replace(/<[^>]+>/g, "").trim().replace(/\s+/g, " ");
-                servers.push({ name: sName, link: sLink });
+                _addServer(t.replace(/<[^>]+>/g, "").trim().replace(/\s+/g, " "), lMatch[1].trim());
             }
         }
+        try {
+            var realM = pageHtml.match(/realObj\s*=\s*JSON\.parse\s*\(\s*atob\s*\(\s*["']([A-Za-z0-9+/=]+)["']\s*\)\s*\)/);
+            var saltM = pageHtml.match(/const\s+_0xS\s*=\s*["']([^"']*)["']/);
+            var salt = saltM ? saltM[1] : "";
+            var decB64 = function(b64) {
+                if (typeof BASE64 !== "undefined" && typeof BASE64.decode === "function") return BASE64.decode(b64);
+                if (typeof atob === "function") return atob(b64);
+                return "";
+            };
+            var dataMap = null;
+            if (realM && realM[1]) {
+                try { dataMap = JSON.parse(decB64(realM[1])); } catch (e0) {}
+            }
+            if (!dataMap) {
+                var oM = pageHtml.match(/const\s+_0xData\s*=\s*(\{[\s\S]*?\})\s*;/);
+                if (oM && oM[1]) {
+                    try { dataMap = JSON.parse(oM[1]); } catch (e1) {}
+                }
+            }
+            if (dataMap && typeof dataMap === "object") {
+                for (var dk in dataMap) {
+                    if (!Object.prototype.hasOwnProperty.call(dataMap, dk)) continue;
+                    var arr = dataMap[dk];
+                    if (!Array.isArray(arr)) continue;
+                    var rev = arr.join("").split("").reverse().join("");
+                    if (salt) rev = rev.split(salt).join("");
+                    var u = decB64(rev);
+                    if (u && u.indexOf("http") === 0) _addServer("SV-" + dk, u.trim());
+                }
+            }
+        } catch (eDec) {}
 
         var hdcCandidate = null;
         var tiktokCandidate = null;
@@ -814,12 +849,29 @@ function parseDetailResponse(html, url) {
             if (chosen === tiktokCandidate && tkInfo && tkInfo.edgeUrl) {
                 targetUrl = tkInfo.edgeUrl;
             }
+            if (targetUrl.indexOf("player.php") !== -1 && targetUrl.indexOf("link=") !== -1) {
+                var pm = targetUrl.match(/[?&]link=([^&#]+)/i);
+                if (pm && pm[1]) {
+                    var directU = decodeURIComponent(pm[1]);
+                    if (directU.indexOf("http") === 0) {
+                        return JSON.stringify({
+                            url: directU,
+                            mimeType: /\.mp4/i.test(directU) ? "video/mp4" : "application/x-mpegURL",
+                            isEmbed: false,
+                            headers: { "User-Agent": "Mozilla/5.0", "Referer": refUrl || "https://phimnganhdc.com/" },
+                            subtitles: tkSubs
+                        });
+                    }
+                }
+            }
             return JSON.stringify({
                 url: targetUrl,
-                isEmbed: true,
+                mimeType: "text/html",
+                isEmbed: false,
                 headers: {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                     "Referer": refUrl || "https://phimnganhdc.com/",
+                    "Sniffer": "true",
                     "Stream-Regex": ".*(\\.m3u8|\\.mp4|/hls/|master\\.txt).*",
                     "Custom-Js": _buildSnifferJsHdc(),
                     "Block-Ads": "true"
@@ -834,10 +886,12 @@ function parseDetailResponse(html, url) {
             if (frame.indexOf("//") === 0) frame = "https:" + frame;
             return JSON.stringify({
                 url: frame,
-                isEmbed: true,
+                mimeType: "text/html",
+                isEmbed: false,
                 headers: {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                     "Referer": refUrl || "https://phimnganhdc.com/",
+                    "Sniffer": "true",
                     "Custom-Js": _buildSnifferJsHdc(),
                     "Block-Ads": "true"
                 },
@@ -873,10 +927,12 @@ function parseEmbedResponse(html, url, datasend) {
             if (tkInfo && tkInfo.edgeUrl) {
                 return JSON.stringify({
                     url: tkInfo.edgeUrl,
-                    isEmbed: true,
+                    mimeType: "text/html",
+                    isEmbed: false,
                     headers: {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                         "Referer": "https://phimnganhdc.com/",
+                        "Sniffer": "true",
                         "Custom-Js": _buildSnifferJsHdc(),
                         "Block-Ads": "true"
                     },
@@ -910,10 +966,28 @@ function parseEmbedResponse(html, url, datasend) {
             if (frame.indexOf("//") === 0) frame = "https:" + frame;
             return JSON.stringify({
                 url: frame,
-                isEmbed: true,
+                mimeType: "text/html",
+                isEmbed: false,
                 headers: {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                     "Referer": getCleanReferer(cleanUrl),
+                    "Sniffer": "true",
+                    "Custom-Js": _buildSnifferJsHdc(),
+                    "Block-Ads": "true"
+                },
+                subtitles: []
+            });
+        }
+
+        if (cleanUrl && cleanUrl.indexOf("http") === 0) {
+            return JSON.stringify({
+                url: cleanUrl,
+                mimeType: "text/html",
+                isEmbed: false,
+                headers: {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Referer": getCleanReferer(cleanUrl),
+                    "Sniffer": "true",
                     "Custom-Js": _buildSnifferJsHdc(),
                     "Block-Ads": "true"
                 },

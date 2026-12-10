@@ -1,0 +1,261 @@
+{
+  "metadata": {
+    "author": "Meine · vBook Curated",
+    "description": "Kho 23 nguồn vBook Việt Nam & quốc tế đã giải mã sạch và kiểm chứng đầy đủ danh sách, mục lục, nội dung chương/ảnh."
+  },
+  "data": [
+    {
+      "name": "Wiki Dịch",
+      "author": "vBook",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/wiki_dich.zip",
+      "version": 29,
+      "source": "https://wikicv.org",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/wiki_dich.png",
+      "description": "Đọc truyện trên trang Wiki Dịch, review ở thông tin truyện",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Truyện QQ",
+      "author": "vBook",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyen_qq.zip",
+      "version": 25,
+      "source": "https://truyenqqko.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyen_qq.png",
+      "description": "Đọc truyện trên trang Truyện QQ",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "D Truyện",
+      "author": "vBook",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/d_truyen.zip",
+      "version": 8,
+      "source": "https://wetruyen.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/d_truyen.png",
+      "description": "Đọc truyện trên trang D Truyện",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "TruyenHayVN",
+      "author": "vBook",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyenhayvn.zip",
+      "version": 4,
+      "source": "https://truyenhay.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyenhayvn.png",
+      "description": "Đọc truyện trên trang TruyenHayVN (truyenhay.com)",
+      "type": "novel",
+      "locale": "vi"
+    },
+    {
+      "name": "Bàn Long",
+      "author": "vBook",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/ban_long.zip",
+      "version": 8,
+      "source": "https://blhvip.vn",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/ban_long.png",
+      "description": "Đọc truyện trên Bàn Long (blhvip.vn)",
+      "type": "novel",
+      "locale": "vi"
+    },
+    {
+      "name": "Weeb Central",
+      "author": "vBook",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/weeb_central.zip",
+      "version": 3,
+      "source": "https://weebcentral.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/weeb_central.png",
+      "description": "Read manga, manhwa and manhua on Weeb Central",
+      "type": "comic",
+      "locale": "en"
+    },
+    {
+      "name": "Đọc Truyện 14",
+      "author": "B",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/oc_truyen_14.zip",
+      "version": 8,
+      "source": "https://doctruyen14.biz/",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/oc_truyen_14.png",
+      "description": "Đọc Truyện 14 là trang đọc truyện chữ online.",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "truyendich.vn",
+      "author": "B",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyendich_vn.zip",
+      "version": 3,
+      "source": "https://truyendich.vn",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyendich_vn.png",
+      "description": "Đọc truyện trên trang truyendich",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "AkayTruyen",
+      "author": "ivanzzz",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/akaytruyen.zip",
+      "version": 3,
+      "source": "https://akaytruyen.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/akaytruyen.png",
+      "description": "Doc truyen tai AkayTruyen",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "NetTruyenViet",
+      "author": "Will Sun",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/nettruyenviet.zip",
+      "version": 2,
+      "source": "https://nettruyenviet10.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/nettruyenviet.png",
+      "description": "Đọc truyện trên trang nettruyenviet.com",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "dualeotruyenfull",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/dualeotruyenfull.zip",
+      "version": 5,
+      "source": "https://dualeotruyenfull.net",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/dualeotruyenfull.png",
+      "description": "Dưa Leo Truyện Full - Đọc truyện chữ online",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "MeTruyenSangTac",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/metruyensangtac.zip",
+      "version": 6,
+      "source": "https://metruyensangtac.vn",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/metruyensangtac.png",
+      "description": "MeTruyenSangTac - Nền tảng đọc truyện sáng tác miễn phí",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Storya",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/storya.zip",
+      "version": 12,
+      "source": "https://storya.click",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/storya.png",
+      "description": "Storya - Đọc truyện chữ online miễn phí",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Truyện Kim Dung",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyen_kim_dung.zip",
+      "version": 2,
+      "source": "https://truyenkimdung.net",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyen_kim_dung.png",
+      "description": "Đọc các bản dịch tiểu thuyết Kim Dung trên truyenkimdung.net",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Valvrareteam",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/valvrareteam.zip",
+      "version": 10,
+      "source": "https://valvrareteam.net",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/valvrareteam.png",
+      "description": "Light Novel Vietsub - Valvrareteam",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Wattpad - Tiếng Việt",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/wattpad_tieng_viet.zip",
+      "version": 22,
+      "source": "https://www.wattpad.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/wattpad_tieng_viet.png",
+      "description": "Đọc truyện tiếng Việt trên Wattpad",
+      "type": "novel",
+      "locale": "vi"
+    },
+    {
+      "name": "municipiodaboavista.com",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/municipiodaboavista_com.zip",
+      "version": 5,
+      "source": "https://www.municipiodaboavista.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/municipiodaboavista_com.png",
+      "description": "Đọc truyện tranh từ NetTruyen",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "TruyenDex",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyendex.zip",
+      "version": 35,
+      "source": "https://truyendex.cc/nettrom",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/truyendex.png",
+      "description": "Đọc truyện tranh từ TruyenDex (MangaDex Tiếng Việt)",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Bilibili TV",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/bilibili_tv.zip",
+      "version": 3,
+      "source": "https://www.bilibili.tv",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/bilibili_tv.png",
+      "description": "Anime Bilibili TV (Việt Nam) — phụ đề đa ngôn ngữ, tìm kiếm, thể loại. Nội dung cần đăng nhập: đăng nhập 1 lần trong trình duyệt của app (WebView) để xem ngay, hoặc dán cookie SESSDATA vào mục Cookie của extension để phát native 720P (chỉ cần 1 lần, tự lưu và tự dùng lại sau).",
+      "type": "video",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Bixiange",
+      "author": "Meo",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/bixiange.zip",
+      "version": 16,
+      "source": "https://m.bixiange.top",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/bixiange.png",
+      "description": "笔仙阁 - Truyện chữ Tiếng Trung online",
+      "type": "novel",
+      "locale": "zh_CN"
+    },
+    {
+      "name": "Rolia Scan",
+      "author": "Vearn",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/roliascan.zip",
+      "version": 3,
+      "source": "https://roliascan.com",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/roliascan.png",
+      "description": "Đọc manga, manhwa, manhua tiếng Anh từ Rolia Scan",
+      "type": "comic",
+      "locale": "en"
+    },
+    {
+      "name": "nTruyen",
+      "author": "kychi",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/ntruyen.zip",
+      "version": 14,
+      "source": "https://sstruyen.pics",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/ntruyen.png",
+      "description": "Đọc truyện từ sstruyen (ntruyen cũ)",
+      "type": "novel",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "[APP] TYT",
+      "author": "QuocBao · Meine Hybrid",
+      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/tyt.zip",
+      "version": 16,
+      "source": "https://tytnovel.info/",
+      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/tyt_icon.png",
+      "description": "Kho tiểu thuyết TYT đầy đủ bảng xếp hạng, đề cử, tìm kiếm & chương. Tự động dùng API/Web trực tiếp (kèm vượt Cloudflare trên Meine iOS) hoặc bridge nội bộ TYT khi cấu hình.",
+      "type": "novel",
+      "locale": "vi_VN"
+    }
+  ]
+}

@@ -71,12 +71,14 @@ struct PersonalSourceBuilderSheet: View {
         case vax(VaxRepoIndex)
         case meineMusic(MeineMusicRepoIndex)
         case keiyoushi(MihonRepoIndex)
+        case vbook(VBookRepoIndex)
 
         var id: String {
             switch self {
             case .vax(let r): return "vax:\(r.id)"
             case .meineMusic(let r): return "music:\(r.id)"
             case .keiyoushi(let r): return "kei:\(r.repoURL)"
+            case .vbook(let r): return "vbook:\(r.repoURL)"
             }
         }
     }
@@ -200,6 +202,20 @@ struct PersonalSourceBuilderSheet: View {
                     ) { shouldClose in
                         activePluginSheet = nil
                         if shouldClose { dismiss() }
+                    }
+                    .environment(app)
+                case .vbook(let repo):
+                    VBookRepoBrowserSheet(repo: repo) { manifest, _ in
+                        if let existingSourceID {
+                            app.appendUpstreams(manifest.upstreams, to: existingSourceID)
+                            app.showHUD("Đã thêm \(manifest.name) vào nguồn")
+                            activePluginSheet = nil
+                        } else {
+                            for up in manifest.upstreams where !draftUpstreams.contains(where: { $0.id == up.id }) {
+                                draftUpstreams.append(up)
+                            }
+                            activePluginSheet = nil
+                        }
                     }
                     .environment(app)
                 }
@@ -478,10 +494,19 @@ struct PersonalSourceBuilderSheet: View {
                 activePluginSheet = .vax(vaxRepo)
                 return
             }
+            if VBookRepoParser.isLikelyVBookRepoURL(trimmed),
+               let vbookRepo = try? await VBookRepoParser.fetchRepoIndex(from: trimmed), !vbookRepo.entries.isEmpty {
+                activePluginSheet = .vbook(vbookRepo)
+                return
+            }
             do {
                 let mihonRepo = try await MihonRepoParser.fetchAndParse(from: trimmed)
                 activePluginSheet = .keiyoushi(mihonRepo)
             } catch {
+                if let vbookRepo = try? await VBookRepoParser.fetchRepoIndex(from: trimmed), !vbookRepo.entries.isEmpty {
+                    activePluginSheet = .vbook(vbookRepo)
+                    return
+                }
                 app.showHUD("Không tải được kho nguồn từ URL này: \(error.localizedDescription)")
             }
         }

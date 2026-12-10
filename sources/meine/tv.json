@@ -7,6 +7,19 @@
   "verifiedAt": "2026-12-10",
   "plugins": [
     {
+      "key": "meine_iptv_m3u",
+      "id": "meine_iptv_m3u",
+      "name": "IPTV Việt Nam & Live Events (151+ Kênh + EPG)",
+      "version": "1.0.0",
+      "author": "Meine TV Team",
+      "type": "iptvM3U",
+      "kind": "iptvM3U",
+      "m3uUrl": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u",
+      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u",
+      "epgUrl": "https://lichphatsong.io.vn/epg.xml",
+      "description": "151+ kênh truyền hình VTV, HTV, VTVCab, SCTV, TVB Việt Nam, LIVE EVENTS thể thao & EPG lịch phát sóng chuẩn (đã lọc link sống HTTP 200)."
+    },
+    {
       "key": "tvlive",
       "id": "tvlive",
       "name": "IPTV Truyền Hình",

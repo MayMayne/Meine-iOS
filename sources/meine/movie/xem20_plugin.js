@@ -62,13 +62,19 @@ function _extractCookiesFromRes(res, jar) {
     if (raw2 instanceof Array) setC = raw2;
     else setC = [raw2];
   }
+  var flattened = [];
   for (var i = 0; i < setC.length; i++) {
-    var item = String(setC[i] || "").split(";")[0];
+    var rawHeader = String(setC[i] || "");
+    var pieces = rawHeader.split(/,(?=\s*[A-Za-z0-9_.-]+=)/);
+    for (var pi = 0; pi < pieces.length; pi++) flattened.push(pieces[pi]);
+  }
+  for (var fi = 0; fi < flattened.length; fi++) {
+    var item = String(flattened[fi] || "").split(";")[0].trim();
     var eq = item.indexOf("=");
     if (eq > 0) {
       var k = item.substring(0, eq).trim();
       var v = item.substring(eq + 1).trim();
-      if (k) jar[k] = v;
+      if (k && v && v.indexOf(",") === -1) jar[k] = v;
     }
   }
   return jar;
@@ -86,16 +92,16 @@ function _cookieJarToString(jar) {
 
 function _loginSharedAccount() {
   var now = Date.now();
-  if (_sharedCookieCache && now < _sharedCookieExpire) {
+  if (_sharedCookieCache && _sharedCookieCache.indexOf(",") === -1 && now < _sharedCookieExpire) {
     return _sharedCookieCache;
   }
 
   // Thử đọc từ localStorage nếu có
   try {
     if (typeof localStorage !== "undefined") {
-      var cached = localStorage.getItem("xem20_shared_session");
-      var exp = parseInt(localStorage.getItem("xem20_shared_expire") || "0", 10);
-      if (cached && exp && now < exp) {
+      var cached = localStorage.getItem("xem20_shared_session_v2");
+      var exp = parseInt(localStorage.getItem("xem20_shared_expire_v2") || "0", 10);
+      if (cached && cached.indexOf(",") === -1 && exp && now < exp) {
         _sharedCookieCache = cached;
         _sharedCookieExpire = exp;
         return cached;
@@ -145,8 +151,8 @@ function _loginSharedAccount() {
     _sharedCookieExpire = now + (12 * 3600 * 1000); // 12h
     try {
       if (typeof localStorage !== "undefined") {
-        localStorage.setItem("xem20_shared_session", finalCookie);
-        localStorage.setItem("xem20_shared_expire", String(_sharedCookieExpire));
+        localStorage.setItem("xem20_shared_session_v2", finalCookie);
+        localStorage.setItem("xem20_shared_expire_v2", String(_sharedCookieExpire));
       }
     } catch (e) {}
     console.log("[xem20] ✓ Đăng nhập tài khoản dùng chung thành công");
@@ -302,11 +308,12 @@ function getPrimaryCategories() {
 function getUrlList(slug, filtersJson) {
   var page = 1;
   try { page = JSON.parse(filtersJson || "{}").page || 1; } catch(e){}
-  if (slug === "moi-cap-nhat")   return BASE + "/loc-phim?sort=download_updated&page=" + page;
-  if (slug === "moi-co-ban-tai") return BASE + "/loc-phim?sort=download_created&page=" + page;
-  if (slug === "tai-nhieu")      return BASE + "/loc-phim?sort=download_total&page=" + page;
-  if (slug.indexOf("danh-sach/") === 0 || slug.indexOf("the-loai/") === 0)
-    return BASE + "/" + slug + "?page=" + page;
+  var cleanSlug = String(slug || "").replace(/^\/+/, "");
+  if (cleanSlug === "moi-cap-nhat")   return BASE + "/loc-phim?sort=download_updated&page=" + page;
+  if (cleanSlug === "moi-co-ban-tai") return BASE + "/loc-phim?sort=download_created&page=" + page;
+  if (cleanSlug === "tai-nhieu")      return BASE + "/loc-phim?sort=download_total&page=" + page;
+  if (cleanSlug.indexOf("danh-sach/") === 0 || cleanSlug.indexOf("the-loai/") === 0)
+    return BASE + "/" + cleanSlug + "?page=" + page;
   return BASE + "/loc-phim?sort=download_updated&page=" + page;
 }
 

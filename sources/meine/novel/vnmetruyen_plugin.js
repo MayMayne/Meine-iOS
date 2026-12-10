@@ -524,17 +524,19 @@ function parseDetailResponse(html, apiUrl, datasend) {
 
     /* ⭐ 2) Parse nội dung chính của .chapter-c (giữ nguyên order) */
     const parts = [];
-    Array.from(chapterC.children).forEach(el => {
+    const chNodes = chapterC.children ? Array.from(chapterC.children) : [];
+    chNodes.forEach(el => {
+      const tag = String(el.tagName || '').toUpperCase();
       /* Placeholder shadow → inject shadowContent */
-      if (el.tagName === 'DIV' && el.id === 'content-metruyenhot') {
+      if (tag === 'DIV' && el.id === 'content-metruyenhot') {
         if (shadowContent) parts.push(shadowContent);
         return;
       }
 
-      if (el.tagName !== 'P') return;
+      if (tag !== 'P') return;
 
       /* Skip junk "Bạn đang đọc truyện mới tại Metruyen_hot..." */
-      if (el.classList.contains('ms-b')) return;
+      if (el.classList && el.classList.contains('ms-b')) return;
 
       /* Bỏ các <p> chỉ chứa whitespace */
       const text = _getParagraphText(el);
@@ -542,6 +544,30 @@ function parseDetailResponse(html, apiUrl, datasend) {
 
       parts.push('<p>' + text + '</p>');
     });
+
+    if (!parts.length) {
+      const rawSecMatch = html.match(/<div[^>]*class=["'][^"']*chapter-c[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+      const rawSec = rawSecMatch ? rawSecMatch[1] : (chapterC.innerHTML || '');
+      if (rawSec) {
+        const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+        let pm;
+        while ((pm = pRe.exec(rawSec)) !== null) {
+          const attrs = pm[1] || '';
+          if (/class=["'][^"']*ms-b/i.test(attrs)) continue;
+          let txt = String(pm[2] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (!txt) {
+            const am = attrs.match(/\s+([a-z]{5,})=["']([^"']{2,})["']/i);
+            if (am && am[1] !== 'style' && am[1] !== 'class' && am[1] !== 'onmousedown' && am[1] !== 'onselectstart' && am[1] !== 'oncopy' && am[1] !== 'oncut') {
+              txt = am[2].trim();
+            }
+          }
+          if (txt && !/metruyen_?hot|bạn đang đọc truyện/i.test(txt)) {
+            parts.push('<p>' + txt + '</p>');
+          }
+        }
+      }
+      if (shadowContent) parts.push(shadowContent);
+    }
 
     const content = parts.join('\n');
 
