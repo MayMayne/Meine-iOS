@@ -233,17 +233,23 @@ function getUrlYears() {
 function decodeHTMLtext(str) {
       try {
           if (!str) return "";
-          return str.replace(/&#(\d+);|&#x([0-9a-fA-F]+);/g, (match, dec, hex) => {
-              if (dec) {
-                  return String.fromCharCode(parseInt(dec, 10));
-              }
-              if (hex) {
-                  return String.fromCharCode(parseInt(hex, 16));
-              }
-              return match;
-          });
+          return String(str)
+              .replace(/&quot;/gi, '"')
+              .replace(/&apos;|&#0?39;/gi, "'")
+              .replace(/&amp;/gi, '&')
+              .replace(/&lt;/gi, '<')
+              .replace(/&gt;/gi, '>')
+              .replace(/&nbsp;/gi, ' ')
+              .replace(/&#(\d+);|&#x([0-9a-fA-F]+);/g, function(match, dec, hex) {
+                  if (dec) return String.fromCharCode(parseInt(dec, 10));
+                  if (hex) return String.fromCharCode(parseInt(hex, 16));
+                  return match;
+              })
+              .replace(/\s+/g, ' ')
+              .trim();
       } catch (e) {
           console.log("decodeHTMLEntities[err]:\n " + e);
+          return String(str || "");
       }
   }
 function parseListResponse(html, $url) {
@@ -264,12 +270,12 @@ function parseListResponse(html, $url) {
             if (src.indexOf("http") == -1) {
                 src = BASEURL + src;
             }
-            var episode_current = this.find(".episode-badge").text();
+            var episode_current = decodeHTMLtext(this.find(".episode-badge").text());
             if (href && href.indexOf("http") > -1 && href.indexOf("watch/") > -1 ) {
                 var cleanThumb = src.replace(/&amp;/g, '&');
                 items.push({
                     "id": href,
-                    "title": title.trim().replace(/dubbing|dubbed/i, "Lồng Tiếng").replace("&quot;",""),
+                    "title": title.replace(/dubbing|dubbed/gi, "Lồng Tiếng").replace(/^"+|"+$/g, "").trim(),
                     "posterUrl": cleanThumb,
                     "backdropUrl": cleanThumb,
                     "quality": "",
@@ -361,7 +367,7 @@ function parseMovieDetail(html, url) {
   
         rmatch = html.match(/meta\s+property="og:title"\s+content="([^"]+)"/i);
         if (rmatch && rmatch[1]) lname = decodeHTMLtext(rmatch[1]);
-        lname = lname.replace(/dubbing|dubbed/i, "Lồng Tiếng").replace("&quot;","");
+        lname = lname.replace(/dubbing|dubbed/gi, "Lồng Tiếng").replace(/^"+|"+$/g, "").trim();
         
         rmatch = html.match(/meta\s+property="og:description"\s+content="([^"]+)"/i);
         if (rmatch && rmatch[1]) ldes = decodeHTMLtext(rmatch[1]);

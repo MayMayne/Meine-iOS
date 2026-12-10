@@ -137,12 +137,17 @@ function parseListResponse(html, $url) {
         // Trang list hiện dùng /phim/<slug>; đây là trang chi tiết, không phải /watch/
         $doc.find(".grid a[href^='/phim/']").each(function() {
             var href = this.attr("href") || '';
-            // Lấy title từ thẻ cha hoặc từ text
-            var title = this.text().trim() || this.attr("title") || "";
+            var img = this.find("img");
+            var heading = this.find("h2, h3, h4, .line-clamp-2, .line-clamp-1").first().text().trim();
+            var rawTitle = heading || (img.length > 0 ? (img.attr("alt") || "") : "") || this.attr("title") || this.text().trim() || "";
+            var title = String(rawTitle)
+                .replace(/^\s*\d+\s*(phần|tập|ep)\s*/i, "")
+                .replace(/\s*#[^\s#]+/g, "")
+                .replace(/\s+/g, " ")
+                .trim();
             // Tìm poster gần nhất
             console.log(href);
             var poster = "";
-            var img = this.find("img");
             if (img.length > 0) {
                 poster = img.attr("src") || img.attr("data-src") || "";
             }

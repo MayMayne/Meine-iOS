@@ -20,7 +20,7 @@
         "ELRC",
         "Global"
       ],
-      "description": "API lời bài hát đồng bộ từng chữ từ api.lrcmux.dev (hỗ trợ nhạc Việt, US-UK, K-Pop, J-Pop)."
+      "description": "API lời bài hát đồng bộ từng chữ (Word-Synced ELRC) từ api.lrcmux.dev — hỗ trợ nhạc Việt, US-UK, K-Pop, J-Pop."
     },
     {
       "key": "mf_megalobiz",
@@ -36,7 +36,7 @@
         "Synced LRC",
         "Global"
       ],
-      "description": "Kho lời bài hát LRC đồng bộ thời gian từ api.megalobiz.com."
+      "description": "Kho lời bài hát LRC đồng bộ thời gian chính xác từ api.megalobiz.com."
     },
     {
       "key": "mf_geciqianxun",
@@ -51,7 +51,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (GeciQianXun Lyrics (歌词千寻))."
+      "description": "API lời bài hát đồng bộ thời gian (ưu tiên Megalobiz & LrcMux)."
     },
     {
       "key": "mf_geciwang",
@@ -66,7 +66,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (GeciWang Lyrics (歌词网))."
+      "description": "API lời bài hát tự động (ưu tiên LrcMux Word-Sync & dự phòng Lyrics API)."
     },
     {
       "key": "mf_lrc_migu",
@@ -81,7 +81,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (MiGu Lyrics)."
+      "description": "Kho lời bài hát đồng bộ LRC từ MiGu Music."
     },
     {
       "key": "mf_lrc_netease",
@@ -96,7 +96,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (NetEase Lyrics)."
+      "description": "Lời bài hát song ngữ (LRC + dịch nghĩa) trực tiếp từ NetEase Cloud Music."
     },
     {
       "key": "mf_lrc_qishui",
@@ -111,7 +111,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (QiShui Lyrics)."
+      "description": "Kho lời bài hát đồng bộ LRC từ QiShui Music."
     },
     {
       "key": "mf_lrc_streetvoice",
@@ -126,7 +126,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (StreetVoice Lyrics)."
+      "description": "Lời bài hát Indie & châu Á đồng bộ từ StreetVoice."
     },
     {
       "key": "mf_lrc_udio",
@@ -141,7 +141,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (Udio Lyrics)."
+      "description": "Lời bài hát đồng bộ tự động từ Udio."
     },
     {
       "key": "mf_lrc_wangyi",
@@ -156,7 +156,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (WangYi Lyrics)."
+      "description": "Lời bài hát đồng bộ thời gian chuẩn NetEase Cloud Music."
     },
     {
       "key": "mf_lrc_xiaogou",
@@ -171,7 +171,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (XiaoGou Lyrics)."
+      "description": "Kho lời bài hát đồng bộ LRC từ KuGou (XiaoGou)."
     },
     {
       "key": "mf_lrc_xiaoyun",
@@ -186,7 +186,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (XiaoYun Lyrics)."
+      "description": "Kho lời bài hát đồng bộ LRC từ XiaoYun."
     },
     {
       "key": "mf_lrc_zongzi",
@@ -201,7 +201,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động đồng bộ (ZongZi Lyrics)."
+      "description": "Kho lời bài hát tổng hợp đa nguồn từ ZongZi."
     }
   ]
 }
