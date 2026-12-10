@@ -1,5 +1,5 @@
 // https://bilutv.asia
-//BASEURL = "https://bilutv.ink";
+//BASEURL = "https://bilutv.online";
 var iddomain = "bilutv"
 BASEURL = "https://bilutv.live";
 var popup_html = "";

@@ -1,5 +1,5 @@
 // https://bilutv.asia
-//BASEURL = "http://vkey.vn/motchill";
+//BASEURL = "https://motchillze.im";
 var iddomain = "motchill"
 BASEURL = "https://motchillze.im";
 var popup_html = "";

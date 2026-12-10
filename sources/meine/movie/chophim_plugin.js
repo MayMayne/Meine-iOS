@@ -1,5 +1,5 @@
-// Chophim.tv plugin for VAX/VMOAPP
-var BASEURL = "https://chophim.fun";
+// Chophim.sbs plugin for VAX/VMOAPP
+var BASEURL = "https://chophim.sbs";
 var iddomain = "chophim";
 var NEWDOMAIN = true;
 if (NEWDOMAIN && typeof httpRequest === "function") {
@@ -80,7 +80,7 @@ function manifest() {
         author: "Alo Dev",
         description: "Phim miễn phí từ chophim.fun - tích hợp backup servers",
         baseUrl: BASEURL,
-        fallbackUrls: ["https://chophim.fun"],
+        fallbackUrls: ["https://chophim.sbs"],
         referrer: BASEURL + "/",
         imageReferer: "https://phimimg.com/",
         iconUrl: "https://vaxplugin.alokillgtv.workers.dev/tv/img/vaxtv_1.jpg",

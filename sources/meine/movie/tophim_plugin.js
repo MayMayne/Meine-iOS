@@ -5,7 +5,7 @@
 // Nguồn phát: oncdn.vip (TP), kvp726 (KKPhim), VSMOV, ViCDN, NguonC (streamc)
 // =============================================================================
 
-var TP_BASE = "https://tophim.vip";
+var TP_BASE = "https://tophim.xyz";
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 var PAGE_SIZE = 16;
 var REF = TP_BASE + "/";

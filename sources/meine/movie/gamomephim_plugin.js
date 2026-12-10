@@ -1,6 +1,6 @@
 // https://www.xasiat.com
 // https://bilutv.asia
-var BASEURL = "https://gamomephim.com"; // ĐÃ SỬA: Thêm 'var' để tránh lỗi QuickJS nghiêm ngặt
+var BASEURL = "https://gamomephim.org"; // ĐÃ SỬA: Cập nhật domain mới gamomephim.org
 var iddomain = "gamomephim";
 var NEWDOMAIN = true;
 if (NEWDOMAIN && typeof httpRequest === "function") {

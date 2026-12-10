@@ -1,4 +1,4 @@
-//BASEURL = "http://vkey.vn/phimchill";
+//BASEURL = "https://phimchillp.im";
 var iddomain = "phimchill"
 BASEURL = "https://vkey.vn/" + iddomain;
 //BASEURL = "https://phimchillhdi.im";

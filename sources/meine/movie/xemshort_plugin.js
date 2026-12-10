@@ -1,5 +1,5 @@
 var iddomain = "xemplay"
-BASEURL = "https://xemplay.uk"
+BASEURL = "https://xemplay.cc"
 NEWDOMAIN = true;
 var popup_html = "";
 // https://raw.githubusercontent.com/alokillgtv03/vaxplugins/main/img/phimchill.ico

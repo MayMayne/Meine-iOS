@@ -4,7 +4,7 @@
 // =============================================================================
 
 var iddomain = "hh3d";
-var BASEURL = "https://hoathinh3d.pw";
+var BASEURL = "https://hoathinh3d.si";
 var DEFAULT_URL = "https://hoathinh3d.si";
 
 if (typeof httpRequest === "function") {

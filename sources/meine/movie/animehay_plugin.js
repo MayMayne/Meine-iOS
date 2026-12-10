@@ -1,5 +1,5 @@
 
-//var BASEURL = "https://animehay11.site"; 
+//var BASEURL = "https://animehay17.site"; 
 var iddomain = "animehay"
 BASEURL = "https://animehay17.site";
 

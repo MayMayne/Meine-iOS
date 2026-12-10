@@ -1,10 +1,10 @@
 // =============================================================================
 // AniDoki Plugin for VAAPP (vaxplayer)
-// Nguồn: https://anidoki.com  (anime vietsub)
-// API mở (JSON thuần) tại https://anidoki.com/api
+// Nguồn: https://anidoki.site  (anime vietsub)
+// API mở (JSON thuần) tại https://anidoki.site/api
 // =============================================================================
 
-var WEB = "https://anidoki.com";
+var WEB = "https://anidoki.site";
 var API = WEB + "/api";
 var BASEURL = WEB;
 var BASELINK = WEB;

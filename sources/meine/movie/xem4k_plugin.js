@@ -1,5 +1,5 @@
 var iddomain = "xemplay"
-BASEURL = "https://xemplay.uk";
+BASEURL = "https://xemplay.cc";
 NEWDOMAIN = true;
 var popup_html = "";
 // https://raw.githubusercontent.com/alokillgtv03/vaxplugins/main/img/phimchill.ico
@@ -51,13 +51,13 @@ if (NEWDOMAIN) {
             if (resobj[iddomain]) {
                 if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;
             } else {
-                BASEURL = "https://xemplay.uk";
+                BASEURL = "https://xemplay.cc";
             }
         } else {
-            BASEURL = "https://xemplay.uk";
+            BASEURL = "https://xemplay.cc";
         }
     } else {
-        BASEURL = "https://xemplay.uk";
+        BASEURL = "https://xemplay.cc";
     }
 } 
 

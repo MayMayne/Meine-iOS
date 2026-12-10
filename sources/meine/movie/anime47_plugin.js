@@ -1,5 +1,5 @@
 var iddomain = "anime47"
-BASEURL = "https://anime47.love";
+BASEURL = "https://animevui.com";
 
 var BASEAPI = "https://animevui.com/api"
 var BASEHOST = "https://anime47.alokillgtv.workers.dev/api";
@@ -65,10 +65,10 @@ function getManifest() {
 {
 // Tạo List phim ở menu Home
   // https://anime47.best/filter/trang-1?sort=latest
-  // https://anime47.love/api/search/full/?lang=vi&keyword=naruto&page=1
-  // https://anime47.love/api/anime/filter?lang=vi&sort=latest&page=5
-  // https://anime47.love/api/genres/action/anime?lang=vi&page=1
-  // https://anime47.love/api/list/dang/tv-series?lang=vi&page=1
+  // https://animevui.com/api/search/full/?lang=vi&keyword=naruto&page=1
+  // https://animevui.com/api/anime/filter?lang=vi&sort=latest&page=5
+  // https://animevui.com/api/genres/action/anime?lang=vi&page=1
+  // https://animevui.com/api/list/dang/tv-series?lang=vi&page=1
   function getHomeSections() {
       /* localStorage.clear(); // disabled: làm mất lịch sử/cache */
       return JSON.stringify([
@@ -79,7 +79,7 @@ function getManifest() {
           {"slug": "/anime/filter?lang=vi&sort=latest","title": "Anime Mới","type": "Grid"},
       ]);
   }
-  // https://anime47.love/api/anime/filter?lang=vi&page=5&sort=latest
+  // https://animevui.com/api/anime/filter?lang=vi&page=5&sort=latest
   
   // Hàm khởi tạo thẻ chủ đề
   function getLISTmenu(){
@@ -150,7 +150,7 @@ function getManifest() {
           return BASEURL;
       }
   }
-  // https://anime47.love/api/search/full/?lang=vi&keyword=naruto&page=1
+  // https://animevui.com/api/search/full/?lang=vi&keyword=naruto&page=1
   function getUrlSearch(keyword, filtersJson) {
       var paramSearch = "/search/full/?lang=vi&keyword=";
       var paramPage = "&page=";
@@ -297,7 +297,7 @@ function parseMovieDetail(html, url) {
             var country = "";
             if (item.genres.length > 0) {
                 var merge = [];
-                // https://anime47.love/api/genres/action/anime?lang=vi&page=1
+                // https://animevui.com/api/genres/action/anime?lang=vi&page=1
                 item.genres.forEach(function(box) {
                     var link = "";
                     if (box.link) {
@@ -312,7 +312,7 @@ function parseMovieDetail(html, url) {
     
             if (item.characters.length > 0) {
                 var merge = [];
-                // https://anime47.love/api/genres/action/anime?lang=vi&page=1
+                // https://animevui.com/api/genres/action/anime?lang=vi&page=1
                 item.characters.forEach(function(box) {
                     var role = box.role;
                     if (role) {
@@ -327,7 +327,7 @@ function parseMovieDetail(html, url) {
     
             if (item.producers.length > 0) {
                 var merge = [];
-                // https://anime47.love/api/genres/action/anime?lang=vi&page=1
+                // https://animevui.com/api/genres/action/anime?lang=vi&page=1
                 item.producers.forEach(function(box) {
                     var link = box.link + "/anime?lang=vi";
                     var name = box.title;
