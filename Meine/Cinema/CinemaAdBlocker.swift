@@ -104,9 +104,8 @@ enum HLSAdCleaner {
                 continue
             }
             if trimmed.hasPrefix("#EXT-X-MEDIA") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
-                let upper = trimmed.uppercased()
-                let isSubPlaylistRendition = trimmed.hasPrefix("#EXT-X-MEDIA") && (upper.contains("TYPE=AUDIO") || upper.contains("TYPE=SUBTITLES"))
-                out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: isSubPlaylistRendition, proxyURLBuilder: proxyURLBuilder))
+                let isAudioRendition = trimmed.hasPrefix("#EXT-X-MEDIA") && trimmed.uppercased().contains("TYPE=AUDIO")
+                out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: isAudioRendition, proxyURLBuilder: proxyURLBuilder))
                 continue
             }
             if expectVariantURL && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
