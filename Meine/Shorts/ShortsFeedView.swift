@@ -3330,8 +3330,9 @@ private struct ShortsBottomScrubBar: View {
         let barHeight: CGFloat = activeScrub ? 7 : 3
         let previewW: CGFloat = isLandscape ? 142 : 84
         let previewH: CGFloat = isLandscape ? 80 : 126
-        let thumbX = width * fraction
-        let clampedX = min(max(thumbX, previewW * 0.5 + 12), max(previewW * 0.5 + 12, width - previewW * 0.5 - 12))
+        let thumbX: CGFloat = width * CGFloat(fraction)
+        let edgeMargin: CGFloat = previewW * 0.5 + 12
+        let clampedX: CGFloat = min(max(thumbX, edgeMargin), max(edgeMargin, width - edgeMargin))
 
         VStack(spacing: 6) {
             ZStack(alignment: .leading) {
