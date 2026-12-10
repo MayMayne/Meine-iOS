@@ -2,7 +2,7 @@
   "schema": "meine.music.repo.v1",
   "category": "music",
   "name": "Meine Nhạc",
-  "description": "Kho nguồn Nhạc tổng hợp (SoundCloud, Audius, Deezer, NetEase, MusicFree & LX Audio) — lời bài hát tự động đồng bộ qua API",
+  "description": "Kho nguồn Nhạc đầy đủ (87 nguồn từ SoundCloud, Audius, Deezer, NetEase, MusicFree, ZongZi & LX Music) — toàn bộ 17 API lời bài hát tự động đồng bộ ngầm",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
   "verifiedAt": "2026-12-10",
   "plugins": [
@@ -13,14 +13,13 @@
       "role": "audio",
       "tab": "international",
       "recommended": true,
-      "origin": "NuclearPlayer",
-      "version": "1.0",
+      "origin": "Native · SoundCloud",
+      "version": "2.0.0",
       "badges": [
-        "HLS",
-        "Quốc tế",
-        "Indie"
+        "Global",
+        "Direct Stream"
       ],
-      "description": "Tìm kiếm & phát nhạc trực tiếp SoundCloud (HLS AAC/MP3, tự động làm mới client_id)"
+      "description": "Kho nhạc indie, remix & EDM quốc tế phát trực tiếp siêu nhanh."
     },
     {
       "key": "audius",
@@ -29,14 +28,13 @@
       "role": "audio",
       "tab": "international",
       "recommended": true,
-      "origin": "Meine Native",
-      "version": "1.0",
+      "origin": "Native · Audius",
+      "version": "2.0.0",
       "badges": [
         "320k",
-        "Trending",
-        "Quốc tế"
+        "Global"
       ],
-      "description": "Nhạc điện tử, Indie & Bảng xếp hạng 320kbps MP3 miễn phí không cần đăng nhập"
+      "description": "Nền tảng nhạc độc lập chất lượng cao 320kbps không quảng cáo."
     },
     {
       "key": "deezer",
@@ -45,14 +43,13 @@
       "role": "audio",
       "tab": "international",
       "recommended": true,
-      "origin": "NuclearPlayer",
-      "version": "1.0",
+      "origin": "Native · Deezer",
+      "version": "2.0.0",
       "badges": [
         "Charts",
-        "Cross-Match",
-        "Quốc tế"
+        "Global"
       ],
-      "description": "Bảng xếp hạng Deezer toàn cầu kết hợp phát full-track qua LX/Audius/SoundCloud"
+      "description": "Bảng xếp hạng & tìm kiếm nhạc quốc tế Deezer."
     },
     {
       "key": "netease-native",
@@ -61,33 +58,47 @@
       "role": "hybrid",
       "tab": "lossless",
       "recommended": true,
-      "origin": "NuclearPlayer / LX",
-      "version": "1.0",
+      "origin": "Native · NetEase",
+      "version": "2.0.0",
       "badges": [
-        "320k",
-        "YRC Từng chữ",
-        "Song ngữ"
+        "YRC",
+        "Hi-Res"
       ],
-      "description": "Tìm kiếm & bảng xếp hạng NetEase kết hợp bộ giải mã LX 320k và lời bài hát YRC/song ngữ"
+      "description": "Kho nhạc châu Á + lời bài hát chạy từng chữ YRC & song ngữ."
     },
     {
-      "key": "lx_feichangdao",
-      "name": "LX · FeiChangDao (KW)",
+      "key": "lx_changqing",
+      "name": "LX · ChangQing (长青)",
       "engine": "lx",
       "role": "resolver",
       "tab": "lossless",
       "recommended": false,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
-      "file": "lx_feichangdao.js",
-      "platforms": [
-        "kw"
-      ],
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_changqing.js",
       "badges": [
-        "128k",
-        "KW"
+        "320k",
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ kw:128k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · ChangQing (长青)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_feichangdao",
+      "name": "LX · FeiChangDao (非常道)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_feichangdao.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · FeiChangDao (非常道)) tự động hỗ trợ phát Lossless/320k."
     },
     {
       "key": "lx_fish",
@@ -95,22 +106,50 @@
       "engine": "lx",
       "role": "resolver",
       "tab": "lossless",
-      "recommended": true,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
       "file": "lx_fish.js",
-      "platforms": [
-        "wy",
-        "tx",
-        "mg"
-      ],
       "badges": [
-        "128k",
-        "WY",
-        "TX",
-        "MG"
+        "320k",
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ wy:128k, tx:128k, mg:128k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · Fish (WY/TX/MG)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_flower",
+      "name": "LX · Flower (野花)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_flower.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · Flower (野花)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_grass",
+      "name": "LX · Grass (野草)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_grass.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · Grass (野草)) tự động hỗ trợ phát Lossless/320k."
     },
     {
       "key": "lx_helloworld",
@@ -118,20 +157,50 @@
       "engine": "lx",
       "role": "resolver",
       "tab": "lossless",
-      "recommended": true,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
       "file": "lx_helloworld.js",
-      "platforms": [
-        "tx",
-        "mg"
-      ],
       "badges": [
-        "128k",
-        "TX",
-        "MG"
+        "320k",
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ tx:128k, mg:128k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · HelloWorld (TX/MG)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_huanyin",
+      "name": "LX · HuanYin (幻音)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_huanyin.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · HuanYin (幻音)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_huibq",
+      "name": "LX · HuiBQ",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_huibq.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · HuiBQ) tự động hỗ trợ phát Lossless/320k."
     },
     {
       "key": "lx_hyw",
@@ -139,22 +208,16 @@
       "engine": "lx",
       "role": "resolver",
       "tab": "lossless",
-      "recommended": true,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
       "file": "lx_hyw.js",
-      "platforms": [
-        "kw",
-        "tx",
-        "wy"
-      ],
       "badges": [
         "320k",
-        "WY",
-        "KW",
-        "TX"
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ kw:320k, tx:128k, wy:320k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · HYW (320k WY/KW/TX)) tự động hỗ trợ phát Lossless/320k."
     },
     {
       "key": "lx_jiexiang",
@@ -163,19 +226,66 @@
       "role": "resolver",
       "tab": "lossless",
       "recommended": false,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
+      "origin": "LX Music Source",
+      "version": "1.0.0",
       "file": "lx_jiexiang.js",
-      "platforms": [
-        "tx",
-        "kw"
-      ],
       "badges": [
-        "128k",
-        "TX",
-        "KW"
+        "320k",
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ tx:128k, kw:128k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · JieXiang (TX/KW)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_juhe",
+      "name": "LX · JuHe (聚合)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_juhe.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · JuHe (聚合)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_qdy",
+      "name": "LX · QDY",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_qdy.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · QDY) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_qingliang",
+      "name": "LX · QingLiang (清凉)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_qingliang.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · QingLiang (清凉)) tự động hỗ trợ phát Lossless/320k."
     },
     {
       "key": "lx_suyin",
@@ -184,54 +294,211 @@
       "role": "resolver",
       "tab": "lossless",
       "recommended": false,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
+      "origin": "LX Music Source",
+      "version": "1.0.0",
       "file": "lx_suyin.js",
-      "platforms": [
-        "kw"
-      ],
       "badges": [
         "320k",
-        "KW"
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ kw:320k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · SuYin (320k KW)) tự động hỗ trợ phát Lossless/320k."
     },
     {
-      "key": "lx_xinglan",
-      "name": "LX · XingLan (TX/KW)",
+      "key": "lx_xinghai",
+      "name": "LX · XingHai (星海)",
       "engine": "lx",
       "role": "resolver",
       "tab": "lossless",
       "recommended": false,
-      "origin": "pdone/lx-music-source",
-      "version": "1.0",
-      "file": "lx_xinglan.js",
-      "platforms": [
-        "tx",
-        "kw"
-      ],
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_xinghai.js",
       "badges": [
-        "128k",
-        "TX",
-        "KW"
+        "320k",
+        "FLAC",
+        "Resolver"
       ],
-      "description": "Bộ giải mã nguồn nhạc LX Music hỗ trợ tx:128k, kw:128k"
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · XingHai (星海)) tự động hỗ trợ phát Lossless/320k."
     },
     {
-      "key": "mf_missevan",
-      "name": "MissEvan FM (猫耳FM)",
+      "key": "lx_xinghai_official",
+      "name": "LX · XingHai Official (星海原版)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_xinghai_official.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · XingHai Official (星海原版)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_xinglan",
+      "name": "LX · XingLan (星澜)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_xinglan.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · XingLan (星澜)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "lx_yuningxi",
+      "name": "LX · YuNingXi (宇宁夕)",
+      "engine": "lx",
+      "role": "resolver",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "LX Music Source",
+      "version": "1.0.0",
+      "file": "lx_yuningxi.js",
+      "badges": [
+        "320k",
+        "FLAC",
+        "Resolver"
+      ],
+      "description": "Nguồn giải mã nhạc chất lượng cao (LX · YuNingXi (宇宁夕)) tự động hỗ trợ phát Lossless/320k."
+    },
+    {
+      "key": "mf_172mix",
+      "name": "172Mix EDM",
       "engine": "musicfree",
-      "role": "audio",
+      "role": "hybrid",
       "tab": "radio",
       "recommended": false,
-      "origin": "maotoumao",
-      "version": "0.1.4",
-      "file": "mf_missevan.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_172mix.js",
       "badges": [
-        "Radio Drama",
-        "HLS"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (maotoumao) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc 172Mix EDM từ kho MusicFree."
+    },
+    {
+      "key": "mf_1ting",
+      "name": "1Ting Music (一听音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_1ting.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 1Ting Music (一听音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_36dj",
+      "name": "36 DJ",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_36dj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 36 DJ từ kho MusicFree."
+    },
+    {
+      "key": "mf_5sing",
+      "name": "5sing Original (5sing原创)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_5sing.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 5sing Original (5sing原创) từ kho MusicFree."
+    },
+    {
+      "key": "mf_73dj",
+      "name": "73 DJ",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_73dj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 73 DJ từ kho MusicFree."
+    },
+    {
+      "key": "mf_82dj",
+      "name": "82 DJ",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_82dj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 82 DJ từ kho MusicFree."
+    },
+    {
+      "key": "mf_agg",
+      "name": "Music Aggregator (聚合音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_agg.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Music Aggregator (聚合音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_apple_music",
+      "name": "Apple Music (MusicFree)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_apple_music.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Apple Music (MusicFree) từ kho MusicFree."
     },
     {
       "key": "mf_audiomack",
@@ -240,286 +507,455 @@
       "role": "audio",
       "tab": "international",
       "recommended": true,
-      "origin": "maotoumao",
-      "version": "0.0.2",
+      "origin": "MusicFree",
+      "version": "1.0",
       "file": "mf_audiomack.js",
       "badges": [
-        "Quốc tế",
-        "Charts"
+        "MusicFree"
       ],
-      "description": "Plugin MusicFree (maotoumao) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc Audiomack từ kho MusicFree."
+    },
+    {
+      "key": "mf_bibdj",
+      "name": "BaoBei DJ (宝贝DJ)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_bibdj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc BaoBei DJ (宝贝DJ) từ kho MusicFree."
     },
     {
       "key": "mf_bilibili",
-      "name": "Bilibili Music",
+      "name": "Bilibili Music (B站音乐)",
       "engine": "musicfree",
       "role": "audio",
       "tab": "lossless",
       "recommended": true,
-      "origin": "maotoumao",
+      "origin": "MusicFree",
       "version": "0.3.0",
       "file": "mf_bilibili.js",
       "badges": [
-        "ACG / Cover",
-        "Charts"
+        "MusicFree"
       ],
-      "description": "Plugin MusicFree (maotoumao) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc Bilibili Music (B站音乐) từ kho MusicFree."
     },
     {
-      "key": "mf_meilidj",
-      "name": "MeiLi DJ (魅力DJ)",
+      "key": "mf_bobidj",
+      "name": "BoBi DJ (波比DJ)",
       "engine": "musicfree",
-      "role": "audio",
+      "role": "hybrid",
       "tab": "radio",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.0.4",
-      "file": "mf_meilidj.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_bobidj.js",
       "badges": [
-        "DJ",
-        "MP3"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc BoBi DJ (波比DJ) từ kho MusicFree."
     },
     {
-      "key": "mf_73dj",
-      "name": "73 DJ",
+      "key": "mf_bokantingshu",
+      "name": "BoKan Audiobook (博看听书)",
       "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
+      "role": "hybrid",
+      "tab": "international",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.1.0",
-      "file": "mf_73dj.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_bokantingshu.js",
       "badges": [
-        "DJ",
-        "M4A"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc BoKan Audiobook (博看听书) từ kho MusicFree."
     },
     {
-      "key": "mf_qqdj",
-      "name": "QQ DJ",
+      "key": "mf_cctv",
+      "name": "CCTV Audio (CCTV听音)",
       "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
+      "role": "hybrid",
+      "tab": "international",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.3",
-      "file": "mf_qqdj.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_cctv.js",
       "badges": [
-        "DJ",
-        "Remix"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc CCTV Audio (CCTV听音) từ kho MusicFree."
     },
     {
-      "key": "mf_mixdj",
-      "name": "Mix DJ",
+      "key": "mf_ddddj",
+      "name": "QingFeng DJ (清风DJ)",
       "engine": "musicfree",
-      "role": "audio",
+      "role": "hybrid",
       "tab": "radio",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.1.1",
-      "file": "mf_mixdj.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_ddddj.js",
       "badges": [
-        "DJ",
-        "Remix"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_36dj",
-      "name": "36 DJ",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.3.1",
-      "file": "mf_36dj.js",
-      "badges": [
-        "DJ",
-        "M4A"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_dj766",
-      "name": "DJ 766",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.4.3",
-      "file": "mf_dj766.js",
-      "badges": [
-        "DJ",
-        "Remix"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_htqyy",
-      "name": "Nhạc Không Lời (好听轻音乐)",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.3",
-      "file": "mf_htqyy.js",
-      "badges": [
-        "Instrumental",
-        "MP3"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_heise",
-      "name": "HeiSe Audio (黑色音频)",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.0",
-      "file": "mf_heise.js",
-      "badges": [
-        "DJ",
-        "M4A"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_woshidj",
-      "name": "WoShi DJ (我是DJ)",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.0",
-      "file": "mf_woshidj.js",
-      "badges": [
-        "DJ",
-        "Remix"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_spacedj",
-      "name": "Space DJ",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.1.2",
-      "file": "mf_spacedj.js",
-      "badges": [
-        "DJ",
-        "Remix"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_pigoudj",
-      "name": "PiGou DJ (皮狗DJ)",
-      "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
-      "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.0",
-      "file": "mf_pigoudj.js",
-      "badges": [
-        "DJ",
-        "M4A"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc QingFeng DJ (清风DJ) từ kho MusicFree."
     },
     {
       "key": "mf_dianyinge",
       "name": "DianYinGe EDM (电音阁)",
       "engine": "musicfree",
-      "role": "audio",
+      "role": "hybrid",
       "tab": "radio",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.0",
+      "origin": "MusicFree",
+      "version": "1.0.0",
       "file": "mf_dianyinge.js",
       "badges": [
-        "EDM",
-        "Remix"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc DianYinGe EDM (电音阁) từ kho MusicFree."
     },
     {
-      "key": "mf_cctv",
-      "name": "CCTV Audio",
+      "key": "mf_dj6",
+      "name": "DJ 6",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_dj6.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc DJ 6 từ kho MusicFree."
+    },
+    {
+      "key": "mf_dj766",
+      "name": "DJ 766",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_dj766.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc DJ 766 từ kho MusicFree."
+    },
+    {
+      "key": "mf_djcsj",
+      "name": "DJ CSJ (DJ串烧集)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djcsj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc DJ CSJ (DJ串烧集) từ kho MusicFree."
+    },
+    {
+      "key": "mf_djduoduo",
+      "name": "DJ DuoDuo (DJ多多)",
       "engine": "musicfree",
       "role": "audio",
       "tab": "radio",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.0.4",
-      "file": "mf_cctv.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djduoduo.js",
       "badges": [
-        "Radio",
-        "HLS"
+        "MusicFree"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc DJ DuoDuo (DJ多多) từ kho MusicFree."
     },
     {
-      "key": "mf_kuaiyin",
-      "name": "KuaiYin (快音)",
+      "key": "mf_djkk",
+      "name": "DJKK Club",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djkk.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc DJKK Club từ kho MusicFree."
+    },
+    {
+      "key": "mf_djshow",
+      "name": "DJ Show (DJ秀)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djshow.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc DJ Show (DJ秀) từ kho MusicFree."
+    },
+    {
+      "key": "mf_djuu",
+      "name": "DJUU Remix",
+      "engine": "musicfree",
+      "role": "audio",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djuu.js",
+      "badges": [
+        "MusicFree"
+      ],
+      "description": "Nguồn nhạc DJUU Remix từ kho MusicFree."
+    },
+    {
+      "key": "mf_djyule",
+      "name": "DJ YuLe (DJ娱乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djyule.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc DJ YuLe (DJ娱乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_djyyy",
+      "name": "DJ YeYeYe (DJ耶耶耶)",
+      "engine": "musicfree",
+      "role": "audio",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_djyyy.js",
+      "badges": [
+        "MusicFree"
+      ],
+      "description": "Nguồn nhạc DJ YeYeYe (DJ耶耶耶) từ kho MusicFree."
+    },
+    {
+      "key": "mf_fanqie",
+      "name": "FanQie Music (番茄畅听)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_fanqie.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc FanQie Music (番茄畅听) từ kho MusicFree."
+    },
+    {
+      "key": "mf_fanqie_audio",
+      "name": "FanQie Audiobook (番茄有声书)",
+      "engine": "musicfree",
+      "role": "audio",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_fanqie_audio.js",
+      "badges": [
+        "MusicFree"
+      ],
+      "description": "Nguồn nhạc FanQie Audiobook (番茄有声书) từ kho MusicFree."
+    },
+    {
+      "key": "mf_heise",
+      "name": "HeiSe Audio (黑色音频)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_heise.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc HeiSe Audio (黑色音频) từ kho MusicFree."
+    },
+    {
+      "key": "mf_htqyy",
+      "name": "Nhạc Không Lời (好听轻音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_htqyy.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Nhạc Không Lời (好听轻音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_hub_kugou",
+      "name": "酷狗 (mf_hub_kugou)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "0.1.3",
+      "file": "mf_hub_kugou.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 酷狗 (mf_hub_kugou) từ kho MusicFree."
+    },
+    {
+      "key": "mf_hub_plugin_w",
+      "name": "\\u7F51\\u6613\\u4E91\\u7535\\u53F0 (mf_hub_plugin_w)",
       "engine": "musicfree",
       "role": "hybrid",
       "tab": "lossless",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.0.4",
-      "file": "mf_kuaiyin.js",
+      "origin": "MusicFree",
+      "version": "0.0.2",
+      "file": "mf_hub_plugin_w.js",
       "badges": [
-        "Audio",
-        "Lời đồng bộ"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc \\u7F51\\u6613\\u4E91\\u7535\\u53F0 (mf_hub_plugin_w) từ kho MusicFree."
     },
     {
-      "key": "mf_djcsj",
-      "name": "DJ CSJ",
+      "key": "mf_hub_xiaomi",
+      "name": "小蜜音乐 (mf_hub_xiaomi)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.0.4",
+      "file": "mf_hub_xiaomi.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 小蜜音乐 (mf_hub_xiaomi) từ kho MusicFree."
+    },
+    {
+      "key": "mf_hub_xiaowo",
+      "name": "小蜗音乐 (mf_hub_xiaowo)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.0.4",
+      "file": "mf_hub_xiaowo.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 小蜗音乐 (mf_hub_xiaowo) từ kho MusicFree."
+    },
+    {
+      "key": "mf_hub_xiaoyun",
+      "name": "小芸音乐 (mf_hub_xiaoyun)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.0.4",
+      "file": "mf_hub_xiaoyun.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc 小芸音乐 (mf_hub_xiaoyun) từ kho MusicFree."
+    },
+    {
+      "key": "mf_huolongdj",
+      "name": "HuoLong DJ (火龙DJ)",
       "engine": "musicfree",
       "role": "audio",
       "tab": "radio",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.0.1",
-      "file": "mf_djcsj.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_huolongdj.js",
       "badges": [
-        "DJ",
-        "Remix"
+        "MusicFree"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc HuoLong DJ (火龙DJ) từ kho MusicFree."
     },
     {
-      "key": "mf_ximalaya",
-      "name": "Ximalaya FM (喜马拉雅)",
+      "key": "mf_hwmusic",
+      "name": "Huawei Music (华为音乐)",
       "engine": "musicfree",
-      "role": "audio",
-      "tab": "radio",
+      "role": "hybrid",
+      "tab": "lossless",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.2.3",
-      "file": "mf_ximalaya.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_hwmusic.js",
       "badges": [
-        "Podcast",
-        "Audio"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc Huawei Music (华为音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_jamendo",
+      "name": "Jamendo Hi-Fi",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_jamendo.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Jamendo Hi-Fi từ kho MusicFree."
     },
     {
       "key": "mf_joox",
@@ -528,81 +964,443 @@
       "role": "hybrid",
       "tab": "international",
       "recommended": true,
-      "origin": "hebijunge",
-      "version": "1.1.6",
+      "origin": "MusicFree",
+      "version": "1.0.0",
       "file": "mf_joox.js",
       "badges": [
-        "Châu Á",
-        "Lời đồng bộ"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc JOOX Music từ kho MusicFree."
+    },
+    {
+      "key": "mf_kuaishou",
+      "name": "KuaiShou Audio (快手音乐)",
+      "engine": "musicfree",
+      "role": "audio",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.0.2",
+      "file": "mf_kuaishou.js",
+      "badges": [
+        "MusicFree"
+      ],
+      "description": "Nguồn nhạc KuaiShou Audio (快手音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_kuaiyin",
+      "name": "KuaiYin (快音)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_kuaiyin.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc KuaiYin (快音) từ kho MusicFree."
+    },
+    {
+      "key": "mf_kugou",
+      "name": "KuGou Music (酷狗音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_kugou.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc KuGou Music (酷狗音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_kuwo",
+      "name": "KuWo Music (酷我音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_kuwo.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc KuWo Music (酷我音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_lizhi",
+      "name": "LiZhi FM (荔枝FM)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_lizhi.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc LiZhi FM (荔枝FM) từ kho MusicFree."
+    },
+    {
+      "key": "mf_lrts",
+      "name": "LanRen Audiobook (懒人听书)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_lrts.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc LanRen Audiobook (懒人听书) từ kho MusicFree."
+    },
+    {
+      "key": "mf_meilidj",
+      "name": "MeiLi DJ (魅力DJ)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_meilidj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc MeiLi DJ (魅力DJ) từ kho MusicFree."
+    },
+    {
+      "key": "mf_migu",
+      "name": "MiGu Music (咪咕音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_migu.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc MiGu Music (咪咕音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_missevan",
+      "name": "MissEvan FM (猫耳FM)",
+      "engine": "musicfree",
+      "role": "audio",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.1.4",
+      "file": "mf_missevan.js",
+      "badges": [
+        "MusicFree"
+      ],
+      "description": "Nguồn nhạc MissEvan FM (猫耳FM) từ kho MusicFree."
+    },
+    {
+      "key": "mf_mixdj",
+      "name": "Mix DJ",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_mixdj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Mix DJ từ kho MusicFree."
+    },
+    {
+      "key": "mf_netease",
+      "name": "NetEase Music (网易云音乐)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "lossless",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_netease.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc NetEase Music (网易云音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_neteaseradio",
+      "name": "NetEase Radio (网易云电台)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_neteaseradio.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc NetEase Radio (网易云电台) từ kho MusicFree."
+    },
+    {
+      "key": "mf_pigoudj",
+      "name": "PiGou DJ (皮狗DJ)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_pigoudj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc PiGou DJ (皮狗DJ) từ kho MusicFree."
     },
     {
       "key": "mf_qianqian",
       "name": "QianQian Music (千千音乐)",
       "engine": "musicfree",
-      "role": "audio",
+      "role": "hybrid",
       "tab": "lossless",
       "recommended": false,
-      "origin": "hebijunge",
-      "version": "1.1.2",
+      "origin": "MusicFree",
+      "version": "1.0.0",
       "file": "mf_qianqian.js",
       "badges": [
-        "Audio",
-        "Charts"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc QianQian Music (千千音乐) từ kho MusicFree."
     },
     {
-      "key": "mf_kuwo",
-      "name": "KuWo Music (MusicFree)",
+      "key": "mf_qingting",
+      "name": "QingTing FM (蜻蜓FM)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_qingting.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc QingTing FM (蜻蜓FM) từ kho MusicFree."
+    },
+    {
+      "key": "mf_qishui",
+      "name": "QiShui Music (汽水音乐)",
       "engine": "musicfree",
       "role": "hybrid",
       "tab": "lossless",
       "recommended": true,
-      "origin": "hebijunge",
-      "version": "1.9.44",
-      "file": "mf_kuwo.js",
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_qishui.js",
       "badges": [
-        "320k",
-        "Lời đồng bộ",
-        "Charts"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
-    },
-    {
-      "key": "mf_kugou",
-      "name": "KuGou Music (MusicFree)",
-      "engine": "musicfree",
-      "role": "hybrid",
-      "tab": "lossless",
-      "recommended": true,
-      "origin": "hebijunge",
-      "version": "1.9.56",
-      "file": "mf_kugou.js",
-      "badges": [
-        "Audio",
-        "Lời đồng bộ",
-        "Charts"
-      ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc QiShui Music (汽水音乐) từ kho MusicFree."
     },
     {
       "key": "mf_qq",
-      "name": "QQ Music (MusicFree)",
+      "name": "QQ Music (QQ音乐)",
       "engine": "musicfree",
       "role": "hybrid",
       "tab": "lossless",
       "recommended": true,
-      "origin": "hebijunge",
-      "version": "1.9.51",
+      "origin": "MusicFree",
+      "version": "1.0.0",
       "file": "mf_qq.js",
       "badges": [
-        "320k",
-        "Lời đồng bộ",
-        "Charts"
+        "MusicFree",
+        "Lyrics"
       ],
-      "description": "Plugin MusicFree (hebijunge) đã kiểm thử phát nhạc trực tiếp 100%"
+      "description": "Nguồn nhạc QQ Music (QQ音乐) từ kho MusicFree."
+    },
+    {
+      "key": "mf_qqdj",
+      "name": "QQ DJ",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_qqdj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc QQ DJ từ kho MusicFree."
+    },
+    {
+      "key": "mf_spacedj",
+      "name": "Space DJ",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_spacedj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Space DJ từ kho MusicFree."
+    },
+    {
+      "key": "mf_suno",
+      "name": "Suno AI Music",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.0.0",
+      "file": "mf_suno.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Suno AI Music từ kho MusicFree."
+    },
+    {
+      "key": "mf_woshidj",
+      "name": "WoShi DJ (我是DJ)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_woshidj.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc WoShi DJ (我是DJ) từ kho MusicFree."
+    },
+    {
+      "key": "mf_xiangsheng_pingshu",
+      "name": "XiangSheng Radio (相声评书)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_xiangsheng_pingshu.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc XiangSheng Radio (相声评书) từ kho MusicFree."
+    },
+    {
+      "key": "mf_ximalaya",
+      "name": "Ximalaya FM (喜马拉雅)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_ximalaya.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Ximalaya FM (喜马拉雅) từ kho MusicFree."
+    },
+    {
+      "key": "mf_xxedm",
+      "name": "XiaoXiong EDM (小熊电音)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_xxedm.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc XiaoXiong EDM (小熊电音) từ kho MusicFree."
+    },
+    {
+      "key": "mf_y2002",
+      "name": "Y2002 EDM (Y2002电音)",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "radio",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_y2002.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc Y2002 EDM (Y2002电音) từ kho MusicFree."
+    },
+    {
+      "key": "mf_youtube",
+      "name": "YouTube Audio",
+      "engine": "musicfree",
+      "role": "audio",
+      "tab": "international",
+      "recommended": false,
+      "origin": "MusicFree",
+      "version": "0.0.1",
+      "file": "mf_youtube.js",
+      "badges": [
+        "MusicFree"
+      ],
+      "description": "Nguồn nhạc YouTube Audio từ kho MusicFree."
+    },
+    {
+      "key": "mf_ytmusic",
+      "name": "YouTube Music",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "international",
+      "recommended": true,
+      "origin": "MusicFree",
+      "version": "1.0.0",
+      "file": "mf_ytmusic.js",
+      "badges": [
+        "MusicFree",
+        "Lyrics"
+      ],
+      "description": "Nguồn nhạc YouTube Music từ kho MusicFree."
     }
   ]
 }

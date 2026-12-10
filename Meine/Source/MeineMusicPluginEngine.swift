@@ -3904,12 +3904,38 @@ enum MeineMusicUpstreamEngine {
         // Stage 2: Runs automatically if Stage 1 had no word-synced lyrics, OR always when `includeAllStages == true` (manual API picker!)
         let hasWordSynced = stage1.contains(where: \.isWordSynced)
         if includeAllStages || !hasWordSynced {
-            let lyricsPlugins = installedUpstreams.filter { u in
-                guard u.enabled && u.kind == .meineMusic else { return false }
+            let lyricsBase = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music"
+            let autoWiredLyricsAPIs: [(key: String, name: String, scriptURL: String)] = [
+                ("mf_geciwang", "GeciWang Lyrics (歌词网)", "\(lyricsBase)/mf_geciwang.js"),
+                ("mf_geciqianxun", "GeciQianXun Lyrics (歌词千寻)", "\(lyricsBase)/mf_geciqianxun.js"),
+                ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
+                ("mf_lrc_migu", "MiGu Lyrics API", "\(lyricsBase)/mf_lrc_migu.js"),
+                ("mf_lrc_qishui", "QiShui Lyrics API", "\(lyricsBase)/mf_lrc_qishui.js"),
+                ("mf_lrc_zongzi", "ZongZi Lyrics API", "\(lyricsBase)/mf_lrc_zongzi.js"),
+                ("mf_lrc_xiaogou", "XiaoGou Lyrics API", "\(lyricsBase)/mf_lrc_xiaogou.js"),
+                ("mf_lrc_xiaoyun", "XiaoYun Lyrics API", "\(lyricsBase)/mf_lrc_xiaoyun.js"),
+                ("mf_lrc_wangyi", "WangYi Lyrics API", "\(lyricsBase)/mf_lrc_wangyi.js"),
+                ("mf_lrc_streetvoice", "StreetVoice Lyrics API", "\(lyricsBase)/mf_lrc_streetvoice.js"),
+                ("mf_lrc_udio", "Udio Lyrics API", "\(lyricsBase)/mf_lrc_udio.js")
+            ]
+
+            var seenLyricsKeys: Set<String> = []
+            var stage2Targets: [(key: String, name: String, scriptURL: String)] = []
+            for api in autoWiredLyricsAPIs {
+                if seenLyricsKeys.insert(api.key).inserted {
+                    stage2Targets.append(api)
+                }
+            }
+            for u in installedUpstreams where u.enabled && u.kind == .meineMusic {
                 let eng = (u.config["engine"]?.string ?? "").lowercased()
                 let role = (u.config["role"]?.string ?? "").lowercased()
-                return eng == "musicfree" && (role == "lyrics" || role == "hybrid") && (u.config["scriptURL"]?.string?.isEmpty == false)
-            }.prefix(includeAllStages ? 5 : 3)
+                let sURL = u.config["scriptURL"]?.string ?? ""
+                let key = u.config["key"]?.string ?? u.id
+                if eng == "musicfree" && (role == "lyrics" || role == "hybrid") && !sURL.isEmpty && seenLyricsKeys.insert(key).inserted {
+                    stage2Targets.append((key, u.name ?? u.config["name"]?.string ?? key, sURL))
+                }
+            }
+            let cappedTargets = Array(stage2Targets.prefix(includeAllStages ? 12 : 4))
 
             let stage2: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
                 group.addTask {
@@ -3918,12 +3944,9 @@ enum MeineMusicUpstreamEngine {
                 group.addTask {
                     await MeineNativeMusicEngine.fetchKuGouKRC(title: title, artist: artist, duration: duration)
                 }
-                for lp in lyricsPlugins {
-                    let key = lp.config["key"]?.string ?? lp.id
-                    let name = lp.name ?? lp.config["name"]?.string ?? key
-                    let sURL = lp.config["scriptURL"]?.string ?? ""
+                for lp in cappedTargets {
                     group.addTask {
-                        await searchAndFetchMusicFreeLyricPlugin(pluginKey: key, pluginName: name, scriptURL: sURL, title: title, artist: artist)
+                        await searchAndFetchMusicFreeLyricPlugin(pluginKey: lp.key, pluginName: lp.name, scriptURL: lp.scriptURL, title: title, artist: artist)
                     }
                 }
                 var out: [MeineResolvedLyricCandidate] = []

@@ -1,0 +1,97 @@
+{
+  "schema": "meine.lyrics.repo.v1",
+  "category": "lyrics",
+  "name": "Meine Lyrics APIs (Auto-Wired)",
+  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
+  "verifiedAt": "2026-12-10",
+  "plugins": [
+    {
+      "key": "mf_geciqianxun",
+      "name": "GeciQianXun Lyrics (歌词千寻)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_geciqianxun.js",
+      "version": "0.0.0"
+    },
+    {
+      "key": "mf_geciwang",
+      "name": "GeciWang Lyrics (歌词网)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_geciwang.js",
+      "version": "0.0.0"
+    },
+    {
+      "key": "mf_lrc_migu",
+      "name": "MiGu Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_migu.js",
+      "version": "1.0.0"
+    },
+    {
+      "key": "mf_lrc_netease",
+      "name": "NetEase Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_netease.js",
+      "version": "1.0.0"
+    },
+    {
+      "key": "mf_lrc_qishui",
+      "name": "QiShui Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_qishui.js",
+      "version": "1.0.0"
+    },
+    {
+      "key": "mf_lrc_streetvoice",
+      "name": "StreetVoice Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_streetvoice.js",
+      "version": "1.0.0"
+    },
+    {
+      "key": "mf_lrc_udio",
+      "name": "Udio Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_udio.js",
+      "version": "0.0.0"
+    },
+    {
+      "key": "mf_lrc_wangyi",
+      "name": "WangYi Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_wangyi.js",
+      "version": "2025.09.14"
+    },
+    {
+      "key": "mf_lrc_xiaogou",
+      "name": "XiaoGou Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_xiaogou.js",
+      "version": "0.3.0"
+    },
+    {
+      "key": "mf_lrc_xiaoyun",
+      "name": "XiaoYun Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_xiaoyun.js",
+      "version": "0.3.0"
+    },
+    {
+      "key": "mf_lrc_zongzi",
+      "name": "ZongZi Lyrics",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "file": "mf_lrc_zongzi.js",
+      "version": "20.10.38"
+    }
+  ]
+}

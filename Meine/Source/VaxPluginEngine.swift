@@ -1719,6 +1719,15 @@ final class VaxJSRuntime: @unchecked Sendable {
         var __vaxCookies = {};
         function getCookie(k) { return __vaxCookies[String(k)] || ""; }
         function setCookie(k, v) { __vaxCookies[String(k)] = String(v || ""); }
+        if (typeof document === "undefined") {
+          var document = {
+            cookie: "",
+            currentScript: null,
+            head: { appendChild: function() {} },
+            body: { appendChild: function() {} },
+            createElement: function() { return { style: {}, setAttribute: function() {}, appendChild: function() {} }; }
+          };
+        }
         function __vaxWrapHeaders(raw) {
           var src = (raw && typeof raw === "object") ? raw : {};
           var low = {};
