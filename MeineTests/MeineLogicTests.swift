@@ -9543,8 +9543,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(HLSAdCleaner.isHLSURL(fakeFragURL), "#.m3u8 fragment must NOT misclassify progressive MP4 as HLS")
         let realHLSURL = try XCTUnwrap(URL(string: "https://cdn.example.com/live/master.m3u8?token=abc"))
         XCTAssertTrue(HLSAdCleaner.isHLSURL(realHLSURL))
-        XCTAssertTrue(LiveAnimeSourceEngine.isBlockedSentinelStreamURL("https://static.badhost.net/assets/blankvd.mp4?t=1"))
-        XCTAssertFalse(LiveAnimeSourceEngine.isBlockedSentinelStreamURL("https://cdn.example.com/ep01/index.m3u8"))
+        XCTAssertTrue(LiveMangaSourceEngine.isBlockedSentinelStreamURL("https://static.badhost.net/assets/blankvd.mp4?t=1"))
+        XCTAssertFalse(LiveMangaSourceEngine.isBlockedSentinelStreamURL("https://cdn.example.com/ep01/index.m3u8"))
 
         let presignedS3 = try XCTUnwrap(URL(string: "https://bucket.s3.amazonaws.com/seg01.ts?X-Amz-Signature=deadbeef&X-Amz-Credential=abc"))
         let segHdrs = MeineHLSResourceLoader.segmentSafeHeaders(
