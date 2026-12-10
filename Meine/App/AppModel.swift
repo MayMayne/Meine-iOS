@@ -1346,7 +1346,7 @@ final class AppModel {
     func activeHomeMusicWidget() -> MusicWidgetConfig {
         return musicWidgets.first(where: { $0.family == .musicCard })
             ?? musicWidgets.first
-            ?? .defaultCDCard
+            ?? MusicWidgetConfig(family: .musicCard, style: .cdCrystal, size: .medium, surface: .albumTinted, accentMode: .albumAuto)
     }
 
     /// Publishes the latest Now Playing metadata, downsampled `<= 240px` artwork, and bounded `<= 35` upcoming
