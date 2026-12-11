@@ -1,7 +1,7 @@
 {
   "metadata": {
     "author": "Meine · vBook Truyện Tranh",
-    "description": "Kho vBook Truyện Tranh / Manga / Manhwa (141 nguồn · tối ưu CDN jsDelivr HTTP/3, ưu tiên nguồn nhanh Việt Nam lên đầu)"
+    "description": "Kho vBook Truyện Tranh / Manga / Manhwa (132 nguồn · tối ưu CDN jsDelivr HTTP/3, ưu tiên nguồn nhanh Việt Nam lên đầu)"
   },
   "data": [
     {
@@ -1453,105 +1453,6 @@
       "source": "https://tranh18.com",
       "icon": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/tranh18/icon.png",
       "description": "Đọc truyện trên trang tranh18.com",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Bảo Tàng Truyện",
-      "author": "fusornat",
-      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/baotangtruyen/plugin.zip",
-      "version": 7,
-      "source": "https://baotangtruyen14.com",
-      "icon": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/baotangtruyen/icon.png",
-      "description": "Đọc truyện trên trang baotangtruyen14.com",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "SayManhwa",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/saymanhwa/plugin.zip",
-      "version": 4,
-      "source": "https://saymanhwa.com/vi",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/saymanhwa/icon.png?v=4",
-      "description": "Đọc truyện tranh trên SayManhwa",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Độc giả số 1",
-      "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/%C4%90%E1%BB%99c%20gi%E1%BA%A3%20s%E1%BB%91%201/plugin.zip",
-      "version": 1,
-      "source": "https://docgiaso1.com",
-      "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/%C4%90%E1%BB%99c%20gi%E1%BA%A3%20s%E1%BB%91%201/icon.png",
-      "description": "Đọc truyện trên trang Net Truyện",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "ChickenManga",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/chickenmanga/plugin.zip",
-      "version": 1,
-      "source": "https://www.chickenmanga.com",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/chickenmanga/icon.png",
-      "description": "Doc truyen tranh tren ChickenManga",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "lkdttzz",
-      "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/lkdttzz/plugin.zip",
-      "version": 1,
-      "source": "https://lkdttzz.com",
-      "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/lkdttzz/icon.png",
-      "description": "Đọc truyện trên trang Net Truyện",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "truyenhay24h",
-      "author": "longvuu",
-      "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/truyenhay24h/plugin.zip",
-      "version": 1,
-      "source": "https://truyenhay24h.net/",
-      "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/truyenhay24h/icon.png",
-      "description": "Đọc truyện tranh trên truyenhay24h.net",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "U Mê Truyện",
-      "author": "vBook",
-      "path": "https://cdn.jsdelivr.net/gh/sonzin/vbook-extension@main/umetruyen/plugin.zip",
-      "version": 11,
-      "source": "https://umetruyenz.org/",
-      "icon": "https://cdn.jsdelivr.net/gh/sonzin/vbook-extension@main/umetruyen/icon.png",
-      "description": "Đọc truyện trên trang U Mê Truyện",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Men18",
-      "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/Men18/plugin.zip",
-      "version": 4,
-      "source": "https://hen18.vip/",
-      "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/Men18/icon.png",
-      "description": "Đọc truyện trên trang men18",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "ManhuaRock",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/manhuarock/plugin.zip",
-      "version": 1,
-      "source": "https://manhuarock4.site/",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/manhuarock/icon.png",
-      "description": "Doc truyen tranh tren ManhuaRock",
       "type": "comic",
       "locale": "vi_VN"
     }

@@ -1,7 +1,7 @@
 {
   "metadata": {
     "author": "Meine · vBook Phim & Anime",
-    "description": "Kho vBook Phim, Anime & Short (84 nguồn · tối ưu CDN jsDelivr HTTP/3, ưu tiên nguồn nhanh Việt Nam lên đầu)"
+    "description": "Kho vBook Phim, Anime & Short (78 nguồn · tối ưu CDN jsDelivr HTTP/3, ưu tiên nguồn nhanh Việt Nam lên đầu)"
   },
   "data": [
     {
@@ -861,72 +861,6 @@
       "description": "Video ngắn và ảnh, tự config",
       "type": "video",
       "locale": "en_US"
-    },
-    {
-      "name": "Phim Nhựa",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/phimnhua_ok/plugin.zip",
-      "version": 4,
-      "source": "https://phimnhua.online",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/phimnhua_ok/icon.png",
-      "description": "Xem phim tren Phim Nhua - HD Vietsub mien phi.",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Phim4K",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/phim4k/plugin.zip",
-      "version": 5,
-      "source": "https://phim4k.xyz/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/phim4k/icon.png",
-      "description": "Xem phim trên Phim4K.",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Gà Mờ Mê Phim",
-      "author": "vBook",
-      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@refs/heads/master/gamomephim/plugin.zip",
-      "version": 3,
-      "source": "https://gamomephim.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@refs/heads/master/gamomephim/icon.png",
-      "description": "Xem phim ngắn, phim tổng tài Vietsub và Thuyết minh trên Gà Mờ Mê Phim",
-      "type": "video",
-      "locale": "vi"
-    },
-    {
-      "name": "phimmoi",
-      "author": "Alex",
-      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/phimmoi/plugin.zip",
-      "version": 1,
-      "source": "https://phimmoi.film",
-      "icon": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/phimmoi/icon.png",
-      "description": "Xem phim HD Vietsub/Thuyết minh từ PhimMoi (phimmoi.film)",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "vsmov",
-      "author": "Alex",
-      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/vsmov/plugin.zip",
-      "version": 2,
-      "source": "http://smov.com",
-      "icon": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/vsmov/icon.png",
-      "description": "Xem phim từ VSMOV.COM - Nguồn API Phim Miễn Phí",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Qimao Phim ngắn (七猫短剧)",
-      "author": "Đường đen",
-      "path": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/qimao/plugin.zip",
-      "version": 7,
-      "source": "https://api-gw.wtzw.com",
-      "icon": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/qimao/icon.png",
-      "description": "Coi phim trên trang qimao",
-      "type": "video",
-      "locale": "zh_CN"
     }
   ]
 }
