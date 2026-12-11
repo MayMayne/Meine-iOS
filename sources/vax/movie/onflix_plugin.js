@@ -451,14 +451,19 @@ function parseMovieDetail(html, $url) {
                 }
 
                 // 3. Đẩy thông tin tập phim được format lại vào mảng episodes của server tương ứng
-                var streamLink = episode.link_m3u8;
-                if (episode.link_m3u8.indexOf("https://ss.onflixstream.site/playlist?url") > -1) {
-                    streamLink = episode.link_embed;
+                var rawM3u8 = String(episode.link_m3u8 || "").trim();
+                var rawEmbed = String(episode.link_embed || "").trim();
+                var streamLink = rawM3u8;
+                if (!streamLink || streamLink.indexOf("https://ss.onflixstream.site/playlist?url") > -1) {
+                    streamLink = rawEmbed || rawM3u8;
                 }
+                if (!/^https?:\/\//i.test(streamLink)) return;
+                var epLabel = String(episode.name || episode.slug || (server.episodes.length + 1)).trim();
+                var epSlug = String(episode.slug || (server.episodes.length + 1)).trim();
                 server.episodes.push({
-                    id: streamLink,            // URL lấy từ link_m3u8
-                    name: "Tập " + episode.slug,      // Tập + slug (ví dụ: Tập 1)
-                    slug: "tap-" + episode.slug       // tap-slug (ví dụ: tap-1)
+                    id: streamLink,            // URL lấy từ link_m3u8 / link_embed
+                    name: /^tập\s/i.test(epLabel) ? epLabel : ("Tập " + epLabel),
+                    slug: "tap-" + epSlug
                 });
             });
         }
@@ -534,16 +539,28 @@ function parseMovieDetail(html, $url) {
 function parseDetailResponse(html, url) {
     log("parseDetailResponse[url]: \n" + url);
     try {
-        var $stream = "";
-        var $type = "application/x-mpegURL";
-        if(url.indexOf("embed") > -1){
-            $stream = url;
-            $type = "";
+        var rawUrl = String(url || "").split("|")[0].trim();
+        var isDirectMedia = /\.(m3u8|mp4|mkv|webm|ts)(\?|$)/i.test(rawUrl);
+        if (isDirectMedia) {
+            return JSON.stringify({
+                "url": rawUrl,
+                "mimeType": /\.mp4(\?|$)/i.test(rawUrl) ? "video/mp4" : "application/x-mpegURL",
+                "isEmbed": false,
+                "headers": {
+                    "Referer": BASEURL + "/",
+                    "Origin": BASEURL,
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                },
+                "subtitles": []
+            });
         }
+        var $stream = rawUrl;
+        var $type = "";
         var customjs = runJS(BASEURL);
         return JSON.stringify({
             "url": $stream,
             "mimeType": $type,
+            "isEmbed": true,
             "headers": {
                 "Referer": BASEURL,
                 "Origin": BASEURL,

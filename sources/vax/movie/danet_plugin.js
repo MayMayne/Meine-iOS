@@ -249,7 +249,7 @@ function parseDetailResponse(raw, url, datasend) {
     url: stream,
     isEmbed: false,
     mimeType: fileType === "mp4" ? "video/mp4" : "application/x-mpegURL",
-    headers: { "User-Agent": UA, "Referer": BASEURL + "/avod" },
+    headers: { "User-Agent": UA, "Referer": BASEURL + "/", "Origin": BASEURL },
     subtitles: subtitles
   });
 }

@@ -27,11 +27,11 @@ function fetch(url, options) {
   var req = {
     method: options.method || "GET",
     headers: headers,
-    timeout: options.timeout || 20000,
+    timeout: options.timeout || 10000,
     noCookie: !!options.noCookie
   };
   if (options.body != null) req.body = options.body;
-  for (var attempt = 0; attempt < 3; attempt++) {
+  for (var attempt = 0; attempt < 2; attempt++) {
     body = "";
     status = 0;
     ok = false;
@@ -46,7 +46,7 @@ function fetch(url, options) {
       try { iqVaxLog("fetch error " + (e && e.message ? e.message : e)); } catch (e2) {}
     }
     if (ok && body) break;
-    if (attempt < 2) {
+    if (attempt < 1) {
       try { iqVaxLog("fetch retry " + String(url).slice(0, 120)); } catch (e3) {}
     }
   }

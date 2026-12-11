@@ -7,7 +7,7 @@
 var iddomain = "sieutamphim";
 NEWDOMAIN = true;
 
-var BASE_URL = "https://www.sieutamphim.fun";
+var BASE_URL = "https://www.sieutamphim.cloud";
 var popup_html = "";
 
 // UA desktop/mobile dùng chung
@@ -36,9 +36,7 @@ function log(msg) {
 if (NEWDOMAIN) {
     if (typeof httpRequest === "function") {
         try {
-            var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {
-                method: "POST"
-            });
+            var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
             if (res && res.isSuccessful) {
                 var resobj = JSON.parse(res.body);
                 if (resobj[iddomain] && resobj[iddomain].new) {
@@ -633,7 +631,7 @@ function stpVsmovResolve(videoUrl) {
 function stpHydraxUrl(value) {
     var s = String(value || "").replace(/[?&]autoplay=1\b/ig, "");
     var m = s.match(/(?:abyssplayer\.com|short\.ink|short\.icu|abysscdn\.com)\/(?:\?v=)?([^?&#\/]+)/i);
-    return m ? "https://abysscdn.com/?v=" + m[1] : s;
+    return m ? "https://player.abyssplayer.com/" + m[1] : s;
 }
 
 // Bóc embed.php → embed → player-payload → OK/NguonC/VSMOV/Hydrax
@@ -690,7 +688,7 @@ function stpResolvePlayer(watchHtml, watchUrl) {
         if (/streamc\.xyz\/embed\.php/i.test(payload)) return stpNguoncResolve(payload);
         if (/streamvsmov\.com\/video\//i.test(payload)) return stpVsmovResolve(payload);
         if (/(abyssplayer\.com|short\.ink|short\.icu|abysscdn\.com)/i.test(payload)) {
-            return { kind: "hydrax", url: stpHydraxUrl(payload), headers: { "User-Agent": STP_UA, "Referer": "https://abysscdn.com/" } };
+            return { kind: "hydrax", url: stpHydraxUrl(payload), headers: { "User-Agent": STP_UA, "Referer": "https://player.abyssplayer.com/", "Origin": "https://player.abyssplayer.com", "Sniffer": "true" } };
         }
         return { kind: "embed", url: stpAbyssCdn(payload) };
     } catch (e) {
@@ -747,7 +745,7 @@ function parseDetailResponse(html, url) {
                 if (pl.subtitles) direct.subtitles = pl.subtitles;
                 return JSON.stringify(direct);
             }
-            if (pl.kind === "hydrax") return JSON.stringify({ url: pl.url, mimeType: "video/mp4", isEmbed: false, headers: pl.headers || { "User-Agent": STP_UA, "Referer": "https://abysscdn.com/" }, subtitles: [] });
+            if (pl.kind === "hydrax") return JSON.stringify({ url: pl.url, mimeType: "text/html", isEmbed: true, headers: pl.headers || { "User-Agent": STP_UA, "Referer": "https://player.abyssplayer.com/", "Sniffer": "true" }, subtitles: [] });
             return stpStreamJson(pl.url);
         }
 

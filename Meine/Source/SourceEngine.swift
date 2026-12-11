@@ -10735,7 +10735,7 @@ enum UpstreamRunner {
                 let idx = nextIdx
                 let upstream = activeList[idx]
                 nextIdx += 1
-                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : 18.0
+                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : (activeList.count == 1 ? 28.0 : 18.0)
                 group.addTask {
                     let raced = await UpstreamRunner.withHardTimeout(
                         seconds: deadlineSeconds,
@@ -11586,8 +11586,9 @@ enum UpstreamRunner {
                 let multiGenres: [SourceGenre]
             }
 
-            let isSingleWPManga = browseable.count == 1 && uniqueGenres.count <= 1 && browseable.first?.kind == .wpManga
-            let perJobDeadline: Double = (browseable.count > 1 || uniqueGenres.count > 1) ? 10.0 : (isSingleWPManga ? 18.0 : 15.0)
+            let isSingleSlowPlugin = browseable.count == 1 && uniqueGenres.count <= 1
+                && (browseable.first?.kind == .wpManga || browseable.first?.kind == .vaxJS || browseable.first?.kind == .vbookJS)
+            let perJobDeadline: Double = (browseable.count > 1 || uniqueGenres.count > 1) ? 12.0 : (isSingleSlowPlugin ? 28.0 : 18.0)
 
             @Sendable
             func runUpstreamWithGenre(

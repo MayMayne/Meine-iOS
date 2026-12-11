@@ -1,3 +1,13 @@
+if (typeof decodeHTMLtext !== "function") {
+  function decodeHTMLtext(s) {
+    return String(s || "")
+      .replace(/&#x([0-9a-fA-F]+);/g, function(_, h) { return String.fromCharCode(parseInt(h, 16)); })
+      .replace(/&#(\d+);/g, function(_, d) { return String.fromCharCode(parseInt(d, 10)); })
+      .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"').replace(/&#039;|&apos;/g, "'").replace(/&nbsp;/g, " ");
+  }
+}
+
 /* ═══════════════════════════════════════════════════════════════
    METRUYENHOT.ME PLUGIN v3 — VAAPP NOVEL
    Fix: regex tổng hợp 3 format list

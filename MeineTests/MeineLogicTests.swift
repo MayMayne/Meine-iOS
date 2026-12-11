@@ -9885,4 +9885,65 @@ final class MeineLogicTests: XCTestCase {
         VaxUpstreamEngine.clearDeadHosts()
         MusicFreeJSRuntime.shared.clearScriptCache()
     }
+
+    @MainActor
+    func testV533StreamExtractorsAndSyntheticURLsAndVaxRewrite() async {
+        // 1) Legacy /sources/vax/ script URLs MUST prioritize /sources/meine/ FIRST
+        let vaxURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/movie/bluphim_plugin.js"
+        let rewritten = VaxJSRuntime.candidateScriptURLs(for: vaxURL)
+        XCTAssertEqual(rewritten.count, 2)
+        XCTAssertEqual(rewritten.first, "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/bluphim_plugin.js")
+        XCTAssertEqual(rewritten.last, vaxURL)
+
+        let meineURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/motchill_plugin.js"
+        let meineCands = VaxJSRuntime.candidateScriptURLs(for: meineURL)
+        XCTAssertEqual(meineCands.first, meineURL)
+
+        // 2) Synthetic URL detection covers iQIYI and WeTV so Meine never wastes downloading 351KB HTML before JS API calls
+        XCTAssertTrue(VaxUpstreamEngine.isSyntheticPluginURL("https://www.iq.com/?iq_list=drama&page=1"))
+        XCTAssertTrue(VaxUpstreamEngine.isSyntheticPluginURL("https://www.iq.com/?iq_search=conan&page=1"))
+        XCTAssertTrue(VaxUpstreamEngine.isSyntheticPluginURL("https://www.iq.com/play/demo-123456"))
+        XCTAssertTrue(VaxUpstreamEngine.isSyntheticPluginURL("https://www.iq.com/album/demo-123456"))
+        XCTAssertTrue(VaxUpstreamEngine.isSyntheticPluginURL("https://wetv.vip/vi"))
+        XCTAssertTrue(VaxUpstreamEngine.isSyntheticPluginURL("https://wetv.vip/vi/play/abc123"))
+        XCTAssertFalse(VaxUpstreamEngine.isSyntheticPluginURL("https://motchilltv.app/phim/demo"))
+
+        // 3) StreamVSMov native URL extraction
+        let vsmov = VaxUpstreamEngine.extractStreamVSMovInfo(from: "https://v10.streamvsmov.com/video/71eb2dea-e507-41c4-be80-61144b8ec68d")
+        XCTAssertNotNil(vsmov)
+        XCTAssertEqual(vsmov?.origin, "https://v10.streamvsmov.com")
+        XCTAssertEqual(vsmov?.hash, "71eb2dea-e507-41c4-be80-61144b8ec68d")
+        XCTAssertEqual(vsmov?.masterM3U8, "https://v10.streamvsmov.com/stream/71eb2dea-e507-41c4-be80-61144b8ec68d/master.m3u8")
+        XCTAssertNil(VaxUpstreamEngine.extractStreamVSMovInfo(from: "https://v10.streamvsmov.com/stream/abc/master.m3u8"))
+
+        // 4) StreamC embed matcher (matches embed pages, excludes already-issued playlists)
+        XCTAssertTrue(VaxUpstreamEngine.isStreamCEmbedURL("https://embed.streamc.xyz/embed.php?hash=abcdef123456"))
+        XCTAssertTrue(VaxUpstreamEngine.isStreamCEmbedURL("https://embed15.streamc.xyz/embed.php?hash=999999"))
+        XCTAssertFalse(VaxUpstreamEngine.isStreamCEmbedURL("https://embed15.streamc.xyz/tok12345/playlist.m3u8"))
+        XCTAssertFalse(VaxUpstreamEngine.isStreamCEmbedURL("https://example.com/embed.php?hash=123"))
+
+        // 5) YouTube video ID extraction across watch, nocookie embed, shorts, and youtu.be
+        XCTAssertEqual(VaxUpstreamEngine.extractYouTubeVideoID(from: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        XCTAssertEqual(VaxUpstreamEngine.extractYouTubeVideoID(from: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0"), "dQw4w9WgXcQ")
+        XCTAssertEqual(VaxUpstreamEngine.extractYouTubeVideoID(from: "https://youtu.be/dQw4w9WgXcQ?t=42"), "dQw4w9WgXcQ")
+        XCTAssertEqual(VaxUpstreamEngine.extractYouTubeVideoID(from: "https://www.youtube.com/shorts/dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        XCTAssertNil(VaxUpstreamEngine.extractYouTubeVideoID(from: "https://example.com/watch?v=dQw4w9WgXcQ"))
+
+        // 6) Vietnamese anti-bot challenge detection (AnimeT)
+        XCTAssertTrue(HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: "<html><body>Vui lòng xác minh</body></html>", title: "Xác minh truy cập | AnimeT"))
+        XCTAssertTrue(HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: "<html><body>Security Check</body></html>", title: "Security Check"))
+
+        // 7) Thread-safe resolve diagnostic recording & one-shot consumption
+        VaxUpstreamEngine.clearResolveDiagnostic()
+        XCTAssertNil(VaxUpstreamEngine.takeLastResolveDiagnostic())
+        VaxUpstreamEngine.recordResolveDiagnostic("Luồng cdn.example.com lỗi HTTP 403")
+        XCTAssertEqual(VaxUpstreamEngine.takeLastResolveDiagnostic(), "Luồng cdn.example.com lỗi HTTP 403")
+        XCTAssertNil(VaxUpstreamEngine.takeLastResolveDiagnostic())
+
+        // 8) Strict full-track music: SoundCloud /preview/ transcode URLs MUST be rejected immediately
+        let blockedPreview = await MeineNativeMusicEngine.resolveSoundCloudStream(
+            transcodeURL: "https://api-v2.soundcloud.com/media/soundcloud:tracks:12345/abc/preview/hls"
+        )
+        XCTAssertNil(blockedPreview)
+    }
 }

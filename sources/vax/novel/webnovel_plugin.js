@@ -1,8 +1,31 @@
-
+/* ═══════════════════════════════════════════════════════════════
+   VAAPP NOVEL PLUGIN TEMPLATE
+   2 CƠ CHẾ LẤY DANH SÁCH CHƯƠNG — CHỌN 1 TRONG 2
+   ═══════════════════════════════════════════════════════════════
+   
+   ┌─ CHẾ ĐỘ 1: "pattern" ─────────────────────────────────────┐
+   │  Dùng khi URL chương tuân theo pattern cố định:          │
+   │    https://site.com/truyen-abc/chuong-1/                  │
+   │    https://site.com/truyen-abc/chuong-2/                  │
+   │    https://site.com/truyen-abc/chuong-999/                │
+   │  → Generate 3820 chapters ngay, KHÔNG fetch gì            │
+   │  → UI chia tab 100 chương/tab                             │
+   │  → Nhanh nhất, nhưng chỉ dùng được khi web có pattern     │
+   └────────────────────────────────────────────────────────────┘
+   
+   ┌─ CHẾ ĐỘ 2: "server" ──────────────────────────────────────┐
+   │  Dùng khi web chia danh sách chương thành nhiều TRANG:    │
+   │    https://site.com/truyen-abc/          (trang 1: c1-20) │
+   │    https://site.com/truyen-abc/2/        (trang 2: c21-40)│
+   │    https://site.com/truyen-abc/3/        (trang 3: c41-60)│
+   │  → Lazy load: chỉ fetch trang 1 khi mở detail             │
+   │  → UI chia tab 20 chương/tab (y như web)                  │
+   │  → Khi user bấm tab khác → fetch thêm                     │
+   └────────────────────────────────────────────────────────────┘
+*/
 
 /* ⭐═══════════ ĐỔI Ở ĐÂY: 'pattern' hoặc 'server' ═══════════ */
 var CHAPTER_MODE = 'pattern';
-
 /* ⭐══════════════════════════════════════════════════════════ */
 
 var BASEURL = "https://webnovel.vn";
@@ -23,11 +46,11 @@ function getManifest() {
   return JSON.stringify({
     "id": "webnovel",
     "name": "WebNovel.vn",
-    "version": "1.4.1",
+    "version": "1.4.0",
     "author": "VAAPP Plugin",
     "baseUrl": BASEURL,
     "imageReferer": BASEURL + "/",
-    "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/webnovel.png",
+    "iconUrl": "https://cdn.webnovel.vn/assets/images/webnovel.svg",
     "isEnabled": true,
     "isAdult": false,
     "type": "NOVEL",
@@ -245,6 +268,7 @@ function _parseChapterList($doc) {
    ═══════════════════════════════════════════════════════════════ */
 function parseMovieDetail(html, apiUrl, datasend) {
   log("parseMovieDetail mode=" + CHAPTER_MODE + " url=" + apiUrl);
+
   var $doc = _$(html);
 
   var title    = $doc.find('.book-detail__title').text().trim();
@@ -260,7 +284,8 @@ function parseMovieDetail(html, apiUrl, datasend) {
   });
   var category = genreLinks.join(', ');
 
-  var rating = '', totalChaps = '';
+  var rating = '';
+  var totalChaps = '';
   $doc.find('.book-detail__stat-text').each(function() {
     var t = this.text().trim();
     if (t.indexOf('chương') !== -1) totalChaps = t;
@@ -270,30 +295,65 @@ function parseMovieDetail(html, apiUrl, datasend) {
   var description = $doc.find('.book-detail__summary').text().trim();
   if (description.length > 2000) description = description.slice(0, 2000) + '...';
 
+  /* ─── Xác định slug ─── */
   var slugPath = apiUrl.replace(BASEURL, '').replace(/^\/+|\/+$/g, '').split('?')[0];
 
-  var total = 0;
-  var m = (totalChaps || '').match(/(\d+)/);
-  if (m) total = parseInt(m[1], 10);
-  if (total === 0) {
-    $doc.find('.chapter-item__link').each(function() {
-      var href = this.attr('href') || '';
-      var mm = href.match(/chuong-(\d+)/);
-      if (mm) { var n = parseInt(mm[1], 10); if (n > total) total = n; }
-    });
-  }
+  /* ═══════════════════════════════════════════════════════════
+     ĐIỀU HƯỚNG — CHẾ ĐỘ 'pattern'
+     ═══════════════════════════════════════════════════════════ */
+  var episodes = [];
+  var chapterPagination = {};
 
-  var chapterMeta;
   if (CHAPTER_MODE === 'pattern') {
-    chapterMeta = {
+    /* ─── Đếm tổng số chương ─── */
+    var total = 0;
+    var m = (totalChaps || '').match(/(\d+)/);
+    if (m) total = parseInt(m[1], 10);
+
+    /* Fallback: max index từ page 1 */
+    if (total === 0) {
+      $doc.find('.chapter-item__link').each(function() {
+        var href = this.attr('href') || '';
+        var mm = href.match(/chuong-(\d+)/);
+        if (mm) {
+          var n = parseInt(mm[1], 10);
+          if (n > total) total = n;
+        }
+      });
+    }
+
+    log("pattern mode → generate " + total + " chapters");
+
+    /* ─── Generate toàn bộ ─── */
+    for (var n = 1; n <= total; n++) {
+      var urlN = CHAPTER_URL_PATTERN
+        .replace(/\{slug\}/g, slugPath)
+        .replace(/\{N\}/g, String(n));
+      episodes.push({
+        id: urlN,
+        name: 'Chương ' + n,
+        slug: 'chuong-' + n
+      });
+    }
+
+    chapterPagination = {
       mode: 'pattern',
       totalChapters: total,
-      chapterUrlPattern: CHAPTER_URL_PATTERN,
-      slug: slugPath,
       tabSize: 100
     };
+
+  /* ═══════════════════════════════════════════════════════════
+     ĐIỀU HƯỚNG — CHẾ ĐỘ 'server'
+     ═══════════════════════════════════════════════════════════ */
   } else {
+    /* Chỉ parse chapters trang hiện tại (page 1) */
+    episodes = _parseChapterList($doc);
+    log("server mode → page 1 has " + episodes.length + " chapters");
+
+    /* ─── Xác định tổng số trang từ pagination ─── */
     var totalPages = 1;
+
+    /* Tìm max từ attribute */
     $doc.find('.pagination__jump-btn').each(function() {
       var mx = this.attr('data-max');
       if (mx) totalPages = Math.max(totalPages, parseInt(mx, 10));
@@ -304,17 +364,24 @@ function parseMovieDetail(html, apiUrl, datasend) {
         if (mx) totalPages = Math.max(totalPages, parseInt(mx, 10));
       });
     }
-    if (totalPages === 1 && total > 0) totalPages = Math.ceil(total / CHAPTER_PAGE_SIZE);
-    var firstPageChapters = _parseChapterList($doc);
-    chapterMeta = {
+    /* Fallback: từ totalChaps */
+    if (totalPages === 1 && totalChaps) {
+      var mt = totalChaps.match(/(\d+)/);
+      if (mt) {
+        var tc = parseInt(mt[1], 10);
+        totalPages = Math.ceil(tc / CHAPTER_PAGE_SIZE);
+      }
+    }
+
+    log("server mode → totalPages=" + totalPages + " pageSize=" + CHAPTER_PAGE_SIZE);
+
+    chapterPagination = {
       mode: 'server',
-      totalChapters: total,
       totalPages: totalPages,
       pageSize: CHAPTER_PAGE_SIZE,
       pageUrlPattern: CHAPTER_PAGE_URL_PATTERN,
       chapterUrlPattern: CHAPTER_URL_PATTERN,
-      slug: slugPath,
-      firstPageChapters: firstPageChapters
+      slug: slugPath
     };
   }
 
@@ -329,8 +396,13 @@ function parseMovieDetail(html, apiUrl, datasend) {
     status: status,
     rating: rating,
     episode_current: totalChaps,
-    chapterMeta: chapterMeta,
-    servers: []
+    servers: [
+      {
+        name: "Danh sách chương",
+        episodes: episodes,
+        chapterPagination: chapterPagination
+      }
+    ]
   });
 }
 

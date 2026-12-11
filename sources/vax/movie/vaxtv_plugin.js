@@ -1,3 +1,5 @@
+if (typeof getparam !== "function") { var getparam = function(u, k) { try { var q = String(u || "").split("?")[1] || ""; q = q.split("#")[0]; var ps = q.split("&"); for (var i = 0; i < ps.length; i++) { var eq = ps[i].indexOf("="); var kk = eq >= 0 ? decodeURIComponent(ps[i].slice(0, eq)) : decodeURIComponent(ps[i]); if (kk === k) return eq >= 0 ? decodeURIComponent(ps[i].slice(eq + 1).replace(/\+/g, " ")) : ""; } } catch (e) {} return ""; }; }
+if (typeof getParam !== "function") { var getParam = getparam; }
 var iddomain = "bilutv"
 BASEURL = "https://vaxplugin.alokillgtv02.workers.dev/tv/index.html"
 NEWDOMAIN = false;

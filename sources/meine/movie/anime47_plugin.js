@@ -330,11 +330,10 @@ function parseMovieDetail(html, url) {
                 // https://animevui.com/api/genres/action/anime?lang=vi&page=1
                 item.producers.forEach(function(box) {
                     var link = box.link + "/anime?lang=vi";
-                    var name = box.title;
+                    var name = Array.isArray(box.title) ? box.title.join(" - ") : String(box.title || "");
                     if (name) {
-                        name.join(" - ");
+                        merge.push(name);
                     }
-                    merge.push(name);
                 })
                 director = merge.join(", ");
             }

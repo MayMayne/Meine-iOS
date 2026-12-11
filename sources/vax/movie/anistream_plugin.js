@@ -39,7 +39,9 @@ function _request(method, url, body, customHeaders) {
   }
 }
 function _gql(query) {
-  var raw = _request("POST", GRAPHQL, JSON.stringify({ query: query }));
+  var raw = _request("POST", GRAPHQL, JSON.stringify({ query: query }), {
+    "Content-Type": "application/json"
+  });
   var j = _j(raw, {});
   return j && j.data ? j.data : null;
 }
@@ -306,7 +308,13 @@ function parseDetailResponse(raw, url, datasend) {
 }
 function parseEmbedResponse(raw) { return parseDetailResponse(raw, ""); }
 function getStreamLink(id, datasend) {
-  var m = _s(id).match(/^anistream:\/\/([^/]+)\/(\d+)/i);
+  var rawId = _s(id).trim();
+  if (/^https?:\/\/api\.anistream\.one\/rest\/api\/sources/i.test(rawId)) {
+    var cleanSrcUrl = rawId.split("|")[0];
+    var body = _request("GET", cleanSrcUrl);
+    return parseDetailResponse(body, rawId, datasend);
+  }
+  var m = rawId.match(/^anistream:\/\/([^/]+)\/(\d+)/i);
   if (!m) return JSON.stringify({ url: "", mimeType: "", isEmbed: false, subtitles: [] });
   var nodeId = m[1], ep = Number(m[2]) || 1;
   console.log("[AniStream] getStreamLink node=" + nodeId + " ep=" + ep);

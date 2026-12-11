@@ -10,6 +10,7 @@ function getManifest() {
         "version": "1.0.2",
         "info": "Xem phim trực tuyến chất lượng cao từ nguồn bluphim.",
         "BASEURL": BASEURL,
+        "baseUrl": BASEURL,
         "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bluphim.png",
         "headers": {
             "Referer": "https://freetube.com.mx/",
@@ -26,15 +27,15 @@ function getManifest() {
 
 function getHomeSections() {
     return JSON.stringify([
+        { slug: "home", title: "Mới Cập Nhật", type: "Grid", path: "" },
         { slug: "phim-bo", title: "Phim Bộ", type: "Horizontal", path: "the-loai/phim-bo-1" },
-        { slug: "phim-le", title: "Phim Lẻ", type: "Horizontal", path: "the-loai/phim-le-1" },
-        { slug: "home", title: "Mới Cập Nhật", type: "Grid", path: "" }
+        { slug: "phim-le", title: "Phim Lẻ", type: "Horizontal", path: "the-loai/phim-le-1" }
     ]);
 }
 
 function getPrimaryCategories() {
     return JSON.stringify([
-        { name: "Phim Mới", slug: "the-loai/phim-moi-1" },
+        { name: "Phim Mới", slug: "home" },
         { name: "Phim Bộ", slug: "the-loai/phim-bo-1" },
         { name: "Phim Lẻ", slug: "the-loai/phim-le-1" },
         { name: "Phim Chiếu Rạp", slug: "the-loai/phim-chieu-rap-1" },
@@ -71,6 +72,7 @@ function getFilterConfig() {
 function getUrlList(slug, filtersJson) {
     var filters = JSON.parse(filtersJson || "{}");
     var page = parseInt(filters.page || 1, 10);
+    if (!page || page < 1) page = 1;
 
     var cleanSlug = (slug || "").replace(/^\/+|\/+$/g, "");
     // Một số bản native gửi lại URL lỗi ASP.NET thay vì slug.
@@ -78,17 +80,17 @@ function getUrlList(slug, filtersJson) {
     if (errorPath) cleanSlug = errorPath[1].toLowerCase();
     // Nếu native truyền nguyên URL lỗi, chỉ giữ lại route danh mục.
     if (/^(?:https?:\/\/[^/]+\/)?\??aspxerrorpath=/i.test(cleanSlug)) {
-        cleanSlug = "the-loai/phim-moi-1";
+        cleanSlug = "home";
     }
-    if (!cleanSlug || cleanSlug === "home") {
-        cleanSlug = "the-loai/phim-moi-1";
+    if (!cleanSlug || cleanSlug === "home" || cleanSlug === "phim-moi" || cleanSlug === "the-loai/phim-moi-1") {
+        // Dùng D1 Worker (Cloudflare, không bị chặn ISP Việt Nam) cho trang chủ & Phim Mới
+        return D1_API + "/api/list?plugin=" + PLUGIN_ID + "&category=home&page=" + page;
     }
 
     // Các mục trong getHomeSections có thể được gọi lại chỉ với slug ngắn.
     // FreeTube không có route /phim-bo, /phim-le...; route đúng là /the-loai/{slug}-1.
     if (cleanSlug === "phim-bo" || cleanSlug === "phim-le" ||
-        cleanSlug === "phim-chieu-rap" || cleanSlug === "hoat-hinh" ||
-        cleanSlug === "phim-moi") {
+        cleanSlug === "phim-chieu-rap" || cleanSlug === "hoat-hinh") {
         cleanSlug = "the-loai/" + cleanSlug + "-1";
     }
     // Một số caller truyền route cũ dạng /phim-bo thay vì slug thuần.
@@ -108,8 +110,8 @@ function getUrlSearch(keyword, filtersJson) {
     var page = parseInt(filters.page || 1, 10);
     var q = encodeURIComponent(keyword || "");
 
-    // Search trực tiếp qua web gốc (hoặc D1 nếu có cache)
-    return BASEURL + "/search?k=" + q;
+    // Search trực tiếp qua web gốc (fallback D1 tự động trong parseSearchResponse nếu bị chặn ISP)
+    return BASEURL + "/search?k=" + q + (page > 1 ? "&page=" + page : "");
 }
 
 function getUrlDetail(slug, datasend) {
@@ -137,7 +139,8 @@ function getUrlDetail(slug, datasend) {
     if (cleanSlug.indexOf("phim/") === 0 || cleanSlug.indexOf("xem-phim/") === 0) {
         return BASEURL + "/" + cleanSlug;
     }
-    return BASEURL + "/phim/" + cleanSlug;
+    // Bare slug đến từ D1 Worker -> gọi thẳng D1 Detail API (không phụ thuộc freetube.com.mx)
+    return D1_API + "/api/detail?plugin=" + PLUGIN_ID + "&slug=" + encodeURIComponent(cleanSlug);
 }
 
 function parseCategoriesResponse(apiResponseJson) {
@@ -362,6 +365,33 @@ function parseListResponse(htmlResponse, url) {
             }
         }
 
+        // Fallback sang Cloudflare D1 Master nếu freetube.com.mx bị chặn ISP hoặc trả về 0 phim
+        if (items.length === 0 && typeof httpRequest === "function") {
+            try {
+                var pageMatch = String(url || "").match(/(?:[?&]page=|-(\d+)(?:[?#]|$))/i);
+                var reqPage = 1;
+                if (pageMatch) {
+                    var rawP = pageMatch[1] || String(url || "").replace(/^.*[?&]page=(\d+).*$/i, "$1");
+                    var parsedP = parseInt(rawP, 10);
+                    if (parsedP > 0) reqPage = parsedP;
+                }
+                var d1Url = D1_API + "/api/list?plugin=" + PLUGIN_ID + "&category=home&page=" + reqPage;
+                var d1Res = httpRequest(d1Url, {
+                    headers: { "User-Agent": "VaxPlayer" }
+                });
+                var d1Body = d1Res ? (d1Res.body || d1Res.text || "") : "";
+                if (d1Body) {
+                    var d1Parsed = JSON.parse(d1Body);
+                    if (d1Parsed && Array.isArray(d1Parsed.items) && d1Parsed.items.length > 0) {
+                        console.log("[FreeTube-D1] Fallback D1 trả về " + d1Parsed.items.length + " phim!");
+                        return d1Body;
+                    }
+                }
+            } catch (d1Err) {
+                console.log("[FreeTube-D1] Fallback list lỗi: " + d1Err);
+            }
+        }
+
         // Phân trang
         var totalPages = 1;
         var pMatches = listHtml.match(/href=['"][^'"]*\/the-loai\/[^\/]+-(\d+)['"]/gi);
@@ -386,6 +416,43 @@ function parseListResponse(htmlResponse, url) {
 }
 
 function parseSearchResponse(htmlResponse, url) {
+    try {
+        if (htmlResponse && String(htmlResponse).trim().length > 20) {
+            var direct = parseListResponse(htmlResponse, url);
+            var parsed = JSON.parse(direct);
+            if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+                return direct;
+            }
+        }
+        // Fallback tìm kiếm trên D1 nếu freetube.com.mx bị chặn ISP
+        if (typeof httpRequest === "function") {
+            var qM = String(url || "").match(/[?&]k=([^&]+)/i);
+            var kw = qM ? decodeURIComponent(qM[1].replace(/\+/g, " ")).toLowerCase().trim() : "";
+            var matched = [];
+            var seen = {};
+            for (var p = 1; p <= 4; p++) {
+                var r = httpRequest(D1_API + "/api/list?plugin=" + PLUGIN_ID + "&category=home&page=" + p, {
+                    headers: { "User-Agent": "VaxPlayer" }
+                });
+                var body = r ? (r.body || r.text || "") : "";
+                if (!body) break;
+                var obj = JSON.parse(body);
+                if (!obj || !Array.isArray(obj.items) || obj.items.length === 0) break;
+                for (var i = 0; i < obj.items.length; i++) {
+                    var it = obj.items[i];
+                    var hay = (String(it.title || "") + " " + String(it.id || "")).toLowerCase();
+                    if ((!kw || hay.indexOf(kw) > -1) && !seen[it.id]) {
+                        seen[it.id] = true;
+                        matched.push(it);
+                    }
+                }
+                if (matched.length >= 20) break;
+            }
+            if (matched.length > 0) {
+                return JSON.stringify({ "items": matched, "pagination": { "currentPage": 1, "totalPages": 1 } });
+            }
+        }
+    } catch (eSearch) {}
     return parseListResponse(htmlResponse, url);
 }
 
@@ -401,6 +468,24 @@ function parseMovieDetail(htmlResponse, url) {
                 return htmlResponse;
             }
         } catch (eJson) {}
+
+        // 1b. Nếu freetube.com.mx bị chặn (HTML rỗng), thử lấy thẳng từ D1 Detail API
+        if ((!htmlResponse || String(htmlResponse).trim().length < 40) && typeof httpRequest === "function") {
+            var fallbackSlugM = String(url || "").match(/(?:\/phim\/|\/xem-phim\/|[?&]slug=)([^\/\?&#]+)/i);
+            var fallbackSlug = fallbackSlugM ? decodeURIComponent(fallbackSlugM[1]) : "";
+            if (fallbackSlug) {
+                try {
+                    var d1Det = httpRequest(D1_API + "/api/detail?plugin=" + PLUGIN_ID + "&slug=" + encodeURIComponent(fallbackSlug), {
+                        headers: { "User-Agent": "VaxPlayer" }
+                    });
+                    var d1DetBody = d1Det ? (d1Det.body || d1Det.text || "") : "";
+                    if (d1DetBody && d1DetBody.indexOf('"servers"') > -1) {
+                        console.log("[FreeTube-D1] Fallback detail thành công cho: " + fallbackSlug);
+                        return d1DetBody;
+                    }
+                } catch (eD1Det) {}
+            }
+        }
 
         // 2. Parse HTML từ web gốc
         var titleM = htmlResponse.match(/<span[^>]*class=["']title["'][^>]*>([\s\S]*?)<\/span>/i) ||
@@ -849,14 +934,17 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
         // 1. Nếu là link dạng clbpx (?v=videoId) từ D1
         var vMatch = (fallbackUrl || "").match(/[?&]v=([a-zA-Z0-9_-]+)/);
         if (vMatch && vMatch[1]) {
-            var stream = "https://abysscdn.com/?v=" + vMatch[1];
-            console.log("[FreeTube] ✅ Stream Abyss MP4 từ D1: " + stream);
+            var stream = "https://player.abyssplayer.com/" + vMatch[1];
+            console.log("[FreeTube] ✅ Stream Abyss player từ D1: " + stream);
             return JSON.stringify({
                 "url": stream,
-                "mimeType": "video/mp4",
-                "isEmbed": false,
+                "mimeType": "text/html",
+                "isEmbed": true,
                 "headers": {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": "https://player.abyssplayer.com/",
+                    "Origin": "https://player.abyssplayer.com",
+                    "Sniffer": "true"
                 },
                 "subtitles": []
             });

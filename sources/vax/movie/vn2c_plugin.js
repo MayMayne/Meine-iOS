@@ -1,5 +1,5 @@
-var BASEURL = "https://www.vn2c.my";
-var BASEAPI = "https://www.vn2c.my";
+var BASEURL = "https://www.vn2e.my";
+var BASEAPI = "https://www.vn2e.my";
 var BASELINK = BASEURL;
 var popup_html = "";
 // https://raw.githubusercontent.com/alokillgtv03/vaxplugins/main/img/phimchill.ico
@@ -101,8 +101,7 @@ function getManifest() {
           if (path) {
               resultUrl += (path.indexOf("/") === 0 ? "" : "/") + path;
           }
-          if (page > 0 && resultUrl.indexOf("page=") === -1) {
-              
+          if (page > 1 && resultUrl.indexOf("page=") === -1) {
               if(resultUrl.indexOf("danh-sach-phim") > -1){
                 paramPage = "/" + paramPage;
               }

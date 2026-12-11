@@ -986,8 +986,22 @@ final class VaxJSRuntime: @unchecked Sendable {
     }
 
     private func diskPath(for scriptURL: String) -> URL {
-        let hex = StableHash.sha256Hex(of: scriptURL).prefix(20)
+        let hex = StableHash.sha256Hex(of: "v533|\(scriptURL)").prefix(20)
         return diskDir.appendingPathComponent("\(hex).js")
+    }
+
+    static func candidateScriptURLs(for rawURL: String) -> [String] {
+        let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return [] }
+        if clean.contains("/sources/vax/") {
+            let meineURL = clean.replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/")
+            return [meineURL, clean]
+        }
+        if clean.contains("/sources/meine/") {
+            let vaxURL = clean.replacingOccurrences(of: "/sources/meine/", with: "/sources/vax/")
+            return [clean, vaxURL]
+        }
+        return [clean]
     }
 
     func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
@@ -1011,12 +1025,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             return cachedStr
         }
 
-        var candidateURLs: [String] = [clean]
-        if clean.contains("/sources/vax/") {
-            candidateURLs.append(clean.replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/"))
-        } else if clean.contains("/sources/meine/") {
-            candidateURLs.append(clean.replacingOccurrences(of: "/sources/meine/", with: "/sources/vax/"))
-        }
+        let candidateURLs = Self.candidateScriptURLs(for: clean)
 
         for cand in candidateURLs {
             guard let url = URL(string: cand) else { continue }
@@ -3301,6 +3310,175 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         case direct(DirectCandidate, encryptedPrefix: Bool)
     }
 
+    private final class SoraProgressiveChunk: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var isFinished = false
+        private var succeeded = false
+        private var httpOK = false
+        private var dataTask: URLSessionDataTask?
+        private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+        func setHTTPStatusOK(_ ok: Bool) {
+            lock.withLock { httpOK = ok }
+        }
+
+        func isHTTPStatusOK() -> Bool {
+            lock.withLock { httpOK }
+        }
+
+        func setTask(_ task: URLSessionDataTask?) {
+            let shouldCancelNow: Bool = lock.withLock {
+                if isFinished { return true }
+                dataTask = task
+                return false
+            }
+            if shouldCancelNow {
+                task?.cancel()
+            }
+        }
+
+        func append(_ chunk: Data) {
+            guard !chunk.isEmpty else { return }
+            let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+                guard !isFinished else { return [] }
+                buffer.append(chunk)
+                let list = Array(waiters.values)
+                waiters.removeAll()
+                return list
+            }
+            for cont in toResume { cont.resume() }
+        }
+
+        func finish(success: Bool) -> Data? {
+            let (full, toResume): (Data?, [CheckedContinuation<Void, Never>]) = lock.withLock {
+                guard !isFinished else { return (nil, []) }
+                isFinished = true
+                succeeded = success
+                dataTask = nil
+                let list = Array(waiters.values)
+                waiters.removeAll()
+                return (success ? buffer : nil, list)
+            }
+            for cont in toResume { cont.resume() }
+            return full
+        }
+
+        func cancel() {
+            let (taskToCancel, toResume): (URLSessionDataTask?, [CheckedContinuation<Void, Never>]) = lock.withLock {
+                let t = dataTask
+                dataTask = nil
+                if !isFinished {
+                    isFinished = true
+                    succeeded = false
+                }
+                let list = Array(waiters.values)
+                waiters.removeAll()
+                return (t, list)
+            }
+            taskToCancel?.cancel()
+            for cont in toResume { cont.resume() }
+        }
+
+        func currentStatus() -> (count: Int, isFinished: Bool, succeeded: Bool) {
+            lock.withLock { (buffer.count, isFinished, succeeded) }
+        }
+
+        func headData(maxBytes: Int) -> Data {
+            lock.withLock {
+                let n = min(buffer.count, maxBytes)
+                return n > 0 ? buffer.subdata(in: 0..<n) : Data()
+            }
+        }
+
+        func slice(from offset: Int, maxCount: Int) -> (data: Data, isFinished: Bool, succeeded: Bool) {
+            lock.withLock {
+                if offset < buffer.count && maxCount > 0 {
+                    let end = min(buffer.count, offset + maxCount)
+                    return (buffer.subdata(in: offset..<end), isFinished, succeeded)
+                }
+                return (Data(), isFinished, succeeded)
+            }
+        }
+
+        func finalDataIfSucceeded() -> Data? {
+            lock.withLock { (isFinished && succeeded) ? buffer : nil }
+        }
+
+        func waitForMoreData(after knownCount: Int) async {
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let shouldResumeNow: Bool = lock.withLock {
+                        if buffer.count > knownCount || isFinished || Task.isCancelled {
+                            return true
+                        }
+                        waiters[waiterID] = cont
+                        return false
+                    }
+                    if shouldResumeNow {
+                        cont.resume()
+                    }
+                }
+            } onCancel: {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    waiters.removeValue(forKey: waiterID)
+                }
+                cont?.resume()
+            }
+        }
+    }
+
+    private final class WeakSessionBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var value: Session?
+
+        func get() -> Session? {
+            lock.withLock { value }
+        }
+
+        func set(_ session: Session?) {
+            lock.withLock { value = session }
+        }
+    }
+
+    private final class StreamTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        struct Callbacks: Sendable {
+            let onResponse: @Sendable (Int) -> URLSession.ResponseDisposition
+            let onData: @Sendable (Data) -> Void
+            let onComplete: @Sendable (Error?) -> Void
+        }
+
+        private let lock = NSLock()
+        private var handlers: [Int: Callbacks] = [:]
+
+        func register(taskID: Int, callbacks: Callbacks) {
+            lock.withLock { handlers[taskID] = callbacks }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let cb = lock.withLock { handlers[dataTask.taskIdentifier] }
+            let disp = cb?.onResponse(status) ?? .cancel
+            completionHandler(disp)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let cb = lock.withLock { handlers[dataTask.taskIdentifier] }
+            cb?.onData(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let cb = lock.withLock { handlers.removeValue(forKey: task.taskIdentifier) }
+            cb?.onComplete(error)
+        }
+    }
+
     private final class Session: @unchecked Sendable {
         let token: String
         let slug: String
@@ -3315,6 +3493,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         private var chunkCache: [Int: Data] = [:]
         private var chunkOrder: [Int] = []
         private var inFlightChunks: [Int: Task<Data?, Never>] = [:]
+        private var inFlightProgressive: [Int: SoraProgressiveChunk] = [:]
         private var rangeCache: [Int64: Data] = [:]
         private var rangeOrder: [Int64] = []
         private let maxCachedChunks = 6
@@ -3329,7 +3508,8 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
             origin: String,
             userAgent: String,
             initialPrefix64K: Data? = nil,
-            initialChunk0: Data? = nil
+            initialChunk0: Data? = nil,
+            initialProgressiveChunk0: SoraProgressiveChunk? = nil
         ) {
             self.token = token
             self.slug = slug
@@ -3342,6 +3522,13 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
             if let initialChunk0 {
                 self.chunkCache[0] = initialChunk0
                 self.chunkOrder = [0]
+            } else if let initialProgressiveChunk0 {
+                if let done = initialProgressiveChunk0.finalDataIfSucceeded() {
+                    self.chunkCache[0] = done
+                    self.chunkOrder = [0]
+                } else {
+                    self.inFlightProgressive[0] = initialProgressiveChunk0
+                }
             }
         }
 
@@ -3374,6 +3561,29 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
                 while chunkOrder.count > maxCachedChunks {
                     let evicted = chunkOrder.removeFirst()
                     chunkCache.removeValue(forKey: evicted)
+                }
+            }
+        }
+
+        func getOrCreateProgressiveChunk(_ part: Int) -> (chunk: SoraProgressiveChunk, isNew: Bool) {
+            lock.withLock {
+                if let existing = inFlightProgressive[part] {
+                    return (existing, false)
+                }
+                let created = SoraProgressiveChunk()
+                inFlightProgressive[part] = created
+                return (created, true)
+            }
+        }
+
+        func hasProgressiveChunk(_ part: Int) -> Bool {
+            lock.withLock { inFlightProgressive[part] != nil }
+        }
+
+        func clearProgressiveChunk(_ part: Int, expected: SoraProgressiveChunk) {
+            lock.withLock {
+                if inFlightProgressive[part] === expected {
+                    inFlightProgressive.removeValue(forKey: part)
                 }
             }
         }
@@ -3421,16 +3631,21 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         }
 
         func cancelInFlight() {
-            let tasks: [Task<Data?, Never>] = lock.withLock {
-                let all = Array(inFlightChunks.values)
+            let (tasks, progs): ([Task<Data?, Never>], [SoraProgressiveChunk]) = lock.withLock {
+                let allTasks = Array(inFlightChunks.values)
                 inFlightChunks.removeAll()
-                return all
+                let allProgs = Array(inFlightProgressive.values)
+                inFlightProgressive.removeAll()
+                return (allTasks, allProgs)
             }
             for t in tasks { t.cancel() }
+            for p in progs { p.cancel() }
         }
     }
 
     private let mediaSession: URLSession
+    private let streamDelegate = StreamTaskDelegate()
+    private let streamSession: URLSession
     private let stateLock = NSLock()
     private var sessions: [String: Session] = [:]
     private var sessionOrder: [String] = []
@@ -3444,6 +3659,13 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.mediaSession = URLSession(configuration: cfg)
+
+        let streamCfg = URLSessionConfiguration.ephemeral
+        streamCfg.timeoutIntervalForRequest = 18
+        streamCfg.timeoutIntervalForResource = 90
+        streamCfg.httpMaximumConnectionsPerHost = 6
+        streamCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.streamSession = URLSession(configuration: streamCfg, delegate: self.streamDelegate, delegateQueue: nil)
         super.init()
     }
 
@@ -3781,6 +4003,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
             }
 
             // Mode B: Sora Chunked MP4 (2 MiB unencrypted MP4 chunks behind digit-MD5 encrypted path!)
+            // Fast first-packet probe (~250ms) instead of downloading all 2 MiB synchronously — keeps chunk 0 streaming in background!
             guard !allDomains.isEmpty else { continue }
             let sub = (src["sub"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var candidateDomains: [String] = []
@@ -3792,54 +4015,110 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
                 candidateDomains.append(allDomains[idx])
             }
             for dom in allDomains where !candidateDomains.contains(dom) {
-                if sub.isEmpty { candidateDomains.append(dom) }
+                candidateDomains.append(dom)
             }
 
-            guard let primaryDomain = candidateDomains.first,
-                  let chunk0URL = Self.soraChunkURL(
-                    domain: primaryDomain,
+            for (dIdx, probeDomain) in candidateDomains.prefix(3).enumerated() {
+                guard let chunk0URL = Self.soraChunkURL(
+                    domain: probeDomain,
                     md5ID: decoded.md5ID,
                     resID: resID,
                     size: size,
                     chunkSize: Self.soraDefaultChunkSize,
                     partIndex: 0
-                  ) else {
-                continue
+                ) else {
+                    continue
+                }
+
+                let probeChunk = SoraProgressiveChunk()
+                let sessionBox = WeakSessionBox()
+                var req = URLRequest(url: chunk0URL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14)
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                req.setValue(Self.abyssReferer, forHTTPHeaderField: "Referer")
+                req.setValue(Self.abyssOrigin, forHTTPHeaderField: "Origin")
+
+                let dataTask = streamSession.dataTask(with: req)
+                streamDelegate.register(taskID: dataTask.taskIdentifier, callbacks: StreamTaskDelegate.Callbacks(
+                    onResponse: { status in
+                        let ok = (200..<300).contains(status)
+                        probeChunk.setHTTPStatusOK(ok)
+                        return ok ? .allow : .cancel
+                    },
+                    onData: { data in
+                        probeChunk.append(data)
+                    },
+                    onComplete: { err in
+                        let status = probeChunk.currentStatus()
+                        let ok = (err == nil) && probeChunk.isHTTPStatusOK() && status.count > 0
+                        if let full = probeChunk.finish(success: ok), ok {
+                            if let sess = sessionBox.get() {
+                                sess.storeChunk(0, data: full)
+                                sess.clearProgressiveChunk(0, expected: probeChunk)
+                            }
+                        } else {
+                            sessionBox.get()?.clearProgressiveChunk(0, expected: probeChunk)
+                        }
+                    }
+                ))
+                probeChunk.setTask(dataTask)
+                dataTask.resume()
+
+                // Watchdog cancels slow/hung probe after 12s without blocking healthy streams
+                let probeWatchdog = Task.detached {
+                    try? await Task.sleep(for: .seconds(12))
+                    if !Task.isCancelled {
+                        probeChunk.cancel()
+                    }
+                }
+                while true {
+                    if Task.isCancelled {
+                        probeChunk.cancel()
+                        break
+                    }
+                    let st = probeChunk.currentStatus()
+                    if st.count >= 64 || st.isFinished { break }
+                    await probeChunk.waitForMoreData(after: st.count)
+                }
+                probeWatchdog.cancel()
+
+                let head = probeChunk.headData(maxBytes: 1024)
+                guard head.count >= 16, Self.looksLikeMP4Header(head) else {
+                    probeChunk.cancel()
+                    continue
+                }
+
+                var orderedDomains = candidateDomains
+                if dIdx > 0 {
+                    orderedDomains.remove(at: dIdx)
+                    orderedDomains.insert(probeDomain, at: 0)
+                }
+
+                let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                let cand = SoraCandidate(
+                    resID: resID,
+                    size: size,
+                    md5ID: decoded.md5ID,
+                    domains: orderedDomains,
+                    chunkSize: Self.soraDefaultChunkSize
+                )
+                let session = Session(
+                    token: token,
+                    slug: decoded.slug,
+                    mode: .sora(cand),
+                    totalSize: size,
+                    referer: Self.abyssReferer,
+                    origin: Self.abyssOrigin,
+                    userAgent: ua,
+                    initialProgressiveChunk0: probeChunk
+                )
+                sessionBox.set(session)
+                if let alreadyDone = probeChunk.finalDataIfSucceeded() {
+                    session.storeChunk(0, data: alreadyDone)
+                    session.clearProgressiveChunk(0, expected: probeChunk)
+                }
+                registerSession(session)
+                return ("\(Self.customScheme)://stream/\(token).mp4", streamHeaders, "video/mp4")
             }
-
-            var req = URLRequest(url: chunk0URL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            req.setValue(Self.abyssReferer, forHTTPHeaderField: "Referer")
-            req.setValue(Self.abyssOrigin, forHTTPHeaderField: "Origin")
-
-            guard let (chunk0Data, chunk0Resp) = try? await mediaSession.data(for: req),
-                  let http = chunk0Resp as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  chunk0Data.count >= 64,
-                  Self.looksLikeMP4Header(chunk0Data) else {
-                continue
-            }
-
-            let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            let cand = SoraCandidate(
-                resID: resID,
-                size: size,
-                md5ID: decoded.md5ID,
-                domains: candidateDomains,
-                chunkSize: Self.soraDefaultChunkSize
-            )
-            let session = Session(
-                token: token,
-                slug: decoded.slug,
-                mode: .sora(cand),
-                totalSize: size,
-                referer: Self.abyssReferer,
-                origin: Self.abyssOrigin,
-                userAgent: ua,
-                initialChunk0: chunk0Data
-            )
-            registerSession(session)
-            return ("\(Self.customScheme)://stream/\(token).mp4", streamHeaders, "video/mp4")
         }
 
         return nil
@@ -3888,44 +4167,107 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         for t in toCancel { t.cancel() }
     }
 
-    private func fetchSoraChunk(session: Session, cand: SoraCandidate, partIndex: Int) async -> Data? {
-        if let hit = session.cachedChunk(partIndex) {
-            return hit
+    private func startProgressiveSoraDownload(
+        into prog: SoraProgressiveChunk,
+        session: Session,
+        cand: SoraCandidate,
+        partIndex: Int,
+        domainIndex: Int,
+        attempt: Int
+    ) {
+        guard !cand.domains.isEmpty else {
+            _ = prog.finish(success: false)
+            session.clearProgressiveChunk(partIndex, expected: prog)
+            return
         }
-        let mediaSess = self.mediaSession
-        let task = session.getOrStartChunkTask(partIndex) {
-            Task.detached(priority: .userInitiated) {
-                defer { session.clearInFlightChunk(partIndex) }
-                for attempt in 0..<2 {
-                    for domain in cand.domains {
-                        guard let chunkURL = Self.soraChunkURL(
-                            domain: domain,
-                            md5ID: cand.md5ID,
-                            resID: cand.resID,
-                            size: cand.size,
-                            chunkSize: cand.chunkSize,
-                            partIndex: partIndex
-                        ) else { continue }
-                        var req = URLRequest(url: chunkURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
-                        req.setValue(session.userAgent, forHTTPHeaderField: "User-Agent")
-                        req.setValue(session.referer, forHTTPHeaderField: "Referer")
-                        req.setValue(session.origin, forHTTPHeaderField: "Origin")
-                        if let (data, resp) = try? await mediaSess.data(for: req),
-                           let http = resp as? HTTPURLResponse,
-                           (200..<300).contains(http.statusCode),
-                           !data.isEmpty {
-                            session.storeChunk(partIndex, data: data)
-                            return data
-                        }
+        let safeDomainIndex = min(domainIndex, cand.domains.count - 1)
+        let domain = cand.domains[safeDomainIndex]
+        guard let chunkURL = Self.soraChunkURL(
+            domain: domain,
+            md5ID: cand.md5ID,
+            resID: cand.resID,
+            size: cand.size,
+            chunkSize: cand.chunkSize,
+            partIndex: partIndex
+        ) else {
+            _ = prog.finish(success: false)
+            session.clearProgressiveChunk(partIndex, expected: prog)
+            return
+        }
+
+        var req = URLRequest(url: chunkURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+        req.setValue(session.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(session.referer, forHTTPHeaderField: "Referer")
+        req.setValue(session.origin, forHTTPHeaderField: "Origin")
+
+        prog.setHTTPStatusOK(false)
+        let dataTask = streamSession.dataTask(with: req)
+        streamDelegate.register(taskID: dataTask.taskIdentifier, callbacks: StreamTaskDelegate.Callbacks(
+            onResponse: { status in
+                let ok = (200..<300).contains(status)
+                prog.setHTTPStatusOK(ok)
+                return ok ? .allow : .cancel
+            },
+            onData: { data in
+                prog.append(data)
+            },
+            onComplete: { [weak self] err in
+                let st = prog.currentStatus()
+                if err == nil && prog.isHTTPStatusOK() && st.count > 0 {
+                    if let full = prog.finish(success: true) {
+                        session.storeChunk(partIndex, data: full)
+                    }
+                    session.clearProgressiveChunk(partIndex, expected: prog)
+                    return
+                }
+                // Retry transparently on alternate domain or second attempt if 0 bytes were delivered so far
+                if let self, !st.isFinished, st.count == 0 {
+                    if safeDomainIndex + 1 < cand.domains.count {
+                        self.startProgressiveSoraDownload(
+                            into: prog,
+                            session: session,
+                            cand: cand,
+                            partIndex: partIndex,
+                            domainIndex: safeDomainIndex + 1,
+                            attempt: attempt
+                        )
+                        return
                     }
                     if attempt == 0 {
-                        try? await Task.sleep(for: .milliseconds(200))
+                        Task.detached(priority: .userInitiated) { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            self?.startProgressiveSoraDownload(
+                                into: prog,
+                                session: session,
+                                cand: cand,
+                                partIndex: partIndex,
+                                domainIndex: 0,
+                                attempt: 1
+                            )
+                        }
+                        return
                     }
                 }
-                return nil
+                _ = prog.finish(success: false)
+                session.clearProgressiveChunk(partIndex, expected: prog)
             }
+        ))
+        prog.setTask(dataTask)
+        dataTask.resume()
+    }
+
+    private func getOrStartProgressiveSoraChunk(session: Session, cand: SoraCandidate, partIndex: Int) -> SoraProgressiveChunk {
+        let pair = session.getOrCreateProgressiveChunk(partIndex)
+        if pair.isNew {
+            startProgressiveSoraDownload(into: pair.chunk, session: session, cand: cand, partIndex: partIndex, domainIndex: 0, attempt: 0)
         }
-        return await task.value
+        return pair.chunk
+    }
+
+    private func prefetchProgressiveSoraChunk(session: Session, cand: SoraCandidate, partIndex: Int) {
+        guard Int64(partIndex) * cand.chunkSize < session.totalSize else { return }
+        if session.cachedChunk(partIndex) != nil || session.hasProgressiveChunk(partIndex) { return }
+        _ = getOrStartProgressiveSoraChunk(session: session, cand: cand, partIndex: partIndex)
     }
 
     private func fetchDirectWindow(
@@ -4046,29 +4388,56 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
                 while remaining > 0 {
                     if Task.isCancelled || loadingRequest.isCancelled { return }
                     let part = Int(cursor / cand.chunkSize)
-                    let offsetInChunk = Int(cursor % cand.chunkSize)
+                    var offsetInChunk = Int(cursor % cand.chunkSize)
+                    let expectedChunkLen = Int(min(cand.chunkSize, max(0, session.totalSize - Int64(part) * cand.chunkSize)))
 
-                    guard let chunkData = await self.fetchSoraChunk(session: session, cand: cand, partIndex: part),
-                          offsetInChunk < chunkData.count else {
-                        self.finishOnLoaderQueue(loadingRequest, error: URLError(.cannotLoadFromNetwork))
-                        return
+                    if let chunkData = session.cachedChunk(part) {
+                        guard offsetInChunk < chunkData.count else {
+                            self.finishOnLoaderQueue(loadingRequest, error: URLError(.cannotLoadFromNetwork))
+                            return
+                        }
+                        if remaining > 65_536 || part > 0 {
+                            self.prefetchProgressiveSoraChunk(session: session, cand: cand, partIndex: part + 1)
+                        }
+                        let take = min(Int(remaining), chunkData.count - offsetInChunk)
+                        let slice = chunkData.subdata(in: offsetInChunk..<(offsetInChunk + take))
+                        let ok = await self.respondOnLoaderQueue(loadingRequest, data: slice)
+                        if !ok { return }
+                        cursor += Int64(take)
+                        remaining -= Int64(take)
+                        continue
                     }
 
-                    // Background prefetch of next 2 MiB chunk so sequential playback never stalls!
-                    let nextPart = part + 1
-                    if Int64(nextPart) * cand.chunkSize < session.totalSize,
-                       session.cachedChunk(nextPart) == nil {
-                        Task.detached(priority: .utility) { [weak self] in
-                            _ = await self?.fetchSoraChunk(session: session, cand: cand, partIndex: nextPart)
+                    // Stream uncached Sora chunk packet-by-packet as CFNetwork delivers 16-64 KiB slices!
+                    let prog = self.getOrStartProgressiveSoraChunk(session: session, cand: cand, partIndex: part)
+                    if remaining > 262_144 || part > 0 {
+                        self.prefetchProgressiveSoraChunk(session: session, cand: cand, partIndex: part + 1)
+                    }
+
+                    while remaining > 0 {
+                        if Task.isCancelled || loadingRequest.isCancelled { return }
+                        let maxForThisChunk = min(Int(remaining), max(0, expectedChunkLen - offsetInChunk))
+                        if maxForThisChunk <= 0 { break }
+
+                        let snap = prog.slice(from: offsetInChunk, maxCount: min(maxForThisChunk, 262_144))
+                        if !snap.data.isEmpty {
+                            let ok = await self.respondOnLoaderQueue(loadingRequest, data: snap.data)
+                            if !ok { return }
+                            let delivered = snap.data.count
+                            cursor += Int64(delivered)
+                            offsetInChunk += delivered
+                            remaining -= Int64(delivered)
+                            if offsetInChunk >= expectedChunkLen { break }
+                        } else if snap.isFinished {
+                            if !snap.succeeded || offsetInChunk < expectedChunkLen {
+                                self.finishOnLoaderQueue(loadingRequest, error: URLError(.cannotLoadFromNetwork))
+                                return
+                            }
+                            break
+                        } else {
+                            await prog.waitForMoreData(after: offsetInChunk)
                         }
                     }
-
-                    let take = min(Int(remaining), chunkData.count - offsetInChunk)
-                    let slice = chunkData.subdata(in: offsetInChunk..<(offsetInChunk + take))
-                    let ok = await self.respondOnLoaderQueue(loadingRequest, data: slice)
-                    if !ok { return }
-                    cursor += Int64(take)
-                    remaining -= Int64(take)
                 }
                 self.finishOnLoaderQueue(loadingRequest)
 
@@ -4319,7 +4688,32 @@ enum VaxUpstreamEngine {
         return (origin, hdrs, readerEl)
     }
 
-    private static func isSyntheticPluginURL(_ urlStr: String) -> Bool {
+    private static let diagnosticLock = NSLock()
+    private static var _lastResolveDiagnostic: String?
+    private static let ytVisitorLock = NSLock()
+    private static var _cachedYTVisitorData: (value: String, fetchedAt: Date)?
+
+    static func recordResolveDiagnostic(_ message: String?) {
+        diagnosticLock.withLock {
+            if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                _lastResolveDiagnostic = message
+            }
+        }
+    }
+
+    static func clearResolveDiagnostic() {
+        diagnosticLock.withLock { _lastResolveDiagnostic = nil }
+    }
+
+    static func takeLastResolveDiagnostic() -> String? {
+        diagnosticLock.withLock {
+            let val = _lastResolveDiagnostic
+            _lastResolveDiagnostic = nil
+            return val
+        }
+    }
+
+    static func isSyntheticPluginURL(_ urlStr: String) -> Bool {
         let low = urlStr.lowercased()
         if !low.hasPrefix("http://") && !low.hasPrefix("https://") {
             return true
@@ -4337,6 +4731,13 @@ enum VaxUpstreamEngine {
             || low.contains("stream=")
             || low.contains("cate=true")
             || low.contains("embed.streamc.xyz")
+            || low.contains("iq_list=")
+            || low.contains("iq_search=")
+            || low.contains("iq_detail=")
+            || low.contains("iq_play=")
+            || low.contains("www.iq.com/play/")
+            || low.contains("www.iq.com/album/")
+            || low.contains("wetv.vip/vi")
     }
 
     private enum VaxHTTPFetchResult: Sendable {
@@ -5407,16 +5808,17 @@ enum VaxUpstreamEngine {
     }
 
     /// Bounded 512-byte streaming probe using `URLSession.bytes` (never buffers multi-hundred-MB MP4s, retries without Range on HTTP 416,
-    /// inspects `#EXTM3U`/MP4/MPEG-TS magic bytes before rejecting `text/html`, and NEVER poisons `DeadHostCache` on HTTP 5xx!).
+    /// inspects `#EXTM3U`/MP4/MPEG-TS magic bytes before rejecting `text/html`, distinguishes HTML player pages from dead links,
+    /// and NEVER poisons `DeadHostCache` on HTTP 5xx!).
     private static func quickValidateMediaStream(
         urlStr: String,
         headers: [String: String],
         allowPoisonDeadHost: Bool = true
-    ) async -> (ok: Bool, detectedMime: String?) {
+    ) async -> (ok: Bool, detectedMime: String?, isHTMLPage: Bool, statusCode: Int?) {
         guard !LiveMangaSourceEngine.isBlockedSentinelStreamURL(urlStr),
-              let url = URL(string: urlStr) else { return (false, nil) }
-        if AbyssHydraxStreamEngine.isAbyssScheme(url) { return (true, "video/mp4") }
-        if MeineHLSResourceLoader.isCustomHLSScheme(url) || CloudMediaTypeSniffer.isLocalNetworkHost(url) { return (true, nil) }
+              let url = URL(string: urlStr) else { return (false, nil, false, nil) }
+        if AbyssHydraxStreamEngine.isAbyssScheme(url) { return (true, "video/mp4", false, 200) }
+        if MeineHLSResourceLoader.isCustomHLSScheme(url) || CloudMediaTypeSniffer.isLocalNetworkHost(url) { return (true, nil, false, 200) }
 
         func probe(sendRange: Bool) async -> (status: Int, contentType: String, prefix: Data)? {
             var req = URLRequest(url: url)
@@ -5459,34 +5861,814 @@ enum VaxUpstreamEngine {
         }
 
         let isPlaylist = HLSAdCleaner.isHLSURL(url) || urlStr.lowercased().contains("/playlist")
-        guard var hit = await probe(sendRange: !isPlaylist) else { return (false, nil) }
+        guard var hit = await probe(sendRange: !isPlaylist) else { return (false, nil, false, nil) }
         if (hit.status == 416 || hit.status == 400 || hit.status == 403) && !isPlaylist {
             if let retry = await probe(sendRange: false) {
                 hit = retry
             }
         }
-        guard (200..<400).contains(hit.status) else { return (false, nil) }
+        guard (200..<400).contains(hit.status) else { return (false, nil, false, hit.status) }
 
         let headStr = String(data: hit.prefix.prefix(256), encoding: .isoLatin1) ?? ""
         let trimmedHead = headStr.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasM3U = trimmedHead.hasPrefix("#EXTM3U") || headStr.contains("#EXTM3U")
         if hasM3U {
-            return (true, "application/vnd.apple.mpegurl")
+            return (true, "application/vnd.apple.mpegurl", false, hit.status)
         }
         let hasMP4 = hit.prefix.count >= 8 && String(data: hit.prefix.subdata(in: 4..<8), encoding: .ascii) == "ftyp"
         if hasMP4 {
-            return (true, "video/mp4")
+            return (true, "video/mp4", false, hit.status)
         }
         let hasTS = LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: hit.prefix) != nil
         if hasTS {
-            return (true, "video/mp2t")
+            return (true, "video/mp2t", false, hit.status)
         }
         let lowHead = trimmedHead.lowercased()
-        let looksHTML = (hit.contentType.contains("text/html") && (lowHead.hasPrefix("<!doctype") || lowHead.hasPrefix("<html") || lowHead.hasPrefix("<head")))
-            || lowHead.hasPrefix("<!doctype html")
+        let looksHTML = hit.contentType.contains("text/html")
+            || lowHead.hasPrefix("<!doctype")
             || lowHead.hasPrefix("<html")
-        if looksHTML { return (false, nil) }
-        return (true, hit.contentType.isEmpty ? nil : hit.contentType)
+            || lowHead.hasPrefix("<head")
+            || lowHead.hasPrefix("<script")
+            || lowHead.hasPrefix("<iframe")
+        if looksHTML { return (false, nil, true, hit.status) }
+        return (true, hit.contentType.isEmpty ? nil : hit.contentType, false, hit.status)
+    }
+
+    // MARK: - Bounded Media-Aware Embed Page Fetcher (Zero Full-Video Download Risk)
+
+    private enum EmbedHopFetchResult: Sendable {
+        case text(String)
+        case directMedia(mimeType: String?)
+        case failed(String)
+    }
+
+    private final class VaxBoundedFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        enum Outcome: Sendable {
+            case text(status: Int, data: Data)
+            case directMedia(mimeType: String?)
+            case challengeStatus(Int)
+            case failed(String)
+        }
+
+        private let maxBytes: Int
+        private let lock = NSLock()
+        private var statusCode = 0
+        private var contentType = ""
+        private var buffer = Data()
+        private var finished = false
+        private var continuation: CheckedContinuation<Outcome, Never>?
+
+        init(maxBytes: Int = 2_097_152) {
+            self.maxBytes = maxBytes
+            super.init()
+        }
+
+        func run(request: URLRequest) async -> Outcome {
+            await withCheckedContinuation { cont in
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = max(8, request.timeoutInterval)
+                cfg.timeoutIntervalForResource = max(14, request.timeoutInterval + 4)
+                cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+                let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+                lock.withLock { self.continuation = cont }
+                let task = session.dataTask(with: request)
+                task.resume()
+                session.finishTasksAndInvalidate()
+            }
+        }
+
+        private func finishOnce(_ outcome: Outcome, session: URLSession? = nil, cancelTask: URLSessionTask? = nil) {
+            let cont: CheckedContinuation<Outcome, Never>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cancelTask?.cancel()
+            if cancelTask != nil {
+                session?.invalidateAndCancel()
+            }
+            cont?.resume(returning: outcome)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                finishOnce(.failed("Phản hồi không hợp lệ"), session: session)
+                return
+            }
+            let status = http.statusCode
+            let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let expectedLen = http.expectedContentLength
+
+            lock.withLock {
+                self.statusCode = status
+                self.contentType = ct
+            }
+
+            if status == 403 || status == 503 {
+                completionHandler(.cancel)
+                finishOnce(.challengeStatus(status), session: session)
+                return
+            }
+            guard (200..<400).contains(status) else {
+                completionHandler(.cancel)
+                finishOnce(.failed("HTTP \(status)"), session: session)
+                return
+            }
+            if ct.contains("video/") || ct.contains("audio/")
+                || ct.contains("application/vnd.apple.mpegurl")
+                || ct.contains("application/x-mpegurl") {
+                completionHandler(.cancel)
+                finishOnce(.directMedia(mimeType: ct), session: session)
+                return
+            }
+            if expectedLen > Int64(maxBytes) && !ct.contains("text/html") && !ct.contains("application/json") {
+                completionHandler(.cancel)
+                finishOnce(.directMedia(mimeType: ct.isEmpty ? nil : ct), session: session)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let check: (isFirstInspection: Bool, prefix: Data, exceeded: Bool, ct: String) = lock.withLock {
+                guard !finished else { return (false, Data(), false, "") }
+                let wasEmpty = buffer.isEmpty
+                buffer.append(data)
+                let inspectNow = (wasEmpty || buffer.count <= 4096) && buffer.count >= 8
+                let head = inspectNow ? Data(buffer.prefix(512)) : Data()
+                let over = buffer.count > maxBytes
+                return (inspectNow, head, over, contentType)
+            }
+
+            if check.isFirstInspection && !check.prefix.isEmpty {
+                let headStr = String(data: check.prefix.prefix(256), encoding: .isoLatin1) ?? ""
+                let trimmed = headStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("#EXTM3U") || headStr.contains("#EXTM3U") {
+                    finishOnce(.directMedia(mimeType: "application/vnd.apple.mpegurl"), session: session, cancelTask: dataTask)
+                    return
+                }
+                if check.prefix.count >= 8 && String(data: check.prefix.subdata(in: 4..<8), encoding: .ascii) == "ftyp" {
+                    finishOnce(.directMedia(mimeType: "video/mp4"), session: session, cancelTask: dataTask)
+                    return
+                }
+                if LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: check.prefix) != nil {
+                    finishOnce(.directMedia(mimeType: "video/mp2t"), session: session, cancelTask: dataTask)
+                    return
+                }
+            }
+            if check.exceeded {
+                if !check.ct.contains("text/html") && !check.ct.contains("application/json") && !check.ct.contains("javascript") {
+                    finishOnce(.directMedia(mimeType: check.ct.isEmpty ? nil : check.ct), session: session, cancelTask: dataTask)
+                } else {
+                    let (st, buf) = lock.withLock { (statusCode, buffer) }
+                    finishOnce(.text(status: st, data: buf), session: session, cancelTask: dataTask)
+                }
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let (st, buf, alreadyDone) = lock.withLock { (statusCode, buffer, finished) }
+            if alreadyDone { return }
+            if let error {
+                finishOnce(.failed(error.localizedDescription))
+                return
+            }
+            finishOnce(.text(status: st, data: buf))
+        }
+    }
+
+    private static func fetchEmbedPageOrDetectDirectMedia(
+        _ urlStr: String,
+        referer: String?,
+        baseOrigin: String?,
+        manifestHeaders: [String: String],
+        headers extra: [String: String],
+        method: String = "GET",
+        body: String? = nil
+    ) async -> EmbedHopFetchResult {
+        if method.uppercased() == "POST" || (body?.isEmpty == false) {
+            switch await fetchHTTPTextDetailed(
+                urlStr,
+                referer: referer,
+                baseOrigin: baseOrigin,
+                manifestHeaders: manifestHeaders,
+                headers: extra,
+                method: method,
+                body: body
+            ) {
+            case .ok(let text): return .text(text)
+            case .failed(_, let reason): return .failed(reason)
+            }
+        }
+
+        let pipeParsed = VaxHTTPReqSpec.parsePipeSpec(urlStr)
+        let resolvedURL = VaxHTTPReqSpec.resolveRelativeURL(pipeParsed.url, baseOrigin: baseOrigin ?? referer)
+        guard let url = URL(string: resolvedURL),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return .failed("URL embed không hợp lệ")
+        }
+
+        let spec = VaxHTTPReqSpec(
+            url: resolvedURL,
+            options: ["referer": referer as Any, "headers": extra],
+            baseOrigin: baseOrigin ?? referer,
+            defaultHeaders: manifestHeaders
+        )
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.httpMethod = "GET"
+        var hasUA = false
+        for (k, v) in spec.headers where k.lowercased() != "sniffer" && k.lowercased() != "custom-js" {
+            req.setValue(v, forHTTPHeaderField: k)
+            if k.lowercased() == "user-agent" { hasUA = true }
+        }
+        for (k, v) in pipeParsed.headers where k.lowercased() != "sniffer" && k.lowercased() != "custom-js" {
+            req.setValue(v, forHTTPHeaderField: k)
+            if k.lowercased() == "user-agent" { hasUA = true }
+        }
+        if !hasUA {
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        }
+
+        let delegate = VaxBoundedFetchDelegate(maxBytes: 2_097_152)
+        switch await delegate.run(request: req) {
+        case .directMedia(let mime):
+            return .directMedia(mimeType: mime)
+        case .text(_, let data):
+            let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+            return .text(text)
+        case .challengeStatus:
+            // Fall back to full fetchHTTPTextDetailed (includes headless WKWebView Cloudflare challenge bypass!)
+            switch await fetchHTTPTextDetailed(
+                urlStr,
+                referer: referer,
+                baseOrigin: baseOrigin,
+                manifestHeaders: manifestHeaders,
+                headers: extra
+            ) {
+            case .ok(let text): return .text(text)
+            case .failed(_, let reason): return .failed(reason)
+            }
+        case .failed(let reason):
+            return .failed(reason)
+        }
+    }
+
+    // MARK: - Native In-Process Embed Host Extractors (StreamVSMov, StreamC, YouTube)
+
+    static func extractStreamVSMovInfo(from urlStr: String) -> (origin: String, hash: String, masterM3U8: String)? {
+        let trimmed = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host?.lowercased(),
+              (host == "streamvsmov.com" || host.hasSuffix(".streamvsmov.com")) else {
+            return nil
+        }
+        let parts = url.pathComponents
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            .filter { !$0.isEmpty }
+        guard let videoIdx = parts.firstIndex(where: { $0.lowercased() == "video" }),
+              videoIdx + 1 < parts.count else {
+            return nil
+        }
+        let hash = parts[videoIdx + 1]
+        guard hash.count >= 6 else { return nil }
+        let origin = "\(scheme)://\(host)"
+        return (origin, hash, "\(origin)/stream/\(hash)/master.m3u8")
+    }
+
+    private static func resolveStreamVSMovIfMatched(
+        _ candidateURL: String,
+        headers: [String: String],
+        existingSubtitles: [VaxSubtitleTrack]
+    ) async -> VaxResolvedVideoStream? {
+        guard let info = extractStreamVSMovInfo(from: candidateURL) else { return nil }
+        let streamHeaders = mergeHeadersCI(headers, [
+            "Referer": "\(info.origin)/",
+            "Origin": info.origin,
+            "User-Agent": browserUA
+        ])
+
+        var effectiveHash = info.hash
+        var mergedSubs = existingSubtitles
+
+        if let pageURL = URL(string: candidateURL) {
+            var pageReq = URLRequest(url: pageURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            for (k, v) in streamHeaders { pageReq.setValue(v, forHTTPHeaderField: k) }
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: pageReq),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                if let re = try? NSRegularExpression(pattern: #"data-hash=["']([^"']+)["']"#, options: [.caseInsensitive]),
+                   let m = re.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: html) {
+                    let h = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !h.isEmpty { effectiveHash = h }
+                }
+                if mergedSubs.isEmpty,
+                   let subRe = try? NSRegularExpression(pattern: #"subtitles\s*:\s*(\[[\s\S]*?\])(?=\s*,\s*audios|\s*\})"#, options: [.caseInsensitive]),
+                   let sm = subRe.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                   sm.numberOfRanges >= 2,
+                   let sr = Range(sm.range(at: 1), in: html) {
+                    var fixed = String(html[sr]).replacingOccurrences(of: "'", with: "\"")
+                    if let keyRe = try? NSRegularExpression(pattern: #"([{,])\s*([A-Za-z0-9_]+)\s*:"#) {
+                        fixed = keyRe.stringByReplacingMatches(in: fixed, range: NSRange(fixed.startIndex..., in: fixed), withTemplate: "$1\"$2\":")
+                    }
+                    if let d = fixed.data(using: .utf8),
+                       let arr = (try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]] {
+                        for item in arr {
+                            guard var subURL = (item["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !subURL.isEmpty else { continue }
+                            if !subURL.lowercased().hasPrefix("http") {
+                                subURL = info.origin + (subURL.hasPrefix("/") ? subURL : "/\(subURL)")
+                            }
+                            let lang = (item["code"] as? String) ?? (item["name"] as? String) ?? "vi"
+                            let label = (item["name"] as? String) ?? lang
+                            mergedSubs.append(VaxSubtitleTrack(url: subURL, lang: lang, label: label, inlineContent: nil))
+                        }
+                    }
+                }
+            }
+        }
+
+        let m3u8URL = "\(info.origin)/stream/\(effectiveHash)/master.m3u8"
+        let probe = await quickValidateMediaStream(urlStr: m3u8URL, headers: streamHeaders, allowPoisonDeadHost: false)
+        guard probe.ok else { return nil }
+
+        if let u = URL(string: m3u8URL), let h = u.host {
+            CloudHTTPAuthRegistry.shared.register(host: h, headers: streamHeaders, allowHTTP: u.scheme?.lowercased() == "http")
+            CloudHTTPAuthRegistry.shared.register(urlPrefix: m3u8URL, headers: streamHeaders)
+        }
+        return VaxResolvedVideoStream(
+            streamURL: m3u8URL,
+            headers: streamHeaders,
+            subtitles: mergedSubs,
+            mimeType: "application/vnd.apple.mpegurl"
+        )
+    }
+
+    static func isStreamCEmbedURL(_ urlStr: String) -> Bool {
+        let trimmed = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              (host == "streamc.xyz" || host.hasSuffix(".streamc.xyz")) else {
+            return false
+        }
+        let pathLow = url.path.lowercased()
+        let queryLow = (url.query ?? "").lowercased()
+        if pathLow.hasSuffix(".m3u8") { return false }
+        return pathLow.contains("embed") || queryLow.contains("hash=")
+    }
+
+    private static func resolveStreamCEmbedIfMatched(
+        _ candidateURL: String,
+        headers: [String: String],
+        existingSubtitles: [VaxSubtitleTrack]
+    ) async -> VaxResolvedVideoStream? {
+        guard isStreamCEmbedURL(candidateURL),
+              let embedURL = URL(string: candidateURL),
+              let scheme = embedURL.scheme,
+              let host = embedURL.host else {
+            return nil
+        }
+
+        let origin = "\(scheme)://\(host)"
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+
+        func postJSON(to url: URL, payload: [String: Any], referer: String) async -> [String: Any]? {
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            req.httpMethod = "POST"
+            req.httpBody = bodyData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json, */*", forHTTPHeaderField: "Accept")
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue(origin, forHTTPHeaderField: "Origin")
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return nil
+            }
+            return obj
+        }
+
+        let candidateRefs = ["https://embed.streamc.xyz/", "\(origin)/", "https://phim.nguonc.com/"]
+        var bootDict: [String: Any]? = nil
+        var chosenRef = "https://embed.streamc.xyz/"
+
+        for ref in candidateRefs {
+            let frameOrigin = ref.hasSuffix("/") ? String(ref.dropLast()) : ref
+            let payload: [String: Any] = [
+                "action": "bootstrap",
+                "referrer": ref,
+                "frame_origins": [frameOrigin],
+                "request_grant": true,
+                "playlist_format": "hls",
+                "pretty_url": true,
+                "path_chunks": true,
+                "bootstrap_format": "json"
+            ]
+            if let dict = await postJSON(to: embedURL, payload: payload, referer: ref) {
+                let turnstile = (dict["turnstileEnabled"] as? Bool) ?? false
+                let hasPreissued = !(((dict["preissued"] as? [String: Any])?["playlist"] as? String) ?? "").isEmpty
+                let hasBoot = !((dict["bootstrap"] as? String) ?? "").isEmpty
+                if !turnstile && (hasPreissued || hasBoot) {
+                    bootDict = dict
+                    chosenRef = ref
+                    break
+                }
+            }
+        }
+        guard let boot = bootDict else { return nil }
+
+        var rawPlaylist = ((boot["preissued"] as? [String: Any])?["playlist"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawPlaylist.isEmpty, let bootToken = boot["bootstrap"] as? String, !bootToken.isEmpty {
+            let apiStr = (boot["api"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? candidateURL
+            let resolvedApi = VaxHTTPReqSpec.resolveRelativeURL(apiStr, baseOrigin: origin)
+            if let apiURL = URL(string: resolvedApi) {
+                let frameOrigin = chosenRef.hasSuffix("/") ? String(chosenRef.dropLast()) : chosenRef
+                let issuePayload: [String: Any] = [
+                    "action": "issue",
+                    "bootstrap": bootToken,
+                    "turnstile_response": "",
+                    "playlist_format": "hls",
+                    "pretty_url": true,
+                    "path_chunks": true,
+                    "frame_origins": [frameOrigin]
+                ]
+                if let issue = await postJSON(to: apiURL, payload: issuePayload, referer: chosenRef),
+                   let pl = issue["playlist"] as? String {
+                    rawPlaylist = pl.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        guard !rawPlaylist.isEmpty else { return nil }
+
+        let resolvedPlaylistStr = VaxHTTPReqSpec.resolveRelativeURL(rawPlaylist, baseOrigin: origin)
+        guard let playlistURL = URL(string: resolvedPlaylistStr) else { return nil }
+
+        var plReq = URLRequest(url: playlistURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        plReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+        plReq.setValue("*/*", forHTTPHeaderField: "Accept")
+        plReq.setValue(origin, forHTTPHeaderField: "Origin")
+        plReq.setValue(chosenRef, forHTTPHeaderField: "Referer")
+
+        guard let (plData, plResp) = try? await MeineNetwork.apiSession.data(for: plReq),
+              (200..<300).contains((plResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let rawM3U8 = String(data: plData, encoding: .utf8) ?? String(data: plData, encoding: .isoLatin1),
+              rawM3U8.contains("#EXTM3U") else {
+            return nil
+        }
+
+        let cleanM3U8 = rawM3U8.replacingOccurrences(of: "\u{FEFF}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let plOrigin: String = {
+            if let s = playlistURL.scheme, let h = playlistURL.host { return "\(s)://\(h)" }
+            return origin
+        }()
+        let segHeaders = mergeHeadersCI(headers, [
+            "User-Agent": ua,
+            "Referer": "\(plOrigin)/",
+            "Origin": plOrigin
+        ])
+        if let plHost = playlistURL.host {
+            CloudHTTPAuthRegistry.shared.register(host: plHost, headers: segHeaders, allowHTTP: playlistURL.scheme?.lowercased() == "http")
+        }
+        if let inlineURL = MeineHLSResourceLoader.shared.registerInlinePlaylist(
+            cleanM3U8,
+            baseURL: playlistURL,
+            headers: segHeaders
+        ) {
+            return VaxResolvedVideoStream(
+                streamURL: inlineURL.absoluteString,
+                headers: segHeaders,
+                subtitles: existingSubtitles,
+                mimeType: "application/vnd.apple.mpegurl"
+            )
+        }
+        return nil
+    }
+
+    static func extractYouTubeVideoID(from urlStr: String) -> String? {
+        let trimmed = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased() else {
+            return nil
+        }
+        let isYT = host == "youtube.com"
+            || host.hasSuffix(".youtube.com")
+            || host == "youtube-nocookie.com"
+            || host.hasSuffix(".youtube-nocookie.com")
+            || host == "youtu.be"
+            || host.hasSuffix(".youtu.be")
+        guard isYT else { return nil }
+
+        func isValidID(_ s: String) -> Bool {
+            guard s.count == 11 else { return false }
+            for sc in s.unicodeScalars {
+                let v = sc.value
+                let ok = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 45 || v == 95
+                if !ok { return false }
+            }
+            return true
+        }
+
+        let parts = url.pathComponents
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            .filter { !$0.isEmpty }
+
+        if host == "youtu.be" || host.hasSuffix(".youtu.be") {
+            if let first = parts.first, isValidID(first) { return first }
+            return nil
+        }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let v = comps.queryItems?.first(where: { $0.name == "v" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidID(v) {
+            return v
+        }
+        let prefixes: Set<String> = ["embed", "shorts", "live", "v"]
+        if parts.count >= 2, prefixes.contains(parts[0].lowercased()), isValidID(parts[1]) {
+            return parts[1]
+        }
+        return nil
+    }
+
+    private static func fetchYouTubeVisitorData() async -> String? {
+        if let hit = ytVisitorLock.withLock({ _cachedYTVisitorData }),
+           Date().timeIntervalSince(hit.fetchedAt) < 1800,
+           !hit.value.isEmpty {
+            return hit.value
+        }
+        guard let url = URL(string: "https://www.youtube.com/?hl=vi") else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue("CONSENT=YES+cb", forHTTPHeaderField: "Cookie")
+        req.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+              let re = try? NSRegularExpression(pattern: #""visitorData"\s*:\s*"([^"]+)""#),
+              let m = re.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              m.numberOfRanges >= 2,
+              let r = Range(m.range(at: 1), in: html) else {
+            return nil
+        }
+        let val = String(html[r])
+        if !val.isEmpty {
+            ytVisitorLock.withLock { _cachedYTVisitorData = (val, Date()) }
+            return val
+        }
+        return nil
+    }
+
+    private static func resolveYouTubeEmbedIfMatched(
+        _ candidateURL: String,
+        existingSubtitles: [VaxSubtitleTrack]
+    ) async -> VaxResolvedVideoStream? {
+        guard let videoID = extractYouTubeVideoID(from: candidateURL) else { return nil }
+
+        struct YTClientSpec {
+            let key: String
+            let nameID: String
+            let version: String
+            let ua: String
+            let client: [String: Any]
+            let visitorData: String?
+        }
+
+        let visitor = await fetchYouTubeVisitorData()
+        var clients: [YTClientSpec] = []
+        if let visitor, !visitor.isEmpty {
+            clients.append(YTClientSpec(
+                key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+                nameID: "101",
+                version: "1.02",
+                ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+                client: [
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "hl": "vi",
+                    "gl": "VN",
+                    "visitorData": visitor
+                ],
+                visitorData: visitor
+            ))
+        }
+        clients.append(YTClientSpec(
+            key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+            nameID: "5",
+            version: "20.10.4",
+            ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
+            client: [
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.1.22D72",
+                "hl": "vi",
+                "gl": "VN"
+            ],
+            visitorData: nil
+        ))
+        clients.append(YTClientSpec(
+            key: "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
+            nameID: "3",
+            version: "20.10.38",
+            ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            client: [
+                "clientName": "ANDROID",
+                "clientVersion": "20.10.38",
+                "androidSdkVersion": 34,
+                "hl": "vi",
+                "gl": "VN"
+            ],
+            visitorData: nil
+        ))
+
+        for spec in clients {
+            guard let apiURL = URL(string: "https://www.youtube.com/youtubei/v1/player?key=\(spec.key)&prettyPrint=false") else { continue }
+            let bodyObj: [String: Any] = [
+                "videoId": videoID,
+                "context": ["client": spec.client],
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            ]
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else { continue }
+            var req = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            req.httpMethod = "POST"
+            req.httpBody = bodyData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(spec.ua, forHTTPHeaderField: "User-Agent")
+            req.setValue(spec.nameID, forHTTPHeaderField: "X-YouTube-Client-Name")
+            req.setValue(spec.version, forHTTPHeaderField: "X-YouTube-Client-Version")
+            req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+            req.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+            if let v = spec.visitorData {
+                req.setValue(v, forHTTPHeaderField: "X-Goog-Visitor-Id")
+            }
+
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let streaming = json["streamingData"] as? [String: Any] else {
+                continue
+            }
+
+            var subs = existingSubtitles
+            if subs.isEmpty,
+               let captions = json["captions"] as? [String: Any],
+               let listRenderer = captions["playerCaptionsTracklistRenderer"] as? [String: Any],
+               let tracks = listRenderer["captionTracks"] as? [[String: Any]] {
+                for tr in tracks {
+                    guard let base = tr["baseUrl"] as? String, !base.isEmpty else { continue }
+                    let vttURL = base.contains("fmt=") ? base : "\(base)&fmt=vtt"
+                    let lang = (tr["languageCode"] as? String) ?? "und"
+                    let nameObj = tr["name"] as? [String: Any]
+                    let label = (nameObj?["simpleText"] as? String)
+                        ?? ((nameObj?["runs"] as? [[String: Any]])?.first?["text"] as? String)
+                        ?? lang
+                    subs.append(VaxSubtitleTrack(url: vttURL, lang: lang, label: label, inlineContent: nil))
+                }
+            }
+
+            let mediaHeaders: [String: String] = [
+                "User-Agent": spec.ua,
+                "Origin": "https://www.youtube.com",
+                "Referer": "https://www.youtube.com/"
+            ]
+
+            // Priority 1: Native HLS manifest (audio + video + adaptive bitrate!)
+            if let hls = (streaming["hlsManifestUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hls.isEmpty {
+                if let u = URL(string: hls), let h = u.host {
+                    CloudHTTPAuthRegistry.shared.register(host: h, headers: mediaHeaders, allowHTTP: false)
+                    CloudHTTPAuthRegistry.shared.register(urlPrefix: hls, headers: mediaHeaders)
+                }
+                return VaxResolvedVideoStream(streamURL: hls, headers: mediaHeaders, subtitles: subs, mimeType: "application/vnd.apple.mpegurl")
+            }
+
+            // Priority 2: Direct muxed MP4 stream
+            if let formats = streaming["formats"] as? [[String: Any]] {
+                let mp4s = formats.compactMap { fmt -> (url: String, height: Int)? in
+                    guard let u = (fmt["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !u.isEmpty,
+                          let mime = (fmt["mimeType"] as? String)?.lowercased(),
+                          mime.contains("video/mp4") else { return nil }
+                    let h = (fmt["height"] as? Int) ?? ((fmt["height"] as? NSNumber)?.intValue ?? 0)
+                    return (u, h)
+                }.sorted { $0.height > $1.height }
+                if let best = mp4s.first {
+                    if let u = URL(string: best.url), let h = u.host {
+                        CloudHTTPAuthRegistry.shared.register(host: h, headers: mediaHeaders, allowHTTP: false)
+                        CloudHTTPAuthRegistry.shared.register(urlPrefix: best.url, headers: mediaHeaders)
+                    }
+                    return VaxResolvedVideoStream(streamURL: best.url, headers: mediaHeaders, subtitles: subs, mimeType: "video/mp4")
+                }
+            }
+
+            // Priority 3: Dual-track fMP4 (avc1 video + mp4a audio) via MeineHLSResourceLoader
+            if let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] {
+                func parseRange(_ raw: Any?) -> String? {
+                    guard let dict = raw as? [String: Any],
+                          let s = dict["start"], let e = dict["end"] else { return nil }
+                    return "\(s)-\(e)"
+                }
+                func parseLen(_ raw: Any?) -> Int64? {
+                    if let s = raw as? String { return Int64(s) }
+                    if let n = raw as? NSNumber { return n.int64Value }
+                    return nil
+                }
+                let bestVideo = adaptive.filter { fmt in
+                    guard let u = fmt["url"] as? String, !u.isEmpty,
+                          let m = (fmt["mimeType"] as? String)?.lowercased() else { return false }
+                    return m.contains("video/mp4") && m.contains("avc1")
+                }.sorted {
+                    ((($0["height"] as? NSNumber)?.intValue ?? 0)) > ((($1["height"] as? NSNumber)?.intValue ?? 0))
+                }.first
+                let bestAudio = adaptive.filter { fmt in
+                    guard let u = fmt["url"] as? String, !u.isEmpty,
+                          let m = (fmt["mimeType"] as? String)?.lowercased() else { return false }
+                    return m.contains("audio/mp4") && m.contains("mp4a")
+                }.sorted {
+                    ((($0["bitrate"] as? NSNumber)?.intValue ?? 0)) > ((($1["bitrate"] as? NSNumber)?.intValue ?? 0))
+                }.first
+                if let bv = bestVideo, let ba = bestAudio,
+                   let vStr = bv["url"] as? String, let vURL = URL(string: vStr),
+                   let aStr = ba["url"] as? String, let aURL = URL(string: aStr) {
+                    let durMs = Double((bv["approxDurationMs"] as? String) ?? "") ?? 1_440_000
+                    let durSec = max(10.0, durMs / 1000.0)
+                    if let inlineMaster = MeineHLSResourceLoader.shared.registerFMP4DualTrackHLS(
+                        videoURL: vURL,
+                        audioURL: aURL,
+                        videoInitRange: parseRange(bv["initRange"]),
+                        videoSize: parseLen(bv["contentLength"]),
+                        audioInitRange: parseRange(ba["initRange"]),
+                        audioSize: parseLen(ba["contentLength"]),
+                        durationSeconds: durSec,
+                        headers: mediaHeaders
+                    ) {
+                        return VaxResolvedVideoStream(
+                            streamURL: inlineMaster.absoluteString,
+                            headers: mediaHeaders,
+                            subtitles: subs,
+                            mimeType: "application/vnd.apple.mpegurl"
+                        )
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func resolveKnownEmbedHostIfMatched(
+        _ candidateURL: String,
+        headers: [String: String],
+        subtitles: [VaxSubtitleTrack]
+    ) async -> VaxResolvedVideoStream? {
+        if let slug = AbyssHydraxStreamEngine.extractSlug(from: candidateURL) {
+            if let resolved = await AbyssHydraxStreamEngine.shared.resolveStream(for: candidateURL, preferredHeaders: headers) {
+                return VaxResolvedVideoStream(
+                    streamURL: resolved.streamURL,
+                    headers: resolved.headers,
+                    subtitles: subtitles,
+                    mimeType: resolved.mimeType
+                )
+            }
+            recordResolveDiagnostic("AbyssPlayer (\(slug)) không phản hồi")
+        }
+        if extractStreamVSMovInfo(from: candidateURL) != nil {
+            if let resolved = await resolveStreamVSMovIfMatched(candidateURL, headers: headers, existingSubtitles: subtitles) {
+                return resolved
+            }
+            recordResolveDiagnostic("StreamVSMov không trả về playlist")
+        }
+        if isStreamCEmbedURL(candidateURL) {
+            if let resolved = await resolveStreamCEmbedIfMatched(candidateURL, headers: headers, existingSubtitles: subtitles) {
+                return resolved
+            }
+            recordResolveDiagnostic("StreamC không cấp phát luồng HLS")
+        }
+        if extractYouTubeVideoID(from: candidateURL) != nil {
+            if let resolved = await resolveYouTubeEmbedIfMatched(candidateURL, existingSubtitles: subtitles) {
+                return resolved
+            }
+            recordResolveDiagnostic("YouTube không trích xuất được luồng")
+        }
+        return nil
     }
 
     private struct DeferredSniffCandidate: Sendable {
@@ -5520,12 +6702,13 @@ enum VaxUpstreamEngine {
     }
 
     /// Resolves a plugin video episode (plus optional `CatalogItem.mirrors` failover with 5-min dead-host skipping,
-    /// zero Pass-1/Pass-2 double JS execution, and subtitle extraction).
+    /// zero Pass-1/Pass-2 double JS execution, native host extractors, and subtitle extraction).
     static func resolveVideoStreamWithSubtitles(
         videoSchemeURL: String,
         mirrors: [String] = [],
         allowWebViewSniff: Bool = true
     ) async -> VaxResolvedVideoStream? {
+        clearResolveDiagnostic()
         var candidates: [String] = [videoSchemeURL]
         for m in mirrors where !m.isEmpty && !candidates.contains(m) {
             candidates.append(m)
@@ -5533,11 +6716,12 @@ enum VaxUpstreamEngine {
         let hasAlternates = candidates.count > 1
         var deferredSniffs: [DeferredSniffCandidate] = []
 
-        // Pass 1: Fast JS/HTTP resolution across all mirrors (caching embed candidates so Pass 2 NEVER re-runs JS/HTTP!)
+        // Pass 1: Fast JS/HTTP + native host extractor resolution across all mirrors (caching embed candidates so Pass 2 NEVER re-runs JS/HTTP!)
         for cand in candidates {
             if let parsed = parseMediaScheme(cand),
                let rawHost = URL(string: VaxHTTPReqSpec.parsePipeSpec(parsed.urlOrID).url)?.host,
                DeadHostCache.shared.isDead(rawHost) {
+                recordResolveDiagnostic("Máy chủ \(rawHost) tạm không phản hồi")
                 continue
             }
             switch await resolveSingleVideoScheme(
@@ -5545,6 +6729,7 @@ enum VaxUpstreamEngine {
                 validateReachability: hasAlternates
             ) {
             case .resolved(let stream):
+                clearResolveDiagnostic()
                 return stream
             case .needsSniff(let sniffCand):
                 if deferredSniffs.count < 3 {
@@ -5565,16 +6750,24 @@ enum VaxUpstreamEngine {
                     timeoutSeconds: sniffCand.customJS != nil ? 11.0 : 8.5
                 ), !LiveMangaSourceEngine.isBlockedSentinelStreamURL(webSniffed.streamURL) {
                     let mergedHdrs = mergeHeadersCI(sniffCand.headers, webSniffed.headers)
+                    if let known = await resolveKnownEmbedHostIfMatched(webSniffed.streamURL, headers: mergedHdrs, subtitles: sniffCand.subtitles) {
+                        clearResolveDiagnostic()
+                        return known
+                    }
                     if let u = URL(string: webSniffed.streamURL), let h = u.host {
                         CloudHTTPAuthRegistry.shared.register(host: h, headers: mergedHdrs, allowHTTP: u.scheme?.lowercased() == "http")
                         CloudHTTPAuthRegistry.shared.register(urlPrefix: webSniffed.streamURL, headers: mergedHdrs)
                     }
+                    clearResolveDiagnostic()
                     return VaxResolvedVideoStream(
                         streamURL: webSniffed.streamURL,
                         headers: mergedHdrs,
                         subtitles: sniffCand.subtitles,
                         mimeType: sniffCand.mimeType
                     )
+                }
+                if let h = sniffCand.embedURL.host {
+                    recordResolveDiagnostic("Không bắt được luồng từ \(h)")
                 }
             }
         }
@@ -5587,13 +6780,17 @@ enum VaxUpstreamEngine {
     ) async -> SingleResolveOutcome {
         guard let parsed = parseMediaScheme(videoSchemeURL), parsed.kind == "video",
               let script = await VaxJSRuntime.shared.loadScript(from: parsed.scriptURL) else {
+            recordResolveDiagnostic("Không tải được script plugin")
             return .failed
         }
         let manifestStr = await VaxJSRuntime.shared.invoke(script: script, fn: "getManifest", args: [])
         let manifestMeta = extractManifestMeta(decodeJSONObjectOrArray(manifestStr))
 
         let rawEpRef = parsed.urlOrID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawEpRef.isEmpty else { return .failed }
+        guard !rawEpRef.isEmpty else {
+            recordResolveDiagnostic("Thiếu đường dẫn tập phim")
+            return .failed
+        }
 
         let epPipe = VaxHTTPReqSpec.parsePipeSpec(rawEpRef)
         let epRef = VaxHTTPReqSpec.resolveRelativeURL(epPipe.url, baseOrigin: manifestMeta.origin)
@@ -5644,11 +6841,14 @@ enum VaxUpstreamEngine {
             let isDirectMediaRef = ["m3u8", "mp4", "mkv", "mov", "ts"].contains(effExt)
                 && !effLower.contains("stream=")
                 && !effLower.contains("url=")
-            let isDirectAbyssRef = AbyssHydraxStreamEngine.extractSlug(from: effectiveEpURL) != nil
+            let isKnownEmbedRef = AbyssHydraxStreamEngine.extractSlug(from: effectiveEpURL) != nil
+                || extractStreamVSMovInfo(from: effectiveEpURL) != nil
+                || isStreamCEmbedURL(effectiveEpURL)
+                || extractYouTubeVideoID(from: effectiveEpURL) != nil
             let rawInputForDetail: String
             if (effLower.hasPrefix("http://") || effLower.hasPrefix("https://"))
                 && !isDirectMediaRef
-                && !isDirectAbyssRef
+                && !isKnownEmbedRef
                 && !isSyntheticPluginURL(effectiveEpURL)
                 && !effLower.contains("api/v1/movie")
                 && !effLower.contains("phimapi.com") {
@@ -5669,32 +6869,39 @@ enum VaxUpstreamEngine {
                 args: [rawInputForDetail, effectiveEpPipeRaw, effectiveDS]
             ), let decoded = decodeJSONObjectOrArray(detailOut), decoded.object != nil {
                 detailObj = decoded
-            } else if isDirectAbyssRef,
-                      let abyssDirect = await AbyssHydraxStreamEngine.shared.resolveStream(
-                        for: effectiveEpURL,
-                        preferredHeaders: mergeHeadersCI(manifestMeta.headers, epPipe.headers)
+            } else if isKnownEmbedRef,
+                      let knownDirect = await resolveKnownEmbedHostIfMatched(
+                        effectiveEpURL,
+                        headers: mergeHeadersCI(manifestMeta.headers, epPipe.headers),
+                        subtitles: []
                       ) {
-                return .resolved(VaxResolvedVideoStream(
-                    streamURL: abyssDirect.streamURL,
-                    headers: abyssDirect.headers,
-                    subtitles: [],
-                    mimeType: abyssDirect.mimeType
-                ))
+                return .resolved(knownDirect)
             } else if isDirectMediaRef && !LiveMangaSourceEngine.isBlockedSentinelStreamURL(effectiveEpURL) {
                 // Plugin doesn't define `parseDetailResponse` for direct media URLs -> fall back cleanly
                 var hdrs = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
                 if headerValueCI("User-Agent", in: hdrs) == nil { hdrs["User-Agent"] = browserUA }
                 if let u = URL(string: effectiveEpURL), let h = u.host {
-                    if DeadHostCache.shared.isDead(h) { return .failed }
+                    if DeadHostCache.shared.isDead(h) {
+                        recordResolveDiagnostic("Máy chủ \(h) tạm không phản hồi")
+                        return .failed
+                    }
                     if validateReachability {
                         let check = await quickValidateMediaStream(urlStr: effectiveEpURL, headers: hdrs)
-                        if !check.ok { return .failed }
+                        if !check.ok {
+                            recordResolveDiagnostic("Luồng \(h) lỗi HTTP \(check.statusCode ?? 0)")
+                            return .failed
+                        }
                     }
                     CloudHTTPAuthRegistry.shared.register(host: h, headers: hdrs, allowHTTP: u.scheme?.lowercased() == "http")
                     CloudHTTPAuthRegistry.shared.register(urlPrefix: effectiveEpURL, headers: hdrs)
                 }
                 return .resolved(VaxResolvedVideoStream(streamURL: effectiveEpURL, headers: hdrs, subtitles: []))
             } else {
+                if let jsErr = VaxJSRuntime.shared.lastException(for: script), !jsErr.isEmpty {
+                    recordResolveDiagnostic("Lỗi JS: \(jsErr)")
+                } else {
+                    recordResolveDiagnostic("Plugin không trả về dữ liệu luồng")
+                }
                 return .failed
             }
         }
@@ -5789,44 +6996,31 @@ enum VaxUpstreamEngine {
 
         guard !streamURL.isEmpty,
               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(streamURL) else {
+            recordResolveDiagnostic("Plugin trả về luồng rỗng hoặc link báo lỗi")
             return .failed
         }
 
         if let h = URL(string: streamURL)?.host, DeadHostCache.shared.isDead(h) {
+            recordResolveDiagnostic("Máy chủ \(h) tạm không phản hồi")
             return .failed
         }
 
-        // Helper: decode AbyssPlayer / Hydrax / short.icu embeds natively into in-process hardware MP4!
-        func resolveAbyssIfMatched(_ candidateURL: String, hdrs: [String: String]) async -> VaxResolvedVideoStream? {
-            guard AbyssHydraxStreamEngine.extractSlug(from: candidateURL) != nil,
-                  let resolved = await AbyssHydraxStreamEngine.shared.resolveStream(
-                    for: candidateURL,
-                    preferredHeaders: hdrs
-                  ) else {
-                return nil
-            }
-            return VaxResolvedVideoStream(
-                streamURL: resolved.streamURL,
-                headers: resolved.headers,
-                subtitles: subtitles,
-                mimeType: resolved.mimeType
-            )
-        }
-
-        // Intercept AbyssPlayer / Hydrax directly BEFORE `parseEmbedResponse` or WebView sniffer!
-        if let abyssRes = await resolveAbyssIfMatched(streamURL, hdrs: cleanHeaders) {
-            return .resolved(abyssRes)
+        // Intercept known embed hosts (Abyss/Hydrax, StreamVSMov, StreamC, YouTube) natively BEFORE `parseEmbedResponse` or WebView sniffer!
+        if let knownRes = await resolveKnownEmbedHostIfMatched(streamURL, headers: cleanHeaders, subtitles: subtitles) {
+            return .resolved(knownRes)
         }
 
         // Multi-hop intermediate HTML/AJAX player page resolution (up to 4 hops, supporting `datasend`, `postBody`, and `method`).
+        // Uses bounded media-aware fetching so plugins returning `isEmbed: false` on intermediate HTML player pages (e.g. motchill)
+        // STILL run `parseEmbedResponse`, while extensionless direct MP4/HLS streams abort at packet #1 with zero wasted bandwidth!
         let hasParseEmbedFn = script.contains("parseEmbedResponse")
         var currentDatasend = Self.extractDatasendString(from: detailObj) ?? effectiveDS
         var currentPostBody = Self.extractPostBodyString(from: detailObj)
         var currentMethod = detailObj["method"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        var explicitIsEmbedField: Bool? = detailObj["isEmbed"]?.bool
+        var verifiedDirectMedia = false
 
         if hasParseEmbedFn {
-            for _ in 0..<4 {
+            for hopIndex in 0..<4 {
                 let streamExt = URL(string: streamURL)?.pathExtension.lowercased() ?? ""
                 let looksMediaExt = ["m3u8", "mp4", "mkv", "mov", "ts"].contains(streamExt)
                 let hasPost = (currentPostBody?.isEmpty == false) || currentMethod == "POST"
@@ -5834,13 +7028,13 @@ enum VaxUpstreamEngine {
                     if hasPost { return true }
                     if wantsSniff || customJS != nil { return false }
                     if looksMediaExt { return false }
-                    if let explicit = explicitIsEmbedField { return explicit }
                     return true
                 }()
                 guard shouldHop else { break }
 
                 let hopMethod = hasPost ? (currentMethod?.isEmpty == false ? currentMethod! : "POST") : "GET"
-                let embedHTML = await fetchHTTPText(
+                let embedHTML: String
+                switch await fetchEmbedPageOrDetectDirectMedia(
                     streamURL,
                     referer: manifestMeta.origin,
                     baseOrigin: manifestMeta.origin,
@@ -5848,7 +7042,20 @@ enum VaxUpstreamEngine {
                     headers: cleanHeaders,
                     method: hopMethod,
                     body: currentPostBody
-                ) ?? ""
+                ) {
+                case .directMedia(let detectedMime):
+                    verifiedDirectMedia = true
+                    if explicitMime == nil || explicitMime?.isEmpty == true {
+                        explicitMime = detectedMime
+                    }
+                    embedHTML = ""
+                case .text(let htmlText):
+                    embedHTML = htmlText
+                case .failed:
+                    embedHTML = ""
+                }
+                if verifiedDirectMedia { break }
+
                 guard let embedOut = await VaxJSRuntime.shared.invoke(
                     script: script,
                     fn: "parseEmbedResponse",
@@ -5898,24 +7105,34 @@ enum VaxUpstreamEngine {
                     return .resolved(dashRes)
                 }
                 let nextPipe = VaxHTTPReqSpec.parsePipeSpec(nextRaw)
-                let prevURL = streamURL
-                streamURL = nextPipe.url
-                cleanHeaders = mergeHeadersCI(cleanHeaders, nextPipe.headers)
-                explicitIsEmbedField = embedJSON["isEmbed"]?.bool
-                isEmbed = explicitIsEmbedField ?? false
-                if let unwrapped = extractURLFromBase64DataHTML(streamURL) {
-                    streamURL = unwrapped
+                var candidateNextURL = nextPipe.url
+                if let unwrapped = extractURLFromBase64DataHTML(candidateNextURL) {
+                    candidateNextURL = unwrapped
+                }
+                // Guard against a second-hop `parseEmbedResponse` catch block overwriting a valid embed URL with `blankvd.mp4`!
+                if hopIndex > 0 && LiveMangaSourceEngine.isBlockedSentinelStreamURL(candidateNextURL) {
+                    break
                 }
 
-                if let abyssRes = await resolveAbyssIfMatched(streamURL, hdrs: cleanHeaders) {
-                    return .resolved(abyssRes)
+                let prevURL = streamURL
+                streamURL = candidateNextURL
+                cleanHeaders = mergeHeadersCI(cleanHeaders, nextPipe.headers)
+                isEmbed = embedJSON["isEmbed"]?.bool ?? false
+
+                if let knownRes = await resolveKnownEmbedHostIfMatched(streamURL, headers: cleanHeaders, subtitles: subtitles) {
+                    return .resolved(knownRes)
                 }
 
                 let nextHasPost = (currentPostBody?.isEmpty == false) || currentMethod == "POST"
-                if !isEmbed && !nextHasPost && nextDatasend == nil {
+                let nextExt = URL(string: streamURL)?.pathExtension.lowercased() ?? ""
+                let nextLooksMediaExt = ["m3u8", "mp4", "mkv", "mov", "ts"].contains(nextExt)
+                if nextLooksMediaExt && !nextHasPost {
                     break
                 }
                 if streamURL == prevURL && !nextHasPost && nextDatasend == nil {
+                    break
+                }
+                if !isEmbed && !nextHasPost && nextDatasend == nil && hopIndex >= 1 {
                     break
                 }
             }
@@ -5924,11 +7141,12 @@ enum VaxUpstreamEngine {
         // Re-check sentinel error videos AFTER `parseEmbedResponse` too (prevents `blankvd.mp4` 30s error clips!)
         guard !streamURL.isEmpty,
               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(streamURL) else {
+            recordResolveDiagnostic("Luồng giải mã trả về video lỗi")
             return .failed
         }
 
-        if let abyssRes = await resolveAbyssIfMatched(streamURL, hdrs: cleanHeaders) {
-            return .resolved(abyssRes)
+        if let knownRes = await resolveKnownEmbedHostIfMatched(streamURL, headers: cleanHeaders, subtitles: subtitles) {
+            return .resolved(knownRes)
         }
 
         if let u = URL(string: streamURL), let host = u.host, !cleanHeaders.isEmpty {
@@ -5937,11 +7155,12 @@ enum VaxUpstreamEngine {
         }
 
         let finalLow = streamURL.lowercased()
-        let explicitMediaMimeLow = (explicitMime ?? "").lowercased()
-        let hasMediaHint = (URL(string: streamURL).map { HLSAdCleaner.isHLSURL($0) || AbyssHydraxStreamEngine.isAbyssScheme($0) } ?? false)
-            || finalLow.contains(".mp4") || finalLow.contains(".mkv")
-            || explicitMediaMimeLow.contains("mpegurl") || explicitMediaMimeLow.contains("video/")
-        // Never force a direct `isEmbed: false` playable media URL into WKWebView just because a plugin attached default `Custom-Js`!
+        let hasURLMediaExt = (URL(string: streamURL).map {
+            HLSAdCleaner.isHLSURL($0) || AbyssHydraxStreamEngine.isAbyssScheme($0) || MeineHLSResourceLoader.isCustomHLSScheme($0)
+        } ?? false)
+            || finalLow.contains(".mp4") || finalLow.contains(".mkv") || finalLow.contains(".mov")
+        let hasMediaHint = verifiedDirectMedia || hasURLMediaExt
+        // Never force a verified direct media URL into WKWebView just because a plugin attached default `Custom-Js`!
         let needsSniff = isEmbed || wantsSniff || (customJS != nil && !hasMediaHint)
 
         if needsSniff || !hasMediaHint {
@@ -5950,8 +7169,8 @@ enum VaxUpstreamEngine {
                let sniffed = await LiveMangaSourceEngine.resolveAnimeEpisodeStream(detailSchemeURL: streamURL, initialHeaders: cleanHeaders),
                !LiveMangaSourceEngine.isBlockedSentinelStreamURL(sniffed.streamURL) {
                 let mergedHdrs = mergeHeadersCI(cleanHeaders, sniffed.headers)
-                if let abyssRes = await resolveAbyssIfMatched(sniffed.streamURL, hdrs: mergedHdrs) {
-                    return .resolved(abyssRes)
+                if let knownRes = await resolveKnownEmbedHostIfMatched(sniffed.streamURL, headers: mergedHdrs, subtitles: subtitles) {
+                    return .resolved(knownRes)
                 }
                 if let u = URL(string: sniffed.streamURL), let h = u.host {
                     CloudHTTPAuthRegistry.shared.register(host: h, headers: mergedHdrs, allowHTTP: u.scheme?.lowercased() == "http")
@@ -5969,23 +7188,49 @@ enum VaxUpstreamEngine {
                     mimeType: explicitMime
                 ))
             }
-            // Extensionless non-embed URL (e.g., signed ShortDrama / CDN stream): validate not HTML & capture real MIME!
+            // Extensionless non-embed URL: validate media vs HTML player page (escalating HTML pages to WKWebView sniffer!)
             let probe = await quickValidateMediaStream(
                 urlStr: streamURL,
                 headers: cleanHeaders,
                 allowPoisonDeadHost: validateReachability
             )
-            if !probe.ok { return .failed }
+            if probe.isHTMLPage, let embedURL = URL(string: streamURL) {
+                return .needsSniff(DeferredSniffCandidate(
+                    embedURL: embedURL,
+                    headers: cleanHeaders,
+                    customJS: customJS,
+                    subtitles: subtitles,
+                    mimeType: nil
+                ))
+            }
+            if !probe.ok {
+                let host = URL(string: streamURL)?.host ?? "nguồn"
+                recordResolveDiagnostic("Luồng \(host) lỗi \(probe.statusCode.map { "HTTP \($0)" } ?? "kết nối")")
+                return .failed
+            }
             if explicitMime == nil || explicitMime?.isEmpty == true {
                 explicitMime = probe.detectedMime
             }
-        } else if validateReachability {
+        } else if validateReachability && !verifiedDirectMedia {
             let probe = await quickValidateMediaStream(
                 urlStr: streamURL,
                 headers: cleanHeaders,
                 allowPoisonDeadHost: true
             )
-            if !probe.ok { return .failed }
+            if probe.isHTMLPage, let embedURL = URL(string: streamURL) {
+                return .needsSniff(DeferredSniffCandidate(
+                    embedURL: embedURL,
+                    headers: cleanHeaders,
+                    customJS: customJS,
+                    subtitles: subtitles,
+                    mimeType: nil
+                ))
+            }
+            if !probe.ok {
+                let host = URL(string: streamURL)?.host ?? "nguồn"
+                recordResolveDiagnostic("Luồng \(host) lỗi \(probe.statusCode.map { "HTTP \($0)" } ?? "kết nối")")
+                return .failed
+            }
             if explicitMime == nil || explicitMime?.isEmpty == true {
                 explicitMime = probe.detectedMime
             }

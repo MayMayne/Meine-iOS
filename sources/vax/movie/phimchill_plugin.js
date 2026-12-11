@@ -1,14 +1,12 @@
-//BASEURL = "http://vkey.vn/phimchill";
 var iddomain = "phimchill"
-BASEURL = "https://vkey.vn/" + iddomain;
-//BASEURL = "https://phimchillhdi.im";
+BASEURL = "https://phimchillp.im";
 var popup_html = "";
 function getManifest() {
     return JSON.stringify({
         "id": "phimchill",          
         "name": "Phim Chill",
-        "description": "Phim online",
-        "version": "4.0",             
+        "description": "Phim bộ, phim chiếu rạp Vietsub HD",
+        "version": "4.1",             
         "baseUrl": BASEURL,
         "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimchill.png", 
         "isEnabled": true,
@@ -19,15 +17,15 @@ function getManifest() {
 }
 
 if (typeof httpRequest === "function") {
-  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {method: "POST"});
+  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
   if (res && res.isSuccessful) {
-    var resobj = JSON.parse(res.body);
-    BASEURL = resobj[iddomain + "hd"].new;   
-  } else {
-    BASEURL = "https://vkey.vn/" + iddomain;
+    try {
+      var resobj = JSON.parse(res.body);
+      if (resobj && resobj[iddomain + "hd"] && resobj[iddomain + "hd"].new && String(resobj[iddomain + "hd"].new).indexOf("http") === 0) {
+        BASEURL = resobj[iddomain + "hd"].new;
+      }
+    } catch (e) {}
   }
-} else {
-  BASEURL = "https://vkey.vn/" + iddomain;
 }
 
 BASELINK = BASEURL;
@@ -341,8 +339,8 @@ function parseMovieDetail(htmlContent, url) {
 				extra = playBtnMatch;
 			}
 		}
-		// Tạo chuỗi mô tả ẩn JSON servers giống hệt tác giả
-		ldes += "\r\n\r\n\r\n" + extra + "\r\n\r\n\r\n" + JSON.stringify(servers);
+		// Giữ nguyên mô tả sạch đẹp, không nối JSON debug vào nội dung phim
+		ldes = String(ldes || "").trim();
 		
 		// === BƯỚC 5: TRẢ VỀ KẾT QUẢ ĐỒNG NHẤT ID ===
 		return JSON.stringify({

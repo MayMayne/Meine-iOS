@@ -56,10 +56,20 @@ function getUrlHome() {
 }
 
 function getUrlList(category, page, filtersJson) {
-    var p = parseInt(page, 10) || 1;
     var filters = {};
-    try { filters = JSON.parse(filtersJson || "{}"); } catch (e) {}
-    var cat = category || filters.category || "home";
+    var p = 1;
+    if (typeof page === "string" && page.trim().charAt(0) === "{") {
+        try { filters = JSON.parse(page); } catch (e) {}
+        p = parseInt(filters.page || filters.pageNumber, 10) || 1;
+    } else if (page && typeof page === "object") {
+        filters = page;
+        p = parseInt(filters.page || filters.pageNumber, 10) || 1;
+    } else {
+        try { filters = JSON.parse(filtersJson || "{}"); } catch (e) {}
+        p = parseInt(page, 10) || parseInt(filters.page || filters.pageNumber, 10) || 1;
+    }
+    var cat = String(category || filters.category || "home").trim();
+    if (!cat || cat === "phim-moi" || cat === "all") cat = "home";
     return D1_API + "/api/list?plugin=langlangson&category=" + encodeURIComponent(cat) + "&page=" + p;
 }
 
@@ -178,6 +188,10 @@ var YTVIP_VISIONOS = {
     client: { clientName: "VISIONOS", clientVersion: "1.02", deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.5.23O471", hl: "vi", gl: "VN", utcOffsetMinutes: 420 }
 };
 var YTVIP_CLIENTS = [{
+    id: "ios", key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc", version: "20.10.4", nameId: "5",
+    ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
+    client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.1.22D72", hl: "vi", gl: "VN" }
+}, {
     id: "android", key: "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w", version: "20.10.38", nameId: "3",
     ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
     client: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 34, hl: "vi", gl: "VN" }
@@ -185,10 +199,6 @@ var YTVIP_CLIENTS = [{
     id: "android_20_09", key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8", version: "20.09.36", nameId: "3",
     ua: "com.google.android.youtube/20.09.36 (Linux; U; Android 11) gzip",
     client: { clientName: "ANDROID", clientVersion: "20.09.36", androidSdkVersion: 30, hl: "vi", gl: "VN" }
-}, {
-    id: "ios", key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc", version: "20.10.4", nameId: "5",
-    ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
-    client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.1.22D72", hl: "vi", gl: "VN" }
 }];
 
 function ytvipHttp(url, opts) {
@@ -342,19 +352,14 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
 
 function buildYoutubeSniffer(yId) {
     return {
-        url: "https://m.youtube.com/watch?v=" + yId,
-        mimeType: "",
-        isEmbed: false,
+        url: "https://www.youtube-nocookie.com/embed/" + yId + "?autoplay=1&rel=0&playsinline=1",
+        mimeType: "text/html",
+        isEmbed: true,
         sniffer: true,
-        backgroundWebView: true,
-        kind: "pot_sniffer",
         headers: {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-            "Background-WebView": "true",
-            "Block-Ads": "false",
-            "Block-Redirects": "true",
-            "Auto-Click": "false",
-            "Custom-Js": buildYoutubeSnifferJs(yId)
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            "Referer": "https://www.youtube-nocookie.com/",
+            "Origin": "https://www.youtube-nocookie.com"
         }
     };
 }

@@ -81,8 +81,9 @@ function decryptPayload(enc){
     var keys=[{key:ENC_KEY,iv:ENC_IV}];
     try {
         var app=bodyOf(req(BASEURL+"/lib/app.main.js",{headers:{"Referer":BASEURL+"/"}}));
-        var km=app.match(/DOMAINS_ENC_KEY\s*=\s*["']([^"']+)["']/), im=app.match(/DOMAINS_ENC_IV\s*=\s*["']([^"']+)["']/);
-        if(km&&im) keys.unshift({key:km[1],iv:im[1]});
+        var km=app.match(/DOMAINS_ENC_KEY\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/), im=app.match(/DOMAINS_ENC_IV\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/);
+        var kv=km&&(km[1]||km[2]), ivv=im&&(im[1]||im[2]);
+        if(kv&&ivv) keys.unshift({key:kv,iv:ivv});
     } catch(e0) {}
     // Nuvio dùng base64url; native AES nhận base64 chuẩn.
     var b64=String(enc||"").replace(/-/g,"+").replace(/_/g,"/");while(b64.length%4)b64+="=";

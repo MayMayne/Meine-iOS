@@ -334,7 +334,7 @@ function parseMovieDetail(html, apiUrl, datasend) {
       slug: slug,
       firstPageChapters: episodes.slice(0, PAGE_SIZE)
     },
-    servers: [{ name: "Danh sách chương", episodes: [] }]
+    servers: [{ name: "Danh sách chương", episodes: episodes.slice(0, PAGE_SIZE) }]
   });
 }
 

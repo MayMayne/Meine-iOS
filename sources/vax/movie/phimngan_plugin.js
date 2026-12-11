@@ -1,3 +1,5 @@
+if (typeof getparam !== "function") { var getparam = function(u, k) { try { var q = String(u || "").split("?")[1] || ""; q = q.split("#")[0]; var ps = q.split("&"); for (var i = 0; i < ps.length; i++) { var eq = ps[i].indexOf("="); var kk = eq >= 0 ? decodeURIComponent(ps[i].slice(0, eq)) : decodeURIComponent(ps[i]); if (kk === k) return eq >= 0 ? decodeURIComponent(ps[i].slice(eq + 1).replace(/\+/g, " ")) : ""; } } catch (e) {} return ""; }; }
+if (typeof getParam !== "function") { var getParam = getparam; }
 var BASEURL = "https://phimngan.net";
 // ===== CẤU HÌNH & METADATA =====
 
@@ -137,12 +139,17 @@ function parseListResponse(html, $url) {
         // Trang list hiện dùng /phim/<slug>; đây là trang chi tiết, không phải /watch/
         $doc.find(".grid a[href^='/phim/']").each(function() {
             var href = this.attr("href") || '';
-            // Lấy title từ thẻ cha hoặc từ text
-            var title = this.text().trim() || this.attr("title") || "";
+            var img = this.find("img");
+            var heading = this.find("h2, h3, h4, .line-clamp-2, .line-clamp-1").first().text().trim();
+            var rawTitle = heading || (img.length > 0 ? (img.attr("alt") || "") : "") || this.attr("title") || this.text().trim() || "";
+            var title = String(rawTitle)
+                .replace(/^\s*\d+\s*(phần|tập|ep)\s*/i, "")
+                .replace(/\s*#[^\s#]+/g, "")
+                .replace(/\s+/g, " ")
+                .trim();
             // Tìm poster gần nhất
             console.log(href);
             var poster = "";
-            var img = this.find("img");
             if (img.length > 0) {
                 poster = img.attr("src") || img.attr("data-src") || "";
             }
@@ -376,6 +383,10 @@ function parseDetailResponse(html, url) {
         var $doc = _$(html);
         var type = getparam(url, "type") || "thuyet_minh";
         var idvd = $doc.find("div[data-video-id]:first").attr("data-video-id");
+        if (!idvd) {
+            var idM = String(html || "").match(/data-video-id\s*=\s*["']([^"']+)["']/i);
+            if (idM && idM[1]) idvd = idM[1];
+        }
         var referer = BASEURL + "/";
         var origin = BASEURL;
         var mimetype = "video/mp4";
@@ -414,14 +425,45 @@ function parseDetailResponse(html, url) {
                 origin = "https://gamomephim.com"
             }
             console.log("stream:\n" + stream);
-        } else {
+        } else if (idvd) {
             // https://api.phimngan.net/api/v1/video/playlist?id=tg-1954&audio=thuyet_minh
             stream = "https://api.phimngan.net/api/v1/video/playlist?id=" + idvd + "&audio=" + type;
-            mimetype = "application/x-mpegURL"
-
-            // Không httpRequest trực tiếp: API chỉ cho CORS origin phimngan.
-            // Trả URL cho app bỏ qua CORS bằng vax.local/proxy.
-
+            mimetype = "application/x-mpegURL";
+            if (typeof httpRequest === "function") {
+                try {
+                    var chk = httpRequest(stream, {
+                        method: "GET",
+                        headers: {
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                            "Referer": referer,
+                            "Origin": origin
+                        }
+                    });
+                    if (!chk || !chk.isSuccessful || String(chk.body || "").indexOf("#EXTM3U") < 0) {
+                        var watchUrl = (url && String(url).indexOf("http") === 0) ? String(url).split("|")[0] : (BASEURL + "/");
+                        return JSON.stringify({
+                            url: watchUrl,
+                            mimeType: "text/html",
+                            isEmbed: true,
+                            headers: {
+                                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+                                "Referer": referer,
+                                "Origin": origin,
+                                "Sniffer": "true"
+                            }
+                        });
+                    }
+                } catch (eChk) {}
+            }
+        }
+        if (!stream) {
+            var fbWatch = (url && String(url).indexOf("http") === 0) ? String(url).split("|")[0] : (BASEURL + "/");
+            return JSON.stringify({
+                url: fbWatch,
+                mimeType: "text/html",
+                isEmbed: true,
+                headers: { "Referer": referer, "Origin": origin, "Sniffer": "true" }
+            });
         }
         console.log("stream:\n" + stream)
         return JSON.stringify({
@@ -437,11 +479,12 @@ function parseDetailResponse(html, url) {
 
     } catch (e) {
         console.log("parseDetailResponse[err]:\n " + e);
+        var errWatch = (url && String(url).indexOf("http") === 0) ? String(url).split("|")[0] : (BASEURL + "/");
         return JSON.stringify({
-            url: "https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4",
-            mimeType: "video/mp4",
-            isEmbed: false,
-            headers: {},
+            url: errWatch,
+            mimeType: "text/html",
+            isEmbed: true,
+            headers: { "Referer": BASEURL + "/", "Sniffer": "true" },
             subtitles: []
         });
     }

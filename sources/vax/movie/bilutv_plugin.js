@@ -1,16 +1,14 @@
-// https://bilutv.asia
-//BASEURL = "https://bilutv.ink";
 var iddomain = "bilutv"
-BASEURL = "https://bilutv.live";
+BASEURL = "https://bilutv.online";
 var popup_html = "";
 var NEWDOMAIN = true;
 function getManifest() {
     return JSON.stringify({
         "id": "bilutv",
-        "name": "Bilutv [MOVIE]",
-        "description": "Trang xem phim siêu hay.",
-        "version": "2.3",
-        "baseUrl": "https://bilutv.asia",
+        "name": "BiluTV",
+        "description": "Kho phim lẻ, phim bộ Vietsub tốc độ cao.",
+        "version": "2.4",
+        "baseUrl": BASEURL,
       	"info":"",
         "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bilutv.png",
         "isEnabled": true,
@@ -23,13 +21,11 @@ function getManifest() {
 
 if (NEWDOMAIN) {
     if (typeof httpRequest === "function") {
-        var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {
-            method: "POST"
-        });
+        var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
         if (res && res.isSuccessful) {
             var resobj = JSON.parse(res.body);
             if (resobj[iddomain]) {
-                BASEURL = resobj[iddomain].new;
+                if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;
             }
         } 
     } 
@@ -547,6 +543,13 @@ function parseEmbedResponse(html, url) {
             }
 
             if (!streamUrl) {
+                var directM = String(html || "").match(/(https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*)/i);
+                if (directM && directM[1]) {
+                    streamUrl = directM[1];
+                    $type = "m3u8";
+                }
+            }
+            if (!streamUrl) {
                 streamUrl = $doc.find('iframe').attr("src") || $doc.find('embed').attr(
                     "src") || "";
             }
@@ -567,30 +570,29 @@ function parseEmbedResponse(html, url) {
             }
             var customJs = textJS(typevideo, checkepi, url, streamUrl);
 
-            if ($type == "m3u8") {
+            if ($type == "m3u8" || /\.m3u8(\?|$)/i.test(String(streamUrl || ""))) {
                 return JSON.stringify({
                     "url": streamUrl,
                     "isEmbed": false,
                     "mimeType": "application/x-mpegURL",
                     "headers": {
-                        "Referer": BASEURL,
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                        "Referer": BASEURL + "/",
+                        "Origin": BASEURL,
+                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
                     },
                     "subtitles": []
                 });
             } else {
                 return JSON.stringify({
                     "url": streamUrl,
+                    "isEmbed": true,
                     "headers": {
-                        "Referer": BASEURL,
+                        "Referer": BASEURL + "/",
                         "Origin": BASEURL,
-                        "User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-                        "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-                        "Sec-Ch-Ua-Mobile": "?1",
-                        "Sec-Ch-Ua-Platform": '"Android"',
+                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
                         "Accept": "*/*",
                         "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-                        "X-Requested-With": "com.android.chrome",
+                        "Sniffer": "true",
                         "Custom-Js": customJs.trim()
                     },
                     "subtitles": []

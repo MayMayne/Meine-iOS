@@ -440,17 +440,46 @@ function parseDetailResponse(html, url) {
     var subApiUrl = "";
 
     if (isTV) {
-      // https://novahd.cc/api/sources?type=movie&tmdbId=1081003
       subApiUrl = "https://novahd.cc/api/sources?type=tv&tmdbId=" + tmdbId + "&season=" + season + "&episode=" + episode + "&server=" + server
     } else {
       subApiUrl = "https://novahd.cc/api/sources?type=movie&tmdbId=" + tmdbId  + "&server=" + server
     }
     console.log("parseDetail subtile: \n" + subApiUrl);
+
+    // 1) Try direct JSON fetch first (zero WebView when CF allows!)
+    if (typeof httpRequest === "function") {
+      try {
+        var r = httpRequest(subApiUrl, {
+          method: "GET",
+          headers: {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            "Referer": "https://novahd.cc/",
+            "Accept": "application/json",
+            "X-VAX-YB": "deo_co_gi_de_coi"
+          }
+        });
+        if (r && r.status === 200 && r.body && String(r.body).trim().charAt(0) === "{") {
+          var directOut = parseEmbedResponse(r.body, subApiUrl, JSON.stringify(html));
+          if (directOut && directOut.indexOf("blankvd.mp4") === -1) return directOut;
+        }
+      } catch (eDirect) {}
+    }
+
+    // 2) Cloudflare-safe Sniffer fallback: wait for JSON body in WKWebView & extract stream URL cleanly
+    var srvIdx = Math.max(0, (parseInt(server, 10) || 1) - 1);
+    var novaSniffJS = "(function(){var done=false;function scan(){if(done)return;try{var t=(document.body&&(document.body.innerText||document.body.textContent)||'').trim();if(t&&t.charAt(0)==='{'){var j=JSON.parse(t);var arr=j.sources||j.data||[];if(Array.isArray(arr)&&arr.length){var pick=arr[" + srvIdx + "]||arr[0];var u=pick&&(pick.url||pick.streamUrl);if(u&&/^https?:\\/\\//i.test(u)){done=true;if(window.SnifferBridge&&window.SnifferBridge.play){window.SnifferBridge.play(u,JSON.stringify({'Referer':'https://novahd.cc/','Origin':'https://novahd.cc','User-Agent':navigator.userAgent}));}}}}}catch(e){}}scan();setInterval(scan,600);})();";
+
     return JSON.stringify({
       url: subApiUrl,
-      mimeType: "application/json",
+      mimeType: "text/html",
       isEmbed: true,
-      headers: { "User-Agent": "Mozilla/5.0" ,"X-VAX-YB": "deo_co_gi_de_coi"},
+      headers: {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        "Referer": "https://novahd.cc/",
+        "X-VAX-YB": "deo_co_gi_de_coi",
+        "Sniffer": "true",
+        "Custom-Js": novaSniffJS
+      },
       datasend: JSON.stringify(html)
     });
 

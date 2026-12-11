@@ -451,14 +451,19 @@ function parseMovieDetail(html, $url) {
                 }
 
                 // 3. Đẩy thông tin tập phim được format lại vào mảng episodes của server tương ứng
-                var streamLink = episode.link_m3u8;
-                if (episode.link_m3u8.indexOf("https://ss.onflixstream.site/playlist?url") > -1) {
-                    streamLink = episode.link_embed;
+                var rawM3u8 = String(episode.link_m3u8 || "").trim();
+                var rawEmbed = String(episode.link_embed || "").trim();
+                var streamLink = rawM3u8;
+                if (!streamLink || streamLink.indexOf("https://ss.onflixstream.site/playlist?url") > -1) {
+                    streamLink = rawEmbed || rawM3u8;
                 }
+                if (!/^https?:\/\//i.test(streamLink)) return;
+                var epLabel = String(episode.name || episode.slug || (server.episodes.length + 1)).trim();
+                var epSlug = String(episode.slug || (server.episodes.length + 1)).trim();
                 server.episodes.push({
-                    id: streamLink,            // URL lấy từ link_m3u8
-                    name: "Tập " + episode.slug,      // Tập + slug (ví dụ: Tập 1)
-                    slug: "tap-" + episode.slug       // tap-slug (ví dụ: tap-1)
+                    id: streamLink,            // URL lấy từ link_m3u8 / link_embed
+                    name: /^tập\s/i.test(epLabel) ? epLabel : ("Tập " + epLabel),
+                    slug: "tap-" + epSlug
                 });
             });
         }

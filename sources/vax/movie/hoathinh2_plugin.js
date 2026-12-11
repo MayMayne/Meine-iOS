@@ -146,30 +146,106 @@ function parseMovieDetail(html, url) {
   return JSON.stringify({ id: url || "", title: title, posterUrl: _hhAbs(img), backdropUrl: _hhAbs(img), description: desc, category: "Hoạt hình", servers: [{ name: "Hoạt Hình 2", episodes: eps }] });
 }
 
+function _hhNormalizeAbyss(u) {
+  var m = String(u || "").match(/(?:short\.icu|short\.ink|abysscdn\.com|abyssplayer\.com)\/(?:\?v=)?([A-Za-z0-9_-]+)/i);
+  return m ? ("https://player.abyssplayer.com/" + m[1]) : u;
+}
+
+function _hhIsLiveM3u8(url, ref) {
+  if (typeof httpRequest !== "function") return true;
+  try {
+    var r = httpRequest(url, { method: "GET", headers: { "User-Agent": HH3DSUB_UA, Accept: "*/*", Referer: ref || (HH3DSUB_BASE + "/") } });
+    var b = r && r.body ? String(r.body) : "";
+    return b.indexOf("#EXTM3U") !== -1 && b.indexOf("#ENC-AESGCM") === -1;
+  } catch (e) { return false; }
+}
+
+function _hhResolveCloudbeta(embedUrl) {
+  try {
+    var html = _hhReq(embedUrl);
+    if (!html) return null;
+    var norm = html.replace(/\\\//g, "/");
+    var matches = norm.match(/https?:\/\/[^\s"'\\<>]+?\.m3u8(?:[?#][^\s"'\\<>]*)?/gi) || [];
+    // Prefer standard unencrypted /file/play/ over /file/em3u8/
+    matches.sort(function (a, b) {
+      var sa = (/\/em3u8\//i.test(a) ? 1 : 0) - (/\/em3u8\//i.test(b) ? 1 : 0);
+      return sa;
+    });
+    for (var i = 0; i < matches.length; i++) {
+      var u = matches[i].replace(/&amp;/g, "&");
+      if (/\/em3u8\//i.test(u)) continue;
+      if (_hhIsLiveM3u8(u, _hhOrigin(embedUrl) + "/")) {
+        return {
+          url: u,
+          isEmbed: false,
+          mimeType: "application/x-mpegURL",
+          headers: {
+            Referer: _hhOrigin(embedUrl) + "/",
+            Origin: _hhOrigin(embedUrl),
+            "User-Agent": HH3DSUB_UA
+          },
+          subtitles: []
+        };
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
 function parseDetailResponse(html, url) {
   var parts = String(url || "").split("|"), watchUrl = parts[0], server = parts[1] || "HH1";
   var page = String(html || "");
   if (!page || page.length < 500) page = _hhReq(watchUrl);
   var vars = _hhPickVars(page);
-  var target = vars[server] || vars.VIP2 || vars.HYD || vars.HH1 || "";
+  var ordered = [];
+  var pushUnique = function (v) { if (v && ordered.indexOf(v) === -1) ordered.push(v); };
+  var allKeys = [server, "VIP2", "VIP1", "HH1", "VIP3", "VIP4", "VIP5", "HH2", "DLM", "PRO", "HYD"];
+  // Prefer cloudbeta.win, streamc.xyz, and live direct media before short.icu / abyss embeds
+  allKeys.forEach(function (k) {
+    var v = vars[k];
+    if (v && (/(\.(?:m3u8|mp4)|streamc\.xyz|cloudbeta\.win)/i.test(v))) pushUnique(v);
+  });
+  allKeys.forEach(function (k) { pushUnique(vars[k]); });
+
+  for (var i = 0; i < ordered.length; i++) {
+    var cand = ordered[i];
+    if (/cloudbeta\.win/i.test(cand)) {
+      var cb = _hhResolveCloudbeta(cand);
+      if (cb) return JSON.stringify(cb);
+    }
+    if (/streamc\.xyz/i.test(cand)) {
+      var direct = _hhStreamcResolve(cand);
+      if (direct) return JSON.stringify(direct);
+    }
+    if (/\.mp4([?#]|$)/i.test(cand)) {
+      _hhLog("direct mp4", cand.slice(0, 120));
+      return JSON.stringify({ url: cand, isEmbed: false, mimeType: "video/mp4", headers: {
+        Referer: HH3DSUB_BASE + "/", Origin: _hhOrigin(cand), "User-Agent": HH3DSUB_UA
+      }, subtitles: [] });
+    }
+    if (/\.m3u8([?#]|$)/i.test(cand)) {
+      if (_hhIsLiveM3u8(cand, HH3DSUB_BASE + "/")) {
+        _hhLog("direct m3u8", cand.slice(0, 120));
+        return JSON.stringify({ url: cand, isEmbed: false, mimeType: "application/x-mpegURL", headers: {
+          Referer: HH3DSUB_BASE + "/", Origin: _hhOrigin(cand), "User-Agent": HH3DSUB_UA
+        }, subtitles: [] });
+      }
+    }
+  }
+
+  var target = "";
+  for (var j = 0; j < ordered.length; j++) {
+    if (!/\.m3u8([?#]|$)/i.test(ordered[j])) { target = ordered[j]; break; }
+  }
+  if (!target) target = ordered[0] || "";
   _hhLog("stream", server, target || "EMPTY");
   if (!target) return JSON.stringify({ url: "", isEmbed: false, mimeType: "application/x-mpegURL", headers: {}, subtitles: [] });
-  if (/\.(m3u8|mp4)([?#]|$)/i.test(target)) {
-    _hhLog("direct media", target.slice(0, 120));
-    return JSON.stringify({ url: target, isEmbed: false, mimeType: /\.mp4/i.test(target) ? "video/mp4" : "application/x-mpegURL", headers: {
-      Referer: HH3DSUB_BASE + "/", Origin: _hhOrigin(target), "User-Agent": HH3DSUB_UA
-    }, subtitles: [] });
-  }
-  if (/streamc\.xyz/i.test(target)) {
-    var direct = _hhStreamcResolve(target);
-    if (direct) return JSON.stringify(direct);
-    _hhLog("streamc fallback → embed iframe");
+  if (/(?:short\.icu|short\.ink|abysscdn\.com|abyssplayer\.com)/i.test(target)) {
+    target = _hhNormalizeAbyss(target);
     return JSON.stringify({ url: target, isEmbed: true, mimeType: "text/html", headers: {
-      Referer: HH3DSUB_BASE + "/", Origin: _hhOrigin(target), "User-Agent": HH3DSUB_UA
+      Referer: "https://player.abyssplayer.com/", Origin: "https://player.abyssplayer.com", "User-Agent": HH3DSUB_UA, Sniffer: "true"
     }, subtitles: [] });
   }
-  /* HH1/HYD: trang player là HTML/JS, không phải media trực tiếp.
-   * isEmbed=true → App tự fetch HTML rồi gọi parseEmbedResponse() (không WebView). */
   _hhLog("cbplay embed → parseEmbedResponse", _hhOrigin(target));
   return JSON.stringify({ url: target, isEmbed: true, mimeType: "text/html", headers: {
     Referer: HH3DSUB_BASE + "/", Origin: _hhOrigin(target), "User-Agent": HH3DSUB_UA

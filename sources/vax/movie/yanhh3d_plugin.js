@@ -3,7 +3,7 @@
 // https://bilutv.asia
 //BASEURL = "http://vkey.vn/yanhh3d";
 var iddomain = "yanhh3d"
-BASEURL = "https://vkey.vn/" + iddomain;
+BASEURL = "https://yanhh3d.you";
 var popup_html = "";
 function getManifest() {
     return JSON.stringify({
@@ -219,15 +219,15 @@ function yanRangeM3u8(txt) {
 
 
 if (typeof httpRequest === "function") {
-  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {method: "POST"});
+  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
   if (res && res.isSuccessful) {
     var resobj = JSON.parse(res.body);
-    BASEURL = resobj[iddomain].new;   
+    if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;   
   } else {
-    BASEURL = "https://vkey.vn/" + iddomain;
+    BASEURL = "https://yanhh3d.you";
   }
 } else {
-  BASEURL = "https://vkey.vn/" + iddomain;
+  BASEURL = "https://yanhh3d.you";
 }
 BASELINK = BASEURL;
 console.log("BASEURL " + BASEURL);
@@ -1131,11 +1131,12 @@ function parseEmbedResponse(html, url, datasend) {
  // console.log("embed Raw:\n" + html)
   try {
       var $data = JSON.parse(html);
-      var stream = $data.streams[0].url;
+      var stream = ($data.streams && $data.streams[0] && $data.streams[0].url) ? String($data.streams[0].url) : String(url || "");
+      var isHls = /\.m3u8(\?|$)/i.test(stream);
       return JSON.stringify({
-        url: stream + "#.m3u8" || url,
+        url: stream,
         isEmbed: false, // STOP đệ quy - Trả kết quả cho App phát Video
-        mimeType: "video/mp4",
+        mimeType: isHls ? "application/x-mpegURL" : "video/mp4",
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }

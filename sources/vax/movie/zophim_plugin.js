@@ -1,3 +1,5 @@
+if (typeof getparam !== "function") { var getparam = function(u, k) { try { var q = String(u || "").split("?")[1] || ""; q = q.split("#")[0]; var ps = q.split("&"); for (var i = 0; i < ps.length; i++) { var eq = ps[i].indexOf("="); var kk = eq >= 0 ? decodeURIComponent(ps[i].slice(0, eq)) : decodeURIComponent(ps[i]); if (kk === k) return eq >= 0 ? decodeURIComponent(ps[i].slice(eq + 1).replace(/\+/g, " ")) : ""; } } catch (e) {} return ""; }; }
+if (typeof getParam !== "function") { var getParam = getparam; }
 // =============================================================================
 // PLUGIN ZOPHIM - VAAPP
 // Nguồn: https://api-zophim.blogspot.com  (Blogger) + API JSON https://anisrc.top
@@ -743,12 +745,12 @@ function parseDetailResponse(html, apiUrl, datasend) {
   var res = resolvePlay(id, html, cleanUrl);
 
   if (res && res.kind === "abyss") {
-    logIt("=> abysscdn " + res.id);
+    logIt("=> abyssplayer " + res.id);
     return JSON.stringify({
-      url: "https://abysscdn.com/?v=" + res.id,
-      mimeType: "video/mp4",
-      isEmbed: false,
-      headers: { "User-Agent": WINUA },
+      url: "https://player.abyssplayer.com/" + res.id,
+      mimeType: "text/html",
+      isEmbed: true,
+      headers: { "User-Agent": WINUA, "Referer": "https://player.abyssplayer.com/", "Origin": "https://player.abyssplayer.com", "Sniffer": "true" },
       subtitles: []
     });
   }

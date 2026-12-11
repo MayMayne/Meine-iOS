@@ -1,7 +1,7 @@
 
-//var BASEURL = "https://animehay11.site"; 
+//var BASEURL = "https://animehay17.site"; 
 var iddomain = "animehay"
-BASEURL = "https://vkey.vn/" + iddomain;
+BASEURL = "https://animehay17.site";
 
 var popup_html = "";
 var info = "Nguồn phim anime chất lượng cao. Cập nhật khá nhanh.\nTuy nhiên nguồn này hay đổi tên miền, nên nếu các bạn ko xem được hãy tìm bằng từ khoá animehay.\nTừ đó các bạn sẽ thấy được tên miền gốc của nó, và hãy tự đổi ở phần cài đặt trước khi đợi plugin cập nhật.\nHãy thông báo lên nhóm để cập nhật nhanh nhất.";
@@ -24,15 +24,15 @@ function getManifest() {
 };
 
 if (typeof httpRequest === "function") {
-  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {method: "POST"});
+  var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
   if (res && res.isSuccessful) {
     var resobj = JSON.parse(res.body);
-    BASEURL = resobj[iddomain].new;   
+    if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;   
   } else {
-    BASEURL = "https://vkey.vn/" + iddomain;
+    BASEURL = "https://animehay17.site";
   }
 } else {
-  BASEURL = "https://vkey.vn/" + iddomain;
+  BASEURL = "https://animehay17.site";
 }
 
 BASELINK = BASEURL;

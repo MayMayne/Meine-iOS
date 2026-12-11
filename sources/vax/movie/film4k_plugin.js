@@ -38,6 +38,7 @@ function getManifest() {
         "author": "alokillgtv",
         "info": "Film4K — catalog JSON API (phim 4K/HD).",
         BASEURL: SITE,
+        "baseUrl": SITE,
         "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film4k.png",
         "isEnabled": true,
         "isAdult": false,

@@ -97,8 +97,8 @@ function getUrlDetail(slug, datasend) {
         return cleanYtUrl + "|data:" + cleanYtUrl;
     }
 
-    // 3. Khi mở trang chi tiết phim: 0ms nếu có sẵn datasend
-    if (datasend && datasend.indexOf('"servers"') > -1) {
+    // 3. Khi mở trang chi tiết phim: 0ms nếu có sẵn datasend (không áp dụng cho URL tập phim http/https)
+    if (!/^https?:\/\//i.test(slug) && datasend && datasend.indexOf('"servers"') > -1) {
         return datasend;
     }
 
@@ -168,19 +168,48 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
     console.log("[CoiGiDay] parseDetailResponse HTML length: " + (htmlResponse ? htmlResponse.length : 0));
     try {
         var rawHtml = htmlResponse || "";
+        var _fbRaw = (fallbackUrl && /^https?:\/\//i.test(String(fallbackUrl))) ? String(fallbackUrl).split("|")[0] : "";
+        var _dsRaw = (datasend && typeof datasend === "string" && datasend.trim().indexOf("{") !== 0) ? datasend : "";
+        var targetUrl = _fbRaw || _dsRaw || fallbackUrl || "";
 
-        // 1. Bóc tách link MP4 từ HTML iframe của Facebook trả về
-        // Facebook lưu link stream trực tiếp trong các key: "hd_src", "sd_src", "hd_src_no_ratelimit", "sd_src_no_ratelimit"
-        var streamMp4 = "";
-
-        // Ưu tiên 1: hd_src hoặc hd_src_no_ratelimit
-        var hdMatch = rawHtml.match(/["']hd_src(?:_no_ratelimit)?["']\s*:\s*["']([^"']+)["']/i);
-        if (hdMatch && hdMatch[1]) {
-            streamMp4 = hdMatch[1];
-            console.log("[CoiGiDay] Match hd_src");
+        if (/facebook\.com\//i.test(targetUrl) && !/browser_native_(?:hd|sd)_url|hd_src|sd_src|playable_url/i.test(rawHtml)) {
+            try {
+                var fbRes = httpRequest(targetUrl, {
+                    method: "GET",
+                    headers: {
+                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+                        "Sec-Fetch-Dest": "document",
+                        "Sec-Fetch-Mode": "navigate"
+                    }
+                });
+                if (fbRes && fbRes.body && fbRes.body.length > 500) rawHtml = fbRes.body;
+            } catch (eFb) {}
         }
 
-        // Ưu tiên 2: sd_src hoặc sd_src_no_ratelimit
+        // 1. Bóc tách link MP4 từ HTML của Facebook (browser_native_*, hd_src, sd_src, playable_url)
+        var streamMp4 = "";
+
+        var nativeHd = rawHtml.match(/["']browser_native_hd_url["']\s*:\s*["']([^"']+)["']/i);
+        if (nativeHd && nativeHd[1]) {
+            streamMp4 = nativeHd[1];
+            console.log("[CoiGiDay] Match browser_native_hd_url");
+        }
+        if (!streamMp4) {
+            var nativeSd = rawHtml.match(/["']browser_native_sd_url["']\s*:\s*["']([^"']+)["']/i);
+            if (nativeSd && nativeSd[1]) {
+                streamMp4 = nativeSd[1];
+                console.log("[CoiGiDay] Match browser_native_sd_url");
+            }
+        }
+        if (!streamMp4) {
+            var hdMatch = rawHtml.match(/["']hd_src(?:_no_ratelimit)?["']\s*:\s*["']([^"']+)["']/i);
+            if (hdMatch && hdMatch[1]) {
+                streamMp4 = hdMatch[1];
+                console.log("[CoiGiDay] Match hd_src");
+            }
+        }
         if (!streamMp4) {
             var sdMatch = rawHtml.match(/["']sd_src(?:_no_ratelimit)?["']\s*:\s*["']([^"']+)["']/i);
             if (sdMatch && sdMatch[1]) {
@@ -188,8 +217,6 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
                 console.log("[CoiGiDay] Match sd_src");
             }
         }
-
-        // Ưu tiên 3: playable_url_quality_hd hoặc playable_url
         if (!streamMp4) {
             var playMatch = rawHtml.match(/["']playable_url(?:_quality_hd)?["']\s*:\s*["']([^"']+)["']/i);
             if (playMatch && playMatch[1]) {
@@ -197,8 +224,6 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
                 console.log("[CoiGiDay] Match playable_url");
             }
         }
-
-        // Ưu tiên 4: Regex tìm URL fbcdn mp4 có kèm progressive tag
         if (!streamMp4) {
             var progressiveMatch = rawHtml.match(/https:\\\/\\\/video[^\s"'<>]+\.mp4\?[^\s"'<>]+xpv_progressive[^\s"'<>]+/i);
             if (progressiveMatch) {
@@ -208,7 +233,6 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
         }
 
         if (streamMp4) {
-            // Unescape JSON string: \/ -> /, \u0025 -> %, \u0026 -> &
             streamMp4 = streamMp4
                 .replace(/\\u0025/g, '%')
                 .replace(/\\u0026/g, '&')
@@ -222,7 +246,7 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
                 mimeType: "video/mp4",
                 isEmbed: false,
                 headers: {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
                     "Referer": "https://www.facebook.com/"
                 }
             });
@@ -233,9 +257,6 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
         }
 
         // 2. Xử lý tập YouTube:
-        // YouTube CDN gần đây siết chặt cơ chế chống leech trên các URL tách rời (adaptive 1080p).
-        // Đối với nguồn YouTube, trả về Player Embed iframe chính chủ để phát trơn tru, đầy đủ âm thanh và không bị lỗi 403 CDN.
-        var targetUrl = datasend || fallbackUrl || "";
         var ytMatch = targetUrl.match(/(?:youtu\.be\/|v\/|u\/\w\/|embed\/|watch\?v=|\&v=)([a-zA-Z0-9_-]{11})/);
         var yId = ytMatch ? ytMatch[1] : "";
 
@@ -249,14 +270,15 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
             return JSON.stringify(buildYoutubeSniffer(yId));
         }
 
-        // 3. Fallback: Nếu không bóc được MP4 thì phát dạng Embed Iframe
+        // 3. Fallback: Nếu không bóc được MP4 thì phát dạng Sniffer Embed
         console.log("[CoiGiDay] Fallback to Embed URL: " + targetUrl);
         return JSON.stringify({
             url: targetUrl,
             isEmbed: true,
             headers: {
+                "Sniffer": "true",
                 "Referer": "https://www.facebook.com/",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             }
         });
     } catch (e) {

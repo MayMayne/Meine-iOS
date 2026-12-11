@@ -1,3 +1,69 @@
+/* Meine v5.28 JavaScriptCore DOMParser polyfill backed by native _$() */
+if (typeof DOMParser === "undefined") {
+  function __MNode(jq) {
+    this._jq = jq;
+  }
+  __MNode.prototype.querySelector = function(sel) {
+    if (!this._jq || !this._jq.length) return null;
+    var r = this._jq.find(sel);
+    return (r && r.length > 0) ? new __MNode(r.first()) : null;
+  };
+  __MNode.prototype.querySelectorAll = function(sel) {
+    if (!this._jq || !this._jq.length) return [];
+    var r = this._jq.find(sel);
+    if (!r || !r.length) return [];
+    var out = [];
+    for (var i = 0; i < r.length; i++) out.push(new __MNode(r.eq(i)));
+    return out;
+  };
+  __MNode.prototype.getElementById = function(id) {
+    return this.querySelector("#" + String(id || "").replace(/^#/, ""));
+  };
+  __MNode.prototype.getAttribute = function(k) {
+    if (!this._jq || !this._jq.length) return null;
+    var v = this._jq.attr(k);
+    return (v === undefined || v === null || v === "") ? null : String(v);
+  };
+  __MNode.prototype.remove = function() {
+    if (this._jq && this._jq.remove) this._jq.remove();
+  };
+  Object.defineProperty(__MNode.prototype, "textContent", {
+    get: function() { return this._jq ? String(this._jq.text() || "") : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "innerHTML", {
+    get: function() { return this._jq ? String(this._jq.html() || "") : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "tagName", {
+    get: function() { return (this._jq && this._jq.tagName) ? String(this._jq.tagName() || "").toUpperCase() : ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "className", {
+    get: function() { return this.getAttribute("class") || ""; }
+  });
+  Object.defineProperty(__MNode.prototype, "classList", {
+    get: function() {
+      var cls = (this.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+      return {
+        contains: function(c) { return cls.indexOf(c) >= 0; },
+        length: cls.length
+      };
+    }
+  });
+  Object.defineProperty(__MNode.prototype, "children", {
+    get: function() {
+      if (!this._jq || !this._jq.children) return [];
+      var ch = this._jq.children();
+      var out = [];
+      for (var i = 0; i < ch.length; i++) out.push(new __MNode(ch.eq(i)));
+      return out;
+    }
+  });
+  function DOMParser() {}
+  DOMParser.prototype.parseFromString = function(html) {
+    var root = (typeof _$ === "function") ? _$(String(html || "")) : null;
+    return new __MNode(root);
+  };
+}
+
 /* ═══════════════════════════════════════════════════════════════
    TRUYENFULLMOI.NET — VAAPP NOVEL PLUGIN
    Type: NOVEL — Mode: pattern (chuong-N, linear 1→N)
@@ -16,7 +82,7 @@ const DEFAULT_POSTER = BASEURL + '/cdn/img/pixel-cover.gif';
 
 function _slugFromHref(href) {
   if (!href) return '';
-  let s = String(href).replace(BASEURL, '');
+  let s = String(href).replace(/^https?:\/\/[^\/]+/i, '');
   s = s.replace(/\/chuong-\d+.*$/i, '');  // bỏ /chuong-N.html
   s = s.replace(/\.\d+\/?$/, '');         // bỏ .1147
   return s.replace(/^\/+|\/+$/g, '').split('?')[0].split('#')[0];
@@ -363,13 +429,13 @@ function parseMovieDetail(html, apiUrl, datasend) {
    PARSE DETAIL RESPONSE — đọc #chapter-c
    ═══════════════════════════════════════════════════════════════ */
 
-async function parseDetailResponse(html, apiUrl, datasend) {
+function parseDetailResponse(html, apiUrl, datasend) {
   try {
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const c = doc.querySelector('#chapter-c.chapter-c, #chapter-c, .chapter-c');
     if (!c) {
       console.log('[truyenfullmoi] no #chapter-c');
-      return {};
+      return JSON.stringify({});
     }
 
     /* Xoá quảng cáo + script */
@@ -384,7 +450,7 @@ async function parseDetailResponse(html, apiUrl, datasend) {
       .replace(/(?:\s*<br\s*\/?>\s*)+$/i, '')
       .trim();
 
-    if (!content) return {};
+    if (!content) return JSON.stringify({});
 
     /* Bọc trong <p> nếu chưa có */
     if (!/^\s*</.test(content) || !/<\/p>/i.test(content)) {
@@ -398,15 +464,15 @@ async function parseDetailResponse(html, apiUrl, datasend) {
 
     console.log('[truyenfullmoi] content: ' + content.length + ' chars');
 
-    return {
+    return JSON.stringify({
       isEmbed: false,
       content,
       title,
       bookTitle
-    };
+    });
   } catch (e) {
     console.log('[truyenfullmoi] parseDetailResponse err: ' + e.message);
-    return {};
+    return JSON.stringify({});
   }
 }
 

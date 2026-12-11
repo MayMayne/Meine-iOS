@@ -101,18 +101,32 @@ function fsWorkerGet(url, referer) {
 function fsResolvePlayable(url, referer) {
     if (!url) return url;
     if (!/^https?:\/\/fsharetv\.com\/api\/media\//i.test(url)) return url;
-    // /api/media → 302 sang CDN cần Referer fsharetv.
-    // - URL gốc trực tiếp: mất Referer khi redirect → Video error 4.
-    // - XHR resolve: CORS chặn. - Worker proxy: 429 khi request nhiều.
-    // → vax.local/fetch (native GET raw bytes, tự follow redirect + giữ Referer).
-    // Trên app native có vax.local; nếu không (browser) fallback worker.
-    if (typeof window !== "undefined" && window.__VAX_LOCAL_OK !== false && !window.__VAX_WEB_MODE__) {
-        return "https://vax.local/fetch?url=" + encodeURIComponent(url)
-            + "&referer=" + encodeURIComponent(referer || (FS_BASE + "/"));
+    var ref = referer || (FS_BASE + "/");
+    // Resolve /api/media/... 302 redirect once in JS so iOS AVPlayer plays the final CDN URL
+    // directly with Referer intact (avoids cross-domain 302 Referer stripping).
+    if (typeof httpRequest === "function") {
+        try {
+            var hr = httpRequest(url, {
+                method: "HEAD",
+                headers: {
+                    "User-Agent": FS_UA,
+                    "Referer": ref,
+                    "Origin": FS_BASE
+                },
+                timeout: 12000
+            });
+            var resolved = (hr && (hr.finalUrl || hr.url)) ? String(hr.finalUrl || hr.url) : "";
+            if (resolved && /^https?:\/\//i.test(resolved) && !/^https?:\/\/fsharetv\.com\/api\/media\//i.test(resolved)) {
+                fsLog("resolved CDN: " + resolved.slice(0, 90));
+                return resolved;
+            }
+        } catch (eH) {
+            fsLog("HEAD resolve err: " + eH.message);
+        }
     }
     return FS_WORKER
         + "?url=" + encodeURIComponent(url)
-        + "&referer=" + encodeURIComponent(referer || (FS_BASE + "/"))
+        + "&referer=" + encodeURIComponent(ref)
         + "&origin=" + encodeURIComponent(FS_BASE)
         + "&ua=" + encodeURIComponent(FS_UA);
 }
@@ -211,12 +225,18 @@ function parseCountriesResponse() { return "[]"; }
 function parseYearsResponse() { return "[]"; }
 
 function getUrlList(slug, filtersJson) {
-    var path = String(slug || "/category/new");
+    var path = String(slug || "/category/new").trim();
+    if (!path || path === "home" || path === "phim-moi" || path === "all") {
+        path = "/category/new";
+    } else if (!/^https?:\/\//i.test(path) && path.charAt(0) !== "/") {
+        path = "/" + path;
+    }
+    var base = /^https?:\/\//i.test(path) ? path : (FS_BASE + path);
     var page = fsPage(filtersJson);
-    if (page <= 1) return FS_BASE + path;
-    var clean = path.replace(/([?&])page=\d+/i, "").replace(/[?&]$/, "");
+    if (page <= 1) return base;
+    var clean = base.replace(/([?&])page=\d+/i, "").replace(/[?&]$/, "");
     var sep = clean.indexOf("?") > -1 ? "&" : "?";
-    return FS_BASE + clean + sep + "page=" + page;
+    return clean + sep + "page=" + page;
 }
 
 function getUrlSearch(keyword, filtersJson) {

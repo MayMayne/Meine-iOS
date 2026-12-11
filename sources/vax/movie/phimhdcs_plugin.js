@@ -1261,11 +1261,10 @@ function parseDetailResponse(htmlContent, pageUrl, datasend) {
                     } else if (candidateUrl.indexOf("streamc.xyz") !== -1) {
                         if (!streamcCandidate) streamcCandidate = { id: k, url: candidateUrl };
                     } else if (candidateUrl.indexOf("abyssplayer.com") !== -1 || candidateUrl.indexOf("abysscdn.com") !== -1 || candidateUrl.indexOf("hydrax") !== -1) {
-                        // Chuyển link Abyss thành dạng https://abysscdn.com/?v=<id> để native giải mã được ngay
                         var abyssVid = candidateUrl.replace(/^https?:\/\/(?:player\.)?abyssplayer\.com\/(?:[^\?#]*\/)?/i, "")
                                                    .replace(/^https?:\/\/abysscdn\.com\/(?:\?v=)?/i, "")
                                                    .split(/[?&#]/)[0].trim();
-                        var abyssFormatted = "https://abysscdn.com/?v=" + abyssVid;
+                        var abyssFormatted = "https://player.abyssplayer.com/" + abyssVid;
                         if (!otherCandidate) otherCandidate = { id: k, url: abyssFormatted, isAbyss: true };
                     } else if (candidateUrl.indexOf("kvp") !== -1 || candidateUrl.indexOf(".m3u8") !== -1 || candidateUrl.indexOf(".mp4") !== -1 || candidateUrl.indexOf("master.txt") !== -1) {
                         if (!directCandidate) directCandidate = { id: k, url: candidateUrl };
@@ -1316,11 +1315,13 @@ function parseDetailResponse(htmlContent, pageUrl, datasend) {
                 log("PHIMHDCS_DEBUG Abyss server chosen: " + otherCandidate.url);
                 return JSON.stringify({
                     url: otherCandidate.url,
-                    isEmbed: false,
-                    mimeType: "video/mp4",
+                    isEmbed: true,
+                    mimeType: "text/html",
                     headers: {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer": "https://abysscdn.com/"
+                        "Referer": "https://player.abyssplayer.com/",
+                        "Origin": "https://player.abyssplayer.com",
+                        "Sniffer": "true"
                     },
                     subtitles: abSubs
                 });
@@ -1359,14 +1360,16 @@ function parseDetailResponse(htmlContent, pageUrl, datasend) {
                     }
                 }
                 if (otherCandidate && otherCandidate.isAbyss) {
-                    log("PHIMHDCS_DEBUG TikTok mode -> fallback Abyss direct (" + otherCandidate.url + ")");
+                    log("PHIMHDCS_DEBUG TikTok mode -> fallback Abyss embed (" + otherCandidate.url + ")");
                     return JSON.stringify({
                         url: otherCandidate.url,
-                        isEmbed: false,
-                        mimeType: "video/mp4",
+                        isEmbed: true,
+                        mimeType: "text/html",
                         headers: {
                             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                            "Referer": "https://abysscdn.com/"
+                            "Referer": "https://player.abyssplayer.com/",
+                            "Origin": "https://player.abyssplayer.com",
+                            "Sniffer": "true"
                         },
                         subtitles: sharedSubtitles
                     });
@@ -1437,16 +1440,18 @@ function parseDetailResponse(htmlContent, pageUrl, datasend) {
                 }
             }
 
-            // Fallback sang Abyss/Hydrax trực tiếp: trả https://abysscdn.com/?v=... + mimeType video/mp4
+            // Fallback sang Abyss/Hydrax embed: player.abyssplayer.com
             if (otherCandidate && otherCandidate.isAbyss) {
-                log("PHIMHDCS_DEBUG Fallback to Abyss direct succeeded (" + otherCandidate.url + ")");
+                log("PHIMHDCS_DEBUG Fallback to Abyss embed succeeded (" + otherCandidate.url + ")");
                 return JSON.stringify({
                     url: otherCandidate.url,
-                    isEmbed: false,
-                    mimeType: "video/mp4",
+                    isEmbed: true,
+                    mimeType: "text/html",
                     headers: {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer": "https://abysscdn.com/"
+                        "Referer": "https://player.abyssplayer.com/",
+                        "Origin": "https://player.abyssplayer.com",
+                        "Sniffer": "true"
                     },
                     subtitles: sharedSubtitles
                 });

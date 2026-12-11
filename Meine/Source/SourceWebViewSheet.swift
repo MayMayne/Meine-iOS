@@ -491,7 +491,10 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             || lowerTitle.contains("verify you are human")
             || lowerTitle.contains("checking your browser")
             || lowerTitle.contains("ddos-guard")
-            || lowerTitle.contains("please wait") {
+            || lowerTitle.contains("please wait")
+            || lowerTitle.contains("xác minh truy cập")
+            || lowerTitle.contains("xác thực truy cập")
+            || lowerTitle.contains("security check") {
             return true
         }
         if lowerHTML.contains("cf-turnstile")
@@ -501,7 +504,9 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             || lowerHTML.contains("h-captcha")
             || lowerHTML.contains("ddos-guard")
             || lowerHTML.contains("one moment, please")
-            || lowerHTML.contains("checking your browser") {
+            || lowerHTML.contains("checking your browser")
+            || lowerHTML.contains("xác minh truy cập")
+            || lowerHTML.contains("xác thực truy cập") {
             return true
         }
         return false

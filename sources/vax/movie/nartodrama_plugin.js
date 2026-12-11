@@ -233,17 +233,23 @@ function getUrlYears() {
 function decodeHTMLtext(str) {
       try {
           if (!str) return "";
-          return str.replace(/&#(\d+);|&#x([0-9a-fA-F]+);/g, (match, dec, hex) => {
-              if (dec) {
-                  return String.fromCharCode(parseInt(dec, 10));
-              }
-              if (hex) {
-                  return String.fromCharCode(parseInt(hex, 16));
-              }
-              return match;
-          });
+          return String(str)
+              .replace(/&quot;/gi, '"')
+              .replace(/&apos;|&#0?39;/gi, "'")
+              .replace(/&amp;/gi, '&')
+              .replace(/&lt;/gi, '<')
+              .replace(/&gt;/gi, '>')
+              .replace(/&nbsp;/gi, ' ')
+              .replace(/&#(\d+);|&#x([0-9a-fA-F]+);/g, function(match, dec, hex) {
+                  if (dec) return String.fromCharCode(parseInt(dec, 10));
+                  if (hex) return String.fromCharCode(parseInt(hex, 16));
+                  return match;
+              })
+              .replace(/\s+/g, ' ')
+              .trim();
       } catch (e) {
           console.log("decodeHTMLEntities[err]:\n " + e);
+          return String(str || "");
       }
   }
 function parseListResponse(html, $url) {
@@ -264,12 +270,12 @@ function parseListResponse(html, $url) {
             if (src.indexOf("http") == -1) {
                 src = BASEURL + src;
             }
-            var episode_current = this.find(".episode-badge").text();
+            var episode_current = decodeHTMLtext(this.find(".episode-badge").text());
             if (href && href.indexOf("http") > -1 && href.indexOf("watch/") > -1 ) {
                 var cleanThumb = src.replace(/&amp;/g, '&');
                 items.push({
                     "id": href,
-                    "title": title.trim().replace(/dubbing|dubbed/i, "Lồng Tiếng").replace("&quot;",""),
+                    "title": title.replace(/dubbing|dubbed/gi, "Lồng Tiếng").replace(/^"+|"+$/g, "").trim(),
                     "posterUrl": cleanThumb,
                     "backdropUrl": cleanThumb,
                     "quality": "",
@@ -361,7 +367,7 @@ function parseMovieDetail(html, url) {
   
         rmatch = html.match(/meta\s+property="og:title"\s+content="([^"]+)"/i);
         if (rmatch && rmatch[1]) lname = decodeHTMLtext(rmatch[1]);
-        lname = lname.replace(/dubbing|dubbed/i, "Lồng Tiếng").replace("&quot;","");
+        lname = lname.replace(/dubbing|dubbed/gi, "Lồng Tiếng").replace(/^"+|"+$/g, "").trim();
         
         rmatch = html.match(/meta\s+property="og:description"\s+content="([^"]+)"/i);
         if (rmatch && rmatch[1]) ldes = decodeHTMLtext(rmatch[1]);
@@ -387,15 +393,14 @@ function parseMovieDetail(html, url) {
 
         var servers = [];
 
-        var urlmatch = "";
+        var slugVal = "";
         if (id.indexOf("/detail/watch/") > -1) {
-            urlmatch = id.match(/(?<=\/watch\/)[^/]+/i);
-            urlmatch[0] = "watch/" + urlmatch[0].replace(/\/(\d+)$/g, "");
+            var wm = id.match(/\/watch\/([^/?#]+)/i);
+            slugVal = wm ? ("watch/" + wm[1].replace(/\/(\d+)$/g, "")) : "";
         } else {
-            urlmatch = id.match(/(?<=\/detail\/)[^?]+/i);
-            urlmatch[0] = urlmatch[0].replace(/\/(\d+)$/g, "");
+            var dm = id.match(/\/detail\/([^?#]+)/i);
+            slugVal = dm ? dm[1].replace(/\/(\d+)$/g, "") : "";
         }
-        var slugVal = urlmatch[0];
         
         var items = [];
        // var linkFull = BASEURL + "/e/rs/detail/" + slugVal + "/1/refresh-source?lang=vi-VN&force=1" + "&fulltap=true&maxfile=" + maxEpi + "&slug=" + slugVal;
@@ -647,60 +652,82 @@ function parseDetailResponse(html, url) {
         }
         else {
             var $objmv = JSON.parse(html);
-            //var rawStream = $objmv.direct_play_url || $objmv.play_url || "";
-            var rawStream = $objmv.play_url || $objmv.play_url || "";
-            var $subtitle = $objmv.direct_subtitle_url || "";
+            var unwrapNartoProxy = function(u) {
+                var s = String(u || "").trim();
+                var m = s.match(/\/e\/m\/([A-Za-z0-9_-]+)/);
+                if (m && m[1]) {
+                    try {
+                        var decoded = JSON.parse(BASE64.decode(m[1]));
+                        if (decoded && decoded.src && /^https?:\/\//i.test(decoded.src)) {
+                            return String(decoded.src).trim();
+                        }
+                    } catch (eDec) {}
+                }
+                return s;
+            };
+            var rawStream = $objmv.direct_play_url || $objmv.play_url || $objmv.stream_url || "";
+            if (!rawStream && Array.isArray($objmv.multi_resolutions) && $objmv.multi_resolutions.length > 0) {
+                rawStream = $objmv.multi_resolutions[0].url || $objmv.multi_resolutions[0].play_url || "";
+            }
+            // If primary play_url is an expired shortmax-stream endpoint, prefer an alternate resolution
+            if (/shortmax-stream\.nartodrama-api\.online/i.test(rawStream)) {
+                var alt = "";
+                if ($objmv.direct_play_url && !/shortmax-stream\.nartodrama-api\.online/i.test($objmv.direct_play_url)) {
+                    alt = $objmv.direct_play_url;
+                } else if (Array.isArray($objmv.multi_resolutions)) {
+                    for (var ri = 0; ri < $objmv.multi_resolutions.length; ri++) {
+                        var ru = ($objmv.multi_resolutions[ri] && ($objmv.multi_resolutions[ri].url || $objmv.multi_resolutions[ri].play_url)) || "";
+                        if (ru && !/shortmax-stream\.nartodrama-api\.online/i.test(ru)) { alt = ru; break; }
+                    }
+                }
+                if (alt) rawStream = alt;
+            }
+            rawStream = unwrapNartoProxy(rawStream);
+            var $subtitle = $objmv.direct_subtitle_url || $objmv.subtitle_url || "";
             
             if (!rawStream) {
                 throw new Error("Không tìm thấy link stream");
             }
   
             var lowerStream = rawStream.toLowerCase();
-            var mimeType = "application/x-mpegURL";
-            var finalStreamUrl = rawStream;
-            // https://dramabox-stream.narto-drama.com
-            if (lowerStream.includes(".mp4") || finalStreamUrl.indexOf("dramabox-stream.narto-drama.com") > -1) {
-                mimeType = "video/mp4";
-                if (!finalStreamUrl.endsWith("#.m3u8")) {
-                    finalStreamUrl += "#.m3u8";
-                }
-            } 
-            else if (lowerStream.includes(".m3u8")) {
-                mimeType = "application/x-mpegURL";
-            } 
-            else {
-                mimeType = "application/x-mpegURL";
-                if (!finalStreamUrl.endsWith("#.m3u8")) {
-                    finalStreamUrl += "#index.m3u8";
-                }
-            }
+            var finalStreamUrl = rawStream.split("#")[0].trim();
+            var isMp4Stream = lowerStream.indexOf(".mp4") !== -1 ||
+                finalStreamUrl.indexOf("dramabox-stream.narto-drama.com") > -1 ||
+                finalStreamUrl.indexOf("cdn.nartodrama-api.online") > -1 ||
+                finalStreamUrl.indexOf("flextv.cc") > -1;
+            var mimeType = isMp4Stream ? "video/mp4" : "application/x-mpegURL";
   
             var listsub = [];
-            if ($subtitle) {
-                if (!$subtitle.startsWith("http://") && !$subtitle.startsWith("https://")) {
-                    if (!$subtitle.startsWith("/")) {
-                        $subtitle = "/" + $subtitle;
-                    }
-                    $subtitle = BASEURL + $subtitle;
+            var addSub = function(subU, langLabel) {
+                if (!subU || typeof subU !== "string") return;
+                var cleanSub = subU.trim();
+                if (!cleanSub) return;
+                if (!/^https?:\/\//i.test(cleanSub)) {
+                    cleanSub = BASEURL + (cleanSub.charAt(0) === "/" ? "" : "/") + cleanSub;
                 }
-  
                 listsub.push({
-                    "lang": "Subtitle",
-                    "url": $subtitle,
-                    "mimeType": "text/vtt"
+                    "lang": langLabel || "Vietsub",
+                    "url": cleanSub,
+                    "mimeType": /\.srt(\?|$)/i.test(cleanSub) ? "application/x-subrip" : "text/vtt"
                 });
+            };
+            if ($subtitle) addSub($subtitle, "Vietsub");
+            if (Array.isArray($objmv.multi_subtitles)) {
+                for (var si = 0; si < $objmv.multi_subtitles.length; si++) {
+                    var ms = $objmv.multi_subtitles[si];
+                    if (ms && (ms.url || ms.src)) addSub(ms.url || ms.src, ms.label || ms.lang || "Vietsub");
+                }
             }
   
             console.log("parseDetailResponse[url]: \n" + finalStreamUrl);
-  //               "Custom-Js": `SnifferBridge.play("${finalStreamUrl}#.m3u8");SnifferBridge.log("Sniffer: ${finalStreamUrl}")`
             return JSON.stringify({
-                "url": finalStreamUrl + "#.m3u8",
+                "url": finalStreamUrl,
                 "isEmbed": false,
                 "mimeType": mimeType,
                 "headers": {
-                    "Referer": typeof BASEURL !== 'undefined' ? BASEURL : "https://edge.narto-drama.com/",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Custom-Js": `SnifferBridge.play("${finalStreamUrl}#.m3u8");SnifferBridge.log("Sniffer: ${finalStreamUrl}")`
+                    "Referer": "https://edge.narto-drama.com/",
+                    "Origin": "https://edge.narto-drama.com",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 },
                 "subtitles": listsub
             });
@@ -752,26 +779,18 @@ function parseEmbedResponse(html, url, datasend) {
         }
 
         // 4. Nhận diện định dạng MP4 vs M3U8 để gán mimeType và URL chuẩn
+        var finalUrl = String(link).split("#")[0].trim();
         var isMp4 = (result.type === "mp4_not_supported") || 
                     (result.status === "error") || 
-                    (link.toLowerCase().indexOf(".mp4") > -1);
+                    (finalUrl.toLowerCase().indexOf(".mp4") > -1) ||
+                    (finalUrl.indexOf("dramabox-stream.narto-drama.com") > -1) ||
+                    (finalUrl.indexOf("cdn.nartodrama-api.online") > -1);
 
-        var mimeType = "application/x-mpegURL";
-        var finalUrl = link;
-
-        if (isMp4 || link.indexOf("dramabox-stream.narto-drama.com") > -1) {
-            mimeType = "video/mp4";
-            finalUrl = link + "#.m3u8"; // File MP4 giữ nguyên link gốc, KHÔNG cộng #.m3u8
-        } else {
-            mimeType = "application/x-mpegURL";
-            if (!finalUrl.endsWith("#.m3u8")) {
-                finalUrl += "#.m3u8";
-            }
-        }
+        var mimeType = isMp4 ? "video/mp4" : "application/x-mpegURL";
 
         // 5. Chuẩn hóa mảng Subtitle (chỉ thêm nếu URL subtitle hợp lệ)
         var subtitles = [];
-        var subUrl = result.subtitle || result.sub || "";
+        var subUrl = result.direct_subtitle_url || result.subtitle_url || result.subtitle || result.sub || "";
         if (typeof subUrl === 'string' && subUrl.trim() !== "") {
             subtitles.push({
                 lang: "Vietsub",
@@ -781,7 +800,7 @@ function parseEmbedResponse(html, url, datasend) {
         }
 
         // 6. Header chống chặn Hotlink/CDN
-        var refererHeader = typeof BASEURL !== 'undefined' ? BASEURL : "https://edge.narto-drama.com/";
+        var refererHeader = "https://edge.narto-drama.com/";
 
         var returnObj = {
             url: finalUrl,
@@ -789,6 +808,7 @@ function parseEmbedResponse(html, url, datasend) {
             isEmbed: false,
             headers: {
                 "Referer": refererHeader,
+                "Origin": "https://edge.narto-drama.com",
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             },
             subtitles: subtitles

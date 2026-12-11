@@ -1322,12 +1322,13 @@ function ytvipEmbed(videoId) {
 function ytvipEmbedSpec(videoId) {
     return {
         url: ytvipEmbed(videoId),
-        mimeType: "",
+        mimeType: "text/html",
         isEmbed: true,
         headers: {
             "User-Agent": YTVIP_CLIENTS[0].ua,
             "Referer": "https://www.youtube.com/",
-            "Origin": "https://www.youtube.com"
+            "Origin": "https://www.youtube.com",
+            "Sniffer": "true"
         },
         subtitles: []
     };
@@ -1651,7 +1652,7 @@ function getStreamLink(episodeId, datasend) {
         return JSON.stringify({
             url: stream.url,
             mimeType: stream.mimeType !== undefined ? stream.mimeType : "video/mp4",
-            isEmbed: false,
+            isEmbed: stream.isEmbed === true,
             sniffer: stream.sniffer !== false,
             backgroundWebView: stream.backgroundWebView === true,
             headers: stream.headers || {},

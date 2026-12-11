@@ -1,5 +1,5 @@
 var iddomain = "rophim"
-var BASEURL = "https://www.rophim.soy";
+var BASEURL = "https://www.roteam.net";
 var BASEAPI = "https://rophim.alokillgtv.workers.dev";
 var BASELINK = BASEAPI;
 var NEWDOMAIN = true;
@@ -9,17 +9,17 @@ function getManifest() {
   try{
     return JSON.stringify({
       "id": "rophim",
-      "name": "RP Mới [MOVIE]",
-      "version": "2.5",
+      "name": "Rổ Phim",
+      "version": "2.6",
       "author": "Alokillgtv",
-      "BASEURL": "https://www.rophim.ad",
+      "baseUrl": BASEURL,
+      "BASEURL": BASEURL,
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/rophim.png",
       "isEnabled": true,
       "isAdult": false,
       "adblock": false,
       "type": "MOVIE",
       "subtitleCat": false,
-      "author": "Alokillgtv",
       popup_html: popup_html,
       "playerType": "embedtoexoplay"
     });
@@ -44,13 +44,11 @@ function getManifest() {
 
 if (NEWDOMAIN) {
     if (typeof httpRequest === "function") {
-        var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=2323", {
-            method: "POST"
-        });
+        var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
         if (res && res.isSuccessful) {
             var resobj = JSON.parse(res.body);
             if (resobj[iddomain]) {
-                BASEURL = resobj[iddomain].new;
+                if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;
             }
         } 
     } 
@@ -469,7 +467,7 @@ function parseMovieDetail(html, url, datasend) {
                                 }
                                // var link = "https://api.rophim.stream/player/embed?id=" + seasonID + "&ep=" + epi + "&ss=" + sesa + "&ver=" + type + "&version=1";
                                 var newID = url.replace("https://rophim.alokillgtv.workers.dev/api/v1/movie/seasons?mId=","")
-                                var link = "https://api.rophim.stream/player/embed?id=" + newID + "&episode=" + epi + "&season=" + sesa + "&version=1";
+                                var link = "https://api.rophim.stream/player/embed?id=" + newID + "&episode=" + epi + "&season=" + sesa + "&ver=" + type + "&version=" + type;
                                 serverMap[type].push({
                                     id: link,
                                     name: "[Mùa " + sesa + "] Tập " + epi,
@@ -529,11 +527,6 @@ function parseMovieDetail(html, url, datasend) {
         });
     }
 }
-//var url = "https://novahd.cc/api/show/1413"
-//var url = "http://vkey.vn/novahd/api/show/1413"
-// https://novahd.cc/api/shows/1413
-//var html = sourceHTML;
-//JSON.parse(parseMovieDetail(sourceHTML, url))
 // ===== HÀM TẠO KHỐI CHI TIẾT PHIM END ======
 
 // ===== HÀM TẠO XỬ LÝ STREAM PHIM BEGIN ======
@@ -541,22 +534,18 @@ function parseMovieDetail(html, url, datasend) {
   function parseDetailResponse(html, url) {
      console.log("parseDetailResponse dang xu ly: " + url);
     try {
-      // Mimetype application/x-mpegURL video/mp4
+      var refOrigin = (BASEURL && BASEURL.indexOf("http") === 0) ? BASEURL.replace(/\/+$/, "") : "https://www.roteam.net";
       return JSON.stringify({
         url: url,
-        isEmbed: false,
+        isEmbed: true,
         headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Referer": BASEURL,
-          "Sniffer": true,
-          "Origin": BASEURL,
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+          "Referer": refOrigin + "/",
+          "Origin": refOrigin,
+          "Sniffer": "true",
           "Custom-Js": rawJS(url)
         },
-        subtitles: [{
-          lang: "",
-          url: ""
-        }],
-        
+        subtitles: []
       });
     } catch (e) {
       console.log("parseDetailResponse[err]:\n " + e);
@@ -567,13 +556,10 @@ function parseMovieDetail(html, url, datasend) {
       });
     }
   }
-  
- 
 } // parseDetailResponse, parseEmbedResponse
 // ===== HÀM TẠO XỬ LÝ STREAM PHIM END ======
 
 // ==== HÀM TẠO CUSTOM SCRIPT BEGIN ====
-
 function rawJS() {
   return `
 function bridgeLog(msg) {
@@ -594,26 +580,44 @@ function bridgeLog(msg) {
   window.__CAPTURED_SUB_URLS__ = window.__CAPTURED_SUB_URLS__ || new Set();
   window.__CAPTURED_M3U8_URLS__ = window.__CAPTURED_M3U8_URLS__ || new Set();
 
-  bridgeLog('[Clean-Video] 🕵️ Tích hợp Network Interceptor (Đã lọc Thumbnails)...');
-
-  // Hàm kiểm tra xem URL có phải là file thumbnail preview hay không
   function isThumbnailUrl(url) {
     if (!url) return true;
-    const lower = url.toLowerCase();
-    return lower.includes('thumb') || lower.includes('.jpg') || lower.includes('.png') || lower.includes('sprite');
+    const lower = String(url).toLowerCase();
+    return lower.includes('thumb') || lower.includes('.jpg') || lower.includes('.png') || lower.includes('sprite') || lower.includes('.vtt') || lower.includes('.srt') || lower.includes('doubleclick') || lower.includes('googlesyndication');
   }
 
-  // Hàm kiểm tra và gửi link m3u8 sang SnifferBridge
-  function checkAndPlayM3u8(url) {
-    if (!url) return;
+  function toAbsUrl(u) {
+    try {
+      if (!u || typeof u !== 'string') return '';
+      const s = u.trim();
+      if (!s || s.startsWith('blob:') || s.startsWith('data:')) return '';
+      return new URL(s, window.location.href).href;
+    } catch(e) { return ''; }
+  }
+
+  function buildPlayHeaders() {
+    const origin = (window.location && window.location.origin && window.location.origin.startsWith('http'))
+      ? window.location.origin
+      : 'https://api.rophim.stream';
+    return JSON.stringify({
+      'Referer': origin + '/',
+      'Origin': origin,
+      'User-Agent': navigator.userAgent || 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15'
+    });
+  }
+
+  function checkAndPlayM3u8(rawUrl) {
+    const url = toAbsUrl(rawUrl);
+    if (!url || isThumbnailUrl(url)) return;
     const lower = url.toLowerCase();
-    if ((lower.includes('.m3u8') || lower.includes('m3u8')) && !window.__CAPTURED_M3U8_URLS__.has(url)) {
+    const isMedia = /\\.(m3u8|mp4)(\\?|$|#)/i.test(lower) || lower.includes('/master.m3u8') || lower.includes('/index.m3u8') || lower.includes('/playlist.m3u8');
+    if (isMedia && !window.__CAPTURED_M3U8_URLS__.has(url)) {
       window.__CAPTURED_M3U8_URLS__.add(url);
       bridgeLog('[M3U8-Sniffer] 🎯 Hứng được link M3U8: ' + url);
       try {
         if (window.SnifferBridge && typeof window.SnifferBridge.play === 'function') {
-          window.SnifferBridge.play(url);
-          bridgeLog('[M3U8-Sniffer] 🚀 Đã gửi link tới SnifferBridge.play()');
+          window.SnifferBridge.play(url, buildPlayHeaders());
+          bridgeLog('[M3U8-Sniffer] 🚀 Đã gửi link kèm headers tới SnifferBridge.play()');
         }
       } catch(e) {
         bridgeLog('[M3U8-Sniffer] ❌ Lỗi khi gửi tới SnifferBridge: ' + e.message);
@@ -621,31 +625,49 @@ function bridgeLog(msg) {
     }
   }
 
-  // 1. CAN THIỆP FETCH API
+  // 1. CAN THIỆP FETCH API (hứng cả URL lẫn nội dung #EXTM3U khi CDN yêu cầu cookie/session)
   const originalFetch = window.fetch;
   window.fetch = async function (...args) {
-    const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
+    const rawUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
+    const url = toAbsUrl(rawUrl);
     if (url) {
-      checkAndPlayM3u8(url);
       if (url.includes('.vtt') || url.includes('.srt') || url.includes('subtitle') || url.includes('caption')) {
         if (!isThumbnailUrl(url) && !window.__CAPTURED_SUB_URLS__.has(url)) {
           window.__CAPTURED_SUB_URLS__.add(url);
-          bridgeLog('[Sub-Sniffer] 🎯 Hứng được Subtitle URL chuẩn: ' + url);
         }
       }
     }
-    return originalFetch.apply(this, args);
+    const resp = await originalFetch.apply(this, args);
+    try {
+      const finalUrl = toAbsUrl((resp && resp.url) || url);
+      if (finalUrl && !isThumbnailUrl(finalUrl)) {
+        const low = finalUrl.toLowerCase();
+        const ct = String((resp && resp.headers && resp.headers.get && resp.headers.get('content-type')) || '').toLowerCase();
+        if (low.includes('.m3u8') || ct.includes('mpegurl')) {
+          try {
+            const txt = await resp.clone().text();
+            if (txt && txt.trim().startsWith('#EXTM3U') && window.SnifferBridge && typeof window.SnifferBridge.playM3u8Content === 'function' && !window.__CAPTURED_M3U8_URLS__.has(finalUrl)) {
+              window.__CAPTURED_M3U8_URLS__.add(finalUrl);
+              window.SnifferBridge.playM3u8Content(txt, finalUrl, buildPlayHeaders());
+              return resp;
+            }
+          } catch(_) {}
+          checkAndPlayM3u8(finalUrl);
+        }
+      }
+    } catch(_) {}
+    return resp;
   };
 
   // 2. CAN THIỆP XHR
   const originalXHROpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
     if (typeof url === 'string') {
+      this.__rpUrl = url;
       checkAndPlayM3u8(url);
       if (url.includes('.vtt') || url.includes('.srt') || url.includes('subtitle') || url.includes('caption')) {
         if (!isThumbnailUrl(url) && !window.__CAPTURED_SUB_URLS__.has(url)) {
           window.__CAPTURED_SUB_URLS__.add(url);
-          bridgeLog('[Sub-Sniffer] 🎯 Hứng được Subtitle URL chuẩn (XHR): ' + url);
         }
       }
     }

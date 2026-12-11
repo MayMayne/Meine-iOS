@@ -191,11 +191,16 @@ function parseMovieDetail(apiResponseJson,url) {
             var serverEpisodes = [];
             if (server.server_data) {
                 server.server_data.forEach(function (ep) {
-                    serverEpisodes.push({
-                        id: url + "?stream=" + encodeURI(ep.link_m3u8.replace(".m3u8",".html")) ||  url + "?stream=" + encodeURI(ep.link_embed), // Use m3u8 as ID
-                        name: ep.name,
-                        slug: ep.slug
-                    });
+                    var epStream = ep.link_m3u8
+                        ? (url + "?stream=" + encodeURI(String(ep.link_m3u8).replace(".m3u8", ".html")))
+                        : (ep.link_embed ? (url + "?stream=" + encodeURI(String(ep.link_embed))) : "");
+                    if (epStream) {
+                        serverEpisodes.push({
+                            id: epStream,
+                            name: ep.name,
+                            slug: ep.slug
+                        });
+                    }
                 });
             }
             if (serverEpisodes.length > 0) {
@@ -259,10 +264,7 @@ function parseDetailResponse(apiResponseJson, url) {
         mimeType: "application/x-mpegURL",
         isEmbed: false,
         headers: { "User-Agent": "Mozilla/5.0", "Referer": "https://phimapi.com" },
-       skipTimes: [
-     // Bỏ qua 30s quảng cáo ở phút 2:00 -> 2:30
-          { start: 890, end: 935, type: "ad" }     // Bỏ qua 28s quảng cáo ở phút 15:00 -> 15:28
-        ],
+        skipTimes: [],
       subtitles: []
     });
   } catch (e){

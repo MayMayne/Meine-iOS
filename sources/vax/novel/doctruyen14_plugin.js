@@ -311,8 +311,8 @@ function parseListResponse(html, apiUrl, datasend) {
 
             items.push({
                 id: slug,
-                title: "",
-                posterUrl: _makeCoverSvg(title),
+                title: title,
+                posterUrl: "",
                 description: desc,
                 casts: author,
                 quality: cats.slice(0, 3).join(", ")
@@ -468,8 +468,8 @@ function parseMovieDetail(html, apiUrl, datasend) {
         return JSON.stringify({
             id: slug,
             title: title,
-            posterUrl: _makeCoverSvg(title),
-            backdropUrl: _makeCoverSvg(title),
+            posterUrl: "",
+            backdropUrl: "",
             description: desc,
             category: "",
             casts: "",

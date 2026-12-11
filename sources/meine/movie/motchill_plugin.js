@@ -687,7 +687,7 @@ function parseDetailResponse(html, url) {
         /* Trả URL player → plugin-loader fetch tiếp tầng 2 */
         return JSON.stringify({
             url: playerUrl,
-            isEmbed: false,
+            isEmbed: true,
             mimeType: "application/x-mpegURL",
             headers: {
                 "Referer": BASEURL,
