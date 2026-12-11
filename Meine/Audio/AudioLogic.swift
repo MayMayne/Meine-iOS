@@ -1736,22 +1736,40 @@ enum LyricParser {
     }
 
     /// Returns `true` only when parsed lines actually progress across real non-zero timestamps.
-    /// Rejects static/unsynced Apple Music TTML (`type: "None"`) where every `<p>` has `begin="0.000s"`.
+    /// Rejects static/unsynced Apple Music TTML (`type: "None"`) where every `<p>` has `begin="0.000s"`
+    /// or all lines are frozen on a single timestamp, while still allowing short simultaneous duet fixtures.
     static func hasRealAdvancingTimestamps(_ lines: [LyricLine]) -> Bool {
         guard !lines.isEmpty else { return false }
-        let nonZeroTimes = lines.map(\.time).filter { $0 > 0.05 }
-        guard !nonZeroTimes.isEmpty else { return false }
-        let maxT = nonZeroTimes.max() ?? 0
-        if lines.count == 1 {
-            return maxT > 0.05
-        }
-        let distinctBuckets = Set(lines.map { Int(($0.time * 4.0).rounded()) })
         let zeroCount = lines.filter { $0.time <= 0.05 }.count
         // If >= 75% of lines are stuck at 0.0s (with >= 4 lines), treat as unsynced static text
         if lines.count >= 4 && Double(zeroCount) / Double(lines.count) >= 0.75 {
             return false
         }
-        return distinctBuckets.count >= 2 && maxT >= 1.5
+        let nonZeroTimes = lines.map(\.time).filter { $0 > 0.05 }
+        let maxLineEnd = lines.compactMap(\.endTime).max() ?? 0
+        let maxWordTime = lines.flatMap(\.words).map { max($0.time, $0.endTime ?? $0.time) }.max() ?? 0
+        let maxBgTime = lines.flatMap(\.backgroundLines).map { max($0.time, $0.endTime ?? $0.time) }.max() ?? 0
+        let maxTimeline = max(nonZeroTimes.max() ?? 0, max(maxLineEnd, max(maxWordTime, maxBgTime)))
+
+        if lines.count == 1 {
+            return (nonZeroTimes.first != nil) || (hasRealWordLevelSync(lines) && maxTimeline >= 0.5)
+        }
+        guard !nonZeroTimes.isEmpty else {
+            // All lines start at ~0.0s: only accept tiny 2-3 line snippets with real advancing word spans
+            return lines.count <= 3 && hasRealWordLevelSync(lines) && maxTimeline >= 1.0
+        }
+
+        let distinctBuckets = Set(lines.map { Int(($0.time * 4.0).rounded()) })
+        if distinctBuckets.count >= 2 {
+            return maxTimeline >= 1.0
+        }
+        // Simultaneous duet (2-3 lines sharing the same start time) is valid when it has real advancing
+        // word spans or non-trivial line duration (>= 0.5s) extending past 1.5s.
+        if lines.count <= 3 && maxTimeline >= 1.5 {
+            let hasDuration = lines.contains { ($0.endTime ?? $0.time) >= $0.time + 0.5 }
+            return hasRealWordLevelSync(lines) || hasDuration
+        }
+        return false
     }
 
     /// Returns `true` only when parsed lines have genuine multi-word/syllable advancing timing (not 1 full sentence per `<span>`).
@@ -1763,7 +1781,7 @@ enum LyricParser {
                 if multiWordLines >= 2 { return true }
             }
         }
-        return lines.count == 1 && (lines.first?.words.count ?? 0) >= 2
+        return lines.count <= 3 && multiWordLines >= 1
     }
 
     /// Validates whether parsed synced lyrics plausibly match a playing track's duration and monotonic structure.
