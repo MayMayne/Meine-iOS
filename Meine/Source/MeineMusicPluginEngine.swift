@@ -477,18 +477,28 @@ enum MeineMusicRepoParser {
 
     static func fetchRepoIndex(from rawURL: String) async throws -> MeineMusicRepoIndex {
         let resolved = normalizedIndexURL(from: rawURL)
-        guard let url = URL(string: resolved) else { throw URLError(.badURL) }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 18
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json, text/javascript, text/plain, */*", forHTTPHeaderField: "Accept")
-        let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code),
-              let parsed = parseRepoIndex(data: data, repoURL: resolved) else {
-            throw URLError(.cannotParseResponse)
+        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: resolved, preferOrigin: false)
+        guard !candidates.isEmpty else { throw URLError(.badURL) }
+        var lastError: Error = URLError(.cannotParseResponse)
+        for cand in candidates {
+            guard let url = URL(string: cand) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 14
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json, text/javascript, text/plain, */*", forHTTPHeaderField: "Accept")
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(code),
+                   let parsed = parseRepoIndex(data: data, repoURL: resolved) {
+                    return parsed
+                }
+            } catch {
+                lastError = error
+            }
         }
-        return parsed
+        throw lastError
     }
 
     static func sanitizeKey(_ raw: String) -> String {
@@ -848,44 +858,114 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static var musicScriptDiskDir: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = caches.appendingPathComponent("Meine/MusicPlugins", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func diskPath(for normalizedURL: String) -> URL {
+        let hex = StableHash.sha256Hex(of: "v534|\(normalizedURL)").prefix(20)
+        return Self.musicScriptDiskDir.appendingPathComponent("\(hex).js")
+    }
+
     func clearScriptCache(for rawURL: String? = nil) {
         lock.lock()
         if let rawURL {
             let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
             scriptCache.removeValue(forKey: normalized)
-        } else {
-            scriptCache.removeAll(keepingCapacity: false)
+            lock.unlock()
+            try? FileManager.default.removeItem(at: diskPath(for: normalized))
+            return
         }
+        scriptCache.removeAll(keepingCapacity: false)
         pool.removeAll(keepingCapacity: false)
         lock.unlock()
+        if let files = try? FileManager.default.contentsOfDirectory(at: Self.musicScriptDiskDir, includingPropertiesForKeys: nil) {
+            for f in files where f.pathExtension.lowercased() == "js" {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+    }
+
+    private func fetchScriptFromNetwork(normalized: String, preferOrigin: Bool) async -> String? {
+        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: normalized, preferOrigin: preferOrigin)
+        for cand in candidates {
+            guard let url = URL(string: cand) else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14)
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let script = String(data: data, encoding: .utf8),
+               !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try? script.write(to: diskPath(for: normalized), atomically: true, encoding: .utf8)
+                lock.lock()
+                if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
+                scriptCache[normalized] = (script, Date())
+                lock.unlock()
+                return script
+            }
+        }
+        return nil
     }
 
     func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
         let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
+        guard !normalized.isEmpty else { return nil }
+        let now = Date()
+        let freshTTL: TimeInterval = 600
+        let staleTTL: TimeInterval = 86_400
+
         if !forceRefresh {
             lock.lock()
-            if let cached = scriptCache[normalized], Date().timeIntervalSince(cached.fetchedAt) < 300 {
-                lock.unlock()
-                return cached.script
-            }
+            let memHit = scriptCache[normalized]
             lock.unlock()
+            if let memHit {
+                let age = now.timeIntervalSince(memHit.fetchedAt)
+                if age < freshTTL {
+                    return memHit.script
+                }
+                if age < staleTTL {
+                    Task.detached(priority: .utility) { [weak self] in
+                        _ = await self?.fetchScriptFromNetwork(normalized: normalized, preferOrigin: false)
+                    }
+                    return memHit.script
+                }
+            }
+
+            let localFile = diskPath(for: normalized)
+            if FileManager.default.fileExists(atPath: localFile.path),
+               let attrs = try? FileManager.default.attributesOfItem(atPath: localFile.path),
+               let mdate = attrs[.modificationDate] as? Date,
+               let cachedStr = try? String(contentsOf: localFile, encoding: .utf8),
+               !cachedStr.isEmpty {
+                let age = now.timeIntervalSince(mdate)
+                lock.lock()
+                if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
+                scriptCache[normalized] = (cachedStr, mdate)
+                lock.unlock()
+                if age < freshTTL {
+                    return cachedStr
+                }
+                if age < staleTTL {
+                    Task.detached(priority: .utility) { [weak self] in
+                        _ = await self?.fetchScriptFromNetwork(normalized: normalized, preferOrigin: false)
+                    }
+                    return cachedStr
+                }
+            }
         }
 
-        guard let url = URL(string: normalized) else { return nil }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 16)
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let script = String(data: data, encoding: .utf8),
-              !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
+        if let fresh = await fetchScriptFromNetwork(normalized: normalized, preferOrigin: forceRefresh) {
+            return fresh
         }
-
-        lock.lock()
-        if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
-        scriptCache[normalized] = (script, Date())
-        lock.unlock()
-        return script
+        if let stale = try? String(contentsOf: diskPath(for: normalized), encoding: .utf8), !stale.isEmpty {
+            return stale
+        }
+        return nil
     }
 
     func invoke(

@@ -1664,7 +1664,7 @@ function getStreamLink(episodeId, datasend) {
 }
 
 function getCustomJS() {
-    var jsUrl = `https://vaxplugin.alokillgtv.workers.dev/youtube/custom.js?time=${Date.now()}`;
+    var jsUrl = "https://vaxplugin.alokillgtv.workers.dev/youtube/custom.js";
   //  jsUrl = `http://localhost:8158/custom_test.js?time=${Date.now()}`;
  //   console.log("Script Get:\n" + jsUrl)
     try {

@@ -3,7 +3,7 @@
   "category": "short",
   "name": "Meine Phim Ngắn Dọc (Shorts)",
   "description": "Kho nguồn phim ngắn dọc dạng lướt liên tục (DramaBox, Narto, Phim Ngắn, PineDrama...) đã kiểm duyệt.",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
+  "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
   "verifiedAt": "2026-12-11T00:50:09Z",
   "plugins": [
     {

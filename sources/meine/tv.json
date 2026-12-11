@@ -3,7 +3,7 @@
   "category": "tv",
   "name": "Meine Truyền Hình & IPTV (Live 24/7)",
   "description": "Kho kênh truyền hình trực tiếp IPTV (VTV, HTV, THVL, quốc tế), TV360 Live và trực tiếp bóng đá / thể thao HD.",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
+  "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
   "verifiedAt": "2026-12-10",
   "plugins": [
     {
@@ -14,8 +14,8 @@
       "author": "Meine TV Team",
       "type": "iptvM3U",
       "kind": "iptvM3U",
-      "m3uUrl": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u",
-      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/iptv.m3u",
+      "m3uUrl": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/iptv.m3u",
+      "url": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/iptv.m3u",
       "epgUrl": "https://lichphatsong.io.vn/epg.xml",
       "description": "151+ kênh truyền hình VTV, HTV, VTVCab, SCTV, TVB Việt Nam, LIVE EVENTS thể thao & EPG lịch phát sóng chuẩn (đã lọc link sống HTTP 200)."
     },

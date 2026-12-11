@@ -34,8 +34,8 @@ var CT_IMG_BASE = "https://www.topcartoons.tv/wp-content/uploads/";
 var CT_VID_BASE = "https://ww.topcartoons.tv/video/";
 var CT_PREFIX = "cartoon:";        /* đánh dấu id thuộc topcartoon */
 var CT_SLUG = "kids-cartoons";     /* slug section Hoạt Hình */
-var YT_RESOLVER_URL = CT_CDN + "yt_resolver.js?v=1";
-var YT_RESOLVER_FALLBACK = CT_CDN_FALLBACK + "yt_resolver.js?v=1";
+var YT_RESOLVER_URL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/yt_resolver.js";
+var YT_RESOLVER_FALLBACK = CT_CDN + "yt_resolver.js?v=1";
 
 // Token đang dùng trong RAM (mỗi phiên). Không lưu bền — lấy lại từ Worker khi cần.
 var AUTH_TOKEN = "";

@@ -3,7 +3,7 @@
   "category": "music",
   "name": "Meine Nhạc (BXH Apple Music · Spotify · V-Pop Hot)",
   "description": "Kho nguồn nhạc thuần túy (lời bài hát được tự động ghép qua API trong trình phát) — ưu tiên trang chủ theo BXH Apple Music Top 50 VN, Spotify Top 50 VN & Global, ZingChart Top 100 · Hi-Fi 320k/FLAC trọn bài.",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
+  "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
   "verifiedAt": "2026-12-11",
   "plugins": [
     {

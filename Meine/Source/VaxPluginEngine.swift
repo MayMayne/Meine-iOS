@@ -434,24 +434,34 @@ enum VaxRepoParser {
 
     static func fetchRepoIndex(from rawURL: String) async throws -> VaxRepoIndex {
         let resolvedURLStr = normalizedIndexURL(from: rawURL)
-        guard let url = URL(string: resolvedURLStr) else {
+        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: resolvedURLStr, preferOrigin: false)
+        guard !candidates.isEmpty else {
             throw URLError(.badURL)
         }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 18
-        if (url.host ?? "").lowercased().contains("vaxplugin") {
-            req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
-        } else {
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        var lastError: Error = URLError(.cannotParseResponse)
+        for cand in candidates {
+            guard let url = URL(string: cand) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 14
+            if (url.host ?? "").lowercased().contains("vaxplugin") {
+                req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
+            } else {
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            }
+            req.setValue("application/json, */*", forHTTPHeaderField: "Accept")
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(code),
+                   let parsed = parseRepoIndex(data: data, repoURL: resolvedURLStr) {
+                    return parsed
+                }
+            } catch {
+                lastError = error
+            }
         }
-        req.setValue("application/json, */*", forHTTPHeaderField: "Accept")
-        let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code),
-              let parsed = parseRepoIndex(data: data, repoURL: resolvedURLStr) else {
-            throw URLError(.cannotParseResponse)
-        }
-        return parsed
+        throw lastError
     }
 }
 
@@ -986,7 +996,7 @@ final class VaxJSRuntime: @unchecked Sendable {
     }
 
     private func diskPath(for scriptURL: String) -> URL {
-        let hex = StableHash.sha256Hex(of: "v533|\(scriptURL)").prefix(20)
+        let hex = StableHash.sha256Hex(of: "v534|\(scriptURL)").prefix(20)
         return diskDir.appendingPathComponent("\(hex).js")
     }
 
@@ -1004,37 +1014,17 @@ final class VaxJSRuntime: @unchecked Sendable {
         return [clean]
     }
 
-    func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
-        let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return nil }
-        let now = Date()
-        if !forceRefresh,
-           let hit = lock.withLock({ scriptCache[clean] }),
-           now.timeIntervalSince(hit.fetchedAt) < Self.scriptTTLSeconds {
-            return hit.code
-        }
-        let localFile = diskPath(for: clean)
-        if !forceRefresh,
-           FileManager.default.fileExists(atPath: localFile.path),
-           let attrs = try? FileManager.default.attributesOfItem(atPath: localFile.path),
-           let mdate = attrs[.modificationDate] as? Date,
-           now.timeIntervalSince(mdate) < Self.scriptTTLSeconds,
-           let cachedStr = try? String(contentsOf: localFile, encoding: .utf8),
-           !cachedStr.isEmpty {
-            lock.withLock { scriptCache[clean] = (cachedStr, mdate) }
-            return cachedStr
-        }
-
-        let candidateURLs = Self.candidateScriptURLs(for: clean)
-
+    private func fetchScriptFromEdge(clean: String, localFile: URL, forceRefresh: Bool) async -> String? {
+        let candidateURLs = MeineFastCDN.edgeAcceleratedURLs(for: clean, preferOrigin: forceRefresh)
         for cand in candidateURLs {
             guard let url = URL(string: cand) else { continue }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14)
             if (url.host ?? "").lowercased().contains("vaxplugin") {
                 req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
             } else {
                 req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
             }
+            MeineFastCDN.applyFastTransport(to: &req)
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let codeStr = String(data: data, encoding: .utf8),
@@ -1044,6 +1034,52 @@ final class VaxJSRuntime: @unchecked Sendable {
                 return codeStr
             }
         }
+        return nil
+    }
+
+    func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
+        let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let now = Date()
+        let localFile = diskPath(for: clean)
+        let staleTTL: TimeInterval = 86_400
+
+        if !forceRefresh,
+           let hit = lock.withLock({ scriptCache[clean] }) {
+            let age = now.timeIntervalSince(hit.fetchedAt)
+            if age < Self.scriptTTLSeconds {
+                return hit.code
+            }
+            if age < staleTTL {
+                // 0ms Stale-While-Revalidate: return cached script immediately and refresh silently in background!
+                Task.detached(priority: .utility) { [weak self] in
+                    _ = await self?.fetchScriptFromEdge(clean: clean, localFile: localFile, forceRefresh: false)
+                }
+                return hit.code
+            }
+        }
+        if !forceRefresh,
+           FileManager.default.fileExists(atPath: localFile.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: localFile.path),
+           let mdate = attrs[.modificationDate] as? Date,
+           let cachedStr = try? String(contentsOf: localFile, encoding: .utf8),
+           !cachedStr.isEmpty {
+            let age = now.timeIntervalSince(mdate)
+            lock.withLock { scriptCache[clean] = (cachedStr, mdate) }
+            if age < Self.scriptTTLSeconds {
+                return cachedStr
+            }
+            if age < staleTTL {
+                Task.detached(priority: .utility) { [weak self] in
+                    _ = await self?.fetchScriptFromEdge(clean: clean, localFile: localFile, forceRefresh: false)
+                }
+                return cachedStr
+            }
+        }
+
+        if let fresh = await fetchScriptFromEdge(clean: clean, localFile: localFile, forceRefresh: forceRefresh) {
+            return fresh
+        }
         if let stale = try? String(contentsOf: localFile, encoding: .utf8), !stale.isEmpty {
             lock.withLock { scriptCache[clean] = (stale, Date()) }
             return stale
@@ -1051,10 +1087,16 @@ final class VaxJSRuntime: @unchecked Sendable {
         return nil
     }
 
-    /// Canonicalizes cache keys for hot CDN config JSONs (strips `?time=Date.now()` cache-busters).
-    private static func cacheableCDNMetadataKey(for urlStr: String) -> String? {
+    /// Canonicalizes cache keys for hot CDN config/helper JSONs & JS (strips `?time=Date.now()` / `?debug=` / `?v=` cache-busters).
+    static func cacheableCDNMetadataKey(for urlStr: String) -> String? {
         let lower = urlStr.lowercased()
-        if lower.contains("/jsonstore/domain.json") || lower.contains("/config.json") {
+        if lower.contains("/jsonstore/domain.json")
+            || lower.contains("/config.json")
+            || lower.contains("/tv/data/channels.json")
+            || lower.contains("/youtube/custom.js")
+            || lower.contains("/yt_resolver.js")
+            || lower.contains("/tv/game/list.txt")
+            || lower.contains("/tv/index.html") {
             if let qIdx = urlStr.firstIndex(of: "?") {
                 return String(urlStr[..<qIdx])
             }
@@ -1126,6 +1168,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         if let range = resolvedStr.range(of: "/Plugins/movie/", options: [.caseInsensitive]),
            lowerResolved.contains("workers.dev") {
             let suffix = String(resolvedStr[range.upperBound...])
+            candidateURLs.insert("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/\(suffix)", at: 0)
             candidateURLs.append("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/\(suffix)")
         }
 
@@ -1149,6 +1192,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             if req.value(forHTTPHeaderField: "Accept") == nil {
                 req.setValue("*/*", forHTTPHeaderField: "Accept")
             }
+            MeineFastCDN.applyFastTransport(to: &req)
             if let bodyStr = spec.body, !bodyStr.isEmpty, spec.method != "GET", spec.method != "HEAD" {
                 req.httpBody = Data(bodyStr.utf8)
                 if req.value(forHTTPHeaderField: "Content-Type") == nil {
@@ -1237,7 +1281,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         let bounded = Array(specs.prefix(32))
         guard !bounded.isEmpty else { return [] }
         let slots = LockProtectedSlots(count: bounded.count)
-        let concurrencyLimit = DispatchSemaphore(value: 6)
+        let concurrencyLimit = DispatchSemaphore(value: 10)
         let group = DispatchGroup()
         for (idx, reqSpec) in bounded.enumerated() {
             group.enter()
@@ -4546,8 +4590,47 @@ enum VaxUpstreamEngine {
         }
     }
 
+    private final class ResolvedStreamCache: @unchecked Sendable {
+        static let shared = ResolvedStreamCache()
+        private let lock = NSLock()
+        private var entries: [String: (stream: VaxResolvedVideoStream, cachedAt: Date)] = [:]
+        private let ttl: TimeInterval = 90
+        private let maxEntries = 32
+
+        func get(_ key: String) -> VaxResolvedVideoStream? {
+            let now = Date()
+            return lock.withLock {
+                guard let hit = entries[key] else { return nil }
+                if now.timeIntervalSince(hit.cachedAt) > ttl {
+                    entries.removeValue(forKey: key)
+                    return nil
+                }
+                return hit.stream
+            }
+        }
+
+        func set(_ key: String, stream: VaxResolvedVideoStream) {
+            let low = stream.streamURL.lowercased()
+            // Skip short-lived inline tokens (`meine-hls-inline://`) and `meine-abyss://` sessions
+            guard low.hasPrefix("http://") || low.hasPrefix("https://") else { return }
+            lock.withLock {
+                if entries.count >= maxEntries {
+                    if let oldest = entries.min(by: { $0.value.cachedAt < $1.value.cachedAt })?.key {
+                        entries.removeValue(forKey: oldest)
+                    }
+                }
+                entries[key] = (stream, Date())
+            }
+        }
+
+        func clearAll() {
+            lock.withLock { entries.removeAll() }
+        }
+    }
+
     static func clearDeadHosts() {
         DeadHostCache.shared.clearAll()
+        ResolvedStreamCache.shared.clearAll()
     }
 
     static func isDetailScheme(_ raw: String?) -> Bool {
@@ -4767,6 +4850,7 @@ enum VaxUpstreamEngine {
         if let range = resolvedURL.range(of: "/Plugins/movie/", options: [.caseInsensitive]),
            lowerURL.contains("workers.dev") {
             let suffix = String(resolvedURL[range.upperBound...])
+            candidateURLs.insert("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/\(suffix)", at: 0)
             candidateURLs.append("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/\(suffix)")
         }
 
@@ -4815,6 +4899,7 @@ enum VaxUpstreamEngine {
             if req.value(forHTTPHeaderField: "Accept") == nil {
                 req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
             }
+            MeineFastCDN.applyFastTransport(to: &req)
             CloudHTTPAuthRegistry.shared.apply(to: &req)
 
             do {
@@ -6701,22 +6786,23 @@ enum VaxUpstreamEngine {
         return (res.streamURL, res.headers)
     }
 
-    /// Resolves a plugin video episode (plus optional `CatalogItem.mirrors` failover with 5-min dead-host skipping,
-    /// zero Pass-1/Pass-2 double JS execution, native host extractors, and subtitle extraction).
+    /// Resolves a plugin video episode (plus optional `CatalogItem.mirrors` hedged parallel failover with 5-min dead-host skipping,
+    /// 90s resolved stream caching, zero Pass-1/Pass-2 double JS execution, native host extractors, and subtitle extraction).
     static func resolveVideoStreamWithSubtitles(
         videoSchemeURL: String,
         mirrors: [String] = [],
         allowWebViewSniff: Bool = true
     ) async -> VaxResolvedVideoStream? {
+        if let cached = ResolvedStreamCache.shared.get(videoSchemeURL) {
+            clearResolveDiagnostic()
+            return cached
+        }
         clearResolveDiagnostic()
         var candidates: [String] = [videoSchemeURL]
         for m in mirrors where !m.isEmpty && !candidates.contains(m) {
             candidates.append(m)
         }
-        let hasAlternates = candidates.count > 1
-        var deferredSniffs: [DeferredSniffCandidate] = []
-
-        // Pass 1: Fast JS/HTTP + native host extractor resolution across all mirrors (caching embed candidates so Pass 2 NEVER re-runs JS/HTTP!)
+        var liveCandidates: [String] = []
         for cand in candidates {
             if let parsed = parseMediaScheme(cand),
                let rawHost = URL(string: VaxHTTPReqSpec.parsePipeSpec(parsed.urlOrID).url)?.host,
@@ -6724,20 +6810,62 @@ enum VaxUpstreamEngine {
                 recordResolveDiagnostic("Máy chủ \(rawHost) tạm không phản hồi")
                 continue
             }
+            liveCandidates.append(cand)
+        }
+        let hasAlternates = liveCandidates.count > 1
+        var deferredSniffs: [DeferredSniffCandidate] = []
+
+        // Pass 1: Hedged parallel JS/HTTP + native host extractor resolution (starts primary at 0ms, hedges backups every 1.1s!)
+        if liveCandidates.count == 1 {
             switch await resolveSingleVideoScheme(
-                videoSchemeURL: cand,
-                validateReachability: hasAlternates
+                videoSchemeURL: liveCandidates[0],
+                validateReachability: false
             ) {
             case .resolved(let stream):
                 clearResolveDiagnostic()
+                ResolvedStreamCache.shared.set(videoSchemeURL, stream: stream)
                 return stream
             case .needsSniff(let sniffCand):
-                if deferredSniffs.count < 3 {
-                    deferredSniffs.append(sniffCand)
-                }
+                deferredSniffs.append(sniffCand)
             case .failed:
                 break
             }
+        } else if hasAlternates {
+            let cappedMirrors = Array(liveCandidates.prefix(4))
+            let raced: (winner: VaxResolvedVideoStream?, sniffs: [(Int, DeferredSniffCandidate)]) = await withTaskGroup(of: (Int, SingleResolveOutcome).self) { group in
+                for (idx, cand) in cappedMirrors.enumerated() {
+                    group.addTask {
+                        if idx > 0 {
+                            try? await Task.sleep(for: .milliseconds(idx * 1100))
+                            if Task.isCancelled { return (idx, .failed) }
+                        }
+                        let outcome = await resolveSingleVideoScheme(
+                            videoSchemeURL: cand,
+                            validateReachability: true
+                        )
+                        return (idx, outcome)
+                    }
+                }
+                var sniffs: [(Int, DeferredSniffCandidate)] = []
+                for await (idx, outcome) in group {
+                    switch outcome {
+                    case .resolved(let stream):
+                        group.cancelAll()
+                        return (stream, [])
+                    case .needsSniff(let sniffCand):
+                        sniffs.append((idx, sniffCand))
+                    case .failed:
+                        break
+                    }
+                }
+                return (nil, sniffs)
+            }
+            if let winner = raced.winner {
+                clearResolveDiagnostic()
+                ResolvedStreamCache.shared.set(videoSchemeURL, stream: winner)
+                return winner
+            }
+            deferredSniffs = raced.sniffs.sorted { $0.0 < $1.0 }.prefix(3).map(\.1)
         }
 
         // Pass 2: Run tokenized audio-safe WKWebView sniffer directly on cached Pass-1 embed candidates!
@@ -6752,19 +6880,22 @@ enum VaxUpstreamEngine {
                     let mergedHdrs = mergeHeadersCI(sniffCand.headers, webSniffed.headers)
                     if let known = await resolveKnownEmbedHostIfMatched(webSniffed.streamURL, headers: mergedHdrs, subtitles: sniffCand.subtitles) {
                         clearResolveDiagnostic()
+                        ResolvedStreamCache.shared.set(videoSchemeURL, stream: known)
                         return known
                     }
                     if let u = URL(string: webSniffed.streamURL), let h = u.host {
                         CloudHTTPAuthRegistry.shared.register(host: h, headers: mergedHdrs, allowHTTP: u.scheme?.lowercased() == "http")
                         CloudHTTPAuthRegistry.shared.register(urlPrefix: webSniffed.streamURL, headers: mergedHdrs)
                     }
-                    clearResolveDiagnostic()
-                    return VaxResolvedVideoStream(
+                    let finalStream = VaxResolvedVideoStream(
                         streamURL: webSniffed.streamURL,
                         headers: mergedHdrs,
                         subtitles: sniffCand.subtitles,
                         mimeType: sniffCand.mimeType
                     )
+                    clearResolveDiagnostic()
+                    ResolvedStreamCache.shared.set(videoSchemeURL, stream: finalStream)
+                    return finalStream
                 }
                 if let h = sniffCand.embedURL.host {
                     recordResolveDiagnostic("Không bắt được luồng từ \(h)")

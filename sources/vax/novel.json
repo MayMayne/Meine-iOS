@@ -3,7 +3,7 @@
   "category": "novel",
   "name": "Meine Truyện Chữ & Light Novel",
   "description": "Kho nguồn tiểu thuyết, tiên hiệp, ngôn tình & Light Novel tiếng Việt đầy đủ chương.",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/novel",
+  "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/novel",
   "verifiedAt": "2026-12-10",
   "plugins": [
     {

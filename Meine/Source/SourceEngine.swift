@@ -174,11 +174,15 @@ enum MeineNetwork {
     /// Dedicated API / Cloud Drive / Source session with shared cookie jar (synced with in-app WebView for Cloudflare clearance).
     static let apiSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
+        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 128 * 1024 * 1024)
         cfg.requestCachePolicy = .useProtocolCachePolicy
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.httpShouldUsePipelining = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.allowsConstrainedNetworkAccess = true
+        cfg.shouldUseExtendedBackgroundIdleMode = true
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 60
         cfg.waitsForConnectivity = false
@@ -192,7 +196,10 @@ enum MeineNetwork {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.httpShouldUsePipelining = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.allowsConstrainedNetworkAccess = true
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 30
         cfg.waitsForConnectivity = false
@@ -206,7 +213,10 @@ enum MeineNetwork {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.httpMaximumConnectionsPerHost = 14
+        cfg.httpShouldUsePipelining = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.allowsConstrainedNetworkAccess = true
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 45
         cfg.waitsForConnectivity = false
@@ -19454,22 +19464,36 @@ enum IPTVM3UEngine {
 
         let cacheKey = "\(upstreamID)|\(url.absoluteString)"
         let cachedEntry = await IPTVPlaylistETagCache.shared.cached(for: cacheKey)
+        let candidateURLs = MeineFastCDN.edgeAcceleratedURLs(for: urlStr, preferOrigin: false)
 
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 30
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        req.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
-        if let etag = cachedEntry?.etag, !etag.isEmpty {
-            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
-        if let lm = cachedEntry?.lastModified, !lm.isEmpty {
-            req.setValue(lm, forHTTPHeaderField: "If-Modified-Since")
-        }
-        for (k, v) in defaultHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        var fetchedData: Data? = nil
+        var fetchedHTTP: HTTPURLResponse? = nil
+        for cand in candidateURLs {
+            guard let candURL = URL(string: cand) else { continue }
+            var req = URLRequest(url: candURL)
+            req.timeoutInterval = 20
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
+            if let etag = cachedEntry?.etag, !etag.isEmpty {
+                req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            if let lm = cachedEntry?.lastModified, !lm.isEmpty {
+                req.setValue(lm, forHTTPHeaderField: "If-Modified-Since")
+            }
+            for (k, v) in defaultHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
 
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse else {
+            if let (d, r) = try? await MeineNetwork.apiSession.data(for: req),
+               let h = r as? HTTPURLResponse {
+                fetchedData = d
+                fetchedHTTP = h
+                if h.statusCode == 304 || (200..<300).contains(h.statusCode) {
+                    break
+                }
+            }
+        }
+
+        guard let data = fetchedData, let http = fetchedHTTP else {
             if let cachedEntry, !cachedEntry.items.isEmpty {
                 return (cachedEntry.items, nil)
             }

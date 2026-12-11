@@ -7,10 +7,10 @@
     {
       "name": "[APP] TYT",
       "author": "QuocBao · Meine Hybrid",
-      "path": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/tyt.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/tyt.zip",
       "version": 16,
       "source": "https://tytnovel.info/",
-      "icon": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/tyt_icon.png",
+      "icon": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/tyt_icon.png",
       "description": "Kho tiểu thuyết TYT đầy đủ bảng xếp hạng, đề cử, tìm kiếm & chương. Tự động dùng API/Web trực tiếp (kèm vượt Cloudflare trên Meine iOS) hoặc bridge nội bộ TYT khi cấu hình.",
       "type": "novel",
       "locale": "vi_VN"

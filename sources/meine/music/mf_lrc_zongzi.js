@@ -12015,7 +12015,7 @@ function rankSheets(list, query) {
 /* ---------- 歌单详情（网页版 __NUXT__ 求值）---------- */
 async function kuwoSheetDetail(playlistId, page) {
   const r = await axios_1.get("https://www.kuwo.cn/playlist_detail/" + encodeURIComponent(playlistId), {
-    timeout: 25000,
+    timeout: 9000,
     headers: { "User-Agent": UA },
     validateStatus: () => true,
     responseType: "text",
@@ -15425,7 +15425,7 @@ async function getAlbumDetail(albumItem, page) {
 
 async function kuwoSheetsByAlbum(albumId) {
   const r = await axios_1.get("https://www.kuwo.cn/album_detail/" + encodeURIComponent(albumId), {
-    timeout: 25000,
+    timeout: 9000,
     headers: { "User-Agent": UA },
     validateStatus: () => true,
     responseType: "text",

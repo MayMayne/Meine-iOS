@@ -178,18 +178,26 @@ enum VBookRepoParser {
     }
 
     static func fetchRepoIndex(from urlString: String) async throws -> VBookRepoIndex {
-        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw URLError(.badURL)
+        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: urlString, preferOrigin: false)
+        guard !candidates.isEmpty else { throw URLError(.badURL) }
+        var lastError: Error = URLError(.cannotParseResponse)
+        for cand in candidates {
+            guard let url = URL(string: cand) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 14
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                if (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                   let parsed = parseRepoIndex(data: data, repoURL: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    return parsed
+                }
+            } catch {
+                lastError = error
+            }
         }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
-        guard (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let parsed = parseRepoIndex(data: data, repoURL: url.absoluteString) else {
-            throw URLError(.cannotParseResponse)
-        }
-        return parsed
+        throw lastError
     }
 
     static func makeManifest(from entry: VBookRepoEntry, repoURL: String? = nil) -> SourceManifest {
@@ -341,14 +349,22 @@ actor VBookPackageStore {
                 guard let d = try? Data(contentsOf: url) else { return nil }
                 zipData = d
             } else {
-                var req = URLRequest(url: url)
-                req.timeoutInterval = 18
-                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                guard let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
-                    return nil
+                var downloaded: Data? = nil
+                for cand in MeineFastCDN.edgeAcceleratedURLs(for: clean, preferOrigin: false) {
+                    guard let candURL = URL(string: cand) else { continue }
+                    var req = URLRequest(url: candURL)
+                    req.timeoutInterval = 15
+                    req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                    MeineFastCDN.applyFastTransport(to: &req)
+                    if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                       !d.isEmpty {
+                        downloaded = d
+                        break
+                    }
                 }
-                zipData = d
+                guard let downloaded else { return nil }
+                zipData = downloaded
             }
 
             guard let entries = try? ZIPStreamArchive.indexEntries(in: zipData) else { return nil }

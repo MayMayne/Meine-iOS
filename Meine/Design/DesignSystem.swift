@@ -7607,7 +7607,12 @@ enum MediaLocator {
             return URL(string: trimmed)
         }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return URL(string: trimmed)
+            if let direct = URL(string: trimmed) { return direct }
+            if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+               let fallback = URL(string: encoded) {
+                return fallback
+            }
+            return nil
         }
         // Standard IPTV / live streaming protocols (routed to VLCKit extended decoder)
         if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
@@ -7634,6 +7639,7 @@ enum MediaLocator {
             return nil
         }
         if lower.hasPrefix("meine-music://")
+            || lower.hasPrefix("meine-abyss://")
             || lower.hasPrefix("meine-hls-inline://")
             || lower.hasPrefix("meine-hls://")
             || lower.hasPrefix("meine-hlss://") {
@@ -7650,6 +7656,93 @@ enum MediaLocator {
             return bundled
         }
         return nil
+    }
+}
+
+/// Multi-CDN edge accelerator mapping GitHub raw URLs to Cloudflare+Fastly Anycast (`cdn.jsdelivr.net`, HTTP/3 + Brotli)
+/// with automatic origin failover and legacy `/sources/vax/` -> `/sources/meine/` canonicalization.
+enum MeineFastCDN {
+    static func jsDelivrURL(fromGitHubRaw rawURL: String) -> String? {
+        let prefix = "https://raw.githubusercontent.com/"
+        guard rawURL.lowercased().hasPrefix(prefix) else { return nil }
+        let rest = String(rawURL.dropFirst(prefix.count))
+        let parts = rest.split(separator: "/", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        let owner = parts[0]
+        let repo = parts[1]
+        let branch = parts[2]
+        let path = parts[3]
+        guard !owner.isEmpty, !repo.isEmpty, !branch.isEmpty, !path.isEmpty else { return nil }
+        return "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(branch)/\(path)"
+    }
+
+    static func gitHubRawURL(fromJSDelivr cdnURL: String) -> String? {
+        let prefix = "https://cdn.jsdelivr.net/gh/"
+        guard cdnURL.lowercased().hasPrefix(prefix) else { return nil }
+        let rest = String(cdnURL.dropFirst(prefix.count))
+        let parts = rest.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        let owner = parts[0]
+        let repoAndRef = String(parts[1])
+        let path = parts[2]
+        guard let atIdx = repoAndRef.firstIndex(of: "@") else { return nil }
+        let repo = String(repoAndRef[..<atIdx])
+        let branch = String(repoAndRef[repoAndRef.index(after: atIdx)...])
+        guard !owner.isEmpty, !repo.isEmpty, !branch.isEmpty, !path.isEmpty else { return nil }
+        return "https://raw.githubusercontent.com/\(owner)/\(repo)/\(branch)/\(path)"
+    }
+
+    static func edgeAcceleratedURLs(for rawURL: String, preferOrigin: Bool = false) -> [String] {
+        let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return [] }
+
+        var canonicalBases: [String] = []
+        if clean.contains("/sources/vax/") {
+            canonicalBases.append(clean.replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/"))
+            canonicalBases.append(clean)
+        } else if clean.contains("/sources/meine/") {
+            canonicalBases.append(clean)
+            canonicalBases.append(clean.replacingOccurrences(of: "/sources/meine/", with: "/sources/vax/"))
+        } else {
+            canonicalBases.append(clean)
+        }
+
+        var out: [String] = []
+        func appendUnique(_ u: String) {
+            if !u.isEmpty && !out.contains(u) { out.append(u) }
+        }
+
+        for base in canonicalBases {
+            if let cdn = jsDelivrURL(fromGitHubRaw: base) {
+                if preferOrigin {
+                    appendUnique(base)
+                    appendUnique(cdn)
+                } else {
+                    appendUnique(cdn)
+                    appendUnique(base)
+                }
+            } else if let origin = gitHubRawURL(fromJSDelivr: base) {
+                if preferOrigin {
+                    appendUnique(origin)
+                    appendUnique(base)
+                } else {
+                    appendUnique(base)
+                    appendUnique(origin)
+                }
+            } else {
+                appendUnique(base)
+            }
+        }
+        return out
+    }
+
+    static func applyFastTransport(to request: inout URLRequest) {
+        if request.url?.scheme?.lowercased() == "https" {
+            request.assumesHTTP3Capable = true
+        }
+        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+            request.setValue("br, gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        }
     }
 }
 

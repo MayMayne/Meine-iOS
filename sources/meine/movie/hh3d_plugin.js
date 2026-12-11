@@ -9,7 +9,7 @@ var DEFAULT_URL = "https://hoathinh3d.si";
 
 if (typeof httpRequest === "function") {
     try {
-        var resDomain = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=9780752&time=" + Date.now(), { method: "GET", headers: { Accept: "application/json" } });
+        var resDomain = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", Accept: "application/json" } });
         if (resDomain && resDomain.isSuccessful && resDomain.body) {
             var domObj = JSON.parse(resDomain.body);
             if (domObj[iddomain] && domObj[iddomain].new) {

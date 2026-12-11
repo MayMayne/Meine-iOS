@@ -2,7 +2,7 @@
   "schema": "meine.lyrics.repo.v1",
   "category": "lyrics",
   "name": "Meine Lyrics APIs (Auto-Wired)",
-  "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
+  "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
   "verifiedAt": "2026-12-10",
   "plugins": [
     {

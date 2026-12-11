@@ -632,7 +632,7 @@ function parseMovieDetail(html, url) {
 }
 // ===== HÀM TẠO KHỐI CHI TIẾT PHIM END ======
 function getCustomJS() {
-    var jsUrl = `https://vaxplugin.alokillgtv02.workers.dev/youtube/custom.js?time=${Date.now()}`;
+    var jsUrl = "https://vaxplugin.alokillgtv02.workers.dev/youtube/custom.js";
     //  jsUrl = `http://localhost:8158/custom_test.js?time=${Date.now()}`;
     //   console.log("Script Get:\n" + jsUrl)
     try {

@@ -9946,4 +9946,57 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertNil(blockedPreview)
     }
+
+    func testV534MediaLocatorAbyssAndFastCDNAndMetadataCache() {
+        // 1) P0 regression guard: MediaLocator MUST accept `meine-abyss://` AND custom HLS/Music schemes!
+        let abyssURL = MediaLocator.url(for: "meine-abyss://stream/0123456789abcdef.mp4")
+        XCTAssertNotNil(abyssURL)
+        XCTAssertEqual(abyssURL?.scheme, "meine-abyss")
+        XCTAssertTrue(AbyssHydraxStreamEngine.isAbyssScheme(abyssURL!))
+        XCTAssertNotNil(MediaLocator.url(for: "meine-hls-inline://local/abc.m3u8"))
+        XCTAssertNotNil(MediaLocator.url(for: "meine-music://stream/track"))
+        XCTAssertNil(MediaLocator.url(for: "javascript:alert(1)"))
+
+        // 2) MediaLocator safely percent-encodes spaces/UTF-8 in HTTP(S) CDN stream URLs
+        let spacedURL = MediaLocator.url(for: "https://cdn.example.com/phim/Tap 01 Vietsub.m3u8")
+        XCTAssertNotNil(spacedURL)
+        XCTAssertTrue(spacedURL?.absoluteString.contains("Tap%2001%20Vietsub.m3u8") == true)
+
+        // 3) MeineFastCDN bidirectional GitHub Raw <-> jsDelivr edge acceleration + /sources/vax/ canonicalization
+        let rawVax = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/vax/movie/bluphim_plugin.js"
+        let edgeList = MeineFastCDN.edgeAcceleratedURLs(for: rawVax, preferOrigin: false)
+        XCTAssertEqual(edgeList.first, "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/bluphim_plugin.js")
+        XCTAssertTrue(edgeList.contains("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/bluphim_plugin.js"))
+
+        let originList = MeineFastCDN.edgeAcceleratedURLs(for: rawVax, preferOrigin: true)
+        XCTAssertEqual(originList.first, "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/bluphim_plugin.js")
+
+        let cdnInput = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie.json"
+        let cdnToOrigin = MeineFastCDN.edgeAcceleratedURLs(for: cdnInput, preferOrigin: true)
+        XCTAssertEqual(cdnToOrigin.first, "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json")
+        XCTAssertEqual(cdnToOrigin.last, "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/vax/movie.json")
+
+        // 4) Expanded VaxJSRuntime CDN metadata cache key strips cache-busters across domain.json, custom.js, channels.json, yt_resolver.js
+        XCTAssertEqual(
+            VaxJSRuntime.cacheableCDNMetadataKey(for: "https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json?debug=1&time=123456"),
+            "https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json"
+        )
+        XCTAssertEqual(
+            VaxJSRuntime.cacheableCDNMetadataKey(for: "https://vaxplugin.alokillgtv.workers.dev/youtube/custom.js?time=999"),
+            "https://vaxplugin.alokillgtv.workers.dev/youtube/custom.js"
+        )
+        XCTAssertEqual(
+            VaxJSRuntime.cacheableCDNMetadataKey(for: "https://vaxplugins.alokillgtv05.workers.dev/tv/data/channels.json?v=2"),
+            "https://vaxplugins.alokillgtv05.workers.dev/tv/data/channels.json"
+        )
+        XCTAssertEqual(
+            VaxJSRuntime.cacheableCDNMetadataKey(for: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/yt_resolver.js?v=1"),
+            "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/yt_resolver.js"
+        )
+        XCTAssertNil(VaxJSRuntime.cacheableCDNMetadataKey(for: "https://api.example.com/play/episode?token=xyz"))
+
+        // 5) Repo recognizers still match jsDelivr URLs for /sources/meine/*.json
+        XCTAssertTrue(VaxRepoParser.isVaxRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie.json"))
+        XCTAssertTrue(MeineMusicRepoParser.isMusicRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music.json"))
+    }
 }

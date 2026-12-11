@@ -4855,13 +4855,16 @@ struct CinemaPlayerView: View {
                     videoSchemeURL: detail,
                     mirrors: target.mirrors,
                     allowWebViewSniff: true
-                ),
-                      let url = MediaLocator.url(for: resolvedVax.streamURL) else {
+                ) else {
                     if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
                         playbackErrorMessage = "Không thể trích xuất luồng video (\(diag)). Vui lòng thử lại hoặc chọn server/tập khác."
                     } else {
                         playbackErrorMessage = "Không thể trích xuất luồng video từ plugin nguồn. Vui lòng thử lại hoặc chọn server/tập khác."
                     }
+                    return
+                }
+                guard let url = MediaLocator.url(for: resolvedVax.streamURL) else {
+                    playbackErrorMessage = "URL luồng không hợp lệ (\(resolvedVax.streamURL.prefix(48))). Vui lòng thử lại hoặc chọn server/tập khác."
                     return
                 }
                 AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)

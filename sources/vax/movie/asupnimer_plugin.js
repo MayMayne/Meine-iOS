@@ -12,7 +12,7 @@ var FALLBACK_BASEURL = "https://www.asupnimer.com";
 var PAGE = 24;
 var LOG = "[ASUP]";
 
-var YT_RESOLVER_URL = "https://vaxplugins.alokillgtv05.workers.dev/Plugins/movie/yt_resolver.js?v=1";
+var YT_RESOLVER_URL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/yt_resolver.js";
 
 function log(m) { try { console.log(LOG + " " + m); } catch (e) {} }
 function logErr(m) { try { console.warn(LOG + " " + m); } catch (e) {} }
