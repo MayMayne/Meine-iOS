@@ -589,18 +589,21 @@ function parseEmbedResponse(html, url, datasend) {
       console.log("[EMBED LƯỢT 2] HTML:\n" + html);
       var $data = JSON.parse(html);
       var link = $data.link;
-      if (link && link.indexOf("abyssplayer.com/") > -1) {
-        var vidId = link.substring(link.lastIndexOf("/") + 1);
-        link = "https://abysscdn.com/?v=" + vidId;
+      if (link && /(?:abysscdn\.com|short\.icu|short\.ink)/i.test(link)) {
+        var am = link.match(/(?:abysscdn\.com|short\.icu|short\.ink)\/(?:\?v=)?([A-Za-z0-9_-]+)/i);
+        if (am && am[1]) link = "https://player.abyssplayer.com/" + am[1];
       }
+      var isDirectMedia = /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(String(link || ""));
       console.log("[EMBED LƯỢT 2] Stream Link: " + link);
       return JSON.stringify({
         url: link,
-        isEmbed: false, // App tự động nhận diện Hydrax/Abyss và giải mã sang link relay nội bộ
-        mimeType: "video/mp4",
+        isEmbed: !isDirectMedia,
+        mimeType: isDirectMedia ? (/\.mp4(?:[?#]|$)/i.test(link) ? "video/mp4" : "application/x-mpegURL") : "text/html",
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Referer": "https://abysscdn.com/"
+          "Referer": "https://player.abyssplayer.com/",
+          "Origin": "https://player.abyssplayer.com",
+          "Sniffer": isDirectMedia ? "false" : "true"
         }
       });
     }

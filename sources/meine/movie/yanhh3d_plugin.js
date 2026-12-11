@@ -1131,11 +1131,12 @@ function parseEmbedResponse(html, url, datasend) {
  // console.log("embed Raw:\n" + html)
   try {
       var $data = JSON.parse(html);
-      var stream = $data.streams[0].url;
+      var stream = ($data.streams && $data.streams[0] && $data.streams[0].url) ? String($data.streams[0].url) : String(url || "");
+      var isHls = /\.m3u8(\?|$)/i.test(stream);
       return JSON.stringify({
-        url: stream + "#.m3u8" || url,
+        url: stream,
         isEmbed: false, // STOP đệ quy - Trả kết quả cho App phát Video
-        mimeType: "video/mp4",
+        mimeType: isHls ? "application/x-mpegURL" : "video/mp4",
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }

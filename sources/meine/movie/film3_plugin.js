@@ -255,6 +255,58 @@ function parseDetailResponse(raw, pageUrl, datasend) {
     if (pm) { try { u = _decrypt(decodeURIComponent(pm[1])); } catch (e1) { u = _decrypt(pm[1]); } }
   }
   if (!u) { _vwarn("STREAM EMPTY after all fallbacks"); return JSON.stringify({ url: "", isEmbed: false, mimeType: "application/x-mpegURL", headers: {}, subtitles: [] }); }
+function _resolveYoutubeHls(rawUrl) {
+  var m = String(rawUrl || "").match(/(?:youtube\.com\/(?:embed\/|watch\?v=|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+  if (!m || !m[1] || typeof httpRequest !== "function") return null;
+  var vid = m[1];
+  var visitor = "";
+  try {
+    var wr = httpRequest("https://www.youtube.com/watch?v=" + encodeURIComponent(vid), {
+      method: "GET",
+      headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8" }
+    });
+    var vm = String(wr && wr.body || "").match(/"visitorData":"([^"]+)"/);
+    if (vm) visitor = vm[1];
+  } catch (eV) {}
+  var clients = [
+    { key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc", nameId: "101", version: "1.02", needVisitor: true, ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", client: { clientName: "VISIONOS", clientVersion: "1.02", deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.5.23O471", hl: "vi", gl: "VN", utcOffsetMinutes: 420 } },
+    { key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc", nameId: "5", version: "20.10.4", ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)", client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.1.22D72", hl: "vi", gl: "VN" } },
+    { key: "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w", nameId: "3", version: "20.10.38", ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", client: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 34, hl: "vi", gl: "VN" } }
+  ];
+  for (var i = 0; i < clients.length; i++) {
+    try {
+      var c = clients[i];
+      var hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": c.ua,
+        "X-YouTube-Client-Name": c.nameId,
+        "X-YouTube-Client-Version": c.version,
+        "Origin": "https://www.youtube.com",
+        "Referer": "https://www.youtube.com/"
+      };
+      if (c.needVisitor && visitor) hdrs["X-Goog-Visitor-Id"] = visitor;
+      var res = httpRequest("https://www.youtube.com/youtubei/v1/player?key=" + c.key + "&prettyPrint=false", {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ context: { client: c.client }, videoId: vid, contentCheckOk: true, racyCheckOk: true })
+      });
+      if (!res || !res.body) continue;
+      var data = JSON.parse(String(res.body).replace(/^\uFEFF/, ""));
+      var sd = data && data.streamingData;
+      if (sd && sd.hlsManifestUrl) {
+        return { url: sd.hlsManifestUrl, mimeType: "application/x-mpegURL", headers: { "User-Agent": c.ua, "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com" } };
+      }
+      var fmts = (sd && sd.formats) || [];
+      for (var fi = fmts.length - 1; fi >= 0; fi--) {
+        if (fmts[fi] && fmts[fi].url && String(fmts[fi].mimeType || "").indexOf("video/mp4") === 0) {
+          return { url: fmts[fi].url, mimeType: "video/mp4", headers: { "User-Agent": c.ua, "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com" } };
+        }
+      }
+    } catch (e) {}
+  }
+  return null;
+}
   var isHtmlEmbed = false;
   if (/<iframe/i.test(u)) {
     var ifrM = u.match(/src\s*=\s*["']([^"']+)["']/i);
@@ -263,8 +315,21 @@ function parseDetailResponse(raw, pageUrl, datasend) {
       isHtmlEmbed = true;
     }
   }
+  var subs = []; if (v && v.subtitle) subs.push({ lang: "Vi", url: v.subtitle, mimeType: "text/vtt" });
+  if (/youtube\.com|youtu\.be/i.test(u)) {
+    var ytDirect = _resolveYoutubeHls(u);
+    if (ytDirect && ytDirect.url) {
+      _vlog("STREAM YT DIRECT OK " + ytDirect.url.slice(0, 90));
+      return JSON.stringify({
+        url: ytDirect.url,
+        isEmbed: false,
+        mimeType: ytDirect.mimeType,
+        headers: ytDirect.headers,
+        subtitles: subs
+      });
+    }
+  }
   _vlog("STREAM OK " + u);
-  var subs = []; if (v.subtitle) subs.push({ lang: "Vi", url: v.subtitle, mimeType: "text/vtt" });
   return JSON.stringify({
     url: u,
     isEmbed: isHtmlEmbed,

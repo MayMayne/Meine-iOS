@@ -4,7 +4,7 @@
   "name": "Meine Anime & Hoạt Hình 3D",
   "description": "Kho nguồn Anime Nhật Bản & Donghua 3D Vietsub/Thuyết minh đã kiểm tra sống 100%.",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
-  "verifiedAt": "2026-12-10",
+  "verifiedAt": "2026-12-11T00:50:09Z",
   "plugins": [
     {
       "key": "animehay",

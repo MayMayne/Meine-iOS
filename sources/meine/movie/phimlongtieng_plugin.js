@@ -619,12 +619,13 @@ function parseMovieDetail(html, url) {
           if (links[targetIndex].indexOf("player-cdn.com") !== -1) {
           var vMatch = links[targetIndex].match(/[?&]v=([^&]+)/i);
           if (vMatch && vMatch[1]) {
-              stream = "https://abysscdn.com/?v="  + vMatch[1];
-              mimeType = "video/mp4";
-              isEmbed = false;
+              stream = "https://player.abyssplayer.com/" + vMatch[1];
+              mimeType = "text/html";
+              isEmbed = true;
             }
+          } else {
+            stream = processLink(links[targetIndex]);
           }
-          stream = processLink(links[targetIndex]);
           
         } else {
           stream = processLink(getPriorityLink(links));

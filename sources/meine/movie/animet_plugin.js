@@ -40,9 +40,9 @@ function getManifest() {
 // https://animesub.site/bang-xep-hang/day.html
 function getHomeSections() {
   return JSON.stringify([
-     {"slug": "/bang-xep-hang/day.html","title": "Top Trong Ngày","type": "Horizontal"},
-     {"slug": "/quoc-gia/trung-quoc.html","title": "Hoạt Hình Trung Quốc","type": "Horizontal"},
-    { "slug": "/danh-sach/phim-moi-cap-nhat.html", "title": "Mới Cập Nhật", "type": "Grid" }
+    { "slug": "/", "title": "Anime Nổi Bật", "type": "Grid" },
+    { "slug": "/danh-sach/phim-moi.html", "title": "Mới Cập Nhật", "type": "Horizontal" },
+    { "slug": "/quoc-gia/trung-quoc.html", "title": "Hoạt Hình Trung Quốc", "type": "Horizontal" }
   ]);
 }
 
@@ -801,13 +801,13 @@ function parseEmbedResponse(html, url) {
       var rawFile = m[1].replace(/&amp;/g, "&").replace(/\\\//g, "/");
       var vM = rawFile.match(/[?&]v=([^&"']+)/);
       if (!vM || !vM[1]) return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
-      var streamUrl = "https://abysscdn.com/?v=" + vM[1];
+      var streamUrl = "https://player.abyssplayer.com/" + vM[1];
       log("★ ABYSS FINAL = " + streamUrl);
       return JSON.stringify({
         url: streamUrl,
-        mimeType: "video/mp4",
-        isEmbed: false,
-        headers: { "User-Agent": UA }
+        mimeType: "text/html",
+        isEmbed: true,
+        headers: { "User-Agent": UA, "Referer": "https://player.abyssplayer.com/", "Origin": "https://player.abyssplayer.com", "Sniffer": "true" }
       });
     }
 

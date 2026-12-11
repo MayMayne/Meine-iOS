@@ -850,14 +850,17 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
         // 1. Nếu là link dạng clbpx (?v=videoId) từ D1
         var vMatch = (fallbackUrl || "").match(/[?&]v=([a-zA-Z0-9_-]+)/);
         if (vMatch && vMatch[1]) {
-            var stream = "https://abysscdn.com/?v=" + vMatch[1];
-            console.log("[FreeTube] ✅ Stream Abyss MP4 từ D1: " + stream);
+            var stream = "https://player.abyssplayer.com/" + vMatch[1];
+            console.log("[FreeTube] ✅ Stream Abyss player từ D1: " + stream);
             return JSON.stringify({
                 "url": stream,
-                "mimeType": "video/mp4",
-                "isEmbed": false,
+                "mimeType": "text/html",
+                "isEmbed": true,
                 "headers": {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": "https://player.abyssplayer.com/",
+                    "Origin": "https://player.abyssplayer.com",
+                    "Sniffer": "true"
                 },
                 "subtitles": []
             });

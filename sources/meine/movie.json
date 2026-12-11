@@ -4,7 +4,7 @@
   "name": "Meine Phim (Tổng Hợp HD/4K)",
   "description": "Kho nguồn phim bộ, phim lẻ, chiếu rạp Vietsub & Thuyết minh đã lọc sạch nguồn chết và tối ưu metadata.",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
-  "verifiedAt": "2026-12-10",
+  "verifiedAt": "2026-12-11T00:50:09Z",
   "plugins": [
     {
       "key": "kkphim",

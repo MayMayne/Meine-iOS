@@ -609,14 +609,16 @@ function parseDetailResponse(htmlResponse, fallbackUrl, datasend) {
         console.log("Detailt:\n" + fallbackUrl)
         var vMatch = fallbackUrl.match(/[?&]v=([a-zA-Z0-9_-]+)/);
         var videoId = vMatch ? vMatch[1] : "";
-        var stream = "https://abysscdn.com/?v=" + videoId;
+        var stream = "https://player.abyssplayer.com/" + videoId;
       console.log("Stream:\n" + stream)
         return JSON.stringify({
             url: stream,
+            mimeType: "text/html",
             isEmbed: true,
             headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Referer": "https://abysscdn.com/",
+                "Referer": "https://player.abyssplayer.com/",
+                "Origin": "https://player.abyssplayer.com",
                 "Sniffer": "true"
             }
         });
