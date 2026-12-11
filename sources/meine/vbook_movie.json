@@ -60,6 +60,17 @@
       "locale": "vi_VN"
     },
     {
+      "name": "YouTube",
+      "author": "QuocBao",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/yt/plugin.zip",
+      "version": 10,
+      "source": "https://m.youtube.com/",
+      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/yt/icon.png",
+      "description": "Xem video, live và playlist trên Du Tu Be. Hỗ trợ video trẻ em, nhiều audio và phụ đề.\nCó thể chọn trình phát Video hoặc Audio trong cấu hình ext.",
+      "type": "video",
+      "locale": "global"
+    },
+    {
       "name": "Phimtv",
       "author": "ivanzzz",
       "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/phimtv_ok/plugin.zip",
@@ -883,17 +894,6 @@
       "description": "Xem phim ngắn, phim tổng tài Vietsub và Thuyết minh trên Gà Mờ Mê Phim",
       "type": "video",
       "locale": "vi"
-    },
-    {
-      "name": "Youtube",
-      "author": "Alex",
-      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/youtube/plugin.zip",
-      "version": 1,
-      "source": "https://m.youtube.com",
-      "icon": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/youtube/icon.png",
-      "description": "Xem youtube",
-      "type": "video",
-      "locale": "vi_VN"
     },
     {
       "name": "phimmoi",

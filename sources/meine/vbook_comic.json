@@ -60,6 +60,116 @@
       "locale": "vi_VN"
     },
     {
+      "name": "DamCoNuong",
+      "author": "doanthien123z",
+      "path": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/plugin.zip",
+      "version": 7,
+      "source": "https://damconuong.com",
+      "icon": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/icon.png",
+      "description": "Đọc truyện trên DamCoNuong",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "HentaiVN",
+      "author": "vBook (Kiritokmn repack)",
+      "path": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/vbook/hentaivn.zip",
+      "version": 35,
+      "source": "https://hentaivnreal.com",
+      "icon": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/icons/hentaivn.png",
+      "description": "Đọc truyện trên trang HentaiVN — gốc: vBook (vbook-extensions)",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "WebtoonScan",
+      "author": "Kiritokmn",
+      "path": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/vbook/webtoonscan.zip",
+      "version": 8,
+      "source": "https://webtoonscan.org",
+      "icon": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/icons/webtoonscan.png",
+      "description": "WebtoonScan — YomiHub Extension Repo",
+      "type": "comic",
+      "locale": "en_US"
+    },
+    {
+      "name": "Dâm Cô Nương",
+      "author": "Kiritokmn",
+      "path": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/vbook/damconuong.zip",
+      "version": 8,
+      "source": "https://damconuong.cafe",
+      "icon": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/icons/damconuong.png",
+      "description": "Dâm Cô Nương — Kiritokmn Extension Repo",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "HentaiVN-live",
+      "author": "Zela",
+      "path": "https://cdn.jsdelivr.net/gh/Hiepnm06/Vbook@main/htvn-live/plugin.zip",
+      "version": 1,
+      "source": "https://www.hentaivnx.live",
+      "icon": "https://cdn.jsdelivr.net/gh/Hiepnm06/Vbook@main/htvn-live/icon.png",
+      "description": "Đọc truyện trên trang Truyện Hentaivnx.live",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Navy Team Comic",
+      "author": "Kiritokmn",
+      "path": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/vbook/navyteamcomic.zip",
+      "version": 9,
+      "source": "https://navyteams.com",
+      "icon": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/icons/navyteamcomic.png",
+      "description": "Navy Team Comic — Kiritokmn Extension Repo",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Dưa Leo truyện",
+      "author": "QuocBao",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/dualeotruyen/plugin.zip",
+      "version": 37,
+      "source": "https://dualeotruyenzp.com/",
+      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/dualeotruyen/icon.png",
+      "description": "Đọc truyện trên dualeotruyen",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Mimihentai",
+      "author": "Nahona",
+      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@refs/heads/Nahona/mimihentai.zip",
+      "version": 2,
+      "source": "https://mimihentai.moe/",
+      "icon": "https://mimihentai.com/logo.png",
+      "description": "Đọc truyện trên trang Mimihentai",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "nHentai",
+      "author": "Pikam (dựa trên vBook)",
+      "path": "https://cdn.jsdelivr.net/gh/vexchzi/vbook-extensions@main/nhentai/plugin.zip",
+      "version": 7,
+      "source": "https://nhentai.net",
+      "icon": "https://cdn.jsdelivr.net/gh/vexchzi/vbook-extensions@main/nhentai/icon.png",
+      "description": "nHentai - ưu tiên Yaoi/BL, đã loại nội dung trẻ vị thành niên",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "VinaHentai",
+      "author": "Kiritokmn",
+      "path": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/vbook/vinahentai.zip",
+      "version": 10,
+      "source": "https://vinahentai.one",
+      "icon": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/icons/vinahentai.png",
+      "description": "VinaHentai — YomiHub Extension Repo",
+      "type": "comic",
+      "locale": "vi_VN"
+    },
+    {
       "name": "TruyenQQKo",
       "author": "madokalb112",
       "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/truyenqqko/plugin.zip",
@@ -1380,39 +1490,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "DamConuong",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/damconuong/plugin.zip",
-      "version": 6,
-      "source": "https://damconuong.pet",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/damconuong/icon.png?v=6",
-      "description": "Doc truyen tren Dam Co Nuong",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "HentaiVN",
-      "author": "longvuu",
-      "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/hentaivn/plugin.zip",
-      "version": 1,
-      "source": "https://hentaihvn.tv",
-      "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/hentaivn/icon.png",
-      "description": "Đọc truyện trên trang HentaiVN",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "WebtoonScan",
-      "author": "Klein",
-      "path": "https://cdn.jsdelivr.net/gh/chillguyk5/vbook_Klein@main/webtoonscan/plugin.zip",
-      "version": 1,
-      "source": "https://webtoonscan.com",
-      "icon": "https://cdn.jsdelivr.net/gh/chillguyk5/vbook_Klein@main/webtoonscan/icon.png",
-      "description": "Đọc manhwa, webtoon tại WebtoonScan.com",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
       "name": "ChickenManga",
       "author": "madokalb112",
       "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/chickenmanga/plugin.zip",
@@ -1420,17 +1497,6 @@
       "source": "https://www.chickenmanga.com",
       "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/chickenmanga/icon.png",
       "description": "Doc truyen tranh tren ChickenManga",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Dâm Cô Nương",
-      "author": "Klein",
-      "path": "https://cdn.jsdelivr.net/gh/chillguyk5/vbook_Klein@main/damconuong/plugin.zip",
-      "version": 5,
-      "source": "https://damconuong.win",
-      "icon": "https://cdn.jsdelivr.net/gh/chillguyk5/vbook_Klein@main/damconuong/icon.png",
-      "description": "Đọc truyện tranh 18+, hentai, manhwa trên Dâm Cô Nương",
       "type": "comic",
       "locale": "vi_VN"
     },
@@ -1446,17 +1512,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "HentaiVnX",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/hentaivnx.com/plugin.zip",
-      "version": 1,
-      "source": "https://www.hentaivnx.com",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/hentaivnx.com/icon.png?v=1",
-      "description": "Đọc truyện tại HentaiVnX",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
       "name": "truyenhay24h",
       "author": "longvuu",
       "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/truyenhay24h/plugin.zip",
@@ -1464,17 +1519,6 @@
       "source": "https://truyenhay24h.net/",
       "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/truyenhay24h/icon.png",
       "description": "Đọc truyện tranh trên truyenhay24h.net",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "NavyTeam",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/navyteam.org/plugin.zip",
-      "version": 2,
-      "source": "https://navyteam.org",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/navyteam.org/icon.png?v=2",
-      "description": "Doc truyen tranh tren NavyTeam",
       "type": "comic",
       "locale": "vi_VN"
     },
@@ -1490,17 +1534,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "DuaLeoTruyenCW",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/dualeotruyencw.com/plugin.zip",
-      "version": 1,
-      "source": "https://dualeotruyencw.com",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/dualeotruyencw.com/icon.png?v=1",
-      "description": "Doc truyen tranh tren DuaLeoTruyenCW",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
       "name": "Men18",
       "author": "B",
       "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/Men18/plugin.zip",
@@ -1512,17 +1545,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "mimihentai",
-      "author": "longvuu",
-      "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/mimihentai/plugin.zip",
-      "version": 1,
-      "source": "https://mimihentai.com",
-      "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/mimihentai/icon.png",
-      "description": "Đọc truyện trên mimihentai.com (NSFW)",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
       "name": "ManhuaRock",
       "author": "madokalb112",
       "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/manhuarock/plugin.zip",
@@ -1530,28 +1552,6 @@
       "source": "https://manhuarock4.site/",
       "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/manhuarock/icon.png",
       "description": "Doc truyen tranh tren ManhuaRock",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "NHentai",
-      "author": "madokalb112",
-      "path": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/nhentai.net/plugin.zip",
-      "version": 4,
-      "source": "https://nhentai.net",
-      "icon": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/nhentai.net/icon.png?v=4",
-      "description": "Doc gallery nhentai voi thumbnail trang truyen va reader mot chapter",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "vinahentai",
-      "author": "longvuu",
-      "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/vinahentai/plugin.zip",
-      "version": 1,
-      "source": "https://vinahentai.net",
-      "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/vinahentai/icon.png",
-      "description": "Đọc truyện trên vinahentai.net (NSFW)",
       "type": "comic",
       "locale": "vi_VN"
     }
