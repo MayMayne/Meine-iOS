@@ -3986,7 +3986,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         self.loaderQueue.async {
             if loadingRequest.isCancelled { return }
             if let error {
-                loadingRequest.finishLoading(withError: error)
+                loadingRequest.finishLoading(with: error)
             } else {
                 loadingRequest.finishLoading()
             }
@@ -4005,7 +4005,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         }
         guard let tok = token(from: url),
               let session = session(forToken: tok) else {
-            loadingRequest.finishLoading(withError: URLError(.resourceUnavailable))
+            loadingRequest.finishLoading(with: URLError(.resourceUnavailable))
             return true
         }
 
