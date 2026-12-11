@@ -655,8 +655,14 @@ enum VBookJSRuntime {
         return scripts[base]
     }
 
-    /// Expands `load('config.js')` text substitutions recursively (up to depth 4) per vBook specification.
+    /// Expands `load('config.js')` text substitutions recursively (up to depth 4) per vBook specification,
+    /// deduplicating repeated loads of the same helper file to prevent duplicate `let`/`const` SyntaxErrors.
     static func preprocessLoads(_ source: String, scripts: [String: String], depth: Int = 0) -> String {
+        var loaded = Set<String>()
+        return preprocessLoads(source, scripts: scripts, depth: depth, loaded: &loaded)
+    }
+
+    private static func preprocessLoads(_ source: String, scripts: [String: String], depth: Int, loaded: inout Set<String>) -> String {
         guard depth < 4, let rx = loadDirectiveRegex else { return source }
         let ns = source as NSString
         let matches = rx.matches(in: source, range: NSRange(location: 0, length: ns.length))
@@ -665,8 +671,15 @@ enum VBookJSRuntime {
         var result = source
         for m in matches.reversed() where m.numberOfRanges >= 2 {
             let fileName = ns.substring(with: m.range(at: 1))
-            let rawReplacement = lookupScript(fileName, in: scripts) ?? ""
-            let replacement = rawReplacement.isEmpty ? "" : preprocessLoads(rawReplacement, scripts: scripts, depth: depth + 1)
+            let normKey = (fileName.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent.lowercased()
+            let replacement: String
+            if loaded.contains(normKey) {
+                replacement = ""
+            } else {
+                loaded.insert(normKey)
+                let rawReplacement = lookupScript(fileName, in: scripts) ?? ""
+                replacement = rawReplacement.isEmpty ? "" : preprocessLoads(rawReplacement, scripts: scripts, depth: depth + 1, loaded: &loaded)
+            }
             if let swiftRange = Range(m.range, in: result) {
                 result.replaceSubrange(swiftRange, with: replacement)
             }
@@ -1248,7 +1261,16 @@ enum VBookJSRuntime {
 
         // 5) Inject vBook JS Standard Library Prelude (`Response`, `Html`, `fetch`, `Http`, `UserAgent`, `Console`, `Log`, `localStorage`, `Base64`, `sleep`, `Engine`, `CryptoJS`)
         ctx.evaluateScript(Self.vbookPreludeJS)
-        for (cfgKey, cfgVal) in configDefaults {
+        // Only inject `BASE_URL` and `configDefaults` when the plugin script does not re-declare them with `let`/`const`
+        // (ES6/JSC throws `SyntaxError: Can't create duplicate variable that shadows a global property` if a global collides with top-level `let`/`const`!).
+        let hasLexicalDecl: (String) -> Bool = { ident in
+            let escaped = NSRegularExpression.escapedPattern(for: ident)
+            return code.range(of: #"(?:^|[\r\n;{])\s*(?:let|const)\s+"# + escaped + #"\b"#, options: .regularExpression) != nil
+        }
+        if !hasLexicalDecl("BASE_URL") {
+            ctx.setObject(baseHost, forKeyedSubscript: "BASE_URL" as NSString)
+        }
+        for (cfgKey, cfgVal) in configDefaults where !hasLexicalDecl(cfgKey) {
             ctx.setObject(cfgVal, forKeyedSubscript: cfgKey as NSString)
         }
 
@@ -1347,7 +1369,6 @@ enum VBookJSRuntime {
     }
 
     private static let vbookPreludeJS: String = """
-    var BASE_URL = __baseHost || "";
     if (!String.prototype.replaceAll) {
         String.prototype.replaceAll = function(search, replacement) {
             if (search instanceof RegExp) return this.replace(search, replacement);
@@ -1980,6 +2001,7 @@ enum VBookUpstreamEngine {
         }
 
         // 3) Home tabs (10-min cached so pages 2+ skip re-running home.js!) -> pick tab matching sort
+        var homeError: String? = nil
         if let homeFile = pkg.manifest.script["home"] {
             let tabs: [JSONValue]?
             if let cached = await VBookHomeTabCache.shared.tabs(for: pkg.pluginID), !cached.isEmpty {
@@ -1990,6 +2012,7 @@ enum VBookUpstreamEngine {
                     await VBookHomeTabCache.shared.store(fresh, for: pkg.pluginID)
                     tabs = fresh
                 } else {
+                    homeError = homeRes.error
                     tabs = nil
                 }
             }
@@ -2043,7 +2066,7 @@ enum VBookUpstreamEngine {
             return CatalogPageResult(items: items, hasNextPage: (listRes.data2?.isEmpty == false) && !items.isEmpty, nextPage: page + 1, error: listRes.error)
         }
 
-        return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Plugin vBook chưa khai báo home/explore.")
+        return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: homeError ?? "Plugin vBook chưa khai báo home/explore.")
     }
 
     static func search(upstreamID: String, config: JSONValue, query: String, page: Int = 1) async -> (items: [CatalogItem], error: String?) {

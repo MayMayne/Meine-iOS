@@ -10129,5 +10129,19 @@ final class MeineLogicTests: XCTestCase {
 
         let formattedChapter = VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs("<p>Đoạn 1.</p><p>Đoạn 2.<br/>Dòng 3.</p>")
         XCTAssertEqual(formattedChapter, "Đoạn 1.\n\nĐoạn 2.\n\nDòng 3.")
+
+        // 9) IMG_5258.png regression: top-level `let BASE_URL = ...` & repeated `load('config.js')` MUST NOT throw duplicate-identifier SyntaxError
+        let expandedDupLoad = VBookJSRuntime.preprocessLoads(
+            "load('config.js');\nload('config.js');\nfunction execute() { return Response.success([{ title: 'OK', input: BASE_URL, script: 'list.js' }]); }",
+            scripts: ["config.js": "let BASE_URL = 'https://2048ai.vip';\ntry { if (DOMAIN) BASE_URL = String(DOMAIN); } catch (e) {}"]
+        )
+        let letBaseRes = VBookJSRuntime.runSynchronously(
+            code: expandedDupLoad,
+            pluginID: "test-v536-let-baseurl",
+            baseHost: "https://2048ai.vip",
+            configDefaults: ["DOMAIN": "https://2048ai.vip"]
+        )
+        XCTAssertTrue(letBaseRes.ok, letBaseRes.error ?? "")
+        XCTAssertEqual(letBaseRes.dataJSON.array?.first?["input"]?.string, "https://2048ai.vip")
     }
 }

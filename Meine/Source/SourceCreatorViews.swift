@@ -4682,9 +4682,9 @@ struct VBookRepoBrowserSheet: View {
             }
             out.append(entry)
         }
-        return out.sorted {
-            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
+        let sfw = out.filter { !$0.isNSFW }
+        let nsfw = out.filter { $0.isNSFW }
+        return sfw + nsfw
     }
 
     private func badgeColor(for kind: MediaKind) -> Color {
