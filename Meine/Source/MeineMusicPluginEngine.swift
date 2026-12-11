@@ -848,18 +848,31 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         lock.unlock()
     }
 
-    func loadScript(from rawURL: String) async -> String? {
-        let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
+    func clearScriptCache(for rawURL: String? = nil) {
         lock.lock()
-        if let cached = scriptCache[normalized], Date().timeIntervalSince(cached.fetchedAt) < 900 {
-            lock.unlock()
-            return cached.script
+        if let rawURL {
+            let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
+            scriptCache.removeValue(forKey: normalized)
+        } else {
+            scriptCache.removeAll(keepingCapacity: false)
         }
+        pool.removeAll(keepingCapacity: false)
         lock.unlock()
+    }
+
+    func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
+        let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
+        if !forceRefresh {
+            lock.lock()
+            if let cached = scriptCache[normalized], Date().timeIntervalSince(cached.fetchedAt) < 300 {
+                lock.unlock()
+                return cached.script
+            }
+            lock.unlock()
+        }
 
         guard let url = URL(string: normalized) else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 16
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 16)
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),

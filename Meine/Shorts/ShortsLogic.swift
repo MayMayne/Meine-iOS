@@ -837,6 +837,18 @@ final class ShortsPlayerPool {
         mimeType: String? = nil
     ) async -> BuiltShortItem {
         let headerTarget = upstreamURL ?? MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
+        if AbyssHydraxStreamEngine.isAbyssScheme(url) {
+            let abyssAsset = AbyssHydraxStreamEngine.makeAVURLAsset(for: url)
+            let item = AVPlayerItem(asset: abyssAsset)
+            item.preferredForwardBufferDuration = 6
+            return BuiltShortItem(
+                asset: abyssAsset,
+                item: item,
+                loader: nil,
+                isHLS: false,
+                waitsToMinimizeStalling: true
+            )
+        }
         let isCustomHLS = MeineHLSResourceLoader.isCustomHLSScheme(url)
         let isHLSByMime = (mimeType?.lowercased().contains("mpegurl") ?? false)
         let isHLS = isCustomHLS || isHLSByMime || HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
@@ -1124,6 +1136,7 @@ enum ShortsPreloader {
         guard !url.isFileURL,
               !HLSAdCleaner.isHLSURL(url),
               !MeineHLSResourceLoader.isCustomHLSScheme(url),
+              !AbyssHydraxStreamEngine.isAbyssScheme(url),
               !CloudMediaTypeSniffer.isLocalNetworkHost(url),
               !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
               lowerScheme != "vax",

@@ -2152,6 +2152,8 @@ private struct ShortCardView: View {
                         .lineLimit(3)
                     Button {
                         HapticTap.light()
+                        VaxJSRuntime.shared.clearScriptCache()
+                        VaxUpstreamEngine.clearDeadHosts()
                         onRetryResolve()
                     } label: {
                         Label("Thử lại", systemImage: "arrow.clockwise")

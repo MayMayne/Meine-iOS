@@ -9803,4 +9803,86 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(mfEnvTest?["value"]?["hasEnv"]?.bool, true)
         XCTAssertEqual(mfEnvTest?["value"]?["varsType"]?.string, "object")
     }
+
+    @MainActor
+    func testV532AbyssHydraxNativeDecryptAndMultiHopAndCacheInvalidation() async {
+        // 1) Abyss / Hydrax / short.icu URL slug recognition
+        XCTAssertEqual(AbyssHydraxStreamEngine.extractSlug(from: "https://player.abyssplayer.com/u9iUnEO6_"), "u9iUnEO6_")
+        XCTAssertEqual(AbyssHydraxStreamEngine.extractSlug(from: "https://abysscdn.com/?v=ktqcdhpc8"), "ktqcdhpc8")
+        XCTAssertEqual(AbyssHydraxStreamEngine.extractSlug(from: "https://short.icu/OvKmisJtp"), "OvKmisJtp")
+        XCTAssertEqual(AbyssHydraxStreamEngine.extractSlug(from: "https://short.ink/abcDEF12"), "abcDEF12")
+        XCTAssertEqual(AbyssHydraxStreamEngine.extractSlug(from: "https://playhydrax.com/?v=hydrAx99"), "hydrAx99")
+        XCTAssertNil(AbyssHydraxStreamEngine.extractSlug(from: "https://example.com/watch/video.mp4"))
+        XCTAssertTrue(AbyssHydraxStreamEngine.isAbyssScheme(URL(string: "meine-abyss://stream/abc123.mp4")!))
+        XCTAssertFalse(AbyssHydraxStreamEngine.isAbyssScheme(URL(string: "https://player.abyssplayer.com/abc123")!))
+
+        // 2) Exact byte-for-byte Sora digit-byte MD5 + AES-256-CTR chunk URL parity with live AbyssPlayer SW
+        let soraKeyHex = AbyssHydraxStreamEngine.md5Hex(of: AbyssHydraxStreamEngine.digitBytes(of: 2_723_610_624))
+        XCTAssertEqual(soraKeyHex, "30ba90f19ac6607866eae2edea77be85")
+        let soraURL = AbyssHydraxStreamEngine.soraChunkURL(
+            domain: "mnsvvzzot38.sssrr.org",
+            md5ID: 25_921_420,
+            resID: 5,
+            size: 2_723_610_624,
+            chunkSize: 2_097_152,
+            partIndex: 0
+        )
+        XCTAssertEqual(
+            soraURL?.absoluteString,
+            "https://mnsvvzzot38.sssrr.org/sora/2723610624/Zk9OSEpBb1JnOFBLNEhmMmFSSUgzSU1nQS91aVYxWXVWRXRmdm01YVo0NkdxeVBz"
+        )
+
+        // 3) Exact Latin-1 (non-UTF8 high bytes >= 0x80) `datas` base64 JSON + AES-256-CTR decryption parity
+        let vectorB64 = "eyJzbHVnIjoidGVzdFNsdWdfOSIsIm1kNV9pZCI6MTIzNDU2NzgsInVzZXJfaWQiOjk5ODg3NywibWVkaWEiOiJXPFJCRlx1MDAxYjbNIXt+rlx1MDAwNG5cdTAwMTBXKmZIiPNcdTAwMWLOPGpcdTAwMWLjXHUwMDA2ectcdTAwMDWkWFDxj1x0TW/pS0lG4WCl7OgyXHUwMDE5zqtPpVx1MDAwZXA62eiEhZP2MaBcdTAwMDcha8OG5JhbnZRcdTAwMTkjflckdFaKbvQs1T1ry+lzPcdcdTAwMTPiql2sL/tOdNZEQr6kro5cdTAwMTUifQ=="
+        let decoded = AbyssHydraxStreamEngine.decryptDatasPayload(base64Datas: vectorB64)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.slug, "testSlug_9")
+        XCTAssertEqual(decoded?.md5ID, 12_345_678)
+        XCTAssertEqual(decoded?.userID, "998877")
+        let mp4 = decoded?.media["mp4"] as? [String: Any]
+        let sources = mp4?["sources"] as? [[String: Any]]
+        XCTAssertEqual(sources?.count, 1)
+        XCTAssertEqual((sources?.first?["res_id"] as? NSNumber)?.intValue, 5)
+        XCTAssertEqual((sources?.first?["size"] as? NSNumber)?.int64Value, 2_723_610_624)
+        XCTAssertEqual(sources?.first?["sub"] as? String, "cdn01")
+
+        // 4) Direct-Path MP4 64KB AES-256-CTR round-trip + `ftyp` header detection
+        var fakeMP4 = Data([0x00, 0x00, 0x00, 0x18])
+        fakeMP4.append(Data("ftypisom".utf8))
+        fakeMP4.append(Data(repeating: 0x42, count: 64))
+        XCTAssertTrue(AbyssHydraxStreamEngine.looksLikeMP4Header(fakeMP4))
+        let fileKey = Data(AbyssHydraxStreamEngine.md5Hex(of: Data("1080_video.mp4".utf8)).utf8)
+        let fileIV = Data(fileKey.prefix(16))
+        let encryptedHead = AbyssHydraxStreamEngine.aes256CTR(key: fileKey, iv: fileIV, data: fakeMP4)
+        XCTAssertNotNil(encryptedHead)
+        XCTAssertNotEqual(encryptedHead, fakeMP4)
+        let decryptedHead = AbyssHydraxStreamEngine.aes256CTR(key: fileKey, iv: fileIV, data: encryptedHead!)
+        XCTAssertEqual(decryptedHead, fakeMP4)
+
+        // 5) Multi-hop `datasend` + `postBody` extraction across String, Int, Array, and Object shapes
+        let objString: JSONValue = .object(["datasend": .string("token=123"), "postBody": .string("id=42&ep=1")])
+        XCTAssertEqual(VaxUpstreamEngine.extractDatasendString(from: objString), "token=123")
+        XCTAssertEqual(VaxUpstreamEngine.extractPostBodyString(from: objString), "id=42&ep=1")
+
+        let objNum: JSONValue = .object(["datasend": .number(3)])
+        XCTAssertEqual(VaxUpstreamEngine.extractDatasendString(from: objNum), "3")
+
+        let objDict: JSONValue = .object(["datasend": .object(["run": .number(2), "server": .string("1")])])
+        let dsDictStr = VaxUpstreamEngine.extractDatasendString(from: objDict)
+        XCTAssertNotNil(dsDictStr)
+        let dsDecoded = dsDictStr.flatMap { $0.data(using: .utf8) }.flatMap { JSONValue.decodeFast(from: $0) }
+        XCTAssertEqual(dsDecoded?["run"]?.int, 2)
+        XCTAssertEqual(dsDecoded?["server"]?.string, "1")
+
+        let objArr: JSONValue = .object(["datasend": .array([.string("a"), .number(2)])])
+        let dsArrStr = VaxUpstreamEngine.extractDatasendString(from: objArr)
+        XCTAssertNotNil(dsArrStr)
+        let dsArrDecoded = dsArrStr.flatMap { $0.data(using: .utf8) }.flatMap { JSONValue.decodeFast(from: $0) }
+        XCTAssertEqual(dsArrDecoded?.array?.count, 2)
+
+        // 6) Explicit cache invalidation APIs remain safe & idempotent
+        VaxJSRuntime.shared.clearScriptCache()
+        VaxUpstreamEngine.clearDeadHosts()
+        MusicFreeJSRuntime.shared.clearScriptCache()
+    }
 }

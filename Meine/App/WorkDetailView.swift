@@ -125,6 +125,8 @@ struct WorkDetailView: View {
                                     Spacer(minLength: 4)
                                     Button("Thử lại") {
                                         HapticTap.light()
+                                        VaxJSRuntime.shared.clearScriptCache()
+                                        VaxUpstreamEngine.clearDeadHosts()
                                         Task { await hydrateIfNeeded(force: true) }
                                     }
                                     .font(.caption.weight(.semibold))

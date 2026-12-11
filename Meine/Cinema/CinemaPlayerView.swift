@@ -618,6 +618,8 @@ struct CinemaPlayerView: View {
             HStack(spacing: 10) {
                 Button {
                     HapticTap.selection()
+                    VaxJSRuntime.shared.clearScriptCache()
+                    VaxUpstreamEngine.clearDeadHosts()
                     let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
                     boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
                 } label: {
@@ -5190,39 +5192,47 @@ struct CinemaPlayerView: View {
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
             }
 
-            let isHLS = HLSAdCleaner.isHLSURL(playable)
+            let isAbyssStream = AbyssHydraxStreamEngine.isAbyssScheme(playable)
+            let isHLS = !isAbyssStream && (
+                HLSAdCleaner.isHLSURL(playable)
                 || MeineHLSResourceLoader.isCustomHLSScheme(playable)
                 || (driveContentType?.lowercased().contains("mpegurl") ?? false)
+            )
             let isExtensionlessLive = targetIsLive && playable.pathExtension.isEmpty && !isHLS
-            let needsExtendedContainer = CinemaFormatSupport.requiresExtendedDecoder(playable, badge: target.badge, contentType: driveContentType)
+            let needsExtendedContainer = !isAbyssStream && CinemaFormatSupport.requiresExtendedDecoder(playable, badge: target.badge, contentType: driveContentType)
             let preferVLC: Bool
-            switch currentEngine {
-            case .ffmpegVLC:
-                preferVLC = true
-            case .videoToolbox:
-                if !usingDriveFastStream && needsExtendedContainer {
-                    if itemTag == -1 {
-                        preferVLC = true
-                        app.showHUD("Bản gốc MKV/WebM sử dụng bộ giải mã Mở rộng (VLC)")
-                    } else if isGoogleDriveCandidate {
-                        PlaybackBandwidthGate.setActive(false)
-                        playbackErrorMessage = "Tệp MKV này chưa có bản luồng nhanh trên Google Drive cho trình Mặc định. Hãy chọn 'Mở trình phát Drive' hoặc 'Dùng Mở rộng (VLC)'."
-                        return
+            if isAbyssStream {
+                // Native in-process Abyss/Hydrax MP4 uses AVAssetResourceLoaderDelegate (hardware AVPlayer + PiP!)
+                preferVLC = false
+            } else {
+                switch currentEngine {
+                case .ffmpegVLC:
+                    preferVLC = true
+                case .videoToolbox:
+                    if !usingDriveFastStream && needsExtendedContainer {
+                        if itemTag == -1 {
+                            preferVLC = true
+                            app.showHUD("Bản gốc MKV/WebM sử dụng bộ giải mã Mở rộng (VLC)")
+                        } else if isGoogleDriveCandidate {
+                            PlaybackBandwidthGate.setActive(false)
+                            playbackErrorMessage = "Tệp MKV này chưa có bản luồng nhanh trên Google Drive cho trình Mặc định. Hãy chọn 'Mở trình phát Drive' hoặc 'Dùng Mở rộng (VLC)'."
+                            return
+                        } else {
+                            preferVLC = false
+                        }
                     } else {
                         preferVLC = false
                     }
-                } else {
-                    preferVLC = false
-                }
-            case .auto:
-                if usingDriveFastStream {
-                    // Direct fast-start H.264/AAC MP4 or HLS on Google edge CDN -> hardware AVPlayer!
-                    preferVLC = false
-                } else if (targetIsLive && (app.cinemaDefaults.iptvPreferVLCForLive || isExtensionlessLive))
-                    || (isTorrStream && app.torrServerConfig.preferVLC) {
-                    preferVLC = true
-                } else {
-                    preferVLC = needsExtendedContainer
+                case .auto:
+                    if usingDriveFastStream {
+                        // Direct fast-start H.264/AAC MP4 or HLS on Google edge CDN -> hardware AVPlayer!
+                        preferVLC = false
+                    } else if (targetIsLive && (app.cinemaDefaults.iptvPreferVLCForLive || isExtensionlessLive))
+                        || (isTorrStream && app.torrServerConfig.preferVLC) {
+                        preferVLC = true
+                    } else {
+                        preferVLC = needsExtendedContainer
+                    }
                 }
             }
 
@@ -5240,7 +5250,8 @@ struct CinemaPlayerView: View {
                     return
                 }
                 effectiveURL = vlcPrep.url
-            } else if !usingDriveFastStream
+            } else if !isAbyssStream
+                && !usingDriveFastStream
                 && !MeineHLSResourceLoader.isCustomHLSScheme(playable)
                 && !isHLS
                 && CloudStreamResourceLoader.shouldUseResourceLoader(for: playable, isLive: targetIsLive, isHLS: isHLS) {
@@ -6275,17 +6286,23 @@ struct CinemaPlayerView: View {
                             }
                             guard !Task.isCancelled && bootGeneration == failGen else { break }
                             guard let validMirror = mirrorURL else { continue }
-                            let mirrorIsHLS = HLSAdCleaner.isHLSURL(validMirror)
+                            let mirrorIsAbyss = AbyssHydraxStreamEngine.isAbyssScheme(validMirror)
+                            let mirrorIsHLS = !mirrorIsAbyss && (
+                                HLSAdCleaner.isHLSURL(validMirror)
                                 || MeineHLSResourceLoader.isCustomHLSScheme(validMirror)
                                 || (mirrorMimeType?.lowercased().contains("mpegurl") ?? false)
-                            let mirrorNeedsVLC = effectiveEngineMode == .ffmpegVLC
+                            )
+                            let mirrorNeedsVLC = !mirrorIsAbyss && (
+                                effectiveEngineMode == .ffmpegVLC
                                 || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(validMirror, badge: activeItem.badge, contentType: mirrorMimeType))
+                            )
                             let loadURL: URL
                             if mirrorNeedsVLC {
                                 let prep = await prepareVLCURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                                 guard !Task.isCancelled && bootGeneration == failGen else { break }
                                 loadURL = prep.url
-                            } else if !mirrorIsHLS
+                            } else if !mirrorIsAbyss
+                                && !mirrorIsHLS
                                 && !MeineHLSResourceLoader.isCustomHLSScheme(validMirror)
                                 && CloudStreamResourceLoader.shouldUseResourceLoader(for: validMirror, isLive: false, isHLS: false) {
                                 loadURL = await prepareCinemaAVURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
@@ -6418,8 +6435,8 @@ struct CinemaPlayerView: View {
                         continue
                     }
 
-                    // Step 2 (or non-Drive Step 1): Single clean engine fallback without ever sending MKV to AVPlayer!
-                    if avFailed {
+                    // Step 2 (or non-Drive Step 1): Single clean engine fallback without ever sending MKV to AVPlayer or meine-abyss:// to VLC!
+                    if avFailed && !AbyssHydraxStreamEngine.isAbyssScheme(rawOrigURL) {
                         let resumeSec = clock.seconds
                         let prep = await prepareVLCURL(from: rawOrigURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                         guard !Task.isCancelled && bootGeneration == failGen else { continue }
@@ -8396,6 +8413,7 @@ final class CinemaPlaybackHost {
             let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: headerLookupURL)
             let isCustomLoaderScheme = url.scheme?.lowercased() == CloudStreamResourceLoader.customScheme
                 || MeineHLSResourceLoader.isCustomHLSScheme(url)
+                || AbyssHydraxStreamEngine.isAbyssScheme(url)
             let targetVLCURL = (!isCustomLoaderScheme && headerLookupURL != url) ? url : vlcResolved.url
             let media = VLCMedia(url: targetVLCURL)
             for opt in vlcResolved.options { media?.addOption(opt) }
@@ -8453,10 +8471,12 @@ final class CinemaPlaybackHost {
         }
         #endif
         if usingVLC { usingVLC = false }
+        let isAbyssStream = AbyssHydraxStreamEngine.isAbyssScheme(url)
         let isResourceLoaderStream = url.scheme?.lowercased() == CloudStreamResourceLoader.customScheme
         let isPublicDriveFastVideo = CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(headerLookupURL)
         let customHdrs = CloudHTTPAuthRegistry.shared.headers(for: headerLookupURL)
-        let useInProcessHLSLoader = !isLive
+        let useInProcessHLSLoader = !isAbyssStream
+            && !isLive
             && !isDriveStream
             && !isPublicDriveFastVideo
             && !url.isFileURL
@@ -8465,6 +8485,8 @@ final class CinemaPlaybackHost {
         let asset: AVURLAsset
         if url.isFileURL {
             asset = AVURLAsset(url: url)
+        } else if isAbyssStream {
+            asset = AbyssHydraxStreamEngine.makeAVURLAsset(for: url)
         } else if isResourceLoaderStream {
             asset = AVURLAsset(url: url, options: nil)
             asset.resourceLoader.setDelegate(CloudStreamResourceLoader.shared, queue: CloudStreamResourceLoader.shared.loaderQueue)
@@ -8851,6 +8873,7 @@ final class CinemaPlaybackHost {
         activeAsset?.cancelLoading()
         activeAsset = nil
         CloudStreamResourceLoader.shared.cancelActiveTransfers(preservingURL: preservingURL)
+        AbyssHydraxStreamEngine.shared.cancelActiveTransfers(preservingURL: preservingURL)
         LocalMediaHeaderProxy.shared.cancelAllRelays()
         ocrBox.set(nil)
         #if canImport(VLCKitSPM)

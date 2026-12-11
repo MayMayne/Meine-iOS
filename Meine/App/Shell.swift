@@ -1791,6 +1791,9 @@ struct HomeView: View {
                         HStack(spacing: 10) {
                             MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
                                 Task {
+                                    VaxJSRuntime.shared.clearScriptCache()
+                                    VaxUpstreamEngine.clearDeadHosts()
+                                    MusicFreeJSRuntime.shared.clearScriptCache()
                                     await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
                                     await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
                                     await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
@@ -4168,6 +4171,9 @@ private struct SourceHydratingBanner: View {
                     HStack(spacing: 10) {
                         MeineActionButton(title: "Thử tải lại", systemImage: "arrow.clockwise", prominent: true) {
                             Task {
+                                VaxJSRuntime.shared.clearScriptCache()
+                                VaxUpstreamEngine.clearDeadHosts()
+                                MusicFreeJSRuntime.shared.clearScriptCache()
                                 app.sourceHydrationErrors.removeValue(forKey: sourceID)
                                 await BrowsePageCache.shared.clear(sourceID: sourceID)
                                 await SourceGenreCache.shared.clear(sourceID: sourceID)

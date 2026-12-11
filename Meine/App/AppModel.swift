@@ -4007,6 +4007,11 @@ final class AppModel {
     func refreshSourceETags(force: Bool = false) async {
         if didCheckETags && !force { return }
         didCheckETags = true
+        if force {
+            VaxJSRuntime.shared.clearScriptCache()
+            VaxUpstreamEngine.clearDeadHosts()
+            MusicFreeJSRuntime.shared.clearScriptCache()
+        }
         let candidates = sources.filter { $0.updateURL != nil }
         guard !candidates.isEmpty else { return }
         if force {
@@ -4136,6 +4141,9 @@ final class AppModel {
         let key = sourceID.rawValue
         clearBrowseStates(for: sourceID)
         invalidateSourceCaches(for: sourceID, markDirty: false)
+        VaxJSRuntime.shared.clearScriptCache()
+        VaxUpstreamEngine.clearDeadHosts()
+        MusicFreeJSRuntime.shared.clearScriptCache()
         hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix("\(key)::") }
         transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix("\(key)::") }
         Task {

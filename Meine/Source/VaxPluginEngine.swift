@@ -1,8 +1,10 @@
+import AVFoundation
 import CommonCrypto
 import CryptoKit
 import Foundation
 import JavaScriptCore
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 // MARK: - Meine Plugin Ecosystem Bridge (4 Paste-Link Repositories: Novel, Movie, Anime, Short + Legacy Vax Compat)
@@ -918,7 +920,8 @@ final class VaxJSRuntime: @unchecked Sendable {
     private let contextInitQueue = DispatchQueue(label: "app.meine.plugin.ctx.init", qos: .userInitiated, attributes: .concurrent)
     private let httpBatchQueue = DispatchQueue(label: "app.meine.plugin.http.batch", qos: .userInitiated, attributes: .concurrent)
     private let lock = NSLock()
-    private var scriptCache: [String: String] = [:]
+    private var scriptCache: [String: (code: String, fetchedAt: Date)] = [:]
+    private static let scriptTTLSeconds: TimeInterval = 300
     private var smallHTTPGETCache: [String: (body: String, headers: [String: String], ok: Bool, fetchedAt: Date)] = [:]
     private var inFlightMetadataWaiters: [String: DispatchGroup] = [:]
     private var contextPool: [String: PooledContextEntry] = [:]
@@ -957,25 +960,54 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
     }
 
+    /// Clears cached JS plugin scripts (RAM + disk + pooled JSContexts) so newly updated plugins load immediately.
+    func clearScriptCache(for rawURL: String? = nil) {
+        if let rawURL {
+            let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            let localFile = diskPath(for: clean)
+            lock.withLock {
+                scriptCache.removeValue(forKey: clean)
+                contextPool.removeAll()
+            }
+            try? FileManager.default.removeItem(at: localFile)
+            return
+        }
+        lock.withLock {
+            scriptCache.removeAll()
+            smallHTTPGETCache.removeAll()
+            contextPool.removeAll()
+        }
+        if let files = try? FileManager.default.contentsOfDirectory(at: diskDir, includingPropertiesForKeys: nil) {
+            for f in files where f.pathExtension.lowercased() == "js" {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+    }
+
     private func diskPath(for scriptURL: String) -> URL {
         let hex = StableHash.sha256Hex(of: scriptURL).prefix(20)
         return diskDir.appendingPathComponent("\(hex).js")
     }
 
-    func loadScript(from rawURL: String) async -> String? {
+    func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
         let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
-        if let hit = lock.withLock({ scriptCache[clean] }) {
-            return hit
+        let now = Date()
+        if !forceRefresh,
+           let hit = lock.withLock({ scriptCache[clean] }),
+           now.timeIntervalSince(hit.fetchedAt) < Self.scriptTTLSeconds {
+            return hit.code
         }
         let localFile = diskPath(for: clean)
-        if FileManager.default.fileExists(atPath: localFile.path),
+        if !forceRefresh,
+           FileManager.default.fileExists(atPath: localFile.path),
            let attrs = try? FileManager.default.attributesOfItem(atPath: localFile.path),
            let mdate = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(mdate) < 86_400,
+           now.timeIntervalSince(mdate) < Self.scriptTTLSeconds,
            let cachedStr = try? String(contentsOf: localFile, encoding: .utf8),
            !cachedStr.isEmpty {
-            lock.withLock { scriptCache[clean] = cachedStr }
+            lock.withLock { scriptCache[clean] = (cachedStr, mdate) }
             return cachedStr
         }
 
@@ -988,8 +1020,7 @@ final class VaxJSRuntime: @unchecked Sendable {
 
         for cand in candidateURLs {
             guard let url = URL(string: cand) else { continue }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 18
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
             if (url.host ?? "").lowercased().contains("vaxplugin") {
                 req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
             } else {
@@ -1000,12 +1031,12 @@ final class VaxJSRuntime: @unchecked Sendable {
                let codeStr = String(data: data, encoding: .utf8),
                !codeStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try? codeStr.write(to: localFile, atomically: true, encoding: .utf8)
-                lock.withLock { scriptCache[clean] = codeStr }
+                lock.withLock { scriptCache[clean] = (codeStr, Date()) }
                 return codeStr
             }
         }
         if let stale = try? String(contentsOf: localFile, encoding: .utf8), !stale.isEmpty {
-            lock.withLock { scriptCache[clean] = stale }
+            lock.withLock { scriptCache[clean] = (stale, Date()) }
             return stale
         }
         return nil
@@ -2895,6 +2926,7 @@ private final class VaxWebViewMediaSniffer: NSObject, WKScriptMessageHandler, WK
               });
             }
           } catch(e) {}
+          var autoClicked = false;
           setInterval(function() {
             try {
               var els = document.querySelectorAll('video, audio, source');
@@ -2905,6 +2937,13 @@ private final class VaxWebViewMediaSniffer: NSObject, WKScriptMessageHandler, WK
               }
               var res = performance.getEntriesByType('resource') || [];
               for (var j = 0; j < res.length; j++) check(res[j].name);
+              if (!authSent && !autoClicked && document.readyState !== 'loading') {
+                var btn = document.querySelector('.jw-display-icon-container, .vjs-big-play-button, .plyr__control--overlaid, .play-btn, button[aria-label*="Play" i], #play-btn');
+                if (btn && typeof btn.click === 'function') {
+                  autoClicked = true;
+                  try { btn.click(); } catch(e) {}
+                }
+              }
             } catch(e) {}
           }, 350);
         })();
@@ -3214,6 +3253,884 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
     }
 }
 
+// MARK: - Native In-Process AbyssPlayer / Hydrax Stream Engine (AES-256-CTR + Sora Chunked MP4 + Direct-Path 64KB Decrypt)
+
+final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    static let shared = AbyssHydraxStreamEngine()
+    static let customScheme = "meine-abyss"
+
+    let loaderQueue = DispatchQueue(label: "app.meine.abyss.loader", qos: .userInitiated)
+
+    private static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    private static let abyssReferer = "https://player.abyssplayer.com/"
+    private static let abyssOrigin = "https://player.abyssplayer.com"
+    private static let directEncryptedHeaderBytes: Int64 = 65_536
+    private static let soraDefaultChunkSize: Int64 = 2_097_152
+
+    private static let abyssHosts: [String] = [
+        "abyssplayer.com",
+        "abysscdn.com",
+        "abyss.to",
+        "playhydrax.com",
+        "hydrax.net",
+        "hydrax.to",
+        "hydrax.com",
+        "hydrax.is",
+        "hydrax.cc",
+        "short.icu",
+        "short.ink"
+    ]
+
+    private struct SoraCandidate: Sendable {
+        let resID: Int
+        let size: Int64
+        let md5ID: Int64
+        let domains: [String]
+        let chunkSize: Int64
+    }
+
+    private struct DirectCandidate: Sendable {
+        let resID: Int
+        let size: Int64
+        let url: URL
+        let filename: String
+    }
+
+    private enum SessionMode: Sendable {
+        case sora(SoraCandidate)
+        case direct(DirectCandidate, encryptedPrefix: Bool)
+    }
+
+    private final class Session: @unchecked Sendable {
+        let token: String
+        let slug: String
+        let mode: SessionMode
+        let totalSize: Int64
+        let referer: String
+        let origin: String
+        let userAgent: String
+
+        private let lock = NSLock()
+        private var decryptedPrefix64K: Data?
+        private var chunkCache: [Int: Data] = [:]
+        private var chunkOrder: [Int] = []
+        private var inFlightChunks: [Int: Task<Data?, Never>] = [:]
+        private var rangeCache: [Int64: Data] = [:]
+        private var rangeOrder: [Int64] = []
+        private let maxCachedChunks = 6
+        private let maxCachedRanges = 4
+
+        init(
+            token: String,
+            slug: String,
+            mode: SessionMode,
+            totalSize: Int64,
+            referer: String,
+            origin: String,
+            userAgent: String,
+            initialPrefix64K: Data? = nil,
+            initialChunk0: Data? = nil
+        ) {
+            self.token = token
+            self.slug = slug
+            self.mode = mode
+            self.totalSize = totalSize
+            self.referer = referer
+            self.origin = origin
+            self.userAgent = userAgent
+            self.decryptedPrefix64K = initialPrefix64K
+            if let initialChunk0 {
+                self.chunkCache[0] = initialChunk0
+                self.chunkOrder = [0]
+            }
+        }
+
+        func getPrefix64K() -> Data? {
+            lock.withLock { decryptedPrefix64K }
+        }
+
+        func setPrefix64K(_ data: Data) {
+            lock.withLock { decryptedPrefix64K = data }
+        }
+
+        func cachedChunk(_ part: Int) -> Data? {
+            lock.withLock {
+                guard let data = chunkCache[part] else { return nil }
+                if let idx = chunkOrder.firstIndex(of: part) {
+                    chunkOrder.remove(at: idx)
+                    chunkOrder.append(part)
+                }
+                return data
+            }
+        }
+
+        func storeChunk(_ part: Int, data: Data) {
+            lock.withLock {
+                chunkCache[part] = data
+                if let idx = chunkOrder.firstIndex(of: part) {
+                    chunkOrder.remove(at: idx)
+                }
+                chunkOrder.append(part)
+                while chunkOrder.count > maxCachedChunks {
+                    let evicted = chunkOrder.removeFirst()
+                    chunkCache.removeValue(forKey: evicted)
+                }
+            }
+        }
+
+        func getOrStartChunkTask(_ part: Int, create: () -> Task<Data?, Never>) -> Task<Data?, Never> {
+            lock.withLock {
+                if let existing = inFlightChunks[part] {
+                    return existing
+                }
+                let created = create()
+                inFlightChunks[part] = created
+                return created
+            }
+        }
+
+        func clearInFlightChunk(_ part: Int) {
+            lock.withLock {
+                inFlightChunks.removeValue(forKey: part)
+            }
+        }
+
+        func cachedRangeWindow(_ windowIndex: Int64) -> Data? {
+            lock.withLock {
+                guard let data = rangeCache[windowIndex] else { return nil }
+                if let idx = rangeOrder.firstIndex(of: windowIndex) {
+                    rangeOrder.remove(at: idx)
+                    rangeOrder.append(windowIndex)
+                }
+                return data
+            }
+        }
+
+        func storeRangeWindow(_ windowIndex: Int64, data: Data) {
+            lock.withLock {
+                rangeCache[windowIndex] = data
+                if let idx = rangeOrder.firstIndex(of: windowIndex) {
+                    rangeOrder.remove(at: idx)
+                }
+                rangeOrder.append(windowIndex)
+                while rangeOrder.count > maxCachedRanges {
+                    let evicted = rangeOrder.removeFirst()
+                    rangeCache.removeValue(forKey: evicted)
+                }
+            }
+        }
+
+        func cancelInFlight() {
+            let tasks: [Task<Data?, Never>] = lock.withLock {
+                let all = Array(inFlightChunks.values)
+                inFlightChunks.removeAll()
+                return all
+            }
+            for t in tasks { t.cancel() }
+        }
+    }
+
+    private let mediaSession: URLSession
+    private let stateLock = NSLock()
+    private var sessions: [String: Session] = [:]
+    private var sessionOrder: [String] = []
+    private var activeTasks: [ObjectIdentifier: (token: String, task: Task<Void, Never>)] = [:]
+    private let maxSessions = 6
+
+    private override init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 18
+        cfg.timeoutIntervalForResource = 60
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.mediaSession = URLSession(configuration: cfg)
+        super.init()
+    }
+
+    static func isAbyssScheme(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == customScheme
+    }
+
+    static func makeAVURLAsset(for url: URL) -> AVURLAsset {
+        let asset = AVURLAsset(url: url, options: nil)
+        asset.resourceLoader.setDelegate(shared, queue: shared.loaderQueue)
+        return asset
+    }
+
+    private static func isValidSlug(_ raw: String) -> Bool {
+        guard raw.count >= 4 && raw.count <= 64 else { return false }
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 48 && v <= 57) // 0-9
+                || (v >= 65 && v <= 90) // A-Z
+                || (v >= 97 && v <= 122) // a-z
+                || v == 45 || v == 95 // - _
+            if !ok { return false }
+        }
+        return true
+    }
+
+    static func extractSlug(from urlString: String) -> String? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let matchesHost = abyssHosts.contains { h in
+            host == h || host.hasSuffix(".\(h)")
+        }
+        guard matchesHost else { return nil }
+
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let v = comps.queryItems?.first(where: { $0.name.lowercased() == "v" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidSlug(v) {
+            return v
+        }
+
+        let reserved: Set<String> = [
+            "e", "v", "embed", "watch", "player", "sora", "mp4",
+            "assets", "cdn", "api", "js", "css", "sw", "index"
+        ]
+        let pathParts = url.pathComponents
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            .filter { !$0.isEmpty && !$0.contains(".") && !reserved.contains($0.lowercased()) }
+        if let last = pathParts.last, isValidSlug(last) {
+            return last
+        }
+        return nil
+    }
+
+    static func md5Hex(of data: Data) -> String {
+        let digest = Insecure.MD5.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Encodes a positive integer as raw decimal digit bytes `0..9` (NOT ASCII `'0'..'9'`),
+    /// matching AbyssPlayer Service Worker `_0x51f393(size)` MD5 input!
+    static func digitBytes(of number: Int64) -> Data {
+        let s = String(number)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(s.count)
+        for ch in s {
+            if let d = ch.wholeNumberValue, d >= 0, d <= 9 {
+                bytes.append(UInt8(d))
+            }
+        }
+        return Data(bytes)
+    }
+
+    static func aes256CTR(key: Data, iv: Data, data: Data) -> Data? {
+        guard key.count == kCCKeySizeAES256, iv.count == kCCBlockSizeAES128 else { return nil }
+        if data.isEmpty { return Data() }
+        var cryptor: CCCryptorRef?
+        let createStatus = key.withUnsafeBytes { keyPtr in
+            iv.withUnsafeBytes { ivPtr in
+                CCCryptorCreateWithMode(
+                    CCOperation(kCCDecrypt),
+                    CCMode(kCCModeCTR),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding),
+                    ivPtr.baseAddress,
+                    keyPtr.baseAddress,
+                    key.count,
+                    nil,
+                    0,
+                    0,
+                    CCModeOptions(kCCModeOptionCTR_BE),
+                    &cryptor
+                )
+            }
+        }
+        guard createStatus == kCCSuccess, let cryptor else { return nil }
+        defer { CCCryptorRelease(cryptor) }
+
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var outMoved: Int = 0
+        let updateStatus = out.withUnsafeMutableBytes { outPtr in
+            data.withUnsafeBytes { inPtr in
+                CCCryptorUpdate(
+                    cryptor,
+                    inPtr.baseAddress,
+                    data.count,
+                    outPtr.baseAddress,
+                    outPtr.count,
+                    &outMoved
+                )
+            }
+        }
+        guard updateStatus == kCCSuccess else { return nil }
+        out.count = outMoved
+        return out
+    }
+
+    static func decryptDatasPayload(base64Datas: String) -> (slug: String, md5ID: Int64, userID: String, media: [String: Any])? {
+        var norm = base64Datas
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = norm.count % 4
+        if rem > 0 { norm += String(repeating: "=", count: 4 - rem) }
+        guard let rawOuter = Data(base64Encoded: norm),
+              !rawOuter.isEmpty,
+              let latin1Outer = String(data: rawOuter, encoding: .isoLatin1),
+              let utf8Outer = latin1Outer.data(using: .utf8),
+              let outerDict = (try? JSONSerialization.jsonObject(with: utf8Outer, options: [])) as? [String: Any] else {
+            return nil
+        }
+
+        let slug = (outerDict["slug"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let md5ID: Int64 = {
+            if let n = outerDict["md5_id"] as? NSNumber { return n.int64Value }
+            if let s = outerDict["md5_id"] as? String, let v = Int64(s) { return v }
+            return 0
+        }()
+        let userID: String = {
+            if let s = outerDict["user_id"] as? String { return s }
+            if let n = outerDict["user_id"] as? NSNumber { return String(n.int64Value) }
+            return ""
+        }()
+        guard !slug.isEmpty, md5ID > 0, !userID.isEmpty,
+              let mediaCipherStr = outerDict["media"] as? String,
+              !mediaCipherStr.isEmpty else {
+            return nil
+        }
+
+        let keyStr = "\(userID):\(slug):\(md5ID)"
+        let keyHex = md5Hex(of: Data(keyStr.utf8))
+        let key = Data(keyHex.utf8)
+        let iv = Data(key.prefix(16))
+
+        var cipherBytes: [UInt8] = []
+        cipherBytes.reserveCapacity(mediaCipherStr.unicodeScalars.count)
+        for scalar in mediaCipherStr.unicodeScalars {
+            cipherBytes.append(UInt8(scalar.value & 0xFF))
+        }
+        guard let plainData = aes256CTR(key: key, iv: iv, data: Data(cipherBytes)),
+              let mediaDict = (try? JSONSerialization.jsonObject(with: plainData, options: [])) as? [String: Any] else {
+            return nil
+        }
+        return (slug, md5ID, userID, mediaDict)
+    }
+
+    static func soraChunkURL(
+        domain: String,
+        md5ID: Int64,
+        resID: Int,
+        size: Int64,
+        chunkSize: Int64 = 2_097_152,
+        partIndex: Int
+    ) -> URL? {
+        let cleanDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDomain.isEmpty, md5ID > 0, size > 0, chunkSize > 0, partIndex >= 0 else { return nil }
+        let plainPath = "/mp4/\(md5ID)/\(resID)/\(size)/\(chunkSize)/\(partIndex)"
+        let keyHex = md5Hex(of: digitBytes(of: size))
+        let key = Data(keyHex.utf8)
+        let iv = Data(key.prefix(16))
+        guard let encrypted = aes256CTR(key: key, iv: iv, data: Data(plainPath.utf8)) else { return nil }
+        let b1 = encrypted.base64EncodedString().replacingOccurrences(of: "=", with: "")
+        let b2 = Data(b1.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        return URL(string: "https://\(cleanDomain)/sora/\(size)/\(b2)")
+    }
+
+    static func looksLikeMP4Header(_ data: Data) -> Bool {
+        guard data.count >= 12 else { return false }
+        let head = data.prefix(min(data.count, 1024))
+        for marker in [Data("ftyp".utf8), Data("moov".utf8), Data("mdat".utf8)] {
+            if head.range(of: marker) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractDatasBase64(from html: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: #"datas\s*=\s*["']([A-Za-z0-9+/=_-]+)["']"#, options: []) else {
+            return nil
+        }
+        let ns = html as NSString
+        guard let m = re.firstMatch(in: html, options: [], range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else {
+            return nil
+        }
+        return ns.substring(with: m.range(at: 1))
+    }
+
+    private static func parseInt64(_ raw: Any?) -> Int64 {
+        if let n = raw as? NSNumber { return n.int64Value }
+        if let s = raw as? String, let v = Int64(s.trimmingCharacters(in: .whitespaces)) { return v }
+        return 0
+    }
+
+    private static func parseInt(_ raw: Any?) -> Int {
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String, let v = Int(s.trimmingCharacters(in: .whitespaces)) { return v }
+        return 0
+    }
+
+    /// Resolves any AbyssPlayer / Hydrax / `short.icu` embed URL into a native `meine-abyss://stream/<token>.mp4` URL
+    /// backed by in-process decryption & pre-warmed initial MP4 bytes (PiP-safe, hardware AVPlayer, instant start).
+    func resolveStream(
+        for rawURL: String,
+        preferredHeaders: [String: String] = [:]
+    ) async -> (streamURL: String, headers: [String: String], mimeType: String)? {
+        guard let slug = Self.extractSlug(from: rawURL),
+              let pageURL = URL(string: "https://player.abyssplayer.com/\(slug)") else {
+            return nil
+        }
+
+        let ua = preferredHeaders.first(where: { $0.key.lowercased() == "user-agent" })?.value ?? Self.desktopUA
+        var pageReq = URLRequest(url: pageURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        pageReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+        pageReq.setValue(Self.abyssReferer, forHTTPHeaderField: "Referer")
+        pageReq.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
+
+        guard let (pageData, pageResp) = try? await mediaSession.data(for: pageReq),
+              (200..<300).contains((pageResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let pageHTML = String(data: pageData, encoding: .utf8) ?? String(data: pageData, encoding: .isoLatin1),
+              let b64Datas = Self.extractDatasBase64(from: pageHTML),
+              let decoded = Self.decryptDatasPayload(base64Datas: b64Datas),
+              let mp4 = decoded.media["mp4"] as? [String: Any],
+              let rawSources = mp4["sources"] as? [[String: Any]],
+              !rawSources.isEmpty else {
+            return nil
+        }
+
+        let allDomains = (mp4["domains"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let h264Sources = rawSources.filter { src in
+            let codec = (src["codec"] as? String ?? "").lowercased()
+            return codec.isEmpty || codec.contains("h264") || codec.contains("avc")
+        }
+        let chosenPool = h264Sources.isEmpty ? rawSources : h264Sources
+        let sortedSources = chosenPool.sorted { a, b in
+            let ra = Self.parseInt(a["res_id"])
+            let rb = Self.parseInt(b["res_id"])
+            if ra != rb { return ra > rb }
+            return Self.parseInt64(a["size"]) > Self.parseInt64(b["size"])
+        }
+
+        let streamHeaders: [String: String] = [
+            "User-Agent": ua,
+            "Referer": Self.abyssReferer,
+            "Origin": Self.abyssOrigin
+        ]
+
+        for src in sortedSources.prefix(6) {
+            let resID = Self.parseInt(src["res_id"])
+            let size = Self.parseInt64(src["size"])
+            guard size > 1024 else { continue }
+
+            let directBase = (src["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let directPath = (src["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Mode A: Direct-Path MP4 (first 64 KiB AES-256-CTR encrypted with filename MD5; rest raw MP4!)
+            if !directBase.isEmpty, !directPath.isEmpty {
+                let cleanBase = directBase.hasSuffix("/") ? String(directBase.dropLast()) : directBase
+                let cleanPath = directPath.hasPrefix("/") ? String(directPath.dropFirst()) : directPath
+                guard let fullURL = URL(string: "\(cleanBase)/\(cleanPath)") else { continue }
+                let filename = cleanPath.split(separator: "/").last.map(String.init) ?? ""
+                let probeEnd = min(Self.directEncryptedHeaderBytes - 1, size - 1)
+                var req = URLRequest(url: fullURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                req.setValue("bytes=0-\(probeEnd)", forHTTPHeaderField: "Range")
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                req.setValue(Self.abyssReferer, forHTTPHeaderField: "Referer")
+                req.setValue(Self.abyssOrigin, forHTTPHeaderField: "Origin")
+
+                guard let (probeData, probeResp) = try? await mediaSession.data(for: req),
+                      let http = probeResp as? HTTPURLResponse,
+                      (http.statusCode == 200 || http.statusCode == 206),
+                      probeData.count >= 16 else {
+                    continue
+                }
+
+                let prefixSlice = probeData.count > Int(Self.directEncryptedHeaderBytes)
+                    ? probeData.prefix(Int(Self.directEncryptedHeaderBytes))
+                    : probeData
+
+                var finalPrefix = Data(prefixSlice)
+                var encryptedPrefix = false
+                if !Self.looksLikeMP4Header(finalPrefix), !filename.isEmpty {
+                    let keyHex = Self.md5Hex(of: Data(filename.utf8))
+                    let key = Data(keyHex.utf8)
+                    let iv = Data(key.prefix(16))
+                    if let dec = Self.aes256CTR(key: key, iv: iv, data: finalPrefix),
+                       Self.looksLikeMP4Header(dec) {
+                        finalPrefix = dec
+                        encryptedPrefix = true
+                    }
+                }
+                guard Self.looksLikeMP4Header(finalPrefix) else { continue }
+
+                let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                let cand = DirectCandidate(resID: resID, size: size, url: fullURL, filename: filename)
+                let session = Session(
+                    token: token,
+                    slug: decoded.slug,
+                    mode: .direct(cand, encryptedPrefix: encryptedPrefix),
+                    totalSize: size,
+                    referer: Self.abyssReferer,
+                    origin: Self.abyssOrigin,
+                    userAgent: ua,
+                    initialPrefix64K: finalPrefix
+                )
+                registerSession(session)
+                return ("\(Self.customScheme)://stream/\(token).mp4", streamHeaders, "video/mp4")
+            }
+
+            // Mode B: Sora Chunked MP4 (2 MiB unencrypted MP4 chunks behind digit-MD5 encrypted path!)
+            guard !allDomains.isEmpty else { continue }
+            let sub = (src["sub"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var candidateDomains: [String] = []
+            if !sub.isEmpty, let matched = allDomains.first(where: { $0.contains(sub) }) {
+                candidateDomains.append(matched)
+            }
+            if candidateDomains.isEmpty {
+                let idx = Int(abs(size) % Int64(allDomains.count))
+                candidateDomains.append(allDomains[idx])
+            }
+            for dom in allDomains where !candidateDomains.contains(dom) {
+                if sub.isEmpty { candidateDomains.append(dom) }
+            }
+
+            guard let primaryDomain = candidateDomains.first,
+                  let chunk0URL = Self.soraChunkURL(
+                    domain: primaryDomain,
+                    md5ID: decoded.md5ID,
+                    resID: resID,
+                    size: size,
+                    chunkSize: Self.soraDefaultChunkSize,
+                    partIndex: 0
+                  ) else {
+                continue
+            }
+
+            var req = URLRequest(url: chunk0URL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.abyssReferer, forHTTPHeaderField: "Referer")
+            req.setValue(Self.abyssOrigin, forHTTPHeaderField: "Origin")
+
+            guard let (chunk0Data, chunk0Resp) = try? await mediaSession.data(for: req),
+                  let http = chunk0Resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  chunk0Data.count >= 64,
+                  Self.looksLikeMP4Header(chunk0Data) else {
+                continue
+            }
+
+            let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            let cand = SoraCandidate(
+                resID: resID,
+                size: size,
+                md5ID: decoded.md5ID,
+                domains: candidateDomains,
+                chunkSize: Self.soraDefaultChunkSize
+            )
+            let session = Session(
+                token: token,
+                slug: decoded.slug,
+                mode: .sora(cand),
+                totalSize: size,
+                referer: Self.abyssReferer,
+                origin: Self.abyssOrigin,
+                userAgent: ua,
+                initialChunk0: chunk0Data
+            )
+            registerSession(session)
+            return ("\(Self.customScheme)://stream/\(token).mp4", streamHeaders, "video/mp4")
+        }
+
+        return nil
+    }
+
+    private func registerSession(_ session: Session) {
+        stateLock.withLock {
+            sessions[session.token] = session
+            sessionOrder.removeAll { $0 == session.token }
+            sessionOrder.append(session.token)
+            while sessionOrder.count > maxSessions {
+                let evictedToken = sessionOrder.removeFirst()
+                if let old = sessions.removeValue(forKey: evictedToken) {
+                    old.cancelInFlight()
+                }
+            }
+        }
+    }
+
+    private func token(from url: URL?) -> String? {
+        guard let url, Self.isAbyssScheme(url) else { return nil }
+        let last = url.lastPathComponent
+        if last.lowercased().hasSuffix(".mp4") {
+            return String(last.dropLast(4))
+        }
+        return last.isEmpty ? nil : last
+    }
+
+    private func session(forToken token: String) -> Session? {
+        stateLock.withLock { sessions[token] }
+    }
+
+    func cancelActiveTransfers(preservingURL: URL? = nil) {
+        let keepToken = token(from: preservingURL)
+        let toCancel: [Task<Void, Never>] = stateLock.withLock {
+            var list: [Task<Void, Never>] = []
+            for (k, entry) in activeTasks where entry.token != keepToken {
+                list.append(entry.task)
+                activeTasks.removeValue(forKey: k)
+            }
+            for (tok, sess) in sessions where tok != keepToken {
+                sess.cancelInFlight()
+            }
+            return list
+        }
+        for t in toCancel { t.cancel() }
+    }
+
+    private func fetchSoraChunk(session: Session, cand: SoraCandidate, partIndex: Int) async -> Data? {
+        if let hit = session.cachedChunk(partIndex) {
+            return hit
+        }
+        let mediaSess = self.mediaSession
+        let task = session.getOrStartChunkTask(partIndex) {
+            Task.detached(priority: .userInitiated) {
+                defer { session.clearInFlightChunk(partIndex) }
+                for attempt in 0..<2 {
+                    for domain in cand.domains {
+                        guard let chunkURL = Self.soraChunkURL(
+                            domain: domain,
+                            md5ID: cand.md5ID,
+                            resID: cand.resID,
+                            size: cand.size,
+                            chunkSize: cand.chunkSize,
+                            partIndex: partIndex
+                        ) else { continue }
+                        var req = URLRequest(url: chunkURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+                        req.setValue(session.userAgent, forHTTPHeaderField: "User-Agent")
+                        req.setValue(session.referer, forHTTPHeaderField: "Referer")
+                        req.setValue(session.origin, forHTTPHeaderField: "Origin")
+                        if let (data, resp) = try? await mediaSess.data(for: req),
+                           let http = resp as? HTTPURLResponse,
+                           (200..<300).contains(http.statusCode),
+                           !data.isEmpty {
+                            session.storeChunk(partIndex, data: data)
+                            return data
+                        }
+                    }
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                }
+                return nil
+            }
+        }
+        return await task.value
+    }
+
+    private func fetchDirectWindow(
+        session: Session,
+        cand: DirectCandidate,
+        windowIndex: Int64,
+        windowSize: Int64
+    ) async -> Data? {
+        if let hit = session.cachedRangeWindow(windowIndex) {
+            return hit
+        }
+        let winStart = windowIndex * windowSize
+        guard winStart < cand.size else { return nil }
+        let winEnd = min(winStart + windowSize - 1, cand.size - 1)
+        for attempt in 0..<2 {
+            var req = URLRequest(url: cand.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+            req.setValue("bytes=\(winStart)-\(winEnd)", forHTTPHeaderField: "Range")
+            req.setValue(session.userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(session.referer, forHTTPHeaderField: "Referer")
+            req.setValue(session.origin, forHTTPHeaderField: "Origin")
+            if let (data, resp) = try? await mediaSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (http.statusCode == 206 || http.statusCode == 200),
+               !data.isEmpty {
+                let effective: Data
+                if http.statusCode == 200 && winStart > 0 {
+                    let s = Int(winStart)
+                    let e = min(data.count, Int(winEnd + 1))
+                    guard s < e else { return nil }
+                    effective = data.subdata(in: s..<e)
+                } else {
+                    effective = data
+                }
+                session.storeRangeWindow(windowIndex, data: effective)
+                return effective
+            }
+            if attempt == 0 {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        return nil
+    }
+
+    private func respondOnLoaderQueue(_ loadingRequest: AVAssetResourceLoadingRequest, data: Data) async -> Bool {
+        await withCheckedContinuation { cont in
+            self.loaderQueue.async {
+                if loadingRequest.isCancelled {
+                    cont.resume(returning: false)
+                    return
+                }
+                loadingRequest.dataRequest?.respond(with: data)
+                cont.resume(returning: true)
+            }
+        }
+    }
+
+    private func finishOnLoaderQueue(_ loadingRequest: AVAssetResourceLoadingRequest, error: Error? = nil) {
+        self.loaderQueue.async {
+            if loadingRequest.isCancelled { return }
+            if let error {
+                loadingRequest.finishLoading(withError: error)
+            } else {
+                loadingRequest.finishLoading()
+            }
+        }
+    }
+
+    // MARK: AVAssetResourceLoaderDelegate
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        guard let url = loadingRequest.request.url,
+              Self.isAbyssScheme(url) else {
+            return false
+        }
+        guard let tok = token(from: url),
+              let session = session(forToken: tok) else {
+            loadingRequest.finishLoading(withError: URLError(.resourceUnavailable))
+            return true
+        }
+
+        if let infoReq = loadingRequest.contentInformationRequest {
+            infoReq.contentType = UTType.mpeg4Movie.identifier
+            infoReq.contentLength = session.totalSize
+            infoReq.isByteRangeAccessSupported = true
+        }
+
+        guard let dataReq = loadingRequest.dataRequest else {
+            loadingRequest.finishLoading()
+            return true
+        }
+
+        let startOffset = dataReq.currentOffset > 0 ? dataReq.currentOffset : dataReq.requestedOffset
+        let rawRequestedLen: Int64 = dataReq.requestsAllDataToEndOfResource
+            ? max(0, session.totalSize - startOffset)
+            : Int64(dataReq.requestedLength)
+        let totalToServe = max(0, min(rawRequestedLen, session.totalSize - startOffset))
+
+        if totalToServe <= 0 {
+            loadingRequest.finishLoading()
+            return true
+        }
+
+        let reqKey = ObjectIdentifier(loadingRequest)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.withLock { _ = self.activeTasks.removeValue(forKey: reqKey) }
+            }
+
+            var cursor = startOffset
+            var remaining = totalToServe
+
+            switch session.mode {
+            case .sora(let cand):
+                while remaining > 0 {
+                    if Task.isCancelled || loadingRequest.isCancelled { return }
+                    let part = Int(cursor / cand.chunkSize)
+                    let offsetInChunk = Int(cursor % cand.chunkSize)
+
+                    guard let chunkData = await self.fetchSoraChunk(session: session, cand: cand, partIndex: part),
+                          offsetInChunk < chunkData.count else {
+                        self.finishOnLoaderQueue(loadingRequest, error: URLError(.cannotLoadFromNetwork))
+                        return
+                    }
+
+                    // Background prefetch of next 2 MiB chunk so sequential playback never stalls!
+                    let nextPart = part + 1
+                    if Int64(nextPart) * cand.chunkSize < session.totalSize,
+                       session.cachedChunk(nextPart) == nil {
+                        Task.detached(priority: .utility) { [weak self] in
+                            _ = await self?.fetchSoraChunk(session: session, cand: cand, partIndex: nextPart)
+                        }
+                    }
+
+                    let take = min(Int(remaining), chunkData.count - offsetInChunk)
+                    let slice = chunkData.subdata(in: offsetInChunk..<(offsetInChunk + take))
+                    let ok = await self.respondOnLoaderQueue(loadingRequest, data: slice)
+                    if !ok { return }
+                    cursor += Int64(take)
+                    remaining -= Int64(take)
+                }
+                self.finishOnLoaderQueue(loadingRequest)
+
+            case .direct(let cand, let encryptedPrefix):
+                let windowSize: Int64 = 1_048_576
+                while remaining > 0 {
+                    if Task.isCancelled || loadingRequest.isCancelled { return }
+                    if cursor < Self.directEncryptedHeaderBytes {
+                        guard let prefix = session.getPrefix64K(), Int(cursor) < prefix.count else {
+                            self.finishOnLoaderQueue(loadingRequest, error: URLError(.cannotLoadFromNetwork))
+                            return
+                        }
+                        let startInt = Int(cursor)
+                        let take = min(Int(remaining), prefix.count - startInt)
+                        let slice = prefix.subdata(in: startInt..<(startInt + take))
+                        let ok = await self.respondOnLoaderQueue(loadingRequest, data: slice)
+                        if !ok { return }
+                        cursor += Int64(take)
+                        remaining -= Int64(take)
+                        _ = encryptedPrefix
+                        continue
+                    }
+
+                    let winIdx = cursor / windowSize
+                    let offsetInWin = Int(cursor % windowSize)
+                    guard let winData = await self.fetchDirectWindow(
+                        session: session,
+                        cand: cand,
+                        windowIndex: winIdx,
+                        windowSize: windowSize
+                    ), offsetInWin < winData.count else {
+                        self.finishOnLoaderQueue(loadingRequest, error: URLError(.cannotLoadFromNetwork))
+                        return
+                    }
+
+                    let take = min(Int(remaining), winData.count - offsetInWin)
+                    let slice = winData.subdata(in: offsetInWin..<(offsetInWin + take))
+                    let ok = await self.respondOnLoaderQueue(loadingRequest, data: slice)
+                    if !ok { return }
+                    cursor += Int64(take)
+                    remaining -= Int64(take)
+                }
+                self.finishOnLoaderQueue(loadingRequest)
+            }
+        }
+
+        stateLock.withLock {
+            activeTasks[reqKey] = (token: tok, task: task)
+        }
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        let reqKey = ObjectIdentifier(loadingRequest)
+        let cancelled = stateLock.withLock { activeTasks.removeValue(forKey: reqKey)?.task }
+        cancelled?.cancel()
+    }
+}
+
 // MARK: - Meine Plugin Upstream Engine (Novel, Movie, Anime & Short Execution + Mirrors + Subtitles + Legacy Vax Compat)
 
 enum VaxUpstreamEngine {
@@ -3252,6 +4169,16 @@ enum VaxUpstreamEngine {
             if entries.count > 64 { entries.removeAll(keepingCapacity: true) }
             lock.unlock()
         }
+
+        func clearAll() {
+            lock.lock()
+            entries.removeAll()
+            lock.unlock()
+        }
+    }
+
+    static func clearDeadHosts() {
+        DeadHostCache.shared.clearAll()
     }
 
     static func isDetailScheme(_ raw: String?) -> Bool {
@@ -3417,13 +4344,15 @@ enum VaxUpstreamEngine {
         case failed(statusCode: Int?, reason: String)
     }
 
-    /// True non-blocking async HTTP fetch supporting pipe headers, `vax.local` unwrapping, host-scoped manifest defaults, and CF WebView fallback.
+    /// True non-blocking async HTTP fetch supporting pipe headers, `vax.local` unwrapping, host-scoped manifest defaults, POST bodies, and CF WebView fallback.
     private static func fetchHTTPTextDetailed(
         _ urlStr: String,
         referer: String? = nil,
         baseOrigin: String? = nil,
         manifestHeaders: [String: String] = [:],
-        headers extra: [String: String] = [:]
+        headers extra: [String: String] = [:],
+        method: String = "GET",
+        body: String? = nil
     ) async -> VaxHTTPFetchResult {
         let pipeParsed = VaxHTTPReqSpec.parsePipeSpec(urlStr)
         let resolvedURL = VaxHTTPReqSpec.resolveRelativeURL(pipeParsed.url, baseOrigin: baseOrigin ?? referer)
@@ -3455,15 +4384,28 @@ enum VaxUpstreamEngine {
             setHeaderCI(k, v)
         }
 
+        let upperMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let effectiveMethod = upperMethod.isEmpty ? (body != nil ? "POST" : "GET") : upperMethod
+
         var lastStatus: Int? = nil
         var lastReason = "Không kết nối được máy chủ"
         for candidate in candidateURLs {
             guard let url = URL(string: candidate) else { continue }
             var req = URLRequest(url: url)
-            req.httpMethod = "GET"
-            req.timeoutInterval = 8.5
+            req.httpMethod = effectiveMethod
+            req.timeoutInterval = 10.0
             for (k, v) in mergedHeaders where k.lowercased() != "custom-js" && k.lowercased() != "sniffer" {
                 req.setValue(v, forHTTPHeaderField: k)
+            }
+            if let body {
+                req.httpBody = body.data(using: .utf8)
+                if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                    let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let defaultCT = (trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("["))
+                        ? "application/json; charset=utf-8"
+                        : "application/x-www-form-urlencoded; charset=UTF-8"
+                    req.setValue(defaultCT, forHTTPHeaderField: "Content-Type")
+                }
             }
             if req.value(forHTTPHeaderField: "User-Agent") == nil {
                 let host = (url.host ?? "").lowercased()
@@ -3487,7 +4429,7 @@ enum VaxUpstreamEngine {
                     if (200..<300).contains(http.statusCode), !text.isEmpty, !looksCF {
                         return .ok(text)
                     }
-                    if looksCF, candidate == candidateURLs.first {
+                    if looksCF, effectiveMethod == "GET", candidate == candidateURLs.first {
                         let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                             url: url,
                             referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
@@ -3513,14 +4455,18 @@ enum VaxUpstreamEngine {
         referer: String? = nil,
         baseOrigin: String? = nil,
         manifestHeaders: [String: String] = [:],
-        headers extra: [String: String] = [:]
+        headers extra: [String: String] = [:],
+        method: String = "GET",
+        body: String? = nil
     ) async -> String? {
         if case .ok(let text) = await fetchHTTPTextDetailed(
             urlStr,
             referer: referer,
             baseOrigin: baseOrigin,
             manifestHeaders: manifestHeaders,
-            headers: extra
+            headers: extra,
+            method: method,
+            body: body
         ) {
             return text
         }
@@ -4462,15 +5408,20 @@ enum VaxUpstreamEngine {
 
     /// Bounded 512-byte streaming probe using `URLSession.bytes` (never buffers multi-hundred-MB MP4s, retries without Range on HTTP 416,
     /// inspects `#EXTM3U`/MP4/MPEG-TS magic bytes before rejecting `text/html`, and NEVER poisons `DeadHostCache` on HTTP 5xx!).
-    private static func quickValidateMediaStream(urlStr: String, headers: [String: String]) async -> (ok: Bool, detectedMime: String?) {
+    private static func quickValidateMediaStream(
+        urlStr: String,
+        headers: [String: String],
+        allowPoisonDeadHost: Bool = true
+    ) async -> (ok: Bool, detectedMime: String?) {
         guard !LiveMangaSourceEngine.isBlockedSentinelStreamURL(urlStr),
               let url = URL(string: urlStr) else { return (false, nil) }
+        if AbyssHydraxStreamEngine.isAbyssScheme(url) { return (true, "video/mp4") }
         if MeineHLSResourceLoader.isCustomHLSScheme(url) || CloudMediaTypeSniffer.isLocalNetworkHost(url) { return (true, nil) }
 
         func probe(sendRange: Bool) async -> (status: Int, contentType: String, prefix: Data)? {
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
-            req.timeoutInterval = 4.5
+            req.timeoutInterval = 8.0
             if sendRange {
                 req.setValue("bytes=0-511", forHTTPHeaderField: "Range")
             }
@@ -4492,7 +5443,7 @@ enum VaxUpstreamEngine {
                 let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 return (http.statusCode, ct, buf)
             } catch let err as URLError {
-                if let host = url.host {
+                if allowPoisonDeadHost, let host = url.host {
                     switch err.code {
                     case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost,
                          .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot:
@@ -4693,9 +5644,11 @@ enum VaxUpstreamEngine {
             let isDirectMediaRef = ["m3u8", "mp4", "mkv", "mov", "ts"].contains(effExt)
                 && !effLower.contains("stream=")
                 && !effLower.contains("url=")
+            let isDirectAbyssRef = AbyssHydraxStreamEngine.extractSlug(from: effectiveEpURL) != nil
             let rawInputForDetail: String
             if (effLower.hasPrefix("http://") || effLower.hasPrefix("https://"))
                 && !isDirectMediaRef
+                && !isDirectAbyssRef
                 && !isSyntheticPluginURL(effectiveEpURL)
                 && !effLower.contains("api/v1/movie")
                 && !effLower.contains("phimapi.com") {
@@ -4716,6 +5669,17 @@ enum VaxUpstreamEngine {
                 args: [rawInputForDetail, effectiveEpPipeRaw, effectiveDS]
             ), let decoded = decodeJSONObjectOrArray(detailOut), decoded.object != nil {
                 detailObj = decoded
+            } else if isDirectAbyssRef,
+                      let abyssDirect = await AbyssHydraxStreamEngine.shared.resolveStream(
+                        for: effectiveEpURL,
+                        preferredHeaders: mergeHeadersCI(manifestMeta.headers, epPipe.headers)
+                      ) {
+                return .resolved(VaxResolvedVideoStream(
+                    streamURL: abyssDirect.streamURL,
+                    headers: abyssDirect.headers,
+                    subtitles: [],
+                    mimeType: abyssDirect.mimeType
+                ))
             } else if isDirectMediaRef && !LiveMangaSourceEngine.isBlockedSentinelStreamURL(effectiveEpURL) {
                 // Plugin doesn't define `parseDetailResponse` for direct media URLs -> fall back cleanly
                 var hdrs = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
@@ -4832,13 +5796,67 @@ enum VaxUpstreamEngine {
             return .failed
         }
 
-        // Intermediate HTML player page -> invoke `parseEmbedResponse(html, streamURL, datasend)`!
-        let streamExt = URL(string: streamURL)?.pathExtension.lowercased() ?? ""
-        let looksMediaExt = ["m3u8", "mp4", "mkv", "mov", "ts"].contains(streamExt)
-        if !looksMediaExt && !wantsSniff && customJS == nil {
-            let embedHTML = await fetchHTTPText(streamURL, baseOrigin: manifestMeta.origin, headers: cleanHeaders) ?? ""
-            if let embedOut = await VaxJSRuntime.shared.invoke(script: script, fn: "parseEmbedResponse", args: [embedHTML, streamURL, effectiveDS]),
-               let embedJSON = decodeJSONObjectOrArray(embedOut) {
+        // Helper: decode AbyssPlayer / Hydrax / short.icu embeds natively into in-process hardware MP4!
+        func resolveAbyssIfMatched(_ candidateURL: String, hdrs: [String: String]) async -> VaxResolvedVideoStream? {
+            guard AbyssHydraxStreamEngine.extractSlug(from: candidateURL) != nil,
+                  let resolved = await AbyssHydraxStreamEngine.shared.resolveStream(
+                    for: candidateURL,
+                    preferredHeaders: hdrs
+                  ) else {
+                return nil
+            }
+            return VaxResolvedVideoStream(
+                streamURL: resolved.streamURL,
+                headers: resolved.headers,
+                subtitles: subtitles,
+                mimeType: resolved.mimeType
+            )
+        }
+
+        // Intercept AbyssPlayer / Hydrax directly BEFORE `parseEmbedResponse` or WebView sniffer!
+        if let abyssRes = await resolveAbyssIfMatched(streamURL, hdrs: cleanHeaders) {
+            return .resolved(abyssRes)
+        }
+
+        // Multi-hop intermediate HTML/AJAX player page resolution (up to 4 hops, supporting `datasend`, `postBody`, and `method`).
+        let hasParseEmbedFn = script.contains("parseEmbedResponse")
+        var currentDatasend = Self.extractDatasendString(from: detailObj) ?? effectiveDS
+        var currentPostBody = Self.extractPostBodyString(from: detailObj)
+        var currentMethod = detailObj["method"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var explicitIsEmbedField: Bool? = detailObj["isEmbed"]?.bool
+
+        if hasParseEmbedFn {
+            for _ in 0..<4 {
+                let streamExt = URL(string: streamURL)?.pathExtension.lowercased() ?? ""
+                let looksMediaExt = ["m3u8", "mp4", "mkv", "mov", "ts"].contains(streamExt)
+                let hasPost = (currentPostBody?.isEmpty == false) || currentMethod == "POST"
+                let shouldHop: Bool = {
+                    if hasPost { return true }
+                    if wantsSniff || customJS != nil { return false }
+                    if looksMediaExt { return false }
+                    if let explicit = explicitIsEmbedField { return explicit }
+                    return true
+                }()
+                guard shouldHop else { break }
+
+                let hopMethod = hasPost ? (currentMethod?.isEmpty == false ? currentMethod! : "POST") : "GET"
+                let embedHTML = await fetchHTTPText(
+                    streamURL,
+                    referer: manifestMeta.origin,
+                    baseOrigin: manifestMeta.origin,
+                    manifestHeaders: manifestMeta.headers,
+                    headers: cleanHeaders,
+                    method: hopMethod,
+                    body: currentPostBody
+                ) ?? ""
+                guard let embedOut = await VaxJSRuntime.shared.invoke(
+                    script: script,
+                    fn: "parseEmbedResponse",
+                    args: [embedHTML, streamURL, currentDatasend]
+                ), let embedJSON = decodeJSONObjectOrArray(embedOut) else {
+                    break
+                }
+
                 if let eh = embedJSON["headers"]?.object {
                     var overrideHdrs: [String: String] = [:]
                     for (k, v) in eh {
@@ -4864,18 +5882,41 @@ enum VaxUpstreamEngine {
                         return .resolved(VaxResolvedVideoStream(streamURL: inlineURL.absoluteString, headers: cleanHeaders, subtitles: subtitles, mimeType: "application/vnd.apple.mpegurl"))
                     }
                 }
-                if let nextRaw = (embedJSON["url"]?.string ?? embedJSON["streamUrl"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !nextRaw.isEmpty {
-                    if let dashRes = handleDualTrackDash(nextRaw) {
-                        return .resolved(dashRes)
-                    }
-                    let nextPipe = VaxHTTPReqSpec.parsePipeSpec(nextRaw)
-                    streamURL = nextPipe.url
-                    cleanHeaders = mergeHeadersCI(cleanHeaders, nextPipe.headers)
-                    isEmbed = embedJSON["isEmbed"]?.bool ?? false
-                    if let unwrapped = extractURLFromBase64DataHTML(streamURL) {
-                        streamURL = unwrapped
-                    }
+
+                let nextDatasend = Self.extractDatasendString(from: embedJSON)
+                let nextPostBody = Self.extractPostBodyString(from: embedJSON)
+                let nextMethod = embedJSON["method"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if let nextDatasend { currentDatasend = nextDatasend }
+                currentPostBody = nextPostBody
+                currentMethod = nextMethod
+
+                guard let nextRaw = (embedJSON["url"]?.string ?? embedJSON["streamUrl"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !nextRaw.isEmpty else {
+                    break
+                }
+                if let dashRes = handleDualTrackDash(nextRaw) {
+                    return .resolved(dashRes)
+                }
+                let nextPipe = VaxHTTPReqSpec.parsePipeSpec(nextRaw)
+                let prevURL = streamURL
+                streamURL = nextPipe.url
+                cleanHeaders = mergeHeadersCI(cleanHeaders, nextPipe.headers)
+                explicitIsEmbedField = embedJSON["isEmbed"]?.bool
+                isEmbed = explicitIsEmbedField ?? false
+                if let unwrapped = extractURLFromBase64DataHTML(streamURL) {
+                    streamURL = unwrapped
+                }
+
+                if let abyssRes = await resolveAbyssIfMatched(streamURL, hdrs: cleanHeaders) {
+                    return .resolved(abyssRes)
+                }
+
+                let nextHasPost = (currentPostBody?.isEmpty == false) || currentMethod == "POST"
+                if !isEmbed && !nextHasPost && nextDatasend == nil {
+                    break
+                }
+                if streamURL == prevURL && !nextHasPost && nextDatasend == nil {
+                    break
                 }
             }
         }
@@ -4886,6 +5927,10 @@ enum VaxUpstreamEngine {
             return .failed
         }
 
+        if let abyssRes = await resolveAbyssIfMatched(streamURL, hdrs: cleanHeaders) {
+            return .resolved(abyssRes)
+        }
+
         if let u = URL(string: streamURL), let host = u.host, !cleanHeaders.isEmpty {
             CloudHTTPAuthRegistry.shared.register(host: host, headers: cleanHeaders, allowHTTP: u.scheme?.lowercased() == "http")
             CloudHTTPAuthRegistry.shared.register(urlPrefix: streamURL, headers: cleanHeaders)
@@ -4893,7 +5938,7 @@ enum VaxUpstreamEngine {
 
         let finalLow = streamURL.lowercased()
         let explicitMediaMimeLow = (explicitMime ?? "").lowercased()
-        let hasMediaHint = (URL(string: streamURL).map { HLSAdCleaner.isHLSURL($0) } ?? false)
+        let hasMediaHint = (URL(string: streamURL).map { HLSAdCleaner.isHLSURL($0) || AbyssHydraxStreamEngine.isAbyssScheme($0) } ?? false)
             || finalLow.contains(".mp4") || finalLow.contains(".mkv")
             || explicitMediaMimeLow.contains("mpegurl") || explicitMediaMimeLow.contains("video/")
         // Never force a direct `isEmbed: false` playable media URL into WKWebView just because a plugin attached default `Custom-Js`!
@@ -4905,6 +5950,9 @@ enum VaxUpstreamEngine {
                let sniffed = await LiveMangaSourceEngine.resolveAnimeEpisodeStream(detailSchemeURL: streamURL, initialHeaders: cleanHeaders),
                !LiveMangaSourceEngine.isBlockedSentinelStreamURL(sniffed.streamURL) {
                 let mergedHdrs = mergeHeadersCI(cleanHeaders, sniffed.headers)
+                if let abyssRes = await resolveAbyssIfMatched(sniffed.streamURL, hdrs: mergedHdrs) {
+                    return .resolved(abyssRes)
+                }
                 if let u = URL(string: sniffed.streamURL), let h = u.host {
                     CloudHTTPAuthRegistry.shared.register(host: h, headers: mergedHdrs, allowHTTP: u.scheme?.lowercased() == "http")
                     CloudHTTPAuthRegistry.shared.register(urlPrefix: sniffed.streamURL, headers: mergedHdrs)
@@ -4922,13 +5970,21 @@ enum VaxUpstreamEngine {
                 ))
             }
             // Extensionless non-embed URL (e.g., signed ShortDrama / CDN stream): validate not HTML & capture real MIME!
-            let probe = await quickValidateMediaStream(urlStr: streamURL, headers: cleanHeaders)
+            let probe = await quickValidateMediaStream(
+                urlStr: streamURL,
+                headers: cleanHeaders,
+                allowPoisonDeadHost: validateReachability
+            )
             if !probe.ok { return .failed }
             if explicitMime == nil || explicitMime?.isEmpty == true {
                 explicitMime = probe.detectedMime
             }
         } else if validateReachability {
-            let probe = await quickValidateMediaStream(urlStr: streamURL, headers: cleanHeaders)
+            let probe = await quickValidateMediaStream(
+                urlStr: streamURL,
+                headers: cleanHeaders,
+                allowPoisonDeadHost: true
+            )
             if !probe.ok { return .failed }
             if explicitMime == nil || explicitMime?.isEmpty == true {
                 explicitMime = probe.detectedMime
@@ -4936,5 +5992,43 @@ enum VaxUpstreamEngine {
         }
 
         return .resolved(VaxResolvedVideoStream(streamURL: streamURL, headers: cleanHeaders, subtitles: subtitles, mimeType: explicitMime))
+    }
+
+    static func extractDatasendString(from obj: JSONValue) -> String? {
+        guard let raw = obj["datasend"] ?? obj["dataSend"] else { return nil }
+        switch raw {
+        case .null:
+            return nil
+        case .string(let s):
+            return s.isEmpty ? nil : s
+        case .number, .bool:
+            return raw.stringified
+        case .array, .object:
+            guard let data = try? JSONEncoder().encode(raw),
+                  let str = String(data: data, encoding: .utf8),
+                  !str.isEmpty else {
+                return nil
+            }
+            return str
+        }
+    }
+
+    static func extractPostBodyString(from obj: JSONValue) -> String? {
+        guard let raw = obj["postBody"] ?? obj["body"] else { return nil }
+        switch raw {
+        case .null:
+            return nil
+        case .string(let s):
+            return s.isEmpty ? nil : s
+        case .number, .bool:
+            return raw.stringified
+        case .array, .object:
+            guard let data = try? JSONEncoder().encode(raw),
+                  let str = String(data: data, encoding: .utf8),
+                  !str.isEmpty else {
+                return nil
+            }
+            return str
+        }
     }
 }
