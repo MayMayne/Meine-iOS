@@ -7407,4 +7407,19 @@ enum VaxUpstreamEngine {
             return str
         }
     }
+
+    /// Reuses `VaxWebViewMediaSniffer` so vBook video/anime plugins returning web/iframe embed URLs
+    /// resolve directly to playable `.m3u8`/`.mp4` streams with matching cookies & Referer headers.
+    static func sniffPlayableMedia(
+        embedURL: URL,
+        headers: [String: String],
+        timeoutSeconds: Double = 8.5
+    ) async -> (streamURL: String, headers: [String: String])? {
+        await VaxWebViewMediaSniffer.shared.sniff(
+            embedURL: embedURL,
+            headers: headers,
+            customJS: nil,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
 }

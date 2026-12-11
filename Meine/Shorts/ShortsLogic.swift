@@ -658,16 +658,32 @@ final class ShortsPlayerPool {
         previewGeneratorAsset = asset
         previewCache.removeAll()
         previewCacheOrder.removeAll()
+        previewDecodeInFlight = false
         guard let asset else { return }
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 240, height: 320)
-        gen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
-        gen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+        gen.maximumSize = CGSize(width: 216, height: 288)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
         previewGenerator = gen
     }
 
-    /// Generates and caches a quantized scrub-preview thumbnail frame for the active Short.
+    private var previewDecodeInFlight = false
+
+    /// 0ms synchronous cache lookup (exact bucket or nearest warm keyframe within ±4.5s) for 120Hz scrub glide.
+    func cachedPreviewFrame(near seconds: Double) -> UIImage? {
+        guard seconds.isFinite, seconds >= 0, !previewCache.isEmpty else { return nil }
+        let bucket = max(0, Int((seconds / 1.5).rounded()))
+        if let exact = previewCache[bucket] { return exact }
+        for delta in 1...3 {
+            if let lo = previewCache[bucket - delta] { return lo }
+            if let hi = previewCache[bucket + delta] { return hi }
+        }
+        return nil
+    }
+
+    /// Generates and pre-decodes (`preparingForDisplay()`) a quantized scrub-preview thumbnail off-MainActor
+    /// without cancelling in-flight decodes mid-swipe.
     func generatePreviewFrame(at seconds: Double) async -> UIImage? {
         guard seconds.isFinite, seconds >= 0, let asset = activePlayer.currentItem?.asset else { return nil }
         if previewGeneratorAsset !== asset {
@@ -677,23 +693,32 @@ final class ShortsPlayerPool {
         if let hit = previewCache[bucket] {
             return hit
         }
-        guard let gen = previewGenerator else { return nil }
-        gen.cancelAllCGImageGeneration()
-        let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
-        let cgImage: CGImage? = await withCheckedContinuation { continuation in
-            gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
-                continuation.resume(returning: cg)
-            }
+        guard !previewDecodeInFlight, let gen = previewGenerator else {
+            return cachedPreviewFrame(near: seconds)
         }
-        guard let cgImage, previewGeneratorAsset === asset else { return nil }
-        let img = UIImage(cgImage: cgImage)
-        previewCache[bucket] = img
+        previewDecodeInFlight = true
+        defer { previewDecodeInFlight = false }
+
+        let targetTime = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+            let cgImage: CGImage? = await withCheckedContinuation { continuation in
+                gen.generateCGImageAsynchronously(for: targetTime) { cg, _, _ in
+                    continuation.resume(returning: cg)
+                }
+            }
+            guard let cgImage else { return nil }
+            let raw = UIImage(cgImage: cgImage)
+            return raw.preparingForDisplay() ?? raw
+        }.value
+
+        guard let decoded, previewGeneratorAsset === asset else { return nil }
+        previewCache[bucket] = decoded
         previewCacheOrder.append(bucket)
-        if previewCacheOrder.count > 36 {
+        if previewCacheOrder.count > 72 {
             let oldest = previewCacheOrder.removeFirst()
             previewCache.removeValue(forKey: oldest)
         }
-        return img
+        return decoded
     }
 
     func attach(

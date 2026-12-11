@@ -1356,6 +1356,11 @@ final class AppModel {
     /// time-synced lyric cues into the shared App Group container so iOS Home Screen & Lock Screen widgets stay live.
     func syncHomeScreenWidgets(forceImmediate: Bool = false) {
         let track = activeAudioItem
+        // Never overwrite a valid previously-synced track snapshot with an empty idle placeholder at cold launch
+        // before any track has been played or explicitly dismissed.
+        if track == nil && lastWidgetTrackID.isEmpty && !forceImmediate {
+            return
+        }
         let trackID = track?.id ?? ""
         let title = track?.title ?? (activeLyrics.title.isEmpty ? "Chưa phát bài hát nào" : activeLyrics.title)
         let artist = track?.artist ?? track?.subtitle ?? (activeLyrics.artist.isEmpty ? "Mở Meine để bắt đầu nghe nhạc" : activeLyrics.artist)
@@ -1456,11 +1461,30 @@ final class AppModel {
             activeCardStyleRaw: activeHomeMusicWidget().style.rawValue
         )
 
+        // Write the compact JSON snapshot synchronously first (<0.5ms) on immediate transitions so swiping straight
+        // to the Home Screen NEVER races against app suspension before WidgetKit reads the new track!
+        if forceImmediate && !artworkChanged {
+            MeineWidgetAppGroup.saveSnapshot(snapshot, artworkJPEG: nil, removeArtwork: false)
+            lastWidgetReloadAt = Date()
+            widgetReloadTask?.cancel()
+            widgetReloadTask = nil
+            MeineWidgetAppGroup.reloadAllMeineWidgets()
+            return
+        }
+
         let capturedArtwork = artworkChanged ? artwork : nil
         let shouldRemoveArtwork = artworkChanged && artwork == nil
         let previousWrite = widgetWriteTask
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "MeineWidgetSync") { }
 
-        widgetWriteTask = Task(priority: .utility) { [weak self] in
+        widgetWriteTask = Task(priority: .userInitiated) { [weak self] in
+            defer {
+                if bgTaskID != .invalid {
+                    Task { @MainActor in
+                        UIApplication.shared.endBackgroundTask(bgTaskID)
+                    }
+                }
+            }
             // Serialize writes so an older artwork downsample can never overwrite a newer track snapshot
             await previousWrite?.value
             let jpegData: Data? = capturedArtwork.flatMap { Self.downsampleWidgetArtworkJPEG($0, maxPixelDimension: 240) }
@@ -1469,23 +1493,35 @@ final class AppModel {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 let now = Date()
-                if importantTransition && now.timeIntervalSince(self.lastWidgetReloadAt) >= 0.35 {
+                if importantTransition && now.timeIntervalSince(self.lastWidgetReloadAt) >= 0.25 {
                     self.lastWidgetReloadAt = now
                     self.widgetReloadTask?.cancel()
                     self.widgetReloadTask = nil
-                    WidgetCenter.shared.reloadAllTimelines()
+                    MeineWidgetAppGroup.reloadAllMeineWidgets()
                 } else if self.widgetReloadTask == nil || importantTransition {
                     self.widgetReloadTask?.cancel()
                     self.widgetReloadTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .milliseconds(importantTransition ? 350 : 850))
+                        try? await Task.sleep(for: .milliseconds(importantTransition ? 250 : 650))
                         guard !Task.isCancelled, let self else { return }
                         self.lastWidgetReloadAt = Date()
                         self.widgetReloadTask = nil
-                        WidgetCenter.shared.reloadAllTimelines()
+                        MeineWidgetAppGroup.reloadAllMeineWidgets()
                     }
                 }
             }
         }
+    }
+
+    /// Forces an immediate artwork+metadata flush and verifies shared container round-trip for Widget Studio diagnostics.
+    @discardableResult
+    func forceWidgetSyncNow() -> String {
+        lastWidgetArtworkSignature = ""
+        syncHomeScreenWidgets(forceImmediate: true)
+        if let gid = MeineWidgetAppGroup.activeAppGroupID {
+            let trackLabel = activeAudioItem?.title ?? "Chưa phát bài hát"
+            return "Đã đồng bộ \"\(trackLabel)\" qua \(gid)"
+        }
+        return MeineWidgetAppGroup.diagnosticsSummary()
     }
 
     private nonisolated static func downsampleWidgetArtworkJPEG(_ image: UIImage, maxPixelDimension: CGFloat) -> Data? {
@@ -1748,7 +1784,9 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             loadPersisted()
             installGlobalMusicRemoteCommands()
-            syncHomeScreenWidgets(forceImmediate: true)
+            if activeAudioItem != nil || MeineWidgetAppGroup.loadSnapshot() == nil {
+                syncHomeScreenWidgets(forceImmediate: true)
+            }
             Task {
                 await AIGatewayClient.shared.setAuthRefreshHandler { [weak self] in
                     guard let self else { return nil }

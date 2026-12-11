@@ -1649,8 +1649,10 @@ enum LyricParser {
             if let extracted = extractQRCXMLContent(trimmed) {
                 let qrc = parseQRC(extracted)
                 if !qrc.isEmpty {
-                    let hasWords = qrc.contains { !$0.words.isEmpty }
-                    return LyricParseResult(lines: qrc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .qrc)
+                    let mode: LyricSyncMode = hasRealAdvancingTimestamps(qrc)
+                        ? (hasRealWordLevelSync(qrc) ? .wordSynced : .lineSynced)
+                        : .unsynced
+                    return LyricParseResult(lines: qrc, syncMode: mode, format: .qrc)
                 }
             }
         }
@@ -1659,8 +1661,10 @@ enum LyricParser {
         if trimmed.contains("<tt") || trimmed.contains("<p ") || trimmed.contains("<p>") {
             let ttml = parseTTML(trimmed)
             if !ttml.isEmpty {
-                let hasWords = ttml.contains { !$0.words.isEmpty }
-                return LyricParseResult(lines: ttml, syncMode: hasWords ? .wordSynced : .lineSynced, format: .ttml)
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(ttml)
+                    ? (hasRealWordLevelSync(ttml) ? .wordSynced : .lineSynced)
+                    : .unsynced
+                return LyricParseResult(lines: ttml, syncMode: mode, format: .ttml)
             }
         }
 
@@ -1668,8 +1672,10 @@ enum LyricParser {
         if trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
             let ass = parseASS(trimmed)
             if !ass.isEmpty {
-                let hasWords = ass.contains { !$0.words.isEmpty }
-                return LyricParseResult(lines: ass, syncMode: hasWords ? .wordSynced : .lineSynced, format: .ass)
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(ass)
+                    ? (hasRealWordLevelSync(ass) ? .wordSynced : .lineSynced)
+                    : .unsynced
+                return LyricParseResult(lines: ass, syncMode: mode, format: .ass)
             }
         }
 
@@ -1677,8 +1683,10 @@ enum LyricParser {
         if formatHint == .krc || looksLikeKRC(trimmed) {
             let krc = parseKRC(trimmed)
             if !krc.isEmpty {
-                let hasWords = krc.contains { !$0.words.isEmpty }
-                return LyricParseResult(lines: krc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .krc)
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(krc)
+                    ? (hasRealWordLevelSync(krc) ? .wordSynced : .lineSynced)
+                    : .unsynced
+                return LyricParseResult(lines: krc, syncMode: mode, format: .krc)
             }
         }
 
@@ -1686,8 +1694,10 @@ enum LyricParser {
         if formatHint == .yrc || looksLikeYRC(trimmed) {
             let yrc = parseYRC(trimmed)
             if !yrc.isEmpty {
-                let hasWords = yrc.contains { !$0.words.isEmpty }
-                return LyricParseResult(lines: yrc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .yrc)
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(yrc)
+                    ? (hasRealWordLevelSync(yrc) ? .wordSynced : .lineSynced)
+                    : .unsynced
+                return LyricParseResult(lines: yrc, syncMode: mode, format: .yrc)
             }
         }
 
@@ -1695,8 +1705,10 @@ enum LyricParser {
         if formatHint == .qrc || looksLikeQRC(trimmed) {
             let qrc = parseQRC(trimmed)
             if !qrc.isEmpty {
-                let hasWords = qrc.contains { !$0.words.isEmpty }
-                return LyricParseResult(lines: qrc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .qrc)
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(qrc)
+                    ? (hasRealWordLevelSync(qrc) ? .wordSynced : .lineSynced)
+                    : .unsynced
+                return LyricParseResult(lines: qrc, syncMode: mode, format: .qrc)
             }
         }
 
@@ -1704,19 +1716,86 @@ enum LyricParser {
         if trimmed.contains("-->") {
             let srt = parseSRT(trimmed)
             if !srt.isEmpty {
-                return LyricParseResult(lines: srt, syncMode: .lineSynced, format: .srt)
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(srt) ? .lineSynced : .unsynced
+                return LyricParseResult(lines: srt, syncMode: mode, format: .srt)
             }
         }
 
         // 8) Standard LRC (strictly line-synced) & Enhanced LRC (<mm:ss.xx> word-synced)
         let lrcResult = parseLRC(trimmed)
         if !lrcResult.lines.isEmpty {
-            return lrcResult
+            let mode: LyricSyncMode = hasRealAdvancingTimestamps(lrcResult.lines)
+                ? (lrcResult.syncMode == .wordSynced && hasRealWordLevelSync(lrcResult.lines) ? .wordSynced : .lineSynced)
+                : .unsynced
+            return LyricParseResult(lines: lrcResult.lines, syncMode: mode, format: lrcResult.format)
         }
 
         // 9) Fallback: plain unsynced lyrics
         let plain = parsePlainText(trimmed)
         return LyricParseResult(lines: plain, syncMode: .unsynced, format: .plain)
+    }
+
+    /// Returns `true` only when parsed lines actually progress across real non-zero timestamps.
+    /// Rejects static/unsynced Apple Music TTML (`type: "None"`) where every `<p>` has `begin="0.000s"`.
+    static func hasRealAdvancingTimestamps(_ lines: [LyricLine]) -> Bool {
+        guard !lines.isEmpty else { return false }
+        let nonZeroTimes = lines.map(\.time).filter { $0 > 0.05 }
+        guard !nonZeroTimes.isEmpty else { return false }
+        let maxT = nonZeroTimes.max() ?? 0
+        if lines.count == 1 {
+            return maxT > 0.05
+        }
+        let distinctBuckets = Set(lines.map { Int(($0.time * 4.0).rounded()) })
+        let zeroCount = lines.filter { $0.time <= 0.05 }.count
+        // If >= 75% of lines are stuck at 0.0s (with >= 4 lines), treat as unsynced static text
+        if lines.count >= 4 && Double(zeroCount) / Double(lines.count) >= 0.75 {
+            return false
+        }
+        return distinctBuckets.count >= 2 && maxT >= 1.5
+    }
+
+    /// Returns `true` only when parsed lines have genuine multi-word/syllable advancing timing (not 1 full sentence per `<span>`).
+    static func hasRealWordLevelSync(_ lines: [LyricLine]) -> Bool {
+        var multiWordLines = 0
+        for line in lines where line.words.count >= 2 {
+            if let first = line.words.first?.time, let last = line.words.last?.time, last > first + 0.04 {
+                multiWordLines += 1
+                if multiWordLines >= 2 { return true }
+            }
+        }
+        return lines.count == 1 && (lines.first?.words.count ?? 0) >= 2
+    }
+
+    /// Validates whether parsed synced lyrics plausibly match a playing track's duration and monotonic structure.
+    static func isTimingCompatible(lines: [LyricLine], syncMode: LyricSyncMode, trackDuration: Double?) -> Bool {
+        guard !lines.isEmpty else { return false }
+        if syncMode == .unsynced { return true }
+        guard hasRealAdvancingTimestamps(lines) else { return false }
+
+        // Guard against wildly scrambled/duplicate timestamps (more than 60% stuck on the exact same timestamp)
+        if lines.count >= 6 {
+            var sameCount = 0
+            for idx in 1..<lines.count {
+                if abs(lines[idx].time - lines[idx - 1].time) < 0.01 {
+                    sameCount += 1
+                }
+            }
+            if Double(sameCount) / Double(lines.count - 1) > 0.60 {
+                return false
+            }
+        }
+
+        guard let dur = trackDuration, dur > 25.0 else { return true }
+        let maxLineTime = lines.map(\.time).max() ?? 0
+        // Lyrics extending >25s past the end of the track belong to a different song or extended remix
+        if maxLineTime > dur + 25.0 {
+            return false
+        }
+        // Multi-verse synced lyrics crammed into <20% of the song duration indicate corrupt/preview timing
+        if lines.count >= 10 && maxLineTime < max(15.0, dur * 0.22) {
+            return false
+        }
+        return true
     }
 
     // MARK: - Format Heuristics
@@ -3338,13 +3417,50 @@ enum LyricsAPIResolver {
             }
         }
 
-        // 2) Fallback search via /api/search
+        // 2) Fallback search via /api/search with STRICT title + artist + duration validation!
         var searchComps = URLComponents(string: "https://lrclib.net/api/search")
         let qStr = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
         searchComps?.queryItems = [URLQueryItem(name: "q", value: qStr)]
-        if let found = await request(searchComps) {
-            await LRCLIBCache.shared.set(key, lyrics: found)
-            return found
+        if let sURL = searchComps?.url {
+            var req = URLRequest(url: sURL)
+            req.timeoutInterval = 8
+            req.setValue("MeineiOS/5.35 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+               !arr.isEmpty {
+                var bestSynced: (score: Double, text: String)?
+                var bestPlain: (score: Double, text: String)?
+                for row in arr {
+                    let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rArtist = (row["artistName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rDur = row["duration"] as? Double
+                    guard let score = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+                        targetTitle: cleanTitle,
+                        targetArtist: cleanArtist,
+                        targetDuration: duration,
+                        candidateTitle: rTitle,
+                        candidateArtist: rArtist,
+                        candidateDuration: rDur
+                    ) else { continue }
+                    if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !synced.isEmpty {
+                        let parsed = LyricParser.parseWithMode(synced)
+                        if LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration),
+                           bestSynced == nil || score > bestSynced!.score {
+                            bestSynced = (score, synced)
+                        }
+                    } else if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !plain.isEmpty,
+                              bestPlain == nil || score > bestPlain!.score {
+                        bestPlain = (score, plain)
+                    }
+                }
+                if let picked = bestSynced?.text ?? bestPlain?.text {
+                    await LRCLIBCache.shared.set(key, lyrics: picked)
+                    return picked
+                }
+            }
         }
 
         await LRCLIBCache.shared.set(key, lyrics: "")

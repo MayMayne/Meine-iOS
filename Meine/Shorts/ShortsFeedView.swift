@@ -3301,8 +3301,9 @@ private struct ShortsBottomScrubBar: View {
 
     @GestureState private var scrubGestureActive = false
     @State private var previewFrame: UIImage? = nil
+    @State private var pendingPreviewSeconds: Double? = nil
     @State private var lastFrameBucket: Int = -1
-    @State private var frameFetchTask: Task<Void, Never>? = nil
+    @State private var framePumpTask: Task<Void, Never>? = nil
 
     private var activeScrub: Bool {
         isCurrent && scrubGestureActive && clock.scrubPreviewSeconds != nil
@@ -3311,14 +3312,22 @@ private struct ShortsBottomScrubBar: View {
     private func schedulePreviewFrame(for seconds: Double) {
         guard let onRequestPreviewFrame else { return }
         let bucket = max(0, Int((seconds / 1.5).rounded()))
-        if bucket == lastFrameBucket && previewFrame != nil { return }
-        lastFrameBucket = bucket
-        frameFetchTask?.cancel()
-        frameFetchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 55_000_000)
-            guard !Task.isCancelled else { return }
-            if let img = await onRequestPreviewFrame(seconds), !Task.isCancelled {
-                previewFrame = img
+        if bucket == lastFrameBucket && previewFrame != nil && framePumpTask == nil { return }
+        pendingPreviewSeconds = seconds
+        guard framePumpTask == nil else { return }
+        framePumpTask = Task { @MainActor in
+            defer { framePumpTask = nil }
+            while !Task.isCancelled, let target = pendingPreviewSeconds {
+                pendingPreviewSeconds = nil
+                let targetBucket = max(0, Int((target / 1.5).rounded()))
+                if targetBucket == lastFrameBucket && previewFrame != nil { continue }
+                lastFrameBucket = targetBucket
+                if let img = await onRequestPreviewFrame(target), !Task.isCancelled {
+                    previewFrame = img
+                }
+                if pendingPreviewSeconds != nil {
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                }
             }
         }
     }
@@ -3355,15 +3364,15 @@ private struct ShortsBottomScrubBar: View {
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: activeScrub)
             .frame(height: 44, alignment: .bottom)
             .contentShape(Rectangle())
-            .overlay(alignment: .top) {
+            .overlay(alignment: .topLeading) {
                 if activeScrub {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 5) {
                         ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.black.opacity(0.86))
+                            Color.black.opacity(0.86)
                             if let img = previewFrame {
                                 Image(uiImage: img)
                                     .resizable()
+                                    .interpolation(.medium)
                                     .scaledToFill()
                             } else if let poster = fallbackPosterURL, !poster.isEmpty {
                                 CachedCoverImage(urlString: poster, fallbackSymbol: "film")
@@ -3380,7 +3389,8 @@ private struct ShortsBottomScrubBar: View {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
                         )
-                        .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+                        .compositingGroup()
+                        .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
 
                         HStack(spacing: 4) {
                             Text(TimeCodes.format(displayedSec))
@@ -3390,11 +3400,11 @@ private struct ShortsBottomScrubBar: View {
                                 .font(.caption.monospacedDigit().weight(.medium))
                                 .foregroundStyle(.white.opacity(0.74))
                         }
-                        .shadow(color: .black.opacity(0.85), radius: 4, y: 1)
+                        .shadow(color: .black.opacity(0.85), radius: 3, y: 1)
                     }
                     .fixedSize()
-                    .position(x: clampedX, y: -(previewH * 0.5 + 10))
-                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+                    .offset(x: clampedX - previewW * 0.5, y: -(previewH + 22))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
                     .allowsHitTesting(false)
                 }
             }
@@ -3417,8 +3427,9 @@ private struct ShortsBottomScrubBar: View {
                         }
                     }
                     .onEnded { value in
-                        frameFetchTask?.cancel()
-                        frameFetchTask = nil
+                        pendingPreviewSeconds = nil
+                        framePumpTask?.cancel()
+                        framePumpTask = nil
                         guard isCurrent, clock.scrubPreviewSeconds != nil else {
                             clock.clearScrub()
                             return
@@ -3434,14 +3445,16 @@ private struct ShortsBottomScrubBar: View {
         }
         .onChange(of: scrubGestureActive) { _, active in
             if !active && isCurrent {
-                frameFetchTask?.cancel()
-                frameFetchTask = nil
+                pendingPreviewSeconds = nil
+                framePumpTask?.cancel()
+                framePumpTask = nil
                 clock.clearScrub()
             }
         }
         .onDisappear {
-            frameFetchTask?.cancel()
-            frameFetchTask = nil
+            pendingPreviewSeconds = nil
+            framePumpTask?.cancel()
+            framePumpTask = nil
         }
         .accessibilityLabel("Thanh tiến trình video ngắn")
     }

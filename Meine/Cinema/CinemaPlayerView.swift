@@ -1299,13 +1299,16 @@ struct CinemaPlayerView: View {
                     skipMarkers: activeSkipMarkers,
                     fallbackPosterURL: activeItem.backdropURL ?? activeItem.coverURL,
                     wideLayout: wideChrome,
+                    onCachedPreviewFrame: { sec in
+                        host.cachedThumbnail(near: sec, duration: clock.length)
+                    },
                     onRequestPreviewFrame: { sec in
-                        await host.generateThumbnail(at: sec)
+                        await host.generateThumbnail(at: sec, duration: clock.length)
                     },
                     onScrubPreview: { target in
                         // Avoid firing 15+ HTTP Range requests per drag on remote/Drive streams; live preview local files only
                         guard !host.usingVLC, playURL?.isFileURL == true else { return }
-                        host.seek(to: target, tolerance: CMTime(seconds: 0.35, preferredTimescale: 600))
+                        host.seek(to: target, tolerance: CMTime(seconds: 0.5, preferredTimescale: 600))
                     },
                     onSeekCommit: { target in
                         quickSeekDebounceTask?.cancel()
@@ -7307,6 +7310,7 @@ private struct CinemaTimelineScrubber: View {
     var skipMarkers: SeriesSkipMarkers? = nil
     var fallbackPosterURL: String? = nil
     var wideLayout: Bool = false
+    var onCachedPreviewFrame: ((Double) -> UIImage?)? = nil
     var onRequestPreviewFrame: ((Double) async -> UIImage?)? = nil
     var onScrubPreview: ((Double) -> Void)? = nil
     var onSeekCommit: (Double) -> Void
@@ -7319,21 +7323,44 @@ private struct CinemaTimelineScrubber: View {
     @State private var accumulatedDeltaSeconds: Double = 0
     @State private var lastPreviewSeekAt: Date = .distantPast
     @State private var previewFrame: UIImage? = nil
-    @State private var lastFrameBucket: Int = -1
-    @State private var frameFetchTask: Task<Void, Never>? = nil
+    @State private var pendingPreviewSeconds: Double? = nil
+    @State private var lastRequestedBucket: Int = -1
+    @State private var framePumpTask: Task<Void, Never>? = nil
+
+    private func previewBucket(for seconds: Double) -> Int {
+        let step = max(1.5, min(6.0, max(clock.length, 1) / 110.0))
+        return max(0, Int((seconds / step).rounded()))
+    }
 
     private func schedulePreviewFrame(for seconds: Double) {
+        // 1) 0ms synchronous warm-cache hit keeps dragging locked at 120Hz with instant frame updates!
+        if let warm = onCachedPreviewFrame?(seconds) {
+            previewFrame = warm
+        }
         guard let onRequestPreviewFrame else { return }
-        let bucket = max(0, Int((seconds / 2.0).rounded()))
-        if bucket == lastFrameBucket && previewFrame != nil { return }
-        lastFrameBucket = bucket
-        frameFetchTask?.cancel()
-        frameFetchTask = Task { @MainActor in
-            // 55ms micro-debounce keeps drag 120Hz while fetching crisp keyframes immediately on pause/glide
-            try? await Task.sleep(nanoseconds: 55_000_000)
-            guard !Task.isCancelled else { return }
-            if let img = await onRequestPreviewFrame(seconds), !Task.isCancelled {
-                previewFrame = img
+        let bucket = previewBucket(for: seconds)
+        if bucket == lastRequestedBucket && previewFrame != nil && framePumpTask == nil { return }
+        pendingPreviewSeconds = seconds
+
+        // 2) Single coalesced decode pump: NEVER cancels in-flight keyframe decode mid-drag;
+        //    streams smooth frames continuously and always converges on the exact final finger target!
+        guard framePumpTask == nil else { return }
+        framePumpTask = Task { @MainActor in
+            defer { framePumpTask = nil }
+            while !Task.isCancelled, let target = pendingPreviewSeconds {
+                pendingPreviewSeconds = nil
+                let targetBucket = previewBucket(for: target)
+                if targetBucket == lastRequestedBucket && previewFrame != nil {
+                    continue
+                }
+                lastRequestedBucket = targetBucket
+                if let img = await onRequestPreviewFrame(target), !Task.isCancelled {
+                    previewFrame = img
+                }
+                // Micro-yield (16ms) so rapid sweeps coalesce naturally without starving the main run loop
+                if pendingPreviewSeconds != nil {
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                }
             }
         }
     }
@@ -7415,59 +7442,27 @@ private struct CinemaTimelineScrubber: View {
                         .frame(width: thumbW, height: thumbH)
                         .shadow(color: Color.black.opacity(0.45), radius: isScrubbing ? 6 : 2, y: 1)
                         .offset(x: min(max(thumbX - thumbW * 0.5, 0), max(0, width - thumbW)))
-                        .animation(.spring(duration: 0.22, bounce: 0.24), value: isScrubbing)
+                        .animation(.spring(duration: 0.18, bounce: 0.2), value: isScrubbing)
                 }
                 .frame(height: 44)
                 .contentShape(Rectangle())
-                .overlay(alignment: .top) {
+                .overlay(alignment: .topLeading) {
                     if isScrubbing {
-                        VStack(spacing: 6) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.black.opacity(0.85))
-                                if let img = previewFrame {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .scaledToFill()
-                                } else if let poster = fallbackPosterURL, !poster.isEmpty {
-                                    CachedCoverImage(urlString: poster, fallbackSymbol: "film")
-                                        .opacity(0.78)
-                                } else {
-                                    Image(systemName: "film")
-                                        .font(.title3.weight(.semibold))
-                                        .foregroundStyle(.white.opacity(0.5))
-                                }
-                            }
-                            .frame(width: previewW, height: previewH)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.62), radius: 14, y: 6)
-
-                            HStack(spacing: 4) {
-                                Text(TimeCodes.format(shownSeconds))
-                                    .font(.caption.monospacedDigit().weight(.bold))
-                                    .foregroundStyle(.white)
-                                Text("/ \(TimeCodes.format(clock.length))")
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                                    .foregroundStyle(.white.opacity(0.72))
-                                if scrubSpeedTier < 0.99 {
-                                    Text(scrubSpeedTier <= 0.3 ? "· 0.25×" : "· 0.5×")
-                                        .font(.caption2.monospacedDigit().weight(.bold))
-                                        .foregroundStyle(hudCyan)
-                                }
-                            }
-                            .shadow(color: .black.opacity(0.85), radius: 4, y: 1)
-                        }
-                        .fixedSize()
-                        .position(x: clampedPreviewX, y: -(previewH * 0.5 + 24))
-                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+                        CinemaScrubPreviewBubble(
+                            image: previewFrame,
+                            fallbackPosterURL: fallbackPosterURL,
+                            shownSeconds: shownSeconds,
+                            totalSeconds: clock.length,
+                            scrubSpeedTier: scrubSpeedTier,
+                            hudCyan: hudCyan,
+                            width: previewW,
+                            height: previewH
+                        )
+                        .offset(x: clampedPreviewX - halfPreview, y: -(previewH + 34))
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
                         .allowsHitTesting(false)
                     }
                 }
-                .animation(.spring(duration: 0.2, bounce: 0.18), value: isScrubbing)
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .onChanged { value in
@@ -7481,7 +7476,9 @@ private struct CinemaTimelineScrubber: View {
                                 newTier = 1.0
                             }
                             if !isScrubbing {
-                                isScrubbing = true
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    isScrubbing = true
+                                }
                                 clock.isSliderScrubbing = true
                                 scrubSpeedTier = newTier
                                 let tappedSec = min(max(Double(value.startLocation.x / width) * len, 0), len)
@@ -7505,7 +7502,7 @@ private struct CinemaTimelineScrubber: View {
                                 sliderPreview = candidate
                                 schedulePreviewFrame(for: candidate)
                                 let now = Date()
-                                if let onScrubPreview, now.timeIntervalSince(lastPreviewSeekAt) >= 0.11 {
+                                if let onScrubPreview, now.timeIntervalSince(lastPreviewSeekAt) >= 0.16 {
                                     lastPreviewSeekAt = now
                                     onScrubPreview(candidate)
                                 }
@@ -7513,9 +7510,12 @@ private struct CinemaTimelineScrubber: View {
                         }
                         .onEnded { value in
                             let target = sliderPreview ?? min(max(Double(value.location.x / width) * len, 0), len)
-                            frameFetchTask?.cancel()
-                            frameFetchTask = nil
-                            isScrubbing = false
+                            pendingPreviewSeconds = nil
+                            framePumpTask?.cancel()
+                            framePumpTask = nil
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                isScrubbing = false
+                            }
                             clock.isSliderScrubbing = false
                             scrubSpeedTier = 1.0
                             anchorSeconds = nil
@@ -7527,8 +7527,9 @@ private struct CinemaTimelineScrubber: View {
                 )
             }
             .onDisappear {
-                frameFetchTask?.cancel()
-                frameFetchTask = nil
+                pendingPreviewSeconds = nil
+                framePumpTask?.cancel()
+                framePumpTask = nil
                 clock.isSliderScrubbing = false
             }
             .frame(height: 44)
@@ -7541,6 +7542,63 @@ private struct CinemaTimelineScrubber: View {
                 .frame(width: 50, alignment: .trailing)
                 .opacity(isScrubbing ? 0 : 1)
         }
+    }
+}
+
+/// Isolated GPU-composited mini-preview bubble so 120Hz finger drag translates a single cached texture with zero shadow re-rasterization hitch!
+private struct CinemaScrubPreviewBubble: View {
+    var image: UIImage?
+    var fallbackPosterURL: String?
+    var shownSeconds: Double
+    var totalSeconds: Double
+    var scrubSpeedTier: Double
+    var hudCyan: Color
+    var width: CGFloat
+    var height: CGFloat
+
+    var body: some View {
+        VStack(spacing: 5) {
+            ZStack {
+                Color.black.opacity(0.86)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .interpolation(.medium)
+                        .scaledToFill()
+                } else if let poster = fallbackPosterURL, !poster.isEmpty {
+                    CachedCoverImage(urlString: poster, fallbackSymbol: "film")
+                        .opacity(0.78)
+                } else {
+                    Image(systemName: "film")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+            }
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+            )
+            .compositingGroup()
+            .shadow(color: .black.opacity(0.55), radius: 10, y: 4)
+
+            HStack(spacing: 4) {
+                Text(TimeCodes.format(shownSeconds))
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.white)
+                Text("/ \(TimeCodes.format(totalSeconds))")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                if scrubSpeedTier < 0.99 {
+                    Text(scrubSpeedTier <= 0.3 ? "· 0.25×" : "· 0.5×")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(hudCyan)
+                }
+            }
+            .shadow(color: .black.opacity(0.85), radius: 3, y: 1)
+        }
+        .fixedSize()
     }
 }
 
@@ -8071,6 +8129,7 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
     @ObservationIgnored private var thumbnailCache: [Int: UIImage] = [:]
     @ObservationIgnored private var thumbnailCacheOrder: [Int] = []
+    @ObservationIgnored private var thumbnailDecodeInFlight = false
     @ObservationIgnored private var avVideoOutput: AVPlayerItemVideoOutput?
     @ObservationIgnored let ocrBox = CinemaOCRGeneratorBox()
     #if canImport(VLCKitSPM)
@@ -8564,13 +8623,14 @@ final class CinemaPlaybackHost {
         activeAsset = asset
         thumbnailCache.removeAll()
         thumbnailCacheOrder.removeAll()
+        thumbnailDecodeInFlight = false
 
         if !isLive {
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 320, height: 180)
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
+            gen.maximumSize = CGSize(width: 288, height: 162)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 2.5, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 2.5, preferredTimescale: 600)
             imageGenerator = gen
         } else {
             imageGenerator = nil
@@ -9082,29 +9142,57 @@ final class CinemaPlaybackHost {
         return spans
     }
 
-    func generateThumbnail(at seconds: Double) async -> UIImage? {
+    private func thumbnailBucket(for seconds: Double, duration: Double) -> Int {
+        let step = max(1.5, min(6.0, max(duration, 1.0) / 110.0))
+        return max(0, Int((seconds / step).rounded()))
+    }
+
+    /// 0ms synchronous cache hit (exact bucket or nearest cached frame within ±4 buckets) for 120Hz scrub glide.
+    func cachedThumbnail(near seconds: Double, duration: Double = 0) -> UIImage? {
+        guard seconds.isFinite, seconds >= 0, !thumbnailCache.isEmpty else { return nil }
+        let bucket = thumbnailBucket(for: seconds, duration: duration)
+        if let exact = thumbnailCache[bucket] { return exact }
+        for delta in 1...4 {
+            if let lo = thumbnailCache[bucket - delta] { return lo }
+            if let hi = thumbnailCache[bucket + delta] { return hi }
+        }
+        return nil
+    }
+
+    func generateThumbnail(at seconds: Double, duration: Double = 0) async -> UIImage? {
         guard seconds.isFinite, seconds >= 0, let imageGenerator else { return nil }
-        let bucket = max(0, Int((seconds / 2.0).rounded()))
+        let bucket = thumbnailBucket(for: seconds, duration: duration)
         if let cached = thumbnailCache[bucket] {
             return cached
         }
-        let targetAsset = activeAsset
-        imageGenerator.cancelAllCGImageGeneration()
-        let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
-        let cgImage: CGImage? = await withCheckedContinuation { cont in
-            imageGenerator.generateCGImageAsynchronously(for: time) { cg, _, _ in
-                cont.resume(returning: cg)
-            }
+        guard !thumbnailDecodeInFlight else {
+            return cachedThumbnail(near: seconds, duration: duration)
         }
-        guard let cgImage, activeAsset === targetAsset else { return nil }
-        let img = UIImage(cgImage: cgImage)
-        thumbnailCache[bucket] = img
+        thumbnailDecodeInFlight = true
+        defer { thumbnailDecodeInFlight = false }
+
+        let targetAsset = activeAsset
+        let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+        // Decode & pre-render (`preparingForDisplay()`) completely OFF MainActor so 120Hz scrubbing NEVER drops frames!
+        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+            let cgImage: CGImage? = await withCheckedContinuation { cont in
+                imageGenerator.generateCGImageAsynchronously(for: time) { cg, _, _ in
+                    cont.resume(returning: cg)
+                }
+            }
+            guard let cgImage else { return nil }
+            let raw = UIImage(cgImage: cgImage)
+            return raw.preparingForDisplay() ?? raw
+        }.value
+
+        guard let decoded, activeAsset === targetAsset else { return nil }
+        thumbnailCache[bucket] = decoded
         thumbnailCacheOrder.append(bucket)
-        if thumbnailCacheOrder.count > 48 {
+        if thumbnailCacheOrder.count > 96 {
             let oldest = thumbnailCacheOrder.removeFirst()
             thumbnailCache.removeValue(forKey: oldest)
         }
-        return img
+        return decoded
     }
 
     /// Captures the currently displayed video frame (MUST be called BEFORE `pause()`!).

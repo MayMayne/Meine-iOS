@@ -2237,6 +2237,25 @@ struct MusicWidgetStudioSheet: View {
                 .background(.ultraThinMaterial)
 
                 Form {
+                    // Section 0: iOS Home Screen Widget Sync Status & One-Tap Refresh
+                    Section("Đồng bộ Widget màn hình chính iPhone") {
+                        HStack(spacing: 10) {
+                            Image(systemName: MeineWidgetAppGroup.activeAppGroupID != nil ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(MeineWidgetAppGroup.activeAppGroupID != nil ? app.theme.successColor : .orange)
+                            Text(MeineWidgetAppGroup.diagnosticsSummary())
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            HapticTap.light()
+                            let msg = app.forceWidgetSyncNow()
+                            app.showHUD(msg)
+                        } label: {
+                            Label("Đồng bộ bài hát hiện tại ra Widget ngay", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+
                     // Section 1: Family (Thẻ nhạc vs Lời đồng bộ)
                     Section("Loại Widget") {
                         Picker("Loại Widget", selection: Binding(

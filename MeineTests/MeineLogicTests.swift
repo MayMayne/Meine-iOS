@@ -9999,4 +9999,135 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(VaxRepoParser.isVaxRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie.json"))
         XCTAssertTrue(MeineMusicRepoParser.isMusicRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music.json"))
     }
+
+    func testV535WidgetSyncTTMLMatchingAndVBookRuntime() {
+        // 1) Widget App Group sideload host-bundle derivation across Sideloadly (`app.meine.ios.widgets.TEAMID`) & AltStore (`app.meine.ios.TEAMID.widgets`)
+        let sideloadlyHosts = MeineWidgetAppGroup.deriveHostBundleIDCandidates(from: "app.meine.ios.widgets.ABC123DEF4", isExtension: true)
+        XCTAssertTrue(sideloadlyHosts.contains("app.meine.ios.ABC123DEF4"))
+        XCTAssertTrue(sideloadlyHosts.contains("app.meine.ios"))
+
+        let altstoreHosts = MeineWidgetAppGroup.deriveHostBundleIDCandidates(from: "app.meine.ios.ABC123DEF4.widgets", isExtension: true)
+        XCTAssertTrue(altstoreHosts.contains("app.meine.ios.ABC123DEF4"))
+
+        // 2) Provisioned App Group parser extracts both concrete IDs and wildcard prefixes
+        let fakeProvision = Data("""
+        CMS_PREFIX<plist version="1.0"><dict><key>Entitlements</key><dict>
+        <key>com.apple.security.application-groups</key>
+        <array><string>group.app.meine.ios</string><string>group.com.cert.*</string></array>
+        </dict></dict></plist>CMS_TAIL
+        """.utf8)
+        let provEntries = MeineWidgetAppGroup.parseProvisionedAppGroupEntries(from: fakeProvision)
+        XCTAssertEqual(provEntries.concrete, ["group.app.meine.ios"])
+        XCTAssertEqual(provEntries.wildcardPrefixes, ["group.com.cert."])
+
+        // 3) IMG_5245.png regression: Strict lyrics matcher MUST reject same-title wrong-artist & duration mismatch,
+        //    while matching multi-artist `"OSAD & Hà An Huy"` cleanly!
+        let rightMatch = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Như Một Người Rưng",
+            targetArtist: "OSAD & Hà An Huy",
+            targetDuration: 177,
+            candidateTitle: "Như Một Người Rưng",
+            candidateArtist: "OSAD & Hà An Huy",
+            candidateDuration: 177
+        )
+        XCTAssertNotNil(rightMatch)
+
+        let wrongArtistMatch = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Như Một Người Dưng",
+            targetArtist: "OSAD & Hà An Huy",
+            targetDuration: 177,
+            candidateTitle: "Như Một Người Dưng",
+            candidateArtist: "Nguyễn Thạc Bảo Ngọc",
+            candidateDuration: 177
+        )
+        XCTAssertNil(wrongArtistMatch)
+
+        let wrongDurationMatch = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Như Một Người Rưng",
+            targetArtist: "OSAD & Hà An Huy",
+            targetDuration: 177,
+            candidateTitle: "Như Một Người Rưng",
+            candidateArtist: "OSAD & Hà An Huy",
+            candidateDuration: 245
+        )
+        XCTAssertNil(wrongDurationMatch)
+
+        // 4) IMG_5245.png regression: Paxsenix `type: "None"` all-zero timestamps MUST emit plain unsynced text (never fake TTML!)
+        let staticPaxJSON = Data(#"""
+        {
+          "type": "None",
+          "content": [
+            { "timestamp": 0, "endtime": 0, "duration": 0, "text": [{ "text": "Từng ngày anh vẫn bên em", "timestamp": 0, "endtime": 0, "part": false }] },
+            { "timestamp": 0, "endtime": 0, "duration": 0, "text": [{ "text": "Tình yêu bấy lâu nay", "timestamp": 0, "endtime": 0, "part": false }] },
+            { "timestamp": 0, "endtime": 0, "duration": 0, "text": [{ "text": "Và quên đi tháng năm ta từng đậm sâu", "timestamp": 0, "endtime": 0, "part": false }] }
+          ]
+        }
+        """#.utf8)
+        let staticConv = MeineNativeMusicEngine.convertPaxsenixJSONToTTML(staticPaxJSON)
+        XCTAssertNotNil(staticConv)
+        XCTAssertEqual(staticConv?.isSynced, false)
+        XCTAssertEqual(staticConv?.isWordSynced, false)
+        XCTAssertFalse(staticConv?.ttml.contains("<tt") ?? true)
+
+        // 5) Raw all-zero TTML MUST downgrade to `.unsynced` inside `LyricParser.parseWithMode`
+        let brokenZeroTTML = """
+        <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+          <p begin="00:00.000" end="00:00.200"><span begin="00:00.000" end="00:00.200">Line 1</span></p>
+          <p begin="00:00.000" end="00:00.200"><span begin="00:00.000" end="00:00.200">Line 2</span></p>
+          <p begin="00:00.000" end="00:00.200"><span begin="00:00.000" end="00:00.200">Line 3</span></p>
+          <p begin="00:00.000" end="00:00.200"><span begin="00:00.000" end="00:00.200">Line 4</span></p>
+        </div></body></tt>
+        """
+        let parsedBroken = LyricParser.parseWithMode(brokenZeroTTML, formatHint: .ttml)
+        XCTAssertEqual(parsedBroken.syncMode, .unsynced)
+
+        // 6) Timing compatibility rejects lyrics extending >25s beyond track duration
+        let longLines = [
+            LyricLine(id: 0, time: 10, endTime: 15, text: "A", words: []),
+            LyricLine(id: 1, time: 240, endTime: 245, text: "B", words: [])
+        ]
+        XCTAssertFalse(LyricParser.isTimingCompatible(lines: longLines, syncMode: .lineSynced, trackDuration: 177))
+        XCTAssertTrue(LyricParser.isTimingCompatible(lines: longLines, syncMode: .lineSynced, trackDuration: 250))
+
+        // 7) Split vBook repo recognizers & GitHub raw/blob -> jsDelivr normalizer
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook_movie.json"))
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook_comic.json"))
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook_novel.json"))
+        XCTAssertEqual(
+            VBookRepoParser.normalizeGitHubZipURL("https://github.com/BanQuyY/Vbook/blob/main/ddxsfix/Ddxs.zip?raw=true"),
+            "https://cdn.jsdelivr.net/gh/BanQuyY/Vbook@main/ddxsfix/Ddxs.zip"
+        )
+        XCTAssertEqual(
+            VBookRepoParser.normalizeGitHubZipURL("https://raw.github.com/SoulGodEve9x9/Vbook-ext/Nahona/toptruyenx.zip"),
+            "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/toptruyenx.zip"
+        )
+
+        // 8) vBook JS Runtime: `selectFirst`, `CryptoJS` (MD5/SHA256/AES), `URLSearchParams`, `replaceAll` & novel paragraph preservation
+        let jsRes = VBookJSRuntime.runSynchronously(
+            code: """
+            function execute() {
+                var doc = Html.parse('<div class="box"><a href="/c1">One</a><a href="/c2">Two</a></div>', 'https://example.com');
+                var firstText = doc.selectFirst('div.box a').text();
+                var md5 = CryptoJS.MD5('meine').toString();
+                var key = CryptoJS.enc.Utf8.parse('1234567890123456');
+                var iv = CryptoJS.enc.Utf8.parse('6543210987654321');
+                var enc = CryptoJS.AES.encrypt('hello vbook', key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 });
+                var dec = CryptoJS.AES.decrypt(enc.toString(), key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+                var qs = new URLSearchParams({ a: '1', b: 'x y' }).toString();
+                var rep = 'a-b-c'.replaceAll('-', '_');
+                return Response.success({ firstText: firstText, md5Len: md5.length, dec: dec, qs: qs, rep: rep });
+            }
+            """,
+            pluginID: "test-v535",
+            baseHost: "https://example.com"
+        )
+        XCTAssertTrue(jsRes.ok, jsRes.error ?? "")
+        XCTAssertEqual(jsRes.dataJSON["firstText"]?.string, "One")
+        XCTAssertEqual(jsRes.dataJSON["md5Len"]?.int, 32)
+        XCTAssertEqual(jsRes.dataJSON["dec"]?.string, "hello vbook")
+        XCTAssertEqual(jsRes.dataJSON["rep"]?.string, "a_b_c")
+
+        let formattedChapter = VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs("<p>Đoạn 1.</p><p>Đoạn 2.<br/>Dòng 3.</p>")
+        XCTAssertEqual(formattedChapter, "Đoạn 1.\n\nĐoạn 2.\n\nDòng 3.")
+    }
 }

@@ -449,7 +449,10 @@ struct AudioPlayerView: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background || phase == .inactive { persist() }
+                if phase == .background || phase == .inactive {
+                    app.syncHomeScreenWidgets(forceImmediate: true)
+                    persist()
+                }
             }
             .onChange(of: engine.playing) { _, nowPlaying in
                 if !nowPlaying { vinylClock.pause() }
@@ -7043,13 +7046,18 @@ struct AudioPlayerView: View {
             if !userImportedActive && (parsedLines.isEmpty || lyricSyncMode != .wordSynced) {
                 let resolvedTitle = embeddedTitle ?? track.title
                 let resolvedArtist = embeddedArtist ?? track.artist
-                let trackDuration = track.duration
+                let trackDuration: Double? = (track.duration ?? 0) > 10
+                    ? track.duration
+                    : (engine.duration > 10 ? engine.duration : nil)
 
                 @MainActor
                 func registerAPILyrics(_ rawText: String, idPrefix: String, sourceLabel: String, explicitFormat: String? = nil) -> Bool {
                     let hint = explicitFormat.flatMap { LyricFormat(rawValue: $0.lowercased()) }
                     let parsed = LyricParser.parseWithMode(rawText, formatHint: hint)
-                    guard !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID else { return false }
+                    guard !parsed.lines.isEmpty,
+                          LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: trackDuration),
+                          !Task.isCancelled,
+                          current.id == trackID else { return false }
                     let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
                     let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
                     let opt = LyricTrackOption(
@@ -7130,7 +7138,9 @@ struct AudioPlayerView: View {
         let trackID = track.id
         let resolvedTitle = embeddedTitle ?? track.title
         let resolvedArtist = embeddedArtist ?? track.artist
-        let trackDuration = track.duration
+        let trackDuration: Double? = (track.duration ?? 0) > 10
+            ? track.duration
+            : (engine.duration > 10 ? engine.duration : nil)
         let installedMusic = app.allInstalledMusicUpstreams()
         let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
             : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
@@ -7331,6 +7341,7 @@ struct AudioPlayerView: View {
         app.activeAudioQueueEntries = queueEntries
         app.activeAudioQueue = queue
         app.activeAudioQueueIndex = queueIndex
+        app.syncHomeScreenWidgets(forceImmediate: true)
 
         resolvedMusicQuality = nil
         resolvedMusicIsPreview = false

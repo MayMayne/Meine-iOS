@@ -254,8 +254,13 @@ struct RootTabView: View {
                     await app.syncDocumentsLibrarySources(force: false)
                 }
             }
-            if phase == .background { app.persistSoon(immediate: true) }
-            else if phase == .inactive { app.persistSoon() }
+            if phase == .background {
+                app.syncHomeScreenWidgets(forceImmediate: true)
+                app.persistSoon(immediate: true)
+            } else if phase == .inactive {
+                app.syncHomeScreenWidgets(forceImmediate: true)
+                app.persistSoon()
+            }
         }
         .fullScreenCover(isPresented: $app.presentMiniPlayer) {
             if let sid = app.activeAudioSourceID, let track = app.activeAudioItem {

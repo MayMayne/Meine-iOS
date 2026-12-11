@@ -133,46 +133,185 @@ enum MeineWidgetAppGroup {
     static let commandFilename = "meine_widget_command_v1.json"
     static let darwinCommandNotification = "app.meine.ios.widget.command.notify"
 
-    private static let cachedGroupID: String? = discoverAppGroupID()
+    static let allWidgetKinds: [String] = [
+        "MeineDiscPlayerWidget",
+        "MeineRetroDeckWidget",
+        "MeineNowPlayingCardWidget",
+        "MeineSyncedLyricsWidget",
+        "MeineLockScreenMusicWidget"
+    ]
 
-    /// Discovers the best available App Group identifier in priority order:
-    /// 1) All non-wildcard `com.apple.security.application-groups` entries in `embedded.mobileprovision`
-    /// 2) `"group.\(hostBundleID)"` (stripping any extension suffix when running inside `.appex`)
-    /// 3) `"group.app.meine.ios"`
-    static func discoverAppGroupID() -> String? {
-        // 1. Parse embedded.mobileprovision if present (handles sideload re-signers that rewrite App Group IDs!)
-        for provisioned in parseProvisionedAppGroupIDs() {
-            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: provisioned) != nil {
-                return provisioned
-            }
-        }
+    private static let cachedAccessibleGroupIDs: [String] = discoverAllAccessibleAppGroupIDs()
+    private static let cachedGroupID: String? = cachedAccessibleGroupIDs.first
 
-        // 2. Derive host bundle ID (strip last component when running inside any .appex extension)
-        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
-            var candidates: [String] = ["group.\(bundleID)"]
-            let isExtension = Bundle.main.bundlePath.hasSuffix(".appex") || bundleID.hasSuffix(".widgets")
-            if isExtension, let dotIdx = bundleID.lastIndex(of: ".") {
-                let hostBundleID = String(bundleID[..<dotIdx])
-                if !hostBundleID.isEmpty {
-                    candidates.insert("group.\(hostBundleID)", at: 0)
-                }
-            }
-            for derived in candidates {
-                if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
-                    return derived
-                }
-            }
-        }
+    static var activeAppGroupID: String? { cachedGroupID }
+    static var accessibleAppGroupIDs: [String] { cachedAccessibleGroupIDs }
 
-        // 3. Default canonical group ID
-        let fallback = "group.app.meine.ios"
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: fallback) != nil {
-            return fallback
+    /// Reloads all Meine Home Screen & Lock Screen widgets immediately (both global + explicit per-kind).
+    static func reloadAllMeineWidgets() {
+        WidgetCenter.shared.reloadAllTimelines()
+        for kind in allWidgetKinds {
+            WidgetCenter.shared.reloadTimelines(ofKind: kind)
         }
-        return nil
     }
 
-    static func parseProvisionedAppGroupIDs(from data: Data? = nil) -> [String] {
+    /// Extracts canonical host bundle ID cleanly across Xcode, AltStore (`app.meine.ios.TEAM.widgets`),
+    /// SideStore/Sideloadly (`app.meine.ios.widgets.TEAM`), and custom ESign/Feather bundle IDs.
+    static func deriveHostBundleIDCandidates(from bundleID: String, isExtension: Bool) -> [String] {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var out: [String] = []
+        func push(_ v: String) {
+            let clean = v.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            if !clean.isEmpty && !out.contains(clean) { out.append(clean) }
+        }
+        if isExtension {
+            // Case 1: Sideloadly/SideStore puts TeamID AFTER `.widgets`: `app.meine.ios.widgets.TEAMID` -> `app.meine.ios.TEAMID`
+            if let range = trimmed.range(of: ".widgets.", options: .caseInsensitive) {
+                let withoutWidgets = trimmed[..<range.lowerBound] + "." + trimmed[range.upperBound...]
+                push(String(withoutWidgets))
+                push(String(trimmed[..<range.lowerBound]))
+            }
+            // Case 2: Standard / AltStore / ESign suffix `.widgets` or `.MeineWidgets`
+            if let dotIdx = trimmed.lastIndex(of: ".") {
+                let prefix = String(trimmed[..<dotIdx])
+                if !prefix.hasSuffix(".widgets") {
+                    push(prefix)
+                }
+            }
+            // Case 3: Strip trailing TeamID component too if present (e.g. `app.meine.ios.TEAMID`)
+            if let range = trimmed.range(of: ".widgets", options: .caseInsensitive) {
+                push(String(trimmed[..<range.lowerBound]))
+            }
+        }
+        push(trimmed)
+        return out
+    }
+
+    /// Reads the running binary's own Mach-O `CS_MAGIC_EMBEDDED_ENTITLEMENTS` (`0xFADE7171`) XML plist
+    /// to recover the EXACT `com.apple.security.application-groups` stamped by ANY iOS sideloader
+    /// (AltStore, SideStore, Sideloadly, ESign, KSign, Feather, Scarlet, Kravasign, TrollStore, Xcode).
+    static func parseEmbeddedBinaryAppGroupIDs(from executableURL: URL? = Bundle.main.executableURL) -> [String] {
+        guard let url = executableURL,
+              let fh = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? fh.close() }
+
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > 64 else { return [] }
+
+        // Code signature & embedded entitlements live near the tail of the Mach-O binary (typically last 64KB–512KB)
+        let readLen = min(fileSize, 524_288)
+        let startOffset = fileSize - readLen
+        guard (try? fh.seek(toOffset: startOffset)) != nil,
+              let tailData = try? fh.read(upToCount: Int(readLen)),
+              !tailData.isEmpty else { return [] }
+
+        let magic = Data([0xFA, 0xDE, 0x71, 0x71]) // CS_MAGIC_EMBEDDED_ENTITLEMENTS
+        var searchStart = tailData.startIndex
+        var foundGroups: [String] = []
+
+        while searchStart < tailData.endIndex,
+              let hit = tailData.range(of: magic, in: searchStart..<tailData.endIndex) {
+            let lenStart = hit.upperBound
+            guard lenStart + 4 <= tailData.endIndex else { break }
+            let blobLen = (Int(tailData[lenStart]) << 24)
+                | (Int(tailData[lenStart + 1]) << 16)
+                | (Int(tailData[lenStart + 2]) << 8)
+                | Int(tailData[lenStart + 3])
+            let xmlStart = lenStart + 4
+            let xmlLen = blobLen - 8
+            if xmlLen > 16 && xmlLen <= 131_072 && xmlStart + xmlLen <= tailData.endIndex {
+                let xmlData = tailData.subdata(in: xmlStart..<(xmlStart + xmlLen))
+                if let plist = try? PropertyListSerialization.propertyList(from: xmlData, format: nil) as? [String: Any],
+                   let groups = plist["com.apple.security.application-groups"] as? [String] {
+                    for g in groups {
+                        let clean = g.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty && !clean.contains("*") && !foundGroups.contains(clean) {
+                            foundGroups.append(clean)
+                        }
+                    }
+                }
+            }
+            searchStart = hit.upperBound
+        }
+        return foundGroups
+    }
+
+    /// Discovers ALL accessible App Group identifiers in deterministic host-first priority order so
+    /// `Meine.app` and `MeineWidgets.appex` ALWAYS converge on the exact same shared container.
+    static func discoverAllAccessibleAppGroupIDs() -> [String] {
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        let isExtension = Bundle.main.bundlePath.hasSuffix(".appex")
+            || bundleID.lowercased().contains(".widgets")
+            || bundleID.lowercased().contains(".meinewidgets")
+        let hostBundleCandidates = deriveHostBundleIDCandidates(from: bundleID, isExtension: isExtension)
+
+        var orderedCandidates: [String] = []
+        func enqueue(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !clean.contains("*"), !orderedCandidates.contains(clean) else { return }
+            orderedCandidates.append(clean)
+        }
+
+        // 1. Exact entitlements embedded in our own signed binary (highest authority!)
+        let binaryGroups = parseEmbeddedBinaryAppGroupIDs()
+        for g in binaryGroups where !g.lowercased().contains(".widgets") { enqueue(g) }
+
+        // 2. Host-derived canonical group IDs
+        for h in hostBundleCandidates { enqueue("group.\(h)") }
+        enqueue("group.app.meine.ios")
+
+        // 3. Provisioned App Groups from embedded.mobileprovision (concrete + expanded wildcards)
+        let (concreteProvisioned, wildcardPrefixes) = parseProvisionedAppGroupEntries()
+        // Prefer meine-matching non-.widgets groups first so multi-app dev certs stay deterministic
+        let sortedConcrete = concreteProvisioned.sorted { lhs, rhs in
+            let lScore = rankAppGroupCandidate(lhs, hostBundles: hostBundleCandidates)
+            let rScore = rankAppGroupCandidate(rhs, hostBundles: hostBundleCandidates)
+            if lScore != rScore { return lScore > rScore }
+            return lhs < rhs
+        }
+        for g in sortedConcrete { enqueue(g) }
+
+        for prefix in wildcardPrefixes {
+            for h in hostBundleCandidates { enqueue(prefix + h) }
+            enqueue(prefix + "app.meine.ios")
+            enqueue(prefix + "meine")
+            enqueue(prefix + "meine.ios")
+        }
+
+        // 4. Any remaining binary groups (even if named with .widgets)
+        for g in binaryGroups { enqueue(g) }
+
+        // Validate every candidate against FileManager.containerURL (returns non-nil ONLY if kernel grants sandbox access)
+        var accessible: [String] = []
+        for cand in orderedCandidates {
+            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: cand) {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    accessible.append(cand)
+                }
+            }
+        }
+        return accessible
+    }
+
+    private static func rankAppGroupCandidate(_ gid: String, hostBundles: [String]) -> Int {
+        let low = gid.lowercased()
+        var score = 0
+        if low == "group.app.meine.ios" { score += 500 }
+        for h in hostBundles {
+            if low == "group.\(h.lowercased())" { score += 450 }
+        }
+        if low.contains("meine") { score += 200 }
+        if low.contains(".widgets") { score -= 300 }
+        return score
+    }
+
+    static func discoverAppGroupID() -> String? {
+        discoverAllAccessibleAppGroupIDs().first
+    }
+
+    static func parseProvisionedAppGroupEntries(from data: Data? = nil) -> (concrete: [String], wildcardPrefixes: [String]) {
         let rawData: Data
         if let data {
             rawData = data
@@ -180,39 +319,67 @@ enum MeineWidgetAppGroup {
                   let loaded = try? Data(contentsOf: url) {
             rawData = loaded
         } else {
-            return []
+            return ([], [])
         }
 
         // Extract embedded XML plist between `<plist` and `</plist>` inside the CMS envelope
         guard let startRange = rawData.range(of: Data("<plist".utf8)),
               let endRange = rawData.range(of: Data("</plist>".utf8), options: .backwards, in: startRange.lowerBound..<rawData.endIndex) else {
-            return []
+            return ([], [])
         }
         let plistData = rawData.subdata(in: startRange.lowerBound..<endRange.upperBound)
         guard let obj = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
               let entitlements = obj["Entitlements"] as? [String: Any],
               let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
-            return []
+            return ([], [])
         }
-        return groups
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.contains("*") }
+        var concrete: [String] = []
+        var wildcards: [String] = []
+        for raw in groups {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.contains("*") {
+                if trimmed.hasSuffix("*") {
+                    let prefix = String(trimmed.dropLast())
+                    if prefix.hasPrefix("group.") && !wildcards.contains(prefix) {
+                        wildcards.append(prefix)
+                    }
+                }
+            } else if !concrete.contains(trimmed) {
+                concrete.append(trimmed)
+            }
+        }
+        return (concrete, wildcards)
+    }
+
+    static func parseProvisionedAppGroupIDs(from data: Data? = nil) -> [String] {
+        parseProvisionedAppGroupEntries(from: data).concrete
     }
 
     static func parseProvisionedAppGroupID(from data: Data? = nil) -> String? {
         parseProvisionedAppGroupIDs(from: data).first
     }
 
-    static func sharedContainerDirectory() -> URL {
-        if let gid = cachedGroupID,
-           let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: gid) {
-            return url
+    static func sharedContainerDirectories() -> [URL] {
+        var dirs: [URL] = []
+        for gid in cachedAccessibleGroupIDs {
+            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: gid),
+               !dirs.contains(url) {
+                dirs.append(url)
+            }
         }
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let fallback = base.appendingPathComponent("MeineWidgetSharedFallback", isDirectory: true)
-        try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
-        return fallback
+        if dirs.isEmpty {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            let fallback = base.appendingPathComponent("MeineWidgetSharedFallback", isDirectory: true)
+            try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+            dirs.append(fallback)
+        }
+        return dirs
+    }
+
+    static func sharedContainerDirectory() -> URL {
+        sharedContainerDirectories()[0]
     }
 
     static func snapshotURL() -> URL {
@@ -227,40 +394,91 @@ enum MeineWidgetAppGroup {
         sharedContainerDirectory().appendingPathComponent(commandFilename)
     }
 
+    /// Diagnostic description for Settings/Widget Studio so sideloading users can instantly see App Group sync health.
+    static func diagnosticsSummary() -> String {
+        if let primary = cachedGroupID {
+            if cachedAccessibleGroupIDs.count > 1 {
+                return "Đã kết nối App Group: \(primary) (+\(cachedAccessibleGroupIDs.count - 1) nhóm dự phòng)"
+            }
+            return "Đã kết nối App Group: \(primary)"
+        }
+        let binCount = parseEmbeddedBinaryAppGroupIDs().count
+        let provCount = parseProvisionedAppGroupIDs().count
+        return "Chưa có quyền App Group khả dụng (binary: \(binCount), profile: \(provCount)). Khi ký IPA bằng ESign/SideStore/AltStore cần bật App Group cho cả Meine và MeineWidgets."
+    }
+
     static func saveSnapshot(_ snapshot: MeineWidgetPlaybackSnapshot, artworkJPEG: Data? = nil, removeArtwork: Bool = false) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        let writeOpts: Data.WritingOptions = [.atomic, .noFileProtection]
+        let dirs = sharedContainerDirectories()
+
         if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: snapshotURL(), options: .atomic)
-            if let gid = cachedGroupID, let defaults = UserDefaults(suiteName: gid) {
-                defaults.set(data, forKey: snapshotFilename)
+            for dir in dirs {
+                try? data.write(to: dir.appendingPathComponent(snapshotFilename), options: writeOpts)
+            }
+            for gid in cachedAccessibleGroupIDs {
+                if let defaults = UserDefaults(suiteName: gid) {
+                    defaults.set(data, forKey: snapshotFilename)
+                    if removeArtwork {
+                        defaults.removeObject(forKey: artworkFilename)
+                    } else if let artworkJPEG, !artworkJPEG.isEmpty, artworkJPEG.count <= 96_000 {
+                        defaults.set(artworkJPEG, forKey: artworkFilename)
+                    }
+                    defaults.synchronize()
+                }
             }
         }
         if removeArtwork {
-            try? FileManager.default.removeItem(at: artworkURL())
+            for dir in dirs {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(artworkFilename))
+            }
         } else if let artworkJPEG, !artworkJPEG.isEmpty {
-            try? artworkJPEG.write(to: artworkURL(), options: .atomic)
+            for dir in dirs {
+                try? artworkJPEG.write(to: dir.appendingPathComponent(artworkFilename), options: writeOpts)
+            }
         }
     }
 
     static func loadSnapshot() -> MeineWidgetPlaybackSnapshot? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let data = try? Data(contentsOf: snapshotURL()),
-           let decoded = try? decoder.decode(MeineWidgetPlaybackSnapshot.self, from: data) {
-            return decoded
+        var best: MeineWidgetPlaybackSnapshot? = nil
+
+        func consider(_ data: Data?) {
+            guard let data, let decoded = try? decoder.decode(MeineWidgetPlaybackSnapshot.self, from: data) else { return }
+            if let existing = best {
+                if decoded.snapshotDate > existing.snapshotDate {
+                    best = decoded
+                }
+            } else {
+                best = decoded
+            }
         }
-        if let gid = cachedGroupID,
-           let defaults = UserDefaults(suiteName: gid),
-           let data = defaults.data(forKey: snapshotFilename),
-           let decoded = try? decoder.decode(MeineWidgetPlaybackSnapshot.self, from: data) {
-            return decoded
+
+        for dir in sharedContainerDirectories() {
+            consider(try? Data(contentsOf: dir.appendingPathComponent(snapshotFilename)))
         }
-        return nil
+        for gid in cachedAccessibleGroupIDs {
+            if let defaults = UserDefaults(suiteName: gid) {
+                consider(defaults.data(forKey: snapshotFilename))
+            }
+        }
+        return best
     }
 
     static func loadArtworkData() -> Data? {
-        try? Data(contentsOf: artworkURL())
+        for dir in sharedContainerDirectories() {
+            if let data = try? Data(contentsOf: dir.appendingPathComponent(artworkFilename)), !data.isEmpty {
+                return data
+            }
+        }
+        for gid in cachedAccessibleGroupIDs {
+            if let data = UserDefaults(suiteName: gid)?.data(forKey: artworkFilename), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
     }
 
     static func writePendingCommand(_ command: MeineWidgetCommand) {
@@ -268,7 +486,15 @@ enum MeineWidgetAppGroup {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(env) {
-            try? data.write(to: commandURL(), options: .atomic)
+            for dir in sharedContainerDirectories() {
+                try? data.write(to: dir.appendingPathComponent(commandFilename), options: [.atomic, .noFileProtection])
+            }
+            for gid in cachedAccessibleGroupIDs {
+                if let defaults = UserDefaults(suiteName: gid) {
+                    defaults.set(data, forKey: commandFilename)
+                    defaults.synchronize()
+                }
+            }
         }
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -280,12 +506,29 @@ enum MeineWidgetAppGroup {
     }
 
     static func consumePendingCommand() -> MeineWidgetCommand? {
-        let url = commandURL()
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        try? FileManager.default.removeItem(at: url)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let env = try? decoder.decode(MeineWidgetCommandEnvelope.self, from: data) else { return nil }
+        var rawData: Data? = nil
+        for dir in sharedContainerDirectories() {
+            let url = dir.appendingPathComponent(commandFilename)
+            if let data = try? Data(contentsOf: url) {
+                try? FileManager.default.removeItem(at: url)
+                rawData = data
+                break
+            }
+        }
+        if rawData == nil {
+            for gid in cachedAccessibleGroupIDs {
+                if let defaults = UserDefaults(suiteName: gid), let data = defaults.data(forKey: commandFilename) {
+                    defaults.removeObject(forKey: commandFilename)
+                    defaults.synchronize()
+                    rawData = data
+                    break
+                }
+            }
+        }
+        guard let data = rawData,
+              let env = try? decoder.decode(MeineWidgetCommandEnvelope.self, from: data) else { return nil }
         // Ignore stale commands older than 15 seconds
         guard abs(Date().timeIntervalSince(env.issuedAt)) <= 15 else { return nil }
         return env.command

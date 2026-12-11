@@ -110,21 +110,35 @@ struct MeineMusicWidgetEntry: TimelineEntry {
 
 // MARK: - Timeline Providers
 
+private func resolveWidgetSnapshot() -> MeineWidgetPlaybackSnapshot {
+    if let loaded = MeineWidgetAppGroup.loadSnapshot() {
+        return loaded
+    }
+    if MeineWidgetAppGroup.activeAppGroupID == nil {
+        var diag = MeineWidgetPlaybackSnapshot.placeholder
+        diag.title = "Chưa đồng bộ App Group"
+        diag.artist = "Bật App Group khi ký IPA (ESign / SideStore)"
+        diag.currentLyricLine = "Mở Meine → Widget Âm Nhạc để kiểm tra đồng bộ"
+        return diag
+    }
+    return .placeholder
+}
+
 private struct MeineDiscProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> MeineMusicWidgetEntry {
         MeineMusicWidgetEntry(date: Date(), snapshot: .placeholder, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
     }
 
     func snapshot(for configuration: MeineDiscWidgetConfigIntent, in context: Context) async -> MeineMusicWidgetEntry {
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         return MeineMusicWidgetEntry(date: Date(), snapshot: snap, discStyle: configuration.style, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
     }
 
     func timeline(for configuration: MeineDiscWidgetConfigIntent, in context: Context) async -> Timeline<MeineMusicWidgetEntry> {
         let now = Date()
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         let entry = MeineMusicWidgetEntry(date: now, snapshot: snap, discStyle: configuration.style, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
-        let nextRefresh = snap.isPlaying ? now.addingTimeInterval(60) : now.addingTimeInterval(15 * 60)
+        let nextRefresh = snap.isPlaying ? now.addingTimeInterval(45) : now.addingTimeInterval(15 * 60)
         return Timeline(entries: [entry], policy: .after(nextRefresh))
     }
 }
@@ -135,15 +149,15 @@ private struct MeineRetroProvider: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: MeineRetroWidgetConfigIntent, in context: Context) async -> MeineMusicWidgetEntry {
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         return MeineMusicWidgetEntry(date: Date(), snapshot: snap, discStyle: .cd, retroStyle: configuration.style, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
     }
 
     func timeline(for configuration: MeineRetroWidgetConfigIntent, in context: Context) async -> Timeline<MeineMusicWidgetEntry> {
         let now = Date()
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         let entry = MeineMusicWidgetEntry(date: now, snapshot: snap, discStyle: .cd, retroStyle: configuration.style, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
-        let nextRefresh = snap.isPlaying ? now.addingTimeInterval(60) : now.addingTimeInterval(15 * 60)
+        let nextRefresh = snap.isPlaying ? now.addingTimeInterval(45) : now.addingTimeInterval(15 * 60)
         return Timeline(entries: [entry], policy: .after(nextRefresh))
     }
 }
@@ -154,13 +168,13 @@ private struct MeineCardProvider: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: MeineCardWidgetConfigIntent, in context: Context) async -> MeineMusicWidgetEntry {
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         return MeineMusicWidgetEntry(date: Date(), snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: configuration.style, lyricsTheme: .artwork, showTranslation: true)
     }
 
     func timeline(for configuration: MeineCardWidgetConfigIntent, in context: Context) async -> Timeline<MeineMusicWidgetEntry> {
         let now = Date()
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         let entry = MeineMusicWidgetEntry(date: now, snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: configuration.style, lyricsTheme: .artwork, showTranslation: true)
         let nextRefresh = snap.isPlaying ? now.addingTimeInterval(45) : now.addingTimeInterval(15 * 60)
         return Timeline(entries: [entry], policy: .after(nextRefresh))
@@ -173,13 +187,13 @@ private struct MeineLyricsProvider: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: MeineLyricsWidgetConfigIntent, in context: Context) async -> MeineMusicWidgetEntry {
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         return MeineMusicWidgetEntry(date: Date(), snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: configuration.theme, showTranslation: configuration.showTranslation)
     }
 
     func timeline(for configuration: MeineLyricsWidgetConfigIntent, in context: Context) async -> Timeline<MeineMusicWidgetEntry> {
         let now = Date()
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         let dates = MeineWidgetPlaybackSnapshot.buildScheduledLyricDates(for: snap, from: now, maxEntries: 35, minSpacingSeconds: 1.5)
         let entries = dates.map { dt in
             MeineMusicWidgetEntry(
@@ -205,13 +219,13 @@ private struct MeineLockScreenProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MeineMusicWidgetEntry) -> Void) {
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         completion(MeineMusicWidgetEntry(date: Date(), snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .midnight, showTranslation: false))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<MeineMusicWidgetEntry>) -> Void) {
         let now = Date()
-        let snap = MeineWidgetAppGroup.loadSnapshot() ?? .placeholder
+        let snap = resolveWidgetSnapshot()
         let dates = MeineWidgetPlaybackSnapshot.buildScheduledLyricDates(for: snap, from: now, maxEntries: 20, minSpacingSeconds: 2.5)
         let entries = dates.map { dt in
             MeineMusicWidgetEntry(date: dt, snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .midnight, showTranslation: false)
@@ -245,7 +259,7 @@ private extension Color {
 
 private let widgetOpenPlayerURL = URL(string: "meine://widget/open-player")!
 
-/// Lazily reads downsampled `<= 240px` JPEG artwork directly from the shared App Group disk file.
+/// Lazily reads downsampled `<= 240px` JPEG artwork directly from the shared App Group disk file or UserDefaults fallback.
 private struct MeineWidgetArtworkView: View {
     var hasArtworkFile: Bool
     var accent: Color
