@@ -2681,12 +2681,15 @@ enum MeineNativeMusicEngine {
     }
 
     static func resolveSoundCloudStream(transcodeURL: String) async -> MeineResolvedAudioStream? {
-        guard !transcodeURL.isEmpty, let cid = await SoundCloudClientIDStore.shared.getClientID() else { return nil }
+        guard !transcodeURL.isEmpty,
+              !transcodeURL.lowercased().contains("/preview/"),
+              let cid = await SoundCloudClientIDStore.shared.getClientID() else { return nil }
         let sep = transcodeURL.contains("?") ? "&" : "?"
         let full = "\(transcodeURL)\(sep)client_id=\(cid)"
         guard let data = await fetchWithSoundCloudRetry(urlStr: full),
               let url = JSONValue.decodeFast(from: data)?["url"]?.string,
-              url.hasPrefix("http") else { return nil }
+              url.hasPrefix("http"),
+              !url.lowercased().contains("/preview/") else { return nil }
         let isHLS = url.lowercased().contains(".m3u8")
         return MeineResolvedAudioStream(
             streamURL: url,
@@ -2904,7 +2907,7 @@ enum MeineNativeMusicEngine {
            let direct = parsed.extraURL, !direct.isEmpty {
             return MeineResolvedAudioStream(streamURL: direct, headers: [:], actualQuality: .high320, mimeHint: "audio/mpeg", lyrics: nil, isPreview: false, providerName: "Audius Cross-Match")
         }
-        // 3) Cross-match via SoundCloud
+        // 3) Cross-match via SoundCloud (strict full-track only, never 30s previews)
         let scTracks = await fetchSoundCloudCatalog(page: 1, query: q)
         if let hit = bestDurationMatch(candidates: scTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration),
            let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
@@ -2912,16 +2915,7 @@ enum MeineNativeMusicEngine {
            let scStream = await resolveSoundCloudStream(transcodeURL: transcode) {
             return scStream
         }
-        // 4) Refresh Deezer track API for an unexpired preview URL (marked isPreview = true!)
-        if let u = URL(string: "https://api.deezer.com/track/\(payload.trackID)"),
-           let (data, _) = try? await MeineNetwork.apiSession.data(from: u),
-           let freshPreview = JSONValue.decodeFast(from: data)?["preview"]?.string,
-           freshPreview.hasPrefix("http") {
-            return MeineResolvedAudioStream(streamURL: freshPreview, headers: [:], actualQuality: .standard128, mimeHint: "audio/mpeg", lyrics: nil, isPreview: true, providerName: "Deezer Preview 30s")
-        }
-        if let fallback = payload.extraURL, fallback.hasPrefix("http") {
-            return MeineResolvedAudioStream(streamURL: fallback, headers: [:], actualQuality: .standard128, mimeHint: "audio/mpeg", lyrics: nil, isPreview: true, providerName: "Deezer Preview 30s")
-        }
+        // Never fall back to 30s Deezer preview clips — only full-length tracks are allowed.
         return nil
     }
 
