@@ -1,260 +1,46 @@
 {
   "schema": "meine.music.repo.v2",
   "category": "music",
-  "name": "Meine Nhạc (V-Pop Hot · Hi-Fi Full-Track)",
-  "description": "Kho nguồn nhạc đã lọc sạch nguồn chết và bản preview 30s — ưu tiên BXH Nhạc Việt ZingChart Top 100, Top 50 Apple VN, FLAC/320k Full-Track và lời bài hát đồng bộ từng chữ.",
+  "name": "Meine Nhạc (BXH Apple Music · Spotify · V-Pop Hot)",
+  "description": "Kho nguồn nhạc thuần túy (lời bài hát được tự động ghép qua API trong trình phát) — ưu tiên trang chủ theo BXH Apple Music Top 50 VN, Spotify Top 50 VN & Global, ZingChart Top 100 · Hi-Fi 320k/FLAC trọn bài.",
   "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music",
-  "verifiedAt": "2026-12-10",
+  "verifiedAt": "2026-12-11",
   "plugins": [
     {
-      "id": "spotify_vn_charts",
-      "key": "spotify_vn",
-      "name": "Spotify (Việt Nam & Global · Full Track)",
-      "author": "Meine Audio Team",
-      "version": "1.0.0",
-      "engine": "musicfree",
-      "kind": "music",
-      "file": "sources/meine/music/mf_spotify.js",
-      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_spotify.js",
-      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_spotify.js",
-      "description": "Spotify Top 50 Việt Nam, Viral 50 VN & Global Top 50 · Tự động tìm Hi-Fi Full Track (Không Preview 30s)"
-    },
-    {
-      "id": "apple_music_charts",
       "key": "apple_music_vn",
-      "name": "Apple Music (Việt Nam & Toàn Cầu · Full Track)",
-      "author": "Meine Audio Team",
-      "version": "1.0.1",
+      "name": "Apple Music · BXH Top 50 VN & Toàn Cầu",
       "engine": "musicfree",
-      "kind": "music",
-      "file": "sources/meine/music/mf_apple_music.js",
-      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_apple_music.js",
-      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_apple_music.js",
-      "description": "BXH Apple Music Việt Nam, US-UK, UK, K-Pop, J-Pop · Hi-Fi 320k/FLAC (Không Preview 30s)"
-    },
-    {
-      "id": "youtube_music_vn",
-      "key": "youtube_music_vn",
-      "name": "YouTube Music (V-Pop Hot & Global · Full Audio)",
-      "author": "Meine Audio Team",
-      "version": "1.0.1",
-      "engine": "musicfree",
-      "kind": "music",
-      "file": "sources/meine/music/mf_youtube_music.js",
-      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_youtube_music.js",
-      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_youtube_music.js",
-      "description": "V-Pop Thịnh Hành YouTube VN, Remix & Ballad Chill · Full Audio 320k/FLAC"
-    },
-    {
-      "id": "deezer_charts_vn",
-      "key": "deezer_charts_vn",
-      "name": "Deezer Charts (Việt Nam & Global · Full Track)",
-      "author": "Meine Audio Team",
-      "version": "1.0.0",
-      "engine": "musicfree",
-      "kind": "music",
-      "file": "sources/meine/music/mf_deezer_charts.js",
-      "url": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_deezer_charts.js",
-      "scriptURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/music/mf_deezer_charts.js",
-      "description": "Deezer Top Vietnam & Global Top 50 · Full Track 320k/FLAC (Không Preview 30s)"
-    },
-    {
-      "key": "mf_lrcmux",
-      "name": "LrcMux (Word-Synced)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
+      "role": "hybrid",
+      "tab": "recommended",
       "recommended": true,
-      "origin": "API · LrcMux",
-      "version": "1.0.0",
-      "file": "mf_lrcmux.js",
+      "origin": "Meine · Apple Music",
+      "version": "1.0.2",
+      "file": "mf_apple_music.js",
       "badges": [
-        "Word-Sync",
-        "ELRC",
-        "Global"
+        "Apple Top 50 VN",
+        "US-UK / K-Pop",
+        "Full Track",
+        "FLAC/320k"
       ],
-      "description": "API lời bài hát đồng bộ từng chữ (Word-Synced ELRC) từ api.lrcmux.dev — hỗ trợ nhạc Việt, US-UK, K-Pop, J-Pop."
+      "description": "BXH Apple Music Top 50 Việt Nam, US-UK, UK, Hàn Quốc & Nhật Bản thời gian thực — tự động phát bản đầy đủ 320k/FLAC, không preview 30s."
     },
     {
-      "key": "mf_megalobiz",
-      "name": "Megalobiz Lyrics",
+      "key": "spotify_vn",
+      "name": "Spotify · Top 50 Việt Nam & Global",
       "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
+      "role": "hybrid",
+      "tab": "recommended",
       "recommended": true,
-      "origin": "API · Megalobiz",
-      "version": "1.0.0",
-      "file": "mf_megalobiz.js",
+      "origin": "Meine · Spotify Charts",
+      "version": "1.0.2",
+      "file": "mf_spotify.js",
       "badges": [
-        "Synced LRC",
-        "Global"
+        "Spotify Top 50 VN",
+        "Viral 50",
+        "Global",
+        "Full Track"
       ],
-      "description": "Kho lời bài hát LRC đồng bộ thời gian chính xác từ api.megalobiz.com."
-    },
-    {
-      "key": "mf_geciqianxun",
-      "name": "GeciQianXun Lyrics (歌词千寻)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "0.0.0",
-      "file": "mf_geciqianxun.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "API lời bài hát đồng bộ thời gian (ưu tiên Megalobiz & LrcMux)."
-    },
-    {
-      "key": "mf_geciwang",
-      "name": "GeciWang Lyrics (歌词网)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "0.0.0",
-      "file": "mf_geciwang.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "API lời bài hát tự động (ưu tiên LrcMux Word-Sync & dự phòng Lyrics API)."
-    },
-    {
-      "key": "mf_lrc_migu",
-      "name": "MiGu Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
-      "file": "mf_lrc_migu.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Kho lời bài hát đồng bộ LRC từ MiGu Music."
-    },
-    {
-      "key": "mf_lrc_netease",
-      "name": "NetEase Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
-      "file": "mf_lrc_netease.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Lời bài hát song ngữ (LRC + dịch nghĩa) trực tiếp từ NetEase Cloud Music."
-    },
-    {
-      "key": "mf_lrc_qishui",
-      "name": "QiShui Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
-      "file": "mf_lrc_qishui.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Kho lời bài hát đồng bộ LRC từ QiShui Music."
-    },
-    {
-      "key": "mf_lrc_streetvoice",
-      "name": "StreetVoice Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
-      "file": "mf_lrc_streetvoice.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Lời bài hát Indie & châu Á đồng bộ từ StreetVoice."
-    },
-    {
-      "key": "mf_lrc_udio",
-      "name": "Udio Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "0.0.0",
-      "file": "mf_lrc_udio.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Lời bài hát đồng bộ tự động từ Udio."
-    },
-    {
-      "key": "mf_lrc_wangyi",
-      "name": "WangYi Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "2025.09.14",
-      "file": "mf_lrc_wangyi.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Lời bài hát đồng bộ thời gian chuẩn NetEase Cloud Music."
-    },
-    {
-      "key": "mf_lrc_xiaogou",
-      "name": "XiaoGou Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "0.3.0",
-      "file": "mf_lrc_xiaogou.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Kho lời bài hát đồng bộ LRC từ KuGou (XiaoGou)."
-    },
-    {
-      "key": "mf_lrc_xiaoyun",
-      "name": "XiaoYun Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "0.3.0",
-      "file": "mf_lrc_xiaoyun.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Kho lời bài hát đồng bộ LRC từ XiaoYun."
-    },
-    {
-      "key": "mf_lrc_zongzi",
-      "name": "ZongZi Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "20.10.38",
-      "file": "mf_lrc_zongzi.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Kho lời bài hát tổng hợp đa nguồn từ ZongZi."
+      "description": "BXH Spotify Top 50 Việt Nam, Viral 50 VN, Hot Hits Vietnam & Global Top 50 — tự động ghép luồng Hi-Fi 320k/FLAC trọn bài."
     },
     {
       "key": "mf_vpop_zingchart",
@@ -273,6 +59,41 @@
         "Zing LRC"
       ],
       "description": "BXH #zingchart Top 100 Việt Nam thời gian thực, Top 50 Apple VN & V-Pop Hot — phát 100% trọn bài (FLAC/320k) kèm lời đồng bộ."
+    },
+    {
+      "key": "youtube_music_vn",
+      "name": "YouTube Music · V-Pop Thịnh Hành & Global",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "recommended",
+      "recommended": true,
+      "origin": "Meine · YouTube Music",
+      "version": "1.0.2",
+      "file": "mf_youtube_music.js",
+      "badges": [
+        "V-Pop Hot",
+        "MV Audio",
+        "Remix",
+        "Full Track"
+      ],
+      "description": "V-Pop Thịnh Hành YouTube VN, Nhạc Trẻ Remix, Ballad Chill & US-UK Hot — phát Full Audio 320k/FLAC."
+    },
+    {
+      "key": "deezer_charts_vn",
+      "name": "Deezer Charts · Top Toàn Cầu & US-UK",
+      "engine": "musicfree",
+      "role": "hybrid",
+      "tab": "recommended",
+      "recommended": true,
+      "origin": "Meine · Deezer Charts",
+      "version": "1.0.1",
+      "file": "mf_deezer_charts.js",
+      "badges": [
+        "Global Top 50",
+        "US-UK",
+        "Full Track"
+      ],
+      "description": "BXH Deezer Global Top 50 & Top Worldwide — tự động phát bản đầy đủ 320k/FLAC, không preview 30s."
     },
     {
       "key": "mf_apple_vn_top",
