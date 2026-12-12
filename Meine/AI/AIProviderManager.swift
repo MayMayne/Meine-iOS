@@ -65,6 +65,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
     case elevenLabs
     case azureSpeech
     case localTTS
+    case localOnDevice
 
     var id: String { rawValue }
 
@@ -86,6 +87,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .elevenLabs: return "ElevenLabs"
         case .azureSpeech: return "Azure Speech"
         case .localTTS: return "Local TTS (LAN)"
+        case .localOnDevice: return "AI Cục bộ (Offline)"
         }
     }
 
@@ -107,6 +109,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .elevenLabs: return "Giọng nói đa ngôn ngữ"
         case .azureSpeech: return "Giọng Việt Hoài My / Nam Minh"
         case .localTTS: return "Kokoro / Piper / XTTS mạng LAN"
+        case .localOnDevice: return "TTSVN & VieNeu-TTS v3 chạy trực tiếp trên máy"
         }
     }
 
@@ -126,6 +129,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .ollamaLocal: return "desktopcomputer"
         case .customOpenAI: return "slider.horizontal.3"
         case .elevenLabs, .azureSpeech, .localTTS: return "waveform.circle"
+        case .localOnDevice: return "cpu.fill"
         }
     }
 
@@ -145,6 +149,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .ollamaLocal: return "#177A94"
         case .customOpenAI: return "#219EBC"
         case .elevenLabs, .azureSpeech, .localTTS: return "#9333EA"
+        case .localOnDevice: return "#059669"
         }
     }
 
@@ -156,6 +161,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .elevenLabs: return .elevenLabs
         case .azureSpeech: return .azureSpeech
         case .localTTS: return .localKokoro
+        case .localOnDevice: return .localOnDevice
         default: return .openAICompatible
         }
     }
@@ -193,6 +199,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .elevenLabs: return "https://api.elevenlabs.io"
         case .azureSpeech: return "https://eastasia.tts.speech.microsoft.com"
         case .localTTS: return "http://192.168.1.10:8880"
+        case .localOnDevice: return "localai://ttsvn"
         }
     }
 
@@ -234,6 +241,8 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
             return ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"]
         case .localTTS:
             return ["kokoro-v1", "vi_VN-vais1000-medium"]
+        case .localOnDevice:
+            return ["ttsvn-vits", "vieneu-v3-nano"]
         }
     }
 
@@ -255,6 +264,8 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
             return [.oauthDeviceCode, .apiKey, .manualBearer]
         case .ollamaLocal, .localTTS:
             return [.keyless, .apiKey]
+        case .localOnDevice:
+            return [.keyless]
         case .customOpenAI:
             return [.apiKey, .oauthPKCE, .oauthDeviceCode, .manualBearer, .keyless]
         case .xyris, .deepSeek, .groq, .elevenLabs, .azureSpeech:
@@ -268,7 +279,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var defaultAppendV1Suffix: Bool {
         switch self {
-        case .githubCopilot, .antigravity: return false
+        case .githubCopilot, .antigravity, .localOnDevice: return false
         default: return true
         }
     }
@@ -376,7 +387,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .githubCopilot: raw = "https://github.com/login/device"
         case .elevenLabs: raw = "https://elevenlabs.io/app/settings/api-keys"
         case .azureSpeech: raw = "https://portal.azure.com"
-        case .ollamaLocal, .customOpenAI, .localTTS: raw = nil
+        case .ollamaLocal, .customOpenAI, .localTTS, .localOnDevice: raw = nil
         }
         return raw.flatMap(URL.init(string:))
     }
@@ -650,7 +661,7 @@ enum AIKeyClipboardDetector {
         case .customOpenAI:
             if candidate.hasPrefix("sk-") || candidate.hasPrefix("AIza") || candidate.hasPrefix("gsk_") || candidate.hasPrefix("ya29.") { return candidate }
             return candidate.count >= 28 && candidate.allSatisfy({ $0.isASCII && !$0.isWhitespace }) ? candidate : nil
-        case .ollamaLocal, .localTTS:
+        case .ollamaLocal, .localTTS, .localOnDevice:
             return nil
         }
     }
@@ -2625,7 +2636,7 @@ struct ManageProvidersView: View {
                     }
 
                     if let activeTTS = app.activeTTSProviderInstance {
-                        if activeTTS.speechModels.count > 1 {
+                        if activeTTS.vendor != .localOnDevice && activeTTS.speechModels.count > 1 {
                             Picker("Model giọng đọc AI", selection: Binding(
                                 get: { activeTTS.effectiveSpeechModel },
                                 set: { nextSpeech in
@@ -2639,18 +2650,23 @@ struct ManageProvidersView: View {
                                 }
                             }
                         }
-                        let voicePresets = AIVoicePreset.presets(for: activeTTS.vendor)
+                        let voicePresets = AIVoicePreset.presets(forInstance: activeTTS)
                         if !voicePresets.isEmpty {
                             Picker("Giọng AI mặc định", selection: Binding(
                                 get: {
-                                    voicePresets.contains(where: { $0.id == activeTTS.ttsVoiceID })
-                                        ? activeTTS.ttsVoiceID
+                                    voicePresets.contains(where: { $0.id.caseInsensitiveCompare(activeTTS.ttsVoiceID) == .orderedSame })
+                                        ? (voicePresets.first(where: { $0.id.caseInsensitiveCompare(activeTTS.ttsVoiceID) == .orderedSame })?.id ?? activeTTS.ttsVoiceID)
                                         : (voicePresets.first?.id ?? activeTTS.ttsVoiceID)
                                 },
                                 set: { nextVoice in
-                                    var updated = activeTTS
-                                    updated.ttsVoiceID = nextVoice
-                                    app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                    if activeTTS.vendor == .localOnDevice {
+                                        LocalAIModelManager.shared.preferredLocalTTSVoice = nextVoice
+                                        app.persistSoon()
+                                    } else {
+                                        var updated = activeTTS
+                                        updated.ttsVoiceID = nextVoice
+                                        app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                    }
                                 }
                             )) {
                                 ForEach(voicePresets) { v in

@@ -27,12 +27,25 @@ struct CinemaPlayerView: View {
     @State private var lastKnownDriveIdentity: (itemID: String, fileID: String, resourceKey: String?)? = nil
     @State private var playbackErrorMessage: String? = nil
     @State private var activeMirrorIndex: Int = 0
+    @State private var runtimeExtraMirrors: [String] = []
+    @State private var triedEditionItemIDs: Set<String> = []
     @State private var chrome = true
     @State private var webPlayerCandidates: [VBookUpstreamEngine.VBookWebPlayerCandidate] = []
     @State private var activeWebCandidateIndex: Int = 0
     @State private var usingWebPlayer: Bool = false
     @State private var webPlayerLoading: Bool = false
     @State private var webPlayerReloadToken: Int = 0
+
+    private var effectiveMirrors: [String] {
+        var seen: Set<String> = []
+        var out: [String] = []
+        for m in activeItem.mirrors + runtimeExtraMirrors where !m.isEmpty {
+            if seen.insert(m).inserted {
+                out.append(m)
+            }
+        }
+        return out
+    }
 
     private var effectiveEngineMode: CinemaEngineMode {
         sessionEngineOverride ?? engineMode
@@ -391,10 +404,24 @@ struct CinemaPlayerView: View {
                     }
                 }
             }
+            .onChange(of: clock.isSliderScrubbing) { _, scrubbing in
+                if scrubbing {
+                    hideWork?.cancel()
+                    hideWork = nil
+                } else if chrome {
+                    armHide()
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     persist()
                     subtitleTranslator.saveContextMetadata()
+                    host.teardownScrubPreviewPlayer()
+                }
+            }
+            .onChange(of: app.cinemaSession.isPiPActive) { _, active in
+                if active {
+                    host.teardownScrubPreviewPlayer()
                 }
             }
             .onChange(of: host.isPlaying) { _, isPlaying in
@@ -697,9 +724,7 @@ struct CinemaPlayerView: View {
             if !webPlayerCandidates.isEmpty {
                 Button {
                     HapticTap.selection()
-                    host.stopAll()
-                    playbackErrorMessage = nil
-                    usingWebPlayer = true
+                    activateWebPlayerFallback()
                 } label: {
                     Label("Mở trình phát Web", systemImage: "safari.fill")
                         .font(.subheadline.weight(.semibold))
@@ -710,6 +735,29 @@ struct CinemaPlayerView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+            }
+
+            let strictSiblings = strictSiblingEditionMatches.filter { $0.item.id != activeItem.id }
+            if !isLiveChannel && !strictSiblings.isEmpty {
+                Menu {
+                    ForEach(strictSiblings, id: \.item.id) { pair in
+                        Button {
+                            HapticTap.selection()
+                            switchToEdition(pair.item, label: pair.edition)
+                        } label: {
+                            Label("Server \(pair.edition)", systemImage: "server.rack")
+                        }
+                    }
+                } label: {
+                    Label("Đổi Server (\(strictSiblings.count))", systemImage: "server.rack")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(Color.white.opacity(0.20), in: Capsule())
+                        .overlay(Capsule().strokeBorder(hudCyan.opacity(0.45), lineWidth: 0.75))
+                        .contentShape(Capsule())
+                }
             }
 
             if hasDriveID {
@@ -753,9 +801,30 @@ struct CinemaPlayerView: View {
         }
     }
 
+    private func activateWebPlayerFallback(candidateIndex: Int = 0, reasonHUD: String? = nil) {
+        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
+        if app.cinemaSession.isPiPActive {
+            _ = app.cinemaSession.togglePiP()
+        }
+        subtitleTTS.stop()
+        if liveSTT.isRunning {
+            liveSTT.stop(dsp: host.audioDSP)
+        }
+        hardsubOCR.stopAll()
+        host.stopAll()
+        activeWebCandidateIndex = min(max(candidateIndex, 0), max(0, webPlayerCandidates.count - 1))
+        isResolvingStream = false
+        playbackErrorMessage = nil
+        usingWebPlayer = true
+        if let reasonHUD, !reasonHUD.isEmpty {
+            app.showHUD(reasonHUD)
+        }
+    }
+
     @ViewBuilder
     private func webPlayerTopBar(insets: EdgeInsets) -> some View {
         let safeIdx = min(max(activeWebCandidateIndex, 0), max(0, webPlayerCandidates.count - 1))
+        let strictSiblings = strictSiblingEditionMatches
         HStack(spacing: 10) {
             Button {
                 HapticTap.light()
@@ -776,25 +845,56 @@ struct CinemaPlayerView: View {
 
             Spacer(minLength: 4)
 
-            if webPlayerCandidates.count > 1 {
+            if webPlayerCandidates.count > 1 || strictSiblings.count > 1 || cachedResolvedPlayURL != nil {
                 Menu {
-                    ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
+                    if webPlayerCandidates.count > 1 {
+                        Section("Trình phát Web") {
+                            ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
+                                Button {
+                                    HapticTap.selection()
+                                    activeWebCandidateIndex = idx
+                                } label: {
+                                    if idx == safeIdx {
+                                        Label(cand.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(cand.title)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if strictSiblings.count > 1 {
+                        Section("Server khác") {
+                            ForEach(strictSiblings, id: \.item.id) { pair in
+                                Button {
+                                    HapticTap.selection()
+                                    if pair.item.id != activeItem.id {
+                                        switchToEdition(pair.item, label: pair.edition)
+                                    }
+                                } label: {
+                                    if pair.item.id == activeItem.id {
+                                        Label(pair.edition, systemImage: "checkmark")
+                                    } else {
+                                        Text(pair.edition)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cachedResolvedPlayURL != nil {
                         Button {
                             HapticTap.selection()
-                            activeWebCandidateIndex = idx
+                            usingWebPlayer = false
+                            boot(for: activeItem, forceReload: true, preserveDiskCache: true)
                         } label: {
-                            if idx == safeIdx {
-                                Label(cand.title, systemImage: "checkmark")
-                            } else {
-                                Text(cand.title)
-                            }
+                            Label("Thử lại trình phát gốc", systemImage: "play.tv")
                         }
                     }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "server.rack")
                             .font(.caption.weight(.semibold))
-                        Text(webPlayerCandidates[safeIdx].title)
+                        Text(webPlayerCandidates.indices.contains(safeIdx) ? webPlayerCandidates[safeIdx].title : "Server")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                     }
@@ -1223,6 +1323,55 @@ struct CinemaPlayerView: View {
                             .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Chuyển bản Vietsub / Lồng Tiếng")
+                    }
+                    let mirrors = effectiveMirrors
+                    if !isLiveChannel && (!mirrors.isEmpty || !webPlayerCandidates.isEmpty) {
+                        Menu {
+                            if !mirrors.isEmpty {
+                                Section("Luồng dự phòng") {
+                                    ForEach(Array(mirrors.enumerated()), id: \.offset) { idx, rawMirror in
+                                        Button {
+                                            HapticTap.selection()
+                                            Task { await switchToManualMirror(rawMirror, index: idx) }
+                                        } label: {
+                                            Label("Luồng dự phòng #\(idx + 1)", systemImage: "bolt.horizontal.circle")
+                                        }
+                                    }
+                                }
+                            }
+                            if !webPlayerCandidates.isEmpty {
+                                Section("Trình phát Web nhúng") {
+                                    ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
+                                        Button {
+                                            HapticTap.selection()
+                                            activateWebPlayerFallback(candidateIndex: idx)
+                                        } label: {
+                                            Label(cand.title, systemImage: "safari.fill")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "server.rack")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(hudCyan)
+                                Text("Server")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(hudCyan.opacity(0.40), lineWidth: 0.75))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Đổi server hoặc luồng dự phòng")
                     }
                     if liveChannelPool.count > 1 {
                         IconButton(
@@ -2064,7 +2213,7 @@ struct CinemaPlayerView: View {
                                     }
                                 }
                                 if let activeTTS = app.activeTTSProviderInstance {
-                                    let presets = AIVoicePreset.presets(for: activeTTS.vendor)
+                                    let presets = AIVoicePreset.presets(forInstance: activeTTS)
                                     let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
                                     let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
                                     if !presets.isEmpty {
@@ -2074,6 +2223,9 @@ struct CinemaPlayerView: View {
                                                     let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
                                                     MeineChoiceChip(title: p.name, isSelected: sel) {
                                                         app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                        if activeTTS.vendor == .localOnDevice {
+                                                            LocalAIModelManager.shared.preferredLocalTTSVoice = p.id
+                                                        }
                                                         subtitleTTS.handleSeek()
                                                         app.persistSoon()
                                                     }
@@ -2352,18 +2504,20 @@ struct CinemaPlayerView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button {
-                        HapticTap.light()
-                        activeModal = nil
-                        persist()
-                        app.cinemaSession.aspectMode = aspectMode
-                        app.cinemaSession.videoSize = videoSize
-                        app.cinemaSession.minimizeToMiniPlayer()
-                        dismiss()
-                    } label: {
-                        Label("Thu nhỏ góc", systemImage: "arrow.down.right.and.arrow.up.left")
+                    if !usingWebPlayer {
+                        Button {
+                            HapticTap.light()
+                            activeModal = nil
+                            persist()
+                            app.cinemaSession.aspectMode = aspectMode
+                            app.cinemaSession.videoSize = videoSize
+                            app.cinemaSession.minimizeToMiniPlayer()
+                            dismiss()
+                        } label: {
+                            Label("Thu nhỏ góc", systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     }
-                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
                     let isSavedInVault = app.inVault(sourceID: sourceID, item: activeItem)
                     Button {
@@ -3916,6 +4070,8 @@ struct CinemaPlayerView: View {
                         } else if !isLiveChannel && abs(dx) >= abs(dy) {
                             if dragStartSeconds == nil {
                                 dragStartSeconds = clock.seconds
+                                hideWork?.cancel()
+                                hideWork = nil
                             }
                             let base = dragStartSeconds ?? clock.seconds
                             let span = max(clock.length, 30)
@@ -3961,13 +4117,19 @@ struct CinemaPlayerView: View {
 
     private func clearScrub() {
         scrubOverlay.clear()
+        if chrome { armHide() }
     }
 
     private func requestThumbnail(at targetSeconds: Double) {
-        guard !host.usingVLC, abs(targetSeconds - scrubOverlay.lastThumbRequestSecond) >= 2.0 else { return }
+        guard !host.usingVLC else { return }
+        if let warm = host.cachedThumbnail(near: targetSeconds, duration: clock.length) {
+            scrubOverlay.thumbnail = warm
+        }
+        guard abs(targetSeconds - scrubOverlay.lastThumbRequestSecond) >= 1.5 else { return }
         scrubOverlay.lastThumbRequestSecond = targetSeconds
         Task {
-            if let img = await host.generateThumbnail(at: targetSeconds) {
+            if let img = await host.generateThumbnail(at: targetSeconds, duration: clock.length),
+               scrubOverlay.label != nil {
                 scrubOverlay.thumbnail = img
             }
         }
@@ -4162,14 +4324,130 @@ struct CinemaPlayerView: View {
         return AppModel.siblingEditionMatches(for: activeItem, in: rows)
     }
 
+    private var strictSiblingEditionMatches: [(edition: String, item: CatalogItem)] {
+        guard let series = activeItem.seriesID, !series.isEmpty else { return [] }
+        let rows = app.itemsForSeries(series, sourceID: sourceID)
+        return AppModel.siblingEditionMatches(for: activeItem, in: rows, strictSameEpisode: true)
+    }
+
     private func switchToEdition(_ target: CatalogItem, label: String) {
         let resumeMark = clock.seconds > 1 ? clock.seconds : nil
         persist()
+        triedEditionItemIDs.removeAll()
         activeItem = target
         cachedNextEpisode = computeNextEpisode(for: target)
         cachedNextEpisodeSourceItemID = target.id
         app.showHUD("Đã chuyển sang bản \(label)")
         boot(for: target, resumeAt: resumeMark)
+    }
+
+    private func switchToManualMirror(_ rawMirror: String, index: Int) async {
+        let resumeSec = clock.seconds
+        let gen = bootGeneration
+        var mirrorURL: URL?
+        var mirrorMimeType: String? = nil
+        if VaxUpstreamEngine.isVideoScheme(rawMirror) {
+            if let resolvedMirror = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                videoSchemeURL: rawMirror,
+                mirrors: [],
+                allowWebViewSniff: true
+            ), let parsedURL = MediaLocator.url(for: resolvedMirror.streamURL) {
+                if !resolvedMirror.headers.isEmpty {
+                    if let h = parsedURL.host {
+                        CloudHTTPAuthRegistry.shared.register(
+                            host: h,
+                            headers: resolvedMirror.headers,
+                            allowHTTP: parsedURL.scheme?.lowercased() == "http",
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: resolvedMirror.streamURL,
+                        headers: resolvedMirror.headers,
+                        sourceID: sourceID.rawValue
+                    )
+                }
+                mirrorURL = parsedURL
+                mirrorMimeType = resolvedMirror.mimeType
+            }
+        } else if rawMirror.hasPrefix("vbook://chap|") {
+            if let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: rawMirror) {
+                if !resolvedVBook.webCandidates.isEmpty && (resolvedVBook.prefersWebView || resolvedVBook.streamURL == nil) {
+                    guard bootGeneration == gen else { return }
+                    webPlayerCandidates = resolvedVBook.webCandidates
+                    activateWebPlayerFallback(reasonHUD: "Đã chuyển luồng dự phòng #\(index + 1) (Web)")
+                    return
+                }
+                if let rawStream = resolvedVBook.streamURL, let parsedURL = MediaLocator.url(for: rawStream) {
+                    if !resolvedVBook.headers.isEmpty {
+                        if let h = parsedURL.host {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: h,
+                                headers: resolvedVBook.headers,
+                                allowHTTP: parsedURL.scheme?.lowercased() == "http",
+                                sourceID: sourceID.rawValue
+                            )
+                        }
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: rawStream,
+                            headers: resolvedVBook.headers,
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    mirrorURL = parsedURL
+                }
+            }
+        } else {
+            mirrorURL = MediaLocator.url(for: rawMirror)
+        }
+        guard bootGeneration == gen, let validMirror = mirrorURL else {
+            app.showHUD("Không mở được luồng dự phòng #\(index + 1)")
+            return
+        }
+        usingWebPlayer = false
+        playbackErrorMessage = nil
+        activeMirrorIndex = index + 1
+        let mirrorIsAbyss = AbyssHydraxStreamEngine.isAbyssScheme(validMirror)
+        let mirrorIsHLS = !mirrorIsAbyss && (
+            HLSAdCleaner.isHLSURL(validMirror)
+            || MeineHLSResourceLoader.isCustomHLSScheme(validMirror)
+            || (mirrorMimeType?.lowercased().contains("mpegurl") ?? false)
+        )
+        let mirrorNeedsVLC = !mirrorIsAbyss && (
+            effectiveEngineMode == .ffmpegVLC
+            || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(validMirror, badge: activeItem.badge, contentType: mirrorMimeType))
+        )
+        let loadURL: URL
+        if mirrorNeedsVLC {
+            let prep = await prepareVLCURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+            guard bootGeneration == gen else { return }
+            loadURL = prep.url
+        } else if !mirrorIsAbyss
+            && !mirrorIsHLS
+            && !MeineHLSResourceLoader.isCustomHLSScheme(validMirror)
+            && CloudStreamResourceLoader.shouldUseResourceLoader(for: validMirror, isLive: false, isHLS: false) {
+            loadURL = await prepareCinemaAVURL(from: validMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+            guard bootGeneration == gen else { return }
+        } else {
+            loadURL = validMirror
+        }
+        cachedResolvedPlayURLItemID = activeItem.id
+        cachedResolvedPlayURL = validMirror
+        cachedResolvedContentType = mirrorMimeType
+        host.load(
+            url: loadURL,
+            preferVLC: mirrorNeedsVLC,
+            isLive: false,
+            badge: activeItem.badge,
+            contentType: mirrorMimeType,
+            isDriveStream: false,
+            startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil,
+            cleanHLSAds: app.cinemaHLSAdBlockEnabled
+        )
+        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+        if !mirrorNeedsVLC && resumeSec > 1 { host.seek(to: resumeSec) }
+        host.play()
+        app.showHUD("Đã chuyển luồng dự phòng #\(index + 1)")
     }
 
     private var nextEpisode: CatalogItem? {
@@ -4601,6 +4879,7 @@ struct CinemaPlayerView: View {
         let wasRecoveringFromError = playbackErrorMessage != nil
         playbackErrorMessage = nil
         activeMirrorIndex = 0
+        runtimeExtraMirrors = []
         usingWebPlayer = false
         webPlayerCandidates = []
         activeWebCandidateIndex = 0
@@ -4954,38 +5233,80 @@ struct CinemaPlayerView: View {
                 playable = url
                 cachedResolvedPlayURLItemID = target.id
                 cachedResolvedPlayURL = url
-            } else if let detail = target.detailURL, detail.hasPrefix("vbook://chap|"),
-                      let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail) {
-                webPlayerCandidates = resolvedVBook.webCandidates
-                activeWebCandidateIndex = 0
-                if (resolvedVBook.prefersWebView || resolvedVBook.streamURL == nil), !resolvedVBook.webCandidates.isEmpty {
-                    AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
-                    host.stopAll()
-                    isResolvingStream = false
-                    playbackErrorMessage = nil
-                    usingWebPlayer = true
+            } else if let detail = target.detailURL, detail.hasPrefix("vbook://chap|") {
+                guard let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail) else {
+                    guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+                    if tryTerminalWebOrSiblingFailover(resumeSec: resumeAt ?? clock.seconds) {
+                        return
+                    }
+                    playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook. Vui lòng thử lại hoặc đổi server khác."
                     return
                 }
-                if let rawStream = resolvedVBook.streamURL, let url = MediaLocator.url(for: rawStream) {
-                    if !resolvedVBook.headers.isEmpty {
-                        if let hostName = url.host {
-                            CloudHTTPAuthRegistry.shared.register(
-                                host: hostName,
-                                headers: resolvedVBook.headers,
-                                allowHTTP: url.scheme?.lowercased() == "http",
-                                sourceID: sourceID.rawValue
-                            )
-                        }
+                webPlayerCandidates = resolvedVBook.webCandidates
+                activeWebCandidateIndex = 0
+                runtimeExtraMirrors = resolvedVBook.mirrors.filter { $0 != resolvedVBook.streamURL && !target.mirrors.contains($0) }
+                for (mURLStr, mHdrs) in resolvedVBook.mirrorHeaders where !mHdrs.isEmpty {
+                    if let mURL = MediaLocator.url(for: mURLStr), let mHost = mURL.host {
                         CloudHTTPAuthRegistry.shared.register(
-                            urlPrefix: rawStream,
-                            headers: resolvedVBook.headers,
+                            host: mHost,
+                            headers: mHdrs,
+                            allowHTTP: mURL.scheme?.lowercased() == "http",
                             sourceID: sourceID.rawValue
                         )
                     }
-                    playable = url
-                    cachedResolvedPlayURLItemID = target.id
-                    cachedResolvedPlayURL = url
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: mURLStr,
+                        headers: mHdrs,
+                        sourceID: sourceID.rawValue
+                    )
                 }
+                if (resolvedVBook.prefersWebView || resolvedVBook.streamURL == nil), !resolvedVBook.webCandidates.isEmpty {
+                    activateWebPlayerFallback()
+                    return
+                }
+                guard let rawStream = resolvedVBook.streamURL, let url = MediaLocator.url(for: rawStream) else {
+                    guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+                    if tryTerminalWebOrSiblingFailover(resumeSec: resumeAt ?? clock.seconds) {
+                        return
+                    }
+                    playbackErrorMessage = "Nguồn vBook không trả về luồng phát hợp lệ. Hãy thử đổi server khác."
+                    return
+                }
+                if !resolvedVBook.headers.isEmpty {
+                    if let hostName = url.host {
+                        CloudHTTPAuthRegistry.shared.register(
+                            host: hostName,
+                            headers: resolvedVBook.headers,
+                            allowHTTP: url.scheme?.lowercased() == "http",
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: rawStream,
+                        headers: resolvedVBook.headers,
+                        sourceID: sourceID.rawValue
+                    )
+                }
+                if !resolvedVBook.subtitles.isEmpty && cues.isEmpty && importedCues.isEmpty {
+                    let chosenSub = resolvedVBook.subtitles.first(where: { track in
+                        let l = track.label.lowercased()
+                        return l.contains("vi") || l.contains("viet") || l.contains("việt")
+                    }) ?? resolvedVBook.subtitles[0]
+                    if let subURL = MediaLocator.url(for: chosenSub.url) {
+                        Task {
+                            if let decoded = await Self.fetchSubtitleText(from: subURL, sourceIDKey: srcKeyForSub) {
+                                let parsed = SubtitleParser.parse(decoded)
+                                if !parsed.isEmpty && activeItem.id == targetID && bootGeneration == gen && cues.isEmpty && importedCues.isEmpty {
+                                    cues = parsed
+                                    syncSubtitleTranslator()
+                                }
+                            }
+                        }
+                    }
+                }
+                playable = url
+                cachedResolvedPlayURLItemID = target.id
+                cachedResolvedPlayURL = url
             } else if let detail = target.detailURL, detail.hasPrefix("hentaipark://video|"),
                       let resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
                       let url = MediaLocator.url(for: resolvedHP.streamURL) {
@@ -5013,6 +5334,10 @@ struct CinemaPlayerView: View {
                     mirrors: target.mirrors,
                     allowWebViewSniff: true
                 ) else {
+                    guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+                    if tryTerminalWebOrSiblingFailover(resumeSec: resumeAt ?? clock.seconds) {
+                        return
+                    }
                     if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
                         playbackErrorMessage = "Không thể trích xuất luồng video (\(diag)). Vui lòng thử lại hoặc chọn server/tập khác."
                     } else {
@@ -5021,6 +5346,10 @@ struct CinemaPlayerView: View {
                     return
                 }
                 guard let url = MediaLocator.url(for: resolvedVax.streamURL) else {
+                    guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+                    if tryTerminalWebOrSiblingFailover(resumeSec: resumeAt ?? clock.seconds) {
+                        return
+                    }
                     playbackErrorMessage = "URL luồng không hợp lệ (\(resolvedVax.streamURL.prefix(48))). Vui lòng thử lại hoặc chọn server/tập khác."
                     return
                 }
@@ -5134,6 +5463,69 @@ struct CinemaPlayerView: View {
                     }
                 } else {
                     playbackErrorMessage = "Không tải được danh sách tập từ plugin nguồn. Vui lòng thử lại."
+                    return
+                }
+            } else if let detail = target.detailURL, detail.hasPrefix("vbook://detail|") {
+                let tempWork = CatalogWorkGrouper.buildWork(from: [target], sourceID: sourceID)
+                guard let src = app.source(byID: sourceID),
+                      let hydrated = await VBookUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
+                      let firstEp = hydrated.episodes.first else {
+                    playbackErrorMessage = "Không tải được danh sách tập từ plugin vBook. Vui lòng thử lại."
+                    return
+                }
+                app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                if let directRaw = firstEp.streamURL, let directURL = MediaLocator.url(for: directRaw) {
+                    playable = directURL
+                    cachedResolvedPlayURLItemID = target.id
+                    cachedResolvedPlayURL = directURL
+                } else if let epDetail = firstEp.detailURL, epDetail.hasPrefix("vbook://chap|"),
+                          let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: epDetail) {
+                    webPlayerCandidates = resolvedVBook.webCandidates
+                    activeWebCandidateIndex = 0
+                    runtimeExtraMirrors = resolvedVBook.mirrors.filter { $0 != resolvedVBook.streamURL && !firstEp.mirrors.contains($0) }
+                    for (mURLStr, mHdrs) in resolvedVBook.mirrorHeaders where !mHdrs.isEmpty {
+                        if let mURL = MediaLocator.url(for: mURLStr), let mHost = mURL.host {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: mHost,
+                                headers: mHdrs,
+                                allowHTTP: mURL.scheme?.lowercased() == "http",
+                                sourceID: sourceID.rawValue
+                            )
+                        }
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: mURLStr,
+                            headers: mHdrs,
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    if (resolvedVBook.prefersWebView || resolvedVBook.streamURL == nil), !resolvedVBook.webCandidates.isEmpty {
+                        activateWebPlayerFallback()
+                        return
+                    }
+                    guard let rawStream = resolvedVBook.streamURL, let url = MediaLocator.url(for: rawStream) else {
+                        playbackErrorMessage = "Tập phim từ plugin vBook chưa có luồng phát khả dụng."
+                        return
+                    }
+                    if !resolvedVBook.headers.isEmpty {
+                        if let hostName = url.host {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: hostName,
+                                headers: resolvedVBook.headers,
+                                allowHTTP: url.scheme?.lowercased() == "http",
+                                sourceID: sourceID.rawValue
+                            )
+                        }
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: rawStream,
+                            headers: resolvedVBook.headers,
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    playable = url
+                    cachedResolvedPlayURLItemID = target.id
+                    cachedResolvedPlayURL = url
+                } else {
+                    playbackErrorMessage = "Tập phim từ plugin vBook chưa có luồng phát khả dụng."
                     return
                 }
             } else if let detail = target.detailURL,
@@ -5521,7 +5913,10 @@ struct CinemaPlayerView: View {
         }
         if !out.isFileURL {
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: out)
-            let isHLS = HLSAdCleaner.isHLSURL(out)
+            let isHLS = HLSAdCleaner.isHLSURL(out) || (cachedResolvedContentType?.lowercased().contains("mpegurl") ?? false)
+            if !isLiveChannel && isHLS && (app.cinemaHLSAdBlockEnabled || LocalMediaHeaderProxy.needsRelay(for: out, headers: hdrs, includeReferer: true)) {
+                return (await LocalHLSProxyServer.shared.proxiedURL(for: out, assumeHLS: true), nil)
+            }
             let useChunkBuf = !isLiveChannel && !isHLS
                 && (DrivePublicResolver.isGoogleDriveDownloadURL(out) || CloudMediaTypeSniffer.isCloudHost(out))
             if LocalMediaHeaderProxy.needsRelay(for: out, headers: hdrs, includeReferer: true) || useChunkBuf {
@@ -5534,9 +5929,6 @@ struct CinemaPlayerView: View {
                     ),
                     nil
                 )
-            }
-            if !isLiveChannel && app.cinemaHLSAdBlockEnabled && isHLS {
-                return (await LocalHLSProxyServer.shared.proxiedURL(for: out), nil)
             }
         }
         return (out, nil)
@@ -5696,6 +6088,7 @@ struct CinemaPlayerView: View {
         if !isLiveChannel {
             persist()
         }
+        triedEditionItemIDs.removeAll()
         activeItem = next
         clock.seconds = 0
         app.showHUD("Đang chuyển: \(next.title)")
@@ -6327,9 +6720,10 @@ struct CinemaPlayerView: View {
                     }
                 }
 
-                let hasRemainingVODMirrors = !isLiveChannel && activeMirrorIndex < activeItem.mirrors.count
+                let vodMirrors = effectiveMirrors
+                let hasRemainingVODMirrors = !isLiveChannel && activeMirrorIndex < vodMirrors.count
                 let canLiveReconnect = isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && liveFailoverAttempts < 4
-                let canVODAutoRecover = !isLiveChannel && (hasRemainingVODMirrors || (effectiveEngineMode == .auto && liveFailoverAttempts < 2)) && liveFailoverAttempts < max(2, min(activeItem.mirrors.count + 2, 5))
+                let canVODAutoRecover = !isLiveChannel && (hasRemainingVODMirrors || (effectiveEngineMode == .auto && liveFailoverAttempts < 2)) && liveFailoverAttempts < max(2, min(vodMirrors.count + 2, 5))
                 if canLiveReconnect || canVODAutoRecover {
                     liveFailoverAttempts += 1
                     tickCounters.liveStallTicks = 0
@@ -6412,12 +6806,12 @@ struct CinemaPlayerView: View {
                         continue
                     }
 
-                    // VOD Plugin / Multi-Server Mirror Failover (handles `vax://video|`, `meine://video|`, and direct mirror URLs)
-                    if !isLiveChannel && activeMirrorIndex < activeItem.mirrors.count {
+                    // VOD Plugin / Multi-Server Mirror Failover (handles `vax://video|`, `meine://video|`, `vbook://chap|`, and direct mirror URLs)
+                    if !isLiveChannel && activeMirrorIndex < vodMirrors.count {
                         let resumeSec = clock.seconds
                         var switchedMirror = false
-                        while activeMirrorIndex < activeItem.mirrors.count {
-                            let rawMirror = activeItem.mirrors[activeMirrorIndex]
+                        while activeMirrorIndex < vodMirrors.count {
+                            let rawMirror = vodMirrors[activeMirrorIndex]
                             activeMirrorIndex += 1
                             var mirrorURL: URL?
                             var mirrorMimeType: String? = nil
@@ -6444,6 +6838,34 @@ struct CinemaPlayerView: View {
                                     }
                                     mirrorURL = parsedURL
                                     mirrorMimeType = resolvedMirror.mimeType
+                                }
+                            } else if rawMirror.hasPrefix("vbook://chap|") {
+                                if let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: rawMirror) {
+                                    guard !Task.isCancelled && bootGeneration == failGen else { break }
+                                    if !resolvedVBook.webCandidates.isEmpty && (resolvedVBook.prefersWebView || resolvedVBook.streamURL == nil) {
+                                        webPlayerCandidates = resolvedVBook.webCandidates
+                                        activateWebPlayerFallback(reasonHUD: "Đã chuyển server dự phòng (\(activeMirrorIndex)/\(vodMirrors.count))")
+                                        switchedMirror = true
+                                        break
+                                    }
+                                    if let rawStream = resolvedVBook.streamURL, let parsedURL = MediaLocator.url(for: rawStream) {
+                                        if !resolvedVBook.headers.isEmpty {
+                                            if let h = parsedURL.host {
+                                                CloudHTTPAuthRegistry.shared.register(
+                                                    host: h,
+                                                    headers: resolvedVBook.headers,
+                                                    allowHTTP: parsedURL.scheme?.lowercased() == "http",
+                                                    sourceID: sourceID.rawValue
+                                                )
+                                            }
+                                            CloudHTTPAuthRegistry.shared.register(
+                                                urlPrefix: rawStream,
+                                                headers: resolvedVBook.headers,
+                                                sourceID: sourceID.rawValue
+                                            )
+                                        }
+                                        mirrorURL = parsedURL
+                                    }
                                 }
                             } else {
                                 mirrorURL = MediaLocator.url(for: rawMirror)
@@ -6493,7 +6915,7 @@ struct CinemaPlayerView: View {
                             if !mirrorNeedsVLC {
                                 app.cinemaSession.configurePiPIfNeeded()
                             }
-                            app.showHUD("Đã chuyển server dự phòng (\(activeMirrorIndex)/\(activeItem.mirrors.count))")
+                            app.showHUD("Đã chuyển server dự phòng (\(activeMirrorIndex)/\(vodMirrors.count))")
                             switchedMirror = true
                             break
                         }
@@ -6665,11 +7087,17 @@ struct CinemaPlayerView: View {
                         host.play()
                         app.showHUD("Đã chuyển trình phát mặc định (AVPlayer)")
                     } else {
+                        if !isLiveChannel && !isGoogleDriveURL && tryTerminalWebOrSiblingFailover(resumeSec: clock.seconds) {
+                            continue
+                        }
                         PlaybackBandwidthGate.setActive(false)
                         playbackErrorMessage = "Không thể phát tệp video định dạng mở rộng từ nguồn này. Hãy thử chuyển sang Luồng nhanh hoặc Mở trình phát Drive."
                         host.stopAll()
                     }
                 } else {
+                    if !isLiveChannel && !isGoogleDriveURL && tryTerminalWebOrSiblingFailover(resumeSec: clock.seconds) {
+                        continue
+                    }
                     PlaybackBandwidthGate.setActive(false)
                     if let detail = avMsg, !detail.isEmpty {
                         if isTerminalHTTP || isQuotaMsg {
@@ -7014,14 +7442,39 @@ struct CinemaPlayerView: View {
         app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
     }
 
+    /// Final-stage VOD auto-recovery when native streams & mirrors fail:
+    /// 1) Switches to embedded WebView player if `webPlayerCandidates` are available.
+    /// 2) Otherwise switches to the next untried strict same-episode sibling server (`strictSameEpisode: true`).
+    private func tryTerminalWebOrSiblingFailover(resumeSec: Double) -> Bool {
+        if !webPlayerCandidates.isEmpty && !usingWebPlayer {
+            PlaybackBandwidthGate.setActive(false)
+            activateWebPlayerFallback(reasonHUD: "Luồng gốc lỗi — tự chuyển trình phát Web nhúng")
+            return true
+        }
+        let siblings = strictSiblingEditionMatches
+        if let nextSibling = siblings.first(where: { pair in
+            pair.item.id != activeItem.id && !triedEditionItemIDs.contains(pair.item.id)
+        }) {
+            triedEditionItemIDs.insert(activeItem.id)
+            triedEditionItemIDs.insert(nextSibling.item.id)
+            activeItem = nextSibling.item
+            cachedNextEpisode = computeNextEpisode(for: nextSibling.item)
+            cachedNextEpisodeSourceItemID = nextSibling.item.id
+            app.showHUD("Tự chuyển server: \(nextSibling.edition)")
+            boot(for: nextSibling.item, resumeAt: resumeSec > 2 ? resumeSec : nil)
+            return true
+        }
+        return false
+    }
+
     private func armHide() {
         hideWork?.cancel()
-        guard playbackErrorMessage == nil else { return }
+        guard playbackErrorMessage == nil, !clock.isSliderScrubbing, scrubOverlay.label == nil else { return }
         hideWork = Task {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard playbackErrorMessage == nil else { return }
+                guard playbackErrorMessage == nil, !clock.isSliderScrubbing, scrubOverlay.label == nil else { return }
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chrome = false }
             }
         }
@@ -7034,7 +7487,7 @@ final class CinemaPlaybackClock {
     var seconds: Double = 0
     var length: Double = 0
     var bufferedSeconds: Double = 0
-    @ObservationIgnored var isSliderScrubbing: Bool = false
+    var isSliderScrubbing: Bool = false
 }
 
 @MainActor
@@ -7469,6 +7922,7 @@ private struct CinemaTimelineScrubber: View {
     var onScrubPreview: ((Double) -> Void)? = nil
     var onSeekCommit: (Double) -> Void
 
+    @GestureState private var isDragGestureActive: Bool = false
     @State private var sliderPreview: Double? = nil
     @State private var isScrubbing = false
     @State private var scrubSpeedTier: Double = 1.0
@@ -7486,6 +7940,20 @@ private struct CinemaTimelineScrubber: View {
         return max(0, Int((seconds / step).rounded()))
     }
 
+    private func cancelActiveScrubWithoutSeek() {
+        pendingPreviewSeconds = nil
+        framePumpTask?.cancel()
+        framePumpTask = nil
+        withAnimation(.easeOut(duration: 0.12)) {
+            isScrubbing = false
+        }
+        clock.isSliderScrubbing = false
+        scrubSpeedTier = 1.0
+        anchorSeconds = nil
+        accumulatedDeltaSeconds = 0
+        sliderPreview = nil
+    }
+
     private func schedulePreviewFrame(for seconds: Double) {
         // 1) 0ms synchronous warm-cache hit keeps dragging locked at 120Hz with instant frame updates!
         if let warm = onCachedPreviewFrame?(seconds) {
@@ -7496,20 +7964,29 @@ private struct CinemaTimelineScrubber: View {
         if bucket == lastRequestedBucket && previewFrame != nil && framePumpTask == nil { return }
         pendingPreviewSeconds = seconds
 
-        // 2) Single coalesced decode pump: NEVER cancels in-flight keyframe decode mid-drag;
-        //    streams smooth frames continuously and always converges on the exact final finger target!
+        // 2) Single coalesced decode pump: streams smooth frames continuously as the user drags
+        //    and retries once if the secondary HLS scrub decoder was still warming up on cold touch.
         guard framePumpTask == nil else { return }
         framePumpTask = Task { @MainActor in
             defer { framePumpTask = nil }
+            var emptyRetries = 0
             while !Task.isCancelled, let target = pendingPreviewSeconds {
                 pendingPreviewSeconds = nil
                 let targetBucket = previewBucket(for: target)
                 if targetBucket == lastRequestedBucket && previewFrame != nil {
                     continue
                 }
-                lastRequestedBucket = targetBucket
                 if let img = await onRequestPreviewFrame(target), !Task.isCancelled {
+                    lastRequestedBucket = targetBucket
                     previewFrame = img
+                    emptyRetries = 0
+                } else if !Task.isCancelled && isScrubbing && pendingPreviewSeconds == nil && previewFrame == nil && emptyRetries < 2 {
+                    emptyRetries += 1
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    if !Task.isCancelled && isScrubbing && pendingPreviewSeconds == nil {
+                        pendingPreviewSeconds = target
+                    }
+                    continue
                 }
                 // Micro-yield (16ms) so rapid sweeps coalesce naturally without starving the main run loop
                 if pendingPreviewSeconds != nil {
@@ -7619,6 +8096,9 @@ private struct CinemaTimelineScrubber: View {
                 }
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .updating($isDragGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
                             let dyAbs = abs(value.translation.height)
                             let newTier: Double
@@ -7680,11 +8160,17 @@ private struct CinemaTimelineScrubber: View {
                         }
                 )
             }
+            .onChange(of: isDragGestureActive) { _, active in
+                if !active && isScrubbing {
+                    cancelActiveScrubWithoutSeek()
+                }
+            }
+            .onChange(of: fallbackPosterURL) { _, _ in
+                previewFrame = nil
+                lastRequestedBucket = -1
+            }
             .onDisappear {
-                pendingPreviewSeconds = nil
-                framePumpTask?.cancel()
-                framePumpTask = nil
-                clock.isSliderScrubbing = false
+                cancelActiveScrubWithoutSeek()
             }
             .frame(height: 44)
             .accessibilityLabel("Tiến trình phát")
@@ -8280,6 +8766,18 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var currentVolumeBoost: Double = 1.0
     @ObservationIgnored private weak var boundLayer: AVPlayerLayer?
     @ObservationIgnored private var activeAsset: AVURLAsset?
+    @ObservationIgnored private var loadedPlayableURL: URL?
+    @ObservationIgnored private var loadedCustomHeaders: [String: String] = [:]
+    @ObservationIgnored private var loadedCleanHLSAds: Bool = true
+    @ObservationIgnored private var loadedUseInProcessHLSLoader: Bool = false
+    @ObservationIgnored private var hlsImageGeneratorUnsupported: Bool = false
+    @ObservationIgnored private var scrubPlayer: AVPlayer?
+    @ObservationIgnored private var scrubVideoOutput: AVPlayerItemVideoOutput?
+    @ObservationIgnored private var scrubAssetURL: URL?
+    @ObservationIgnored private var scrubAudioDisabledForCurrentItem: Bool = false
+    @ObservationIgnored private var scrubIdleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
+    @ObservationIgnored private static let scrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
     @ObservationIgnored private var thumbnailCache: [Int: UIImage] = [:]
     @ObservationIgnored private var thumbnailCacheOrder: [Int] = []
@@ -8338,6 +8836,17 @@ final class CinemaPlaybackHost {
     }
 
     init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.teardownScrubPreviewPlayer()
+                self?.thumbnailCache.removeAll()
+                self?.thumbnailCacheOrder.removeAll()
+            }
+        }
         #if canImport(VLCKitSPM)
         vlcStateObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name("VLCMediaPlayerStateChanged"),
@@ -8353,6 +8862,9 @@ final class CinemaPlaybackHost {
     }
 
     deinit {
+        if let obs = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         if let obs = avItemStallObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -8714,7 +9226,8 @@ final class CinemaPlaybackHost {
                   let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(
                       for: url,
                       headers: customHdrs,
-                      cleanAds: cleanHLSAds
+                      cleanAds: cleanHLSAds,
+                      assumeHLS: isHLSByMime
                   ) {
             asset = hlsAsset
         } else {
@@ -8775,6 +9288,11 @@ final class CinemaPlaybackHost {
             asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
         }
         activeAsset = asset
+        loadedPlayableURL = url
+        loadedCustomHeaders = customHdrs
+        loadedCleanHLSAds = cleanHLSAds
+        loadedUseInProcessHLSLoader = useInProcessHLSLoader
+        hlsImageGeneratorUnsupported = false
         thumbnailCache.removeAll()
         thumbnailCacheOrder.removeAll()
         thumbnailDecodeInFlight = false
@@ -9073,7 +9591,29 @@ final class CinemaPlaybackHost {
         if isPlaying { pause() } else { play() }
     }
 
+    func teardownScrubPreviewPlayer() {
+        scrubIdleTeardownTask?.cancel()
+        scrubIdleTeardownTask = nil
+        scrubPlayer?.pause()
+        scrubPlayer?.replaceCurrentItem(with: nil)
+        scrubPlayer = nil
+        scrubVideoOutput = nil
+        scrubAssetURL = nil
+        scrubAudioDisabledForCurrentItem = false
+    }
+
+    private func armScrubIdleTeardown() {
+        scrubIdleTeardownTask?.cancel()
+        scrubIdleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.teardownScrubPreviewPlayer()
+        }
+    }
+
     func stopAll(preservingURL: URL? = nil) {
+        teardownScrubPreviewPlayer()
+        imageGenerator?.cancelAllCGImageGeneration()
         if let obs = avItemStallObserver {
             NotificationCenter.default.removeObserver(obs)
             avItemStallObserver = nil
@@ -9085,6 +9625,8 @@ final class CinemaPlaybackHost {
         avItemLikelyToKeepUpObserver?.invalidate()
         avItemLikelyToKeepUpObserver = nil
         loadedUpstreamURL = nil
+        loadedPlayableURL = nil
+        loadedCustomHeaders = [:]
         avStalledFlag = false
         avFailedEndFlag = false
         lastSeekInitiatedAt = nil
@@ -9313,12 +9855,146 @@ final class CinemaPlaybackHost {
         return nil
     }
 
+    private func storeCachedThumbnail(_ image: UIImage, forBucket bucket: Int) {
+        if thumbnailCache[bucket] == nil {
+            thumbnailCacheOrder.append(bucket)
+        }
+        thumbnailCache[bucket] = image
+        if thumbnailCacheOrder.count > 96 {
+            let oldest = thumbnailCacheOrder.removeFirst()
+            thumbnailCache.removeValue(forKey: oldest)
+        }
+    }
+
+    private func ensureSecondaryScrubPlayer() -> (player: AVPlayer, item: AVPlayerItem, output: AVPlayerItemVideoOutput)? {
+        guard !usingVLC, !loadedURLIsLive, let playURL = loadedPlayableURL else { return nil }
+        if AbyssHydraxStreamEngine.isAbyssScheme(playURL)
+            || playURL.scheme?.lowercased() == CloudStreamResourceLoader.customScheme {
+            return nil
+        }
+        if let sp = scrubPlayer,
+           let item = sp.currentItem,
+           item.status != .failed,
+           let out = scrubVideoOutput,
+           scrubAssetURL == playURL {
+            return (sp, item, out)
+        }
+        teardownScrubPreviewPlayer()
+        let lookupURL = loadedUpstreamURL ?? playURL
+        let scrubAsset: AVURLAsset
+        if playURL.isFileURL {
+            scrubAsset = AVURLAsset(url: playURL)
+        } else if loadedUseInProcessHLSLoader,
+                  let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(
+                      for: lookupURL,
+                      headers: loadedCustomHeaders,
+                      cleanAds: loadedCleanHLSAds,
+                      assumeHLS: true
+                  ) {
+            scrubAsset = hlsAsset
+        } else {
+            let customUA = loadedCustomHeaders.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
+            let baseOpts: [String: Any] = [
+                AVURLAssetHTTPUserAgentKey: customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            ]
+            let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: lookupURL, base: baseOpts)
+            scrubAsset = AVURLAsset(url: playURL, options: opts.isEmpty ? nil : opts)
+        }
+        let scrubItem = AVPlayerItem(asset: scrubAsset)
+        scrubItem.preferredPeakBitRate = 450_000
+        scrubItem.preferredMaximumResolution = CGSize(width: 640, height: 360)
+        scrubItem.preferredForwardBufferDuration = 1.0
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        output.suppressesPlayerRendering = true
+        scrubItem.add(output)
+
+        let sp = AVPlayer(playerItem: scrubItem)
+        sp.isMuted = true
+        sp.volume = 0
+        sp.allowsExternalPlayback = false
+        sp.usesExternalPlaybackWhileExternalScreenIsActive = false
+        sp.preventsDisplaySleepDuringVideoPlayback = false
+        sp.automaticallyWaitsToMinimizeStalling = false
+        sp.pause()
+
+        scrubPlayer = sp
+        scrubVideoOutput = output
+        scrubAssetURL = playURL
+        scrubAudioDisabledForCurrentItem = false
+        return (sp, scrubItem, output)
+    }
+
+    private func generateHLSThumbnailViaScrubPlayer(at seconds: Double, expectedAsset: AVURLAsset?) async -> UIImage? {
+        guard let (sp, scrubItem, output) = ensureSecondaryScrubPlayer() else { return nil }
+        let expectedURL = scrubAssetURL
+        if scrubItem.status == .unknown {
+            for _ in 0..<24 {
+                if Task.isCancelled || activeAsset !== expectedAsset || scrubAssetURL != expectedURL { return nil }
+                if scrubItem.status != .unknown { break }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+        }
+        guard !Task.isCancelled,
+              activeAsset === expectedAsset,
+              scrubAssetURL == expectedURL,
+              scrubItem.status == .readyToPlay else {
+            return nil
+        }
+        if !scrubAudioDisabledForCurrentItem && !scrubItem.tracks.isEmpty {
+            for track in scrubItem.tracks where track.assetTrack?.mediaType == .audio {
+                track.isEnabled = false
+            }
+            scrubAudioDisabledForCurrentItem = true
+        }
+
+        let targetTime = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+        let tolerance = CMTime(seconds: 2.0, preferredTimescale: 600)
+        let seekFinished = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            sp.seek(to: targetTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
+                cont.resume(returning: finished)
+            }
+        }
+        guard seekFinished, !Task.isCancelled, activeAsset === expectedAsset, scrubAssetURL == expectedURL else {
+            return nil
+        }
+
+        var capturedBuffer: CVPixelBuffer? = nil
+        for attempt in 0..<10 {
+            if Task.isCancelled || activeAsset !== expectedAsset || scrubAssetURL != expectedURL { return nil }
+            let itemTime = scrubItem.currentTime()
+            if itemTime.isValid && !itemTime.isIndefinite {
+                if output.hasNewPixelBuffer(forItemTime: itemTime) || attempt >= 3 {
+                    if let pb = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
+                        capturedBuffer = pb
+                        break
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard let pixelBuffer = capturedBuffer else { return nil }
+        let ciCtx = Self.scrubCIContext
+        return await Task.detached(priority: .userInitiated) {
+            let ci = CIImage(cvPixelBuffer: pixelBuffer)
+            let ext = ci.extent
+            guard ext.width > 2, ext.height > 2 else { return nil }
+            let scale = min(1.0, min(288.0 / ext.width, 162.0 / ext.height))
+            let scaled = scale < 0.99 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+            guard let cg = ciCtx.createCGImage(scaled, from: scaled.extent) else { return nil }
+            let raw = UIImage(cgImage: cg)
+            return raw.preparingForDisplay() ?? raw
+        }.value
+    }
+
     func generateThumbnail(at seconds: Double, duration: Double = 0) async -> UIImage? {
-        guard seconds.isFinite, seconds >= 0, let imageGenerator else { return nil }
+        guard !usingVLC, !loadedURLIsLive, seconds.isFinite, seconds >= 0 else { return nil }
         let bucket = thumbnailBucket(for: seconds, duration: duration)
         if let cached = thumbnailCache[bucket] {
             return cached
         }
+        armScrubIdleTeardown()
         guard !thumbnailDecodeInFlight else {
             return cachedThumbnail(near: seconds, duration: duration)
         }
@@ -9326,27 +10002,40 @@ final class CinemaPlaybackHost {
         defer { thumbnailDecodeInFlight = false }
 
         let targetAsset = activeAsset
-        let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
-        // Decode & pre-render (`preparingForDisplay()`) completely OFF MainActor so 120Hz scrubbing NEVER drops frames!
-        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-            let cgImage: CGImage? = await withCheckedContinuation { cont in
-                imageGenerator.generateCGImageAsynchronously(for: time) { cg, _, _ in
-                    cont.resume(returning: cg)
-                }
-            }
-            guard let cgImage else { return nil }
-            let raw = UIImage(cgImage: cgImage)
-            return raw.preparingForDisplay() ?? raw
-        }.value
-
-        guard let decoded, activeAsset === targetAsset else { return nil }
-        thumbnailCache[bucket] = decoded
-        thumbnailCacheOrder.append(bucket)
-        if thumbnailCacheOrder.count > 96 {
-            let oldest = thumbnailCacheOrder.removeFirst()
-            thumbnailCache.removeValue(forKey: oldest)
+        if loadedURLIsDriveStream && !loadedURLIsHLS {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, activeAsset === targetAsset else { return nil }
         }
-        return decoded
+
+        if let gen = imageGenerator, (!loadedURLIsHLS || !hlsImageGeneratorUnsupported) {
+            let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                let cgImage: CGImage? = await withCheckedContinuation { cont in
+                    gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
+                        cont.resume(returning: cg)
+                    }
+                }
+                guard let cgImage else { return nil }
+                let raw = UIImage(cgImage: cgImage)
+                return raw.preparingForDisplay() ?? raw
+            }.value
+
+            if let decoded, activeAsset === targetAsset {
+                storeCachedThumbnail(decoded, forBucket: bucket)
+                return decoded
+            }
+            if loadedURLIsHLS {
+                hlsImageGeneratorUnsupported = true
+            }
+        }
+
+        guard activeAsset === targetAsset, !loadedURLIsDriveStream else { return nil }
+        if let hlsDecoded = await generateHLSThumbnailViaScrubPlayer(at: seconds, expectedAsset: targetAsset),
+           activeAsset === targetAsset {
+            storeCachedThumbnail(hlsDecoded, forBucket: bucket)
+            return hlsDecoded
+        }
+        return nil
     }
 
     /// Captures the currently displayed video frame (MUST be called BEFORE `pause()`!).

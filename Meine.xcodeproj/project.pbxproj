@@ -11,6 +11,11 @@
 		M0000000000000000000002C /* MeineWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = M00000000000000000000025 /* MeineWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		M0000000000000000000002E /* MeineWidgetSharedBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = M0000000000000000000002D /* MeineWidgetSharedBridge.swift */; };
 		M0000000000000000000002F /* MeineWidgetSharedBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = M0000000000000000000002D /* MeineWidgetSharedBridge.swift */; };
+		M00000000000000000000031 /* nano_meta.json in Resources */ = {isa = PBXBuildFile; fileRef = M00000000000000000000030 /* nano_meta.json */; };
+		M00000000000000000000033 /* nano_voices.json in Resources */ = {isa = PBXBuildFile; fileRef = M00000000000000000000032 /* nano_voices.json */; };
+		M00000000000000000000035 /* vi_ipa_table.json in Resources */ = {isa = PBXBuildFile; fileRef = M00000000000000000000034 /* vi_ipa_table.json */; };
+		M00000000000000000000037 /* ort.wasm.min.js in Resources */ = {isa = PBXBuildFile; fileRef = M00000000000000000000036 /* ort.wasm.min.js */; };
+		M00000000000000000000039 /* ort-wasm-simd.wasm in Resources */ = {isa = PBXBuildFile; fileRef = M00000000000000000000038 /* ort-wasm-simd.wasm */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -118,6 +123,11 @@
 		M00000000000000000000025 /* MeineWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MeineWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		M00000000000000000000009 /* MeineTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MeineTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		M0000000000000000000002D /* MeineWidgetSharedBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeineShared/MeineWidgetSharedBridge.swift; sourceTree = "<group>"; };
+		M00000000000000000000030 /* nano_meta.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/nano_meta.json; sourceTree = "<group>"; };
+		M00000000000000000000032 /* nano_voices.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/nano_voices.json; sourceTree = "<group>"; };
+		M00000000000000000000034 /* vi_ipa_table.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/vi_ipa_table.json; sourceTree = "<group>"; };
+		M00000000000000000000036 /* ort.wasm.min.js */ = {isa = PBXFileReference; explicitFileType = text; path = MeineResources/OnnxRuntime/ort.wasm.min.js; sourceTree = "<group>"; };
+		M00000000000000000000038 /* ort-wasm-simd.wasm */ = {isa = PBXFileReference; explicitFileType = file; path = MeineResources/OnnxRuntime/ort-wasm-simd.wasm; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -127,6 +137,11 @@
 				M00000000000000000000003 /* Meine */,
 				M00000000000000000000020 /* MeineWidgets */,
 				M0000000000000000000002D /* MeineWidgetSharedBridge.swift */,
+				M00000000000000000000030 /* nano_meta.json */,
+				M00000000000000000000032 /* nano_voices.json */,
+				M00000000000000000000034 /* vi_ipa_table.json */,
+				M00000000000000000000036 /* ort.wasm.min.js */,
+				M00000000000000000000038 /* ort-wasm-simd.wasm */,
 				M00000000000000000000004 /* MeineTests */,
 				M0000000000000000000000B /* Products */,
 			);
@@ -266,6 +281,11 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				M00000000000000000000031 /* nano_meta.json in Resources */,
+				M00000000000000000000033 /* nano_voices.json in Resources */,
+				M00000000000000000000035 /* vi_ipa_table.json in Resources */,
+				M00000000000000000000037 /* ort.wasm.min.js in Resources */,
+				M00000000000000000000039 /* ort-wasm-simd.wasm in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

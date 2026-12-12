@@ -1926,7 +1926,7 @@ struct PlayerReaderSettingsView: View {
                                 }
                             }
                             if let activeTTS = app.activeTTSProviderInstance {
-                                let presets = AIVoicePreset.presets(for: activeTTS.vendor)
+                                let presets = AIVoicePreset.presets(forInstance: activeTTS)
                                 if !presets.isEmpty {
                                     Picker("Giọng AI thuyết minh", selection: Binding(
                                         get: {
@@ -1935,6 +1935,9 @@ struct PlayerReaderSettingsView: View {
                                         },
                                         set: { next in
                                             app.cinemaDefaults.subtitleDubbingAIVoiceOverride = next
+                                            if activeTTS.vendor == .localOnDevice {
+                                                LocalAIModelManager.shared.preferredLocalTTSVoice = next
+                                            }
                                             app.persistSoon()
                                         }
                                     )) {

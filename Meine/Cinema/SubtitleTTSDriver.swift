@@ -248,6 +248,32 @@ final class SubtitleTTSDriver {
         }
     }
 
+    private func resolveLocalGenderMatchedConfig(_ baseConfig: AIGatewayConfig) async -> AIGatewayConfig {
+        guard baseConfig.provider == .localOnDevice else { return baseConfig }
+        let genderInstalled = LocalAIModelManager.shared.installedPackIDs.contains("voice-gender-q8")
+        guard genderInstalled else { return baseConfig }
+        let recent = SharedRecentVoiceBuffer.shared.recentSnapshot(maxAgeSeconds: 4.5)
+        guard recent.count >= 6_400,
+              let classified = await LocalAIRuntimeEngine.shared.classifyVoiceGender(samples16kMono: recent),
+              classified.confidence >= 0.63 else {
+            return baseConfig
+        }
+        let isVieNeu = baseConfig.model.lowercased().contains("vieneu") || baseConfig.baseURL.lowercased().contains("vieneu")
+        var updated = baseConfig
+        if isVieNeu {
+            updated.ttsVoiceID = classified.isFemale ? "Ái Hân" : "Adam"
+            return updated
+        }
+        let installedTTSVN = LocalAIModelManager.shared.installedTTSVNVoiceIDs
+        let femaleCandidates = ["ngoc_huyen_new", "ban_mai", "my_tam", "thanh_phuong", "mai_phuong", "phuong_trang"]
+        let maleCandidates = ["viet_thao", "minh_quang", "tran_thanh", "ngoc_ngan", "manh_dung", "minh_khang", "tai_an"]
+        let pool = classified.isFemale ? femaleCandidates : maleCandidates
+        if let matched = pool.first(where: { installedTTSVN.contains($0) }) {
+            updated.ttsVoiceID = matched
+        }
+        return updated
+    }
+
     private func speakAIOrFallback(
         cueID: Int,
         text: String,
@@ -264,14 +290,20 @@ final class SubtitleTTSDriver {
 
         aiSpeakTask = Task {
             do {
+                let effectiveCfg = await self.resolveLocalGenderMatchedConfig(config)
+                let effectiveKey = self.cacheKey(cueID: cueID, config: effectiveCfg, rate: rate)
+                if let cachedGendered = self.aiAudioCache[effectiveKey],
+                   self.playAudioBytes(cachedGendered, generation: generation) {
+                    return
+                }
                 let data = try await AIGatewayClient.shared.synthesizeSpeech(
                     text: text,
                     speed: rate,
                     pitch: 1.0,
-                    using: config
+                    using: effectiveCfg
                 )
                 guard !Task.isCancelled, self.activeGeneration == generation else { return }
-                self.storeCache(key: key, data: data)
+                self.storeCache(key: effectiveKey, data: data)
                 if !self.playAudioBytes(data, generation: generation) {
                     self.speakOffline(text: text, rate: rate, generation: generation)
                 }
@@ -286,7 +318,12 @@ final class SubtitleTTSDriver {
     private func playAudioBytes(_ data: Data, generation: Int) -> Bool {
         guard activeGeneration == generation, !data.isEmpty else { return false }
         do {
-            let player = try AVAudioPlayer(data: data)
+            let player: AVAudioPlayer
+            if let direct = try? AVAudioPlayer(data: data) {
+                player = direct
+            } else {
+                player = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue)
+            }
             player.delegate = delegateProxy
             player.volume = 1.0
             player.prepareToPlay()

@@ -213,13 +213,21 @@ enum CloudMediaTypeSniffer {
             return DetectedType(mimeType: "audio/amr", uti: "org.3gpp.adaptive-multi-rate-audio", fileExtension: "amr")
         case "wma":
             return DetectedType(mimeType: "audio/x-ms-wma", uti: "com.microsoft.windows-media-wma", fileExtension: "wma")
+        case "m3u8", "m3u":
+            return DetectedType(mimeType: "application/vnd.apple.mpegurl", uti: "public.m3u-playlist", fileExtension: "m3u8")
+        case "key":
+            return DetectedType(mimeType: "application/octet-stream", uti: UTType.data.identifier, fileExtension: "key")
         default:
             return nil
         }
     }
 
     static func fromMime(_ mime: String) -> DetectedType? {
-        switch mime.lowercased() {
+        let low = mime.lowercased()
+        if low.contains("mpegurl") {
+            return DetectedType(mimeType: "application/vnd.apple.mpegurl", uti: "public.m3u-playlist", fileExtension: "m3u8")
+        }
+        switch low {
         case "video/mp4":
             return DetectedType(mimeType: "video/mp4", uti: UTType.mpeg4Movie.identifier, fileExtension: "mp4")
         case "video/x-m4v":

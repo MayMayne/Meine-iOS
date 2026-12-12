@@ -689,7 +689,9 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     func registerInlinePlaylist(_ rawM3U8: String, baseURL: URL?, headers: [String: String]) -> URL? {
         guard rawM3U8.contains("#EXTM3U") else { return nil }
         let hadVaxLocal = rawM3U8.lowercased().contains("vax.local/")
-        let unwrapped = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawM3U8)
+        let unwrappedVax = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawM3U8)
+        let san = LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist(unwrappedVax)
+        let unwrapped = san.playlist
         let rewritten: String
         if let baseURL {
             if HLSAdCleaner.isMasterPlaylist(unwrapped) {
@@ -709,7 +711,13 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
 
         let id = String(StableHash.sha256Hex(of: "\(baseURL?.absoluteString ?? "")|\(rewritten.prefix(512))|\(rewritten.count)").prefix(16))
         stateLock.withLock {
-            inlinePlaylists[id] = InlinePlaylistEntry(body: rewritten, baseURL: baseURL, headers: headers, forceSegmentProxy: hadVaxLocal, touchedAt: Date())
+            inlinePlaylists[id] = InlinePlaylistEntry(
+                body: rewritten,
+                baseURL: baseURL,
+                headers: headers,
+                forceSegmentProxy: hadVaxLocal || san.strippedFakeByteRange || san.unwrappedWorkerProxy,
+                touchedAt: Date()
+            )
             if inlinePlaylists.count > 32 {
                 let oldest = inlinePlaylists.sorted { $0.value.touchedAt < $1.value.touchedAt }.prefix(inlinePlaylists.count - 32)
                 for (k, _) in oldest { inlinePlaylists.removeValue(forKey: k) }
@@ -813,16 +821,16 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         return await LocalHLSProxyServer.shared.registerInlinePlaylist(vlcBody, baseURL: entry.baseURL, headers: entry.headers) ?? url
     }
 
-    /// Builds an `AVURLAsset` wired with `MeineHLSResourceLoader.shared` for HLS URLs (`http`/`https` `.m3u8` or `meine-hls-inline://`).
+    /// Builds an `AVURLAsset` wired with `MeineHLSResourceLoader.shared` for HLS URLs (`http`/`https` `.m3u8`, MIME-detected HLS via `assumeHLS`, or `meine-hls-inline://`).
     /// Segments remain real `https://` URLs with segment-safe headers & cookies so background PiP survives socket suspension cleanly.
-    func makeAVURLAsset(for upstreamURL: URL, headers: [String: String], cleanAds: Bool) -> AVURLAsset? {
+    func makeAVURLAsset(for upstreamURL: URL, headers: [String: String], cleanAds: Bool, assumeHLS: Bool = false) -> AVURLAsset? {
         let rawScheme = (upstreamURL.scheme ?? "").lowercased()
         let isInline = (rawScheme == "meine-hls-inline")
         let normalizedURL = isInline ? upstreamURL : (Self.decodeOriginalURL(from: upstreamURL) ?? upstreamURL)
         let scheme = (normalizedURL.scheme ?? "").lowercased()
         let isRemoteHLS = (scheme == "http" || scheme == "https")
             && !CloudMediaTypeSniffer.isLocalNetworkHost(normalizedURL)
-            && HLSAdCleaner.isHLSURL(normalizedURL)
+            && (assumeHLS || HLSAdCleaner.isHLSURL(normalizedURL))
         guard isInline || isRemoteHLS else { return nil }
 
         var effectiveHeaders = headers
@@ -1068,7 +1076,9 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             let knownSigs: Set<String> = stateLock.withLock { learnedSignaturesByHost[hostKey] ?? [] }
 
             let hadVaxLocal = rawText.lowercased().contains("vax.local/")
-            let unwrapped = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
+            let unwrappedVax = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
+            let san = LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist(unwrappedVax)
+            let unwrapped = san.playlist
             let finalPlaylist: String
             if HLSAdCleaner.isMasterPlaylist(unwrapped) {
                 finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: effectiveBase) { variantURL in
@@ -1104,7 +1114,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 } else {
                     resolvedMedia = LocalHLSProxyServer.resolveRelativeHLSURIs(unwrapped, baseURL: effectiveBase)
                 }
-                if hadVaxLocal || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited) {
+                if hadVaxLocal || san.strippedFakeByteRange || san.unwrappedWorkerProxy || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited) {
                     if !inherited.isEmpty {
                         registerPlaylistHosts(in: resolvedMedia, baseURL: effectiveBase, headers: inherited)
                     }
@@ -1274,9 +1284,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     }
 
     /// Starts the local loopback proxy on an ephemeral port if not running and returns a proxied `.m3u8` URL.
-    func proxiedURL(for upstreamURL: URL) async -> URL {
+    func proxiedURL(for upstreamURL: URL, assumeHLS: Bool = false) async -> URL {
         guard !CloudMediaTypeSniffer.isLocalNetworkHost(upstreamURL),
-              HLSAdCleaner.isHLSURL(upstreamURL),
+              (assumeHLS || HLSAdCleaner.isHLSURL(upstreamURL)),
               let scheme = upstreamURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return upstreamURL
@@ -1284,6 +1294,113 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let port = await ensureStarted()
         guard port > 0 else { return upstreamURL }
         return makeProxyURL(upstream: upstreamURL, port: port)
+    }
+
+    func registerInlinePlaylist(m3u8Text: String, baseURL: URL?, headers: [String: String]) async -> URL? {
+        await registerInlinePlaylist(m3u8Text, baseURL: baseURL, headers: headers)
+    }
+
+    private static let ipSignedStreamHostSuffixes: [String] = [
+        "ok.ru", "okcdn.ru", "mycdn.me", "vkuser.net", "vk-cdn.net", "googlevideo.com"
+    ]
+
+    /// Safely unwraps `https://streamfile.*.workers.dev/proxy?url=...` (or `/proxy?u=...`) ONLY when the inner URL
+    /// is NOT IP-signed (`ok.ru`, `okcdn.ru`, `mycdn.me`, `vkuser.net`, `vk-cdn.net`, `ip=`+`sig=`), registering any
+    /// `&referer=`, `&origin=`, `&ua=` parameters onto `CloudHTTPAuthRegistry` for direct CDN speeds.
+    static func unwrapSafeWorkerProxyURI(_ raw: String) -> (url: String, unwrapped: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.lowercased()
+        guard low.contains(".workers.dev/proxy"),
+              let comps = URLComponents(string: trimmed),
+              let qItems = comps.queryItems,
+              let innerRaw = qItems.first(where: { $0.name == "url" || $0.name == "u" })?.value,
+              let decodedInner = innerRaw.removingPercentEncoding ?? Optional(innerRaw),
+              let innerURL = URL(string: decodedInner),
+              let innerHost = innerURL.host?.lowercased(),
+              !innerHost.isEmpty else {
+            return (raw, false)
+        }
+        if ipSignedStreamHostSuffixes.contains(where: { innerHost == $0 || innerHost.hasSuffix("." + $0) }) {
+            return (raw, false)
+        }
+        let innerQueryLow = (innerURL.query ?? "").lowercased()
+        if innerQueryLow.contains("ip=") && (innerQueryLow.contains("sig=") || innerQueryLow.contains("signature=") || innerQueryLow.contains("hash=")) {
+            return (raw, false)
+        }
+        var extractedHeaders: [String: String] = [:]
+        if let ref = qItems.first(where: { $0.name.caseInsensitiveCompare("referer") == .orderedSame || $0.name.caseInsensitiveCompare("ref") == .orderedSame })?.value, !ref.isEmpty {
+            extractedHeaders["Referer"] = ref
+        }
+        if let orig = qItems.first(where: { $0.name.caseInsensitiveCompare("origin") == .orderedSame })?.value, !orig.isEmpty {
+            extractedHeaders["Origin"] = orig
+        }
+        if let ua = qItems.first(where: { $0.name.caseInsensitiveCompare("ua") == .orderedSame || $0.name.caseInsensitiveCompare("user-agent") == .orderedSame })?.value, !ua.isEmpty {
+            extractedHeaders["User-Agent"] = ua
+        }
+        if !extractedHeaders.isEmpty {
+            CloudHTTPAuthRegistry.shared.register(
+                host: innerHost,
+                headers: extractedHeaders,
+                allowHTTP: innerURL.scheme?.lowercased() == "http"
+            )
+        }
+        return (innerURL.absoluteString, true)
+    }
+
+    /// Strips fake-PNG byte-range sentinels (`#EXT-X-BYTERANGE:20000000@<offset>` where `len >= 10_000_000` and
+    /// `0 < offset <= 4096` with NO `#EXT-X-MAP`) and unwraps non-IP-signed `workers.dev/proxy` URIs.
+    static func sanitizeDisguisedMediaPlaylist(_ raw: String) -> (playlist: String, strippedFakeByteRange: Bool, unwrappedWorkerProxy: Bool) {
+        let hasByterange = raw.contains("#EXT-X-BYTERANGE:")
+        let hasWorkerProxy = raw.lowercased().contains(".workers.dev/proxy")
+        guard hasByterange || hasWorkerProxy else {
+            return (raw, false, false)
+        }
+        let isMaster = HLSAdCleaner.isMasterPlaylist(raw)
+        let hasInitMap = raw.contains("#EXT-X-MAP")
+        let lines = raw.components(separatedBy: .newlines)
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        var strippedByteRange = false
+        var unwrappedWorker = false
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !isMaster && !hasInitMap && trimmed.uppercased().hasPrefix("#EXT-X-BYTERANGE:") {
+                let spec = String(trimmed.dropFirst("#EXT-X-BYTERANGE:".count)).trimmingCharacters(in: .whitespaces)
+                let parts = spec.split(separator: "@")
+                if parts.count == 2,
+                   let byteLen = Int64(parts[0]),
+                   let byteOffset = Int64(parts[1]),
+                   byteLen >= 10_000_000,
+                   byteOffset > 0 && byteOffset <= 4096 {
+                    strippedByteRange = true
+                    continue
+                }
+            }
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#") && hasWorkerProxy {
+                let res = unwrapSafeWorkerProxyURI(trimmed)
+                if res.unwrapped {
+                    unwrappedWorker = true
+                    out.append(res.url)
+                    continue
+                }
+            } else if trimmed.contains("URI=\"") && hasWorkerProxy {
+                var replaced = line
+                if let r1 = replaced.range(of: "URI=\""),
+                   let r2 = replaced[r1.upperBound...].range(of: "\"") {
+                    let uriStr = String(replaced[r1.upperBound..<r2.lowerBound])
+                    let res = unwrapSafeWorkerProxyURI(uriStr)
+                    if res.unwrapped {
+                        unwrappedWorker = true
+                        replaced.replaceSubrange(r1.upperBound..<r2.lowerBound, with: res.url)
+                    }
+                }
+                out.append(replaced)
+                continue
+            }
+            out.append(line)
+        }
+        return (out.joined(separator: "\n"), strippedByteRange, unwrappedWorker)
     }
 
     /// Serves an inline `#EXTM3U` payload (e.g., from plugin `m3u8Content`) over `http://127.0.0.1:<port>/inline.m3u8`
@@ -1294,12 +1411,15 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let port = await ensureStarted()
         guard port > 0 else { return nil }
 
-        let cleanedLocal = Self.unwrapVaxLocalHLSURIs(rawM3U8)
+        let cleanedVax = Self.unwrapVaxLocalHLSURIs(rawM3U8)
+        let san = Self.sanitizeDisguisedMediaPlaylist(cleanedVax)
+        let cleanedLocal = san.playlist
+        let isMaster = HLSAdCleaner.isMasterPlaylist(cleanedLocal)
         let baseResolved: String
         if let baseURL {
-            if HLSAdCleaner.isMasterPlaylist(cleanedLocal) {
+            if isMaster {
                 baseResolved = HLSAdCleaner.rewriteMasterPlaylist(cleanedLocal, baseURL: baseURL) { variant in
-                    variant
+                    self.makeProxyURL(upstream: variant, port: port)
                 }
             } else {
                 baseResolved = Self.resolveRelativeHLSURIs(cleanedLocal, baseURL: baseURL)
@@ -1345,9 +1465,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             }
         }
 
-        // Relay segments/keys through LocalMediaHeaderProxy when headers or disguised (.png/.jpg) TS segments are present!
+        // Relay segments/keys through LocalMediaHeaderProxy ONLY on Media Playlists (NEVER on Master Playlists!)
         let rewritten: String
-        if MeineHLSResourceLoader.playlistNeedsSegmentProxy(baseResolved, headers: headers) {
+        if !isMaster && (san.strippedFakeByteRange || san.unwrappedWorkerProxy || MeineHLSResourceLoader.playlistNeedsSegmentProxy(baseResolved, headers: headers)) {
             let relayPort = await LocalMediaHeaderProxy.shared.ensureStarted()
             if relayPort > 0, let effBase = baseURL ?? URL(string: "https://local.invalid/") {
                 rewritten = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
@@ -1768,12 +1888,18 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let knownSigs = learnedSignaturesByHost[hostKey] ?? []
         stateLock.unlock()
 
-        let unwrappedRaw = Self.unwrapVaxLocalHLSURIs(raw)
+        let hadVaxLocal = raw.lowercased().contains("vax.local/")
+        let unwrappedVax = Self.unwrapVaxLocalHLSURIs(raw)
+        let san = Self.sanitizeDisguisedMediaPlaylist(unwrappedVax)
+        let unwrappedRaw = san.playlist
         let finalPlaylist: String
         if HLSAdCleaner.isMasterPlaylist(unwrappedRaw) {
             finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrappedRaw, baseURL: effectiveBase) { variantURL in
                 if !inherited.isEmpty, let vh = variantURL.host?.lowercased() {
-                    let safe = MeineHLSResourceLoader.segmentSafeHeaders(from: inherited, for: variantURL)
+                    var safe = MeineHLSResourceLoader.segmentSafeHeaders(from: inherited, for: variantURL)
+                    if let cookie = inherited.first(where: { $0.key.lowercased() == "cookie" })?.value, !cookie.isEmpty {
+                        safe["Cookie"] = cookie
+                    }
                     CloudHTTPAuthRegistry.shared.register(
                         host: vh,
                         headers: safe,
@@ -1784,7 +1910,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             }
         } else {
             let cleaned = HLSAdCleaner.cleanMediaPlaylist(unwrappedRaw, baseURL: effectiveBase, knownAdSignatures: knownSigs)
-            finalPlaylist = cleaned.cleanedPlaylist
+            let cleanedMedia = cleaned.cleanedPlaylist
             if cleaned.removedSegments > 0 || !cleaned.learnedSignatures.isEmpty {
                 stateLock.lock()
                 // Deduplicate per variant playlist URI so ABR bitrate switches never double-count blocked segments
@@ -1796,6 +1922,21 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 let snapshot = learnedSignaturesByHost.mapValues { Array($0) }
                 stateLock.unlock()
                 UserDefaults.standard.set(snapshot, forKey: "meine.hls.ad.sigs")
+            }
+            if hadVaxLocal || san.strippedFakeByteRange || san.unwrappedWorkerProxy || MeineHLSResourceLoader.playlistNeedsSegmentProxy(cleanedMedia, headers: inherited) {
+                let relayPort = await LocalMediaHeaderProxy.shared.ensureStarted()
+                if relayPort > 0 {
+                    finalPlaylist = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+                        cleanedMedia,
+                        baseURL: effectiveBase,
+                        port: relayPort,
+                        registerHeaders: inherited
+                    )
+                } else {
+                    finalPlaylist = cleanedMedia
+                }
+            } else {
+                finalPlaylist = cleanedMedia
             }
         }
 
@@ -1847,6 +1988,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         let requestedEndExclusive: Int64?
         let filenameHint: String?
         let badgeHint: String?
+        let isSegmentRelay: Bool
+        let isKeyRelay: Bool
         let didRetryDrive: Bool
         let usedHotCDN: Bool
         let didRetryHotCDNFallback: Bool
@@ -1880,6 +2023,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             originalRequestedStart: Int64? = nil,
             filenameHint: String?,
             badgeHint: String?,
+            isSegmentRelay: Bool = false,
+            isKeyRelay: Bool = false,
             didRetryDrive: Bool,
             usedHotCDN: Bool = false,
             didRetryHotCDNFallback: Bool = false,
@@ -1900,6 +2045,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             self.requestedEndExclusive = parsed?.endExclusive
             self.filenameHint = filenameHint
             self.badgeHint = badgeHint
+            self.isSegmentRelay = isSegmentRelay
+            self.isKeyRelay = isKeyRelay
             self.didRetryDrive = didRetryDrive
             self.usedHotCDN = usedHotCDN
             self.didRetryHotCDNFallback = didRetryHotCDNFallback
@@ -2107,11 +2254,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
             let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let startsAtByteZero = LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader)
-            let isDisguisedSegment = rawCT.hasPrefix("image/")
+            let isDisguisedSegment = relay.isSegmentRelay
+                || rawCT.hasPrefix("image/")
                 || rawCT.contains("text/html")
                 || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
                 || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
             let needsSniff = relay.method == "GET"
+                && !relay.isKeyRelay
                 && startsAtByteZero
                 && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download") || rawCT.contains("text/plain") || isDisguisedSegment)
             relay.lock.lock()
@@ -2182,7 +2331,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
             let disp = http.value(forHTTPHeaderField: "Content-Disposition")
             let rawCT = http.value(forHTTPHeaderField: "Content-Type")
-            if let forcedContentType, !forcedContentType.isEmpty {
+            if relay.isKeyRelay {
+                headerLines.append("Content-Type: application/octet-stream")
+            } else if let forcedContentType, !forcedContentType.isEmpty {
                 headerLines.append("Content-Type: \(forcedContentType)")
             } else {
                 let isLikelyAESKey = (relay.upstream.pathExtension.lowercased() == "key")
@@ -2210,17 +2361,20 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             var hasAcceptRanges = false
             for key in forwardHeaders {
                 if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
-                    if strippedPrefixBytes > 0 && key.lowercased() == "content-length", let cl = Int64(val), cl > Int64(strippedPrefixBytes) {
+                    let lk = key.lowercased()
+                    if strippedPrefixBytes > 0 && lk == "content-length", let cl = Int64(val), cl > Int64(strippedPrefixBytes) {
                         headerLines.append("Content-Length: \(cl - Int64(strippedPrefixBytes))")
-                    } else if strippedPrefixBytes > 0 && key.lowercased() == "content-range" {
+                    } else if strippedPrefixBytes > 0 && (lk == "content-range" || lk == "accept-ranges") {
                         continue
                     } else {
                         headerLines.append("\(key): \(val)")
+                        if lk == "accept-ranges" { hasAcceptRanges = true }
                     }
-                    if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
                 }
             }
-            if !hasAcceptRanges {
+            if strippedPrefixBytes > 0 {
+                headerLines.append("Accept-Ranges: none")
+            } else if !hasAcceptRanges {
                 headerLines.append("Accept-Ranges: bytes")
             }
             headerLines.append("Connection: close")
@@ -2264,7 +2418,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
 
             // Extensionless or text/html-disguised HLS playlist sniffed via `#EXTM3U` magic bytes
-            if !relay.headersSent && !relay.isBufferingHLSPlaylist && relay.sniffBuffer.isEmpty && Self.looksLikeHLSPlaylistPrefix(data) {
+            if !relay.isKeyRelay && !relay.headersSent && !relay.isBufferingHLSPlaylist && relay.sniffBuffer.isEmpty && Self.looksLikeHLSPlaylistPrefix(data) {
                 relay.isBufferingHLSPlaylist = true
                 relay.isBufferingSniffProbe = false
             }
@@ -2298,16 +2452,22 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         relay.lock.unlock()
                         return
                     }
-                    let disguised = rawCT.hasPrefix("image/")
+                    let isFMP4Box = buffered.count >= 8 && buffered[4] == 0x66 && buffered[5] == 0x74 && buffered[6] == 0x79 && buffered[7] == 0x70
+                        || (buffered.count >= 8 && buffered[4] == 0x73 && buffered[5] == 0x74 && buffered[6] == 0x79 && buffered[7] == 0x70)
+                        || (buffered.count >= 8 && buffered[4] == 0x6D && buffered[5] == 0x6F && buffered[6] == 0x6F && buffered[7] == 0x66)
+                    let disguised = !isFMP4Box && (
+                        relay.isSegmentRelay
+                        || rawCT.hasPrefix("image/")
                         || rawCT.contains("text/html")
                         || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
                         || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
+                    )
                     let tsOffset = (disguised && LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader))
                         ? LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: buffered)
                         : nil
                     let expectedLen = relay.expectedBodyLength ?? Int64.max
                     let reachedExpected = Int64(buffered.count) >= expectedLen
-                    if disguised && tsOffset == nil && buffered.count < 32_768 && !reachedExpected {
+                    if disguised && tsOffset == nil && buffered.count < 8_192 && !reachedExpected {
                         if rawCT.contains("text/html") && buffered.count >= 64 && Self.looksLikeHTMLPagePrefix(buffered) {
                             relay.finished = true
                             relay.sniffBuffer.removeAll(keepingCapacity: false)
@@ -2702,7 +2862,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     }
 
     static let disguisedSegmentExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "js", "css", "html", "txt", "svg", "avif", "woff", "woff2"
+        "png", "jpg", "jpeg", "image", "webp", "gif", "bmp", "ico", "js", "css", "html", "txt", "svg", "avif", "woff", "woff2"
     ]
 
     static func isDisguisedSegmentExtension(_ url: URL) -> Bool {
@@ -2740,7 +2900,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         registerHeaders: [String: String] = [:]
     ) -> String {
         guard port > 0 else { return raw }
-        func proxyFor(_ target: URL) -> URL {
+        func proxyFor(_ target: URL, forcedExt: String? = nil) -> URL {
             let scheme = target.scheme?.lowercased() ?? ""
             guard scheme == "http" || scheme == "https" else { return target }
             if target.host == "127.0.0.1" || target.host == "localhost" { return target }
@@ -2755,7 +2915,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
             let rawExt = target.pathExtension.lowercased()
             let ext: String
-            if disguisedSegmentExtensions.contains(rawExt) {
+            if let forcedExt, !forcedExt.isEmpty {
+                ext = forcedExt
+            } else if disguisedSegmentExtensions.contains(rawExt) {
                 ext = "ts"
             } else if !rawExt.isEmpty && rawExt.count <= 6 && rawExt.allSatisfy(\.isASCII) {
                 ext = rawExt
@@ -2777,11 +2939,19 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
         var output: [String] = []
         output.reserveCapacity(lines.count)
+        var expectVariantPlaylist = false
         for rawLine in lines {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
             if trimmed.hasPrefix("#") {
+                if trimmed.uppercased().hasPrefix("#EXT-X-STREAM-INF") {
+                    expectVariantPlaylist = true
+                }
                 if let uriRegex, trimmed.contains("URI=\"") {
+                    let upperLine = trimmed.uppercased()
+                    let tagForcedExt: String? = upperLine.hasPrefix("#EXT-X-KEY")
+                        ? "key"
+                        : ((upperLine.hasPrefix("#EXT-X-MEDIA") || upperLine.hasPrefix("#EXT-X-I-FRAME-STREAM-INF")) ? "m3u8" : nil)
                     let ns = trimmed as NSString
                     let matches = uriRegex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
                     if !matches.isEmpty {
@@ -2791,7 +2961,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                             let rawURI = ns.substring(with: uriRange)
                             if let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL,
                                let swiftRange = Range(uriRange, in: rewrittenLine) {
-                                rewrittenLine.replaceSubrange(swiftRange, with: proxyFor(resolved).absoluteString)
+                                rewrittenLine.replaceSubrange(swiftRange, with: proxyFor(resolved, forcedExt: tagForcedExt).absoluteString)
                             }
                         }
                         output.append(rewrittenLine)
@@ -2802,8 +2972,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     output.append(trimmed)
                 }
             } else if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL {
-                output.append(proxyFor(resolved).absoluteString)
+                let isVar = expectVariantPlaylist
+                expectVariantPlaylist = false
+                output.append(proxyFor(resolved, forcedExt: isVar ? "m3u8" : nil).absoluteString)
             } else {
+                expectVariantPlaylist = false
                 output.append(trimmed)
             }
         }
@@ -3185,6 +3358,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let resolved = self.resolveEffectiveTarget(for: upstream, allowHotCDN: true)
             let sessionBox = RelaySessionBox()
 
+            let reqPathLow = comps.path.lowercased()
+            let isSegRelay = reqPathLow.hasSuffix("/relay.ts")
+            let isKRelay = reqPathLow.hasSuffix("/relay.key")
+
             self.startDelegateRelay(
                 upstream: resolved.url,
                 cacheKeyURL: upstream,
@@ -3193,6 +3370,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 originalRequestedStart: Self.parseByteRange(clientRange)?.start ?? 0,
                 filenameHint: fnHint,
                 badgeHint: bgHint,
+                isSegmentRelay: isSegRelay,
+                isKeyRelay: isKRelay,
                 didRetryDrive: false,
                 usedHotCDN: resolved.usedHotCDN,
                 didRetryHotCDNFallback: false,
@@ -3767,6 +3946,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         originalRequestedStart: Int64,
         filenameHint: String?,
         badgeHint: String?,
+        isSegmentRelay: Bool = false,
+        isKeyRelay: Bool = false,
         didRetryDrive: Bool,
         usedHotCDN: Bool,
         didRetryHotCDNFallback: Bool,
@@ -3800,6 +3981,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             originalRequestedStart: originalRequestedStart,
             filenameHint: filenameHint,
             badgeHint: badgeHint,
+            isSegmentRelay: isSegmentRelay,
+            isKeyRelay: isKeyRelay,
             didRetryDrive: didRetryDrive,
             usedHotCDN: usedHotCDN,
             didRetryHotCDNFallback: didRetryHotCDNFallback,

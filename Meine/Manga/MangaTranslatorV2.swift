@@ -1002,6 +1002,36 @@ enum MangaDialogueDetectorV2 {
         var rawBlocks = stage1Result.blocks
         let ocrImage = stage1Result.ocrImage
         let ocrSize = CGSize(width: ocrImage.width, height: ocrImage.height)
+
+        // Optional On-Device PP-OCRv6 refinement for low-confidence horizontal CJK lines (Manhua/Manhwa/Webtoon)
+        if sourceLanguage != .en && sourceLanguage != .ru && !rawBlocks.isEmpty {
+            let ppInstalled = await MainActor.run {
+                LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
+            }
+            if ppInstalled {
+                var refinedCount = 0
+                for idx in rawBlocks.indices where refinedCount < 4 {
+                    let blk = rawBlocks[idx]
+                    guard blk.confidence < 0.55,
+                          blk.rect.width > blk.rect.height * 1.25 else { continue }
+                    let pxRect = CGRect(
+                        x: floor(blk.rect.minX * ocrSize.width),
+                        y: floor(blk.rect.minY * ocrSize.height),
+                        width: ceil(blk.rect.width * ocrSize.width),
+                        height: ceil(blk.rect.height * ocrSize.height)
+                    ).insetBy(dx: -4, dy: -3).intersection(CGRect(origin: .zero, size: ocrSize))
+                    guard pxRect.width >= 32, pxRect.height >= 12,
+                          let crop = ocrImage.cropping(to: pxRect) else { continue }
+                    refinedCount += 1
+                    if let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: crop),
+                       pp.confidence > blk.confidence + 0.10,
+                       !pp.text.isEmpty {
+                        rawBlocks[idx] = MangaBubbleOCRBlock(rect: blk.rect, text: pp.text, confidence: pp.confidence)
+                    }
+                }
+            }
+        }
+
         let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 768)
 
         // Stage 2 & Stage 3: Balloon-First Vertical CJK Rescue (recovers 100% of vertical speech bubbles missed by full-page Vision!)

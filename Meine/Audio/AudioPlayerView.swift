@@ -7448,6 +7448,35 @@ struct AudioPlayerView: View {
                 }
             } else if (playableItem.streamURL?.isEmpty ?? true),
                       let detail = playableItem.detailURL,
+                      detail.hasPrefix("vbook://detail|") {
+                let tempWork = CatalogWorkGrouper.buildWork(from: [playableItem], sourceID: sid)
+                if let src = app.source(byID: sid),
+                   let hydrated = await VBookUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
+                   let firstEp = hydrated.episodes.first {
+                    app.registerHydratedEpisodes(hydrated.episodes, sourceID: sid, workID: hydrated.id)
+                    if let direct = firstEp.streamURL, !direct.isEmpty {
+                        playableItem.streamURL = direct
+                    } else if let epDetail = firstEp.detailURL,
+                              epDetail.hasPrefix("vbook://chap|"),
+                              let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: epDetail) {
+                        if !resolved.headers.isEmpty {
+                            CloudHTTPAuthRegistry.shared.register(
+                                urlPrefix: resolved.streamURL,
+                                headers: resolved.headers,
+                                sourceID: sid.rawValue
+                            )
+                        }
+                        playableItem.streamURL = resolved.streamURL
+                    }
+                }
+                if playableItem.streamURL?.isEmpty ?? true {
+                    let msg = "Không lấy được luồng phát từ nguồn vBook."
+                    engine.lastPlaybackErrorMessage = msg
+                    app.showHUD(msg)
+                    return
+                }
+            } else if (playableItem.streamURL?.isEmpty ?? true),
+                      let detail = playableItem.detailURL,
                       detail.hasPrefix("vbook://chap|") {
                 if let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail) {
                     if !resolved.headers.isEmpty {

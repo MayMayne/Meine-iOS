@@ -2,6 +2,10 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import JavaScriptCore
+import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Native iOS vBook Extension Ecosystem (JavaScriptCore Runtime + Repo Browser + plugin.zip Installer)
 // Compatible with vBook (`Darkrai9x/vbook-extensions`) `plugin.json`, `video_plugin.json`, `audio.json`, and `plugin.zip` packages.
@@ -305,8 +309,40 @@ struct LoadedVBookPackage: Sendable {
     var manifest: VBookPluginManifest
     var scripts: [String: String] // filename (e.g. "home.js", "config.js") -> source code
 
+    /// Sanitizes `metadata.source` (unwraps Markdown `[label](https://...)`, prepends `https://` if schemeless, strips trailing `/`)
+    /// without mutating `manifest.metadata.source` (preserving exact key derivation for `decryptV1`/`decryptV2`).
+    static func sanitizeSourceURL(_ raw: String?) -> String {
+        var s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        if s.contains("]("),
+           let openParen = s.range(of: "]("),
+           let closeParen = s.range(of: ")", range: openParen.upperBound..<s.endIndex) {
+            s = String(s[openParen.upperBound..<closeParen.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while s.hasSuffix("/") { s.removeLast() }
+        guard !s.isEmpty else { return "" }
+        if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
+            if s.hasPrefix("//") {
+                s = "https:" + s
+            } else {
+                s = "https://" + s
+            }
+        }
+        return s
+    }
+
+    static func originOnly(_ raw: String) -> String {
+        guard let u = URL(string: raw), let scheme = u.scheme, let host = u.host else { return raw }
+        if let port = u.port { return "\(scheme)://\(host):\(port)" }
+        return "\(scheme)://\(host)"
+    }
+
     var baseHost: String {
-        (manifest.metadata.source ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        Self.sanitizeSourceURL(manifest.metadata.source)
+    }
+
+    var pureOrigin: String {
+        Self.originOnly(baseHost)
     }
 
     var mediaKind: MediaKind {
@@ -339,11 +375,14 @@ actor VBookPackageStore {
     }()
 
     func invalidate(zipURL: String) {
-        let key = StableHash.sha256Hex(of: zipURL)
-        memory.removeValue(forKey: key)
-        inFlight[key]?.cancel()
-        inFlight.removeValue(forKey: key)
-        try? FileManager.default.removeItem(at: rootDir.appendingPathComponent(key, isDirectory: true))
+        let clean = VBookRepoParser.normalizeGitHubZipURL(zipURL)
+        for candidate in Set([zipURL, clean]) where !candidate.isEmpty {
+            let key = StableHash.sha256Hex(of: candidate)
+            memory.removeValue(forKey: key)
+            inFlight[key]?.cancel()
+            inFlight.removeValue(forKey: key)
+            try? FileManager.default.removeItem(at: rootDir.appendingPathComponent(key, isDirectory: true))
+        }
     }
 
     func loadPackage(fromZipURL rawURL: String, inlineScripts: [String: String]? = nil, inlineManifest: VBookPluginManifest? = nil) async -> LoadedVBookPackage? {
@@ -376,24 +415,38 @@ actor VBookPackageStore {
                 guard let d = try? Data(contentsOf: url) else { return nil }
                 zipData = d
             } else {
-                var downloaded: Data? = nil
                 var candURLs = MeineFastCDN.edgeAcceleratedURLs(for: clean, preferOrigin: false)
                 let trimmedOrig = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedOrig.isEmpty && !candURLs.contains(trimmedOrig) {
                     candURLs.append(trimmedOrig)
                 }
-                for cand in candURLs {
-                    guard let candURL = URL(string: cand) else { continue }
-                    var req = URLRequest(url: candURL)
-                    req.timeoutInterval = 12
-                    req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                    MeineFastCDN.applyFastTransport(to: &req)
-                    if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                       !d.isEmpty {
-                        downloaded = d
-                        break
+                let validURLs = candURLs.compactMap(URL.init(string:))
+                let downloaded: Data? = await withTaskGroup(of: Data?.self) { group in
+                    for (idx, candURL) in validURLs.enumerated() {
+                        group.addTask {
+                            if idx > 0 {
+                                try? await Task.sleep(nanoseconds: UInt64(idx) * 350_000_000)
+                                if Task.isCancelled { return nil }
+                            }
+                            var req = URLRequest(url: candURL)
+                            req.timeoutInterval = 6.0
+                            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                            MeineFastCDN.applyFastTransport(to: &req)
+                            if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                               d.count >= 32 {
+                                return d
+                            }
+                            return nil
+                        }
                     }
+                    for await res in group {
+                        if let res {
+                            group.cancelAll()
+                            return res
+                        }
+                    }
+                    return nil
                 }
                 guard let downloaded else { return nil }
                 zipData = downloaded
@@ -639,6 +692,125 @@ actor VBookPackageStore {
     }
 }
 
+// MARK: - vBook Domain Override Registry (Persists & Rewrites User-Swapped Domains End-to-End)
+
+final class VBookDomainOverrideRegistry: @unchecked Sendable {
+    static let shared = VBookDomainOverrideRegistry()
+
+    private let lock = NSLock()
+    private var overridesByZipKey: [String: String] = [:]
+    private var overridesByUpstreamID: [String: String] = [:]
+    private var overridesByPluginID: [String: String] = [:]
+
+    private func canonicalZipKey(_ rawZip: String?) -> String? {
+        guard let rawZip else { return nil }
+        let norm = VBookRepoParser.normalizeGitHubZipURL(rawZip)
+        return norm.isEmpty ? nil : norm
+    }
+
+    func setOverride(_ rawURL: String?, zipURL: String? = nil, upstreamID: String? = nil, pluginID: String? = nil) {
+        let sanitized = LoadedVBookPackage.sanitizeSourceURL(rawURL)
+        lock.lock()
+        if sanitized.isEmpty {
+            if let zk = canonicalZipKey(zipURL) { overridesByZipKey.removeValue(forKey: zk) }
+            if let uid = upstreamID, !uid.isEmpty { overridesByUpstreamID.removeValue(forKey: uid) }
+            if let pid = pluginID, !pid.isEmpty { overridesByPluginID.removeValue(forKey: pid) }
+        } else {
+            if let zk = canonicalZipKey(zipURL) { overridesByZipKey[zk] = sanitized }
+            if let uid = upstreamID, !uid.isEmpty { overridesByUpstreamID[uid] = sanitized }
+            if let pid = pluginID, !pid.isEmpty { overridesByPluginID[pid] = sanitized }
+        }
+        lock.unlock()
+        if !sanitized.isEmpty {
+            SharedDeadHostCache.shared.clearHost(sanitized)
+        }
+    }
+
+    func resolveAndSync(zipURL: String?, upstreamID: String? = nil, config: JSONValue, pkg: LoadedVBookPackage) -> String {
+        let cfgRaw = config["sourceURL"]?.string ?? config["baseURL"]?.string
+        let cfgSanitized = LoadedVBookPackage.sanitizeSourceURL(cfgRaw)
+        let pkgBase = pkg.baseHost
+        if !cfgSanitized.isEmpty {
+            if cfgSanitized.caseInsensitiveCompare(pkgBase) != .orderedSame {
+                setOverride(cfgSanitized, zipURL: zipURL, upstreamID: upstreamID, pluginID: pkg.pluginID)
+                return cfgSanitized
+            } else {
+                setOverride(nil, zipURL: zipURL, upstreamID: upstreamID, pluginID: pkg.pluginID)
+                return pkgBase
+            }
+        }
+        return effectiveBaseHost(for: pkg, zipURL: zipURL, upstreamID: upstreamID)
+    }
+
+    func effectiveBaseHost(
+        for pkg: LoadedVBookPackage,
+        zipURL: String? = nil,
+        upstreamID: String? = nil,
+        explicitOverride: String? = nil
+    ) -> String {
+        let exp = LoadedVBookPackage.sanitizeSourceURL(explicitOverride)
+        if !exp.isEmpty { return exp }
+        lock.lock()
+        defer { lock.unlock() }
+        if let uid = upstreamID, let hit = overridesByUpstreamID[uid], !hit.isEmpty { return hit }
+        if let zk = canonicalZipKey(zipURL), let hit = overridesByZipKey[zk], !hit.isEmpty { return hit }
+        if let hit = overridesByPluginID[pkg.pluginID], !hit.isEmpty { return hit }
+        return pkg.baseHost
+    }
+
+    func clearAll() {
+        lock.lock()
+        overridesByZipKey.removeAll()
+        overridesByUpstreamID.removeAll()
+        overridesByPluginID.removeAll()
+        lock.unlock()
+    }
+
+    static func rewriteString(_ input: String, originalBaseHost: String, effectiveBaseHost: String) -> String {
+        let orig = LoadedVBookPackage.sanitizeSourceURL(originalBaseHost)
+        let eff = LoadedVBookPackage.sanitizeSourceURL(effectiveBaseHost)
+        guard !input.isEmpty, !orig.isEmpty, !eff.isEmpty,
+              orig.caseInsensitiveCompare(eff) != .orderedSame else {
+            return input
+        }
+        var out = input
+        // 1) Replace full base URL (preserving or swapping path prefix if user supplied one)
+        if out.range(of: orig, options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: orig, with: eff, options: .caseInsensitive)
+        }
+        let origOrigin = LoadedVBookPackage.originOnly(orig)
+        let effOrigin = LoadedVBookPackage.originOnly(eff)
+        if origOrigin.caseInsensitiveCompare(effOrigin) != .orderedSame {
+            out = out.replacingOccurrences(of: origOrigin, with: effOrigin, options: .caseInsensitive)
+            if origOrigin.lowercased().hasPrefix("https://") {
+                let httpOrig = "http://" + String(origOrigin.dropFirst("https://".count))
+                out = out.replacingOccurrences(of: httpOrig, with: effOrigin, options: .caseInsensitive)
+            } else if origOrigin.lowercased().hasPrefix("http://") {
+                let httpsOrig = "https://" + String(origOrigin.dropFirst("http://".count))
+                out = out.replacingOccurrences(of: httpsOrig, with: effOrigin, options: .caseInsensitive)
+            }
+        }
+        // 2) Subdomain-aware host replacement (e.g. `api.animevietsub.sale` -> `api.animevietsub.zone`)
+        if let origHost = URL(string: origOrigin)?.host?.lowercased(),
+           let effHost = URL(string: effOrigin)?.host?.lowercased(),
+           origHost != effHost,
+           !origHost.contains("github"),
+           !origHost.contains("jsdelivr") {
+            let dotOrig = "." + origHost
+            let dotEff = "." + effHost
+            if out.range(of: dotOrig, options: .caseInsensitive) != nil {
+                out = out.replacingOccurrences(of: dotOrig, with: dotEff, options: .caseInsensitive)
+            }
+            let slashOrig = "//" + origHost
+            let slashEff = "//" + effHost
+            if out.range(of: slashOrig, options: .caseInsensitive) != nil {
+                out = out.replacingOccurrences(of: slashOrig, with: slashEff, options: .caseInsensitive)
+            }
+        }
+        return out
+    }
+}
+
 // MARK: - Native JavaScriptCore vBook Script Sandbox Runner
 
 enum VBookJSRuntime {
@@ -646,13 +818,22 @@ enum VBookJSRuntime {
         pattern: #"load\s*\(\s*['"]([^'"]+)['"]\s*\)\s*;?"#
     )
 
+    private static let builtinCryptoScriptNames: Set<String> = [
+        "crypto.js", "crypto-js.js", "cryptojs.js", "crypto-js.min.js"
+    ]
+
     private static func lookupScript(_ name: String, in scripts: [String: String]) -> String? {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let direct = scripts[clean] { return direct }
         let noDot = clean.hasPrefix("./") ? String(clean.dropFirst(2)) : clean
         if let hit = scripts[noDot] { return hit }
         let base = (noDot as NSString).lastPathComponent
-        return scripts[base]
+        if let hit = scripts[base] { return hit }
+        if builtinCryptoScriptNames.contains(base.lowercased()) {
+            // `CryptoJS` 4.x is injected natively into every JSContext prelude (`VBookCryptoJSScript.source`)
+            return ""
+        }
+        return nil
     }
 
     /// Expands `load('config.js')` text substitutions recursively (up to depth 4) per vBook specification,
@@ -687,49 +868,213 @@ enum VBookJSRuntime {
         return result
     }
 
+    /// 4-slot serial-queue-pinned `JSVirtualMachine` pool so each VM is accessed exclusively on its own serial queue
+    /// (preventing JSC heap races while eliminating per-call `JSVirtualMachine` allocation spikes).
+    private final class VMPoolSlot: @unchecked Sendable {
+        let queue: DispatchQueue
+        let key: DispatchSpecificKey<Int>
+        let index: Int
+        var vm: JSVirtualMachine?
+
+        init(index: Int) {
+            self.index = index
+            self.key = DispatchSpecificKey<Int>()
+            self.queue = DispatchQueue(label: "app.meine.vbook.js.vm.\(index)", qos: .userInitiated)
+            self.queue.setSpecific(key: key, value: index)
+        }
+    }
+
+    private static let vmSlots: [VMPoolSlot] = {
+        let slots = (0..<4).map(VMPoolSlot.init)
+        #if canImport(UIKit)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            for slot in slots {
+                slot.queue.async { slot.vm = nil }
+            }
+        }
+        #endif
+        return slots
+    }()
+    private static let vmSlotLock = NSLock()
+    private static var vmSlotCursor: Int = 0
+
+    private static func nextVMSlot() -> VMPoolSlot {
+        vmSlotLock.lock()
+        let idx = vmSlotCursor % vmSlots.count
+        vmSlotCursor = (vmSlotCursor &+ 1) % vmSlots.count
+        vmSlotLock.unlock()
+        return vmSlots[idx]
+    }
+
+    private static func isCurrentlyOnAnyVMSlotQueue() -> Bool {
+        for slot in vmSlots where DispatchQueue.getSpecific(key: slot.key) != nil {
+            return true
+        }
+        return false
+    }
+
     /// Executes a vBook JS script (`execute(arg1, arg2, ...)`) off-MainActor inside an isolated `JSContext`.
     static func executeScript(
         named scriptName: String,
         in package: LoadedVBookPackage,
-        arguments: [String] = []
+        arguments: [String] = [],
+        overrideBaseHost: String? = nil,
+        timeoutSeconds: TimeInterval = 11.5
     ) async -> VBookJSResult {
         guard let rawCode = lookupScript(scriptName, in: package.scripts) else {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không tìm thấy script \(scriptName) trong plugin \(package.manifest.metadata.name).")
         }
+        let effectiveBase = VBookDomainOverrideRegistry.shared.effectiveBaseHost(
+            for: package,
+            explicitOverride: overrideBaseHost
+        )
         let expandedCode = preprocessLoads(rawCode, scripts: package.scripts)
-        return await withCheckedContinuation { cont in
-            Self.jsWorkerQueue.async {
-                let result = runSynchronously(
-                    code: expandedCode,
-                    pluginID: package.pluginID,
-                    baseHost: package.baseHost,
-                    arguments: arguments,
-                    configDefaults: package.manifest.defaultConfigValues
-                )
-                cont.resume(returning: result)
+        let token = JSCancellationToken(timeoutSeconds: timeoutSeconds)
+        let slot = nextVMSlot()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                slot.queue.async {
+                    if token.isCancelledOrExpired {
+                        cont.resume(returning: VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Đã huỷ hoặc hết thời gian tải nguồn."))
+                        return
+                    }
+                    let result: VBookJSResult = autoreleasepool {
+                        let vm: JSVirtualMachine
+                        if let existing = slot.vm {
+                            vm = existing
+                        } else if let created = JSVirtualMachine() {
+                            slot.vm = created
+                            vm = created
+                        } else {
+                            return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không khởi tạo được JavaScriptCore.")
+                        }
+                        return runSynchronouslyOnVM(
+                            vm: vm,
+                            code: expandedCode,
+                            pluginID: package.pluginID,
+                            baseHost: effectiveBase,
+                            originalBaseHost: package.baseHost,
+                            arguments: arguments,
+                            configDefaults: package.manifest.defaultConfigValues,
+                            cancelToken: token,
+                            mockFetch: nil
+                        )
+                    }
+                    cont.resume(returning: result)
+                }
             }
+        } onCancel: {
+            token.cancel()
         }
     }
 
-    /// Dedicated concurrent GCD queue for synchronous JavaScriptCore + blocking HTTP bridge calls
-    /// so Swift Concurrency's cooperative thread pool is NEVER starved by `DispatchSemaphore.wait`.
-    private static let jsWorkerQueue = DispatchQueue(
-        label: "app.meine.vbook.js.worker",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-
-    /// Pure synchronous `JSContext` execution (runs on `jsWorkerQueue`, also directly unit-testable!).
+    /// Pure synchronous `JSContext` execution (directly unit-testable and safe from any thread).
     static func runSynchronously(
         code: String,
         pluginID: String,
         baseHost: String,
+        originalBaseHost: String? = nil,
         arguments: [String] = [],
         configDefaults: [String: String] = [:],
+        cancelToken: JSCancellationToken? = nil,
         mockFetch: ((String, [String: Any]) -> (status: Int, url: String, headers: [String: String], body: Data))? = nil
     ) -> VBookJSResult {
-        guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
+        let cleanBase = LoadedVBookPackage.sanitizeSourceURL(baseHost)
+        let origBase = LoadedVBookPackage.sanitizeSourceURL(originalBaseHost ?? baseHost)
+        if mockFetch != nil || isCurrentlyOnAnyVMSlotQueue() {
+            return autoreleasepool {
+                guard let vm = JSVirtualMachine() else {
+                    return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không khởi tạo được JavaScriptCore.")
+                }
+                return runSynchronouslyOnVM(
+                    vm: vm,
+                    code: code,
+                    pluginID: pluginID,
+                    baseHost: cleanBase,
+                    originalBaseHost: origBase,
+                    arguments: arguments,
+                    configDefaults: configDefaults,
+                    cancelToken: cancelToken,
+                    mockFetch: mockFetch
+                )
+            }
+        }
+        let slot = nextVMSlot()
+        return slot.queue.sync {
+            autoreleasepool {
+                let vm: JSVirtualMachine
+                if let existing = slot.vm {
+                    vm = existing
+                } else if let created = JSVirtualMachine() {
+                    slot.vm = created
+                    vm = created
+                } else {
+                    return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không khởi tạo được JavaScriptCore.")
+                }
+                return runSynchronouslyOnVM(
+                    vm: vm,
+                    code: code,
+                    pluginID: pluginID,
+                    baseHost: cleanBase,
+                    originalBaseHost: origBase,
+                    arguments: arguments,
+                    configDefaults: configDefaults,
+                    cancelToken: cancelToken,
+                    mockFetch: nil
+                )
+            }
+        }
+    }
+
+    /// Decodes standard, URL-safe (`-`/`_`), whitespace-wrapped, or unpadded (`len % 4 != 0`) Base64 payloads cleanly.
+    static func decodeFlexibleBase64(_ raw: String) -> Data? {
+        var clean = raw
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        clean.removeAll { $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t" }
+        guard !clean.isEmpty else { return Data() }
+        while clean.hasSuffix("=") { clean.removeLast() }
+        let rem = clean.count % 4
+        if rem == 1 { return nil }
+        if rem > 0 {
+            clean.append(String(repeating: "=", count: 4 - rem))
+        }
+        return Data(base64Encoded: clean, options: [.ignoreUnknownCharacters])
+    }
+
+    private static func runSynchronouslyOnVM(
+        vm: JSVirtualMachine,
+        code: String,
+        pluginID: String,
+        baseHost: String,
+        originalBaseHost: String,
+        arguments: [String],
+        configDefaults: [String: String],
+        cancelToken: JSCancellationToken?,
+        mockFetch: ((String, [String: Any]) -> (status: Int, url: String, headers: [String: String], body: Data))?
+    ) -> VBookJSResult {
+        guard let ctx = JSContext(virtualMachine: vm) else {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không khởi tạo được JavaScriptCore.")
+        }
+
+        let effectiveBaseHost = LoadedVBookPackage.sanitizeSourceURL(baseHost)
+        let effectiveOrigin = LoadedVBookPackage.originOnly(effectiveBaseHost)
+        let origBaseHost = LoadedVBookPackage.sanitizeSourceURL(originalBaseHost)
+
+        // Pre-evaluation domain rewrite so `const BASE_URL = "..."` and derived `const API_URL = BASE_URL + ...`
+        // automatically point to the user-swapped domain without triggering ES6 `const` assignment TypeErrors.
+        let activeCode = VBookDomainOverrideRegistry.rewriteString(
+            code,
+            originalBaseHost: origBaseHost,
+            effectiveBaseHost: effectiveBaseHost
+        )
+        let activeArguments = arguments.map {
+            VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: origBaseHost, effectiveBaseHost: effectiveBaseHost)
         }
 
         var capturedException: String?
@@ -737,7 +1082,6 @@ enum VBookJSRuntime {
             capturedException = exc?.toString()
         }
 
-        // Handle-indexed DOM node store (owned solely by this single-run JSContext)
         final class DOMRegistry {
             var nodes: [Int: HTMLNode] = [:]
             var nextID = 1
@@ -751,16 +1095,70 @@ enum VBookJSRuntime {
         }
         let domRegistry = DOMRegistry()
 
+        final class BrowserLeaseTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ids = Set<String>()
+            func insert(_ id: String) {
+                lock.lock(); ids.insert(id); lock.unlock()
+            }
+            func remove(_ id: String) {
+                lock.lock(); ids.remove(id); lock.unlock()
+            }
+            func drainAll() -> [String] {
+                lock.lock()
+                let out = Array(ids)
+                ids.removeAll()
+                lock.unlock()
+                return out
+            }
+        }
+        let browserLeases = BrowserLeaseTracker()
+
+        let nativeBridgeKeys: [NSString] = [
+            "__nativeFetch", "__nativeBrowserLaunch", "__nativeBrowserEval", "__nativeBrowserClose",
+            "__cryptoRandomBytes", "__cryptoHash", "__cryptoHMAC", "__cryptoAES",
+            "__decodeB64", "__encodeB64", "__encodeB64Latin1",
+            "__htmlParse", "__htmlSelect", "__htmlText", "__htmlData", "__htmlInner", "__htmlOuter",
+            "__htmlAttr", "__htmlAttrs", "__htmlRemove", "__htmlOwnText", "__htmlTagName", "__htmlHasAttr",
+            "__htmlParent", "__htmlChildren", "__htmlNext", "__htmlPrev", "__sleep", "__htmlClean",
+            "__storeGet", "__storeSet", "__storeRemove"
+        ]
+
+        defer {
+            ctx.exceptionHandler = nil
+            for k in nativeBridgeKeys {
+                ctx.setObject(nil, forKeyedSubscript: k)
+            }
+            domRegistry.nodes.removeAll()
+            let leakedSessions = browserLeases.drainAll()
+            if !leakedSessions.isEmpty {
+                Task { @MainActor in
+                    for sid in leakedSessions {
+                        HeadlessWebViewFetcher.shared.closeBrowserSession(sessionID: sid)
+                    }
+                }
+            }
+        }
+
         // 1) Native HTTP bridge: __nativeFetch(url, optionsJSON) -> JSON string { ok, status, statusText, url, headers, bodyBase64 }
         let nativeFetch: @convention(block) (String, String) -> String = { rawURL, optsJSON in
+            if cancelToken?.isCancelledOrExpired == true {
+                return #"{"ok":false,"status":499,"statusText":"Cancelled","url":"","headers":{},"bodyBase64":""}"#
+            }
             let parsedOpts: [String: Any] = {
                 guard let d = optsJSON.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
                 return obj
             }()
 
+            let rewrittenRawURL = VBookDomainOverrideRegistry.rewriteString(
+                rawURL,
+                originalBaseHost: origBaseHost,
+                effectiveBaseHost: effectiveBaseHost
+            )
+
             if let mockFetch {
-                let r = mockFetch(rawURL, parsedOpts)
+                let r = mockFetch(rewrittenRawURL, parsedOpts)
                 let out: [String: Any] = [
                     "ok": (200..<300).contains(r.status),
                     "status": r.status,
@@ -775,9 +1173,9 @@ enum VBookJSRuntime {
                 return #"{"ok":false,"status":504,"url":"","headers":{},"bodyBase64":""}"#
             }
 
-            var targetStr = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            var targetStr = rewrittenRawURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if targetStr.hasPrefix("//") { targetStr = "https:" + targetStr }
-            else if targetStr.hasPrefix("/") && !baseHost.isEmpty { targetStr = baseHost + targetStr }
+            else if targetStr.hasPrefix("/") && !effectiveOrigin.isEmpty { targetStr = effectiveOrigin + targetStr }
 
             var comps = URLComponents(string: targetStr)
             if comps == nil, let encoded = targetStr.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) {
@@ -797,6 +1195,10 @@ enum VBookJSRuntime {
                 return #"{"ok":false,"status":400,"url":"","headers":{},"bodyBase64":""}"#
             }
 
+            if SharedDeadHostCache.shared.isDeadHost(finalURL.host) {
+                return #"{"ok":false,"status":504,"statusText":"DeadHost","url":"","headers":{},"bodyBase64":""}"#
+            }
+
             let method = (parsedOpts["method"] as? String ?? "GET").uppercased()
             let cacheableGET = (method == "GET") && ((parsedOpts["headers"] as? [String: Any])?["Authorization"] == nil)
             let cacheKey = finalURL.absoluteString
@@ -804,10 +1206,12 @@ enum VBookJSRuntime {
                 return cached
             }
 
+            let remainingBudget = cancelToken.map { max(1.2, $0.deadline.timeIntervalSinceNow) } ?? 11.0
             var req = URLRequest(url: finalURL)
             req.httpMethod = method
-            let timeoutMs = (parsedOpts["timeout"] as? Double) ?? 11_000
-            req.timeoutInterval = min(max(timeoutMs / 1000.0, 3.5), 18.0)
+            let requestedMs = (parsedOpts["timeout"] as? Double) ?? 5_500
+            let clampedSeconds = min(max(min(requestedMs, 7_500) / 1000.0, 2.2), min(6.5, remainingBudget))
+            req.timeoutInterval = clampedSeconds
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue("vi-VN,vi;q=0.9,zh-CN;q=0.7,en-US;q=0.6", forHTTPHeaderField: "Accept-Language")
             req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -815,13 +1219,28 @@ enum VBookJSRuntime {
 
             if let hdrs = parsedOpts["headers"] as? [String: Any] {
                 for (k, v) in hdrs {
-                    req.setValue("\(v)", forHTTPHeaderField: k)
+                    let valStr = VBookDomainOverrideRegistry.rewriteString(
+                        "\(v)",
+                        originalBaseHost: origBaseHost,
+                        effectiveBaseHost: effectiveBaseHost
+                    )
+                    // Never allow manual `Accept-Encoding: br, gzip` to disable CFNetwork's automatic Brotli/Gzip decompression!
+                    if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
+                       valStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                        continue
+                    }
+                    req.setValue(valStr, forHTTPHeaderField: k)
                 }
             }
-            if req.value(forHTTPHeaderField: "Referer") == nil, !baseHost.isEmpty {
-                req.setValue(baseHost.hasSuffix("/") ? baseHost : (baseHost + "/"), forHTTPHeaderField: "Referer")
+            if req.value(forHTTPHeaderField: "Referer") == nil, !effectiveBaseHost.isEmpty {
+                req.setValue(effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"), forHTTPHeaderField: "Referer")
             }
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            // Ensure manualAcceptEncoding wasn't re-added by any stored host header
+            if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
+               ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                req.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
+            }
             if req.value(forHTTPHeaderField: "Cookie") == nil,
                let cookies = HTTPCookieStorage.shared.cookies(for: finalURL), !cookies.isEmpty {
                 for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
@@ -864,35 +1283,49 @@ enum VBookJSRuntime {
             final class Box: @unchecked Sendable {
                 var data: Data?
                 var response: URLResponse?
+                var error: Error?
             }
             let box = Box()
-            let task = MeineNetwork.apiSession.dataTask(with: req) { data, resp, _ in
+            let task = MeineNetwork.apiSession.dataTask(with: req) { data, resp, err in
                 box.data = data
                 box.response = resp
+                box.error = err
                 sem.signal()
             }
+            cancelToken?.onCancel {
+                task.cancel()
+            }
             task.resume()
-            let waitRes = sem.wait(timeout: .now() + req.timeoutInterval + 1.0)
-            if waitRes == .timedOut {
+            let waitRes = sem.wait(timeout: .now() + req.timeoutInterval + 0.6)
+            if waitRes == .timedOut || cancelToken?.isCancelledOrExpired == true {
                 task.cancel()
                 return #"{"ok":false,"status":504,"statusText":"Timeout","url":"","headers":{},"bodyBase64":""}"#
             }
+            if let err = box.error {
+                SharedDeadHostCache.shared.recordTransportError(err, for: finalURL)
+            }
 
-            // Automatic http -> https upgrade retry if plain http failed without response
-            if box.response == nil, finalURL.scheme?.lowercased() == "http",
+            // Automatic http -> https upgrade retry if plain http failed without DNS/timeout error
+            if box.response == nil,
+               !(cancelToken?.isCancelledOrExpired ?? false),
+               finalURL.scheme?.lowercased() == "http",
+               !SharedDeadHostCache.shared.isDeadHost(finalURL.host),
                var httpsComps = URLComponents(url: finalURL, resolvingAgainstBaseURL: false) {
                 httpsComps.scheme = "https"
                 if let httpsURL = httpsComps.url {
                     var retryReq = req
                     retryReq.url = httpsURL
+                    retryReq.timeoutInterval = min(3.5, max(1.5, cancelToken?.deadline.timeIntervalSinceNow ?? 3.5))
                     let retrySem = DispatchSemaphore(value: 0)
-                    let retryTask = MeineNetwork.apiSession.dataTask(with: retryReq) { d, r, _ in
+                    let retryTask = MeineNetwork.apiSession.dataTask(with: retryReq) { d, r, e in
                         box.data = d
                         box.response = r
+                        box.error = e
                         retrySem.signal()
                     }
+                    cancelToken?.onCancel { retryTask.cancel() }
                     retryTask.resume()
-                    _ = retrySem.wait(timeout: .now() + min(req.timeoutInterval, 8.0))
+                    _ = retrySem.wait(timeout: .now() + retryReq.timeoutInterval + 0.4)
                 }
             }
 
@@ -920,7 +1353,9 @@ enum VBookJSRuntime {
                 ?? ""
             let cfMitigated = (respHeaders["cf-mitigated"] ?? "").lowercased().contains("challenge")
             let looksCF = (status == 403 || status == 503 || cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rawText, title: ""))
-            if looksCF, method == "GET" {
+            let cfRemaining = cancelToken.map { $0.deadline.timeIntervalSinceNow } ?? 6.0
+            if looksCF, method == "GET", !(cancelToken?.isCancelledOrExpired ?? false), cfRemaining > 1.8 {
+                let cfBudget = min(5.5, max(2.2, cfRemaining - 0.3))
                 let wantsJSON = (respHeaders["content-type"] ?? "").lowercased().contains("json")
                     || (req.value(forHTTPHeaderField: "Accept") ?? "").lowercased().contains("json")
                     || finalURL.path.lowercased().contains("/api/")
@@ -933,12 +1368,12 @@ enum VBookJSRuntime {
                     var data: Data?
                 }
                 let cfBox = CFBox()
-                Task.detached(priority: .userInitiated) {
+                let cfTask = Task.detached(priority: .userInitiated) {
                     if wantsJSON,
                        let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(
                            url: finalURL,
                            origin: sameHostOrigin,
-                           timeout: 13.0
+                           timeout: cfBudget
                        ),
                        !jsonData.isEmpty {
                         cfBox.status = 200
@@ -947,7 +1382,7 @@ enum VBookJSRuntime {
                     } else if case .html(let renderedHTML, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                         url: finalURL,
                         referer: refererHeader,
-                        timeout: 13.0
+                        timeout: cfBudget
                     ), !renderedHTML.isEmpty {
                         var payloadText = renderedHTML
                         if wantsJSON,
@@ -971,7 +1406,11 @@ enum VBookJSRuntime {
                     }
                     cfSem.signal()
                 }
-                _ = cfSem.wait(timeout: .now() + 15.0)
+                cancelToken?.onCancel {
+                    cfTask.cancel()
+                    cfSem.signal()
+                }
+                _ = cfSem.wait(timeout: .now() + cfBudget + 0.6)
                 if let cfStatus = cfBox.status, let cfData = cfBox.data, !cfData.isEmpty {
                     status = cfStatus
                     finalData = cfData
@@ -1000,39 +1439,71 @@ enum VBookJSRuntime {
         }
         ctx.setObject(nativeFetch, forKeyedSubscript: "__nativeFetch" as NSString)
 
-        // 1b) Real Headless WKWebView Bridge for `Engine.newBrowser()` (supports 67+ Cloudflare/SPA/video vBook plugins!)
-        let nativeBrowserLaunch: @convention(block) (String, Double) -> String = { rawURL, timeoutMs in
-            var targetStr = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if targetStr.hasPrefix("//") { targetStr = "https:" + targetStr }
-            else if targetStr.hasPrefix("/") && !baseHost.isEmpty { targetStr = baseHost + targetStr }
-            guard let targetURL = URL(string: targetStr) ?? targetStr.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) else {
-                return #"{"ok":false,"url":"","html":"","urls":[]}"#
+        // 1b) Stateful Headless WKWebView Bridge for `Engine.newBrowser()` (`launch` -> `callJs` -> `waitUrl` -> `close`)
+        let nativeBrowserLaunch: @convention(block) (String, Double, String) -> String = { rawURL, timeoutMs, customUA in
+            if cancelToken?.isCancelledOrExpired == true {
+                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
             }
-            let budget = min(max(timeoutMs / 1000.0, 5.0), 15.0)
+            var targetStr = VBookDomainOverrideRegistry.rewriteString(
+                rawURL,
+                originalBaseHost: origBaseHost,
+                effectiveBaseHost: effectiveBaseHost
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            if targetStr.hasPrefix("//") { targetStr = "https:" + targetStr }
+            else if targetStr.hasPrefix("/") && !effectiveOrigin.isEmpty { targetStr = effectiveOrigin + targetStr }
+            guard let targetURL = URL(string: targetStr) ?? targetStr.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) else {
+                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
+            }
+            if SharedDeadHostCache.shared.isDeadHost(targetURL.host) {
+                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
+            }
+            let remaining = cancelToken.map { max(2.0, $0.deadline.timeIntervalSinceNow) } ?? 8.0
+            let budget = min(max(timeoutMs / 1000.0, 3.0), min(7.5, remaining))
+            let sessionID = UUID().uuidString
+            browserLeases.insert(sessionID)
+
             let sem = DispatchSemaphore(value: 0)
             final class BrowserBox: @unchecked Sendable {
                 var html: String = ""
                 var url: String = ""
                 var discoveredURLs: [String] = []
+                var opened: Bool = false
             }
             let bBox = BrowserBox()
             bBox.url = targetURL.absoluteString
-            let ref = baseHost.isEmpty ? nil : (baseHost.hasSuffix("/") ? baseHost : (baseHost + "/"))
-            Task.detached(priority: .userInitiated) {
-                if case .html(let rendered, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+            let ref = effectiveBaseHost.isEmpty ? nil : (effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"))
+            let uaOpt = customUA.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : customUA
+            let launchTask = Task { @MainActor in
+                if let snap = await HeadlessWebViewFetcher.shared.openBrowserSession(
+                    sessionID: sessionID,
                     url: targetURL,
+                    userAgent: uaOpt,
                     referer: ref,
                     timeout: budget
                 ) {
-                    bBox.html = rendered
-                    bBox.url = navURL.absoluteString
-                    bBox.discoveredURLs = Self.extractEmbeddedMediaAndAPIURLs(fromHTML: rendered, baseURL: navURL)
+                    bBox.opened = true
+                    bBox.html = snap.html
+                    bBox.url = snap.finalURL
+                    let navURL = URL(string: snap.finalURL) ?? targetURL
+                    var merged = snap.capturedURLs
+                    for u in Self.extractEmbeddedMediaAndAPIURLs(fromHTML: snap.html, baseURL: navURL) where !merged.contains(u) {
+                        merged.append(u)
+                    }
+                    bBox.discoveredURLs = merged
                 }
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + budget + 2.0)
+            cancelToken?.onCancel {
+                launchTask.cancel()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + budget + 1.2)
+            if !bBox.opened {
+                browserLeases.remove(sessionID)
+            }
             let out: [String: Any] = [
                 "ok": !bBox.html.isEmpty,
+                "sessionID": bBox.opened ? sessionID : "",
                 "url": bBox.url,
                 "html": bBox.html,
                 "urls": bBox.discoveredURLs
@@ -1040,11 +1511,79 @@ enum VBookJSRuntime {
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
                 return s
             }
-            return #"{"ok":false,"url":"","html":"","urls":[]}"#
+            return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
         }
         ctx.setObject(nativeBrowserLaunch, forKeyedSubscript: "__nativeBrowserLaunch" as NSString)
 
-        // 1c) Native CryptoJS Primitives (MD5, SHA1, SHA256, HMAC-SHA256, AES-CBC/ECB) for 22+ vBook plugins
+        let nativeBrowserEval: @convention(block) (String, String, Double) -> String = { sessionID, script, waitMs in
+            guard !sessionID.isEmpty, !(cancelToken?.isCancelledOrExpired ?? false) else {
+                return #"{"ok":false,"url":"","html":"","urls":[],"result":""}"#
+            }
+            let waitSec = min(max(waitMs / 1000.0, 0.2), 3.5)
+            let sem = DispatchSemaphore(value: 0)
+            final class EvalBox: @unchecked Sendable {
+                var html: String = ""
+                var url: String = ""
+                var urls: [String] = []
+                var result: String = ""
+                var ok: Bool = false
+            }
+            let eBox = EvalBox()
+            let evalTask = Task { @MainActor in
+                if let snap = await HeadlessWebViewFetcher.shared.evaluateBrowserSessionJS(
+                    sessionID: sessionID,
+                    script: script,
+                    waitSeconds: waitSec
+                ) {
+                    eBox.ok = true
+                    eBox.html = snap.html
+                    eBox.url = snap.finalURL
+                    eBox.result = snap.jsResult ?? ""
+                    let navURL = URL(string: snap.finalURL) ?? URL(string: "https://localhost/")!
+                    var merged = snap.capturedURLs
+                    for u in Self.extractEmbeddedMediaAndAPIURLs(fromHTML: snap.html, baseURL: navURL) where !merged.contains(u) {
+                        merged.append(u)
+                    }
+                    eBox.urls = merged
+                }
+                sem.signal()
+            }
+            cancelToken?.onCancel {
+                evalTask.cancel()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + waitSec + 2.5)
+            let out: [String: Any] = [
+                "ok": eBox.ok,
+                "url": eBox.url,
+                "html": eBox.html,
+                "urls": eBox.urls,
+                "result": eBox.result
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
+                return s
+            }
+            return #"{"ok":false,"url":"","html":"","urls":[],"result":""}"#
+        }
+        ctx.setObject(nativeBrowserEval, forKeyedSubscript: "__nativeBrowserEval" as NSString)
+
+        let nativeBrowserClose: @convention(block) (String) -> Void = { sessionID in
+            guard !sessionID.isEmpty else { return }
+            browserLeases.remove(sessionID)
+            Task { @MainActor in
+                HeadlessWebViewFetcher.shared.closeBrowserSession(sessionID: sessionID)
+            }
+        }
+        ctx.setObject(nativeBrowserClose, forKeyedSubscript: "__nativeBrowserClose" as NSString)
+
+        // 1c) CSPRNG (`SecRandomCopyBytes` for CryptoJS 4.x `crypto.getRandomValues`) + Native Crypto primitives
+        let nativeCryptoRandomBytes: @convention(block) (Int) -> [Int] = { count in
+            let n = max(0, min(count, 4096))
+            guard n > 0 else { return [] }
+            var buf = [UInt8](repeating: 0, count: n)
+            _ = SecRandomCopyBytes(kSecRandomDefault, n, &buf)
+            return buf.map { Int($0) }
+        }
         let nativeCryptoHash: @convention(block) (String, String) -> String = { alg, input in
             let data = Data(input.utf8)
             switch alg.lowercased() {
@@ -1069,15 +1608,15 @@ enum VBookJSRuntime {
             }
         }
         let nativeCryptoAES: @convention(block) (String, String, String, String, String, Bool) -> String = { op, cipherOrPlainB64, keyB64, ivB64, mode, pkcs7 in
-            guard let inData = Data(base64Encoded: cipherOrPlainB64),
-                  var keyData = Data(base64Encoded: keyB64), !keyData.isEmpty else { return "" }
+            guard let inData = Self.decodeFlexibleBase64(cipherOrPlainB64),
+                  var keyData = Self.decodeFlexibleBase64(keyB64), !keyData.isEmpty else { return "" }
             if keyData.count != 16 && keyData.count != 24 && keyData.count != 32 {
                 if keyData.count < 16 { keyData.append(Data(count: 16 - keyData.count)) }
                 else if keyData.count < 24 { keyData.append(Data(count: 24 - keyData.count)) }
                 else if keyData.count < 32 { keyData.append(Data(count: 32 - keyData.count)) }
                 else { keyData = keyData.prefix(32) }
             }
-            let ivData = Data(base64Encoded: ivB64)
+            let ivData = Self.decodeFlexibleBase64(ivB64)
             let isECB = mode.lowercased() == "ecb"
             var opts: CCOptions = pkcs7 ? CCOptions(kCCOptionPKCS7Padding) : 0
             if isECB { opts |= CCOptions(kCCOptionECBMode) }
@@ -1100,13 +1639,14 @@ enum VBookJSRuntime {
             guard status == kCCSuccess else { return "" }
             return out.prefix(outLen).base64EncodedString()
         }
+        ctx.setObject(nativeCryptoRandomBytes, forKeyedSubscript: "__cryptoRandomBytes" as NSString)
         ctx.setObject(nativeCryptoHash, forKeyedSubscript: "__cryptoHash" as NSString)
         ctx.setObject(nativeCryptoHMAC, forKeyedSubscript: "__cryptoHMAC" as NSString)
         ctx.setObject(nativeCryptoAES, forKeyedSubscript: "__cryptoAES" as NSString)
 
-        // 2) Native Base64 <-> Multi-Charset (UTF-8 / GBK / GB18030 / Big5 / Shift_JIS / EUC-KR / Latin1) decode bridge
+        // 2) Flexible Base64 <-> Multi-Charset (UTF-8 / GBK / GB18030 / Big5 / Shift_JIS / EUC-KR / Latin1) decode & encode bridge
         let nativeDecodeBase64: @convention(block) (String, String) -> String = { b64, charset in
-            guard let data = Data(base64Encoded: b64) else { return "" }
+            guard let data = Self.decodeFlexibleBase64(b64), !data.isEmpty else { return "" }
             let cs = charset.lowercased()
             if cs.contains("gb") || cs.contains("18030") {
                 let enc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
@@ -1135,8 +1675,22 @@ enum VBookJSRuntime {
         }
         ctx.setObject(nativeEncodeBase64, forKeyedSubscript: "__encodeB64" as NSString)
 
+        // Standard Web `btoa` Latin-1 byte encoder (preserves raw binary bytes 0x00..0xFF without UTF-8 2-byte expansion)
+        let nativeEncodeBase64Latin1: @convention(block) (String) -> String = { text in
+            if let d = text.data(using: .isoLatin1) {
+                return d.base64EncodedString()
+            }
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(text.utf16.count)
+            for cu in text.utf16 {
+                bytes.append(UInt8(cu & 0xFF))
+            }
+            return Data(bytes).base64EncodedString()
+        }
+        ctx.setObject(nativeEncodeBase64Latin1, forKeyedSubscript: "__encodeB64Latin1" as NSString)
+
         // 3) Native HTML DOM + CSS Selector bridge
-        let defaultBaseURL = URL(string: baseHost)
+        let defaultBaseURL = URL(string: effectiveBaseHost)
         let nativeParseHTML: @convention(block) (String, String) -> Int = { html, rawBase in
             let trimmedBase = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
             let parsedBase = trimmedBase.isEmpty ? defaultBaseURL : (URL(string: trimmedBase) ?? defaultBaseURL)
@@ -1212,8 +1766,13 @@ enum VBookJSRuntime {
             return domRegistry.register(sibs[idx - 1])
         }
         let nativeSleep: @convention(block) (Int) -> Void = { ms in
-            let clamped = max(0, min(ms, 4000))
-            Thread.sleep(forTimeInterval: Double(clamped) / 1000.0)
+            var remainingMs = max(0, min(ms, 2000))
+            while remainingMs > 0 {
+                if cancelToken?.isCancelledOrExpired == true { break }
+                let step = min(remainingMs, 100)
+                Thread.sleep(forTimeInterval: Double(step) / 1000.0)
+                remainingMs -= step
+            }
         }
         let nativeHTMLClean: @convention(block) (String) -> String = { raw in
             let parsed = HTMLParser.parse(raw)
@@ -1257,25 +1816,54 @@ enum VBookJSRuntime {
         ctx.setObject(storageSet, forKeyedSubscript: "__storeSet" as NSString)
         ctx.setObject(storageRemove, forKeyedSubscript: "__storeRemove" as NSString)
         ctx.setObject(LiveMangaSourceEngine.browserUA, forKeyedSubscript: "__defaultUA" as NSString)
-        ctx.setObject(baseHost, forKeyedSubscript: "__baseHost" as NSString)
+        ctx.setObject(effectiveBaseHost, forKeyedSubscript: "__baseHost" as NSString)
 
-        // 5) Inject vBook JS Standard Library Prelude (`Response`, `Html`, `fetch`, `Http`, `UserAgent`, `Console`, `Log`, `localStorage`, `Base64`, `sleep`, `Engine`, `CryptoJS`)
+        // 5) Inject vBook JS Standard Library Prelude + full CryptoJS 4.x (`CipherParams`, `WordArray`, `OpenSSL`, `AES`, `PBKDF2`)
         ctx.evaluateScript(Self.vbookPreludeJS)
-        // Only inject `BASE_URL` and `configDefaults` when the plugin script does not re-declare them with `let`/`const`
-        // (ES6/JSC throws `SyntaxError: Can't create duplicate variable that shadows a global property` if a global collides with top-level `let`/`const`!).
         let hasLexicalDecl: (String) -> Bool = { ident in
             let escaped = NSRegularExpression.escapedPattern(for: ident)
-            return code.range(of: #"(?:^|[\r\n;{])\s*(?:let|const)\s+"# + escaped + #"\b"#, options: .regularExpression) != nil
+            return activeCode.range(of: #"(?:^|[\r\n;{])\s*(?:let|const)\s+"# + escaped + #"\b"#, options: .regularExpression) != nil
         }
+        if !hasLexicalDecl("CryptoJS") {
+            ctx.evaluateScript(VBookCryptoJSScript.source)
+            ctx.evaluateScript("""
+            if (typeof CryptoJS !== "undefined" && CryptoJS.enc && CryptoJS.enc.Base64) {
+                var __origB64Parse = CryptoJS.enc.Base64.parse;
+                CryptoJS.enc.Base64.parse = function(s) {
+                    var clean = String(s || "").replace(/[\\s\\r\\n]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+                    return __origB64Parse.call(CryptoJS.enc.Base64, clean);
+                };
+            }
+            """)
+        }
+        capturedException = nil
+
         if !hasLexicalDecl("BASE_URL") {
-            ctx.setObject(baseHost, forKeyedSubscript: "BASE_URL" as NSString)
+            ctx.setObject(effectiveBaseHost, forKeyedSubscript: "BASE_URL" as NSString)
         }
-        for (cfgKey, cfgVal) in configDefaults where !hasLexicalDecl(cfgKey) {
+        if !hasLexicalDecl("HOST") && !effectiveOrigin.isEmpty {
+            ctx.setObject(effectiveOrigin, forKeyedSubscript: "HOST" as NSString)
+        }
+        var effectiveDefaults = configDefaults
+        if origBaseHost.caseInsensitiveCompare(effectiveBaseHost) != .orderedSame {
+            for k in ["DOMAIN", "CONFIG_URL", "URL", "BASE_URL"] {
+                if let existing = effectiveDefaults[k] {
+                    effectiveDefaults[k] = VBookDomainOverrideRegistry.rewriteString(
+                        existing,
+                        originalBaseHost: origBaseHost,
+                        effectiveBaseHost: effectiveBaseHost
+                    )
+                } else {
+                    effectiveDefaults[k] = effectiveBaseHost
+                }
+            }
+        }
+        for (cfgKey, cfgVal) in effectiveDefaults where !hasLexicalDecl(cfgKey) {
             ctx.setObject(cfgVal, forKeyedSubscript: cfgKey as NSString)
         }
 
         // 6) Evaluate plugin script and invoke `execute(...arguments)`
-        ctx.evaluateScript(code)
+        ctx.evaluateScript(activeCode)
         if let err = capturedException {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Lỗi JS: \(err)")
         }
@@ -1284,7 +1872,7 @@ enum VBookJSRuntime {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Script không định nghĩa hàm execute().")
         }
 
-        let rawReturn = executeFn.call(withArguments: arguments)
+        let rawReturn = executeFn.call(withArguments: activeArguments)
         if let err = capturedException {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Lỗi chạy execute(): \(err)")
         }
@@ -1313,6 +1901,12 @@ enum VBookJSRuntime {
     private static let fastFetchCacheLock = NSLock()
     private static var fastFetchCache: [String: (json: String, expiresAt: Date)] = [:]
 
+    static func clearFastFetchCache() {
+        fastFetchCacheLock.lock()
+        fastFetchCache.removeAll()
+        fastFetchCacheLock.unlock()
+    }
+
     private static func fastFetchCacheGet(_ key: String) -> String? {
         fastFetchCacheLock.lock()
         defer { fastFetchCacheLock.unlock() }
@@ -1335,6 +1929,8 @@ enum VBookJSRuntime {
         fastFetchCache[key] = (responseJSON, Date().addingTimeInterval(45))
     }
 
+    /// Extracts media/stream/embed/API URLs from rendered HTML (intentionally excluding static `.jpg`/`.png`/`.webp` covers
+    /// so cover images never pollute `Engine.newBrowser().urls()` or `waitUrl()`).
     private static func extractEmbeddedMediaAndAPIURLs(fromHTML html: String, baseURL: URL) -> [String] {
         var found: [String] = []
         var seen = Set<String>()
@@ -1357,7 +1953,7 @@ enum VBookJSRuntime {
                 found.append(resolved)
             }
         }
-        let pattern = #"https?:\\?/\\?/[^\s"'<>\\)]+(?:\.m3u8|\.mp4|\.mpd|\.jpg|\.jpeg|\.png|\.webp|/api/|/embed/|/player)[^\s"'<>\\)]*"#
+        let pattern = #"https?:\\?/\\?/[^\s"'<>\\)]+(?:\.m3u8|\.mp4|\.mpd|/hls/|/api/|/embed/|/player)[^\s"'<>\\)]*"#
         if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
             let ns = html as NSString
             let matches = rx.matches(in: html, range: NSRange(location: 0, length: min(ns.length, 300_000)))
@@ -1369,6 +1965,25 @@ enum VBookJSRuntime {
     }
 
     private static let vbookPreludeJS: String = """
+    if (typeof globalThis === "undefined") { var globalThis = this; }
+    if (typeof window === "undefined") { var window = globalThis; }
+    if (typeof self === "undefined") { var self = globalThis; }
+    if (typeof crypto === "undefined" || !crypto.getRandomValues) {
+        globalThis.crypto = {
+            getRandomValues: function(typedArr) {
+                if (!typedArr || typeof typedArr.length !== "number") return typedArr;
+                var byteLen = typedArr.byteLength || typedArr.length;
+                var bytes = __cryptoRandomBytes(byteLen);
+                if (typedArr.buffer && typeof Uint8Array !== "undefined") {
+                    var view = new Uint8Array(typedArr.buffer, typedArr.byteOffset || 0, typedArr.byteLength);
+                    for (var i = 0; i < view.length && i < bytes.length; i++) view[i] = bytes[i] & 0xff;
+                } else {
+                    for (var j = 0; j < typedArr.length && j < bytes.length; j++) typedArr[j] = bytes[j];
+                }
+                return typedArr;
+            }
+        };
+    }
     if (!String.prototype.replaceAll) {
         String.prototype.replaceAll = function(search, replacement) {
             if (search instanceof RegExp) return this.replace(search, replacement);
@@ -1417,7 +2032,8 @@ enum VBookJSRuntime {
     var UserAgent = {
         system: function() { return __defaultUA; },
         android: function() { return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"; },
-        chrome: function() { return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"; }
+        chrome: function() { return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"; },
+        ios: function() { return __defaultUA; }
     };
     var Console = { log: function() {}, d: function() {}, i: function() {}, w: function() {}, e: function() {}, error: function() {} };
     var Log = { log: function() {}, d: function() {}, i: function() {}, w: function() {}, e: function() {}, error: function() {} };
@@ -1439,99 +2055,23 @@ enum VBookJSRuntime {
         getCookie: function() { return localStorage.getItem("__cookie") || ""; },
         setCookie: function(c) { localStorage.setItem("__cookie", String(c || "")); }
     };
-    function atob(s) { return __decodeB64(String(s || ""), "utf-8"); }
-    function btoa(s) { return __encodeB64(String(s || "")); }
+    function atob(s) { return __decodeB64(String(s || ""), "latin1"); }
+    function btoa(s) { return __encodeB64Latin1(String(s || "")); }
     var Base64 = {
-        encode: function(s) { return btoa(s); },
+        encode: function(s) { return __encodeB64(String(s || "")); },
         decode: function(s, charset) { return __decodeB64(String(s || ""), charset || "utf-8"); }
     };
     function sleep(ms) { __sleep(Number(ms || 0) | 0); }
-
-    // Native-accelerated CryptoJS compatibility bridge (MD5, SHA1, SHA256, HMAC, AES CBC/ECB)
-    function __WordWrap(b64, hexStr) {
-        this._b64 = b64 || "";
-        this._hex = hexStr || "";
-    }
-    __WordWrap.prototype.toString = function(enc) {
-        if (!enc) return this._hex || __decodeB64(this._b64, "utf-8");
-        if (enc === CryptoJS.enc.Base64) return this._b64 || btoa(this._hex);
-        if (enc === CryptoJS.enc.Hex) return this._hex || __b64ToHex(this._b64);
-        if (enc === CryptoJS.enc.Latin1) return __decodeB64(this._b64, "latin1");
-        return __decodeB64(this._b64, "utf-8");
-    };
-    function __hexToB64(hex) {
-        var h = String(hex || "").replace(/[^0-9a-fA-F]/g, "");
-        var raw = "";
-        for (var i = 0; i + 1 < h.length; i += 2) raw += String.fromCharCode(parseInt(h.substr(i, 2), 16));
-        return btoa(raw);
-    }
-    function __b64ToHex(b64) {
-        var raw = __decodeB64(String(b64 || ""), "latin1");
-        var out = "";
-        for (var i = 0; i < raw.length; i++) {
-            var hx = (raw.charCodeAt(i) & 0xff).toString(16);
-            out += (hx.length < 2 ? "0" : "") + hx;
-        }
-        return out;
-    }
-    function __toB64Arg(v) {
-        if (v instanceof __WordWrap) return v._b64 || __hexToB64(v._hex);
-        return btoa(String(v || ""));
-    }
-    var CryptoJS = {
-        enc: {
-            Utf8: {
-                parse: function(s) { return new __WordWrap(btoa(String(s || "")), ""); },
-                stringify: function(w) { return w instanceof __WordWrap ? __decodeB64(w._b64, "utf-8") : String(w || ""); }
-            },
-            Base64: {
-                parse: function(s) { return new __WordWrap(String(s || ""), ""); },
-                stringify: function(w) { return w instanceof __WordWrap ? w._b64 : btoa(String(w || "")); }
-            },
-            Hex: {
-                parse: function(s) { return new __WordWrap(__hexToB64(s), String(s || "")); },
-                stringify: function(w) { return w instanceof __WordWrap ? (w._hex || __b64ToHex(w._b64)) : String(w || ""); }
-            },
-            Latin1: {
-                parse: function(s) { return new __WordWrap(btoa(String(s || "")), ""); },
-                stringify: function(w) { return w instanceof __WordWrap ? __decodeB64(w._b64, "latin1") : String(w || ""); }
-            }
-        },
-        mode: { CBC: "cbc", ECB: "ecb" },
-        pad: { Pkcs7: true, NoPadding: false, ZeroPadding: false },
-        MD5: function(s) { var h = __cryptoHash("md5", String(s || "")); return new __WordWrap(__hexToB64(h), h); },
-        SHA1: function(s) { var h = __cryptoHash("sha1", String(s || "")); return new __WordWrap(__hexToB64(h), h); },
-        SHA256: function(s) { var h = __cryptoHash("sha256", String(s || "")); return new __WordWrap(__hexToB64(h), h); },
-        HmacSHA256: function(msg, key) { var h = __cryptoHMAC("sha256", String(msg || ""), String(key || "")); return new __WordWrap(__hexToB64(h), h); },
-        HmacSHA1: function(msg, key) { var h = __cryptoHMAC("sha1", String(msg || ""), String(key || "")); return new __WordWrap(__hexToB64(h), h); },
-        AES: {
-            decrypt: function(cipher, key, cfg) {
-                var cB64 = (typeof cipher === "string") ? cipher : (cipher && cipher.ciphertext ? __toB64Arg(cipher.ciphertext) : __toB64Arg(cipher));
-                var kB64 = __toB64Arg(key);
-                var ivB64 = (cfg && cfg.iv) ? __toB64Arg(cfg.iv) : "";
-                var mode = (cfg && cfg.mode) ? String(cfg.mode) : (ivB64 ? "cbc" : "ecb");
-                var pkcs7 = (cfg && cfg.padding !== undefined) ? !!cfg.padding : true;
-                var ptB64 = __cryptoAES("decrypt", cB64, kB64, ivB64, mode, pkcs7);
-                return new __WordWrap(ptB64, "");
-            },
-            encrypt: function(plain, key, cfg) {
-                var pB64 = __toB64Arg(plain);
-                var kB64 = __toB64Arg(key);
-                var ivB64 = (cfg && cfg.iv) ? __toB64Arg(cfg.iv) : "";
-                var mode = (cfg && cfg.mode) ? String(cfg.mode) : (ivB64 ? "cbc" : "ecb");
-                var pkcs7 = (cfg && cfg.padding !== undefined) ? !!cfg.padding : true;
-                var ctB64 = __cryptoAES("encrypt", pB64, kB64, ivB64, mode, pkcs7);
-                var wrapped = new __WordWrap(ctB64, "");
-                return { ciphertext: wrapped, toString: function(enc) { return enc ? wrapped.toString(enc) : ctB64; } };
-            }
-        }
-    };
 
     function __VElement(id) {
         this._id = id;
     }
     __VElement.prototype.text = function() { return this._id ? __htmlText(this._id) : ""; };
     __VElement.prototype.ownText = function() { return this._id ? __htmlOwnText(this._id) : ""; };
+    __VElement.prototype.title = function() {
+        var t = this.selectFirst("title");
+        return t ? t.text() : "";
+    };
     __VElement.prototype.textNodes = function() {
         var t = this.ownText();
         return t ? [{ text: function() { return t; }, toString: function() { return t; } }] : [];
@@ -1557,7 +2097,7 @@ enum VBookJSRuntime {
     __VElement.prototype.remove = function() { if (this._id) __htmlRemove(this._id); return this; };
     __VElement.prototype.parent = function() {
         var pid = this._id ? __htmlParent(this._id) : 0;
-        return new __VElement(pid);
+        return pid ? new __VElement(pid) : null;
     };
     __VElement.prototype.children = function() {
         if (!this._id) return new __VElements([]);
@@ -1568,11 +2108,11 @@ enum VBookJSRuntime {
     };
     __VElement.prototype.nextElementSibling = function() {
         var nid = this._id ? __htmlNext(this._id) : 0;
-        return new __VElement(nid);
+        return nid ? new __VElement(nid) : null;
     };
     __VElement.prototype.previousElementSibling = function() {
         var pid = this._id ? __htmlPrev(this._id) : 0;
-        return new __VElement(pid);
+        return pid ? new __VElement(pid) : null;
     };
     __VElement.prototype.next = __VElement.prototype.nextElementSibling;
     __VElement.prototype.prev = __VElement.prototype.previousElementSibling;
@@ -1585,13 +2125,14 @@ enum VBookJSRuntime {
     };
     __VElement.prototype.selectFirst = function(sel) {
         var list = this.select(sel);
-        return list.size() > 0 ? list.first() : new __VElement(0);
+        return list.size() > 0 ? list.first() : null;
     };
-    __VElement.prototype.first = function() { return this; };
-    __VElement.prototype.last = function() { return this; };
-    __VElement.prototype.eq = function(i) { return (i === 0) ? this : new __VElement(0); };
+    __VElement.prototype.first = function() { return this._id ? this : null; };
+    __VElement.prototype.last = function() { return this._id ? this : null; };
+    __VElement.prototype.eq = function(i) { return (i === 0 && this._id) ? new __VElements([this]) : new __VElements([]); };
     __VElement.prototype.isEmpty = function() { return !this._id; };
     __VElement.prototype.toString = function() { return this.html(); };
+    __VElement.prototype.toJSON = function() { return this.outerHtml(); };
 
     function __VElements(list) {
         this._list = list || [];
@@ -1602,10 +2143,13 @@ enum VBookJSRuntime {
     }
     __VElements.prototype.size = function() { return this._list.length; };
     __VElements.prototype.isEmpty = function() { return this._list.length === 0; };
-    __VElements.prototype.get = function(i) { return (i >= 0 && i < this._list.length) ? this._list[i] : new __VElement(0); };
-    __VElements.prototype.eq = function(i) { return this.get(i); };
-    __VElements.prototype.first = function() { return this._list.length > 0 ? this._list[0] : new __VElement(0); };
-    __VElements.prototype.last = function() { return this._list.length > 0 ? this._list[this._list.length - 1] : new __VElement(0); };
+    __VElements.prototype.get = function(i) { return (i >= 0 && i < this._list.length) ? this._list[i] : null; };
+    __VElements.prototype.eq = function(i) {
+        var idx = i < 0 ? (this._list.length + i) : i;
+        return (idx >= 0 && idx < this._list.length) ? new __VElements([this._list[idx]]) : new __VElements([]);
+    };
+    __VElements.prototype.first = function() { return this._list.length > 0 ? this._list[0] : null; };
+    __VElements.prototype.last = function() { return this._list.length > 0 ? this._list[this._list.length - 1] : null; };
     __VElements.prototype.forEach = function(cb) { for (var i = 0; i < this._list.length; i++) cb(this._list[i], i); };
     __VElements.prototype.each = function(cb) { this.forEach(cb); return this; };
     __VElements.prototype.filter = function(pred) {
@@ -1657,9 +2201,22 @@ enum VBookJSRuntime {
         }
         return parts.join(" ");
     };
+    __VElements.prototype.ownText = function() {
+        var parts = [];
+        for (var i = 0; i < this._list.length; i++) {
+            var t = this._list[i].ownText();
+            if (t) parts.push(t);
+        }
+        return parts.join(" ");
+    };
     __VElements.prototype.html = function() {
         var parts = [];
         for (var i = 0; i < this._list.length; i++) parts.push(this._list[i].html());
+        return parts.join("");
+    };
+    __VElements.prototype.outerHtml = function() {
+        var parts = [];
+        for (var i = 0; i < this._list.length; i++) parts.push(this._list[i].outerHtml());
         return parts.join("");
     };
     __VElements.prototype.attr = function(name, value) {
@@ -1669,6 +2226,18 @@ enum VBookJSRuntime {
             if (v) return v;
         }
         return "";
+    };
+    __VElements.prototype.hasAttr = function(name) {
+        for (var i = 0; i < this._list.length; i++) {
+            if (this._list[i].hasAttr(name)) return true;
+        }
+        return false;
+    };
+    __VElements.prototype.hasClass = function(cls) {
+        for (var i = 0; i < this._list.length; i++) {
+            if (this._list[i].hasClass(cls)) return true;
+        }
+        return false;
     };
     __VElements.prototype.remove = function() {
         for (var i = 0; i < this._list.length; i++) this._list[i].remove();
@@ -1684,7 +2253,10 @@ enum VBookJSRuntime {
     };
     __VElements.prototype.selectFirst = function(sel) {
         var list = this.select(sel);
-        return list.size() > 0 ? list.first() : new __VElement(0);
+        return list.size() > 0 ? list.first() : null;
+    };
+    __VElements.prototype.toJSON = function() {
+        return this._list.map(function(e) { return e.outerHtml(); });
     };
 
     var Html = {
@@ -1692,8 +2264,7 @@ enum VBookJSRuntime {
             return new __VElement(__htmlParse(String(str || ""), String(baseUrl || __baseHost || "")));
         },
         clean: function(str, tags) {
-            var cleaned = __htmlClean(String(str || ""));
-            return cleaned;
+            return __htmlClean(String(str || ""));
         }
     };
 
@@ -1703,22 +2274,32 @@ enum VBookJSRuntime {
             var _html = "";
             var _url = "";
             var _urls = [];
+            var _sid = "";
+            var _ua = "";
+            function _mergeUrls(arr) {
+                if (!Array.isArray(arr)) return;
+                for (var i = 0; i < arr.length; i++) {
+                    if (arr[i] && _urls.indexOf(arr[i]) === -1) _urls.push(arr[i]);
+                }
+            }
             return {
-                setUserAgent: function() { return this; },
+                setUserAgent: function(ua) { _ua = String(ua || ""); return this; },
                 block: function() { return this; },
                 urls: function() { return _urls.slice(); },
                 launch: function(url, timeout) {
+                    if (_sid) { __nativeBrowserClose(_sid); _sid = ""; }
                     _url = String(url || "");
-                    var rawJSON = __nativeBrowserLaunch(_url, Number(timeout || 10000));
+                    var rawJSON = __nativeBrowserLaunch(_url, Number(timeout || 7000), _ua);
                     var res = {};
                     try { res = JSON.parse(rawJSON); } catch (e) {}
+                    _sid = (res && res.sessionID) ? String(res.sessionID) : "";
                     if (res && res.ok && res.html) {
                         _url = res.url || _url;
                         _html = res.html || "";
-                        _urls = Array.isArray(res.urls) ? res.urls : [];
+                        _urls = Array.isArray(res.urls) ? res.urls.slice() : [];
                         _doc = Html.parse(_html, _url);
                     } else {
-                        var fallback = fetch(_url, { method: "GET", headers: { "Accept": "text/html,application/xhtml+xml,application/json,*/*" }, timeout: timeout || 11000 });
+                        var fallback = fetch(_url, { method: "GET", headers: { "Accept": "text/html,application/xhtml+xml,application/json,*/*" }, timeout: timeout || 6500 });
                         _url = fallback.url || _url;
                         _html = fallback.text("utf-8") || "";
                         _urls = [];
@@ -1726,24 +2307,54 @@ enum VBookJSRuntime {
                     }
                     return _doc;
                 },
-                launchAsync: function(url) { return this.launch(url, 10000); },
+                launchAsync: function(url) { return this.launch(url, 7000); },
                 callJs: function(script, wait) {
+                    if (!_sid) return _doc;
+                    var rawJSON = __nativeBrowserEval(_sid, String(script || ""), Number(wait || 800));
+                    var res = {};
+                    try { res = JSON.parse(rawJSON); } catch (e) {}
+                    if (res && res.ok) {
+                        if (res.url) _url = res.url;
+                        if (res.html) {
+                            _html = res.html;
+                            _doc = Html.parse(_html, _url);
+                        }
+                        _mergeUrls(res.urls);
+                    }
                     return _doc;
                 },
                 waitUrl: function(pattern, timeout) {
-                    if (pattern && _urls.length > 0) {
-                        try {
-                            var rx = new RegExp(String(pattern), "i");
-                            for (var i = 0; i < _urls.length; i++) {
-                                if (rx.test(_urls[i])) return _urls[i];
-                            }
-                        } catch (e) {}
+                    if (!pattern) return _urls[0] || "";
+                    var rx = null;
+                    try { rx = new RegExp(String(pattern), "i"); } catch (e) {}
+                    function _findMatch() {
+                        for (var i = 0; i < _urls.length; i++) {
+                            if (rx ? rx.test(_urls[i]) : (_urls[i].indexOf(String(pattern)) >= 0)) return _urls[i];
+                        }
+                        return "";
                     }
-                    return _urls[0] || _url;
+                    var hit = _findMatch();
+                    if (hit) return hit;
+                    var pollRounds = _sid ? Math.min(3, Math.max(1, Math.floor(Number(timeout || 1500) / 500))) : 0;
+                    for (var r = 0; r < pollRounds; r++) {
+                        var rawJSON = __nativeBrowserEval(_sid, "window.__meineNetUrls || []", 450);
+                        try {
+                            var res = JSON.parse(rawJSON);
+                            if (res && res.ok) _mergeUrls(res.urls);
+                        } catch (e) {}
+                        hit = _findMatch();
+                        if (hit) return hit;
+                    }
+                    return "";
                 },
                 html: function() { return _doc; },
                 text: function() { return _html; },
-                close: function() {}
+                close: function() {
+                    if (_sid) {
+                        __nativeBrowserClose(_sid);
+                        _sid = "";
+                    }
+                }
             };
         }
     };
@@ -1778,13 +2389,13 @@ enum VBookJSRuntime {
         this._queries = {};
         this._params = {};
         this._body = undefined;
-        this._timeout = 11000;
+        this._timeout = 6500;
     }
     __HttpReq.prototype.headers = function(h) { this._headers = h || {}; return this; };
     __HttpReq.prototype.params = function(q) { this._params = q || {}; return this; };
     __HttpReq.prototype.queries = function(q) { this._queries = q || {}; return this; };
     __HttpReq.prototype.body = function(b) { this._body = b; return this; };
-    __HttpReq.prototype.timeout = function(t) { this._timeout = t || 11000; return this; };
+    __HttpReq.prototype.timeout = function(t) { this._timeout = t || 6500; return this; };
     __HttpReq.prototype._exec = function() {
         var isGetLike = (this._method === "GET" || this._method === "HEAD");
         var mergedQueries = {};
@@ -1816,7 +2427,7 @@ enum VBookJSRuntime {
 
 // MARK: - High-Level vBook Upstream Adapter (Catalog, Search, Detail, Chapters, Video/Audio Tracks)
 
-private actor VBookHomeTabCache {
+actor VBookHomeTabCache {
     static let shared = VBookHomeTabCache()
     private struct Entry {
         let tabs: [JSONValue]
@@ -1830,40 +2441,52 @@ private actor VBookHomeTabCache {
     private var genreCache: [String: GenreEntry] = [:]
     private var cursors: [String: String] = [:]
 
-    func tabs(for pluginID: String) -> [JSONValue]? {
-        guard let hit = cache[pluginID] else { return nil }
+    func tabs(for cacheKey: String) -> [JSONValue]? {
+        guard let hit = cache[cacheKey] else { return nil }
         if Date() >= hit.expiresAt {
-            cache.removeValue(forKey: pluginID)
+            cache.removeValue(forKey: cacheKey)
             return nil
         }
         return hit.tabs
     }
 
-    func store(_ tabs: [JSONValue], for pluginID: String) {
-        cache[pluginID] = Entry(tabs: tabs, expiresAt: Date().addingTimeInterval(600))
+    func store(_ tabs: [JSONValue], for cacheKey: String) {
+        cache[cacheKey] = Entry(tabs: tabs, expiresAt: Date().addingTimeInterval(600))
     }
 
-    func cachedGenres(for pluginID: String) -> [SourceGenre]? {
-        guard let hit = genreCache[pluginID] else { return nil }
+    func cachedGenres(for cacheKey: String) -> [SourceGenre]? {
+        guard let hit = genreCache[cacheKey] else { return nil }
         if Date() >= hit.expiresAt {
-            genreCache.removeValue(forKey: pluginID)
+            genreCache.removeValue(forKey: cacheKey)
             return nil
         }
         return hit.genres
     }
 
-    func storeGenres(_ genres: [SourceGenre], for pluginID: String) {
-        genreCache[pluginID] = GenreEntry(genres: genres, expiresAt: Date().addingTimeInterval(600))
+    func storeGenres(_ genres: [SourceGenre], for cacheKey: String) {
+        genreCache[cacheKey] = GenreEntry(genres: genres, expiresAt: Date().addingTimeInterval(600))
     }
 
-    func cursor(pluginID: String, scope: String, page: Int) -> String? {
-        cursors["\(pluginID)|\(scope)|\(page)"]
+    func cursor(cacheKey: String, scope: String, page: Int) -> String? {
+        cursors["\(cacheKey)|\(scope)|\(page)"]
     }
 
-    func storeCursor(_ token: String?, pluginID: String, scope: String, page: Int) {
+    func storeCursor(_ token: String?, cacheKey: String, scope: String, page: Int) {
         guard let token, !token.isEmpty else { return }
         if cursors.count >= 400 { cursors.removeAll() }
-        cursors["\(pluginID)|\(scope)|\(page)"] = token
+        cursors["\(cacheKey)|\(scope)|\(page)"] = token
+    }
+
+    func invalidate(pluginID: String) {
+        cache = cache.filter { !$0.key.hasPrefix(pluginID) }
+        genreCache = genreCache.filter { !$0.key.hasPrefix(pluginID) }
+        cursors = cursors.filter { !$0.key.hasPrefix(pluginID) }
+    }
+
+    func clearAll() {
+        cache.removeAll()
+        genreCache.removeAll()
+        cursors.removeAll()
     }
 }
 
@@ -1878,6 +2501,7 @@ enum VBookUpstreamEngine {
     }
 
     private static func registerImageHostHeaders(_ urls: [String], refererBase: String) {
+        guard !refererBase.isEmpty else { return }
         let cleanRef = refererBase.hasSuffix("/") ? refererBase : (refererBase + "/")
         let hdrs: [String: String] = [
             "Referer": cleanRef,
@@ -1896,21 +2520,27 @@ enum VBookUpstreamEngine {
         }
     }
 
-    private static func cachedOrFetchedGenres(for pkg: LoadedVBookPackage) async -> [SourceGenre] {
-        if let cached = await VBookHomeTabCache.shared.cachedGenres(for: pkg.pluginID) {
+    private static func cacheKey(for pkg: LoadedVBookPackage, effectiveHost: String) -> String {
+        "\(pkg.pluginID)|\(effectiveHost.lowercased())"
+    }
+
+    private static func cachedOrFetchedGenres(for pkg: LoadedVBookPackage, effectiveHost: String) async -> [SourceGenre] {
+        let cKey = cacheKey(for: pkg, effectiveHost: effectiveHost)
+        if let cached = await VBookHomeTabCache.shared.cachedGenres(for: cKey) {
             return cached
         }
         guard let genreFile = pkg.manifest.script["genre"] else { return [] }
-        let res = await VBookJSRuntime.executeScript(named: genreFile, in: pkg)
+        let res = await VBookJSRuntime.executeScript(named: genreFile, in: pkg, overrideBaseHost: effectiveHost)
         guard res.ok, let arr = res.dataJSON.array else { return [] }
         let mapped: [SourceGenre] = arr.compactMap { row in
             guard let title = row["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
             let script = row["script"]?.string ?? "gen.js"
-            let input = row["input"]?.string ?? ""
+            let rawInput = row["input"]?.string ?? ""
+            let input = VBookDomainOverrideRegistry.rewriteString(rawInput, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
             return SourceGenre(id: "\(script)|\(input)", name: title, slug: "\(script)|\(input)")
         }
         if !mapped.isEmpty {
-            await VBookHomeTabCache.shared.storeGenres(mapped, for: pkg.pluginID)
+            await VBookHomeTabCache.shared.storeGenres(mapped, for: cKey)
         }
         return mapped
     }
@@ -1936,24 +2566,35 @@ enum VBookUpstreamEngine {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được gói plugin vBook (.zip).")
         }
 
-        let origin = URL(string: pkg.baseHost)
+        let effectiveHost = VBookDomainOverrideRegistry.shared.resolveAndSync(
+            zipURL: zipURL,
+            upstreamID: upstreamID,
+            config: config,
+            pkg: pkg
+        )
+        let cKey = cacheKey(for: pkg, effectiveHost: effectiveHost)
+        let origin = URL(string: effectiveHost)
         let kind = pkg.mediaKind
 
         // 1) Strict per-plugin Genre script if genre selected (NEVER cross-contaminate hosts or silently dump home page!)
         if let genre, !genre.name.isEmpty {
-            let pluginGenres = await cachedOrFetchedGenres(for: pkg)
+            let pluginGenres = await cachedOrFetchedGenres(for: pkg, effectiveHost: effectiveHost)
             var matchedScript: String? = nil
             var matchedInput: String? = nil
 
             let directParts = genre.slug.split(separator: "|", maxSplits: 1).map(String.init)
             if directParts.count == 2 {
                 let sFile = directParts[0]
-                let iArg = directParts[1]
+                let iArg = VBookDomainOverrideRegistry.rewriteString(
+                    directParts[1],
+                    originalBaseHost: pkg.baseHost,
+                    effectiveBaseHost: effectiveHost
+                )
                 let belongsToHost: Bool = {
                     if let u = URL(string: iArg), let h = u.host?.lowercased(), let baseH = origin?.host?.lowercased() {
                         return h == baseH || h.hasSuffix("." + baseH) || baseH.hasSuffix("." + h)
                     }
-                    return pluginGenres.contains(where: { $0.slug == genre.slug }) || pkg.manifest.script["genre"] == nil
+                    return pluginGenres.contains(where: { $0.slug == genre.slug || $0.slug == "\(sFile)|\(iArg)" }) || pkg.manifest.script["genre"] == nil
                 }()
                 if belongsToHost {
                     matchedScript = sFile
@@ -1973,43 +2614,47 @@ enum VBookUpstreamEngine {
                 return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
             }
             let scope = "genre|\(scriptFile)|\(inputArg)"
-            let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(pluginID: pkg.pluginID, scope: scope, page: page - 1) {
+            let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(cacheKey: cKey, scope: scope, page: page - 1) {
                 prevCursor
             } else {
                 "\(page)"
             }
-            let res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, pageArg])
-            await VBookHomeTabCache.shared.storeCursor(res.data2, pluginID: pkg.pluginID, scope: scope, page: page)
-            let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
+            let res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, pageArg], overrideBaseHost: effectiveHost)
+            await VBookHomeTabCache.shared.storeCursor(res.data2, cacheKey: cKey, scope: scope, page: page)
+            let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+            if !items.isEmpty {
+                registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
+            }
             return CatalogPageResult(items: items, hasNextPage: (res.data2?.isEmpty == false) && !items.isEmpty, nextPage: page + 1, error: res.ok ? nil : res.error)
         }
 
         // 2) Explore script if declared (page 1)
         if page == 1, let exploreFile = pkg.manifest.script["explore"] {
-            let res = await VBookJSRuntime.executeScript(named: exploreFile, in: pkg)
+            let res = await VBookJSRuntime.executeScript(named: exploreFile, in: pkg, overrideBaseHost: effectiveHost)
             if res.ok, let sections = res.dataJSON.array {
                 var all: [CatalogItem] = []
                 for sec in sections {
                     if let itemsVal = sec["items"] {
-                        all.append(contentsOf: stampDetailScheme(mapBookList(itemsVal, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL))
+                        all.append(contentsOf: stampDetailScheme(mapBookList(itemsVal, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL))
                     }
                 }
                 if !all.isEmpty {
+                    registerImageHostHeaders(all.compactMap(\.coverURL), refererBase: effectiveHost)
                     return CatalogPageResult(items: all, hasNextPage: false, nextPage: 2, error: nil)
                 }
             }
         }
 
-        // 3) Home tabs (10-min cached so pages 2+ skip re-running home.js!) -> pick tab matching sort
+        // 3) Home tabs (10-min cached per plugin+domain so pages 2+ skip re-running home.js!) -> pick tab matching sort
         var homeError: String? = nil
         if let homeFile = pkg.manifest.script["home"] {
             let tabs: [JSONValue]?
-            if let cached = await VBookHomeTabCache.shared.tabs(for: pkg.pluginID), !cached.isEmpty {
+            if let cached = await VBookHomeTabCache.shared.tabs(for: cKey), !cached.isEmpty {
                 tabs = cached
             } else {
-                let homeRes = await VBookJSRuntime.executeScript(named: homeFile, in: pkg)
+                let homeRes = await VBookJSRuntime.executeScript(named: homeFile, in: pkg, overrideBaseHost: effectiveHost)
                 if homeRes.ok, let fresh = homeRes.dataJSON.array, !fresh.isEmpty {
-                    await VBookHomeTabCache.shared.store(fresh, for: pkg.pluginID)
+                    await VBookHomeTabCache.shared.store(fresh, for: cKey)
                     tabs = fresh
                 } else {
                     homeError = homeRes.error
@@ -2033,16 +2678,20 @@ enum VBookUpstreamEngine {
                     return tabs[0]
                 }()
                 let tabScript = chosenTab["script"]?.string ?? "gen.js"
-                let tabInput = chosenTab["input"]?.string ?? ""
+                let rawTabInput = chosenTab["input"]?.string ?? ""
+                let tabInput = VBookDomainOverrideRegistry.rewriteString(rawTabInput, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
                 let scope = "home|\(tabScript)|\(tabInput)"
-                let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(pluginID: pkg.pluginID, scope: scope, page: page - 1) {
+                let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(cacheKey: cKey, scope: scope, page: page - 1) {
                     prevCursor
                 } else {
                     "\(page)"
                 }
-                let listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, pageArg])
-                await VBookHomeTabCache.shared.storeCursor(listRes.data2, pluginID: pkg.pluginID, scope: scope, page: page)
-                let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
+                let listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, pageArg], overrideBaseHost: effectiveHost)
+                await VBookHomeTabCache.shared.storeCursor(listRes.data2, cacheKey: cKey, scope: scope, page: page)
+                let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+                if !items.isEmpty {
+                    registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
+                }
                 return CatalogPageResult(
                     items: items,
                     hasNextPage: (listRes.data2?.isEmpty == false) && !items.isEmpty,
@@ -2055,14 +2704,17 @@ enum VBookUpstreamEngine {
         // 4) Direct gen.js fallback
         if pkg.scripts["gen.js"] != nil {
             let scope = "gen"
-            let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(pluginID: pkg.pluginID, scope: scope, page: page - 1) {
+            let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(cacheKey: cKey, scope: scope, page: page - 1) {
                 prevCursor
             } else {
                 "\(page)"
             }
-            let listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", pageArg])
-            await VBookHomeTabCache.shared.storeCursor(listRes.data2, pluginID: pkg.pluginID, scope: scope, page: page)
-            let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
+            let listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", pageArg], overrideBaseHost: effectiveHost)
+            await VBookHomeTabCache.shared.storeCursor(listRes.data2, cacheKey: cKey, scope: scope, page: page)
+            let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+            if !items.isEmpty {
+                registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
+            }
             return CatalogPageResult(items: items, hasNextPage: (listRes.data2?.isEmpty == false) && !items.isEmpty, nextPage: page + 1, error: listRes.error)
         }
 
@@ -2075,8 +2727,17 @@ enum VBookUpstreamEngine {
               let searchFile = pkg.manifest.script["search"] else {
             return ([], nil)
         }
-        let res = await VBookJSRuntime.executeScript(named: searchFile, in: pkg, arguments: [query, "\(page)"])
-        let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: "\(upstreamID)-s", pkg: pkg, origin: URL(string: pkg.baseHost), defaultKind: pkg.mediaKind), zipURL: zipURL)
+        let effectiveHost = VBookDomainOverrideRegistry.shared.resolveAndSync(
+            zipURL: zipURL,
+            upstreamID: upstreamID,
+            config: config,
+            pkg: pkg
+        )
+        let res = await VBookJSRuntime.executeScript(named: searchFile, in: pkg, arguments: [query, "\(page)"], overrideBaseHost: effectiveHost)
+        let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: "\(upstreamID)-s", pkg: pkg, origin: URL(string: effectiveHost), effectiveHost: effectiveHost, defaultKind: pkg.mediaKind), zipURL: zipURL)
+        if !items.isEmpty {
+            registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
+        }
         return (items, res.ok ? nil : res.error)
     }
 
@@ -2085,7 +2746,13 @@ enum VBookUpstreamEngine {
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             return []
         }
-        return await cachedOrFetchedGenres(for: pkg)
+        let effectiveHost = VBookDomainOverrideRegistry.shared.resolveAndSync(
+            zipURL: zipURL,
+            upstreamID: nil,
+            config: config,
+            pkg: pkg
+        )
+        return await cachedOrFetchedGenres(for: pkg, effectiveHost: effectiveHost)
     }
 
     static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
@@ -2094,29 +2761,57 @@ enum VBookUpstreamEngine {
         let parts = stripped.split(separator: "|", maxSplits: 2).map(String.init)
         guard parts.count == 3, parts[0] == "detail" else { return nil }
         let zipURL = parts[1]
-        let bookURL = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !bookURL.isEmpty,
+        let rawBookURL = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawBookURL.isEmpty,
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else { return nil }
-        let origin = URL(string: pkg.baseHost)
+
+        // Sync any source-level domain override stored in `source.upstreams` before executing detail/page/toc
+        var matchedUpstreamOverride: String? = nil
+        for up in source.upstreams where up.kind == .vbookJS {
+            let upZip = up.config["pluginZipURL"]?.string ?? up.config["url"]?.string ?? ""
+            if VBookRepoParser.normalizeGitHubZipURL(upZip) == VBookRepoParser.normalizeGitHubZipURL(zipURL) {
+                matchedUpstreamOverride = VBookDomainOverrideRegistry.shared.resolveAndSync(
+                    zipURL: zipURL,
+                    upstreamID: up.id,
+                    config: up.config,
+                    pkg: pkg
+                )
+                break
+            }
+        }
+        let effectiveHost = VBookDomainOverrideRegistry.shared.effectiveBaseHost(
+            for: pkg,
+            zipURL: zipURL,
+            explicitOverride: matchedUpstreamOverride
+        )
+        let bookURL = VBookDomainOverrideRegistry.rewriteString(
+            rawBookURL,
+            originalBaseHost: pkg.baseHost,
+            effectiveBaseHost: effectiveHost
+        )
+        let origin = URL(string: effectiveHost)
 
         var updated = work
         if let detailFile = pkg.manifest.script["detail"] {
-            let detRes = await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL])
+            let detRes = await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost)
             if detRes.ok, case .object(let obj) = detRes.dataJSON {
-                if let name = obj["name"]?.string, !name.isEmpty { updated.title = name }
-                if let author = obj["author"]?.string, !author.isEmpty { updated.author = author }
+                if let name = obj["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { updated.title = name }
+                if let author = obj["author"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty { updated.author = author }
                 if let desc = obj["description"]?.string, !desc.isEmpty {
                     updated.synopsis = DynamicAPIMapper.cleanHTMLText(desc) ?? desc
                 }
-                if let cover = obj["cover"]?.string,
-                   let resolved = DynamicAPIMapper.resolveAssetURL(cover, baseURL: nil, fallbackOrigin: origin) {
-                    updated.coverURL = resolved
+                if let cover = obj["cover"]?.string {
+                    let rewrittenCover = VBookDomainOverrideRegistry.rewriteString(cover, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                    if let resolved = DynamicAPIMapper.resolveAssetURL(rewrittenCover, baseURL: URL(string: bookURL), fallbackOrigin: origin) {
+                        updated.coverURL = resolved
+                        registerImageHostHeaders([resolved], refererBase: effectiveHost)
+                    }
                 }
                 if let ongoing = obj["ongoing"]?.bool {
                     updated.status = ongoing ? "Đang ra" : "Hoàn thành"
                 }
                 if let genres = (obj["genres"]?.array ?? obj["tags"]?.array) {
-                    let gNames = genres.compactMap { $0["title"]?.string }.filter { !$0.isEmpty }
+                    let gNames = genres.compactMap { $0["title"]?.string ?? $0.string }.filter { !$0.isEmpty }
                     if !gNames.isEmpty { updated.genres = gNames }
                 }
             }
@@ -2125,70 +2820,130 @@ enum VBookUpstreamEngine {
         // Resolve TOC pages (`page.js` optional -> `toc.js`) in bounded parallel waves of 4
         var tocURLs = [bookURL]
         if let pageFile = pkg.manifest.script["page"] {
-            let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL])
+            let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost)
             if pageRes.ok, let arr = pageRes.dataJSON.array {
-                let urls = arr.compactMap(\.string).filter { !$0.isEmpty }
+                let urls = arr.compactMap(\.string).filter { !$0.isEmpty }.map {
+                    VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                }
                 if !urls.isEmpty { tocURLs = Array(urls.prefix(40)) }
             }
         }
 
-        guard let tocFile = pkg.manifest.script["toc"] else { return nil }
-        var pageResults: [(pageIdx: Int, rows: [JSONValue])] = []
-        pageResults.reserveCapacity(tocURLs.count)
-
-        var waveStart = 0
-        while waveStart < tocURLs.count {
-            let waveEnd = min(waveStart + 4, tocURLs.count)
-            let waveSlice = Array(waveStart..<waveEnd)
-            waveStart = waveEnd
-            let batch = await withTaskGroup(of: (Int, [JSONValue]).self) { group in
-                for pIdx in waveSlice {
-                    let targetTOC = tocURLs[pIdx]
-                    group.addTask {
-                        let tocRes = await VBookJSRuntime.executeScript(named: tocFile, in: pkg, arguments: [targetTOC])
-                        return (pIdx, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [])
-                    }
-                }
-                var out: [(Int, [JSONValue])] = []
-                for await r in group { out.append(r) }
-                return out
-            }
-            pageResults.append(contentsOf: batch)
-        }
-        pageResults.sort { $0.pageIdx < $1.pageIdx }
-
         var chapters: [CatalogItem] = []
-        var chIdx = 0
-        for pageBlock in pageResults {
-            for row in pageBlock.rows {
-                if row["type"]?.string == "section" { continue }
-                guard let chName = row["name"]?.string, let rawURL = row["url"]?.string, !rawURL.isEmpty else { continue }
-                let rowOrigin = row["host"]?.string.flatMap(URL.init(string:)) ?? origin
-                let resolvedURL = DynamicAPIMapper.resolveAssetURL(rawURL, baseURL: nil, fallbackOrigin: rowOrigin) ?? rawURL
-                let hash = String(StableHash.sha256Hex(of: resolvedURL).prefix(10))
-                let chapScheme = "vbook://chap|\(zipURL)|\(resolvedURL)"
-                chapters.append(CatalogItem(
-                    id: "\(work.id)-vb-\(hash)-\(chIdx)",
-                    title: chName,
-                    subtitle: source.name,
-                    kind: work.kind,
-                    symbol: work.kind.symbol,
-                    streamURL: nil,
-                    coverURL: updated.coverURL,
-                    backdropURL: updated.backdropURL,
-                    synopsis: updated.synopsis,
-                    author: updated.author,
-                    genres: updated.genres,
-                    seriesID: work.id,
-                    seriesTitle: updated.title,
-                    episode: chIdx + 1,
-                    detailURL: chapScheme
-                ))
-                chIdx += 1
+        var allTocWavesSucceeded = true
+
+        if let tocFile = pkg.manifest.script["toc"] {
+            var pageResults: [(pageIdx: Int, targetTOC: String, ok: Bool, rows: [JSONValue])] = []
+            pageResults.reserveCapacity(tocURLs.count)
+
+            var waveStart = 0
+            while waveStart < tocURLs.count {
+                let waveEnd = min(waveStart + 4, tocURLs.count)
+                let waveSlice = Array(waveStart..<waveEnd)
+                waveStart = waveEnd
+                let batch = await withTaskGroup(of: (Int, String, Bool, [JSONValue]).self) { group in
+                    for pIdx in waveSlice {
+                        let targetTOC = tocURLs[pIdx]
+                        group.addTask {
+                            let tocRes = await VBookJSRuntime.executeScript(
+                                named: tocFile,
+                                in: pkg,
+                                arguments: [targetTOC],
+                                overrideBaseHost: effectiveHost
+                            )
+                            return (pIdx, targetTOC, tocRes.ok, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [])
+                        }
+                    }
+                    var out: [(Int, String, Bool, [JSONValue])] = []
+                    for await r in group { out.append(r) }
+                    return out
+                }
+                pageResults.append(contentsOf: batch)
+            }
+            pageResults.sort { $0.pageIdx < $1.pageIdx }
+            allTocWavesSucceeded = pageResults.allSatisfy(\.ok)
+
+            var chIdx = 0
+            for pageBlock in pageResults {
+                let tocPageURL = URL(string: pageBlock.targetTOC)
+                for row in pageBlock.rows {
+                    if row["type"]?.string == "section" { continue }
+                    guard let chName = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !chName.isEmpty,
+                          let rawURL = row["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !rawURL.isEmpty else { continue }
+                    let rewrittenRowURL = VBookDomainOverrideRegistry.rewriteString(
+                        rawURL,
+                        originalBaseHost: pkg.baseHost,
+                        effectiveBaseHost: effectiveHost
+                    )
+                    let rowHostStr = row["host"]?.string.map {
+                        VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                    }
+                    let rowOrigin = rowHostStr.flatMap(URL.init(string:)) ?? origin
+                    let resolvedURL: String = {
+                        if rewrittenRowURL.hasPrefix("http://") || rewrittenRowURL.hasPrefix("https://") {
+                            return rewrittenRowURL
+                        }
+                        if !rewrittenRowURL.hasPrefix("/"),
+                           let tocPageURL,
+                           let rel = URL(string: rewrittenRowURL, relativeTo: tocPageURL)?.absoluteURL.absoluteString {
+                            return rel
+                        }
+                        return DynamicAPIMapper.resolveAssetURL(rewrittenRowURL, baseURL: tocPageURL, fallbackOrigin: rowOrigin) ?? rewrittenRowURL
+                    }()
+                    let hash = String(StableHash.sha256Hex(of: resolvedURL).prefix(10))
+                    let chapScheme = "vbook://chap|\(zipURL)|\(resolvedURL)"
+                    chapters.append(CatalogItem(
+                        id: "\(work.id)-vb-\(hash)-\(chIdx)",
+                        title: chName,
+                        subtitle: source.name,
+                        kind: work.kind,
+                        symbol: work.kind.symbol,
+                        streamURL: nil,
+                        coverURL: updated.coverURL,
+                        backdropURL: updated.backdropURL,
+                        synopsis: updated.synopsis,
+                        author: updated.author,
+                        genres: updated.genres,
+                        seriesID: work.id,
+                        seriesTitle: updated.title,
+                        episode: chIdx + 1,
+                        detailURL: chapScheme
+                    ))
+                    chIdx += 1
+                    if chapters.count >= 3_500 { break }
+                }
                 if chapters.count >= 3_500 { break }
             }
-            if chapters.count >= 3_500 { break }
         }
+
+        // Single-track movie / one-shot synthesis ONLY when `chap` exists and either `toc` is undeclared
+        // or `toc.js` succeeded with 0 rows (never synthesize a fake episode when `toc.js` threw an error!).
+        if chapters.isEmpty,
+           pkg.manifest.script["chap"] != nil,
+           (pkg.manifest.script["toc"] == nil || allTocWavesSucceeded) {
+            let hash = String(StableHash.sha256Hex(of: bookURL).prefix(10))
+            let singleTitle = (work.kind == .cinema || work.kind == .shorts) ? "Full / Tập 1" : updated.title
+            chapters.append(CatalogItem(
+                id: "\(work.id)-vb-single-\(hash)",
+                title: singleTitle,
+                subtitle: source.name,
+                kind: work.kind,
+                symbol: work.kind.symbol,
+                streamURL: nil,
+                coverURL: updated.coverURL,
+                backdropURL: updated.backdropURL,
+                synopsis: updated.synopsis,
+                author: updated.author,
+                genres: updated.genres,
+                seriesID: work.id,
+                seriesTitle: updated.title,
+                episode: 1,
+                detailURL: "vbook://chap|\(zipURL)|\(bookURL)"
+            ))
+        }
+
         guard !chapters.isEmpty else { return nil }
         updated.episodes = chapters
         return updated
@@ -2216,19 +2971,16 @@ enum VBookUpstreamEngine {
 
     /// Resolves comic page URLs from `vbook://chap|<zipURL>|<chapURL>`
     static func resolveComicPages(detailSchemeURL: String) async -> [String] {
-        guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
+        guard let (pkg, _, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return [] }
 
-        // Native CuuTruyen DRM descrambler fast-path: vBook's CuuTruyen chap.js appends scrambled DRM JSON
-        // for its Android-only `image.js` canvas decoder; delegate directly to Meine's native CuuTruyen engine
-        // so pages load unscrambled at full speed.
         let lowerChap = chapURL.lowercased()
         if lowerChap.contains("cuutruyen"),
            let rx = try? NSRegularExpression(pattern: #"/chapters/(\d+)"#),
            let m = rx.firstMatch(in: chapURL, range: NSRange(chapURL.startIndex..., in: chapURL)),
            let idRange = Range(m.range(at: 1), in: chapURL) {
             let chapID = String(chapURL[idRange])
-            let apiBase = (pkg.baseHost.isEmpty ? "https://cuutruyen.net" : pkg.baseHost).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2"
+            let apiBase = (effectiveHost.isEmpty ? "https://cuutruyen.net" : effectiveHost).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2"
             let ctItem = CatalogItem(
                 id: "vbook-ct-\(chapID)",
                 title: "Chapter \(chapID)",
@@ -2245,8 +2997,8 @@ enum VBookUpstreamEngine {
             }
         }
 
-        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
-        let origin = URL(string: chapURL).flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: pkg.baseHost)
+        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost)
+        let origin = URL(string: chapURL).flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: effectiveHost)
         var out: [String] = []
         if res.ok {
             if let arr = res.dataJSON.array {
@@ -2279,10 +3031,10 @@ enum VBookUpstreamEngine {
         // Fallback: if chap.js failed or returned 0 pages, scrape chapter HTML directly
         if out.isEmpty, let pageURL = URL(string: chapURL), let pageOrigin = origin {
             var req = URLRequest(url: pageURL)
-            req.timeoutInterval = 12
+            req.timeoutInterval = 8
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            if !pkg.baseHost.isEmpty {
-                req.setValue(pkg.baseHost.hasSuffix("/") ? pkg.baseHost : (pkg.baseHost + "/"), forHTTPHeaderField: "Referer")
+            if !effectiveHost.isEmpty {
+                req.setValue(effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"), forHTTPHeaderField: "Referer")
             }
             MeineFastCDN.applyFastTransport(to: &req)
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
@@ -2294,20 +3046,46 @@ enum VBookUpstreamEngine {
         }
 
         if !out.isEmpty {
-            registerImageHostHeaders(out, refererBase: pkg.baseHost)
+            registerImageHostHeaders(out, refererBase: effectiveHost)
         }
         return out
     }
 
+    /// Detailed novel chapter resolver surfacing plugin/decrypt errors to `NovelReaderView` instead of generic `"Chương trống"`.
+    static func resolveNovelChapterDetailed(detailSchemeURL: String) async -> (title: String?, body: String?, error: String?) {
+        guard let (pkg, _, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL) else {
+            return (nil, nil, "Không tải được gói plugin vBook cho chương này.")
+        }
+        guard let chapFile = pkg.manifest.script["chap"] else {
+            return (nil, nil, "Plugin \(pkg.manifest.metadata.name) không khai báo script chap.js.")
+        }
+        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost)
+        guard res.ok else {
+            return (nil, nil, res.error ?? "Plugin trả về lỗi khi tải chương.")
+        }
+        let rawHTML: String? = {
+            if let s = res.dataJSON.string, !s.isEmpty { return s }
+            if let obj = res.dataJSON.object {
+                return obj["content"]?.string ?? obj["text"]?.string ?? obj["data"]?.string ?? obj["html"]?.string
+            }
+            return nil
+        }()
+        let extractedTitle = res.data2 ?? res.dataJSON["title"]?.string ?? res.dataJSON["name"]?.string
+        guard let rawHTML, !rawHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (extractedTitle, nil, "Nguồn trả về nội dung chương rỗng (có thể chương VIP hoặc yêu cầu đăng nhập trên Web).")
+        }
+        let cleanText = formatNovelHTMLPreservingParagraphs(rawHTML)
+        guard !cleanText.isEmpty else {
+            return (extractedTitle, nil, "Không trích xuất được văn bản từ dữ liệu chương.")
+        }
+        return (extractedTitle, cleanText, nil)
+    }
+
     /// Resolves novel chapter text from `vbook://chap|<zipURL>|<chapURL>` while preserving clean paragraph breaks (`<p>`, `<br>`, `<div>`).
     static func resolveNovelChapter(detailSchemeURL: String) async -> (title: String?, body: String)? {
-        guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
-              let chapFile = pkg.manifest.script["chap"] else { return nil }
-        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
-        guard res.ok, let rawHTML = res.dataJSON.string, !rawHTML.isEmpty else { return nil }
-        let cleanText = formatNovelHTMLPreservingParagraphs(rawHTML)
-        guard !cleanText.isEmpty else { return nil }
-        return (res.data2, cleanText)
+        let detailed = await resolveNovelChapterDetailed(detailSchemeURL: detailSchemeURL)
+        guard let body = detailed.body, !body.isEmpty else { return nil }
+        return (detailed.title, body)
     }
 
     static func formatNovelHTMLPreservingParagraphs(_ rawHTML: String) -> String {
@@ -2343,11 +3121,31 @@ enum VBookUpstreamEngine {
         let streamURL: String?
         let headers: [String: String]
         let mirrors: [String]
+        let mirrorHeaders: [String: [String: String]]
+        let subtitles: [(label: String, url: String)]
         let webCandidates: [VBookWebPlayerCandidate]
         let prefersWebView: Bool
+
+        init(
+            streamURL: String?,
+            headers: [String: String],
+            mirrors: [String],
+            mirrorHeaders: [String: [String: String]] = [:],
+            subtitles: [(label: String, url: String)] = [],
+            webCandidates: [VBookWebPlayerCandidate],
+            prefersWebView: Bool
+        ) {
+            self.streamURL = streamURL
+            self.headers = headers
+            self.mirrors = mirrors
+            self.mirrorHeaders = mirrorHeaders
+            self.subtitles = subtitles
+            self.webCandidates = webCandidates
+            self.prefersWebView = prefersWebView
+        }
     }
 
-    private static func cleanTrackURL(_ raw: String) -> String {
+    private static func cleanTrackURL(_ raw: String, effectiveHost: String = "") -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("@url:") {
             s = String(s.dropFirst("@url:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2356,7 +3154,11 @@ enum VBookUpstreamEngine {
             }
         }
         s = s.replacingOccurrences(of: "&amp;", with: "&")
-        if s.hasPrefix("//") { s = "https:" + s }
+        if s.hasPrefix("//") {
+            s = "https:" + s
+        } else if s.hasPrefix("/") && !s.hasPrefix("//") && !effectiveHost.isEmpty {
+            s = LoadedVBookPackage.originOnly(effectiveHost) + s
+        }
         return s
     }
 
@@ -2366,18 +3168,63 @@ enum VBookUpstreamEngine {
         let noQuery = lower.components(separatedBy: "?").first?.components(separatedBy: "#").first ?? lower
         let mediaExts = [".m3u8", ".mp4", ".m4v", ".mov", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".webm", ".ts", ".mpd"]
         if mediaExts.contains(where: { noQuery.hasSuffix($0) }) { return true }
-        if lower.contains(".m3u8?") || lower.contains(".mp4?") || lower.contains("/hls/") || lower.contains("mime=video") || lower.contains("mime=audio") {
+        if lower.contains(".m3u8?") || lower.contains(".m3u8&") || lower.contains(".mp4?") || lower.contains(".mp4&")
+            || lower.contains("/hls/") || lower.contains("format=m3u8") || lower.contains("type=m3u8")
+            || lower.contains("mime=video") || lower.contains("mime=audio")
+            || lower.contains("googlevideo.com/videoplayback") {
             return true
         }
         return false
     }
 
-    /// Full vBook video/audio resolver supporting `native` HLS/MP4, `webview`/`iframe` players (RoPhim, HHPanda, Bilibili TV),
-    /// and JSON-wrapped inline HTML embeds (Phim AI Hot), with multi-server selection and clean WebView fallback.
+    private static func isKnownWebEmbedHost(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        let markers = [
+            "youtube.com/embed", "youtube-nocookie.com/embed", "youtu.be/",
+            "player.vimeo.com", "dailymotion.com/embed", "ok.ru/videoembed",
+            "streamfree.", "vidsrc.", "2embed.", "multiembed.", "embedsoap.",
+            "filemoon.", "dood.", "d000d.", "streamtape.", "voe.sx", "mixdrop.",
+            "hydrax.", "abyss.to", "short.ink", "playhydrax."
+        ]
+        if markers.contains(where: { lower.contains($0) }) { return true }
+        return false
+    }
+
+    private static func extractInlineM3U8Content(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("#EXTM3U") {
+            return trimmed
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("data:") && (lower.contains("mpegurl") || lower.contains("m3u8")),
+           let comma = trimmed.firstIndex(of: ",") {
+            let meta = lower[..<comma]
+            let payload = String(trimmed[trimmed.index(after: comma)...])
+            if meta.contains(";base64"),
+               let d = VBookJSRuntime.decodeFlexibleBase64(payload),
+               let text = String(data: d, encoding: .utf8),
+               text.contains("#EXTM3U") {
+                return text
+            }
+            if let decoded = payload.removingPercentEncoding, decoded.contains("#EXTM3U") {
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    /// Full vBook video/audio resolver supporting `native` HLS/MP4, inline `#EXTM3U` / `data:` playlists,
+    /// `webview`/`iframe` players (RoPhim, HHPanda, Bilibili TV), and JSON-wrapped inline HTML embeds (Phim AI Hot),
+    /// with per-mirror headers, subtitles, and clean WebView fallback.
     static func resolvePlayableTrackDetailed(detailSchemeURL: String) async -> VBookResolvedTrack? {
-        guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
+        guard let (pkg, _, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return nil }
-        let chapRes = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
+        let chapRes = await VBookJSRuntime.executeScript(
+            named: chapFile,
+            in: pkg,
+            arguments: [chapURL],
+            overrideBaseHost: effectiveHost
+        )
         guard chapRes.ok else { return nil }
 
         let tracks: [JSONValue] = {
@@ -2389,6 +3236,8 @@ enum VBookUpstreamEngine {
 
         let trackFile = pkg.manifest.script["track"]
         var resolvedURLs: [String] = []
+        var mirrorHeaders: [String: [String: String]] = [:]
+        var subtitles: [(label: String, url: String)] = []
         var webCandidates: [VBookWebPlayerCandidate] = []
         var firstHeaders: [String: String] = [:]
 
@@ -2396,15 +3245,47 @@ enum VBookUpstreamEngine {
             var out: [String: String] = [:]
             if let hdrs = obj["headers"]?.object {
                 for (k, v) in hdrs {
-                    if let s = v.stringified, !s.isEmpty { out[k] = s }
+                    if let s = v.stringified, !s.isEmpty {
+                        if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
+                           s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                            continue
+                        }
+                        out[k] = VBookDomainOverrideRegistry.rewriteString(s, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                    }
                 }
             }
             if out["Referer"] == nil, let host = obj["host"]?.string, host.hasPrefix("http") {
-                out["Referer"] = host.hasSuffix("/") ? host : (host + "/")
-            } else if out["Referer"] == nil, !pkg.baseHost.isEmpty {
-                out["Referer"] = pkg.baseHost.hasSuffix("/") ? pkg.baseHost : (pkg.baseHost + "/")
+                let rwHost = VBookDomainOverrideRegistry.rewriteString(host, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                out["Referer"] = rwHost.hasSuffix("/") ? rwHost : (rwHost + "/")
+            } else if out["Referer"] == nil, !effectiveHost.isEmpty {
+                out["Referer"] = effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/")
             }
             return out
+        }
+
+        func extractSubtitles(from obj: [String: JSONValue]) {
+            let subArrays: [[JSONValue]] = [
+                obj["subtitles"]?.array,
+                obj["subs"]?.array,
+                obj["captions"]?.array,
+                obj["tracks"]?.array
+            ].compactMap { $0 }
+            for arr in subArrays {
+                for item in arr {
+                    let kind = (item["kind"]?.string ?? item["type"]?.string ?? "").lowercased()
+                    let rawSub = item["file"]?.string ?? item["url"]?.string ?? item["src"]?.string ?? ""
+                    let cleanSub = cleanTrackURL(rawSub, effectiveHost: effectiveHost)
+                    guard cleanSub.hasPrefix("http://") || cleanSub.hasPrefix("https://") else { continue }
+                    let lowerSub = cleanSub.lowercased()
+                    let looksSub = kind.contains("sub") || kind.contains("caption")
+                        || lowerSub.contains(".vtt") || lowerSub.contains(".srt") || lowerSub.contains(".ass")
+                    guard looksSub else { continue }
+                    let label = item["label"]?.string ?? item["title"]?.string ?? item["lang"]?.string ?? "Phụ đề"
+                    if !subtitles.contains(where: { $0.url == cleanSub }) {
+                        subtitles.append((label: label, url: cleanSub))
+                    }
+                }
+            }
         }
 
         func appendWebCandidate(_ cand: VBookWebPlayerCandidate) {
@@ -2413,18 +3294,52 @@ enum VBookUpstreamEngine {
             }
         }
 
-        func recordResolved(rawData: String, headers: [String: String], declaredType: String?, hostHint: String?, title: String) {
-            let trimmed = cleanTrackURL(rawData)
+        func registerHeaders(_ hdrs: [String: String], for streamURL: String) {
+            guard !hdrs.isEmpty else { return }
+            mirrorHeaders[streamURL] = hdrs
+            let prefix = originPrefix(for: streamURL) ?? streamURL
+            CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: hdrs)
+            if prefix != streamURL {
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: streamURL, headers: hdrs)
+            }
+        }
+
+        func recordResolved(rawData: String, headers: [String: String], declaredType: String?, hostHint: String?, title: String) async {
+            // 1) Inline `#EXTM3U` or `data:application/vnd.apple.mpegurl;base64,...` playlist directly returned by script
+            if let inlineM3U8 = extractInlineM3U8Content(rawData) {
+                let baseStr = hostHint ?? headers["Referer"] ?? (effectiveHost.isEmpty ? "https://localhost/" : (effectiveHost + "/"))
+                let baseURL = URL(string: baseStr) ?? URL(string: "https://localhost/")!
+                if let localURL = await LocalHLSProxyServer.shared.registerInlinePlaylist(
+                    m3u8Text: inlineM3U8,
+                    baseURL: baseURL,
+                    headers: headers
+                ) {
+                    let s = localURL.absoluteString
+                    if resolvedURLs.isEmpty && !headers.isEmpty { firstHeaders = headers }
+                    registerHeaders(headers, for: s)
+                    if !resolvedURLs.contains(s) { resolvedURLs.append(s) }
+                    return
+                }
+            }
+
+            let trimmed = cleanTrackURL(rawData, effectiveHost: effectiveHost)
             guard !trimmed.isEmpty else { return }
             let lowerType = (declaredType ?? "").lowercased()
-            let isExplicitWV = (lowerType == "webview" || lowerType == "web" || lowerType == "iframe")
-            let base = hostHint ?? headers["Referer"] ?? (pkg.baseHost.isEmpty ? nil : (pkg.baseHost + "/"))
+            let base = hostHint ?? headers["Referer"] ?? (effectiveHost.isEmpty ? nil : (effectiveHost + "/"))
 
-            // Handle JSON-wrapped inline HTML/embed payload (e.g. Phim AI Hot: JSON.stringify({ data: "<iframe...>", host, embed }))
+            // 2) JSON-wrapped inline HTML/embed payload (e.g. Phim AI Hot: JSON.stringify({ data: "<iframe...>", host, embed }))
             if trimmed.hasPrefix("{"), let parsed = JSONValue.decodeFast(from: Data(trimmed.utf8))?.object {
-                let html = parsed["data"]?.string
-                let embed = parsed["embed"]?.string.map(cleanTrackURL) ?? parsed["url"]?.string.map(cleanTrackURL)
+                extractSubtitles(from: parsed)
+                let html = parsed["data"]?.string ?? parsed["html"]?.string
+                let embed = parsed["embed"]?.string.map { cleanTrackURL($0, effectiveHost: effectiveHost) }
+                    ?? parsed["url"]?.string.map { cleanTrackURL($0, effectiveHost: effectiveHost) }
                 let jsonHost = parsed["host"]?.string ?? base
+                if let embed, isDirectPlayableMediaURL(embed) && (html == nil || html!.isEmpty) {
+                    if resolvedURLs.isEmpty && !headers.isEmpty { firstHeaders = headers }
+                    registerHeaders(headers, for: embed)
+                    if !resolvedURLs.contains(embed) { resolvedURLs.append(embed) }
+                    return
+                }
                 if (html != nil && !html!.isEmpty) || (embed != nil && embed!.hasPrefix("http")) {
                     appendWebCandidate(VBookWebPlayerCandidate(
                         title: title,
@@ -2438,8 +3353,8 @@ enum VBookUpstreamEngine {
                 }
             }
 
-            // Handle raw inline HTML (<iframe ...> or <video ...>)
-            if trimmed.hasPrefix("<") && (trimmed.lowercased().contains("<iframe") || trimmed.lowercased().contains("<video")) {
+            // 3) Raw inline HTML (<iframe ...> or <video ...>)
+            if trimmed.hasPrefix("<") && (trimmed.lowercased().contains("<iframe") || trimmed.lowercased().contains("<video") || trimmed.lowercased().contains("<script")) {
                 appendWebCandidate(VBookWebPlayerCandidate(
                     title: title,
                     url: nil,
@@ -2451,12 +3366,14 @@ enum VBookUpstreamEngine {
                 return
             }
 
-            guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else { return }
+            let rewrittenURL = VBookDomainOverrideRegistry.rewriteString(trimmed, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+            guard rewrittenURL.hasPrefix("http://") || rewrittenURL.hasPrefix("https://") else { return }
 
-            if isExplicitWV || (!isDirectPlayableMediaURL(trimmed) && lowerType != "native") {
+            let isExplicitWV = (lowerType == "webview" || lowerType == "web" || lowerType == "iframe") || isKnownWebEmbedHost(rewrittenURL)
+            if isExplicitWV || (!isDirectPlayableMediaURL(rewrittenURL) && lowerType != "native" && lowerType != "hls" && lowerType != "mp4") {
                 appendWebCandidate(VBookWebPlayerCandidate(
                     title: title,
-                    url: trimmed,
+                    url: rewrittenURL,
                     html: nil,
                     baseURL: base,
                     headers: headers,
@@ -2467,114 +3384,116 @@ enum VBookUpstreamEngine {
             if resolvedURLs.isEmpty && !headers.isEmpty {
                 firstHeaders = headers
             }
-            if !resolvedURLs.contains(trimmed) {
-                resolvedURLs.append(trimmed)
+            registerHeaders(headers, for: rewrittenURL)
+            if !resolvedURLs.contains(rewrittenURL) {
+                resolvedURLs.append(rewrittenURL)
             }
         }
 
-        for (idx, tr) in tracks.prefix(6).enumerated() {
+        for (idx, tr) in tracks.prefix(8).enumerated() {
+            if let trObj = tr.object { extractSubtitles(from: trObj) }
             let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
             let directTrackURL = tr["url"]?.string ?? tr["file"]?.string ?? tr["src"]?.string ?? tr["data"]?.string ?? tr.string ?? ""
             let trackData = tr["data"]?.string ?? tr.string ?? directTrackURL
             let trType = tr["type"]?.string
-            guard !trackData.isEmpty else { continue }
+            guard !trackData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
 
             var handledByTrackScript = false
             if let trackFile {
-                let trRes = await VBookJSRuntime.executeScript(named: trackFile, in: pkg, arguments: [trackData])
+                let trRes = await VBookJSRuntime.executeScript(
+                    named: trackFile,
+                    in: pkg,
+                    arguments: [trackData],
+                    overrideBaseHost: effectiveHost
+                )
                 if trRes.ok {
                     if case .object(let obj) = trRes.dataJSON {
+                        extractSubtitles(from: obj)
                         let hdrs = extractHeaders(from: obj)
                         let hostHint = obj["host"]?.string
                         if let stream = obj["data"]?.string ?? obj["url"]?.string ?? obj["file"]?.string ?? obj["src"]?.string {
-                            recordResolved(rawData: stream, headers: hdrs, declaredType: obj["type"]?.string ?? trType, hostHint: hostHint, title: serverLabel)
+                            await recordResolved(rawData: stream, headers: hdrs, declaredType: obj["type"]?.string ?? trType, hostHint: hostHint, title: serverLabel)
                             handledByTrackScript = true
                         } else if let nestedArr = obj["data"]?.array ?? obj["tracks"]?.array ?? obj["sources"]?.array {
                             for (nIdx, item) in nestedArr.enumerated() {
+                                if let itemObj = item.object { extractSubtitles(from: itemObj) }
+                                let itemHdrs = item.object.map(extractHeaders) ?? hdrs
                                 let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
                                 if let s = item.string ?? item["data"]?.string ?? item["url"]?.string ?? item["file"]?.string {
-                                    recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? obj["type"]?.string, hostHint: hostHint, title: nTitle)
+                                    await recordResolved(rawData: s, headers: itemHdrs.isEmpty ? hdrs : itemHdrs, declaredType: item["type"]?.string ?? obj["type"]?.string, hostHint: item["host"]?.string ?? hostHint, title: nTitle)
                                     handledByTrackScript = true
                                 }
                             }
                         }
                     } else if let arr = trRes.dataJSON.array {
                         for (nIdx, item) in arr.enumerated() {
+                            if let itemObj = item.object { extractSubtitles(from: itemObj) }
                             let hdrs = item.object.map(extractHeaders) ?? [:]
                             let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
                             if let s = item.string ?? item["data"]?.string ?? item["url"]?.string ?? item["file"]?.string {
-                                recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? trType, hostHint: item["host"]?.string, title: nTitle)
+                                await recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? trType, hostHint: item["host"]?.string, title: nTitle)
                                 handledByTrackScript = true
                             }
                         }
                     } else if let stream = trRes.dataJSON.string {
-                        let fallbackHdr = pkg.baseHost.isEmpty ? [:] : ["Referer": pkg.baseHost + "/"]
-                        recordResolved(rawData: stream, headers: fallbackHdr, declaredType: trType, hostHint: nil, title: serverLabel)
+                        let fallbackHdr = effectiveHost.isEmpty ? [:] : ["Referer": effectiveHost + "/"]
+                        await recordResolved(rawData: stream, headers: fallbackHdr, declaredType: trType, hostHint: nil, title: serverLabel)
                         handledByTrackScript = true
                     }
                 }
             }
 
-            if !handledByTrackScript && directTrackURL.hasPrefix("http") {
-                let hdrs = tr.object.map(extractHeaders) ?? (pkg.baseHost.isEmpty ? [:] : ["Referer": pkg.baseHost + "/"])
-                recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
+            if !handledByTrackScript && !directTrackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let hdrs = tr.object.map(extractHeaders) ?? (effectiveHost.isEmpty ? [:] : ["Referer": effectiveHost + "/"])
+                await recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
             }
         }
 
-        // If native streams exist, register auth headers and return immediately (with webCandidates kept as fallback).
+        // If native streams exist, return immediately (with webCandidates, mirrorHeaders & subtitles preserved).
         if let first = resolvedURLs.first {
-            if !firstHeaders.isEmpty {
-                let prefix = originPrefix(for: first) ?? first
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: firstHeaders)
-                if prefix != first {
-                    CloudHTTPAuthRegistry.shared.register(urlPrefix: first, headers: firstHeaders)
-                }
-            }
+            let primaryHdrs = mirrorHeaders[first] ?? firstHeaders
             return VBookResolvedTrack(
                 streamURL: first,
-                headers: firstHeaders,
+                headers: primaryHdrs,
                 mirrors: Array(resolvedURLs.dropFirst()),
+                mirrorHeaders: mirrorHeaders,
+                subtitles: subtitles,
                 webCandidates: webCandidates,
                 prefersWebView: false
             )
         }
 
-        // No native stream yet — check webCandidates.
         guard !webCandidates.isEmpty else { return nil }
 
-        // If the plugin explicitly requested `type: "webview"` (e.g. RoPhim AES-GCM/fake-PNG HLS, HHPanda streamfree iframe, Phim AI Hot YouTube),
-        // route directly to Meine's inline WebView Video Player — NEVER pass an HTML watch/embed page to AVPlayer or VLC!
         if webCandidates.contains(where: \.isExplicitWebView) {
             return VBookResolvedTrack(
                 streamURL: nil,
                 headers: webCandidates.first?.headers ?? [:],
                 mirrors: [],
+                mirrorHeaders: mirrorHeaders,
+                subtitles: subtitles,
                 webCandidates: webCandidates,
                 prefersWebView: true
             )
         }
 
-        // Untyped embed URLs: try sniffing a clean `.m3u8`/`.mp4` on up to 2 candidates; if none sniff, fall back cleanly to inline WebView Player.
+        // Untyped embed URLs: sniff a clean `.m3u8`/`.mp4` on up to 2 candidates; if none sniff, fall back cleanly to inline WebView Player.
         for cand in webCandidates.prefix(2) {
             guard let urlStr = cand.url, let embedURL = URL(string: urlStr) else { continue }
             if let sniffed = await VaxUpstreamEngine.sniffPlayableMedia(
                 embedURL: embedURL,
                 headers: cand.headers,
-                timeoutSeconds: 5.5
+                timeoutSeconds: 4.8
             ) {
                 let hdrs = sniffed.headers.isEmpty ? cand.headers : sniffed.headers
-                if !hdrs.isEmpty {
-                    let prefix = originPrefix(for: sniffed.streamURL) ?? sniffed.streamURL
-                    CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: hdrs)
-                    if prefix != sniffed.streamURL {
-                        CloudHTTPAuthRegistry.shared.register(urlPrefix: sniffed.streamURL, headers: hdrs)
-                    }
-                }
+                registerHeaders(hdrs, for: sniffed.streamURL)
                 return VBookResolvedTrack(
                     streamURL: sniffed.streamURL,
                     headers: hdrs,
                     mirrors: [],
+                    mirrorHeaders: mirrorHeaders,
+                    subtitles: subtitles,
                     webCandidates: webCandidates,
                     prefersWebView: false
                 )
@@ -2585,6 +3504,8 @@ enum VBookUpstreamEngine {
             streamURL: nil,
             headers: webCandidates.first?.headers ?? [:],
             mirrors: [],
+            mirrorHeaders: mirrorHeaders,
+            subtitles: subtitles,
             webCandidates: webCandidates,
             prefersWebView: true
         )
@@ -2597,13 +3518,20 @@ enum VBookUpstreamEngine {
         return (first, detailed.headers, detailed.mirrors)
     }
 
-    private static func unpackChapScheme(_ schemeURL: String) async -> (LoadedVBookPackage, String)? {
+    private static func unpackChapScheme(_ schemeURL: String) async -> (LoadedVBookPackage, String, String, String)? {
         guard schemeURL.hasPrefix("vbook://") else { return nil }
         let stripped = String(schemeURL.dropFirst("vbook://".count))
         let parts = stripped.split(separator: "|", maxSplits: 2).map(String.init)
         guard parts.count == 3, parts[0] == "chap" else { return nil }
-        guard let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: parts[1]) else { return nil }
-        return (pkg, parts[2])
+        let zipURL = parts[1]
+        guard let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else { return nil }
+        let effectiveHost = VBookDomainOverrideRegistry.shared.effectiveBaseHost(for: pkg, zipURL: zipURL)
+        let rewrittenChapURL = VBookDomainOverrideRegistry.rewriteString(
+            parts[2],
+            originalBaseHost: pkg.baseHost,
+            effectiveBaseHost: effectiveHost
+        )
+        return (pkg, zipURL, rewrittenChapURL, effectiveHost)
     }
 
     private static func mapBookList(
@@ -2611,10 +3539,10 @@ enum VBookUpstreamEngine {
         upstreamID: String,
         pkg: LoadedVBookPackage,
         origin: URL?,
+        effectiveHost: String,
         defaultKind: MediaKind
     ) -> [CatalogItem] {
         guard let arr = val.array else { return [] }
-        let zipKey = pkg.pluginID
         var out: [CatalogItem] = []
         out.reserveCapacity(arr.count)
 
@@ -2623,9 +3551,15 @@ enum VBookUpstreamEngine {
                   let rawLink = row["link"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty else {
                 continue
             }
-            let rowOrigin = row["host"]?.string.flatMap(URL.init(string:)) ?? origin
-            let resolvedLink = DynamicAPIMapper.resolveAssetURL(rawLink, baseURL: nil, fallbackOrigin: rowOrigin) ?? rawLink
-            let rawCover = row["cover"]?.string?.components(separatedBy: "#").first
+            let rewrittenLink = VBookDomainOverrideRegistry.rewriteString(rawLink, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+            let rowHostStr = row["host"]?.string.map {
+                VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+            }
+            let rowOrigin = rowHostStr.flatMap(URL.init(string:)) ?? origin
+            let resolvedLink = DynamicAPIMapper.resolveAssetURL(rewrittenLink, baseURL: nil, fallbackOrigin: rowOrigin) ?? rewrittenLink
+            let rawCover = row["cover"]?.string?.components(separatedBy: "#").first.map {
+                VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+            }
             let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: nil, fallbackOrigin: rowOrigin)
             let itemKind: MediaKind = {
                 if row["type"]?.string?.lowercased() == "short" { return .shorts }
@@ -2635,9 +3569,7 @@ enum VBookUpstreamEngine {
                 $0.string ?? $0["title"]?.string ?? $0["name"]?.string
             }
             let hash = String(StableHash.sha256Hex(of: resolvedLink).prefix(10))
-            // Keep zipURL pointer in detailURL so WorkDetailView can execute detail/toc/chap cleanly
-            let zipPointer = pkg.manifest.metadata.source ?? zipKey
-            _ = zipPointer
+            let trimmedSeriesID = "\(upstreamID)-\(hash)".trimmingCharacters(in: .whitespacesAndNewlines)
             out.append(CatalogItem(
                 id: "\(upstreamID)-vb-\(hash)-\(idx)",
                 title: name,
@@ -2649,7 +3581,7 @@ enum VBookUpstreamEngine {
                 synopsis: row["description"]?.string,
                 genres: rowGenres,
                 badge: row["tag"]?.string,
-                seriesID: "\(upstreamID)-\(hash)",
+                seriesID: trimmedSeriesID,
                 seriesTitle: name,
                 detailURL: resolvedLink
             ))

@@ -7760,11 +7760,16 @@ enum MeineFastCDN {
     }
 
     static func applyFastTransport(to request: inout URLRequest) {
-        if request.url?.scheme?.lowercased() == "https" {
+        if let url = request.url, url.scheme?.lowercased() == "https",
+           let host = url.host?.lowercased(),
+           (host == "cdn.jsdelivr.net" || host == "cdnjs.cloudflare.com") {
             request.assumesHTTP3Capable = true
         }
-        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
-            request.setValue("br, gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        // IMPORTANT: Do NOT set `Accept-Encoding` manually on `URLRequest` — setting it disables
+        // `CFNetwork` / `URLSession` automatic transparent Brotli (`br`) & Gzip decompression!
+        if let existingAE = request.value(forHTTPHeaderField: "Accept-Encoding"),
+           existingAE.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+            request.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
         }
     }
 }

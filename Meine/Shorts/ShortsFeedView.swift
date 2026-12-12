@@ -1400,8 +1400,13 @@ struct ShortsFeedView: View {
         VaxUpstreamEngine.isDetailScheme(item.detailURL) || VaxUpstreamEngine.isVideoScheme(item.detailURL)
     }
 
+    private func isVBookShortItem(_ item: CatalogItem) -> Bool {
+        guard let d = item.detailURL else { return false }
+        return d.hasPrefix("vbook://detail|") || d.hasPrefix("vbook://chap|")
+    }
+
     private func isResolvableShort(_ item: CatalogItem) -> Bool {
-        if isVaxShortItem(item) { return true }
+        if isVaxShortItem(item) || isVBookShortItem(item) { return true }
         if let raw = item.streamURL, let url = MediaLocator.url(for: raw) {
             return CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)
         }
@@ -1733,12 +1738,21 @@ struct ShortsFeedView: View {
         }
 
         var workingItem = entry.item
-        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|` or `meine://detail|` item
-        if let detail = workingItem.detailURL, VaxUpstreamEngine.isDetailScheme(detail) {
+        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|`, `meine://detail|`, or `vbook://detail|` item
+        if let detail = workingItem.detailURL,
+           (VaxUpstreamEngine.isDetailScheme(detail) || detail.hasPrefix("vbook://detail|")) {
             let tempWork = CatalogWorkGrouper.buildWork(from: [workingItem], sourceID: entry.sourceID)
-            if let src = app.source(byID: entry.sourceID),
-               let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
-               !hydrated.episodes.isEmpty {
+            let hydratedWork: CatalogWork?
+            if let src = app.source(byID: entry.sourceID) {
+                if detail.hasPrefix("vbook://detail|") {
+                    hydratedWork = await VBookUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
+                } else {
+                    hydratedWork = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
+                }
+            } else {
+                hydratedWork = nil
+            }
+            if let hydrated = hydratedWork, !hydrated.episodes.isEmpty {
                 let normalizedEpisodes = hydrated.episodes.map { ep -> CatalogItem in
                     var copy = ep
                     copy.kind = .shorts
@@ -1766,7 +1780,50 @@ struct ShortsFeedView: View {
             }
         }
 
-        // 2) Resolve `vax://video|` or `meine://video|` WITH embedded subtitles!
+        // 2) Resolve `vax://video|`, `meine://video|`, or `vbook://chap|` WITH embedded subtitles!
+        if let detail = workingItem.detailURL, detail.hasPrefix("vbook://chap|") {
+            guard let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail),
+                  let rawStream = resolvedVBook.streamURL,
+                  let upstreamURL = MediaLocator.url(for: rawStream) else {
+                return nil
+            }
+            if !resolvedVBook.headers.isEmpty {
+                if let hostName = upstreamURL.host {
+                    CloudHTTPAuthRegistry.shared.register(
+                        host: hostName,
+                        headers: resolvedVBook.headers,
+                        allowHTTP: upstreamURL.scheme?.lowercased() == "http",
+                        sourceID: entry.sourceID.rawValue
+                    )
+                }
+                CloudHTTPAuthRegistry.shared.register(
+                    urlPrefix: rawStream,
+                    headers: resolvedVBook.headers,
+                    sourceID: entry.sourceID.rawValue
+                )
+            }
+            for (mURLStr, mHdrs) in resolvedVBook.mirrorHeaders where !mHdrs.isEmpty {
+                if let mURL = MediaLocator.url(for: mURLStr), let mHost = mURL.host {
+                    CloudHTTPAuthRegistry.shared.register(
+                        host: mHost,
+                        headers: mHdrs,
+                        allowHTTP: mURL.scheme?.lowercased() == "http",
+                        sourceID: entry.sourceID.rawValue
+                    )
+                }
+                CloudHTTPAuthRegistry.shared.register(
+                    urlPrefix: mURLStr,
+                    headers: mHdrs,
+                    sourceID: entry.sourceID.rawValue
+                )
+            }
+            let subs = resolvedVBook.subtitles.map { track in
+                VaxSubtitleTrack(url: track.url, lang: "vi", label: track.label, inlineContent: nil)
+            }
+            let mergedMirrors = workingItem.mirrors + resolvedVBook.mirrors.filter { $0 != rawStream && !workingItem.mirrors.contains($0) }
+            return (upstreamURL, upstreamURL, nil, subs, nil, mergedMirrors)
+        }
+
         if let detail = workingItem.detailURL, VaxUpstreamEngine.isVideoScheme(detail) {
             guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
                 videoSchemeURL: detail,
@@ -1935,9 +1992,12 @@ struct ShortsFeedView: View {
                     playbackClockState.isBuffering = nextBuf
                 }
 
-                // Drive Subtitle TTS Dubbing from either timed cues, Hardsub OCR, or Live STT
+                // Drive Subtitle TTS Dubbing from either timed cues, Hardsub OCR, or Live STT (including Local AI TTS!)
                 if subtitleTTS.isEnabled {
-                    let aiCfg: AIGatewayConfig? = subtitleTTS.useAI ? app.aiConfig : nil
+                    let voiceOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let aiCfg: AIGatewayConfig? = (subtitleTTS.useAI && !app.ttsCapableAIProviders.isEmpty)
+                        ? app.activeTTSGatewayConfig(voiceOverride: voiceOverride.isEmpty ? nil : voiceOverride)
+                        : nil
                     if !cues.isEmpty {
                         subtitleTTS.update(
                             currentTime: nowSec + cueTimeOffsetSeconds,
@@ -3085,12 +3145,59 @@ private struct ShortsSubtitleSettingsSheet: View {
             .tint(accent)
 
             if subtitleTTS.isEnabled {
-                Toggle("Dùng giọng AI (tự lùi về giọng thiết bị nếu lỗi)", isOn: Binding(
+                Toggle("Dùng giọng AI / AI Cục bộ (lùi về giọng iOS nếu lỗi)", isOn: Binding(
                     get: { subtitleTTS.useAI },
-                    set: { subtitleTTS.useAI = $0 }
+                    set: {
+                        subtitleTTS.useAI = $0
+                        app.cinemaDefaults.subtitleDubbingUseAI = $0
+                        app.persistSoon()
+                    }
                 ))
                 .font(.caption)
                 .tint(accent)
+
+                if subtitleTTS.useAI {
+                    let ttsProviders = app.ttsCapableAIProviders
+                    if !ttsProviders.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(ttsProviders) { prov in
+                                    let on = app.activeTTSProviderInstance?.id == prov.id
+                                    MeineChoiceChip(
+                                        title: prov.label,
+                                        systemImage: prov.vendor.symbol,
+                                        isSelected: on
+                                    ) {
+                                        app.selectActiveTTSProvider(prov.id)
+                                        subtitleTTS.handleSeek()
+                                    }
+                                }
+                            }
+                        }
+                        if let activeTTS = app.activeTTSProviderInstance {
+                            let presets = AIVoicePreset.presets(forInstance: activeTTS)
+                            let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
+                            if !presets.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(presets) { p in
+                                            let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                                            MeineChoiceChip(title: p.name, isSelected: sel) {
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                if activeTTS.vendor == .localOnDevice {
+                                                    LocalAIModelManager.shared.preferredLocalTTSVoice = p.id
+                                                }
+                                                subtitleTTS.handleSeek()
+                                                app.persistSoon()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 HStack {
                     Text("Tốc độ đọc: \(String(format: "%.1fx", subtitleTTS.baseRate))")

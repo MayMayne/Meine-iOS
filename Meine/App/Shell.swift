@@ -1117,8 +1117,10 @@ struct HomeView: View {
         let homeReloadKey: String = {
             guard let src = activeSource else { return "none" }
             let incNSFW = app.effectiveShowNSFW(for: src.id)
-            let activeUpIDs = src.browsableUpstreams(includeNSFW: incNSFW).map(\.id).joined(separator: ",")
-            return "\(src.id.rawValue)|\(incNSFW ? 1 : 0)|\(activeUpIDs)"
+            let activeUpSig = src.browsableUpstreams(includeNSFW: incNSFW)
+                .map { "\($0.id)::\($0.primaryEndpointURL ?? "")" }
+                .joined(separator: ",")
+            return "\(src.id.rawValue)|\(incNSFW ? 1 : 0)|\(activeUpSig)"
         }()
         let effectiveHomeUpstreamIDs: Set<String> = {
             guard !app.isMergedHome, let src = activeSource else { return [] }
@@ -1260,7 +1262,10 @@ struct HomeView: View {
                     app.prefetchLeadingCovers(for: active, limit: 12)
                     let includeNSFW = app.effectiveShowNSFW(for: active.id)
                     let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: initialUps)
-                    if supportsBrowse {
+                    let hasJSBrowsePlugin = active.upstreams.contains { up in
+                        (initialUps.isEmpty || initialUps.contains(up.id)) && (up.kind == .vbookJS || up.kind == .vaxJS)
+                    }
+                    if supportsBrowse && !hasJSBrowsePlugin {
                         app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
                     }
                     let byUp = app.worksByUpstream(for: active).byUpstream
@@ -1280,6 +1285,9 @@ struct HomeView: View {
                         }
                     } else if active.catalog.contains(where: { $0.kind == .music }) {
                         app.harvestMetadataForSource(active.id)
+                    }
+                    if supportsBrowse && hasJSBrowsePlugin && !Task.isCancelled {
+                        app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
                     }
                 } else {
                     selectedUpstreamIDs.removeAll()
@@ -3745,18 +3753,21 @@ enum Route: Hashable {
         if let work = CatalogWorkGrouper.work(forWorkID: item.id, in: catalog, sourceID: sourceID) {
             return .work(sourceID.rawValue, work.id)
         }
-        return .work(sourceID.rawValue, item.seriesID ?? item.id)
+        let cleanSeriesID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .work(sourceID.rawValue, cleanSeriesID.isEmpty ? item.id : cleanSeriesID)
     }
 
     @MainActor
     static func entry(source: SourceManifest, item: CatalogItem, app: AppModel) -> Route {
+        app.registerTransientSearchItem(sourceID: source.id, item: item)
         if item.kind == .shorts || (item.kind == .music && !shouldMusicOpenDetail(item)) {
             return .item(source.id.rawValue, item.id)
         }
         if let work = app.work(forWorkID: item.id, in: source) {
             return .work(source.id.rawValue, work.id)
         }
-        return .work(source.id.rawValue, item.seriesID ?? item.id)
+        let cleanSeriesID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .work(source.id.rawValue, cleanSeriesID.isEmpty ? item.id : cleanSeriesID)
     }
 }
 

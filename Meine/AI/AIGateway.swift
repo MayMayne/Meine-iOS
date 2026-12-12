@@ -2,7 +2,7 @@ import BackgroundTasks
 import Foundation
 
 enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
-    case openAICompatible, gemini, antigravity, claude, elevenLabs, azureSpeech, localPiper, localKokoro, localXTTS
+    case openAICompatible, gemini, antigravity, claude, elevenLabs, azureSpeech, localPiper, localKokoro, localXTTS, localOnDevice
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -15,19 +15,20 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         case .localPiper: return "Piper LAN TTS"
         case .localKokoro: return "Kokoro LAN TTS"
         case .localXTTS: return "XTTS LAN TTS"
+        case .localOnDevice: return "AI Cục bộ (On-Device)"
         }
     }
 
     var isLocal: Bool {
         switch self {
-        case .localPiper, .localKokoro, .localXTTS: return true
+        case .localPiper, .localKokoro, .localXTTS, .localOnDevice: return true
         default: return false
         }
     }
 
     var isTTSOnly: Bool {
         switch self {
-        case .elevenLabs, .azureSpeech, .localPiper, .localKokoro, .localXTTS: return true
+        case .elevenLabs, .azureSpeech, .localPiper, .localKokoro, .localXTTS, .localOnDevice: return true
         default: return false
         }
     }
@@ -43,6 +44,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         case .localPiper: return "http://192.168.1.10:5000"
         case .localKokoro: return "http://192.168.1.10:8880"
         case .localXTTS: return "http://192.168.1.10:8020"
+        case .localOnDevice: return "localai://ttsvn"
         }
     }
 
@@ -57,6 +59,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         case .localPiper: return "vi_VN-vais1000-medium"
         case .localKokoro: return "kokoro-v1"
         case .localXTTS: return "xtts_v2"
+        case .localOnDevice: return "ttsvn-vits"
         }
     }
 }
@@ -81,7 +84,7 @@ enum AIModelCapability: String, Codable, Sendable, CaseIterable {
     static func classify(modelID: String, vendor: AIProviderVendor?) -> AIModelCapability {
         if let vendor {
             switch vendor {
-            case .elevenLabs, .azureSpeech, .localTTS:
+            case .elevenLabs, .azureSpeech, .localTTS, .localOnDevice:
                 return .speech
             default:
                 break
@@ -1557,6 +1560,21 @@ actor AIGatewayClient {
         allowAuthRefresh: Bool
     ) async throws -> Data {
         let cfg = overrideConfig ?? config
+        if cfg.provider == .localOnDevice {
+            let preferVieNeu = cfg.model.lowercased().contains("vieneu") || cfg.baseURL.lowercased().contains("vieneu")
+            let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                return try await LocalAIRuntimeEngine.shared.synthesizeTTS(
+                    text: text,
+                    voiceID: rawVoice.isEmpty ? nil : rawVoice,
+                    preferVieNeu: preferVieNeu,
+                    speed: speed,
+                    pitch: pitch
+                )
+            } catch {
+                throw AIGatewayError.transport(error.localizedDescription)
+            }
+        }
         let url = try speechEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 

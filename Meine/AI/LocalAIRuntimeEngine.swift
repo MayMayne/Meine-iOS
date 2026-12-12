@@ -1,0 +1,1870 @@
+import Accelerate
+import CoreGraphics
+import Foundation
+import UIKit
+import WebKit
+
+// MARK: - Errors
+
+enum LocalAIRuntimeError: LocalizedError, Sendable {
+    case bundleMissing
+    case modelNotInstalled(String)
+    case emptyInput
+    case bridgeExecutionFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .bundleMissing:
+            return "Không tìm thấy gói OnnxWebRuntime.bundle trong ứng dụng."
+        case .modelNotInstalled(let detail):
+            return "Chưa cài đặt mô hình AI cục bộ (\(detail)). Vào Cài đặt › AI Cục bộ để tải."
+        case .emptyInput:
+            return "Nội dung văn bản trống."
+        case .bridgeExecutionFailed(let msg):
+            return "Lỗi chạy mô hình AI cục bộ: \(msg)"
+        }
+    }
+}
+
+// MARK: - Bundle Lookup & Vietnamese Text -> Espeak IPA Phonemizer
+
+final class VietnameseIPAEngine: @unchecked Sendable {
+    static let shared = VietnameseIPAEngine()
+
+    private let initials: [(grapheme: String, ipa: String)]
+    private let rhymes: [String: String]
+    private let special: [String: String]
+    let nanoVocab: [String: Int]
+    let nanoBosID: Int
+    let nanoEosID: Int
+    let nanoPadID: Int
+    let runtimeBundleURL: URL?
+
+    private init() {
+        let resolvedBundle: URL? = {
+            if let res = Bundle.main.resourceURL,
+               FileManager.default.fileExists(atPath: res.appendingPathComponent("vi_ipa_table.json").path) {
+                return res
+            }
+            if let u = Bundle.main.url(forResource: "OnnxWebRuntime", withExtension: "bundle") {
+                return u
+            }
+            for b in Bundle.allBundles {
+                if let res = b.resourceURL,
+                   FileManager.default.fileExists(atPath: res.appendingPathComponent("vi_ipa_table.json").path) {
+                    return res
+                }
+                if let u = b.url(forResource: "OnnxWebRuntime", withExtension: "bundle") {
+                    return u
+                }
+            }
+            let repoRoot = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            let devFallback = repoRoot.appendingPathComponent("MeineResources/OnnxRuntime")
+            if FileManager.default.fileExists(atPath: devFallback.path) {
+                return devFallback
+            }
+            return nil
+        }()
+        self.runtimeBundleURL = resolvedBundle
+
+        var loadedInitials: [String: String] = [:]
+        var loadedRhymes: [String: String] = [:]
+        var loadedSpecial: [String: String] = [:]
+        if let bundle = resolvedBundle,
+           let data = try? Data(contentsOf: bundle.appendingPathComponent("vi_ipa_table.json")),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            loadedInitials = (root["initials"] as? [String: String]) ?? [:]
+            loadedRhymes = (root["rhymes"] as? [String: String]) ?? [:]
+            loadedSpecial = (root["special"] as? [String: String]) ?? [:]
+        }
+        self.initials = loadedInitials
+            .map { (grapheme: $0.key, ipa: $0.value) }
+            .sorted { $0.grapheme.count > $1.grapheme.count }
+        self.rhymes = loadedRhymes
+        self.special = loadedSpecial
+
+        var vocab: [String: Int] = [:]
+        var bos = 1
+        var eos = 2
+        var pad = 0
+        if let bundle = resolvedBundle,
+           let data = try? Data(contentsOf: bundle.appendingPathComponent("nano_meta.json")),
+           let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            vocab = (meta["vocab"] as? [String: Int]) ?? [:]
+            bos = (meta["bos_id"] as? Int) ?? 1
+            eos = (meta["eos_id"] as? Int) ?? 2
+            pad = (meta["pad_id"] as? Int) ?? 0
+        }
+        self.nanoVocab = vocab
+        self.nanoBosID = bos
+        self.nanoEosID = eos
+        self.nanoPadID = pad
+    }
+
+    // MARK: Vietnamese Number & Text Normalization
+
+    private static let digitWords = ["không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín"]
+
+    static func spellVietnameseNumber(_ n: Int) -> String {
+        if n < 0 { return "âm " + spellVietnameseNumber(-n) }
+        if n < 10 { return digitWords[n] }
+        if n < 100 {
+            let tens = n / 10
+            let ones = n % 10
+            let head = tens == 1 ? "mười" : "\(digitWords[tens]) mươi"
+            if ones == 0 { return head }
+            if ones == 1 && tens > 1 { return "\(head) mốt" }
+            if ones == 4 && tens > 1 { return "\(head) tư" }
+            if ones == 5 { return "\(head) lăm" }
+            return "\(head) \(digitWords[ones])"
+        }
+        if n < 1_000 {
+            let hundreds = n / 100
+            let rem = n % 100
+            let head = "\(digitWords[hundreds]) trăm"
+            if rem == 0 { return head }
+            if rem < 10 { return "\(head) linh \(digitWords[rem])" }
+            return "\(head) \(spellVietnameseNumber(rem))"
+        }
+        if n < 1_000_000 {
+            let thousands = n / 1_000
+            let rem = n % 1_000
+            let head = "\(spellVietnameseNumber(thousands)) nghìn"
+            if rem == 0 { return head }
+            if rem < 10 { return "\(head) không trăm linh \(digitWords[rem])" }
+            if rem < 100 { return "\(head) không trăm \(spellVietnameseNumber(rem))" }
+            return "\(head) \(spellVietnameseNumber(rem))"
+        }
+        let millions = min(n / 1_000_000, 999)
+        let rem = n % 1_000_000
+        let head = "\(spellVietnameseNumber(millions)) triệu"
+        if rem == 0 { return head }
+        if rem < 1_000 {
+            return "\(head) không nghìn \(spellVietnameseNumber(rem))"
+        }
+        return "\(head) \(spellVietnameseNumber(rem))"
+    }
+
+    func normalizeVietnameseText(_ raw: String) -> String {
+        var s = raw.precomposedStringWithCanonicalMapping
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "…", with: ".")
+            .replacingOccurrences(of: "...", with: ".")
+            .replacingOccurrences(of: "—", with: ", ")
+            .replacingOccurrences(of: "–", with: " - ")
+
+        // Dates: DD/MM/YYYY
+        if let dateRx = try? NSRegularExpression(pattern: #"\b(\d{1,2})/(\d{1,2})/(\d{4})\b"#) {
+            let matches = dateRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let rD = Range(m.range(at: 1), in: s),
+                   let rM = Range(m.range(at: 2), in: s),
+                   let rY = Range(m.range(at: 3), in: s),
+                   let d = Int(s[rD]), let mo = Int(s[rM]), let y = Int(s[rY]),
+                   (1...31).contains(d), (1...12).contains(mo) {
+                    let rep = "ngày \(Self.spellVietnameseNumber(d)) tháng \(Self.spellVietnameseNumber(mo)) năm \(Self.spellVietnameseNumber(y))"
+                    s.replaceSubrange(r0, with: rep)
+                }
+            }
+        }
+
+        // Percentages: 85%
+        if let pctRx = try? NSRegularExpression(pattern: #"\b(\d{1,6})%"#) {
+            let matches = pctRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let rN = Range(m.range(at: 1), in: s),
+                   let val = Int(s[rN]) {
+                    s.replaceSubrange(r0, with: "\(Self.spellVietnameseNumber(val)) phần trăm")
+                }
+            }
+        }
+
+        // Decimals: 3,5 or 3.5
+        if let decRx = try? NSRegularExpression(pattern: #"\b(\d{1,6})[,.](\d{1,3})\b"#) {
+            let matches = decRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let rA = Range(m.range(at: 1), in: s),
+                   let rB = Range(m.range(at: 2), in: s),
+                   let a = Int(s[rA]), let b = Int(s[rB]) {
+                    s.replaceSubrange(r0, with: "\(Self.spellVietnameseNumber(a)) phẩy \(Self.spellVietnameseNumber(b))")
+                }
+            }
+        }
+
+        // Integers up to 9 digits
+        if let intRx = try? NSRegularExpression(pattern: #"\b(\d{1,9})\b"#) {
+            let matches = intRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let val = Int(s[r0]) {
+                    s.replaceSubrange(r0, with: Self.spellVietnameseNumber(val))
+                }
+            }
+        }
+
+        return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func splitIntoSynthesisClauses(_ raw: String, maxChars: Int = 135) -> [(clause: String, pauseMs: Int)] {
+        let cleaned = normalizeVietnameseText(raw)
+        guard !cleaned.isEmpty else { return [] }
+
+        var results: [(clause: String, pauseMs: Int)] = []
+        var buffer = ""
+
+        func flushBuffer(pauseMs: Int) {
+            let t = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer = ""
+            guard !t.isEmpty else { return }
+            if t.count <= maxChars {
+                results.append((t, pauseMs))
+                return
+            }
+            // Word-wrap long clauses cleanly
+            let words = t.split(separator: " ")
+            var sub = ""
+            for w in words {
+                if !sub.isEmpty && sub.count + 1 + w.count > maxChars {
+                    results.append((sub, 90))
+                    sub = String(w)
+                } else {
+                    sub = sub.isEmpty ? String(w) : "\(sub) \(w)"
+                }
+            }
+            if !sub.isEmpty {
+                results.append((sub, pauseMs))
+            }
+        }
+
+        for ch in cleaned {
+            buffer.append(ch)
+            if ch == "." || ch == "!" || ch == "?" || ch == "\n" {
+                flushBuffer(pauseMs: 280)
+            } else if ch == ";" || ch == ":" {
+                flushBuffer(pauseMs: 200)
+            } else if ch == "," && buffer.count >= 48 {
+                flushBuffer(pauseMs: 140)
+            }
+        }
+        flushBuffer(pauseMs: 0)
+        return results
+    }
+
+    // MARK: Syllable -> Espeak Vietnamese IPA
+
+    func phonemize(_ rawText: String) -> String {
+        let normalized = normalizeVietnameseText(rawText).lowercased()
+        guard !normalized.isEmpty else { return "" }
+
+        var tokens: [String] = []
+        var currentWord = ""
+
+        func flushWord() {
+            guard !currentWord.isEmpty else { return }
+            let ipa = phonemizeWord(currentWord)
+            if !ipa.isEmpty {
+                tokens.append(ipa)
+            }
+            currentWord = ""
+        }
+
+        for ch in normalized {
+            if ch.isLetter {
+                currentWord.append(ch)
+            } else if ",.!?;:-".contains(ch) {
+                flushWord()
+                let mappedPunct: String = (ch == ";" || ch == ":") ? "," : String(ch)
+                if tokens.last != mappedPunct {
+                    tokens.append(mappedPunct)
+                }
+            } else if ch.isWhitespace {
+                flushWord()
+            }
+        }
+        flushWord()
+
+        var out = ""
+        for tok in tokens {
+            if tok.count == 1 && ",.!?-".contains(tok) {
+                out += tok
+            } else {
+                if !out.isEmpty && !out.hasSuffix(" ") && !out.hasSuffix("-") {
+                    out += " "
+                }
+                out += tok
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func phonemizeWord(_ word: String) -> String {
+        let w = word.precomposedStringWithCanonicalMapping
+        if let sp = special[w] {
+            return sp
+        }
+        if let rh = rhymes[w] {
+            return rh
+        }
+        for initPair in initials {
+            if w.hasPrefix(initPair.grapheme) && w.count > initPair.grapheme.count {
+                let rem = String(w.dropFirst(initPair.grapheme.count))
+                if let rh = rhymes[rem] {
+                    return initPair.ipa + rh
+                }
+            }
+        }
+        return fallbackPhonemizeLoanword(w)
+    }
+
+    private static let toneDecomposition: [Character: (base: Character, tone: String)] = [
+        "à": ("a", "2"), "ả": ("a", "4"), "ã": ("a", "5"), "á": ("a", "ɜ"), "ạ": ("a", "6"),
+        "ằ": ("ă", "2"), "ẳ": ("ă", "4"), "ẵ": ("ă", "5"), "ắ": ("ă", "ɜ"), "ặ": ("ă", "6"),
+        "ầ": ("â", "2"), "ẩ": ("â", "4"), "ẫ": ("â", "5"), "ấ": ("â", "ɜ"), "ậ": ("â", "6"),
+        "è": ("e", "2"), "ẻ": ("e", "4"), "ẽ": ("e", "5"), "é": ("e", "ɜ"), "ẹ": ("e", "6"),
+        "ề": ("ê", "2"), "ể": ("ê", "4"), "ễ": ("ê", "5"), "ế": ("ê", "ɜ"), "ệ": ("ê", "6"),
+        "ì": ("i", "2"), "ỉ": ("i", "4"), "ĩ": ("i", "5"), "í": ("i", "ɜ"), "ị": ("i", "6"),
+        "ò": ("o", "2"), "ỏ": ("o", "4"), "õ": ("o", "5"), "ó": ("o", "ɜ"), "ọ": ("o", "6"),
+        "ồ": ("ô", "2"), "ổ": ("ô", "4"), "ỗ": ("ô", "5"), "ố": ("ô", "ɜ"), "ộ": ("ô", "6"),
+        "ờ": ("ơ", "2"), "ở": ("ơ", "4"), "ỡ": ("ơ", "5"), "ớ": ("ơ", "ɜ"), "ợ": ("ơ", "6"),
+        "ù": ("u", "2"), "ủ": ("u", "4"), "ũ": ("u", "5"), "ú": ("u", "ɜ"), "ụ": ("u", "6"),
+        "ừ": ("ư", "2"), "ử": ("ư", "4"), "ữ": ("ư", "5"), "ứ": ("ư", "ɜ"), "ự": ("ư", "6"),
+        "ỳ": ("y", "2"), "ỷ": ("y", "4"), "ỹ": ("y", "5"), "ý": ("y", "ɜ"), "ỵ": ("y", "6")
+    ]
+
+    private func fallbackPhonemizeLoanword(_ word: String) -> String {
+        var prefixIPA = ""
+        var rest = word
+        for initPair in initials {
+            if rest.hasPrefix(initPair.grapheme) && rest.count > initPair.grapheme.count {
+                prefixIPA = initPair.ipa
+                rest.removeFirst(initPair.grapheme.count)
+                break
+            }
+        }
+        var detectedTone = "1"
+        var plainChars: [Character] = []
+        for ch in rest {
+            if let dec = Self.toneDecomposition[ch] {
+                plainChars.append(dec.base)
+                detectedTone = dec.tone
+            } else {
+                plainChars.append(ch)
+            }
+        }
+        let plain = String(plainChars)
+        if let rh = rhymes[plain] {
+            return prefixIPA + rh
+        }
+
+        var body = ""
+        var i = plainChars.startIndex
+        while i < plainChars.endIndex {
+            let remStr = String(plainChars[i...])
+            if remStr.hasPrefix("ng") {
+                body += "ŋ"
+                i = plainChars.index(i, offsetBy: 2)
+                continue
+            } else if remStr.hasPrefix("nh") {
+                body += "ɲ"
+                i = plainChars.index(i, offsetBy: 2)
+                continue
+            } else if remStr.hasPrefix("ch") {
+                body += "c"
+                i = plainChars.index(i, offsetBy: 2)
+                continue
+            }
+            let c = plainChars[i]
+            switch c {
+            case "a": body += "ˈaː"
+            case "ă": body += "ˈa"
+            case "â": body += "ˈə"
+            case "e": body += "ˈɛ"
+            case "ê": body += "ˈe"
+            case "i", "y": body += "ˈi"
+            case "o": body += "ˈɔ"
+            case "ô": body += "ˈo"
+            case "ơ": body += "ˈəː"
+            case "u": body += "ˈu"
+            case "ư": body += "ˈɨ"
+            case "đ": body += "ɗ"
+            case "c", "k", "q": body += "k"
+            case "t": body += "t̪"
+            case "d", "z": body += "z"
+            case "r": body += "r"
+            case "x", "s": body += "s"
+            case "g": body += "ɣ"
+            default:
+                if "bmnlvhpfwj".contains(c) {
+                    body.append(c)
+                }
+            }
+            i = plainChars.index(after: i)
+        }
+        guard !body.isEmpty || !prefixIPA.isEmpty else { return "" }
+        return prefixIPA + body + detectedTone
+    }
+
+    // MARK: Token Encoders (VieNeu v3 Nano & Piper/TTSVN VITS)
+
+    func encodeForVieNeu(ipa: String) -> [Int] {
+        guard !nanoVocab.isEmpty else { return [] }
+        var ids: [Int] = [nanoBosID]
+        for scalar in ipa.unicodeScalars {
+            let key = String(scalar)
+            if let id = nanoVocab[key] {
+                ids.append(id)
+            }
+        }
+        ids.append(nanoEosID)
+        return ids
+    }
+
+    func encodeForTTSVN(ipa: String, phonemeIDMap: [String: [Int]]) -> [Int] {
+        let pad = phonemeIDMap["_"] ?? [0]
+        let bos = phonemeIDMap["^"] ?? [1]
+        let eos = phonemeIDMap["$"] ?? [2]
+        var ids: [Int] = []
+        ids.append(contentsOf: bos)
+        ids.append(contentsOf: pad)
+        for scalar in ipa.unicodeScalars {
+            let key = String(scalar)
+            if let mapped = phonemeIDMap[key] {
+                ids.append(contentsOf: mapped)
+                ids.append(contentsOf: pad)
+            } else if key == "ɜ", let alt = phonemeIDMap["3"] {
+                ids.append(contentsOf: alt)
+                ids.append(contentsOf: pad)
+            }
+        }
+        ids.append(contentsOf: eos)
+        return ids
+    }
+}
+
+// MARK: - Thread-Safe Custom URL Scheme Handler (`meine-localai://`)
+
+final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sendable {
+    static let scheme = "meine-localai"
+
+    private let lock = NSLock()
+    private var activeTaskIDs: Set<ObjectIdentifier> = []
+    private let ioQueue = DispatchQueue(label: "app.meine.localai.scheme", qos: .userInitiated, attributes: .concurrent)
+
+    static let runnerHTML: Data = Data("""
+    <!doctype html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body>
+    <script src="meine-localai://bundle/ort.wasm.min.js"></script>
+    <script>
+    (function() {
+      if (typeof ort !== 'undefined') {
+        ort.env.wasm.wasmPaths = 'meine-localai://bundle/';
+        ort.env.wasm.numThreads = 1;
+        ort.env.wasm.simd = true;
+        ort.env.logLevel = 'error';
+      }
+
+      const state = {
+        activeHeavyKind: null,
+        ttsvnVoiceID: null,
+        ttsvnSession: null,
+        vieneu: null,
+        sileroSession: null,
+        senseVoiceSession: null,
+        genderSession: null,
+        ppocrSession: null
+      };
+
+      const sessOpts = {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+        enableCpuMemArena: false,
+        enableMemPattern: false
+      };
+
+      async function releaseSession(s) {
+        if (s && typeof s.release === 'function') {
+          try { await s.release(); } catch (_) {}
+        }
+      }
+
+      async function switchHeavyKind(nextKind) {
+        if (state.activeHeavyKind && state.activeHeavyKind !== nextKind) {
+          if (state.ttsvnSession) {
+            await releaseSession(state.ttsvnSession);
+            state.ttsvnSession = null;
+            state.ttsvnVoiceID = null;
+          }
+          if (state.vieneu) {
+            await releaseSession(state.vieneu.sText);
+            await releaseSession(state.vieneu.sDur);
+            await releaseSession(state.vieneu.sVe);
+            await releaseSession(state.vieneu.sDec);
+            state.vieneu = null;
+          }
+          if (state.senseVoiceSession) {
+            await releaseSession(state.senseVoiceSession);
+            state.senseVoiceSession = null;
+          }
+        }
+        state.activeHeavyKind = nextKind;
+      }
+
+      function floatToPCM16Base64(floatArr, fadeSamples) {
+        const n = floatArr.length;
+        const pcm = new Int16Array(n);
+        const fade = Math.min(fadeSamples || 0, Math.floor(n / 4));
+        for (let i = 0; i < n; i++) {
+          let v = floatArr[i];
+          if (!Number.isFinite(v)) v = 0;
+          if (fade > 0) {
+            if (i < fade) v *= (i / fade);
+            else if (i >= n - fade) v *= ((n - 1 - i) / fade);
+          }
+          if (v > 1.0) v = 1.0;
+          else if (v < -1.0) v = -1.0;
+          pcm[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
+        }
+        const bytes = new Uint8Array(pcm.buffer);
+        const chunk = 0x8000;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += chunk) {
+          parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+        }
+        return btoa(parts.join(''));
+      }
+
+      function base64ToFloat32(b64) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Float32Array(bytes.buffer);
+      }
+
+      function makeIntTensor(session, inputName, values, dims) {
+        const meta = session.inputMetadata && session.inputMetadata[inputName];
+        const dtype = meta && meta.type ? meta.type : 'int64';
+        if (dtype === 'int32') {
+          return new ort.Tensor('int32', Int32Array.from(values), dims);
+        }
+        const big = new BigInt64Array(values.length);
+        for (let i = 0; i < values.length; i++) big[i] = BigInt(values[i]);
+        return new ort.Tensor('int64', big, dims);
+      }
+
+      async function ensureVieNeu() {
+        await switchHeavyKind('vieneu');
+        if (state.vieneu) return state.vieneu;
+        const [metaResp, voicesResp] = await Promise.all([
+          fetch('meine-localai://bundle/nano_meta.json'),
+          fetch('meine-localai://bundle/nano_voices.json')
+        ]);
+        const meta = await metaResp.json();
+        const rawVoices = await voicesResp.json();
+        const voices = rawVoices.presets ? rawVoices.presets : rawVoices;
+
+        const base = 'meine-localai://models/vieneu-tts-v3-nano/';
+        const sText = await ort.InferenceSession.create(base + 'text_encoder.onnx', sessOpts);
+        const sDur = await ort.InferenceSession.create(base + 'duration_predictor.onnx', sessOpts);
+        const sVe = await ort.InferenceSession.create(base + 'vector_estimator.onnx', sessOpts);
+        const sDec = await ort.InferenceSession.create(base + 'codec_decoder.onnx', sessOpts);
+
+        const nullSpk = Float32Array.from(meta.null_spk);
+        const flatNullStyle = new Float32Array(50 * 256);
+        for (let r = 0; r < 50; r++) {
+          flatNullStyle.set(meta.null_style[r], r * 256);
+        }
+        const nullSpkTensor = new ort.Tensor('float32', nullSpk, [1, 192]);
+        const nullStyleTensor = new ort.Tensor('float32', flatNullStyle, [1, 50, 256]);
+        const nullIds = new BigInt64Array([BigInt(meta.bos_id || 1), BigInt(meta.eos_id || 2)]);
+        const nullIdsTensor = new ort.Tensor('int64', nullIds, [1, 2]);
+        const nullMaskTensor = new ort.Tensor('bool', new Uint8Array([1, 1]), [1, 2]);
+        const nullTextOut = await sText.run({ ids: nullIdsTensor, style: nullStyleTensor });
+        const nullCtxTensor = nullTextOut[sText.outputNames[0]];
+
+        state.vieneu = {
+          meta, voices, sText, sDur, sVe, sDec,
+          nullSpkTensor, nullStyleTensor, nullMaskTensor, nullCtxTensor
+        };
+        return state.vieneu;
+      }
+
+      window.MeineLocalAI = {
+        runTTSVN: async function(payload) {
+          await switchHeavyKind('ttsvn');
+          const voiceID = payload.voiceID;
+          if (!state.ttsvnSession || state.ttsvnVoiceID !== voiceID) {
+            if (state.ttsvnSession) await releaseSession(state.ttsvnSession);
+            const url = 'meine-localai://models/ttsvn-vi-starter/' + encodeURIComponent(voiceID) + '.onnx';
+            state.ttsvnSession = await ort.InferenceSession.create(url, sessOpts);
+            state.ttsvnVoiceID = voiceID;
+          }
+          const sess = state.ttsvnSession;
+          const ids = payload.ids;
+          const L = ids.length;
+          const bigIds = new BigInt64Array(L);
+          for (let i = 0; i < L; i++) bigIds[i] = BigInt(ids[i]);
+
+          const feeds = {
+            input: new ort.Tensor('int64', bigIds, [1, L]),
+            input_lengths: new ort.Tensor('int64', new BigInt64Array([BigInt(L)]), [1]),
+            scales: new ort.Tensor('float32', new Float32Array([
+              payload.noiseScale || 0.667,
+              payload.lengthScale || 1.0,
+              payload.noiseW || 0.8
+            ]), [3])
+          };
+          if (sess.inputNames.indexOf('sid') !== -1) {
+            feeds.sid = new ort.Tensor('int64', new BigInt64Array([0n]), [1]);
+          }
+          const out = await sess.run(feeds);
+          const wav = out[sess.outputNames[0]].data;
+          return { pcm16Base64: floatToPCM16Base64(wav, 180) };
+        },
+
+        runVieNeu: async function(payload) {
+          const eng = await ensureVieNeu();
+          const voiceKeys = Object.keys(eng.voices);
+          let preset = eng.voices[payload.voice];
+          if (!preset) {
+            const lower = (payload.voice || '').toLowerCase();
+            for (let k of voiceKeys) {
+              if (k.toLowerCase() === lower) { preset = eng.voices[k]; break; }
+            }
+          }
+          if (!preset) preset = eng.voices[voiceKeys[0]];
+
+          const spkArr = Float32Array.from(preset.speaker_emb);
+          const styleArr = new Float32Array(50 * 256);
+          for (let r = 0; r < 50; r++) {
+            styleArr.set(preset.style[r], r * 256);
+          }
+          const spkTensor = new ort.Tensor('float32', spkArr, [1, 192]);
+          const styleTensor = new ort.Tensor('float32', styleArr, [1, 50, 256]);
+
+          const ids = payload.ids;
+          const L = ids.length;
+          const bigIds = new BigInt64Array(L);
+          const maskBytes = new Uint8Array(L);
+          const padId = eng.meta.pad_id || 0;
+          for (let i = 0; i < L; i++) {
+            bigIds[i] = BigInt(ids[i]);
+            maskBytes[i] = ids[i] !== padId ? 1 : 0;
+          }
+          const idsTensor = new ort.Tensor('int64', bigIds, [1, L]);
+          const maskTensor = new ort.Tensor('bool', maskBytes, [1, L]);
+
+          const textOut = await eng.sText.run({ ids: idsTensor, style: styleTensor });
+          const ctxTensor = textOut[eng.sText.outputNames[0]];
+
+          const durOut = await eng.sDur.run({ ctx: ctxTensor, ctx_mask: maskTensor, spk: spkTensor });
+          const logSec = durOut[eng.sDur.outputNames[0]].data[0];
+          const speed = Math.max(0.25, payload.speed || 1.0);
+          const secs = Math.min(Math.exp(logSec) / speed, 15.5);
+          const fps = eng.meta.flow_fps || 15.625;
+          const T = Math.max(4, Math.round(secs * fps));
+
+          const xLen = 144 * T;
+          const x = new Float32Array(xLen);
+          let seed = 1337 + L * 31;
+          function randUniform() {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            return (seed + 0.5) / 4294967296.0;
+          }
+          for (let i = 0; i < xLen; i += 2) {
+            const u1 = Math.max(1e-7, randUniform());
+            const u2 = randUniform();
+            const mag = Math.sqrt(-2.0 * Math.log(u1));
+            x[i] = mag * Math.cos(2.0 * Math.PI * u2);
+            if (i + 1 < xLen) x[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
+          }
+
+          const steps = payload.steps || 8;
+          const cfg = payload.cfg !== undefined ? payload.cfg : 2.8;
+          for (let step = 0; step < steps; step++) {
+            const t0 = step / steps;
+            const dt = 1.0 / steps;
+            const xTensor = new ort.Tensor('float32', x, [1, 144, T]);
+            const tTensor = new ort.Tensor('float32', new Float32Array([t0]), [1]);
+            const vOut = await eng.sVe.run({
+              x: xTensor, t: tTensor, ctx: ctxTensor, ctx_mask: maskTensor, spk: spkTensor, style: styleTensor
+            });
+            const v = vOut[eng.sVe.outputNames[0]].data;
+            if (cfg > 0) {
+              const vuOut = await eng.sVe.run({
+                x: xTensor, t: tTensor,
+                ctx: eng.nullCtxTensor, ctx_mask: eng.nullMaskTensor,
+                spk: eng.nullSpkTensor, style: eng.nullStyleTensor
+              });
+              const vu = vuOut[eng.sVe.outputNames[0]].data;
+              for (let j = 0; j < xLen; j++) {
+                x[j] += dt * (vu[j] + cfg * (v[j] - vu[j]));
+              }
+            } else {
+              for (let j = 0; j < xLen; j++) {
+                x[j] += dt * v[j];
+              }
+            }
+          }
+
+          const decOut = await eng.sDec.run({ x: new ort.Tensor('float32', x, [1, 144, T]) });
+          const wav = decOut[eng.sDec.outputNames[0]].data;
+          return { pcm16Base64: floatToPCM16Base64(wav, 288) };
+        },
+
+        runSileroVAD: async function(payload) {
+          if (!state.sileroSession) {
+            state.sileroSession = await ort.InferenceSession.create(
+              'meine-localai://models/silero-vad-onnx/silero_vad.onnx', sessOpts
+            );
+          }
+          const sess = state.sileroSession;
+          const samples = base64ToFloat32(payload.pcmFloatBase64);
+          let vadState = new Float32Array(2 * 1 * 128);
+          let context = new Float32Array(64);
+          const srMeta = sess.inputMetadata && sess.inputMetadata.sr;
+          const srDims = (srMeta && srMeta.dimensions && srMeta.dimensions.length > 0) ? [1] : [];
+          const srTensor = new ort.Tensor('int64', new BigInt64Array([16000n]), srDims);
+
+          let maxProb = 0;
+          let speechWindows = 0;
+          let totalWindows = 0;
+          const hop = 512;
+          for (let off = 0; off + hop <= samples.length; off += hop) {
+            const slice = samples.subarray(off, off + hop);
+            const window576 = new Float32Array(64 + 512);
+            window576.set(context, 0);
+            window576.set(slice, 64);
+            context.set(slice.subarray(512 - 64, 512));
+
+            let out;
+            try {
+              out = await sess.run({
+                input: new ort.Tensor('float32', window576, [1, 576]),
+                state: new ort.Tensor('float32', vadState, [2, 1, 128]),
+                sr: srTensor
+              });
+            } catch (_) {
+              out = await sess.run({
+                input: new ort.Tensor('float32', slice, [1, 512]),
+                state: new ort.Tensor('float32', vadState, [2, 1, 128]),
+                sr: srTensor
+              });
+            }
+            const p = out[sess.outputNames[0]].data[0];
+            vadState = Float32Array.from(out[sess.outputNames[1]].data);
+            if (p > maxProb) maxProb = p;
+            if (p >= 0.42) speechWindows++;
+            totalWindows++;
+          }
+          const ratio = totalWindows > 0 ? (speechWindows / totalWindows) : 0;
+          return {
+            hasSpeech: maxProb >= 0.45 && speechWindows >= 1,
+            speechRatio: ratio,
+            maxProbability: maxProb
+          };
+        },
+
+        runSenseVoice: async function(payload) {
+          await switchHeavyKind('sensevoice');
+          if (!state.senseVoiceSession) {
+            state.senseVoiceSession = await ort.InferenceSession.create(
+              'meine-localai://models/sensevoice-stt-int8/model.int8.onnx', sessOpts
+            );
+          }
+          const sess = state.senseVoiceSession;
+          const feats = base64ToFloat32(payload.lfrFloatBase64);
+          const T = payload.numFrames;
+          const names = sess.inputNames;
+          const feeds = {};
+          feeds[names[0]] = new ort.Tensor('float32', feats, [1, T, 560]);
+          if (names.length > 1) feeds[names[1]] = makeIntTensor(sess, names[1], [T], [1]);
+          if (names.length > 2) feeds[names[2]] = makeIntTensor(sess, names[2], [payload.langID || 0], [1]);
+          if (names.length > 3) feeds[names[3]] = makeIntTensor(sess, names[3], [14], [1]);
+
+          const out = await sess.run(feeds);
+          const logitsTensor = out[sess.outputNames[0]];
+          const logits = logitsTensor.data;
+          const dims = logitsTensor.dims;
+          const timeSteps = dims[1];
+          const vocabSize = dims[2];
+
+          const tokenIDs = [];
+          let prev = -1;
+          for (let t = 0; t < timeSteps; t++) {
+            const base = t * vocabSize;
+            let bestIdx = 0;
+            let bestVal = logits[base];
+            for (let v = 1; v < vocabSize; v++) {
+              const val = logits[base + v];
+              if (val > bestVal) { bestVal = val; bestIdx = v; }
+            }
+            if (bestIdx !== 0 && bestIdx !== prev) {
+              tokenIDs.push(bestIdx);
+            }
+            prev = bestIdx;
+          }
+          return { tokenIDs: tokenIDs };
+        },
+
+        runVoiceGender: async function(payload) {
+          if (!state.genderSession) {
+            state.genderSession = await ort.InferenceSession.create(
+              'meine-localai://models/voice-gender-q8/model_quantized.onnx', sessOpts
+            );
+          }
+          const sess = state.genderSession;
+          const samples = base64ToFloat32(payload.pcmFloatBase64);
+          const feeds = {};
+          feeds[sess.inputNames[0]] = new ort.Tensor('float32', samples, [1, samples.length]);
+          const out = await sess.run(feeds);
+          const logits = out[sess.outputNames[0]].data;
+          const m = logits[0] || 0;
+          const f = logits[1] || 0;
+          const maxL = Math.max(m, f);
+          const em = Math.exp(m - maxL);
+          const ef = Math.exp(f - maxL);
+          const pFemale = ef / (em + ef);
+          return {
+            isFemale: pFemale >= 0.5,
+            confidence: pFemale >= 0.5 ? pFemale : (1.0 - pFemale)
+          };
+        },
+
+        runPPOCRRec: async function(payload) {
+          if (!state.ppocrSession) {
+            state.ppocrSession = await ort.InferenceSession.create(
+              'meine-localai://models/pp-ocrv6-onnx/tiny_rec.onnx', sessOpts
+            );
+          }
+          const sess = state.ppocrSession;
+          const pixels = base64ToFloat32(payload.chwFloatBase64);
+          const W = payload.width;
+          const feeds = {};
+          feeds[sess.inputNames[0]] = new ort.Tensor('float32', pixels, [1, 3, 48, W]);
+          const out = await sess.run(feeds);
+          const predTensor = out[sess.outputNames[0]];
+          const data = predTensor.data;
+          const dims = predTensor.dims;
+          const T = dims[1];
+          const V = dims[2];
+
+          const indices = [];
+          let probSum = 0;
+          let prev = -1;
+          for (let t = 0; t < T; t++) {
+            const base = t * V;
+            let bestIdx = 0;
+            let bestVal = data[base];
+            for (let v = 1; v < V; v++) {
+              const val = data[base + v];
+              if (val > bestVal) { bestVal = val; bestIdx = v; }
+            }
+            if (bestIdx > 0 && bestIdx !== prev) {
+              indices.push(bestIdx);
+              probSum += Math.min(1.0, Math.max(0.0, bestVal));
+            }
+            prev = bestIdx;
+          }
+          return {
+            indices: indices,
+            confidence: indices.length > 0 ? (probSum / indices.length) : 0
+          };
+        }
+      };
+      window.__meineOrtReady = (typeof ort !== 'undefined');
+    })();
+    </script>
+    </body>
+    </html>
+    """.utf8)
+
+    private func registerTask(_ task: WKURLSchemeTask) {
+        let id = ObjectIdentifier(task)
+        lock.lock()
+        activeTaskIDs.insert(id)
+        lock.unlock()
+    }
+
+    private func unregisterTask(_ task: WKURLSchemeTask) -> Bool {
+        let id = ObjectIdentifier(task)
+        lock.lock()
+        let existed = activeTaskIDs.remove(id) != nil
+        lock.unlock()
+        return existed
+    }
+
+    private func isTaskActive(_ task: WKURLSchemeTask) -> Bool {
+        let id = ObjectIdentifier(task)
+        lock.lock()
+        let active = activeTaskIDs.contains(id)
+        lock.unlock()
+        return active
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(URLError(.badURL))
+            return
+        }
+        registerTask(urlSchemeTask)
+        let host = (url.host ?? "").lowercased()
+        let relPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        if host == "app" {
+            guard isTaskActive(urlSchemeTask) else { return }
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Content-Length": "\(Self.runnerHTML.count)",
+                    "Access-Control-Allow-Origin": "*"
+                ]
+            )!
+            urlSchemeTask.didReceive(resp)
+            urlSchemeTask.didReceive(Self.runnerHTML)
+            if unregisterTask(urlSchemeTask) {
+                urlSchemeTask.didFinish()
+            }
+            return
+        }
+
+        ioQueue.async { [weak self] in
+            guard let self, self.isTaskActive(urlSchemeTask) else { return }
+            let targetFileURL: URL?
+            if host == "bundle" {
+                targetFileURL = VietnameseIPAEngine.shared.runtimeBundleURL?.appendingPathComponent(relPath)
+            } else if host == "models" {
+                let safeParts = relPath.split(separator: "/").map(String.init).filter { $0 != ".." && $0 != "." }
+                if safeParts.count >= 2 {
+                    var u = LocalAIModelManager.packDirectory(for: safeParts[0])
+                    for p in safeParts.dropFirst() {
+                        u.appendPathComponent(p)
+                    }
+                    targetFileURL = u
+                } else {
+                    targetFileURL = nil
+                }
+            } else {
+                targetFileURL = nil
+            }
+
+            guard let fileURL = targetFileURL,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                  let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+                  let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                if self.unregisterTask(urlSchemeTask) {
+                    urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+                }
+                return
+            }
+            defer { try? handle.close() }
+
+            let ext = fileURL.pathExtension.lowercased()
+            let mime: String = {
+                switch ext {
+                case "wasm": return "application/wasm"
+                case "js": return "application/javascript"
+                case "json": return "application/json"
+                default: return "application/octet-stream"
+                }
+            }()
+
+            guard self.isTaskActive(urlSchemeTask) else { return }
+            if let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": mime,
+                    "Content-Length": "\(fileSize)",
+                    "Access-Control-Allow-Origin": "*"
+                ]
+            ) {
+                urlSchemeTask.didReceive(resp)
+            }
+
+            let chunkSize = 2 * 1024 * 1024
+            while self.isTaskActive(urlSchemeTask) {
+                guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                    break
+                }
+                guard self.isTaskActive(urlSchemeTask) else { return }
+                urlSchemeTask.didReceive(chunk)
+            }
+
+            if self.unregisterTask(urlSchemeTask) {
+                urlSchemeTask.didFinish()
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        _ = unregisterTask(urlSchemeTask)
+    }
+}
+
+// MARK: - Hidden WKWebView ONNX Runtime SIMD Bridge
+
+@MainActor
+private final class LocalONNXNavigationWaiter: NSObject, WKNavigationDelegate {
+    private var continuations: [CheckedContinuation<Void, Error>] = []
+    private(set) var isLoaded = false
+
+    func waitForLoad() async throws {
+        if isLoaded { return }
+        try await withCheckedThrowingContinuation { cont in
+            continuations.append(cont)
+        }
+    }
+
+    func reset() {
+        isLoaded = false
+        let pending = continuations
+        continuations.removeAll()
+        for c in pending {
+            c.resume(throwing: LocalAIRuntimeError.bridgeExecutionFailed("Bridge đã khởi động lại."))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoaded = true
+        let pending = continuations
+        continuations.removeAll()
+        for c in pending { c.resume() }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let pending = continuations
+        continuations.removeAll()
+        for c in pending { c.resume(throwing: error) }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let pending = continuations
+        continuations.removeAll()
+        for c in pending { c.resume(throwing: error) }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        reset()
+    }
+}
+
+@MainActor
+final class LocalONNXRuntimeBridge {
+    static let shared = LocalONNXRuntimeBridge()
+
+    private var webView: WKWebView?
+    private let schemeHandler = LocalONNXSchemeHandler()
+    private let navWaiter = LocalONNXNavigationWaiter()
+    private var idleTeardownTask: Task<Void, Never>?
+    private var isExecutingJob = false
+    private var waitingJobs: [(highPriority: Bool, cont: CheckedContinuation<Void, Never>)] = []
+    private nonisolated(unsafe) var memoryObserver: NSObjectProtocol?
+
+    private init() {
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if self?.isExecutingJob == false {
+                    self?.teardownWebView()
+                }
+            }
+        }
+    }
+
+    func teardownWebView() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        navWaiter.reset()
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
+    }
+
+    private func armIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled, let self, !self.isExecutingJob else { return }
+            self.teardownWebView()
+        }
+    }
+
+    private func ensureWebViewReady() async throws -> WKWebView {
+        guard VietnameseIPAEngine.shared.runtimeBundleURL != nil else {
+            throw LocalAIRuntimeError.bundleMissing
+        }
+        if let wv = webView, navWaiter.isLoaded {
+            return wv
+        }
+        if webView == nil {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .nonPersistent()
+            cfg.suppressesIncrementalRendering = true
+            cfg.setURLSchemeHandler(schemeHandler, forURLScheme: LocalONNXSchemeHandler.scheme)
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
+            wv.navigationDelegate = navWaiter
+            navWaiter.reset()
+            wv.load(URLRequest(url: URL(string: "\(LocalONNXSchemeHandler.scheme)://app/index.html")!))
+            webView = wv
+        }
+        try await navWaiter.waitForLoad()
+        guard let ready = webView else {
+            throw LocalAIRuntimeError.bridgeExecutionFailed("Không khởi tạo được ONNX WebAssembly runtime.")
+        }
+        return ready
+    }
+
+    func executeMethod(_ method: String, payload: [String: Any], highPriority: Bool) async throws -> [String: Any] {
+        idleTeardownTask?.cancel()
+        if isExecutingJob {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if highPriority, let firstLowIdx = waitingJobs.firstIndex(where: { !$0.highPriority }) {
+                    waitingJobs.insert((true, cont), at: firstLowIdx)
+                } else {
+                    waitingJobs.append((highPriority, cont))
+                }
+            }
+        }
+        isExecutingJob = true
+        defer {
+            if !waitingJobs.isEmpty {
+                let next = waitingJobs.removeFirst()
+                next.cont.resume()
+            } else {
+                isExecutingJob = false
+                armIdleTeardown()
+            }
+        }
+
+        let wv = try await ensureWebViewReady()
+        let script = "return await window.MeineLocalAI[\(Self.jsQuoted(method))](payload);"
+        do {
+            let rawResult = try await wv.callAsyncJavaScript(
+                script,
+                arguments: ["payload": payload],
+                in: nil,
+                contentWorld: .page
+            )
+            guard let dict = rawResult as? [String: Any] else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("Phản hồi ONNX không hợp lệ.")
+            }
+            return dict
+        } catch {
+            if !navWaiter.isLoaded {
+                teardownWebView()
+            }
+            throw LocalAIRuntimeError.bridgeExecutionFailed(error.localizedDescription)
+        }
+    }
+
+    private static func jsQuoted(_ s: String) -> String {
+        let escaped = s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+}
+
+// MARK: - Unified On-Device Local AI Runtime Engine (TTS, VAD, STT, Gender, OCR)
+
+final class LocalAIRuntimeEngine: @unchecked Sendable {
+    static let shared = LocalAIRuntimeEngine()
+
+    private let cacheLock = NSLock()
+    private var ttsvnConfigCache: [String: TTSVNVoiceConfig] = [:]
+    private var senseVoiceTokensCache: [Int: String]?
+    private var senseVoiceCMVNCache: (negMean: [Float], invStddev: [Float])?
+    private var ppocrCharDictCache: [String]?
+    private let kaldiMelMatrix257x80: [Float]
+
+    private struct TTSVNVoiceConfig: Sendable {
+        let sampleRate: Int
+        let noiseScale: Double
+        let lengthScale: Double
+        let noiseW: Double
+        let phonemeIDMap: [String: [Int]]
+    }
+
+    private init() {
+        self.kaldiMelMatrix257x80 = Self.buildKaldiMelFilterbank(
+            sampleRate: 16_000,
+            fftSize: 512,
+            numBins: 80,
+            lowFreq: 20.0,
+            highFreq: 8_000.0
+        )
+    }
+
+    // MARK: 1. On-Device Vietnamese TTS (`TTSVN` VITS 22.05kHz & `VieNeu-TTS v3 Nano` 24kHz)
+
+    func synthesizeTTS(
+        text: String,
+        voiceID: String?,
+        preferVieNeu: Bool,
+        speed: Double = 1.0,
+        pitch: Double = 1.0
+    ) async throws -> Data {
+        let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(text, maxChars: 135)
+        guard !clauses.isEmpty else {
+            throw LocalAIRuntimeError.emptyInput
+        }
+
+        let vieNeuInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
+        }
+        let installedTTSVN = await MainActor.run {
+            LocalAIModelManager.shared.installedTTSVNVoiceIDs
+        }
+        let defaultVoice = await MainActor.run {
+            LocalAIModelManager.shared.preferredLocalTTSVoice
+        }
+
+        let requestedRaw = (voiceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? voiceID!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : defaultVoice
+
+        let useVieNeu: Bool = {
+            if preferVieNeu && vieNeuInstalled { return true }
+            if LocalAIModelCatalog.canonicalVieNeuVoiceName(for: requestedRaw) != nil && vieNeuInstalled {
+                return true
+            }
+            if installedTTSVN.isEmpty && vieNeuInstalled { return true }
+            return false
+        }()
+
+        if useVieNeu {
+            let voiceName = LocalAIModelCatalog.canonicalVieNeuVoiceName(for: requestedRaw)
+                ?? LocalAIModelCatalog.vieNeuNanoVoices[0]
+            var combinedPCM = Data()
+            let sampleRate = 24_000
+            for (idx, item) in clauses.enumerated() {
+                try Task.checkCancellation()
+                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+                guard ids.count > 2 else { continue }
+                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runVieNeu",
+                    payload: [
+                        "voice": voiceName,
+                        "ids": ids,
+                        "speed": max(0.5, min(2.0, speed)),
+                        "steps": 8,
+                        "cfg": 2.8
+                    ],
+                    highPriority: true
+                )
+                if let b64 = resp["pcm16Base64"] as? String,
+                   let pcmChunk = Data(base64Encoded: b64) {
+                    combinedPCM.append(pcmChunk)
+                    if idx < clauses.count - 1 && item.pauseMs > 0 {
+                        let silenceSamples = (sampleRate * item.pauseMs) / 1_000
+                        combinedPCM.append(Data(count: silenceSamples * 2))
+                    }
+                }
+            }
+            guard !combinedPCM.isEmpty else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("VieNeu-TTS không tạo ra dữ liệu âm thanh.")
+            }
+            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
+        }
+
+        // TTSVN Piper VITS path
+        let resolvedTTSVNID: String = {
+            if let canonical = LocalAIModelCatalog.canonicalTTSVNVoiceID(for: requestedRaw),
+               installedTTSVN.contains(canonical) {
+                return canonical
+            }
+            if let canonical = LocalAIModelCatalog.canonicalTTSVNVoiceID(for: defaultVoice),
+               installedTTSVN.contains(canonical) {
+                return canonical
+            }
+            if installedTTSVN.contains("viet_thao") { return "viet_thao" }
+            return installedTTSVN.sorted().first ?? ""
+        }()
+
+        guard !resolvedTTSVNID.isEmpty else {
+            throw LocalAIRuntimeError.modelNotInstalled("TTSVN hoặc VieNeu-TTS v3 Nano")
+        }
+
+        let voiceCfg = try loadTTSVNConfig(voiceID: resolvedTTSVNID)
+        let clampedSpeed = max(0.5, min(2.0, speed))
+        var combinedPCM = Data()
+        for (idx, item) in clauses.enumerated() {
+            try Task.checkCancellation()
+            let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+            let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+            guard ids.count > 3 else { continue }
+            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                "runTTSVN",
+                payload: [
+                    "voiceID": resolvedTTSVNID,
+                    "ids": ids,
+                    "noiseScale": voiceCfg.noiseScale,
+                    "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                    "noiseW": voiceCfg.noiseW
+                ],
+                highPriority: true
+            )
+            if let b64 = resp["pcm16Base64"] as? String,
+               let pcmChunk = Data(base64Encoded: b64) {
+                combinedPCM.append(pcmChunk)
+                if idx < clauses.count - 1 && item.pauseMs > 0 {
+                    let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
+                    combinedPCM.append(Data(count: silenceSamples * 2))
+                }
+            }
+        }
+        guard !combinedPCM.isEmpty else {
+            throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
+        }
+        return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
+    }
+
+    private func loadTTSVNConfig(voiceID: String) throws -> TTSVNVoiceConfig {
+        cacheLock.lock()
+        if let cached = ttsvnConfigCache[voiceID] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let paths = LocalAIModelManager.ttsvnVoicePaths(for: voiceID)
+        guard let data = try? Data(contentsOf: paths.json),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawMap = root["phoneme_id_map"] as? [String: Any] else {
+            throw LocalAIRuntimeError.modelNotInstalled(voiceID)
+        }
+        let audioDict = root["audio"] as? [String: Any]
+        let inferDict = root["inference"] as? [String: Any]
+        let sr = (audioDict?["sample_rate"] as? Int) ?? 22_050
+        let noiseScale = (inferDict?["noise_scale"] as? Double) ?? 0.667
+        let lengthScale = (inferDict?["length_scale"] as? Double) ?? 1.0
+        let noiseW = (inferDict?["noise_w"] as? Double) ?? 0.8
+
+        var idMap: [String: [Int]] = [:]
+        idMap.reserveCapacity(rawMap.count)
+        for (k, val) in rawMap {
+            if let arr = val as? [Int] {
+                idMap[k] = arr
+            } else if let nsArr = val as? [NSNumber] {
+                idMap[k] = nsArr.map(\.intValue)
+            }
+        }
+        let cfg = TTSVNVoiceConfig(
+            sampleRate: sr,
+            noiseScale: noiseScale,
+            lengthScale: lengthScale,
+            noiseW: noiseW,
+            phonemeIDMap: idMap
+        )
+        cacheLock.lock()
+        ttsvnConfigCache[voiceID] = cfg
+        cacheLock.unlock()
+        return cfg
+    }
+
+    static func wrapPCM16MonoInWAV(pcmData: Data, sampleRate: Int) -> Data {
+        var header = Data(capacity: 44 + pcmData.count)
+        let byteRate = UInt32(sampleRate * 2)
+        let dataSize = UInt32(pcmData.count)
+        let riffSize = UInt32(36) &+ dataSize
+
+        func appendASCII(_ s: String) { header.append(contentsOf: s.utf8) }
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+        }
+
+        appendASCII("RIFF")
+        appendU32(riffSize)
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(1) // Mono
+        appendU32(UInt32(sampleRate))
+        appendU32(byteRate)
+        appendU16(2) // Block align
+        appendU16(16) // Bits per sample
+        appendASCII("data")
+        appendU32(dataSize)
+        header.append(pcmData)
+        return header
+    }
+
+    // MARK: 2. Silero VAD (`silero-vad-onnx`)
+
+    func detectVoiceActivitySilero(samples16kMono: [Float]) async -> (hasSpeech: Bool, speechRatio: Float, maxProbability: Float)? {
+        guard samples16kMono.count >= 512 else { return nil }
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("silero-vad-onnx")
+        }
+        guard isInstalled else { return nil }
+        let b64 = Self.floatArrayToBase64(samples16kMono)
+        guard let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+            "runSileroVAD",
+            payload: ["pcmFloatBase64": b64],
+            highPriority: false
+        ) else {
+            return nil
+        }
+        let hasSpeech = (resp["hasSpeech"] as? Bool) ?? false
+        let ratio = Float((resp["speechRatio"] as? Double) ?? 0)
+        let maxProb = Float((resp["maxProbability"] as? Double) ?? 0)
+        return (hasSpeech, ratio, maxProb)
+    }
+
+    // MARK: 3. SenseVoice STT (`sensevoice-stt-int8` — zh / en / ja / ko / yue)
+
+    func transcribeSenseVoice(samples16kMono: [Float], languageCode: String = "auto") async -> String? {
+        guard samples16kMono.count >= 3_200 else { return nil }
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("sensevoice-stt-int8")
+        }
+        guard isInstalled else { return nil }
+
+        // Optional Silero VAD pre-gate saves ~60% CPU on silent/music-only movie intervals
+        if let vad = await detectVoiceActivitySilero(samples16kMono: samples16kMono), !vad.hasSpeech {
+            return nil
+        }
+
+        guard let tokens = loadSenseVoiceTokens(),
+              let (lfrFeatures, numLFRFrames) = computeSenseVoiceLFRFeatures(samples16kMono: samples16kMono),
+              numLFRFrames > 0 else {
+            return nil
+        }
+
+        let langID: Int = {
+            let low = languageCode.lowercased()
+            if low.hasPrefix("zh") { return 3 }
+            if low.hasPrefix("en") { return 4 }
+            if low.hasPrefix("yue") { return 7 }
+            if low.hasPrefix("ja") { return 11 }
+            if low.hasPrefix("ko") { return 12 }
+            return 0
+        }()
+
+        let b64 = Self.floatArrayToBase64(lfrFeatures)
+        guard let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+            "runSenseVoice",
+            payload: [
+                "lfrFloatBase64": b64,
+                "numFrames": numLFRFrames,
+                "langID": langID
+            ],
+            highPriority: false
+        ),
+              let rawIDs = resp["tokenIDs"] as? [NSNumber] else {
+            return nil
+        }
+
+        var pieces = ""
+        for num in rawIDs {
+            let tid = num.intValue
+            guard let piece = tokens[tid] else { continue }
+            if piece.hasPrefix("<|") && piece.hasSuffix("|>") { continue }
+            if piece == "<unk>" || piece == "<s>" || piece == "</s>" { continue }
+            pieces += piece.replacingOccurrences(of: "▁", with: " ")
+        }
+        let cleaned = pieces
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private func loadSenseVoiceTokens() -> [Int: String]? {
+        cacheLock.lock()
+        if let cached = senseVoiceTokensCache {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let url = LocalAIModelManager.packDirectory(for: "sensevoice-stt-int8").appendingPathComponent("tokens.txt")
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var map: [Int: String] = [:]
+        map.reserveCapacity(25_100)
+        for line in content.split(whereSeparator: \.isNewline) {
+            guard let spaceIdx = line.lastIndex(of: " ") else { continue }
+            let tok = String(line[..<spaceIdx])
+            let idStr = line[line.index(after: spaceIdx)...].trimmingCharacters(in: .whitespaces)
+            if let id = Int(idStr) {
+                map[id] = tok
+            }
+        }
+        guard !map.isEmpty else { return nil }
+        cacheLock.lock()
+        senseVoiceTokensCache = map
+        cacheLock.unlock()
+        return map
+    }
+
+    private func loadSenseVoiceCMVN() -> (negMean: [Float], invStddev: [Float])? {
+        cacheLock.lock()
+        if let cached = senseVoiceCMVNCache {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let url = LocalAIModelManager.packDirectory(for: "sensevoice-stt-int8").appendingPathComponent("model.int8.onnx")
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let endPos = try? handle.seekToEnd(),
+              endPos > 32_768 else {
+            return nil
+        }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: endPos - 32_768)
+        guard let tail = try? handle.read(upToCount: 32_768) else { return nil }
+        let ascii = String(decoding: tail, as: UTF8.self)
+
+        func extractFloats(after marker: String) -> [Float]? {
+            guard let range = ascii.range(of: marker) else { return nil }
+            let sub = ascii[range.upperBound...]
+            guard let match = sub.range(of: #"[-+]?\d+\.\d+(?:,[-+]?\d+(?:\.\d+)?){559}"#, options: .regularExpression) else {
+                return nil
+            }
+            let vals = sub[match].split(separator: ",").compactMap { Float($0) }
+            return vals.count == 560 ? vals : nil
+        }
+
+        guard let negMean = extractFloats(after: "neg_mean"),
+              let invStd = extractFloats(after: "inv_stddev") else {
+            return nil
+        }
+        let pair = (negMean, invStd)
+        cacheLock.lock()
+        senseVoiceCMVNCache = pair
+        cacheLock.unlock()
+        return pair
+    }
+
+    private func computeSenseVoiceLFRFeatures(samples16kMono: [Float]) -> ([Float], Int)? {
+        let frameLen = 400 // 25ms @ 16kHz
+        let frameShift = 160 // 10ms @ 16kHz
+        guard samples16kMono.count >= frameLen else { return nil }
+        let numFrames = 1 + (samples16kMono.count - frameLen) / frameShift
+        guard numFrames >= 7 else { return nil }
+
+        // Kaldi Povey window & 16-bit integer scaling (SenseVoice `normalize_samples=0`)
+        var window = [Float](repeating: 0, count: frameLen)
+        for n in 0..<frameLen {
+            let hamming = 0.54 - 0.46 * cos(2.0 * Float.pi * Float(n) / Float(frameLen - 1))
+            window[n] = pow(hamming, 0.85)
+        }
+
+        var powerSpec = [Float](repeating: 0, count: numFrames * 257)
+        var fftRe = [Float](repeating: 0, count: 512)
+        var fftIm = [Float](repeating: 0, count: 512)
+
+        for t in 0..<numFrames {
+            let start = t * frameShift
+            var mean: Float = 0
+            for i in 0..<frameLen {
+                mean += samples16kMono[start + i] * 32768.0
+            }
+            mean /= Float(frameLen)
+
+            fftRe.withUnsafeMutableBufferPointer { buf in
+                buf.initialize(repeating: 0)
+            }
+            fftIm.withUnsafeMutableBufferPointer { buf in
+                buf.initialize(repeating: 0)
+            }
+            var prev = (samples16kMono[start] * 32768.0) - mean
+            fftRe[0] = (prev - 0.97 * prev) * window[0]
+            for i in 1..<frameLen {
+                let cur = (samples16kMono[start + i] * 32768.0) - mean
+                let preemph = cur - 0.97 * prev
+                prev = cur
+                fftRe[i] = preemph * window[i]
+            }
+
+            Self.inPlaceRadix2FFT512(re: &fftRe, im: &fftIm)
+            let rowBase = t * 257
+            for k in 0...256 {
+                powerSpec[rowBase + k] = fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k]
+            }
+        }
+
+        // Matrix multiply: [numFrames × 257] * [257 × 80] -> [numFrames × 80]
+        var melEnergies = [Float](repeating: 0, count: numFrames * 80)
+        vDSP_mmul(
+            powerSpec, 1,
+            kaldiMelMatrix257x80, 1,
+            &melEnergies, 1,
+            vDSP_Length(numFrames),
+            vDSP_Length(80),
+            vDSP_Length(257)
+        )
+        for i in 0..<melEnergies.count {
+            melEnergies[i] = log(max(melEnergies[i], 1.1920929e-7))
+        }
+
+        // LFR(m=7, n=6) + CMVN
+        let lfrM = 7
+        let lfrN = 6
+        let numLFR = (numFrames - lfrM) / lfrN + 1
+        guard numLFR > 0 else { return nil }
+        let cmvn = loadSenseVoiceCMVN()
+        var lfrOut = [Float](repeating: 0, count: numLFR * 560)
+        for t in 0..<numLFR {
+            let baseFrame = t * lfrN
+            let outOffset = t * 560
+            for m in 0..<lfrM {
+                let srcOffset = (baseFrame + m) * 80
+                let dstOffset = outOffset + m * 80
+                for b in 0..<80 {
+                    var val = melEnergies[srcOffset + b]
+                    if let cmvn {
+                        let idx = m * 80 + b
+                        val = (val + cmvn.negMean[idx]) * cmvn.invStddev[idx]
+                    }
+                    lfrOut[dstOffset + b] = val
+                }
+            }
+        }
+        return (lfrOut, numLFR)
+    }
+
+    private static func inPlaceRadix2FFT512(re: inout [Float], im: inout [Float]) {
+        let n = 512
+        var j = 0
+        for i in 1..<n {
+            var bit = n >> 1
+            while (j & bit) != 0 {
+                j ^= bit
+                bit >>= 1
+            }
+            j ^= bit
+            if i < j {
+                re.swapAt(i, j)
+                im.swapAt(i, j)
+            }
+        }
+        var len = 2
+        while len <= n {
+            let half = len >> 1
+            let angle = -2.0 * Float.pi / Float(len)
+            let wLenRe = cos(angle)
+            let wLenIm = sin(angle)
+            var start = 0
+            while start < n {
+                var wRe: Float = 1.0
+                var wIm: Float = 0.0
+                for k in 0..<half {
+                    let uRe = re[start + k]
+                    let uIm = im[start + k]
+                    let vRe = re[start + k + half] * wRe - im[start + k + half] * wIm
+                    let vIm = re[start + k + half] * wIm + im[start + k + half] * wRe
+                    re[start + k] = uRe + vRe
+                    im[start + k] = uIm + vIm
+                    re[start + k + half] = uRe - vRe
+                    im[start + k + half] = uIm - vIm
+                    let nextWRe = wRe * wLenRe - wIm * wLenIm
+                    wIm = wRe * wLenIm + wIm * wLenRe
+                    wRe = nextWRe
+                }
+                start += len
+            }
+            len <<= 1
+        }
+    }
+
+    private static func buildKaldiMelFilterbank(
+        sampleRate: Float,
+        fftSize: Int,
+        numBins: Int,
+        lowFreq: Float,
+        highFreq: Float
+    ) -> [Float] {
+        func mel(_ f: Float) -> Float { 1127.0 * log(1.0 + f / 700.0) }
+        let numFFTBins = fftSize / 2 + 1
+        let melLow = mel(lowFreq)
+        let melHigh = mel(highFreq)
+        let melDelta = (melHigh - melLow) / Float(numBins + 1)
+        let fftBinWidth = sampleRate / Float(fftSize)
+
+        var matrix = [Float](repeating: 0, count: numFFTBins * numBins)
+        for bin in 0..<numBins {
+            let leftMel = melLow + Float(bin) * melDelta
+            let centerMel = melLow + Float(bin + 1) * melDelta
+            let rightMel = melLow + Float(bin + 2) * melDelta
+            for k in 0..<numFFTBins {
+                let freq = Float(k) * fftBinWidth
+                let m = mel(freq)
+                if m > leftMel && m < rightMel {
+                    let weight: Float = (m <= centerMel)
+                        ? (m - leftMel) / (centerMel - leftMel)
+                        : (rightMel - m) / (rightMel - centerMel)
+                    matrix[k * numBins + bin] = max(0, weight)
+                }
+            }
+        }
+        return matrix
+    }
+
+    // MARK: 4. Voice Gender Classifier (`voice-gender-q8`)
+
+    func classifyVoiceGender(samples16kMono: [Float]) async -> (isFemale: Bool, confidence: Float)? {
+        guard samples16kMono.count >= 4_000 else { return nil }
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("voice-gender-q8")
+        }
+        guard isInstalled else { return nil }
+        let clipped = samples16kMono.count > 36_000 ? Array(samples16kMono.prefix(36_000)) : samples16kMono
+        let b64 = Self.floatArrayToBase64(clipped)
+        guard let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+            "runVoiceGender",
+            payload: ["pcmFloatBase64": b64],
+            highPriority: false
+        ) else {
+            return nil
+        }
+        let isFemale = (resp["isFemale"] as? Bool) ?? false
+        let conf = Float((resp["confidence"] as? Double) ?? 0.5)
+        return (isFemale, conf)
+    }
+
+    // MARK: 5. PP-OCRv6 Compact Text Recognition (`pp-ocrv6-onnx`)
+
+    func recognizeTextPPOCR(cgImage: CGImage) async -> (text: String, confidence: Float)? {
+        guard cgImage.width >= 8, cgImage.height >= 8 else { return nil }
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
+        }
+        guard isInstalled else { return nil }
+        guard let charDict = await loadPPOCRCharacterDict() else { return nil }
+
+        let targetH = 48
+        let aspect = Double(cgImage.width) / Double(max(1, cgImage.height))
+        let targetW = min(640, max(64, Int((Double(targetH) * aspect).rounded())))
+
+        var rgba = [UInt8](repeating: 0, count: targetW * targetH * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let rendered: Bool = rgba.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: targetW,
+                      height: targetH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: targetW * 4,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            return true
+        }
+        guard rendered else { return nil }
+
+        // Convert RGBA -> CHW BGR normalized `(px / 255.0 - 0.5) / 0.5`
+        let plane = targetH * targetW
+        var chw = [Float](repeating: 0, count: 3 * plane)
+        for i in 0..<plane {
+            let r = (Float(rgba[i * 4]) / 255.0 - 0.5) / 0.5
+            let g = (Float(rgba[i * 4 + 1]) / 255.0 - 0.5) / 0.5
+            let b = (Float(rgba[i * 4 + 2]) / 255.0 - 0.5) / 0.5
+            chw[i] = b
+            chw[plane + i] = g
+            chw[2 * plane + i] = r
+        }
+
+        let b64 = Self.floatArrayToBase64(chw)
+        guard let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+            "runPPOCRRec",
+            payload: ["chwFloatBase64": b64, "width": targetW],
+            highPriority: false
+        ),
+              let rawIndices = resp["indices"] as? [NSNumber] else {
+            return nil
+        }
+
+        let conf = Float((resp["confidence"] as? Double) ?? 0)
+        var text = ""
+        for num in rawIndices {
+            let idx = num.intValue - 1 // CTC blank = 0 -> character_dict is 0-indexed at idx - 1
+            if idx >= 0 && idx < charDict.count {
+                text += charDict[idx]
+            } else if idx == charDict.count {
+                text += " "
+            }
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : (trimmed, conf)
+    }
+
+    private func loadPPOCRCharacterDict() async -> [String]? {
+        cacheLock.lock()
+        if let cached = ppocrCharDictCache {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        guard let ymlURL = await LocalAIModelManager.ensurePPOCRDictionaryIfNeeded(),
+              let raw = try? String(contentsOf: ymlURL, encoding: .utf8) else {
+            return nil
+        }
+
+        var chars: [String] = []
+        chars.reserveCapacity(6_900)
+        var insideDict = false
+        for line in raw.components(separatedBy: .newlines) {
+            if !insideDict {
+                if line.contains("character_dict:") {
+                    insideDict = true
+                }
+                continue
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("- ") || trimmed == "-" else {
+                if !trimmed.isEmpty && !line.hasPrefix("  ") {
+                    break
+                }
+                continue
+            }
+            var item = trimmed == "-" ? " " : String(trimmed.dropFirst(2))
+            if item.count >= 2 && item.hasPrefix("'") && item.hasSuffix("'") {
+                item = String(item.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            } else if item.count >= 2 && item.hasPrefix("\"") && item.hasSuffix("\"") {
+                item = String(item.dropFirst().dropLast())
+            }
+            chars.append(item)
+        }
+        guard chars.count > 100 else { return nil }
+        cacheLock.lock()
+        ppocrCharDictCache = chars
+        cacheLock.unlock()
+        return chars
+    }
+
+    private static func floatArrayToBase64(_ array: [Float]) -> String {
+        array.withUnsafeBufferPointer { buf in
+            Data(buffer: buf).base64EncodedString()
+        }
+    }
+}

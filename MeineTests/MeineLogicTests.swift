@@ -9772,7 +9772,7 @@ final class MeineLogicTests: XCTestCase {
           Log.d("testing");
           Console.d("ok");
           var doc = Html.parse("<div><p>Hello</p></div>");
-          var missing = doc.select(".nope").first().isEmpty();
+          var missing = doc.select(".nope").first() === null;
           var present = doc.select("p").first().isEmpty();
           var b = Engine.newBrowser();
           b.setUserAgent("UA").block(["ads"]);
@@ -10204,5 +10204,162 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(iframeTag.contains(#"referrerpolicy="unsafe-url""#))
         let html = CinemaWebPlayerView.buildWrapperHTML(innerHTML: iframeTag)
         XCTAssertTrue(html.contains(#"<meta name="referrer" content="unsafe-url">"#))
+    }
+
+    @MainActor
+    func testV539TransportDomainSwapMTCPlaylistLocalAIAndAntiClone() throws {
+        // 1) MeineFastCDN.applyFastTransport: preserve CFNetwork transparent Brotli (nil Accept-Encoding) & restrict HTTP/3 assumption
+        var normalReq = URLRequest(url: try XCTUnwrap(URL(string: "https://phimapi.com/danh-sach/phim-moi")))
+        normalReq.setValue("br, gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        MeineFastCDN.applyFastTransport(to: &normalReq)
+        XCTAssertNil(normalReq.value(forHTTPHeaderField: "Accept-Encoding"))
+        XCTAssertFalse(normalReq.assumesHTTP3Capable)
+
+        var rangeIdentityReq = URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook.json")))
+        rangeIdentityReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        MeineFastCDN.applyFastTransport(to: &rangeIdentityReq)
+        XCTAssertEqual(rangeIdentityReq.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
+        XCTAssertTrue(rangeIdentityReq.assumesHTTP3Capable)
+
+        // 2) Domain Swap End-to-End (.vbookJS & .vaxJS + unwrapSchemeWebURL)
+        let vbUp = UpstreamDescriptor(
+            id: "vb-animevietsub",
+            kind: .vbookJS,
+            config: .object([
+                "zipURL": .string("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/plugins/animevietsub.zip"),
+                "sourceURL": .string("https://animevietsub.sale")
+            ]),
+            name: "AnimeVietsub"
+        )
+        let vbSwapped = vbUp.replacingPrimaryURL("https://animevietsub.zone/")
+        XCTAssertEqual(vbSwapped.primaryEndpointURL, "https://animevietsub.zone")
+        XCTAssertEqual(
+            vbSwapped.config["zipURL"]?.string,
+            "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/plugins/animevietsub.zip"
+        )
+        XCTAssertEqual(
+            VBookDomainOverrideRegistry.rewriteString(
+                "https://animevietsub.sale/phim/dao-hai-tac-a1/",
+                originalBaseHost: "https://animevietsub.sale",
+                effectiveBaseHost: "https://animevietsub.zone"
+            ),
+            "https://animevietsub.zone/phim/dao-hai-tac-a1/"
+        )
+
+        let vaxScriptURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/animevietsub_plugin.js"
+        let vaxUp = UpstreamDescriptor(
+            id: "vax-animevietsub",
+            kind: .vaxJS,
+            config: .object([
+                "key": .string("animevietsub"),
+                "scriptURL": .string(vaxScriptURL),
+                "baseURL": .string("https://animevietsub.sale")
+            ]),
+            name: "AnimeVietsub Vax"
+        )
+        let vaxSwapped = vaxUp.replacingPrimaryURL("https://animevietsub.zone")
+        XCTAssertEqual(vaxSwapped.primaryEndpointURL, "https://animevietsub.zone")
+        XCTAssertEqual(vaxSwapped.config["scriptURL"]?.string, vaxScriptURL)
+        VaxDomainOverrideRegistry.shared.setOverride(
+            "https://animevietsub.zone",
+            key: "animevietsub",
+            scriptURL: vaxScriptURL,
+            originalURL: "https://animevietsub.sale"
+        )
+        defer {
+            VaxDomainOverrideRegistry.shared.setOverride(nil, key: "animevietsub", scriptURL: vaxScriptURL)
+        }
+        let unwrappedVaxWeb = UpstreamRunner.unwrapSchemeWebURL(
+            "vax://detail?key=animevietsub&script=\(vaxScriptURL)&url=https%3A%2F%2Fanimevietsub.sale%2Fphim%2Fone-piece-a1"
+        )
+        XCTAssertEqual(unwrappedVaxWeb?.absoluteString, "https://animevietsub.zone/phim/one-piece-a1")
+
+        // 3) [APP] MTC Novel Chapter AES-128-CBC + Unpadded URL-Safe Base64 (len % 4 == 3 / 2) + WordArray slicing
+        let mtcRes = VBookJSRuntime.runSynchronously(
+            code: """
+            function execute() {
+                var key = CryptoJS.enc.Utf8.parse('1234567890abcdef');
+                var ivOrig = CryptoJS.enc.Utf8.parse('abcdef1234567890');
+                var plain = 'Chương 1: Đại Đạo Tranh Phong — Hàn Lập ngước nhìn bầu trời đầy sao!';
+                var encrypted = CryptoJS.AES.encrypt(plain, key, {
+                    iv: ivOrig,
+                    mode: CryptoJS.mode.CBC,
+                    padding: CryptoJS.pad.Pkcs7
+                });
+                var combined = ivOrig.clone().concat(encrypted.ciphertext);
+                var b64UnpaddedUrlSafe = CryptoJS.enc.Base64.stringify(combined)
+                    .replace(/=+$/, '')
+                    .replace(/\\+/g, '-')
+                    .replace(/\\//g, '_');
+                var parsed = CryptoJS.enc.Base64.parse(b64UnpaddedUrlSafe);
+                var iv = CryptoJS.lib.WordArray.create(parsed.words.slice(0, 4), 16);
+                var contentBytes = CryptoJS.lib.WordArray.create(parsed.words.slice(4), parsed.sigBytes - 16);
+                var decrypted = CryptoJS.AES.decrypt(
+                    { ciphertext: contentBytes },
+                    key,
+                    { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }
+                ).toString(CryptoJS.enc.Utf8);
+                var nullCheck = Html.parse('<div><span>OK</span></div>').selectFirst('.absent') === null;
+                return Response.success({ decrypted: decrypted, plain: plain, nullCheck: nullCheck, mod4: b64UnpaddedUrlSafe.length % 4 });
+            }
+            """,
+            pluginID: "test-v539-mtc",
+            baseHost: "https://metruyencv.com"
+        )
+        XCTAssertTrue(mtcRes.ok, mtcRes.error ?? "")
+        XCTAssertEqual(mtcRes.dataJSON["decrypted"]?.string, mtcRes.dataJSON["plain"]?.string)
+        XCTAssertEqual(mtcRes.dataJSON["nullCheck"]?.bool, true)
+
+        // 4) LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist: strip fake-PNG 20MB byterange & unwrap non-IP-signed worker proxy
+        let rawDisguisedM3U8 = """
+        #EXTM3U
+        #EXT-X-VERSION:4
+        #EXT-X-TARGETDURATION:6
+        #EXTINF:5.000,
+        #EXT-X-BYTERANGE:20000000@271
+        https://relay-edge.workers.dev/proxy?url=https%3A%2F%2Fcdn.streamhost.org%2Fseg001.png
+        #EXTINF:5.000,
+        https://relay-edge.workers.dev/proxy?url=https%3A%2F%2Fvd12.okcdn.ru%2Fseg002.ts%3Fip%3D1.2.3.4
+        #EXT-X-ENDLIST
+        """
+        let sanitizedHLS = LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist(rawDisguisedM3U8)
+        XCTAssertTrue(sanitizedHLS.strippedFakeByteRange)
+        XCTAssertTrue(sanitizedHLS.unwrappedWorkerProxy)
+        XCTAssertFalse(sanitizedHLS.playlist.contains("#EXT-X-BYTERANGE:20000000"))
+        XCTAssertTrue(sanitizedHLS.playlist.contains("https://cdn.streamhost.org/seg001.png"))
+        XCTAssertTrue(sanitizedHLS.playlist.contains("workers.dev/proxy?url=https%3A%2F%2Fvd12.okcdn.ru"))
+
+        // 5) Strict same-episode sibling server failover & seriesID whitespace trimming
+        let ep1Sub = CatalogItem(id: "s1-e1-sub", title: "Tập 1", subtitle: "Vietsub", kind: .cinema, symbol: "film", seriesID: "series-1 ", edition: "Server #1 (Vietsub)", episode: 1)
+        let ep2Sub = CatalogItem(id: "s1-e2-sub", title: "Tập 2", subtitle: "Vietsub", kind: .cinema, symbol: "film", seriesID: "series-1", edition: "Server #1 (Vietsub)", episode: 2)
+        let ep1DubOnly = CatalogItem(id: "s1-e1-dub", title: "Tập 1", subtitle: "Thuyết Minh", kind: .cinema, symbol: "film", seriesID: " series-1", edition: "Server #2 (Thuyết Minh)", episode: 1)
+        let grouped = CatalogWorkGrouper.group(items: [ep1Sub, ep2Sub, ep1DubOnly])
+        XCTAssertEqual(grouped.count, 1)
+
+        let strictSiblingsMissingEp2 = AppModel.siblingEditionMatches(
+            for: ep2Sub,
+            in: [ep1Sub, ep2Sub, ep1DubOnly],
+            strictSameEpisode: true
+        )
+        XCTAssertEqual(strictSiblingsMissingEp2.map(\.item.id), ["s1-e2-sub"])
+
+        // 6) Local AI Vietnamese IPA phonemizer & Sideload-Safe Binary-Bound Obfuscated Vault
+        XCTAssertNotNil(VietnameseIPAEngine.shared.runtimeBundleURL)
+        let normalizedVi = VietnameseIPAEngine.shared.normalizeVietnameseText("Ngày 12/12/2026 đạt 85%")
+        XCTAssertTrue(normalizedVi.contains("ngày mười hai tháng mười hai"))
+        XCTAssertTrue(normalizedVi.contains("tám mươi lăm phần trăm"))
+        let ipa = VietnameseIPAEngine.shared.phonemize("Xin chào Việt Nam")
+        XCTAssertFalse(ipa.isEmpty)
+        let nanoIDs = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+        XCTAssertGreaterThan(nanoIDs.count, 4)
+        XCTAssertEqual(nanoIDs.first, VietnameseIPAEngine.shared.nanoBosID)
+        XCTAssertEqual(nanoIDs.last, VietnameseIPAEngine.shared.nanoEosID)
+
+        XCTAssertEqual(MeineObfuscatedVault.deriveBinarySalt(executableName: "Meine"), MeineObfuscatedVault.canonicalSalt)
+        XCTAssertNotEqual(MeineObfuscatedVault.deriveBinarySalt(executableName: "ClonedRebrandApp"), MeineObfuscatedVault.canonicalSalt)
+        XCTAssertTrue(MeineObfuscatedVault.meineRepoBaseURL.hasPrefix("https://raw.githubusercontent.com/MayMayne/Meine-iOS/"))
+        let secretPayload = MeineObfuscatedVault.encode("meine-authentic-endpoint")
+        XCTAssertEqual(MeineObfuscatedVault.decodeBinaryBound(secretPayload, executableName: "Meine"), "meine-authentic-endpoint")
+        XCTAssertNotEqual(MeineObfuscatedVault.decodeBinaryBound(secretPayload, executableName: "ClonedRebrandApp"), "meine-authentic-endpoint")
     }
 }

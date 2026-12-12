@@ -903,6 +903,187 @@ private final class VaxNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
     }
 }
 
+// MARK: - Vax / Meine JS Plugin Domain Override Registry (User-Swapped Domains Beat `domain.json` & Hardcoded `BASEURL`)
+
+final class VaxDomainOverrideRegistry: @unchecked Sendable {
+    static let shared = VaxDomainOverrideRegistry()
+
+    private let lock = NSLock()
+    private var overrideByKey: [String: String] = [:]
+    private var overrideByScriptURL: [String: String] = [:]
+    private var scriptURLByHash: [String: String] = [:]
+    private var keyByScriptHash: [String: String] = [:]
+    private var originalHostToOverride: [String: String] = [:]
+
+    static func sanitizeURL(_ raw: String?) -> String {
+        LoadedVBookPackage.sanitizeSourceURL(raw)
+    }
+
+    private func canonicalScriptKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return clean.replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/")
+    }
+
+    private func registerHostMapping(originalURL: String?, overrideURL: String) {
+        guard let origStr = originalURL,
+              let origHost = URL(string: Self.sanitizeURL(origStr))?.host?.lowercased(),
+              let overHost = URL(string: overrideURL)?.host?.lowercased(),
+              !origHost.isEmpty, !overHost.isEmpty, origHost != overHost,
+              !origHost.contains("github"), !origHost.contains("jsdelivr"), !origHost.contains("workers.dev") else {
+            return
+        }
+        originalHostToOverride[origHost] = overrideURL
+    }
+
+    func recordScriptLoaded(code: String, scriptURL: String, pluginKey: String? = nil) {
+        let h = String(StableHash.sha256Hex(of: code).prefix(24))
+        lock.lock()
+        if let sk = canonicalScriptKey(scriptURL) {
+            scriptURLByHash[h] = sk
+        }
+        if let pk = pluginKey, !pk.isEmpty {
+            keyByScriptHash[h] = pk.lowercased()
+        }
+        lock.unlock()
+    }
+
+    func recordDiscoveredOriginalURL(_ rawOriginal: String?, forScriptHash scriptHash: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ov = unlockedOverride(forScriptHash: scriptHash) else { return }
+        registerHostMapping(originalURL: rawOriginal, overrideURL: ov)
+    }
+
+    func setOverride(_ rawOverride: String?, key: String?, scriptURL: String?, originalURL: String? = nil) {
+        let sanitized = Self.sanitizeURL(rawOverride)
+        var changed = false
+        lock.lock()
+        let lowKey = key?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sk = canonicalScriptKey(scriptURL)
+        if sanitized.isEmpty {
+            if let lowKey, !lowKey.isEmpty, overrideByKey.removeValue(forKey: lowKey) != nil { changed = true }
+            if let sk, overrideByScriptURL.removeValue(forKey: sk) != nil { changed = true }
+        } else {
+            if let lowKey, !lowKey.isEmpty {
+                if overrideByKey[lowKey] != sanitized { changed = true }
+                overrideByKey[lowKey] = sanitized
+            }
+            if let sk {
+                if overrideByScriptURL[sk] != sanitized { changed = true }
+                overrideByScriptURL[sk] = sanitized
+            }
+            registerHostMapping(originalURL: originalURL, overrideURL: sanitized)
+        }
+        lock.unlock()
+        if !sanitized.isEmpty {
+            SharedDeadHostCache.shared.clearHost(sanitized)
+        }
+        if changed {
+            VaxJSRuntime.shared.evictAllPooledContexts()
+        }
+    }
+
+    func syncFromConfig(_ config: JSONValue, key: String, scriptURL: String) -> String? {
+        let userOv = Self.sanitizeURL(config["userOverrideURL"]?.string)
+        let orig = config["originalBaseURL"]?.string ?? config["baseURL"]?.string
+        if !userOv.isEmpty {
+            setOverride(userOv, key: key, scriptURL: scriptURL, originalURL: orig)
+            return userOv
+        }
+        return overrideURL(key: key, scriptURL: scriptURL)
+    }
+
+    private func unlockedOverride(forScriptHash scriptHash: String) -> String? {
+        if let pk = keyByScriptHash[scriptHash], let hit = overrideByKey[pk], !hit.isEmpty { return hit }
+        if let sk = scriptURLByHash[scriptHash], let hit = overrideByScriptURL[sk], !hit.isEmpty { return hit }
+        if let sk = scriptURLByHash[scriptHash] {
+            let fileName = (sk as NSString).lastPathComponent.lowercased()
+            let inferredKey = fileName.replacingOccurrences(of: "_plugin.js", with: "").replacingOccurrences(of: ".js", with: "")
+            if let hit = overrideByKey[inferredKey], !hit.isEmpty { return hit }
+        }
+        return nil
+    }
+
+    func overrideURL(forScript code: String) -> String? {
+        let h = String(StableHash.sha256Hex(of: code).prefix(24))
+        lock.lock()
+        defer { lock.unlock() }
+        return unlockedOverride(forScriptHash: h)
+    }
+
+    func overrideURL(key: String?, scriptURL: String?) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let k = key?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !k.isEmpty,
+           let hit = overrideByKey[k], !hit.isEmpty {
+            return hit
+        }
+        if let sk = canonicalScriptKey(scriptURL), let hit = overrideByScriptURL[sk], !hit.isEmpty {
+            return hit
+        }
+        return nil
+    }
+
+    func isKnownOriginalHost(_ host: String?, forOverride overrideURL: String) -> Bool {
+        guard let h = host?.lowercased(), !h.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if let mapped = originalHostToOverride[h], mapped.caseInsensitiveCompare(overrideURL) == .orderedSame {
+            return true
+        }
+        for (origH, mapped) in originalHostToOverride where mapped.caseInsensitiveCompare(overrideURL) == .orderedSame {
+            if h.hasSuffix("." + origH) { return true }
+        }
+        return false
+    }
+
+    func rewriteURLString(_ rawURL: String) -> String {
+        guard !rawURL.isEmpty,
+              (rawURL.lowercased().hasPrefix("http://") || rawURL.lowercased().hasPrefix("https://")),
+              var comps = URLComponents(string: rawURL),
+              let host = comps.host?.lowercased() else {
+            return rawURL
+        }
+        lock.lock()
+        var targetOverride: String? = originalHostToOverride[host]
+        var matchedOrigHost: String? = targetOverride != nil ? host : nil
+        if targetOverride == nil {
+            for (origH, ov) in originalHostToOverride where host.hasSuffix("." + origH) {
+                targetOverride = ov
+                matchedOrigHost = origH
+                break
+            }
+        }
+        lock.unlock()
+        guard let targetOverride,
+              let matchedOrigHost,
+              let ovURL = URL(string: targetOverride),
+              let ovHost = ovURL.host else {
+            return rawURL
+        }
+        if host == matchedOrigHost {
+            comps.host = ovHost
+        } else if host.hasSuffix("." + matchedOrigHost) {
+            let subPrefix = host.dropLast(matchedOrigHost.count) // includes trailing "."
+            comps.host = String(subPrefix) + ovHost
+        }
+        if let ovScheme = ovURL.scheme {
+            comps.scheme = ovScheme
+        }
+        return comps.string ?? rawURL
+    }
+
+    func clearAll() {
+        lock.lock()
+        overrideByKey.removeAll()
+        overrideByScriptURL.removeAll()
+        originalHostToOverride.removeAll()
+        lock.unlock()
+    }
+}
+
 final class VaxJSRuntime: @unchecked Sendable {
     static let shared = VaxJSRuntime()
 
@@ -937,7 +1118,7 @@ final class VaxJSRuntime: @unchecked Sendable {
     private var contextPool: [String: PooledContextEntry] = [:]
     private var persistentKV: [String: [String: String]] = [:]
     private let diskDir: URL
-    private let maxPooledContexts = 36
+    private let maxPooledContexts = 12
     private let noRedirectDelegate = VaxNoRedirectDelegate()
     private let noRedirectSession: URLSession
 
@@ -945,8 +1126,8 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     private init() {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 25
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 16
         cfg.httpShouldSetCookies = false
         noRedirectSession = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
 
@@ -989,7 +1170,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             contextPool.removeAll()
         }
         if let files = try? FileManager.default.contentsOfDirectory(at: diskDir, includingPropertiesForKeys: nil) {
-            for f in files where f.pathExtension.lowercased() == "js" {
+            for f in files where ["js", "meta"].contains(f.pathExtension.lowercased()) {
                 try? FileManager.default.removeItem(at: f)
             }
         }
@@ -998,6 +1179,11 @@ final class VaxJSRuntime: @unchecked Sendable {
     private func diskPath(for scriptURL: String) -> URL {
         let hex = StableHash.sha256Hex(of: "v534|\(scriptURL)").prefix(20)
         return diskDir.appendingPathComponent("\(hex).js")
+    }
+
+    private func metadataDiskPath(for cacheKey: String) -> URL {
+        let hex = StableHash.sha256Hex(of: "meta|\(cacheKey)").prefix(20)
+        return diskDir.appendingPathComponent("\(hex).meta")
     }
 
     static func candidateScriptURLs(for rawURL: String) -> [String] {
@@ -1016,23 +1202,46 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     private func fetchScriptFromEdge(clean: String, localFile: URL, forceRefresh: Bool) async -> String? {
         let candidateURLs = MeineFastCDN.edgeAcceleratedURLs(for: clean, preferOrigin: forceRefresh)
-        for cand in candidateURLs {
-            guard let url = URL(string: cand) else { continue }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14)
-            if (url.host ?? "").lowercased().contains("vaxplugin") {
-                req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
-            } else {
-                req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
+        let validURLs = candidateURLs.compactMap(URL.init(string:))
+        guard !validURLs.isEmpty else { return nil }
+
+        let codeStr: String? = await withTaskGroup(of: String?.self) { group in
+            for (idx, url) in validURLs.enumerated() {
+                group.addTask {
+                    if idx > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(idx) * 350_000_000)
+                        if Task.isCancelled { return nil }
+                    }
+                    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+                    if (url.host ?? "").lowercased().contains("vaxplugin") {
+                        req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
+                    } else {
+                        req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
+                    }
+                    MeineFastCDN.applyFastTransport(to: &req)
+                    if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                       let s = String(data: data, encoding: .utf8),
+                       !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return s
+                    }
+                    return nil
+                }
             }
-            MeineFastCDN.applyFastTransport(to: &req)
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let codeStr = String(data: data, encoding: .utf8),
-               !codeStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                try? codeStr.write(to: localFile, atomically: true, encoding: .utf8)
-                lock.withLock { scriptCache[clean] = (codeStr, Date()) }
-                return codeStr
+            for await res in group {
+                if let res {
+                    group.cancelAll()
+                    return res
+                }
             }
+            return nil
+        }
+
+        if let codeStr {
+            try? codeStr.write(to: localFile, atomically: true, encoding: .utf8)
+            lock.withLock { scriptCache[clean] = (codeStr, Date()) }
+            VaxDomainOverrideRegistry.shared.recordScriptLoaded(code: codeStr, scriptURL: clean)
+            return codeStr
         }
         return nil
     }
@@ -1046,12 +1255,12 @@ final class VaxJSRuntime: @unchecked Sendable {
 
         if !forceRefresh,
            let hit = lock.withLock({ scriptCache[clean] }) {
+            VaxDomainOverrideRegistry.shared.recordScriptLoaded(code: hit.code, scriptURL: clean)
             let age = now.timeIntervalSince(hit.fetchedAt)
             if age < Self.scriptTTLSeconds {
                 return hit.code
             }
             if age < staleTTL {
-                // 0ms Stale-While-Revalidate: return cached script immediately and refresh silently in background!
                 Task.detached(priority: .utility) { [weak self] in
                     _ = await self?.fetchScriptFromEdge(clean: clean, localFile: localFile, forceRefresh: false)
                 }
@@ -1066,6 +1275,7 @@ final class VaxJSRuntime: @unchecked Sendable {
            !cachedStr.isEmpty {
             let age = now.timeIntervalSince(mdate)
             lock.withLock { scriptCache[clean] = (cachedStr, mdate) }
+            VaxDomainOverrideRegistry.shared.recordScriptLoaded(code: cachedStr, scriptURL: clean)
             if age < Self.scriptTTLSeconds {
                 return cachedStr
             }
@@ -1082,6 +1292,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
         if let stale = try? String(contentsOf: localFile, encoding: .utf8), !stale.isEmpty {
             lock.withLock { scriptCache[clean] = (stale, Date()) }
+            VaxDomainOverrideRegistry.shared.recordScriptLoaded(code: stale, scriptURL: clean)
             return stale
         }
         return nil
@@ -1110,7 +1321,7 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     /// Synchronous HTTP request invoked strictly from a JS plugin's dedicated non-cooperative serial queue.
     nonisolated func performSyncHTTP(spec: VaxHTTPReqSpec) -> VaxHTTPResData {
-        let resolvedStr = spec.url
+        let resolvedStr = VaxDomainOverrideRegistry.shared.rewriteURLString(spec.url)
         guard !resolvedStr.isEmpty else { return .empty }
         let lowerResolved = resolvedStr.lowercased()
         guard lowerResolved.hasPrefix("http://") || lowerResolved.hasPrefix("https://"),
@@ -1122,12 +1333,28 @@ final class VaxJSRuntime: @unchecked Sendable {
         let isCacheableMethod = spec.followRedirects && (spec.method == "GET" || (spec.method == "POST" && (spec.body?.isEmpty ?? true)))
         var ownedGroup: DispatchGroup? = nil
         if let cacheKey, isCacheableMethod {
+            let metaFile = metadataDiskPath(for: cacheKey)
             let (cachedHit, existingGroup): ((body: String, headers: [String: String], ok: Bool, fetchedAt: Date)?, DispatchGroup?) = lock.withLock {
                 if let hit = smallHTTPGETCache[cacheKey] {
                     let ttl: TimeInterval = hit.ok ? 1800 : 45
                     if Date().timeIntervalSince(hit.fetchedAt) < ttl {
                         return (hit, nil)
                     }
+                } else if FileManager.default.fileExists(atPath: metaFile.path),
+                          let diskBody = try? String(contentsOf: metaFile, encoding: .utf8),
+                          !diskBody.isEmpty {
+                    // 0ms disk Stale-While-Revalidate hit for `domain.json` / `config.json` on cold launch!
+                    let mdate = (try? FileManager.default.attributesOfItem(atPath: metaFile.path)[.modificationDate] as? Date) ?? Date()
+                    let warm = (body: diskBody, headers: ["content-type": "application/json"], ok: true, fetchedAt: mdate)
+                    smallHTTPGETCache[cacheKey] = warm
+                    if Date().timeIntervalSince(mdate) >= 1800 {
+                        let refreshSpec = VaxHTTPReqSpec(url: resolvedStr, options: ["timeout": 4000])
+                        httpBatchQueue.async { [weak self] in
+                            guard let self else { return }
+                            _ = self.refreshMetadataToDisk(spec: refreshSpec, cacheKey: cacheKey, metaFile: metaFile)
+                        }
+                    }
+                    return (warm, nil)
                 }
                 if let grp = inFlightMetadataWaiters[cacheKey] {
                     return (nil, grp)
@@ -1144,7 +1371,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                     : .empty
             }
             if let existingGroup {
-                _ = existingGroup.wait(timeout: .now() + min(spec.timeout, 8.0))
+                _ = existingGroup.wait(timeout: .now() + min(spec.timeout, 4.0))
                 let afterHit = lock.withLock { smallHTTPGETCache[cacheKey] }
                 if let afterHit {
                     return afterHit.ok
@@ -1172,14 +1399,25 @@ final class VaxJSRuntime: @unchecked Sendable {
             candidateURLs.append("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/\(suffix)")
         }
 
+        let isDomainJSON = lowerResolved.contains("/jsonstore/domain.json")
+        let effectiveTimeout = isDomainJSON ? min(spec.timeout, 3.0) : min(spec.timeout, 7.5)
+
         for candidate in candidateURLs {
             guard let url = URL(string: candidate) else { continue }
+            if SharedDeadHostCache.shared.isDeadHost(url.host) {
+                continue
+            }
             var req = URLRequest(url: url)
             req.httpMethod = spec.method
-            req.timeoutInterval = spec.timeout
+            req.timeoutInterval = effectiveTimeout
             req.httpShouldHandleCookies = !spec.noCookie
             for (k, v) in spec.headers where k.lowercased() != "custom-js" {
-                req.setValue(v, forHTTPHeaderField: k)
+                let rewrittenVal = VaxDomainOverrideRegistry.shared.rewriteURLString(v)
+                if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
+                   rewrittenVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                    continue
+                }
+                req.setValue(rewrittenVal, forHTTPHeaderField: k)
             }
             if req.value(forHTTPHeaderField: "User-Agent") == nil {
                 let host = (url.host ?? "").lowercased()
@@ -1206,11 +1444,18 @@ final class VaxJSRuntime: @unchecked Sendable {
             if !spec.noCookie {
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
             }
+            if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
+               ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                req.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
+            }
 
             let box = VaxHTTPResponseBox()
             let sem = DispatchSemaphore(value: 0)
             let session = spec.followRedirects ? MeineNetwork.apiSession : noRedirectSession
-            let task = session.dataTask(with: req) { data, resp, _ in
+            let task = session.dataTask(with: req) { data, resp, err in
+                if let err {
+                    SharedDeadHostCache.shared.recordTransportError(err, for: url)
+                }
                 var statusCode = 0
                 var finalURL = candidate
                 var hdrMap: [String: String] = [:]
@@ -1253,7 +1498,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                 sem.signal()
             }
             task.resume()
-            if sem.wait(timeout: .now() + spec.timeout + 1.0) == .timedOut {
+            if sem.wait(timeout: .now() + effectiveTimeout + 0.6) == .timedOut {
                 task.cancel()
             }
 
@@ -1263,6 +1508,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                     lock.withLock {
                         smallHTTPGETCache[cacheKey] = (snap.body, snap.headers, true, Date())
                     }
+                    try? snap.body.write(to: metadataDiskPath(for: cacheKey), atomically: true, encoding: .utf8)
                 }
                 return snap
             } else if candidate == candidateURLs.last {
@@ -1275,6 +1521,31 @@ final class VaxJSRuntime: @unchecked Sendable {
             }
         }
         return .empty
+    }
+
+    private nonisolated func refreshMetadataToDisk(spec: VaxHTTPReqSpec, cacheKey: String, metaFile: URL) -> Bool {
+        guard let url = URL(string: spec.url) else { return false }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
+        MeineFastCDN.applyFastTransport(to: &req)
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        let task = MeineNetwork.apiSession.dataTask(with: req) { [weak self] data, resp, _ in
+            if let data,
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let text = String(data: data, encoding: .utf8),
+               !text.isEmpty {
+                try? text.write(to: metaFile, atomically: true, encoding: .utf8)
+                self?.lock.withLock {
+                    self?.smallHTTPGETCache[cacheKey] = (text, ["content-type": "application/json"], true, Date())
+                }
+                ok = true
+            }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + 4.5)
+        return ok
     }
 
     nonisolated func performSyncHTTPBatch(specs: [VaxHTTPReqSpec]) -> [VaxHTTPResData] {
@@ -1295,7 +1566,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                 slots.set(idx, value: res)
             }
         }
-        _ = group.wait(timeout: .now() + 24)
+        _ = group.wait(timeout: .now() + 14)
         return slots.snapshot()
     }
 
@@ -1319,8 +1590,13 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     // MARK: - Pooled Isolated `JSContext` Dispatch (Dedicated Serial Queue + Per-Call `domRegistry.clear()`)
 
+    private func poolKey(for script: String) -> String {
+        let ov = VaxDomainOverrideRegistry.shared.overrideURL(forScript: script) ?? ""
+        return String(StableHash.sha256Hex(of: "\(script)|\(ov)").prefix(24))
+    }
+
     private func acquireOrCreatePoolEntry(script: String) -> PooledContextEntry? {
-        let key = String(StableHash.sha256Hex(of: script).prefix(24))
+        let key = poolKey(for: script)
         if let existing = lock.withLock({ () -> PooledContextEntry? in
             guard let entry = contextPool[key] else { return nil }
             entry.lastUsedAt = Date()
@@ -1357,7 +1633,7 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     /// Returns the most recent JS exception message captured for `script` (used for diagnostics when a plugin returns empty/nil).
     func lastException(for script: String) -> String? {
-        let key = String(StableHash.sha256Hex(of: script).prefix(24))
+        let key = poolKey(for: script)
         return lock.withLock { contextPool[key]?.metaBox.lastException() }
     }
 
@@ -2540,20 +2816,93 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
         """
         ctx.evaluateScript(prelude)
-        ctx.evaluateScript(script)
+
+        let rawScriptHash = String(StableHash.sha256Hex(of: script).prefix(24))
+        let activeOverride = VaxDomainOverrideRegistry.shared.overrideURL(forScript: script)
+        var effectiveScript = script
+        if let activeOverride, !activeOverride.isEmpty {
+            // Rewrite `const BASEURL = "https://old.host..."` / `const HOST = "..."` before evaluation so ES6 `const` plugins
+            // (e.g. `xtruyen_plugin.js`) never throw readonly assignment errors and derived constants inherit the swapped domain.
+            let declPattern = #"((?:const|let|var)\s+(?:BASEURL|BASE_URL|HOST)\s*=\s*['"])(https?://[^'"]+)(['"])"#
+            if let rx = try? NSRegularExpression(pattern: declPattern) {
+                let ns = effectiveScript as NSString
+                let matches = rx.matches(in: effectiveScript, range: NSRange(location: 0, length: ns.length))
+                for m in matches.reversed() where m.numberOfRanges >= 4 {
+                    let oldLiteral = ns.substring(with: m.range(at: 2))
+                    VaxDomainOverrideRegistry.shared.recordDiscoveredOriginalURL(oldLiteral, forScriptHash: rawScriptHash)
+                    let hadTrailingSlash = oldLiteral.hasSuffix("/")
+                    let replacementURL = hadTrailingSlash ? (activeOverride + "/") : activeOverride
+                    if let r = Range(m.range(at: 2), in: effectiveScript) {
+                        effectiveScript.replaceSubrange(r, with: replacementURL)
+                    }
+                }
+            }
+        }
+
+        ctx.evaluateScript(effectiveScript)
 
         // Populate `metaBox` from `getManifest()` immediately so top-level & subsequent `httpRequest` inherit host-scoped headers & origin!
+        var discoveredBase: String? = nil
+        var mHdrs: [String: String] = [:]
         if let mStr = callFunction(in: ctx, name: "getManifest", args: []),
            let mData = mStr.data(using: .utf8),
            let mObj = JSONValue.decodeFast(from: mData)?.object {
-            let bRaw = mObj["BASEURL"]?.string ?? mObj["baseUrl"]?.string ?? mObj["imageReferer"]?.string
-            var mHdrs: [String: String] = [:]
+            discoveredBase = mObj["BASEURL"]?.string ?? mObj["baseUrl"]?.string ?? mObj["imageReferer"]?.string
             if let hObj = mObj["headers"]?.object {
                 for (k, v) in hObj {
                     if let s = v.stringified, !s.isEmpty { mHdrs[k] = s }
                 }
             }
-            metaBox.update(baseOrigin: bRaw, headers: mHdrs)
+        }
+
+        if let activeOverride, !activeOverride.isEmpty {
+            if let discoveredBase {
+                VaxDomainOverrideRegistry.shared.recordDiscoveredOriginalURL(discoveredBase, forScriptHash: rawScriptHash)
+            }
+            let overrideOrigin = LoadedVBookPackage.originOnly(activeOverride)
+            var shouldRewriteBaseLink = false
+            if let curBLVal = ctx.evaluateScript("typeof BASELINK === 'string' ? BASELINK : ''"),
+               let curBL = Self.jsOptionalString(curBLVal),
+               !curBL.isEmpty,
+               let blHost = URL(string: curBL)?.host {
+                // Only rewrite `BASELINK` when it points to the web domain (never overwrite `rophim_plugin.js`'s Worker `BASEAPI`!).
+                shouldRewriteBaseLink = VaxDomainOverrideRegistry.shared.isKnownOriginalHost(blHost, forOverride: activeOverride)
+            }
+            if let ovJSONData = try? JSONSerialization.data(withJSONObject: [activeOverride, overrideOrigin]),
+               let ovArrStr = String(data: ovJSONData, encoding: .utf8) {
+                let patchJS = """
+                (function(pair){
+                  var __ov = pair[0], __ovOrigin = pair[1];
+                  try { if (typeof BASEURL !== "undefined") BASEURL = __ov; } catch(e) {}
+                  try { if (typeof BASE_URL !== "undefined") BASE_URL = __ov; } catch(e) {}
+                  try { if (typeof HOST !== "undefined") HOST = __ovOrigin; } catch(e) {}
+                  \(shouldRewriteBaseLink ? "try { if (typeof BASELINK !== 'undefined') BASELINK = __ov; } catch(e) {}" : "")
+                  if (typeof getManifest === "function") {
+                    var __origGetManifest = getManifest;
+                    getManifest = function() {
+                      var m = __origGetManifest.apply(this, arguments);
+                      try {
+                        var obj = (typeof m === "string") ? JSON.parse(m) : m;
+                        if (obj && typeof obj === "object") {
+                          obj.BASEURL = __ov;
+                          if (obj.baseUrl !== undefined) obj.baseUrl = __ov;
+                          return (typeof m === "string") ? JSON.stringify(obj) : obj;
+                        }
+                      } catch(e) {}
+                      return m;
+                    };
+                  }
+                })(\(ovArrStr));
+                """
+                ctx.evaluateScript(patchJS)
+                metaBox.clearException()
+            }
+            for hk in ["Referer", "referer", "Origin", "origin"] where mHdrs[hk] != nil {
+                mHdrs[hk] = hk.lowercased() == "referer" ? (activeOverride + "/") : overrideOrigin
+            }
+            metaBox.update(baseOrigin: activeOverride, headers: mHdrs)
+        } else {
+            metaBox.update(baseOrigin: discoveredBase, headers: mHdrs)
         }
         return ctx
     }
@@ -2934,6 +3283,15 @@ private final class VaxWebViewMediaSniffer: NSObject, WKScriptMessageHandler, WK
                       var ct = (resp.headers && resp.headers.get) ? String(resp.headers.get('content-type') || '').toLowerCase() : '';
                       if (ct.indexOf('mpegurl') >= 0) {
                         postURL(resp.url || u, '', false);
+                      } else if (resp.clone && ct.indexOf('video/') < 0 && ct.indexOf('audio/') < 0 && ct.indexOf('image/') < 0) {
+                        var cl = parseInt((resp.headers && resp.headers.get && resp.headers.get('content-length')) || '0', 10);
+                        if (!cl || cl < 524288) {
+                          resp.clone().text().then(function(txt) {
+                            if (!authSent && typeof txt === 'string' && txt.length > 20 && txt.trim().indexOf('#EXTM3U') === 0) {
+                              postURL(resp.url || u, '', false);
+                            }
+                          }).catch(function(){});
+                        }
                       }
                     } catch(e) {}
                   }).catch(function(){});
@@ -3259,12 +3617,43 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
             req.setValue(v, forHTTPHeaderField: k)
         }
 
+        let safeSel = targetSelector
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        let probeJS = """
+        (function(){
+          var title = document.title || '';
+          var sel = '\(safeSel)';
+          var el = sel ? document.querySelector(sel) : null;
+          if (!el) el = document.querySelector('#chapter-c, .chapter-c, .reading-content, .chapter-content, article');
+          if (!el) return [title, ''];
+          var clone = el.cloneNode(true);
+          clone.querySelectorAll('script, style, ins, .ads, .adsbygoogle, iframe').forEach(function(n){ n.remove(); });
+          return [title, clone.innerHTML || clone.textContent || ''];
+        })();
+        """
+
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 self.continuation = cont
                 wv.load(req)
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(max(3.0, timeoutSeconds) * 1_000_000_000))
+                    let deadline = Date().addingTimeInterval(max(3.5, timeoutSeconds))
+                    while Date() < deadline {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard let self, self.token == myToken, let currentWV = self.activeWebView else { return }
+                        if let arr = (try? await currentWV.evaluateJavaScript(probeJS)) as? [Any], arr.count >= 2 {
+                            let pageTitle = (arr[0] as? String) ?? ""
+                            let extracted = ((arr[1] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !extracted.isEmpty && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: extracted, title: pageTitle) {
+                                if let host = currentWV.url?.host {
+                                    await WebViewCookieBridge.syncFromWebView(for: host)
+                                }
+                                self.finish(with: extracted, expectedToken: myToken)
+                                return
+                            }
+                        }
+                    }
                     self?.finish(with: nil, expectedToken: myToken)
                 }
             }
@@ -3276,32 +3665,12 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard webView === activeWebView else { return }
-        let myToken = token
-        let safeSel = targetSelector
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
-        let js = """
-        (function(){
-          var sel = '\(safeSel)';
-          var el = sel ? document.querySelector(sel) : null;
-          if (!el) el = document.querySelector('#chapter-c, .chapter-c, .reading-content, .chapter-content, article');
-          if (!el) return '';
-          var clone = el.cloneNode(true);
-          clone.querySelectorAll('script, style, ins, .ads, .adsbygoogle, iframe').forEach(function(n){ n.remove(); });
-          return clone.innerHTML || clone.textContent || '';
-        })();
-        """
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard let self, self.token == myToken, self.activeWebView === webView else { return }
-            let raw = (try? await webView.evaluateJavaScript(js)) as? String
-            self.finish(with: (raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? raw : nil, expectedToken: myToken)
-        }
+        // Polling loop in `extractReaderHTML` handles multi-hop Cloudflare JS redirects cleanly without premature nil finish.
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard webView === activeWebView else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
         finish(with: nil, expectedToken: token)
     }
 }
@@ -4748,6 +5117,7 @@ enum VaxUpstreamEngine {
         let file = config["file"]?.string ?? "\(key)_plugin.js"
         let rawBase = config["repoRawBase"]?.string ?? cat.defaultRawBaseURL
         let scriptURL = config["scriptURL"]?.string ?? "\(rawBase.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/\(file)"
+        _ = VaxDomainOverrideRegistry.shared.syncFromConfig(config, key: key, scriptURL: scriptURL)
         let kind: MediaKind = {
             if cat == .novel || typeStr == "NOVEL" { return .novel }
             if cat == .short || typeStr == "SHORTFILM" || typeStr == "SHORT" { return .shorts }
@@ -4756,15 +5126,23 @@ enum VaxUpstreamEngine {
         return (cat, key, siteName, scriptURL, kind)
     }
 
-    private static func extractManifestMeta(_ manifestJSON: JSONValue?, fallbackBaseURL: String? = nil) -> (origin: String?, headers: [String: String], readerElement: String?) {
-        let origin = manifestJSON?["BASEURL"]?.string
+    private static func extractManifestMeta(
+        _ manifestJSON: JSONValue?,
+        fallbackBaseURL: String? = nil,
+        overrideBaseURL: String? = nil
+    ) -> (origin: String?, headers: [String: String], readerElement: String?) {
+        let cleanOverride = VaxDomainOverrideRegistry.sanitizeURL(overrideBaseURL)
+        let origin = (!cleanOverride.isEmpty ? cleanOverride : nil)
+            ?? manifestJSON?["BASEURL"]?.string
             ?? manifestJSON?["baseUrl"]?.string
             ?? manifestJSON?["imageReferer"]?.string
             ?? fallbackBaseURL
         var hdrs: [String: String] = [:]
         if let hObj = manifestJSON?["headers"]?.object {
             for (k, v) in hObj where k.lowercased() != "custom-js" && k.lowercased() != "sniffer" {
-                if let s = v.stringified, !s.isEmpty { hdrs[k] = s }
+                if let s = v.stringified, !s.isEmpty {
+                    hdrs[k] = VaxDomainOverrideRegistry.shared.rewriteURLString(s)
+                }
             }
         }
         let readerEl = manifestJSON?["readerElement"]?.string
@@ -4839,7 +5217,8 @@ enum VaxUpstreamEngine {
         body: String? = nil
     ) async -> VaxHTTPFetchResult {
         let pipeParsed = VaxHTTPReqSpec.parsePipeSpec(urlStr)
-        let resolvedURL = VaxHTTPReqSpec.resolveRelativeURL(pipeParsed.url, baseOrigin: baseOrigin ?? referer)
+        let rawResolvedURL = VaxHTTPReqSpec.resolveRelativeURL(pipeParsed.url, baseOrigin: baseOrigin ?? referer)
+        let resolvedURL = VaxDomainOverrideRegistry.shared.rewriteURLString(rawResolvedURL)
         let lowerURL = resolvedURL.lowercased()
         guard lowerURL.hasPrefix("http://") || lowerURL.hasPrefix("https://"),
               !lowerURL.contains("vax.local") else {
@@ -4854,13 +5233,14 @@ enum VaxUpstreamEngine {
             candidateURLs.append("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/\(suffix)")
         }
 
-        // Build host-scoped defaults from manifestHeaders, then overlay pipe headers + explicit extra headers
-        let spec = VaxHTTPReqSpec(url: resolvedURL, options: ["referer": referer as Any, "headers": extra], baseOrigin: baseOrigin ?? referer, defaultHeaders: manifestHeaders)
+        let effectiveRef = referer.map { VaxDomainOverrideRegistry.shared.rewriteURLString($0) }
+        let effectiveOrigin = baseOrigin.map { VaxDomainOverrideRegistry.shared.rewriteURLString($0) }
+        let spec = VaxHTTPReqSpec(url: resolvedURL, options: ["referer": effectiveRef as Any, "headers": extra], baseOrigin: effectiveOrigin ?? effectiveRef, defaultHeaders: manifestHeaders)
         var mergedHeaders = spec.headers
         func setHeaderCI(_ k: String, _ v: String) {
             let lk = k.lowercased()
             if let existing = mergedHeaders.keys.first(where: { $0.lowercased() == lk }) { mergedHeaders.removeValue(forKey: existing) }
-            mergedHeaders[k] = v
+            mergedHeaders[k] = VaxDomainOverrideRegistry.shared.rewriteURLString(v)
         }
         for (k, v) in pipeParsed.headers where !k.isEmpty && !v.isEmpty {
             setHeaderCI(k, v)
@@ -4876,10 +5256,18 @@ enum VaxUpstreamEngine {
         var lastReason = "Không kết nối được máy chủ"
         for candidate in candidateURLs {
             guard let url = URL(string: candidate) else { continue }
+            if SharedDeadHostCache.shared.isDeadHost(url.host) {
+                lastReason = "Máy chủ \(url.host ?? "") tạm không phản hồi"
+                continue
+            }
             var req = URLRequest(url: url)
             req.httpMethod = effectiveMethod
-            req.timeoutInterval = 10.0
+            req.timeoutInterval = 7.0
             for (k, v) in mergedHeaders where k.lowercased() != "custom-js" && k.lowercased() != "sniffer" {
+                if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
+                   v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                    continue
+                }
                 req.setValue(v, forHTTPHeaderField: k)
             }
             if let body {
@@ -4901,6 +5289,10 @@ enum VaxUpstreamEngine {
             }
             MeineFastCDN.applyFastTransport(to: &req)
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
+               ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                req.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
+            }
 
             do {
                 let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
@@ -4919,7 +5311,7 @@ enum VaxUpstreamEngine {
                         let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                             url: url,
                             referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
-                            timeout: 6.5
+                            timeout: 5.5
                         )
                         if case .html(let html, _) = rendered, !html.isEmpty {
                             return .ok(html)
@@ -4930,6 +5322,7 @@ enum VaxUpstreamEngine {
                     }
                 }
             } catch {
+                SharedDeadHostCache.shared.recordTransportError(error, for: url)
                 lastReason = error.localizedDescription
             }
         }
@@ -5372,14 +5765,29 @@ enum VaxUpstreamEngine {
     // MARK: - Detail Hydration (Novel Chapters + 2-Step `extra` + Deduplicated `ep.ids` Mirrors!)
 
     static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
-        guard let parsed = parseDetailScheme(detailSchemeURL),
-              let script = await VaxJSRuntime.shared.loadScript(from: parsed.scriptURL) else {
+        guard let parsed = parseDetailScheme(detailSchemeURL) else { return nil }
+        let matchedUp = source.upstreams.first(where: { $0.config["key"]?.string == parsed.key })
+        var activeOverride: String? = nil
+        if let matchedUp {
+            activeOverride = VaxDomainOverrideRegistry.shared.syncFromConfig(
+                matchedUp.config,
+                key: parsed.key,
+                scriptURL: parsed.scriptURL
+            )
+        } else {
+            activeOverride = VaxDomainOverrideRegistry.shared.overrideURL(key: parsed.key, scriptURL: parsed.scriptURL)
+        }
+        guard let script = await VaxJSRuntime.shared.loadScript(from: parsed.scriptURL) else {
             return nil
         }
 
         let seqManifest = await VaxJSRuntime.shared.invoke(script: script, fn: "getManifest", args: [])
-        let manifestMeta = extractManifestMeta(decodeJSONObjectOrArray(seqManifest))
-        let siteName = source.upstreams.first(where: { $0.config["key"]?.string == parsed.key })?.name ?? parsed.key
+        let manifestMeta = extractManifestMeta(
+            decodeJSONObjectOrArray(seqManifest),
+            fallbackBaseURL: matchedUp?.config["baseURL"]?.string,
+            overrideBaseURL: activeOverride
+        )
+        let siteName = matchedUp?.name ?? parsed.key
 
         guard let detailTarget = await VaxJSRuntime.shared.invoke(script: script, fn: "getUrlDetail", args: [parsed.itemID, parsed.datasend]),
               !detailTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -5454,6 +5862,11 @@ enum VaxUpstreamEngine {
                 }
             }
         }
+        if mergedServers.isEmpty || mergedServers.allSatisfy({ ($0["episodes"]?.array ?? []).isEmpty }),
+           let topEps = (primaryDetail["episodes"]?.array ?? secondaryDetail?["episodes"]?.array),
+           !topEps.isEmpty {
+            mergedServers = [.object(["name": .string("Server 1"), "episodes": .array(topEps)])]
+        }
 
         func pickString(_ key: String) -> String? {
             if let s = primaryDetail[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
@@ -5500,7 +5913,7 @@ enum VaxUpstreamEngine {
             if rawEps.isEmpty, let fp = meta?["firstPageChapters"]?.array {
                 rawEps = fp
             }
-            if rawEps.isEmpty, let directChapters = primaryDetail["chapters"]?.array {
+            if rawEps.isEmpty, let directChapters = (primaryDetail["chapters"]?.array ?? primaryDetail["episodes"]?.array ?? secondaryDetail?["chapters"]?.array) {
                 rawEps = directChapters
             }
 
@@ -5682,7 +6095,15 @@ enum VaxUpstreamEngine {
         }
 
         if episodes.isEmpty {
-            episodes = work.episodes
+            let existingPlayable = work.episodes.filter { ep in
+                if let s = ep.streamURL, !s.isEmpty { return true }
+                if let d = ep.detailURL, (d.hasPrefix("vax://video|") || d.hasPrefix("vax://novel|")) { return true }
+                return false
+            }
+            guard !existingPlayable.isEmpty else {
+                return nil
+            }
+            episodes = existingPlayable
         }
 
         return CatalogWork(
@@ -6983,13 +7404,31 @@ enum VaxUpstreamEngine {
                 && !isSyntheticPluginURL(effectiveEpURL)
                 && !effLower.contains("api/v1/movie")
                 && !effLower.contains("phimapi.com") {
-                rawInputForDetail = await fetchHTTPText(
+                switch await fetchEmbedPageOrDetectDirectMedia(
                     effectiveEpPipeRaw,
                     referer: manifestMeta.origin,
                     baseOrigin: manifestMeta.origin,
                     manifestHeaders: manifestMeta.headers,
                     headers: epPipe.headers
-                ) ?? effectiveEpURL
+                ) {
+                case .directMedia(let detectedMime):
+                    var hdrs = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
+                    if headerValueCI("User-Agent", in: hdrs) == nil { hdrs["User-Agent"] = browserUA }
+                    if let u = URL(string: effectiveEpURL), let h = u.host {
+                        CloudHTTPAuthRegistry.shared.register(host: h, headers: hdrs, allowHTTP: u.scheme?.lowercased() == "http")
+                        CloudHTTPAuthRegistry.shared.register(urlPrefix: effectiveEpURL, headers: hdrs)
+                    }
+                    return .resolved(VaxResolvedVideoStream(
+                        streamURL: effectiveEpURL,
+                        headers: hdrs,
+                        subtitles: [],
+                        mimeType: detectedMime
+                    ))
+                case .text(let htmlText):
+                    rawInputForDetail = htmlText.isEmpty ? effectiveEpURL : htmlText
+                case .failed:
+                    rawInputForDetail = effectiveEpURL
+                }
             } else {
                 rawInputForDetail = effectiveEpURL
             }

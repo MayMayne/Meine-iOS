@@ -23,6 +23,11 @@ WIDGET_SOURCES, WIDGET_FRAMEWORKS, WIDGET_RESOURCES = hid(34), hid(35), hid(36)
 WIDGET_PRODUCT, CL_WIDGET, CFG_WD, CFG_WR = hid(37), hid(38), hid(39), hid(40)
 WIDGET_DEP, WIDGET_PROXY, EMBED_EXT_PHASE, EMBED_WIDGET_BF = hid(41), hid(42), hid(43), hid(44)
 SHARED_BRIDGE_REF, SHARED_BRIDGE_BF_APP, SHARED_BRIDGE_BF_WIDGET = hid(45), hid(46), hid(47)
+ONNX_META_REF, ONNX_META_BF = hid(48), hid(49)
+ONNX_VOICES_REF, ONNX_VOICES_BF = hid(50), hid(51)
+ONNX_IPA_REF, ONNX_IPA_BF = hid(52), hid(53)
+ONNX_ORT_JS_REF, ONNX_ORT_JS_BF = hid(54), hid(55)
+ONNX_ORT_WASM_REF, ONNX_ORT_WASM_BF = hid(56), hid(57)
 
 pbx = f"""// !$*UTF8*$!
 {{
@@ -37,6 +42,11 @@ pbx = f"""// !$*UTF8*$!
 		{EMBED_WIDGET_BF} /* MeineWidgets.appex in Embed Foundation Extensions */ = {{isa = PBXBuildFile; fileRef = {WIDGET_PRODUCT} /* MeineWidgets.appex */; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};
 		{SHARED_BRIDGE_BF_APP} /* MeineWidgetSharedBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */; }};
 		{SHARED_BRIDGE_BF_WIDGET} /* MeineWidgetSharedBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */; }};
+		{ONNX_META_BF} /* nano_meta.json in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_META_REF} /* nano_meta.json */; }};
+		{ONNX_VOICES_BF} /* nano_voices.json in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_VOICES_REF} /* nano_voices.json */; }};
+		{ONNX_IPA_BF} /* vi_ipa_table.json in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_IPA_REF} /* vi_ipa_table.json */; }};
+		{ONNX_ORT_JS_BF} /* ort.wasm.min.js in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_ORT_JS_REF} /* ort.wasm.min.js */; }};
+		{ONNX_ORT_WASM_BF} /* ort-wasm-simd.wasm in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_ORT_WASM_REF} /* ort-wasm-simd.wasm */; }};
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -144,6 +154,11 @@ pbx = f"""// !$*UTF8*$!
 		{WIDGET_PRODUCT} /* MeineWidgets.appex */ = {{isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MeineWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; }};
 		{TEST_PRODUCT} /* MeineTests.xctest */ = {{isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MeineTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; }};
 		{SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeineShared/MeineWidgetSharedBridge.swift; sourceTree = "<group>"; }};
+		{ONNX_META_REF} /* nano_meta.json */ = {{isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/nano_meta.json; sourceTree = "<group>"; }};
+		{ONNX_VOICES_REF} /* nano_voices.json */ = {{isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/nano_voices.json; sourceTree = "<group>"; }};
+		{ONNX_IPA_REF} /* vi_ipa_table.json */ = {{isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/vi_ipa_table.json; sourceTree = "<group>"; }};
+		{ONNX_ORT_JS_REF} /* ort.wasm.min.js */ = {{isa = PBXFileReference; explicitFileType = text; path = MeineResources/OnnxRuntime/ort.wasm.min.js; sourceTree = "<group>"; }};
+		{ONNX_ORT_WASM_REF} /* ort-wasm-simd.wasm */ = {{isa = PBXFileReference; explicitFileType = file; path = MeineResources/OnnxRuntime/ort-wasm-simd.wasm; sourceTree = "<group>"; }};
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -153,6 +168,11 @@ pbx = f"""// !$*UTF8*$!
 				{APP_SYNC} /* Meine */,
 				{WIDGET_SYNC} /* MeineWidgets */,
 				{SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */,
+				{ONNX_META_REF} /* nano_meta.json */,
+				{ONNX_VOICES_REF} /* nano_voices.json */,
+				{ONNX_IPA_REF} /* vi_ipa_table.json */,
+				{ONNX_ORT_JS_REF} /* ort.wasm.min.js */,
+				{ONNX_ORT_WASM_REF} /* ort-wasm-simd.wasm */,
 				{TEST_SYNC} /* MeineTests */,
 				{G_PROD} /* Products */,
 			);
@@ -292,6 +312,11 @@ pbx = f"""// !$*UTF8*$!
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				{ONNX_META_BF} /* nano_meta.json in Resources */,
+				{ONNX_VOICES_BF} /* nano_voices.json in Resources */,
+				{ONNX_IPA_BF} /* vi_ipa_table.json in Resources */,
+				{ONNX_ORT_JS_BF} /* ort.wasm.min.js in Resources */,
+				{ONNX_ORT_WASM_BF} /* ort-wasm-simd.wasm in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};

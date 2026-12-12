@@ -221,6 +221,42 @@ enum HardsubOCRHelper {
         return joined.isEmpty ? nil : joined
     }
 
+    /// Hybrid Vision + On-Device `PP-OCRv6` hardsub recognizer: uses Apple Vision first and rescues missed/low-confidence
+    /// CJK/English subtitle crops via `LocalAIRuntimeEngine.shared.recognizeTextPPOCR` when `pp-ocrv6-onnx` is installed.
+    static func recognizeHardsubWithLocalFallback(
+        in cgImage: CGImage,
+        zone: HardsubCropZone,
+        language: HardsubSourceLanguage
+    ) async -> String? {
+        if let visionText = recognizeHardsub(in: cgImage, zone: zone, language: language) {
+            return visionText
+        }
+        guard language != .vietnamese else { return nil }
+        let ppInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
+        }
+        guard ppInstalled else { return nil }
+
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        let norm = zone.normalizedTopLeftRect
+        // Tight single-line lower-center subtitle band inside the zone for CTC line recognizer
+        let bandRect = CGRect(
+            x: floor((norm.minX + norm.width * 0.06) * w),
+            y: floor((norm.minY + norm.height * 0.35) * h),
+            width: floor((norm.width * 0.88) * w),
+            height: floor((norm.height * 0.48) * h)
+        ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        guard bandRect.width >= 48, bandRect.height >= 16,
+              let subCrop = cgImage.cropping(to: bandRect),
+              let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: subCrop),
+              pp.confidence >= 0.56,
+              pp.text.count >= 2 else {
+            return nil
+        }
+        return pp.text
+    }
+
     static func cgImage(from pixelBuffer: CVPixelBuffer, preferredTransform: CGAffineTransform = .identity) -> CGImage? {
         var ci = CIImage(cvPixelBuffer: pixelBuffer)
         if !preferredTransform.isIdentity {
@@ -476,7 +512,7 @@ final class CinemaHardsubOCREngine {
                     if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, fp) < 4.2 {
                         return (fp, nil)
                     }
-                    let text = HardsubOCRHelper.recognizeHardsub(in: cg, zone: zone, language: lang)
+                    let text = await HardsubOCRHelper.recognizeHardsubWithLocalFallback(in: cg, zone: zone, language: lang)
                     return (fp, text)
                 }.value
 
@@ -668,7 +704,7 @@ final class CinemaHardsubOCREngine {
                         if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, nextFP) < 3.8 {
                             return (nextFP, nil, true)
                         }
-                        let recognized = HardsubOCRHelper.recognizeHardsub(in: cg, zone: zone, language: lang)
+                        let recognized = await HardsubOCRHelper.recognizeHardsubWithLocalFallback(in: cg, zone: zone, language: lang)
                         return (nextFP, recognized, false)
                     }.value
                     lastFP = fp

@@ -654,8 +654,46 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
     var name: String
     var subtitle: String
 
+    static func presets(forInstance instance: AIProviderInstance) -> [AIVoicePreset] {
+        guard instance.vendor == .localOnDevice else {
+            return presets(for: instance.vendor)
+        }
+        let isVieNeu = instance.id == "localai.vieneu"
+            || instance.selectedSpeechModel.lowercased().contains("vieneu")
+            || instance.baseURL.lowercased().contains("vieneu")
+        if isVieNeu {
+            return LocalAIModelCatalog.vieNeuNanoVoices.map { name in
+                AIVoicePreset(id: name, name: name, subtitle: "VieNeu-TTS v3 · 24kHz Offline")
+            }
+        }
+        let installedTTSVN = LocalAIModelCatalog.ttsvnVoices.filter {
+            LocalAIModelManager.isTTSVNVoiceInstalledOnDisk($0.id)
+        }
+        if !installedTTSVN.isEmpty {
+            return installedTTSVN.map { v in
+                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                return AIVoicePreset(id: v.id, name: shortName, subtitle: "\(v.displayName) · 22kHz Offline")
+            }
+        }
+        return presets(for: .localOnDevice)
+    }
+
     static func presets(for vendor: AIProviderVendor) -> [AIVoicePreset] {
         switch vendor {
+        case .localOnDevice:
+            var list: [AIVoicePreset] = []
+            for v in LocalAIModelCatalog.ttsvnVoices where LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
+                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                list.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "\(v.displayName) · Offline"))
+            }
+            if list.isEmpty {
+                list.append(AIVoicePreset(id: "viet_thao", name: "Việt Thảo", subtitle: "Nam trầm · TTSVN Offline"))
+                list.append(AIVoicePreset(id: "ngoc_huyen_new", name: "Ngọc Huyền", subtitle: "Nữ Bắc · TTSVN Offline"))
+            }
+            for name in LocalAIModelCatalog.vieNeuNanoVoices {
+                list.append(AIVoicePreset(id: name, name: name, subtitle: "VieNeu v3 · 24kHz Offline"))
+            }
+            return list
         case .azureSpeech:
             return [
                 AIVoicePreset(id: "vi-VN-HoaiMyNeural", name: "Hoài My", subtitle: "Nữ · Tiếng Việt tự nhiên"),

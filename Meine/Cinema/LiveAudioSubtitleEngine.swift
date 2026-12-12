@@ -88,14 +88,46 @@ struct LiveSTTTranslationContext: Sendable {
     }
 }
 
+/// Lock-guarded recent 1.8s 16kHz mono speech snapshot shared with `SubtitleTTSDriver` for on-device `voice-gender-q8` speaker matching.
+final class SharedRecentVoiceBuffer: @unchecked Sendable {
+    static let shared = SharedRecentVoiceBuffer()
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var updatedAt: Date = .distantPast
+    private let maxSamples = 28_800 // 1.8s @ 16kHz
+
+    func record(slice: ArraySlice<Float>) {
+        guard !slice.isEmpty else { return }
+        lock.lock()
+        samples.append(contentsOf: slice)
+        if samples.count > maxSamples {
+            samples.removeFirst(samples.count - maxSamples)
+        }
+        updatedAt = Date()
+        lock.unlock()
+    }
+
+    func recentSnapshot(maxAgeSeconds: TimeInterval = 4.5) -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Date().timeIntervalSince(updatedAt) <= maxAgeSeconds, samples.count >= 6_400 else {
+            return []
+        }
+        return samples
+    }
+}
+
 /// Off-RT serial audio pump: drains `SpeechAudioRingBuffer` every 40ms on a dedicated serial queue,
-/// downsamples cleanly to 16kHz mono, gates on playback state & RMS+hangover VAD, and feeds `SFSpeechAudioBufferRecognitionRequest`.
+/// downsamples cleanly to 16kHz mono, gates on playback state & RMS+hangover VAD, and feeds Apple Speech or SenseVoice ONNX.
 private final class SpeechRequestFeeder: @unchecked Sendable {
     private let lock = NSLock()
     private let drainQueue = DispatchQueue(label: "meine.live-stt.drain", qos: .userInitiated)
     private var drainTimer: DispatchSourceTimer?
     private weak var boundRing: SpeechAudioRingBuffer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var senseVoiceWindowCallback: (@Sendable ([Float]) -> Void)?
+    private var senseVoiceBuffer: [Float] = []
+    private var senseVoiceSilenceMs: Double = 0
 
     // Reusable off-RT buffers (zero per-tick heap allocations)
     private let targetSampleRate: Double = 16_000
@@ -114,6 +146,14 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
     func setRequest(_ req: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
         request = req
+        lock.unlock()
+    }
+
+    func setSenseVoiceCallback(_ cb: (@Sendable ([Float]) -> Void)?) {
+        lock.lock()
+        senseVoiceWindowCallback = cb
+        senseVoiceBuffer.removeAll(keepingCapacity: true)
+        senseVoiceSilenceMs = 0
         lock.unlock()
     }
 
@@ -136,6 +176,8 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         stopDraining()
         lock.lock()
         boundRing = ring
+        senseVoiceBuffer.removeAll(keepingCapacity: true)
+        senseVoiceSilenceMs = 0
         lock.unlock()
         isDrainingActive.store(true, ordering: .relaxed)
         vadHangoverRemainingMs = 1_200
@@ -159,8 +201,43 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         let oldTimer = drainTimer
         drainTimer = nil
         boundRing = nil
+        senseVoiceWindowCallback = nil
+        senseVoiceBuffer.removeAll(keepingCapacity: false)
         lock.unlock()
         oldTimer?.cancel()
+    }
+
+    private func feedSenseVoiceIfActive(samples: ArraySlice<Float>, rms: Float, chunkMs: Double) {
+        lock.lock()
+        let cb = senseVoiceWindowCallback
+        lock.unlock()
+        guard let cb else { return }
+
+        var readyWindow: [Float]? = nil
+        lock.lock()
+        if rms > 0.0045 {
+            senseVoiceBuffer.append(contentsOf: samples)
+            senseVoiceSilenceMs = 0
+            if senseVoiceBuffer.count >= 51_200 { // 3.2s max utterance chunk
+                readyWindow = senseVoiceBuffer
+                senseVoiceBuffer = Array(senseVoiceBuffer.suffix(3_200))
+            }
+        } else if !senseVoiceBuffer.isEmpty {
+            senseVoiceBuffer.append(contentsOf: samples)
+            senseVoiceSilenceMs += chunkMs
+            if senseVoiceSilenceMs >= 340 && senseVoiceBuffer.count >= 12_800 {
+                readyWindow = senseVoiceBuffer
+                senseVoiceBuffer.removeAll(keepingCapacity: true)
+                senseVoiceSilenceMs = 0
+            } else if senseVoiceSilenceMs >= 900 {
+                senseVoiceBuffer.removeAll(keepingCapacity: true)
+                senseVoiceSilenceMs = 0
+            }
+        }
+        lock.unlock()
+        if let readyWindow {
+            cb(readyWindow)
+        }
     }
 
     private func drainOnce() {
@@ -175,7 +252,7 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         // Pause gate: discard buffered audio while video is paused so Apple Speech never stalls or hallucinates.
         guard isPlaybackActiveFlag.load(ordering: .relaxed) else { return }
 
-        // Downsample linearly to 16kHz mono (optimal for Apple Speech & lowest CPU).
+        // Downsample linearly to 16kHz mono (optimal for Apple Speech & SenseVoice ONNX).
         let outCount: Int
         if abs(sr - targetSampleRate) < 100 {
             outCount = min(count, downsampledScratch.count)
@@ -197,7 +274,6 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         }
         guard outCount > 0 else { return }
 
-        // Lightweight RMS + 1.2s hangover VAD so pure silent stretches don't burn Apple's 60s window budget.
         var sumSq: Float = 0
         for i in 0..<outCount {
             let s = downsampledScratch[i]
@@ -205,6 +281,12 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         }
         let rms = sqrt(sumSq / Float(outCount))
         let chunkMs = (Double(outCount) / targetSampleRate) * 1000.0
+        let slice = downsampledScratch[0..<outCount]
+        if rms > 0.0045 {
+            SharedRecentVoiceBuffer.shared.record(slice: slice)
+        }
+        feedSenseVoiceIfActive(samples: slice, rms: rms, chunkMs: chunkMs)
+
         if rms > 0.0045 {
             vadHangoverRemainingMs = 1_200
             lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
@@ -237,19 +319,24 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         if let ch = pcmBuffer.floatChannelData?[0] {
             let n = Int(pcmBuffer.frameLength)
             if n > 0 {
+                let sr = max(8_000, pcmBuffer.format.sampleRate)
+                let ratio = sr / targetSampleRate
+                let outCount = max(1, min(4096, Int(Double(n) / ratio)))
+                var down = [Float](repeating: 0, count: outCount)
                 var sumSq: Float = 0
-                let strideStep = max(1, n / 128)
-                var sampled = 0
-                var idx = 0
-                while idx < n {
+                for i in 0..<outCount {
+                    let idx = min(n - 1, Int(Double(i) * ratio))
                     let s = ch[idx]
+                    down[i] = s
                     sumSq += s * s
-                    sampled += 1
-                    idx += strideStep
                 }
-                if sampled > 0 && sqrt(sumSq / Float(sampled)) > 0.0045 {
+                let rms = sqrt(sumSq / Float(outCount))
+                if rms > 0.0045 {
                     lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
+                    SharedRecentVoiceBuffer.shared.record(slice: down[0..<outCount])
                 }
+                let chunkMs = (Double(outCount) / targetSampleRate) * 1000.0
+                feedSenseVoiceIfActive(samples: down[0..<outCount], rms: rms, chunkMs: chunkMs)
             }
         }
         lock.lock()
@@ -477,6 +564,36 @@ final class LiveAudioSubtitleEngine {
         Self.formatSRT(cues: generatedCues)
     }
 
+    private var canUseSenseVoiceForCurrentLanguage: Bool {
+        guard LocalAIModelManager.shared.installedPackIDs.contains("sensevoice-stt-int8") else {
+            return false
+        }
+        switch language {
+        case .japanese, .english, .korean, .chinese:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func attachSenseVoiceLiveStream(token: UInt64) {
+        let langCode = language.rawValue
+        feeder.setSenseVoiceCallback { [weak self] window in
+            Task {
+                guard let text = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
+                    samples16kMono: window,
+                    languageCode: langCode
+                ), !text.isEmpty else {
+                    return
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionToken == token, self.isRunning else { return }
+                    self.handleTranscriptUpdate(text, isFinal: true)
+                }
+            }
+        }
+    }
+
     // MARK: - Live AVPlayer Internal PCM Tap STT (Zero Microphone Needed)
 
     func startInternalAudioTap(
@@ -490,6 +607,21 @@ final class LiveAudioSubtitleEngine {
         timeProvider = getCurrentTime
         playingProvider = isPlaying
         feeder.setPlaybackActive(isPlaying?() ?? true)
+
+        if canUseSenseVoiceForCurrentLanguage {
+            isRunning = true
+            consecutiveErrorCount = 0
+            let vadTag = LocalAIModelManager.shared.installedPackIDs.contains("silero-vad-onnx") ? " + Silero VAD" : ""
+            statusMessage = "SenseVoice AI Cục bộ\(vadTag) (\(language.title))…"
+            sessionToken &+= 1
+            let token = sessionToken
+            dsp.setSpeechCaptureEnabled(true)
+            attachSenseVoiceLiveStream(token: token)
+            feeder.startDraining(ring: dsp.speechRing)
+            installAudioSessionObservers()
+            startTapHealthWatchdog(token: token, dsp: dsp)
+            return
+        }
 
         guard await ensureSpeechAuthorization() else {
             statusMessage = "Chưa cấp quyền Nhận dạng giọng nói trong Cài đặt iOS"
@@ -532,22 +664,27 @@ final class LiveAudioSubtitleEngine {
         playingProvider = isPlaying
         feeder.setPlaybackActive(isPlaying?() ?? true)
 
-        guard await ensureSpeechAuthorization() else {
-            statusMessage = "Chưa cấp quyền Nhận dạng giọng nói"
-            return
+        let useSenseVoice = canUseSenseVoiceForCurrentLanguage
+        if !useSenseVoice {
+            guard await ensureSpeechAuthorization() else {
+                statusMessage = "Chưa cấp quyền Nhận dạng giọng nói"
+                return
+            }
         }
         let micOK = await ensureMicrophoneAuthorization()
         guard micOK else {
             statusMessage = "Chưa cấp quyền Micro cho luồng này"
             return
         }
-        let loc = Locale(identifier: language.rawValue)
-        guard let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable else {
-            statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
-            return
+        if !useSenseVoice {
+            let loc = Locale(identifier: language.rawValue)
+            guard let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable else {
+                statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
+                return
+            }
+            rec.defaultTaskHint = .dictation
+            recognizer = rec
         }
-        rec.defaultTaskHint = .dictation
-        recognizer = rec
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -578,34 +715,67 @@ final class LiveAudioSubtitleEngine {
             consecutiveErrorCount = 0
 
             let headphoneHint = Self.isHeadphoneOutputActive() ? " (đang cắm tai nghe — Micro khó nghe loa)" : ""
-            statusMessage = "Đang nghe qua Micro (\(language.title))\(headphoneHint)"
             sessionToken &+= 1
             let token = sessionToken
             installAudioSessionObservers()
-            beginRecognitionWindow(token: token, gracefulClosePrevious: false)
-            startSessionRotationLoop(token: token)
+            if useSenseVoice {
+                statusMessage = "SenseVoice AI qua Micro (\(language.title))\(headphoneHint)"
+                attachSenseVoiceLiveStream(token: token)
+            } else {
+                statusMessage = "Đang nghe qua Micro (\(language.title))\(headphoneHint)"
+                beginRecognitionWindow(token: token, gracefulClosePrevious: false)
+                startSessionRotationLoop(token: token)
+            }
         } catch {
             stop(dsp: dsp)
             statusMessage = "Không khởi tạo được Micro: \(error.localizedDescription)"
         }
     }
 
-    // MARK: - Local File Whisper SRT Extraction
+    // MARK: - Local File Whisper / SenseVoice Offline SRT Extraction
 
     func transcribeLocalFileWithWhisper(url: URL, config: AIGatewayConfig) async -> [SubtitleCue] {
         guard url.isFileURL else {
-            statusMessage = "Whisper hỗ trợ tệp ngoại tuyến / đã tải về"
+            statusMessage = "Trích xuất phụ đề hỗ trợ tệp ngoại tuyến / đã tải về"
             return []
         }
         isExtractingWhisper = true
         defer { isExtractingWhisper = false }
-        statusMessage = "Đang tách âm thanh sang Whisper…"
+        let useSenseVoice = canUseSenseVoiceForCurrentLanguage
+            && (config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.provider.isLocal)
+        statusMessage = useSenseVoice ? "Đang tạo phụ đề bằng SenseVoice AI Cục bộ…" : "Đang tách âm thanh sang Whisper…"
 
         guard let samples = await Self.extractPCMMonoSamples(from: url, targetSampleRate: 16_000, maxSeconds: 180),
               !samples.isEmpty else {
             statusMessage = "Không đọc được track âm thanh từ tệp"
             return []
         }
+
+        if useSenseVoice {
+            var cues: [SubtitleCue] = []
+            let chunkSamples = 4 * 16_000 // 4.0s chunks
+            var offset = 0
+            let langCode = language.rawValue
+            while offset < samples.count && !Task.isCancelled {
+                let end = min(samples.count, offset + chunkSamples)
+                let slice = Array(samples[offset..<end])
+                let startSec = Double(offset) / 16_000.0
+                let durSec = Double(end - offset) / 16_000.0
+                if let text = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(samples16kMono: slice, languageCode: langCode),
+                   !text.isEmpty {
+                    cues.append(SubtitleCue(id: cues.count + 1, start: startSec, end: startSec + max(1.0, durSec), text: text))
+                }
+                offset = end
+            }
+            if cues.isEmpty {
+                statusMessage = "SenseVoice không phát hiện lời thoại trong đoạn đầu"
+            } else {
+                generatedCues = cues
+                statusMessage = "SenseVoice AI đã tạo \(cues.count) câu phụ đề offline"
+            }
+            return cues
+        }
+
         let wav = await Task.detached(priority: .userInitiated) {
             Self.buildWAVData(monoSamples: samples, sampleRate: 16_000)
         }.value

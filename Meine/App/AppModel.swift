@@ -848,8 +848,43 @@ final class AppModel {
     }
 
     func work(forWorkID workID: String, in source: SourceManifest) -> CatalogWork? {
+        let cleanID = workID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty else { return nil }
         _ = groupedWorks(for: source)
-        return workGroupCache[source.id.rawValue]?.byID[workID]
+        let sidRaw = source.id.rawValue
+        if let hit = workGroupCache[sidRaw]?.byID[cleanID] ?? workGroupCache[sidRaw]?.byID[workID] {
+            return hit
+        }
+        // 1) Search live browseStates (where all dynamic browse-tab sources — vBook, Meine/Vax, KKPhim, Keiyoushi — store items & works!)
+        let browsePrefix = "\(sidRaw)::"
+        for (bKey, bState) in browseStates where bKey == sidRaw || bKey.hasPrefix(browsePrefix) {
+            if let hitWork = bState.works.first(where: {
+                $0.id == cleanID
+                    || $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
+                    || $0.episodes.contains(where: { $0.id == cleanID })
+            }) {
+                return hitWork
+            }
+            let matchingItems = bState.items.filter {
+                $0.id == cleanID || $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
+            }
+            if !matchingItems.isEmpty {
+                return CatalogWorkGrouper.buildWork(from: matchingItems, sourceID: source.id)
+            }
+        }
+        // 2) Search transient works & search items
+        let scopedKey = "\(sidRaw)::\(cleanID)"
+        if let transientWork = transientWorksByKey[scopedKey] {
+            return transientWork
+        }
+        if let transientItem = transientSearchItems[scopedKey] ?? transientSearchItems["\(sidRaw)::\(workID)"] {
+            return CatalogWorkGrouper.buildWork(from: [transientItem], sourceID: source.id)
+        }
+        // 3) Search persisted lightweight snapshots for Vault / Collections / Continue Watching-Reading across cold restarts
+        if let pinned = pinnedItemSnapshots[scopedKey] ?? pinnedItemSnapshots["\(sidRaw)::\(workID)"] {
+            return CatalogWorkGrouper.buildWork(from: [pinned], sourceID: source.id)
+        }
+        return nil
     }
 
     func workByItemID(for source: SourceManifest) -> [String: CatalogWork] {
@@ -1018,6 +1053,9 @@ final class AppModel {
     var cinemaGlobalColorPresetID: String = CinemaColorPreset.originalID
     var cinemaSeriesColorPresetMap: [String: String] = [:]
     @ObservationIgnored var transientSearchItems: [String: CatalogItem] = [:]
+    @ObservationIgnored var transientWorksByKey: [String: CatalogWork] = [:]
+    @ObservationIgnored var pinnedItemSnapshots: [String: CatalogItem] = [:]
+    @ObservationIgnored private var pinnedSnapshotsDirty: Bool = false
 
     var allCinemaColorPresets: [CinemaColorPreset] {
         CinemaColorPreset.builtInPresets + cinemaCustomColorPresets
@@ -1951,6 +1989,9 @@ final class AppModel {
         }
         progressByKey[key] = snapshot
         recentSnapshotsCache = nil
+        if let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID) {
+            recordPinnedItemSnapshot(sourceID: snapshot.ref.sourceID, item: resolvedItem)
+        }
         persistSoon(immediate: false, debounceMs: 2_000)
     }
 
@@ -2120,19 +2161,21 @@ final class AppModel {
             showHUD("Đã bỏ khỏi Thư viện riêng")
         } else {
             vault.insert(VaultRecord(sourceID: sourceID, itemID: item.id, title: item.title, kind: item.kind, symbol: item.symbol), at: 0)
+            recordPinnedItemSnapshot(sourceID: sourceID, item: item)
             showHUD("Đã thêm vào Thư viện riêng")
         }
         persistSoon()
     }
 
     func itemsForSeries(_ seriesID: String, sourceID: SourceID) -> [CatalogItem] {
-        let hydrated = hydratedEpisodes(forSeriesID: seriesID, sourceID: sourceID)
+        let cleanSeriesID = seriesID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hydrated = hydratedEpisodes(forSeriesID: cleanSeriesID, sourceID: sourceID)
         if !hydrated.isEmpty {
             return hydrated
         }
         guard let source = source(byID: sourceID) else { return [] }
         return source.catalog
-            .filter { $0.seriesID == seriesID }
+            .filter { $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanSeriesID }
             .sorted { lhs, rhs in
                 let ls = lhs.season ?? 0
                 let rs = rhs.season ?? 0
@@ -2145,22 +2188,37 @@ final class AppModel {
     }
 
     func item(sourceID: SourceID, itemID: String) -> CatalogItem? {
-        if let source = source(byID: sourceID),
-           let found = itemByID(for: source)[itemID] {
-            return found
-        }
-        let prefix = "\(sourceID.rawValue)::"
-        for (workKey, lookup) in hydratedWorkEpisodeLookup where workKey.hasPrefix(prefix) {
-            if let found = lookup[itemID] {
+        let cleanID = itemID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sidRaw = sourceID.rawValue
+        if let source = source(byID: sourceID) {
+            let map = itemByID(for: source)
+            if let found = map[cleanID] ?? map[itemID] {
                 return found
             }
         }
-        return transientSearchItems["\(sourceID.rawValue)::\(itemID)"]
+        let prefix = "\(sidRaw)::"
+        for (workKey, lookup) in hydratedWorkEpisodeLookup where workKey.hasPrefix(prefix) {
+            if let found = lookup[cleanID] ?? lookup[itemID] {
+                return found
+            }
+        }
+        for (bKey, bState) in browseStates where bKey == sidRaw || bKey.hasPrefix(prefix) {
+            if let hit = bState.items.first(where: {
+                $0.id == cleanID || $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
+            }) {
+                return hit
+            }
+        }
+        if let hit = transientSearchItems["\(sidRaw)::\(cleanID)"] ?? transientSearchItems["\(sidRaw)::\(itemID)"] {
+            return hit
+        }
+        return pinnedItemSnapshots["\(sidRaw)::\(cleanID)"] ?? pinnedItemSnapshots["\(sidRaw)::\(itemID)"]
     }
 
     func registerHydratedEpisodes(_ episodes: [CatalogItem], sourceID: SourceID, workID: String) {
         guard !episodes.isEmpty else { return }
-        let key = "\(sourceID.rawValue)::\(workID)"
+        let cleanWorkID = workID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = "\(sourceID.rawValue)::\(cleanWorkID)"
         hydratedWorkEpisodes[key] = episodes
         hydratedWorkEpisodeLookup[key] = Dictionary(episodes.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         hydratedWorkOrder.removeAll { $0 == key }
@@ -2174,13 +2232,13 @@ final class AppModel {
     }
 
     func hydratedEpisodes(forSeriesID seriesID: String?, sourceID: SourceID) -> [CatalogItem] {
-        guard let seriesID, !seriesID.isEmpty else { return [] }
-        if let direct = hydratedWorkEpisodes["\(sourceID.rawValue)::\(seriesID)"], !direct.isEmpty {
+        guard let rawSID = seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSID.isEmpty else { return [] }
+        if let direct = hydratedWorkEpisodes["\(sourceID.rawValue)::\(rawSID)"], !direct.isEmpty {
             return direct
         }
         let prefix = "\(sourceID.rawValue)::"
         for (workKey, episodes) in hydratedWorkEpisodes where workKey.hasPrefix(prefix) {
-            if episodes.first?.seriesID == seriesID {
+            if episodes.first?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == rawSID {
                 return episodes
             }
         }
@@ -2212,7 +2270,12 @@ final class AppModel {
     }
 
     /// Finds matching episode items in other available editions (e.g. switching from `Tập 5 · Vietsub` -> `Tập 5 · Lồng Tiếng` mid-playback).
-    static func siblingEditionMatches(for item: CatalogItem, in episodes: [CatalogItem]) -> [(edition: String, item: CatalogItem)] {
+    /// When `strictSameEpisode == true`, never falls back to `edItems.first` if the sibling server doesn't carry the same episode number/ordinal.
+    static func siblingEditionMatches(
+        for item: CatalogItem,
+        in episodes: [CatalogItem],
+        strictSameEpisode: Bool = false
+    ) -> [(edition: String, item: CatalogItem)] {
         let editions = distinctEditions(in: episodes)
         guard editions.count > 1 else { return [] }
         let sameEditionList = episodesInSameEdition(as: item, in: episodes)
@@ -2228,35 +2291,90 @@ final class AppModel {
             if let epNum = item.episode,
                let byNum = edItems.first(where: { $0.episode == epNum && ($0.season == item.season || $0.season == nil || item.season == nil) }) {
                 results.append((ed, byNum))
-            } else if let ordinalIdx, ordinalIdx < edItems.count {
+            } else if !strictSameEpisode || item.episode == nil,
+                      let ordinalIdx, ordinalIdx < edItems.count {
                 results.append((ed, edItems[ordinalIdx]))
-            } else if let first = edItems.first {
+            } else if !strictSameEpisode, let first = edItems.first {
                 results.append((ed, first))
             }
         }
         return results
     }
 
+    func recordPinnedItemSnapshot(sourceID: SourceID, item: CatalogItem) {
+        var slim = item
+        slim.chapters = []
+        if slim.pageURLs.count > 2 {
+            slim.pageURLs = []
+        }
+        if let rawSID = slim.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            slim.seriesID = rawSID.isEmpty ? nil : rawSID
+        }
+        let sidRaw = sourceID.rawValue
+        pinnedItemSnapshots["\(sidRaw)::\(slim.id)"] = slim
+        if let sid = slim.seriesID, !sid.isEmpty, pinnedItemSnapshots["\(sidRaw)::\(sid)"] == nil {
+            pinnedItemSnapshots["\(sidRaw)::\(sid)"] = slim
+        }
+        if pinnedItemSnapshots.count > 650 {
+            // Keep items referenced by vault, progressByKey, or collections
+            var keepKeys = Set<String>()
+            for rec in vault { keepKeys.insert("\(rec.sourceID.rawValue)::\(rec.itemID)") }
+            for snap in progressByKey.values { keepKeys.insert("\(snap.ref.sourceID.rawValue)::\(snap.ref.itemID)") }
+            for col in publicCollections + privateCollections {
+                for ref in col.items { keepKeys.insert("\(ref.sourceID.rawValue)::\(ref.itemID)") }
+            }
+            keepKeys.insert("\(sidRaw)::\(slim.id)")
+            if let sid = slim.seriesID { keepKeys.insert("\(sidRaw)::\(sid)") }
+            pinnedItemSnapshots = pinnedItemSnapshots.filter { keepKeys.contains($0.key) }
+        }
+        pinnedSnapshotsDirty = true
+    }
+
     func registerTransientSearchItem(sourceID: SourceID, item: CatalogItem) {
-        let primaryKey = "\(sourceID.rawValue)::\(item.id)"
+        var normalized = item
+        if let rawSID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            normalized.seriesID = rawSID.isEmpty ? nil : rawSID
+        }
+        let sidRaw = sourceID.rawValue
+        let primaryKey = "\(sidRaw)::\(normalized.id)"
         if transientSearchItems[primaryKey] == nil {
             transientSearchOrder.append(primaryKey)
         }
-        transientSearchItems[primaryKey] = item
-        if let sid = item.seriesID, !sid.isEmpty {
-            let seriesKey = "\(sourceID.rawValue)::\(sid)"
+        transientSearchItems[primaryKey] = normalized
+        if let sid = normalized.seriesID, !sid.isEmpty {
+            let seriesKey = "\(sidRaw)::\(sid)"
             if transientSearchItems[seriesKey] == nil {
                 transientSearchOrder.append(seriesKey)
             }
-            transientSearchItems[seriesKey] = item
+            transientSearchItems[seriesKey] = normalized
         }
-        // Bound transient cache cleanly at 2400 entries using FIFO order (never evicting deep genre pagination results prematurely)
-        if transientSearchOrder.count > 2400 {
-            let overflow = transientSearchOrder.count - 1800
-            for oldKey in transientSearchOrder.prefix(overflow) {
-                transientSearchItems.removeValue(forKey: oldKey)
+        // Bound transient cache cleanly at 3200 unique entries without evicting items currently visible in browseStates
+        if transientSearchOrder.count > 3200 {
+            var activeVisibleKeys = Set<String>()
+            for (bKey, bState) in browseStates {
+                let bSourcePrefix = bKey.components(separatedBy: "::").first ?? bKey
+                for it in bState.items {
+                    activeVisibleKeys.insert("\(bSourcePrefix)::\(it.id)")
+                    if let s = it.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        activeVisibleKeys.insert("\(bSourcePrefix)::\(s)")
+                    }
+                }
             }
-            transientSearchOrder.removeFirst(overflow)
+            var survivors: [String] = []
+            survivors.reserveCapacity(2400)
+            var seen = Set<String>()
+            let dropQuota = transientSearchOrder.count - 2200
+            var dropped = 0
+            for k in transientSearchOrder {
+                guard seen.insert(k).inserted else { continue }
+                if dropped < dropQuota && !activeVisibleKeys.contains(k) {
+                    transientSearchItems.removeValue(forKey: k)
+                    dropped += 1
+                } else {
+                    survivors.append(k)
+                }
+            }
+            transientSearchOrder = survivors
         }
     }
 
@@ -2305,6 +2423,7 @@ final class AppModel {
 
     func importManifest(_ manifest: SourceManifest, showNSFWOverride: Bool? = nil) {
         var cleanManifest = Self.scrubInlineCredentials(from: manifest)
+        _ = Self.reapplyPersistedDomainOverrides(to: &cleanManifest)
         cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(cleanManifest.catalog, sourceID: cleanManifest.id.rawValue)
         CloudHTTPAuthRegistry.shared.registerFromManifest(cleanManifest)
 
@@ -4077,6 +4196,7 @@ final class AppModel {
         for (sid, var fresh) in updates {
             if let idx = sources.firstIndex(where: { $0.id == sid }) {
                 if fresh.design == nil { fresh.design = sources[idx].design }
+                _ = Self.reapplyPersistedDomainOverrides(to: &fresh)
                 fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
                 fresh.catalog = preserveHarvestedMetadata(incoming: fresh.catalog, existing: sources[idx].catalog)
                 CloudHTTPAuthRegistry.shared.registerFromManifest(fresh)
@@ -4088,6 +4208,88 @@ final class AppModel {
         if updatedCount > 0 {
             persistSoon()
             showHUD("Đã cập nhật ngầm \(updatedCount) nguồn mới")
+        }
+    }
+
+    // MARK: - User Domain Override Persistence & Engine Sync
+
+    nonisolated static let upstreamDomainOverridesDefaultsKey = "meine.upstreamDomainOverrides.v1"
+
+    nonisolated static func loadPersistedDomainOverrides() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: upstreamDomainOverridesDefaultsKey) as? [String: String] ?? [:]
+    }
+
+    nonisolated static func savePersistedDomainOverride(sourceID: SourceID, upstreamID: String, url: String) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var map = loadPersistedDomainOverrides()
+        map["\(sourceID.rawValue)::\(upstreamID)"] = trimmed
+        UserDefaults.standard.set(map, forKey: upstreamDomainOverridesDefaultsKey)
+    }
+
+    nonisolated static func removePersistedDomainOverrides(forSourceID sourceID: SourceID, upstreamID: String? = nil) {
+        var map = loadPersistedDomainOverrides()
+        let before = map.count
+        if let upstreamID {
+            map.removeValue(forKey: "\(sourceID.rawValue)::\(upstreamID)")
+        } else {
+            let prefix = "\(sourceID.rawValue)::"
+            map = map.filter { !$0.key.hasPrefix(prefix) }
+        }
+        if map.count != before {
+            UserDefaults.standard.set(map, forKey: upstreamDomainOverridesDefaultsKey)
+        }
+    }
+
+    nonisolated static func registerUpstreamDomainOverrideInEngines(_ up: UpstreamDescriptor) {
+        let cfg = up.config
+        let userOv = cfg["userOverrideURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch up.kind {
+        case .vbookJS:
+            let zipURL = cfg["pluginZipURL"]?.string ?? cfg["zipURL"]?.string ?? cfg["path"]?.string
+            let effective = !userOv.isEmpty
+                ? userOv
+                : (cfg["sourceURL"]?.string ?? cfg["baseURL"]?.string ?? "")
+            let orig = cfg["originalBaseURL"]?.string ?? ""
+            if !userOv.isEmpty || (!orig.isEmpty && !effective.isEmpty && effective.caseInsensitiveCompare(orig) != .orderedSame) {
+                VBookDomainOverrideRegistry.shared.setOverride(effective, zipURL: zipURL, upstreamID: up.id)
+            }
+        case .vaxJS:
+            let key = cfg["key"]?.string ?? cfg["pluginID"]?.string ?? up.id
+            let scriptURL = cfg["scriptURL"]?.string ?? cfg["file"]?.string
+            let orig = cfg["originalBaseURL"]?.string ?? cfg["baseURL"]?.string
+            if !userOv.isEmpty {
+                VaxDomainOverrideRegistry.shared.setOverride(userOv, key: key, scriptURL: scriptURL, originalURL: orig)
+            }
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    nonisolated static func reapplyPersistedDomainOverrides(to manifest: inout SourceManifest) -> Bool {
+        let overrides = loadPersistedDomainOverrides()
+        var changed = false
+        let sidRaw = manifest.id.rawValue
+        for i in manifest.upstreams.indices {
+            let upID = manifest.upstreams[i].id
+            if let savedURL = overrides["\(sidRaw)::\(upID)"], !savedURL.isEmpty {
+                let currentOverride = manifest.upstreams[i].config["userOverrideURL"]?.string ?? ""
+                if currentOverride != savedURL || manifest.upstreams[i].primaryEndpointURL != savedURL {
+                    manifest.upstreams[i] = manifest.upstreams[i].replacingPrimaryURL(savedURL)
+                    changed = true
+                }
+            }
+            registerUpstreamDomainOverrideInEngines(manifest.upstreams[i])
+        }
+        return changed
+    }
+
+    func syncDomainOverrideRegistries() {
+        for sIdx in sources.indices {
+            if Self.reapplyPersistedDomainOverrides(to: &sources[sIdx]) {
+                dirtySourceIDs.insert(sources[sIdx].id.rawValue)
+            }
         }
     }
 
@@ -4156,6 +4358,7 @@ final class AppModel {
     func updateSourceManifest(_ updated: SourceManifest) {
         guard let idx = sources.firstIndex(where: { $0.id == updated.id }) else { return }
         var scrubbed = Self.scrubInlineCredentials(from: updated)
+        _ = Self.reapplyPersistedDomainOverrides(to: &scrubbed)
         let prev = sources[idx]
         if prev.upstreams.count == 1, scrubbed.upstreams.count > 1, let origID = prev.upstreams.first?.id,
            scrubbed.upstreams.contains(where: { $0.id == origID }) {
@@ -4179,16 +4382,29 @@ final class AppModel {
         let key = sourceID.rawValue
         clearBrowseStates(for: sourceID)
         invalidateSourceCaches(for: sourceID, markDirty: false)
+        genresCache.removeAll(keepingCapacity: true)
         VaxJSRuntime.shared.clearScriptCache()
+        VaxJSRuntime.shared.evictAllPooledContexts()
         VaxUpstreamEngine.clearDeadHosts()
+        VBookJSRuntime.clearFastFetchCache()
+        SharedDeadHostCache.shared.clearAll()
         MusicFreeJSRuntime.shared.clearScriptCache()
-        hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix("\(key)::") }
-        transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix("\(key)::") }
+        let prefix = "\(key)::"
+        hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
+        hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
+        hydratedWorkEpisodeLookup = hydratedWorkEpisodeLookup.filter { !$0.key.hasPrefix(prefix) }
+        transientSearchOrder.removeAll { $0.hasPrefix(prefix) }
+        transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix(prefix) }
+        transientWorksByKey = transientWorksByKey.filter { !$0.key.hasPrefix(prefix) }
         Task {
             await BrowsePageCache.shared.clear(sourceID: key)
             await SourceGenreCache.shared.clear(sourceID: key)
+            await WPMangaPatternCache.shared.clearAll()
+            await WPMangaGenreCache.shared.clearAll()
+            await MirrorFailoverCache.shared.clearAll()
             await WorkDetailCache.shared.clearAll()
             await MangaChapterPageCache.shared.clearAll()
+            await VBookHomeTabCache.shared.clearAll()
         }
         showHUD("Đã xoá bộ nhớ đệm của nguồn")
     }
@@ -4248,9 +4464,15 @@ final class AppModel {
         clearBrowseStates(for: sourceID)
         invalidateSourceCaches(for: sourceID)
         persistSoon()
-        Task {
+        Task { [weak self] in
             await BrowsePageCache.shared.clear(sourceID: sourceID.rawValue)
-            _ = await updateSource(sourceID, showFeedback: false)
+            guard let self, let src = self.source(byID: sourceID) else { return }
+            let nextUps = self.effectiveUpstreamIDs(for: src)
+            if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: self.effectiveShowNSFW(for: sourceID), upstreamIDs: nextUps) {
+                self.loadBrowseTab(sourceID: sourceID, upstreamIDs: nextUps, reset: true)
+            } else {
+                _ = await self.updateSource(sourceID, showFeedback: false)
+            }
         }
     }
 
@@ -4259,14 +4481,49 @@ final class AppModel {
               let uIdx = sources[sIdx].upstreams.firstIndex(where: { $0.id == upstreamID }) else { return }
         let updatedUp = sources[sIdx].upstreams[uIdx].replacingPrimaryURL(newURL)
         sources[sIdx].upstreams[uIdx] = updatedUp
-        hydratedUpstreamKeys.remove("\(sourceID.rawValue)::\(upstreamID)")
+        sources[sIdx].catalog.removeAll { Self.itemMatchesUpstream($0, upstreamID: upstreamID) }
+        let resolvedPrimary = updatedUp.config["userOverrideURL"]?.string ?? updatedUp.primaryEndpointURL ?? newURL
+        Self.savePersistedDomainOverride(sourceID: sourceID, upstreamID: upstreamID, url: resolvedPrimary)
+        Self.registerUpstreamDomainOverrideInEngines(updatedUp)
+        CloudHTTPAuthRegistry.shared.registerFromManifest(sources[sIdx])
+
+        let key = sourceID.rawValue
+        let prefix = "\(key)::"
+        hydratedUpstreamKeys.remove("\(key)::\(upstreamID)")
+        failedBrowseUpstreamsBySource[key]?.remove(upstreamID)
+        genresCache.removeAll(keepingCapacity: true)
         clearBrowseStates(for: sourceID)
         invalidateSourceCaches(for: sourceID)
+        VBookJSRuntime.clearFastFetchCache()
+        VaxJSRuntime.shared.evictAllPooledContexts()
+        VaxUpstreamEngine.clearDeadHosts()
+        SharedDeadHostCache.shared.clearAll()
+        hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
+        hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
+        hydratedWorkEpisodeLookup = hydratedWorkEpisodeLookup.filter { !$0.key.hasPrefix(prefix) }
+        transientSearchOrder.removeAll { $0.hasPrefix(prefix) }
+        transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix(prefix) }
+        transientWorksByKey = transientWorksByKey.filter { !$0.key.hasPrefix(prefix) }
+
         persistSoon()
         showHUD("Đã đổi link cho \(updatedUp.displayTitle)")
-        Task {
-            await BrowsePageCache.shared.clear(sourceID: sourceID.rawValue)
-            _ = await updateSource(sourceID, showFeedback: true)
+        Task { [weak self] in
+            await BrowsePageCache.shared.clear(sourceID: key)
+            await SourceGenreCache.shared.clear(sourceID: key)
+            await WPMangaPatternCache.shared.clearAll()
+            await WPMangaGenreCache.shared.clearAll()
+            await MirrorFailoverCache.shared.clearAll()
+            await WorkDetailCache.shared.clearAll()
+            await MangaChapterPageCache.shared.clearAll()
+            await VBookHomeTabCache.shared.clearAll()
+            guard let self, let liveSrc = self.source(byID: sourceID) else { return }
+            let activeUps = self.effectiveUpstreamIDs(for: liveSrc)
+            let incNSFW = self.effectiveShowNSFW(for: sourceID)
+            if UpstreamRunner.supportsBrowseTabs(for: liveSrc, includeNSFW: incNSFW, upstreamIDs: activeUps) {
+                self.loadBrowseTab(sourceID: sourceID, upstreamIDs: activeUps, reset: true)
+            } else {
+                _ = await self.updateSource(sourceID, showFeedback: true)
+            }
         }
     }
 
@@ -4276,6 +4533,7 @@ final class AppModel {
         let removedTitle = sources[sIdx].upstreams[uIdx].displayTitle
         sources[sIdx].upstreams.remove(at: uIdx)
         sources[sIdx].catalog.removeAll { Self.itemMatchesUpstream($0, upstreamID: upstreamID) }
+        Self.removePersistedDomainOverrides(forSourceID: sourceID, upstreamID: upstreamID)
         let key = sourceID.rawValue
         activeUpstreamIDsBySource[key]?.removeAll { $0 == upstreamID }
         if activeUpstreamIDsBySource[key]?.isEmpty == true {
@@ -4500,6 +4758,7 @@ final class AppModel {
         // 2) Remote manifest updateURL (ETag / Stremio manifest.json)
         if current.updateURL != nil, let freshRaw = await SourceAutoUpdater.checkForUpdate(source: current) {
             var fresh = Self.scrubInlineCredentials(from: freshRaw)
+            _ = Self.reapplyPersistedDomainOverrides(to: &fresh)
             if fresh.design == nil { fresh.design = current.design }
             fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
             fresh.catalog = preserveHarvestedMetadata(incoming: fresh.catalog, existing: current.catalog)
@@ -4776,6 +5035,7 @@ final class AppModel {
         lastPersistedSourceVersion.removeValue(forKey: id.rawValue)
         dirtySourceIDs.remove(id.rawValue)
         removedSourceIDs.insert(id.rawValue)
+        Self.removePersistedDomainOverrides(forSourceID: id)
         sources.removeAll { $0.id == id }
         rebuildSourceIndex()
         unlocked.remove(id.rawValue)
@@ -4893,6 +5153,9 @@ final class AppModel {
     ) -> VaultCollection {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = cleanTitle.isEmpty ? "Bộ sưu tập Shorts" : cleanTitle
+        for it in items {
+            recordPinnedItemSnapshot(sourceID: sourceID, item: it)
+        }
         let refs = items.map { mediaRef(sourceID: sourceID, item: $0) }
         if let idx = publicCollections.firstIndex(where: {
             $0.kind == kind && $0.collectionKind == .playlist && $0.title.caseInsensitiveCompare(finalTitle) == .orderedSame
@@ -4932,6 +5195,9 @@ final class AppModel {
         title: String,
         initialTrack: (sourceID: SourceID, item: CatalogItem)? = nil
     ) -> VaultCollection {
+        if let initialTrack {
+            recordPinnedItemSnapshot(sourceID: initialTrack.sourceID, item: initialTrack.item)
+        }
         let refs: [MediaRef] = initialTrack.map { [mediaRef(sourceID: $0.sourceID, item: $0.item)] } ?? []
         let col = VaultCollection(
             title: title,
@@ -4948,6 +5214,7 @@ final class AppModel {
     }
 
     func addItem(_ item: CatalogItem, sourceID: SourceID, toCollectionID colID: String) {
+        recordPinnedItemSnapshot(sourceID: sourceID, item: item)
         let ref = mediaRef(sourceID: sourceID, item: item)
         if let idx = publicCollections.firstIndex(where: { $0.id == colID }) {
             if !publicCollections[idx].items.contains(ref) {
@@ -5682,26 +5949,42 @@ final class AppModel {
             if !paintedCache {
                 st.errorMessage = err
             }
-            // Multi-hop automatic failover (up to 3 hops per session) across sibling manga API & Web upstreams
-            // so if one API or web mirror is ISP-blocked/down, Meine smoothly switches to the next healthy upstream
-            // (e.g., MangaDex VI -> Dưa Leo Truyện -> Nhật Truyện -> NetTruyen) without stranding the user!
+            // Multi-hop automatic failover (up to 3 hops per session) across sibling upstreams of the SAME MediaKind
+            // so if one API, web mirror, or vBook/Meine plugin is ISP-blocked/down, Meine smoothly switches to the next
+            // healthy sibling of the same media category without jumping across Comic <-> Movie <-> Novel!
             if reset,
                chosenGenres.isEmpty,
                !paintedCache,
                upstreamIDs.count == 1,
                let failedID = upstreamIDs.first,
                let failedUp = src.upstreams.first(where: { $0.id == failedID }),
-               (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen || failedUp.kind == .wpManga) {
+               (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen || failedUp.kind == .wpManga || failedUp.kind == .vbookJS || failedUp.kind == .vaxJS) {
                 var failedSet = failedBrowseUpstreamsBySource[sourceID.rawValue] ?? []
                 failedSet.insert(failedID)
                 failedBrowseUpstreamsBySource[sourceID.rawValue] = failedSet
                 if failedSet.count <= 3 {
                     let activeUps = src.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
-                    let mangaKinds: Set<UpstreamKind> = [.mangadex, .cuutruyen, .wpManga]
-                    let candidates = activeUps.filter { !failedSet.contains($0.id) && mangaKinds.contains($0.kind) }
-                    // When an API fails, prioritize a working Web site first (or another healthy API if none);
-                    // when a Web site fails, try the next sibling Web or API upstream in order.
-                    let nextUp: UpstreamDescriptor? = (failedUp.kind != .wpManga)
+                    let failedMediaKind = Self.inferredMediaKind(for: failedUp)
+                    let candidates: [UpstreamDescriptor]
+                    if failedUp.kind == .vbookJS || failedUp.kind == .vaxJS {
+                        candidates = activeUps.filter { cand in
+                            guard !failedSet.contains(cand.id) else { return false }
+                            if let failedMediaKind, let candKind = Self.inferredMediaKind(for: cand) {
+                                return candKind == failedMediaKind
+                            }
+                            return cand.kind == failedUp.kind
+                        }
+                    } else {
+                        let mangaKinds: Set<UpstreamKind> = [.mangadex, .cuutruyen, .wpManga]
+                        candidates = activeUps.filter { cand in
+                            guard !failedSet.contains(cand.id), mangaKinds.contains(cand.kind) else { return false }
+                            if let failedMediaKind, let candKind = Self.inferredMediaKind(for: cand) {
+                                return candKind == failedMediaKind
+                            }
+                            return true
+                        }
+                    }
+                    let nextUp: UpstreamDescriptor? = (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen)
                         ? (candidates.first(where: { $0.kind == .wpManga }) ?? candidates.first)
                         : candidates.first
                     if let nextUp {
@@ -6003,13 +6286,66 @@ final class AppModel {
         persistSoon()
     }
 
+    nonisolated static func inferredMediaKind(for up: UpstreamDescriptor) -> MediaKind? {
+        let cfg = up.config
+        if let raw = cfg["defaultKind"]?.string ?? cfg["mediaKind"]?.string ?? cfg["kind"]?.string,
+           let parsed = MediaKind.parseFlexible(raw) {
+            return parsed
+        }
+        switch up.kind {
+        case .mangadex, .cuutruyen, .otruyen, .hentaiPark:
+            return .manga
+        case .wpManga:
+            return (cfg["isAnime"]?.bool == true) ? .cinema : .manga
+        case .kkphim, .ophim, .phimapi, .nguonc, .iptvM3U, .xtreamCodes, .stremio:
+            return .cinema
+        case .meineMusic:
+            return .music
+        case .tytNovel:
+            return .novel
+        case .vbookJS:
+            if let pt = cfg["pluginType"]?.string?.lowercased() {
+                if pt.contains("comic") || pt.contains("manga") { return .manga }
+                if pt.contains("video") || pt.contains("movie") || pt.contains("anime") { return .cinema }
+                if pt.contains("audio") || pt.contains("music") { return .music }
+                return .novel
+            }
+            return nil
+        case .vaxJS:
+            if let vt = (cfg["type"]?.string ?? cfg["category"]?.string)?.uppercased() {
+                if vt.contains("NOVEL") { return .novel }
+                if vt.contains("SHORT") { return .shorts }
+                return .cinema
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
     func selectActiveTTSProvider(_ id: String) {
-        guard aiProviders.contains(where: { $0.id == id }) else { return }
+        guard ttsCapableAIProviders.contains(where: { $0.id == id }) || aiProviders.contains(where: { $0.id == id }) else { return }
         activeTTSProviderID = id
         persistSoon()
     }
 
     func gatewayConfig(for instance: AIProviderInstance, forSpeech: Bool = false) -> AIGatewayConfig {
+        if instance.vendor == .localOnDevice {
+            let speechModel = instance.effectiveSpeechModel.isEmpty ? instance.selectedModel : instance.effectiveSpeechModel
+            let voice = instance.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? LocalAIModelManager.shared.preferredLocalTTSVoice
+                : instance.ttsVoiceID
+            return AIGatewayConfig(
+                provider: .localOnDevice,
+                baseURL: instance.baseURL,
+                model: speechModel,
+                apiKey: "",
+                deepLApiKey: aiConfig.deepLApiKey,
+                ttsVoiceID: voice,
+                useBearerAuth: false,
+                appendV1Suffix: false
+            )
+        }
         let secret = AIProviderSecretVault.load(instanceID: instance.id)
         let cred = secret.effectiveCredential(for: instance.authMode)
         let useBearer = (instance.authMode == .oauthPKCE || instance.authMode == .oauthDeviceCode || instance.authMode == .manualBearer)
@@ -6062,9 +6398,44 @@ final class AppModel {
         aiProviders.filter { $0.isEnabled && $0.hasTextCapability }
     }
 
-    /// Model-first: any enabled provider exposing at least one speech/audio model can run TTS.
+    /// Model-first: any enabled provider exposing at least one speech/audio model — PLUS any installed On-Device Local AI TTS packs!
     var ttsCapableAIProviders: [AIProviderInstance] {
-        aiProviders.filter { $0.isEnabled && $0.hasSpeechCapability }
+        var out = aiProviders.filter { $0.isEnabled && $0.hasSpeechCapability }
+        let localMgr = LocalAIModelManager.shared
+        let preferredVoice = localMgr.preferredLocalTTSVoice
+        if localMgr.hasAnyInstalledTTSVNVoice && !out.contains(where: { $0.id == "localai.ttsvn" }) {
+            out.append(
+                AIProviderInstance(
+                    id: "localai.ttsvn",
+                    label: "TTSVN Offline (Trên máy)",
+                    vendor: .localOnDevice,
+                    authMode: .keyless,
+                    isEnabled: true,
+                    baseURL: "localai://ttsvn",
+                    appendV1Suffix: false,
+                    selectedModel: "ttsvn-vits",
+                    selectedSpeechModel: "ttsvn-vits",
+                    ttsVoiceID: preferredVoice
+                )
+            )
+        }
+        if localMgr.installedPackIDs.contains("vieneu-tts-v3-nano") && !out.contains(where: { $0.id == "localai.vieneu" }) {
+            out.append(
+                AIProviderInstance(
+                    id: "localai.vieneu",
+                    label: "VieNeu-TTS v3 Nano (24kHz Offline)",
+                    vendor: .localOnDevice,
+                    authMode: .keyless,
+                    isEnabled: true,
+                    baseURL: "localai://vieneu",
+                    appendV1Suffix: false,
+                    selectedModel: "vieneu-v3-nano",
+                    selectedSpeechModel: "vieneu-v3-nano",
+                    ttsVoiceID: preferredVoice
+                )
+            )
+        }
+        return out
     }
 
     var activeTTSProviderInstance: AIProviderInstance? {
@@ -6079,7 +6450,9 @@ final class AppModel {
         var cfg: AIGatewayConfig
         if let inst = activeTTSProviderInstance {
             cfg = gatewayConfig(for: inst, forSpeech: true)
-            scheduleOAuthRefreshIfExpiring(for: inst)
+            if inst.vendor != .localOnDevice {
+                scheduleOAuthRefreshIfExpiring(for: inst)
+            }
         } else {
             cfg = aiConfig
         }
@@ -6096,6 +6469,9 @@ final class AppModel {
             let explicit = (voiceOverride ?? novelAIVoiceOverride).trimmingCharacters(in: .whitespacesAndNewlines)
             if !explicit.isEmpty { cfg.ttsVoiceID = explicit }
             return cfg
+        }
+        if inst.vendor == .localOnDevice {
+            return activeTTSGatewayConfig(voiceOverride: voiceOverride)
         }
         let targetID = inst.id
         let secret = AIProviderSecretVault.load(instanceID: targetID)
@@ -6699,6 +7075,23 @@ final class AppModel {
             rebuildSourceIndex()
         }
 
+        // Restore slim pinned item snapshots (Continue Watching/Reading, Vault, Playlists) so transient browse cards always open after cold restarts.
+        let pinnedSnapshotsURL = dir.appendingPathComponent("pinned_item_snapshots.json")
+        if let snapData = try? Data(contentsOf: pinnedSnapshotsURL),
+           let decodedSnaps = try? JSONDecoder().decode([String: CatalogItem].self, from: snapData) {
+            pinnedItemSnapshots = decodedSnaps
+        }
+
+        // Re-apply & register any user-customized domain overrides ("Đổi link") into VBook/Vax engines BEFORE initial browse/hydration fires!
+        syncDomainOverrideRegistries()
+
+        // Post-paint background reconciler (after 1.5s) to silently prune dead/removed plugins (e.g. 9y02, 56 -> 45 trang) from already-installed Meine vBook bundles.
+        Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.reconcileInstalledMeineRepoBundles()
+        }
+
         // Wipe any forbidden shared cookies (MangaDex) on startup before API calls fire (Google Drive cookies preserved!)
         WebViewCookieBridge.purgeForbiddenSharedCookies()
 
@@ -7174,6 +7567,7 @@ final class AppModel {
         let passwordsSnapshot: [String: PasswordHash]? = passwordsDirty ? passwords : nil
         let pinSnapshot: PasswordHash? = pinDirty ? privateVaultPINHash : nil
         let bookmarksSnapshot: [LocalFolderBookmark]? = bookmarksDirty ? localBookmarks : nil
+        let pinnedItemsSnapshot: [String: CatalogItem]? = pinnedSnapshotsDirty ? pinnedItemSnapshots : nil
         let removedSnapshot = Array(removedSourceIDs)
 
         translatedChaptersDirty = false
@@ -7181,6 +7575,7 @@ final class AppModel {
         passwordsDirty = false
         pinDirty = false
         bookmarksDirty = false
+        pinnedSnapshotsDirty = false
         dirtySourceIDs.removeAll()
         removedSourceIDs.removeAll()
 
@@ -7193,7 +7588,8 @@ final class AppModel {
             privateCollections: privateSnapshot,
             passwords: passwordsSnapshot,
             pinHash: pinSnapshot,
-            localBookmarks: bookmarksSnapshot
+            localBookmarks: bookmarksSnapshot,
+            pinnedItemSnapshots: pinnedItemsSnapshot
         )
     }
 
@@ -7331,6 +7727,7 @@ final class AppModel {
             activeUpstreamIDsBySource.removeAll()
             hydratedUpstreamKeys.removeAll()
             sources = payload.sources.map { Self.scrubInlineCredentials(from: $0) }
+            syncDomainOverrideRegistries()
             rebuildSourceIndex()
             for src in sources {
                 CloudHTTPAuthRegistry.shared.registerFromManifest(src)
@@ -7391,6 +7788,198 @@ final class AppModel {
         persistSoon(immediate: true)
     }
 
+    /// Silently reconciles already-installed Meine vBook bundles (`vbook.bundle.*` / `vbook.*` pointing to
+    /// `MayMayne/Meine-iOS/.../sources/meine/vbook*.json`) against the live curated repo index so dead plugins
+    /// removed in repo updates (e.g. `9y02`, reducing `56 trang` -> `45 trang` in `IMG_5308.png`) are pruned
+    /// automatically while preserving user cherry-picks and manual `"Đổi link"` (`userOverrideURL`) overrides.
+    func reconcileInstalledMeineRepoBundles() async {
+        let masterRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook.json"
+        let candidateSources = sources.filter { src in
+            let sid = src.id.rawValue
+            guard sid.hasPrefix("vbook.") else { return false }
+            let vbookUps = src.upstreams.filter { $0.kind == .vbookJS }
+            guard !vbookUps.isEmpty else { return false }
+            if vbookUps.contains(where: { up in
+                let repo = (up.config["repoURL"]?.string ?? "").lowercased()
+                return repo.contains("maymayne/meine-ios") && repo.contains("/sources/meine/vbook")
+            }) {
+                return true
+            }
+            return sid.hasPrefix("vbook.bundle.") && vbookUps.count >= 4
+        }
+        guard !candidateSources.isEmpty else { return }
+
+        var neededRepos: Set<String> = [masterRepoURL]
+        for src in candidateSources {
+            for up in src.upstreams where up.kind == .vbookJS {
+                if let r = up.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   r.lowercased().contains("maymayne/meine-ios"),
+                   r.lowercased().contains("/sources/meine/vbook") {
+                    neededRepos.insert(r)
+                }
+            }
+        }
+
+        let fetchedByRepo: [String: [String: VBookRepoEntry]] = await Task.detached(priority: .utility) {
+            var out: [String: [String: VBookRepoEntry]] = [:]
+            for repoURL in neededRepos {
+                guard let idx = try? await VBookRepoParser.fetchRepoIndex(from: repoURL), !idx.entries.isEmpty else {
+                    continue
+                }
+                var byZip: [String: VBookRepoEntry] = Dictionary(minimumCapacity: idx.entries.count)
+                for entry in idx.entries {
+                    let key = VBookRepoParser.normalizeGitHubZipURL(entry.path).lowercased()
+                    if !key.isEmpty {
+                        byZip[key] = entry
+                    }
+                }
+                if !byZip.isEmpty {
+                    out[repoURL] = byZip
+                }
+            }
+            return out
+        }.value
+
+        guard let masterMap = fetchedByRepo[masterRepoURL], !masterMap.isEmpty else { return }
+        let userOverrides = Self.loadPersistedDomainOverrides()
+        var reconciledSourceIDs: [SourceID] = []
+
+        for src in candidateSources {
+            guard let sIdx = sources.firstIndex(where: { $0.id == src.id }) else { continue }
+            var liveSrc = sources[sIdx]
+            let sidRaw = liveSrc.id.rawValue
+            let explicitRepo = liveSrc.upstreams.compactMap { $0.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { $0.lowercased().contains("maymayne/meine-ios") && $0.lowercased().contains("/sources/meine/vbook") }
+            let lookupMap = explicitRepo.flatMap { fetchedByRepo[$0] } ?? masterMap
+
+            let vbookUps = liveSrc.upstreams.filter { $0.kind == .vbookJS }
+            if explicitRepo == nil {
+                // Safeguard for untagged pre-v5.37 `vbook.bundle.*`: only reconcile if >= 50% of its plugins belong to Meine's master vBook index!
+                let matchCount = vbookUps.filter { up in
+                    let zipKey = VBookRepoParser.normalizeGitHubZipURL(up.config["pluginZipURL"]?.string ?? "").lowercased()
+                    return !zipKey.isEmpty && lookupMap[zipKey] != nil
+                }.count
+                guard matchCount * 2 >= vbookUps.count, matchCount >= 3 else { continue }
+            }
+
+            var sourceChanged = false
+            var keptUpstreams: [UpstreamDescriptor] = []
+            var removedUpIDs: Set<String> = []
+            keptUpstreams.reserveCapacity(liveSrc.upstreams.count)
+
+            for var up in liveSrc.upstreams {
+                guard up.kind == .vbookJS else {
+                    keptUpstreams.append(up)
+                    continue
+                }
+                let rawZip = up.config["pluginZipURL"]?.string ?? up.config["zipURL"]?.string ?? up.config["path"]?.string ?? ""
+                let zipKey = VBookRepoParser.normalizeGitHubZipURL(rawZip).lowercased()
+                guard !zipKey.isEmpty else {
+                    keptUpstreams.append(up)
+                    continue
+                }
+                if let liveEntry = lookupMap[zipKey] ?? masterMap[zipKey] {
+                    // Refresh unmodified `sourceURL` & `repoURL` while strictly preserving user "Đổi link" overrides!
+                    let hasUserOverride = !(up.config["userOverrideURL"]?.string ?? "").isEmpty
+                        || userOverrides["\(sidRaw)::\(up.id)"] != nil
+                    if var cfgObj = up.config.object {
+                        var cfgChanged = false
+                        let targetRepo = explicitRepo ?? masterRepoURL
+                        if (cfgObj["repoURL"]?.string ?? "").isEmpty {
+                            cfgObj["repoURL"] = .string(targetRepo)
+                            cfgChanged = true
+                        }
+                        if !hasUserOverride {
+                            let cleanLiveSource = LoadedVBookPackage.sanitizeSourceURL(liveEntry.source)
+                            let curSource = LoadedVBookPackage.sanitizeSourceURL(cfgObj["sourceURL"]?.string)
+                            if !cleanLiveSource.isEmpty && cleanLiveSource.caseInsensitiveCompare(curSource) != .orderedSame {
+                                cfgObj["sourceURL"] = .string(liveEntry.source)
+                                cfgChanged = true
+                            }
+                        }
+                        if cfgChanged {
+                            up.config = .object(cfgObj)
+                            sourceChanged = true
+                        }
+                    }
+                    keptUpstreams.append(up)
+                } else {
+                    // Dead plugin removed from live Meine vBook index (e.g. `9y02`) -> prune!
+                    removedUpIDs.insert(up.id)
+                    sourceChanged = true
+                }
+            }
+
+            // Never empty out a source completely if something unexpected happened.
+            guard sourceChanged, !keptUpstreams.isEmpty else { continue }
+
+            if !removedUpIDs.isEmpty {
+                liveSrc.catalog.removeAll { item in
+                    removedUpIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
+                }
+                for deadID in removedUpIDs {
+                    hydratedUpstreamKeys.remove("\(sidRaw)::\(deadID)")
+                }
+            }
+            liveSrc.upstreams = keptUpstreams
+            let newVBookCount = keptUpstreams.filter { $0.kind == .vbookJS }.count
+            if let rx = try? NSRegularExpression(pattern: #"\(\d+\s*trang\)"#, options: [.caseInsensitive]) {
+                let range = NSRange(liveSrc.name.startIndex..., in: liveSrc.name)
+                let updatedName = rx.stringByReplacingMatches(in: liveSrc.name, options: [], range: range, withTemplate: "(\(newVBookCount) trang)")
+                if updatedName != liveSrc.name {
+                    liveSrc.name = updatedName
+                }
+            }
+            if var design = liveSrc.design, let tagline = design.tagline,
+               let rxTag = try? NSRegularExpression(pattern: #"^\d+\s*tiện ích đã chọn$"#, options: [.caseInsensitive]) {
+                let tRange = NSRange(tagline.startIndex..., in: tagline)
+                let updatedTag = rxTag.stringByReplacingMatches(in: tagline, options: [], range: tRange, withTemplate: "\(newVBookCount) tiện ích đã chọn")
+                if updatedTag != tagline {
+                    design.tagline = updatedTag
+                    liveSrc.design = design
+                }
+            }
+
+            let validBrowsableIDs = Set(liveSrc.browsableUpstreams(includeNSFW: true).map(\.id))
+            var activeSelectionWasPruned = false
+            if var sel = activeUpstreamIDsBySource[sidRaw] {
+                let beforeSel = sel.count
+                sel.removeAll { !validBrowsableIDs.contains($0) }
+                if sel.count != beforeSel {
+                    activeSelectionWasPruned = true
+                }
+                if sel.isEmpty {
+                    activeUpstreamIDsBySource.removeValue(forKey: sidRaw)
+                } else {
+                    activeUpstreamIDsBySource[sidRaw] = sel
+                }
+            }
+
+            sources[sIdx] = liveSrc
+            invalidateSourceCaches(for: liveSrc.id)
+            if !removedUpIDs.isEmpty {
+                clearBrowseStates(for: liveSrc.id)
+            }
+            reconciledSourceIDs.append(liveSrc.id)
+
+            if activeSelectionWasPruned || selectedHomeSource?.id == liveSrc.id, !removedUpIDs.isEmpty {
+                let nextUps = effectiveUpstreamIDs(for: liveSrc)
+                if UpstreamRunner.supportsBrowseTabs(for: liveSrc, includeNSFW: effectiveShowNSFW(for: liveSrc.id), upstreamIDs: nextUps) {
+                    loadBrowseTab(sourceID: liveSrc.id, upstreamIDs: nextUps, reset: true)
+                }
+            }
+        }
+
+        if !reconciledSourceIDs.isEmpty {
+            rebuildSourceIndex()
+            persistSoon()
+            for sid in reconciledSourceIDs {
+                await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
+                await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
+            }
+        }
+    }
+
     private func supportDir() -> URL {
         if let cached = cachedSupportDirURL { return cached }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -7412,6 +8001,7 @@ private struct PersistenceSnapshot: Sendable {
     var passwords: [String: PasswordHash]?
     var pinHash: PasswordHash?
     var localBookmarks: [LocalFolderBookmark]?
+    var pinnedItemSnapshots: [String: CatalogItem]?
 }
 
 private actor PersistenceActor {
@@ -7459,6 +8049,9 @@ private actor PersistenceActor {
         }
         if let bookmarks = snap.localBookmarks, let data = try? encoder.encode(bookmarks) {
             try? data.write(to: snap.dir.appendingPathComponent("local_bookmarks.json"), options: standardProtection)
+        }
+        if let pinned = snap.pinnedItemSnapshots, let data = try? encoder.encode(pinned) {
+            try? data.write(to: snap.dir.appendingPathComponent("pinned_item_snapshots.json"), options: standardProtection)
         }
     }
 }

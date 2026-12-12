@@ -53,8 +53,19 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
     static func buildIframeTag(for urlString: String) -> String {
         var finalURL = urlString
-        if !finalURL.lowercased().contains("autoplay=") {
-            finalURL += finalURL.contains("?") ? "&autoplay=1" : "?autoplay=1"
+        if var comps = URLComponents(string: urlString) {
+            let items = comps.queryItems ?? []
+            let hasAutoplay = items.contains { $0.name.caseInsensitiveCompare("autoplay") == .orderedSame }
+            let signedKeys: Set<String> = ["sig", "signature", "token", "hash", "md5", "expires", "policy", "key", "auth"]
+            let isPreSigned = items.contains { signedKeys.contains($0.name.lowercased()) }
+            if !hasAutoplay && !isPreSigned {
+                var updated = items
+                updated.append(URLQueryItem(name: "autoplay", value: "1"))
+                comps.queryItems = updated
+                if let built = comps.string {
+                    finalURL = built
+                }
+            }
         }
         let escaped = finalURL
             .replacingOccurrences(of: "&", with: "&amp;")

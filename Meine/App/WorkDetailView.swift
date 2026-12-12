@@ -115,22 +115,43 @@ struct WorkDetailView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             } else if detailLoadFailed {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "wifi.exclamationmark")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.orange)
-                                    Text("Không thể tải chi tiết tập/chương từ nguồn.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Spacer(minLength: 4)
-                                    Button("Thử lại") {
-                                        HapticTap.light()
-                                        VaxJSRuntime.shared.clearScriptCache()
-                                        VaxUpstreamEngine.clearDeadHosts()
-                                        Task { await hydrateIfNeeded(force: true) }
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "wifi.exclamationmark")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.orange)
+                                        Text("Không thể tải chi tiết tập/chương từ nguồn.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer(minLength: 4)
                                     }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(sourceAccent)
+                                    HStack(spacing: 10) {
+                                        Button("Thử lại") {
+                                            HapticTap.light()
+                                            VaxJSRuntime.shared.clearScriptCache()
+                                            VaxJSRuntime.shared.evictAllPooledContexts()
+                                            VaxUpstreamEngine.clearDeadHosts()
+                                            VBookJSRuntime.clearFastFetchCache()
+                                            SharedDeadHostCache.shared.clearAll()
+                                            Task {
+                                                await VBookHomeTabCache.shared.clearAll()
+                                                await hydrateIfNeeded(force: true)
+                                            }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(sourceAccent)
+
+                                        if let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
+                                            Text("·").font(.caption).foregroundStyle(.tertiary)
+                                            Button("Mở trang gốc WebView") {
+                                                HapticTap.light()
+                                                webViewTarget = WebSheetTarget(url: webURL, title: work.title)
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
@@ -691,6 +712,45 @@ struct WorkDetailView: View {
                     episodeRow(ep, work: work, showThumbnail: partition.hasDistinctCovers)
                 }
             }
+        } else if !loadingDetail && !detailLoadFailed && (work.episodes.isEmpty || (work.episodes.count == 1 && (work.primaryItem.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) && work.primaryItem.chapters.isEmpty && work.primaryItem.pageURLs.isEmpty && work.detailURL != nil)) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("Nguồn chưa trả về danh sách tập/chương cho tác phẩm này.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 12) {
+                    Button("Tải lại danh sách") {
+                        HapticTap.light()
+                        VaxJSRuntime.shared.clearScriptCache()
+                        VaxJSRuntime.shared.evictAllPooledContexts()
+                        VaxUpstreamEngine.clearDeadHosts()
+                        VBookJSRuntime.clearFastFetchCache()
+                        SharedDeadHostCache.shared.clearAll()
+                        Task {
+                            await VBookHomeTabCache.shared.clearAll()
+                            await hydrateIfNeeded(force: true)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(sourceAccent)
+
+                    if let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
+                        Button("Mở trang gốc WebView") {
+                            HapticTap.light()
+                            webViewTarget = WebSheetTarget(url: webURL, title: work.title)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
         }
     }
 

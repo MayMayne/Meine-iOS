@@ -45,7 +45,8 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
             sanitized.setValue(origRange, forHTTPHeaderField: "Range")
         }
         if sanitized.value(forHTTPHeaderField: "Accept-Encoding") == nil,
-           let origAE = task.originalRequest?.value(forHTTPHeaderField: "Accept-Encoding") {
+           let origAE = task.originalRequest?.value(forHTTPHeaderField: "Accept-Encoding"),
+           origAE.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "identity" {
             sanitized.setValue(origAE, forHTTPHeaderField: "Accept-Encoding")
         }
         if sanitized.value(forHTTPHeaderField: "User-Agent") == nil,
@@ -1425,9 +1426,22 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
     }
 
     var primaryEndpointURL: String? {
-        let keys = ["url", "listURL", "popularURL", "latestURL", "baseURL", "serverURL", "torrServerURL", "sourceURL", "pluginZipURL", "detailURL", "searchURL", "chaptersURL"]
+        let keys = ["sourceURL", "baseURL", "url", "listURL", "popularURL", "latestURL", "endpoint", "siteURL", "apiURL", "serverURL", "torrServerURL", "feedURL", "playlistURL", "detailURL", "searchURL", "chaptersURL"]
         for k in keys {
             if let v = config[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                return v
+            }
+        }
+        if let manifestObj = config["manifest"]?.object {
+            for mk in ["BASEURL", "baseURL", "baseUrl", "source"] {
+                if let v = manifestObj[mk]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                    return v
+                }
+            }
+        }
+        // Fallback for pure artifact descriptors only if no website/API key exists
+        for ak in ["pluginZipURL", "scriptURL"] {
+            if let v = config[ak]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
                 return v
             }
         }
@@ -1435,22 +1449,39 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
     }
 
     /// Swaps the domain or primary endpoint URL cleanly across sibling endpoints sharing the same old host,
-    /// so users can update a broken domain in 1 tap without waiting for the source author.
+    /// without overwriting artifact keys (`pluginZipURL` / `scriptURL`), preserving base paths (`/truyen`, `/nettrom`),
+    /// updating nested `manifest`/`headers`/`mirrors`, so users can update a broken domain in 1 tap.
     func replacingPrimaryURL(_ rawNewURL: String) -> UpstreamDescriptor {
         let trimmed = rawNewURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var dict = config.object else { return self }
 
-        let primaryKeys = ["url", "listURL", "popularURL", "latestURL", "baseURL", "serverURL", "torrServerURL", "sourceURL", "pluginZipURL"]
+        // NEVER include `pluginZipURL` or `scriptURL` in website domain overwrite keys!
+        let primaryKeys = ["sourceURL", "baseURL", "url", "listURL", "popularURL", "latestURL", "endpoint", "siteURL", "apiURL", "serverURL", "torrServerURL", "feedURL", "playlistURL"]
         let allEndpointKeys = primaryKeys + ["searchURL", "detailURL", "chaptersURL", "genreURL", "genresURL", "webURL", "coverBaseURL", "streamBaseURL"]
 
-        let oldPrimaryStr = primaryEndpointURL ?? ""
-        let oldHost = URL(string: oldPrimaryStr.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host?.lowercased()
+        let oldWebPrimaryStr: String = {
+            for k in allEndpointKeys {
+                if let v = dict[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                    return v
+                }
+            }
+            if let m = dict["manifest"]?.object {
+                for mk in ["BASEURL", "baseURL", "baseUrl", "source"] {
+                    if let v = m[mk]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                        return v
+                    }
+                }
+            }
+            return ""
+        }()
+        let oldHost = URL(string: oldWebPrimaryStr.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host?.lowercased()
 
         // Normalize bare domain input (e.g. "newdomain.com" -> "https://newdomain.com")
         let normalizedInput: String = {
-            if trimmed.contains("://") { return trimmed }
-            let oldScheme = URL(string: oldPrimaryStr)?.scheme ?? "https"
-            return "\(oldScheme)://\(trimmed)"
+            let clean = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+            if clean.contains("://") { return clean }
+            let oldScheme = URL(string: oldWebPrimaryStr)?.scheme ?? "https"
+            return "\(oldScheme)://\(clean)"
         }()
 
         let newURL = URL(string: normalizedInput)
@@ -1461,36 +1492,82 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
             return newURL.path.isEmpty || newURL.path == "/"
         }()
 
+        func rewriteEndpointString(_ existing: String, forceReplaceIfDifferentHost: Bool = false) -> String? {
+            let existingCleaned = existing.replacingOccurrences(of: "{", with: "__OPEN__").replacingOccurrences(of: "}", with: "__CLOSE__")
+            guard var comps = URLComponents(string: existingCleaned), let newHost, !newHost.isEmpty else { return nil }
+            let hostMatches = (oldHost != nil && comps.host?.lowercased() == oldHost) || forceReplaceIfDifferentHost
+            guard hostMatches else { return nil }
+            comps.host = newHost
+            if let newScheme, (!isPureOriginOnly || comps.scheme == nil || normalizedInput.contains("://")) {
+                comps.scheme = newScheme
+            }
+            if !isPureOriginOnly, existing == oldWebPrimaryStr {
+                return normalizedInput
+            }
+            return comps.string?.replacingOccurrences(of: "__OPEN__", with: "{").replacingOccurrences(of: "__CLOSE__", with: "}")
+        }
+
         var copy = self
+        if kind == .vbookJS || kind == .vaxJS {
+            // For vBook & Vax JS plugins, explicitly store user override in `sourceURL` & `baseURL` (preserving path prefix if pure origin)
+            let targetSiteURL: String = {
+                if isPureOriginOnly, !oldWebPrimaryStr.isEmpty, let rewritten = rewriteEndpointString(oldWebPrimaryStr, forceReplaceIfDifferentHost: true) {
+                    return rewritten
+                }
+                return normalizedInput
+            }()
+            if !oldWebPrimaryStr.isEmpty, dict["originalBaseURL"] == nil {
+                dict["originalBaseURL"] = .string(oldWebPrimaryStr)
+            }
+            dict["userOverrideURL"] = .string(targetSiteURL)
+            dict["sourceURL"] = .string(targetSiteURL)
+            dict["baseURL"] = .string(targetSiteURL)
+            if var manifestObj = dict["manifest"]?.object {
+                for mk in ["BASEURL", "baseURL", "baseUrl", "source"] where manifestObj[mk] != nil {
+                    manifestObj[mk] = .string(targetSiteURL)
+                }
+                dict["manifest"] = .object(manifestObj)
+            }
+        }
+
         if let newHost, !newHost.isEmpty, let oldHost, !oldHost.isEmpty {
-            // Update every endpoint field whose host matched the old domain!
             for k in allEndpointKeys {
                 guard let existing = dict[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty else { continue }
-                let existingCleaned = existing.replacingOccurrences(of: "{" , with: "__OPEN__").replacingOccurrences(of: "}", with: "__CLOSE__")
-                if var comps = URLComponents(string: existingCleaned), comps.host?.lowercased() == oldHost {
-                    comps.host = newHost
-                    if let newScheme, !isPureOriginOnly || comps.scheme == nil {
-                        comps.scheme = newScheme
-                    } else if let newScheme, normalizedInput.contains("://") {
-                        comps.scheme = newScheme
-                    }
-                    if !isPureOriginOnly, primaryKeys.contains(k), existing == oldPrimaryStr {
-                        dict[k] = .string(normalizedInput)
-                    } else if let rebuilt = comps.string {
-                        dict[k] = .string(rebuilt.replacingOccurrences(of: "__OPEN__", with: "{").replacingOccurrences(of: "__CLOSE__", with: "}"))
-                    }
+                if let updated = rewriteEndpointString(existing) {
+                    dict[k] = .string(updated)
                 }
             }
         } else {
-            for k in primaryKeys {
-                if dict[k] != nil {
-                    dict[k] = .string(normalizedInput)
-                    break
-                }
+            var updatedAny = false
+            for k in primaryKeys where dict[k] != nil {
+                dict[k] = .string(normalizedInput)
+                updatedAny = true
             }
-            if dict.keys.allSatisfy({ !primaryKeys.contains($0) }) {
+            if !updatedAny && kind != .vbookJS && kind != .vaxJS {
                 dict["url"] = .string(normalizedInput)
             }
+        }
+
+        // Update nested `headers` (`Referer`, `Origin`) if present
+        if var hdrObj = dict["headers"]?.object {
+            for hk in ["Referer", "referer", "Origin", "origin"] {
+                if let hv = hdrObj[hk]?.string, let rewritten = rewriteEndpointString(hv, forceReplaceIfDifferentHost: oldHost == nil) {
+                    hdrObj[hk] = .string(hk.lowercased() == "referer" && !rewritten.hasSuffix("/") ? (rewritten + "/") : rewritten)
+                }
+            }
+            dict["headers"] = .object(hdrObj)
+        }
+
+        // Update `mirrors` array (e.g. `.wpManga` / Keiyoushi): promote new URL to front and drop old broken host
+        if let existingMirrors = dict["mirrors"]?.array {
+            var newMirrors: [JSONValue] = [.string(normalizedInput)]
+            for m in existingMirrors {
+                guard let ms = m.string?.trimmingCharacters(in: .whitespacesAndNewlines), !ms.isEmpty else { continue }
+                let mHost = URL(string: ms)?.host?.lowercased()
+                if mHost == oldHost || ms.caseInsensitiveCompare(normalizedInput) == .orderedSame { continue }
+                newMirrors.append(.string(ms))
+            }
+            dict["mirrors"] = .array(newMirrors)
         }
 
         if let nameKey = copy.name, !nameKey.isEmpty { copy.name = nameKey }
@@ -2183,7 +2260,7 @@ enum CatalogWorkGrouper {
         if let containing = grouped.first(where: { $0.episodes.contains(where: { $0.id == workID }) }) {
             return containing
         }
-        if let bySeries = grouped.first(where: { $0.primaryItem.seriesID == workID }) {
+        if let bySeries = grouped.first(where: { $0.primaryItem.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == workID }) {
             return bySeries
         }
         return nil
@@ -2200,9 +2277,10 @@ enum CatalogWorkGrouper {
             return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }
         let first = sorted[0]
-        let isSeries = sorted.count > 1 || (first.seriesID?.isEmpty == false && first.kind != .music && first.kind != .shorts)
+        let trimmedFirstSeries = first.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSeries = sorted.count > 1 || ((trimmedFirstSeries?.isEmpty == false) && first.kind != .music && first.kind != .shorts)
         let workID: String = {
-            if isSeries, let sid = first.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            if isSeries, let sid = trimmedFirstSeries, !sid.isEmpty {
                 return sid
             }
             return first.id
@@ -10745,7 +10823,7 @@ enum UpstreamRunner {
                 let idx = nextIdx
                 let upstream = activeList[idx]
                 nextIdx += 1
-                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : (activeList.count == 1 ? 28.0 : 18.0)
+                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : 12.0
                 group.addTask {
                     let raced = await UpstreamRunner.withHardTimeout(
                         seconds: deadlineSeconds,
@@ -11596,9 +11674,7 @@ enum UpstreamRunner {
                 let multiGenres: [SourceGenre]
             }
 
-            let isSingleSlowPlugin = browseable.count == 1 && uniqueGenres.count <= 1
-                && (browseable.first?.kind == .wpManga || browseable.first?.kind == .vaxJS || browseable.first?.kind == .vbookJS)
-            let perJobDeadline: Double = (browseable.count > 1 || uniqueGenres.count > 1) ? 12.0 : (isSingleSlowPlugin ? 28.0 : 18.0)
+            let perJobDeadline: Double = 12.0
 
             @Sendable
             func runUpstreamWithGenre(
@@ -12409,13 +12485,100 @@ enum UpstreamRunner {
                 let page = String(detail.dropFirst("wpmanga://anime|".count))
                 return URL(string: page)
             }
+            if let unwrapped = unwrapSchemeWebURL(detail, in: source) {
+                return unwrapped
+            }
         }
         if let stream = work.primaryItem.streamURL,
-           (stream.hasPrefix("http://") || stream.hasPrefix("https://")),
-           let u = URL(string: stream) {
-            return u
+           let unwrappedStream = unwrapSchemeWebURL(stream, in: source) {
+            return unwrappedStream
         }
         return source.flatMap { webURL(forSource: $0) }
+    }
+
+    /// Unwraps `vbook://`, `vax://`, `meine://`, `hentaipark://`, `tyt://`, or `http(s)://` strings into a real browser `http(s)://` URL.
+    static func unwrapSchemeWebURL(_ raw: String, in source: SourceManifest? = nil) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            let rw = VaxDomainOverrideRegistry.shared.rewriteURLString(trimmed)
+            return URL(string: rw) ?? MediaLocator.url(for: rw)
+        }
+        if trimmed.hasPrefix("vbook://detail|") || trimmed.hasPrefix("vbook://chap|") {
+            let parts = trimmed.split(separator: "|", maxSplits: 2).map(String.init)
+            if parts.count == 3 {
+                let zipURL = parts[1]
+                let target = parts[2]
+                let matchedUp = source?.upstreams.first { up in
+                    up.kind == .vbookJS && VBookRepoParser.normalizeGitHubZipURL(up.config["pluginZipURL"]?.string ?? "") == VBookRepoParser.normalizeGitHubZipURL(zipURL)
+                }
+                let origHost = LoadedVBookPackage.sanitizeSourceURL(matchedUp?.config["originalBaseURL"]?.string)
+                let effHost = LoadedVBookPackage.sanitizeSourceURL(matchedUp?.primaryEndpointURL)
+                let candidate: String
+                if target.hasPrefix("http://") || target.hasPrefix("https://") {
+                    candidate = (!origHost.isEmpty && !effHost.isEmpty)
+                        ? VBookDomainOverrideRegistry.rewriteString(target, originalBaseHost: origHost, effectiveBaseHost: effHost)
+                        : target
+                } else if !effHost.isEmpty {
+                    let slash = target.hasPrefix("/") ? "" : "/"
+                    candidate = effHost + slash + target
+                } else {
+                    candidate = ""
+                }
+                if let u = MediaLocator.url(for: candidate),
+                   let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https") {
+                    return u
+                }
+            }
+        }
+        if let parsed = VaxUpstreamEngine.parseDetailScheme(trimmed) {
+            let base = VaxDomainOverrideRegistry.shared.overrideURL(key: parsed.key, scriptURL: parsed.scriptURL)
+                ?? source?.upstreams.first(where: { $0.kind == .vaxJS && (($0.config["key"]?.string ?? $0.id).caseInsensitiveCompare(parsed.key) == .orderedSame) })?.primaryEndpointURL
+                ?? ""
+            let target = parsed.itemID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate: String
+            if target.hasPrefix("http://") || target.hasPrefix("https://") {
+                candidate = VaxDomainOverrideRegistry.shared.rewriteURLString(target)
+            } else if !base.isEmpty && !target.isEmpty {
+                let cleanBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+                let slash = target.hasPrefix("/") ? "" : "/"
+                candidate = cleanBase + slash + target
+            } else {
+                candidate = ""
+            }
+            if let u = MediaLocator.url(for: candidate),
+               let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https") {
+                return u
+            }
+        }
+        if let parsed = VaxUpstreamEngine.parseMediaScheme(trimmed) {
+            let base = VaxDomainOverrideRegistry.shared.overrideURL(key: parsed.key, scriptURL: parsed.scriptURL)
+                ?? source?.upstreams.first(where: { $0.kind == .vaxJS && (($0.config["key"]?.string ?? $0.id).caseInsensitiveCompare(parsed.key) == .orderedSame) })?.primaryEndpointURL
+                ?? ""
+            let target = parsed.urlOrID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate: String
+            if target.hasPrefix("http://") || target.hasPrefix("https://") {
+                candidate = VaxDomainOverrideRegistry.shared.rewriteURLString(target)
+            } else if !base.isEmpty && !target.isEmpty {
+                let cleanBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+                let slash = target.hasPrefix("/") ? "" : "/"
+                candidate = cleanBase + slash + target
+            } else {
+                candidate = ""
+            }
+            if let u = MediaLocator.url(for: candidate),
+               let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https") {
+                return u
+            }
+        }
+        if trimmed.hasPrefix("hentaipark://") || trimmed.hasPrefix("tyt://") {
+            let parts = trimmed.split(separator: "|").map(String.init)
+            if let httpPart = parts.reversed().first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }),
+               let u = MediaLocator.url(for: httpPart) {
+                return u
+            }
+        }
+        return nil
     }
 
     /// Resolves a real `https://` web URL for opening a specific chapter/episode in the in-app `WKWebView`.
@@ -12448,11 +12611,13 @@ enum UpstreamRunner {
                     return URL(string: "\(base)/chapters/\(parts[1])")
                 }
             }
+            if let unwrapped = unwrapSchemeWebURL(detail, in: source) {
+                return unwrapped
+            }
         }
         if let stream = item.streamURL,
-           (stream.hasPrefix("http://") || stream.hasPrefix("https://")),
-           let u = URL(string: stream) {
-            return u
+           let unwrappedStream = unwrapSchemeWebURL(stream, in: source) {
+            return unwrappedStream
         }
         return source.flatMap { webURL(forSource: $0) }
     }
@@ -14972,6 +15137,129 @@ actor WPMangaGenreCache {
         }
         let sep = raw.contains("?") ? "&" : "?"
         return URL(string: "\(raw)\(sep)page=\(safePage)")
+    }
+
+    func clearAll() {
+        byHost.removeAll()
+        SourceDiskSnapshotStore.clearNamespace(diskNamespace)
+    }
+}
+
+/// Thread-safe cancellation token bridging Swift structured task cancellation into synchronous JavaScriptCore workers.
+final class JSCancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isCancelled = false
+    private var handlers: [() -> Void] = []
+    let deadline: Date
+
+    init(timeoutSeconds: TimeInterval = 11.5) {
+        self.deadline = Date().addingTimeInterval(timeoutSeconds)
+    }
+
+    var isCancelledOrExpired: Bool {
+        lock.lock()
+        let c = _isCancelled
+        lock.unlock()
+        return c || Date() >= deadline
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !_isCancelled else {
+            lock.unlock()
+            return
+        }
+        _isCancelled = true
+        let toRun = handlers
+        handlers.removeAll()
+        lock.unlock()
+        for fn in toRun { fn() }
+    }
+
+    func onCancel(_ handler: @escaping () -> Void) {
+        lock.lock()
+        if _isCancelled {
+            lock.unlock()
+            handler()
+            return
+        }
+        handlers.append(handler)
+        lock.unlock()
+    }
+}
+
+/// Lock-backed negative cache for transport-dead hosts (DNS NXDOMAIN, TCP reset/refused, TLS fatal, hard connect timeout).
+/// Never poisons on HTTP 403/503 (Cloudflare), 404, 429, or when device is offline.
+final class SharedDeadHostCache: @unchecked Sendable {
+    static let shared = SharedDeadHostCache()
+
+    private let lock = NSLock()
+    private var deadUntilByHost: [String: Date] = [:]
+
+    private static let permanentDeadTransportCodes: Set<Int> = [
+        NSURLErrorCannotFindHost,
+        NSURLErrorDNSLookupFailed,
+        NSURLErrorCannotConnectToHost,
+        NSURLErrorSecureConnectionFailed,
+        NSURLErrorServerCertificateUntrusted,
+        NSURLErrorServerCertificateHasBadDate,
+        NSURLErrorServerCertificateNotYetValid
+    ]
+
+    func isDeadHost(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let until = deadUntilByHost[raw] else { return false }
+        if until > Date() {
+            return true
+        }
+        deadUntilByHost.removeValue(forKey: raw)
+        return false
+    }
+
+    func recordTransportError(_ error: Error, for url: URL?) {
+        guard let host = url?.host?.lowercased(), !host.isEmpty else { return }
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain else { return }
+        // Ignore user/task cancellation or device offline state!
+        if nsErr.code == NSURLErrorCancelled
+            || nsErr.code == NSURLErrorNotConnectedToInternet
+            || nsErr.code == NSURLErrorNetworkConnectionLost
+            || nsErr.code == NSURLErrorDataNotAllowed {
+            return
+        }
+        let ttl: TimeInterval?
+        if Self.permanentDeadTransportCodes.contains(nsErr.code) {
+            ttl = 120
+        } else if nsErr.code == NSURLErrorTimedOut {
+            ttl = 60
+        } else {
+            ttl = nil
+        }
+        guard let ttl else { return }
+        lock.lock()
+        if deadUntilByHost.count > 256 {
+            let now = Date()
+            deadUntilByHost = deadUntilByHost.filter { $0.value > now }
+        }
+        deadUntilByHost[host] = Date().addingTimeInterval(ttl)
+        lock.unlock()
+    }
+
+    func clearHost(_ hostOrURL: String) {
+        let host = URL(string: hostOrURL)?.host?.lowercased() ?? hostOrURL.lowercased()
+        lock.lock()
+        deadUntilByHost.removeValue(forKey: host)
+        lock.unlock()
+    }
+
+    func clearAll() {
+        lock.lock()
+        deadUntilByHost.removeAll()
+        lock.unlock()
     }
 }
 

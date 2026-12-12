@@ -95,6 +95,8 @@ struct NovelReaderView: View {
     @State private var didRestore = false
     @State private var loadingRemoteNovel = false
     @State private var remoteChapterError: String? = nil
+    @State private var lastPluginChapterError: String? = nil
+    @State private var pendingRestoredParagraphIndex: Int? = nil
     @State private var requestedAppendChapterIndices: Set<Int> = []
     @State private var remoteCachedEPUBPath: String?
     @State private var epubEntries: [ZIPEntry]?
@@ -549,34 +551,26 @@ struct NovelReaderView: View {
     }
 
     private var activeWebViewURL: URL? {
-        if chapters.indices.contains(chapterIndex), let ref = chapters[chapterIndex].archiveEntryPath {
-            if ref.hasPrefix("vbook://chap|") {
-                let rest = ref.dropFirst("vbook://chap|".count)
-                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
-                if let urlStr = parts.last, let u = MediaLocator.url(for: urlStr) {
-                    return u
-                }
-            } else if let u = MediaLocator.url(for: ref), !u.isFileURL {
-                return u
-            }
+        let src = app.source(byID: sourceID)
+        if chapters.indices.contains(chapterIndex), let ref = chapters[chapterIndex].archiveEntryPath,
+           let u = UpstreamRunner.unwrapSchemeWebURL(ref, in: src) {
+            return u
         }
-        if let raw = item.streamURL ?? item.detailURL {
-            if raw.hasPrefix("vbook://chap|") {
-                let rest = raw.dropFirst("vbook://chap|".count)
-                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
-                if let urlStr = parts.last, let u = MediaLocator.url(for: urlStr) {
-                    return u
-                }
-            } else if let u = MediaLocator.url(for: raw), !u.isFileURL {
-                return u
-            }
+        if let raw = item.streamURL ?? item.detailURL,
+           let u = UpstreamRunner.unwrapSchemeWebURL(raw, in: src) {
+            return u
         }
-        return app.source(byID: sourceID).flatMap { UpstreamRunner.webURL(forSource: $0) }
+        return src.flatMap { UpstreamRunner.webURL(forSource: $0) }
     }
 
     private func retryRemoteNovelLoad() {
         remoteChapterError = nil
+        lastPluginChapterError = nil
         requestedAppendChapterIndices.removeAll()
+        VBookJSRuntime.clearFastFetchCache()
+        SharedDeadHostCache.shared.clearAll()
+        VaxJSRuntime.shared.evictAllPooledContexts()
+        VaxUpstreamEngine.clearDeadHosts()
         if chapters.isEmpty {
             didRestore = false
             restore()
@@ -1577,10 +1571,11 @@ struct NovelReaderView: View {
                                         systemImage: prov.vendor.symbol,
                                         isSelected: on
                                     ) {
-                                        let validIDs = Set(AIVoicePreset.presets(for: prov.vendor).map { $0.id.lowercased() })
+                                        let validPresets = AIVoicePreset.presets(forInstance: prov)
+                                        let validIDs = Set(validPresets.map { $0.id.lowercased() })
                                         let currentOverride = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
                                         if !currentOverride.isEmpty && !validIDs.contains(currentOverride.lowercased()) {
-                                            app.novelAIVoiceOverride = ""
+                                            app.novelAIVoiceOverride = validPresets.first?.id ?? ""
                                         }
                                         app.selectActiveTTSProvider(prov.id)
                                         if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
@@ -1606,10 +1601,17 @@ struct NovelReaderView: View {
                                 }
                             }
 
-                            let presets = AIVoicePreset.presets(for: activeProv.vendor)
-                            let effectiveVoice = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? activeProv.ttsVoiceID
-                                : app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let presets = AIVoicePreset.presets(forInstance: activeProv)
+                            let effectiveVoice: String = {
+                                let ov = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !ov.isEmpty && presets.contains(where: { $0.id.caseInsensitiveCompare(ov) == .orderedSame }) {
+                                    return ov
+                                }
+                                if presets.contains(where: { $0.id.caseInsensitiveCompare(activeProv.ttsVoiceID) == .orderedSame }) {
+                                    return activeProv.ttsVoiceID
+                                }
+                                return presets.first?.id ?? activeProv.ttsVoiceID
+                            }()
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -1618,6 +1620,9 @@ struct NovelReaderView: View {
                                         Button {
                                             HapticTap.selection()
                                             app.novelAIVoiceOverride = preset.id
+                                            if activeProv.vendor == .localOnDevice {
+                                                LocalAIModelManager.shared.preferredLocalTTSVoice = preset.id
+                                            }
                                             app.persistSoon()
                                             if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
                                         } label: {
@@ -1988,11 +1993,13 @@ struct NovelReaderView: View {
     private func fetchDynamicChapterText(ref: String) async -> String? {
         let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        lastPluginChapterError = nil
         if trimmed.hasPrefix("vbook://chap|") {
-            if let resolved = await VBookUpstreamEngine.resolveNovelChapter(detailSchemeURL: trimmed),
-               !resolved.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return resolved.body
+            let resolved = await VBookUpstreamEngine.resolveNovelChapterDetailed(detailSchemeURL: trimmed)
+            if let body = resolved.body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return body
             }
+            lastPluginChapterError = resolved.error
             return nil
         }
         if trimmed.hasPrefix("hentaipark://novel|") {
@@ -2026,6 +2033,7 @@ struct NovelReaderView: View {
 
     private func restore() {
         remoteChapterError = nil
+        lastPluginChapterError = nil
         requestedAppendChapterIndices.removeAll()
         if cachedSystemVoices.isEmpty {
             cachedSystemVoices = AVSpeechSynthesisVoice.speechVoices().sorted { lhs, rhs in
@@ -2079,23 +2087,37 @@ struct NovelReaderView: View {
             }
             if let detail = item.detailURL, (detail.hasPrefix("vbook://chap|") || detail.hasPrefix("hentaipark://novel|") || VaxUpstreamEngine.isNovelScheme(detail)) {
                 let single = [TextChapter(id: item.id, title: item.title, body: "", archiveEntryPath: detail)]
-                applyRestoredChapters(single, overrideStartChapterIndex: 0)
+                applyRestoredChapters(single, overrideStartChapterIndex: nil)
                 return
             }
-            if let detail = item.detailURL, VaxUpstreamEngine.isDetailScheme(detail), let src = app.source(byID: sourceID) {
+            if let detail = item.detailURL,
+               (VaxUpstreamEngine.isDetailScheme(detail) || detail.hasPrefix("vbook://detail|") || detail.hasPrefix("hentaipark://detail|")),
+               let src = app.source(byID: sourceID) {
                 didRestore = true
                 loadingRemoteNovel = true
                 let tempWork = CatalogWorkGrouper.buildWork(from: [item], sourceID: sourceID)
                 Task {
-                    if let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
-                       !hydrated.episodes.isEmpty {
+                    let hydrated: CatalogWork?
+                    if detail.hasPrefix("vbook://detail|") {
+                        hydrated = await VBookUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
+                    } else if detail.hasPrefix("hentaipark://detail|") {
+                        hydrated = await HentaiParkUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
+                    } else {
+                        hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
+                    }
+                    if let hydrated, !hydrated.episodes.isEmpty {
                         app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                        if hydrated.episodes.count == 1, !hydrated.primaryItem.chapters.isEmpty {
+                            loadingRemoteNovel = false
+                            applyRestoredChapters(hydrated.primaryItem.chapters, overrideStartChapterIndex: nil)
+                            return
+                        }
                         let mapped = hydrated.episodes.map { ep in
                             let ref = (ep.detailURL?.isEmpty == false ? ep.detailURL : nil) ?? ep.streamURL
                             return TextChapter(id: ep.id, title: ep.title, body: "", archiveEntryPath: ref)
                         }
                         loadingRemoteNovel = false
-                        applyRestoredChapters(mapped, overrideStartChapterIndex: 0)
+                        applyRestoredChapters(mapped, overrideStartChapterIndex: nil)
                     } else {
                         loadingRemoteNovel = false
                         remoteChapterError = "Không tải được danh sách chương từ nguồn truyện này."
@@ -2190,14 +2212,35 @@ struct NovelReaderView: View {
         }
 
         let ref = app.mediaRef(sourceID: sourceID, item: item)
+        var savedParagraphToRestore: Int? = nil
         if let requested = (overrideStartChapterIndex ?? initialChapterIndex), loaded.indices.contains(requested) {
             chapterIndex = requested
-            paragraphIndex = 0
+            if let snap = app.progress(for: ref),
+               case .novel(let chapterID, let savedParagraph, _) = snap.payload,
+               loaded[requested].id == chapterID,
+               savedParagraph > 0 {
+                savedParagraphToRestore = savedParagraph
+                paragraphIndex = savedParagraph
+            } else {
+                paragraphIndex = 0
+            }
         } else if let snap = app.progress(for: ref), case .novel(let chapterID, let savedParagraph, _) = snap.payload {
             if let found = loaded.firstIndex(where: { $0.id == chapterID }) {
                 chapterIndex = found
                 paragraphIndex = savedParagraph
+                if savedParagraph > 0 {
+                    savedParagraphToRestore = savedParagraph
+                }
             }
+        }
+
+        let needsAsyncLazyFetch = loaded.indices.contains(chapterIndex)
+            && bodies[chapterIndex].isEmpty
+            && (loaded[chapterIndex].archiveEntryPath?.isEmpty == false)
+        if needsAsyncLazyFetch, let savedP = savedParagraphToRestore, savedP > 0 {
+            pendingRestoredParagraphIndex = savedP
+        } else {
+            pendingRestoredParagraphIndex = nil
         }
 
         inflateLazyChapterIfNeeded(index: chapterIndex)
@@ -2231,7 +2274,15 @@ struct NovelReaderView: View {
                           bodies.indices.contains(index),
                           chapters[index].id == targetChapID else { return }
                     guard let body = fetched, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        remoteChapterError = "Không tải được nội dung \(chapters[index].title)."
+                        let cleanChapTitle = chapters[index].title
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                        if let detailErr = lastPluginChapterError?.trimmingCharacters(in: .whitespacesAndNewlines), !detailErr.isEmpty {
+                            let cleanErr = detailErr.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                            remoteChapterError = "Không tải được nội dung \(cleanChapTitle) (\(cleanErr))."
+                        } else {
+                            remoteChapterError = "Không tải được nội dung \(cleanChapTitle)."
+                        }
                         return
                     }
                     remoteChapterError = nil
@@ -2244,7 +2295,23 @@ struct NovelReaderView: View {
                         bodies[index] = body
                     }
                     updateMemoizedParagraphs(for: index)
-                    if pageMode && index == chapterIndex {
+                    if index == chapterIndex, let restoredP = pendingRestoredParagraphIndex {
+                        pendingRestoredParagraphIndex = nil
+                        let clamped = paragraphs.indices.contains(restoredP)
+                            ? restoredP
+                            : max(0, paragraphs.count - 1)
+                        paragraphIndex = clamped
+                        if pageMode {
+                            rebuildTextKitPages(anchorParagraph: clamped)
+                        } else if clamped > 0 {
+                            suppressTrackingUntil = Date().addingTimeInterval(0.60)
+                            let anchor = NovelParagraphAnchor(chapterIndex: index, paragraphIndex: clamped)
+                            Task {
+                                try? await Task.sleep(nanoseconds: 90_000_000)
+                                pendingScrollAnchor = anchor
+                            }
+                        }
+                    } else if pageMode && index == chapterIndex {
                         rebuildTextKitPages(anchorParagraph: paragraphIndex)
                     }
                 }
@@ -3022,6 +3089,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
+    private var keepAlivePlayer: AVAudioPlayer?
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var lookaheadTasks: [Int: Task<Data, Error>] = [:]
     private var paragraphs: [String] = []
     private var speed: Double = 1.0
     private var pitch: Double = 1.0
@@ -3035,6 +3105,30 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var onError: ((String) -> Void)?
     private var gatewayTask: Task<Void, Never>?
     private var activeSegmentQueue: [TTSSegment] = []
+
+    /// Tiny 0.4s 8kHz 16-bit mono silent PCM WAV used to hold the iOS `.playback` audio session alive across inter-paragraph synthesis gaps.
+    private static let silentKeepAliveWAVData: Data = {
+        let sampleRate: UInt32 = 8000
+        let numSamples: UInt32 = 3200
+        let dataBytes: UInt32 = numSamples * 2
+        let riffChunkSize: UInt32 = 36 + dataBytes
+        var out = Data(capacity: Int(44 + dataBytes))
+        out.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        withUnsafeBytes(of: riffChunkSize.littleEndian) { out.append(contentsOf: $0) }
+        out.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        out.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        withUnsafeBytes(of: UInt32(16).littleEndian) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { out.append(contentsOf: $0) }  // PCM
+        withUnsafeBytes(of: UInt16(1).littleEndian) { out.append(contentsOf: $0) }  // mono
+        withUnsafeBytes(of: sampleRate.littleEndian) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: (sampleRate * 2).littleEndian) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(2).littleEndian) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(16).littleEndian) { out.append(contentsOf: $0) }
+        out.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        withUnsafeBytes(of: dataBytes.littleEndian) { out.append(contentsOf: $0) }
+        out.append(Data(count: Int(dataBytes)))
+        return out
+    }()
 
     override init() {
         super.init()
@@ -3095,11 +3189,91 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     func stop() {
         gatewayTask?.cancel()
         gatewayTask = nil
+        for (_, t) in lookaheadTasks { t.cancel() }
+        lookaheadTasks.removeAll()
         synthesizer.stopSpeaking(at: .immediate)
         audioPlayer?.stop()
         audioPlayer = nil
+        stopKeepAliveAndBackgroundTask()
         activeSegmentQueue.removeAll()
         isSpeaking = false
+    }
+
+    private func startKeepAliveAndBackgroundTask() {
+        if keepAlivePlayer == nil, let kp = try? AVAudioPlayer(data: Self.silentKeepAliveWAVData) {
+            kp.numberOfLoops = -1
+            kp.volume = 0.0001
+            kp.prepareToPlay()
+            kp.play()
+            keepAlivePlayer = kp
+        } else if keepAlivePlayer?.isPlaying == false {
+            keepAlivePlayer?.play()
+        }
+        if bgTaskID == .invalid {
+            bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "meine.novel.tts") { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.endBackgroundTaskOnly()
+                }
+            }
+        }
+    }
+
+    private func endBackgroundTaskOnly() {
+        if bgTaskID != .invalid {
+            let old = bgTaskID
+            bgTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(old)
+        }
+    }
+
+    private func stopKeepAliveAndBackgroundTask() {
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+        endBackgroundTaskOnly()
+    }
+
+    private func synthesisTask(forParagraph index: Int) -> Task<Data, Error>? {
+        guard paragraphs.indices.contains(index) else { return nil }
+        if let existing = lookaheadTasks[index] {
+            return existing
+        }
+        let raw = paragraphs[index]
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
+        let cfg = gatewayConfig
+        let spd = speed
+        let ptc = pitch
+        let task = Task<Data, Error> {
+            try await AIGatewayClient.shared.synthesizeSpeech(text: spoken, speed: spd, pitch: ptc, using: cfg)
+        }
+        lookaheadTasks[index] = task
+        return task
+    }
+
+    private func scheduleLookahead(after currentIdx: Int) {
+        for k in Array(lookaheadTasks.keys) where k < currentIdx {
+            lookaheadTasks.removeValue(forKey: k)?.cancel()
+        }
+        // Pre-synthesize up to 2 paragraphs ahead (1 paragraph ahead on Local AI WASM to conserve RAM & keep serialization snappy)
+        let maxAhead = (gatewayConfig.provider == .localOnDevice) ? 1 : 2
+        for offset in 1...maxAhead {
+            let nextIdx = currentIdx + offset
+            if paragraphs.indices.contains(nextIdx) {
+                _ = synthesisTask(forParagraph: nextIdx)
+            }
+        }
+    }
+
+    private func speakWithSystemSynthesizer(_ raw: String) {
+        stopKeepAliveAndBackgroundTask()
+        if dialogueModulation {
+            activeSegmentQueue = SSMLDialogueParser.parse(raw, phoneticRules: phoneticRules)
+        } else {
+            let rewritten = PhoneticMiddleware.rewrite(raw, customRules: phoneticRules)
+            activeSegmentQueue = [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)]
+        }
+        speakNextSegment()
     }
 
     private func speakCurrentParagraph() {
@@ -3108,38 +3282,82 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             return
         }
         onParagraphChanged?(activeParagraph)
-        let raw = paragraphs[activeParagraph]
+        let currentIdx = activeParagraph
+        let raw = paragraphs[currentIdx]
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            advanceParagraph()
+            return
+        }
 
         if useGateway {
-            let spoken = PhoneticMiddleware.rewrite(raw, customRules: phoneticRules)
             let cfg = gatewayConfig
+            startKeepAliveAndBackgroundTask()
+            guard let synthTask = synthesisTask(forParagraph: currentIdx) else {
+                advanceParagraph()
+                return
+            }
+            scheduleLookahead(after: currentIdx)
+            let isLockedLocalAI = (cfg.provider == .localOnDevice) && (UIApplication.shared.applicationState != .active)
+
             gatewayTask = Task {
                 do {
-                    let data = try await AIGatewayClient.shared.synthesizeSpeech(text: spoken, speed: speed, pitch: pitch, using: cfg)
-                    guard !Task.isCancelled else { return }
+                    let data: Data
+                    if isLockedLocalAI {
+                        // 5s screen-lock watchdog: if iOS suspends WebContent WASM while locked, fail over seamlessly to native vi-VN voice!
+                        data = try await withThrowingTaskGroup(of: Data.self) { group in
+                            group.addTask {
+                                try await synthTask.value
+                            }
+                            group.addTask {
+                                try await Task.sleep(nanoseconds: 5_000_000_000)
+                                throw CancellationError()
+                            }
+                            guard let first = try await group.next() else {
+                                throw CancellationError()
+                            }
+                            group.cancelAll()
+                            return first
+                        }
+                    } else {
+                        data = try await synthTask.value
+                    }
+                    guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                    self.lookaheadTasks.removeValue(forKey: currentIdx)
                     let player = try AVAudioPlayer(data: data)
                     player.delegate = self
                     player.prepareToPlay()
                     self.audioPlayer = player
+                    self.keepAlivePlayer?.pause()
+                    self.endBackgroundTaskOnly()
                     player.play()
+                } catch is CancellationError {
+                    guard self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                    if isLockedLocalAI {
+                        self.lookaheadTasks.removeValue(forKey: currentIdx)?.cancel()
+                        self.speakWithSystemSynthesizer(raw)
+                    }
                 } catch let err as AIGatewayError {
-                    self.onError?(err.hudText)
-                    self.stop()
+                    guard !Task.isCancelled, self.isSpeaking else { return }
+                    if isLockedLocalAI {
+                        self.speakWithSystemSynthesizer(raw)
+                    } else {
+                        self.onError?(err.hudText)
+                        self.stop()
+                    }
                 } catch {
-                    self.onError?("Lỗi phát âm thanh TTS từ máy chủ.")
-                    self.stop()
+                    guard !Task.isCancelled, self.isSpeaking else { return }
+                    if isLockedLocalAI {
+                        self.speakWithSystemSynthesizer(raw)
+                    } else {
+                        self.onError?("Lỗi phát âm thanh TTS.")
+                        self.stop()
+                    }
                 }
             }
             return
         }
 
-        if dialogueModulation {
-            activeSegmentQueue = SSMLDialogueParser.parse(raw, phoneticRules: phoneticRules)
-        } else {
-            let rewritten = PhoneticMiddleware.rewrite(raw, customRules: phoneticRules)
-            activeSegmentQueue = [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)]
-        }
-        speakNextSegment()
+        speakWithSystemSynthesizer(raw)
     }
 
     private func speakNextSegment() {
@@ -3152,10 +3370,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         let utterance = AVSpeechUtterance(string: seg.text)
         if !systemVoiceID.isEmpty, let chosen = AVSpeechSynthesisVoice(identifier: systemVoiceID) {
             utterance.voice = chosen
-        } else if let voice = AVSpeechSynthesisVoice.speechVoices()
-            .filter({ $0.language.hasPrefix("vi") })
-            .sorted(by: { $0.quality.rawValue > $1.quality.rawValue })
-            .first {
+        } else if let voice = AppModel.availableOfflineVoices(preferredLanguagePrefix: "vi").first {
             utterance.voice = voice
         }
         let baseRate = AVSpeechUtteranceDefaultSpeechRate * Float(speed) * seg.rateMultiplier
@@ -3210,7 +3425,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            self?.advanceParagraph()
+            guard let self, self.audioPlayer === player else { return }
+            self.advanceParagraph()
         }
     }
 }
