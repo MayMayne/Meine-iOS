@@ -10269,9 +10269,13 @@ final class MeineLogicTests: XCTestCase {
         defer {
             VaxDomainOverrideRegistry.shared.setOverride(nil, key: "animevietsub", scriptURL: vaxScriptURL)
         }
-        let unwrappedVaxWeb = UpstreamRunner.unwrapSchemeWebURL(
-            "vax://detail?key=animevietsub&script=\(vaxScriptURL)&url=https%3A%2F%2Fanimevietsub.sale%2Fphim%2Fone-piece-a1"
+        let vaxDetailScheme = VaxUpstreamEngine.makeDetailScheme(
+            category: .anime,
+            key: "animevietsub",
+            itemID: "https://animevietsub.sale/phim/one-piece-a1",
+            scriptURL: vaxScriptURL
         )
+        let unwrappedVaxWeb = UpstreamRunner.unwrapSchemeWebURL(vaxDetailScheme)
         XCTAssertEqual(unwrappedVaxWeb?.absoluteString, "https://animevietsub.zone/phim/one-piece-a1")
 
         // 3) [APP] MTC Novel Chapter AES-128-CBC + Unpadded URL-Safe Base64 (len % 4 == 3 / 2) + WordArray slicing
