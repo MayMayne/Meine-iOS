@@ -1,7 +1,7 @@
 {
   "metadata": {
     "author": "Meine · vBook Phim & Anime",
-    "description": "Kho vBook Phim & Anime đã lọc sạch trùng lặp & kiểm thử chạy thật (56 nguồn · 40 tải tức thì)"
+    "description": "Kho vBook Phim & Anime đã lọc sạch trùng lặp & kiểm thử chạy thật (40 nguồn · 40 tải tức thì)"
   },
   "data": [
     {
@@ -335,94 +335,6 @@
       "locale": "zh-CN"
     },
     {
-      "name": "HHTQHAY.VIP",
-      "author": "Will Sun",
-      "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/hhtqhay.vip.zip",
-      "version": 2,
-      "source": "https://hhtqhay.vip",
-      "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/hhtqhay.vip.png",
-      "description": "Xem phim trên hhtqhay.vip",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Motchill",
-      "author": "vBook",
-      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/motchill/plugin.zip",
-      "version": 1,
-      "source": "https://motchille.tv",
-      "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/motchill/icon.png",
-      "description": "Xem phim Vietsub, thuyết minh trên Motchill",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "NguonC (Proxy)",
-      "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/yae-miko-313/ext-vbook@main/extensions/video/nguonc-proxy/plugin.zip",
-      "version": 1,
-      "source": "https://phim.nguonc.com",
-      "icon": "https://cdn.jsdelivr.net/gh/yae-miko-313/ext-vbook@main/extensions/video/nguonc-proxy/icon.png",
-      "description": "Xem phim từ NguonC - dùng proxy",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "MotPhim",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/motphimc.mx_ok/plugin.zip",
-      "version": 2,
-      "source": "https://motphimc.mx",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/motphimc.mx_ok/icon.png",
-      "description": "Plugin xem phim MotPhim (motphimc.mx) - phim bộ/lẻ/hoạt hình Vietsub + Thuyết Minh",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "AnimeVietsub",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/animevietsub.nl_ok/plugin.zip",
-      "version": 3,
-      "source": "https://animevietsub.sale",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/animevietsub.nl_ok/icon.png",
-      "description": "Xem anime Vietsub online trên animevietsub.sale",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Phimmoir",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/phimmoir.app_ok/plugin.zip",
-      "version": 5,
-      "source": "https://phimmoic.ws",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/phimmoir.app_ok/icon.png",
-      "description": "Xem phim online Vietsub, Thuyet minh tren Phimmoir",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "NiaCG Video",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/niacg-video/plugin.zip",
-      "version": 1,
-      "source": "https://www.niacg.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/niacg-video/icon.png",
-      "description": "Xem phim từ niacg.com",
-      "type": "video",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "Douyin",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/douyin/plugin.zip",
-      "version": 9,
-      "source": "https://www.douyin.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/douyin/icon.png",
-      "description": "Xem douyin. Đăng nhập trang nguồn trong trình duyệt vBook để dùng phiên Douyin.",
-      "type": "video",
-      "locale": "zh-CN"
-    },
-    {
       "name": "VLXX",
       "author": "ustaezav",
       "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/vlxx/plugin.zip",
@@ -531,94 +443,6 @@
       "description": "Xem phim JAV online chất lượng cao từ javml.com. Tự đổi fingerprint cookie mỗi lần phát để bỏ qua giới hạn xem thử.",
       "type": "video",
       "locale": "zh_CN"
-    },
-    {
-      "name": "hentaizhot",
-      "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/hentaizhot/plugin.zip",
-      "version": 8,
-      "source": "https://hentaiz.cool",
-      "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/hentaizhot/icon.png",
-      "description": "HentaiZ video extension",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "HentaiVietsub.com",
-      "author": "Will Sun",
-      "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/hentaivietsub.com.zip",
-      "version": 2,
-      "source": "https://hentaivietsub.com",
-      "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/hentaivietsub.com.png",
-      "description": "Xem phim trên hentaivietsub.com",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "HentaiZBot",
-      "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/hentaizbot/plugin.zip",
-      "version": 2,
-      "source": "https://hentaiz.bot",
-      "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/hentaizbot/icon.png",
-      "description": "Xem Hentai Vietsub tại HentaiZ.bot",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Supjav",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/supjav/plugin.zip",
-      "version": 1,
-      "source": "https://supjav.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/supjav/icon.png",
-      "description": "Xem phim Nhật online từ Supjav. Đổi mạng hoặc bật VPN 1.1.1.1 nếu không thể load.",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "javsub",
-      "author": "Alex",
-      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/javsub/plugin.zip",
-      "version": 1,
-      "source": "https://javsub.blog",
-      "icon": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@heads/main/main/extensions/javsub/icon.png",
-      "description": "Phim JAV phụ đề trên javsub.blog",
-      "type": "video",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "XFree",
-      "author": "RyoK",
-      "path": "https://cdn.jsdelivr.net/gh/Khang-ayart/vbook-extensions@main/dist/xfree.zip",
-      "version": 1,
-      "source": "https://www.xfree.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Khang-ayart/vbook-extensions@main/plugins/xfree/icon.png",
-      "description": "xfree.com (18+) - video ngan: thinh hanh, playlist, the, kenh, tim kiem.",
-      "type": "video",
-      "locale": "en_US"
-    },
-    {
-      "name": "PornavHD",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/pornavhd/plugin.zip",
-      "version": 2,
-      "source": "https://pornavhd.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/pornavhd/icon.png",
-      "description": "Xem video nhiều thể loại khác nhau.",
-      "type": "video",
-      "locale": "en_US"
-    },
-    {
-      "name": "JavTrailers Shorts",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/javtrailers-shorts/plugin.zip",
-      "version": 3,
-      "source": "https://javtrailers.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/javtrailers-shorts/icon.png",
-      "description": "Xem video ngắn JAV (shorts) từ JavTrailers.",
-      "type": "video",
-      "locale": "en_US"
     }
   ]
 }

@@ -10143,5 +10143,17 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertTrue(letBaseRes.ok, letBaseRes.error ?? "")
         XCTAssertEqual(letBaseRes.dataJSON.array?.first?["input"]?.string, "https://2048ai.vip")
+
+        // 10) IMG_5287.png regression: comic chap.js space-delimited DRM payloads & `#script=image.js` MUST sanitize to clean HTTP URLs
+        let origin = URL(string: "https://cuutruyen.net")
+        XCTAssertEqual(
+            VBookUpstreamEngine.sanitizeVBookImageURL(#"https://storage-ct.lrclib.net/p1.jpg [{"x":0,"y":0,"w":800,"h":120}]"#, fallbackOrigin: origin),
+            "https://storage-ct.lrclib.net/p1.jpg"
+        )
+        XCTAssertEqual(
+            VBookUpstreamEngine.sanitizeVBookImageURL("https://cdn.example.com/02.webp#script=image.js", fallbackOrigin: origin),
+            "https://cdn.example.com/02.webp"
+        )
+        XCTAssertNil(VBookUpstreamEngine.sanitizeVBookImageURL("data:image/gif;base64,R0lGODlhAQABAAAAACw=", fallbackOrigin: origin))
     }
 }

@@ -2194,27 +2194,102 @@ enum VBookUpstreamEngine {
         return updated
     }
 
+    /// Extracts a clean HTTP(S) image URL from a vBook comic page entry (stripping `#script=...` fragments
+    /// and trailing space-delimited DRM/metadata JSON payloads such as CuuTruyen's `"https://... [{\"x\":0...}]"`).
+    static func sanitizeVBookImageURL(_ raw: String, fallbackOrigin: URL?) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("data:") else { return nil }
+        let noFragment = trimmed.components(separatedBy: "#").first ?? trimmed
+        let cleanToken: String = {
+            if URL(string: noFragment) != nil { return noFragment }
+            if let firstToken = noFragment.components(separatedBy: .whitespacesAndNewlines).first,
+               !firstToken.isEmpty {
+                return firstToken
+            }
+            return noFragment
+        }()
+        return DynamicAPIMapper.resolveAssetURL(cleanToken, baseURL: nil, fallbackOrigin: fallbackOrigin)
+    }
+
     /// Resolves comic page URLs from `vbook://chap|<zipURL>|<chapURL>`
     static func resolveComicPages(detailSchemeURL: String) async -> [String] {
         guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return [] }
+
+        // Native CuuTruyen DRM descrambler fast-path: vBook's CuuTruyen chap.js appends scrambled DRM JSON
+        // for its Android-only `image.js` canvas decoder; delegate directly to Meine's native CuuTruyen engine
+        // so pages load unscrambled at full speed.
+        let lowerChap = chapURL.lowercased()
+        if lowerChap.contains("cuutruyen"),
+           let rx = try? NSRegularExpression(pattern: #"/chapters/(\d+)"#),
+           let m = rx.firstMatch(in: chapURL, range: NSRange(chapURL.startIndex..., in: chapURL)),
+           let idRange = Range(m.range(at: 1), in: chapURL) {
+            let chapID = String(chapURL[idRange])
+            let apiBase = (pkg.baseHost.isEmpty ? "https://cuutruyen.net" : pkg.baseHost).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2"
+            let ctItem = CatalogItem(
+                id: "vbook-ct-\(chapID)",
+                title: "Chapter \(chapID)",
+                subtitle: pkg.manifest.metadata.name,
+                kind: .manga,
+                symbol: MediaKind.manga.symbol,
+                streamURL: nil,
+                coverURL: nil,
+                detailURL: "cuutruyen://chapter|\(apiBase)|\(chapID)"
+            )
+            let nativePages = await MangaChapterPageResolver.resolvePages(for: ctItem)
+            if !nativePages.isEmpty {
+                return nativePages
+            }
+        }
+
         let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
-        guard res.ok else { return [] }
         let origin = URL(string: chapURL).flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: pkg.baseHost)
         var out: [String] = []
-        if let arr = res.dataJSON.array {
-            for entry in arr {
-                let rawLink = entry.string ?? entry["link"]?.string ?? entry["url"]?.string ?? entry["src"]?.string
-                guard let rawLink, !rawLink.isEmpty else { continue }
-                let cleanLink = rawLink.components(separatedBy: "#").first ?? rawLink
-                if let resolved = DynamicAPIMapper.resolveAssetURL(cleanLink, baseURL: nil, fallbackOrigin: origin) {
+        if res.ok {
+            if let arr = res.dataJSON.array {
+                for entry in arr {
+                    let rawLink = entry.string
+                        ?? entry["link"]?.string
+                        ?? entry["url"]?.string
+                        ?? entry["src"]?.string
+                        ?? entry["data"]?.string
+                        ?? entry["image"]?.string
+                    guard let rawLink,
+                          let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: origin) else { continue }
                     out.append(resolved)
+                    if let hdrs = entry["headers"]?.object, !hdrs.isEmpty, let host = URL(string: resolved)?.host {
+                        var hDict: [String: String] = [:]
+                        for (k, v) in hdrs {
+                            if let s = v.stringified, !s.isEmpty { hDict[k] = s }
+                        }
+                        if !hDict.isEmpty {
+                            CloudHTTPAuthRegistry.shared.register(host: host, headers: hDict)
+                        }
+                    }
                 }
+            } else if let htmlOrText = res.dataJSON.string, !htmlOrText.isEmpty, let pageOrigin = origin {
+                let doc = HTMLParser.parse(htmlOrText, baseURL: pageOrigin)
+                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "")
             }
-        } else if let htmlOrText = res.dataJSON.string, !htmlOrText.isEmpty, let pageOrigin = origin {
-            let doc = HTMLParser.parse(htmlOrText, baseURL: pageOrigin)
-            out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "")
         }
+
+        // Fallback: if chap.js failed or returned 0 pages, scrape chapter HTML directly
+        if out.isEmpty, let pageURL = URL(string: chapURL), let pageOrigin = origin {
+            var req = URLRequest(url: pageURL)
+            req.timeoutInterval = 12
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            if !pkg.baseHost.isEmpty {
+                req.setValue(pkg.baseHost.hasSuffix("/") ? pkg.baseHost : (pkg.baseHost + "/"), forHTTPHeaderField: "Referer")
+            }
+            MeineFastCDN.applyFastTransport(to: &req)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let html = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) {
+                let doc = HTMLParser.parse(html, baseURL: pageOrigin)
+                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "")
+            }
+        }
+
         if !out.isEmpty {
             registerImageHostHeaders(out, refererBase: pkg.baseHost)
         }
