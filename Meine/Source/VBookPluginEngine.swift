@@ -2201,9 +2201,12 @@ enum VBookUpstreamEngine {
         guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("data:") else { return nil }
         let noFragment = trimmed.components(separatedBy: "#").first ?? trimmed
         let cleanToken: String = {
-            if URL(string: noFragment) != nil { return noFragment }
-            if let firstToken = noFragment.components(separatedBy: .whitespacesAndNewlines).first,
-               !firstToken.isEmpty {
+            if let spaceJSON = noFragment.range(of: #"\s+[\[\{]"#, options: .regularExpression) {
+                return String(noFragment[..<spaceJSON.lowerBound])
+            }
+            if noFragment.contains(" "),
+               let firstToken = noFragment.components(separatedBy: .whitespacesAndNewlines).first,
+               firstToken.lowercased().hasPrefix("http") {
                 return firstToken
             }
             return noFragment
