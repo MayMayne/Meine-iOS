@@ -408,7 +408,7 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = Meine/Meine.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 538;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -417,7 +417,7 @@ pbx = f"""// !$*UTF8*$!
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.0;
+				MARKETING_VERSION = 5.38;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -441,10 +441,13 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = Meine/Meine.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 538;
+				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
+				ENABLE_TESTABILITY = NO;
+				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Meine/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -452,15 +455,16 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 2.0;
+				MARKETING_VERSION = 5.38;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRIP_INSTALLED_PRODUCT = NO;
 				STRIP_STYLE = "non-global";
-				STRIP_SWIFT_SYMBOLS = NO;
+				STRIP_SWIFT_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_REFLECTION_METADATA_LEVEL = none;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			}};
@@ -475,7 +479,7 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = MeineWidgets/MeineWidgets.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 538;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -486,7 +490,7 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 2.0;
+				MARKETING_VERSION = 5.38;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -507,10 +511,13 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = MeineWidgets/MeineWidgets.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 538;
+				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
+				ENABLE_TESTABILITY = NO;
+				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MeineWidgets/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
@@ -520,16 +527,17 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/../../Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 2.0;
+				MARKETING_VERSION = 5.38;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				STRIP_INSTALLED_PRODUCT = NO;
 				STRIP_STYLE = "non-global";
-				STRIP_SWIFT_SYMBOLS = NO;
+				STRIP_SWIFT_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_REFLECTION_METADATA_LEVEL = none;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			}};

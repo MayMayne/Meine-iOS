@@ -11,6 +11,8 @@ enum SettingsRoute: Hashable {
     case appearance
     case playerReader
     case ai
+    case localAI
+    case security
     case cache
     case backup
     case linkedStorage
@@ -19,6 +21,7 @@ enum SettingsRoute: Hashable {
 struct SettingsRootView: View {
     @Environment(AppModel.self) private var app
     @State private var settingsPath: [SettingsRoute] = []
+    @State private var localAI = LocalAIModelManager.shared
 
     var body: some View {
         NavigationStack(path: $settingsPath) {
@@ -53,6 +56,13 @@ struct SettingsRootView: View {
                     )
 
                     settingsRow(
+                        route: .localAI,
+                        symbol: "cpu.fill",
+                        title: "AI Cục bộ (Offline)",
+                        detail: "\(localAI.installedPackIDs.count)/\(LocalAIModelCatalog.allPacks.count) mô hình"
+                    )
+
+                    settingsRow(
                         route: .cache,
                         symbol: "internaldrive",
                         title: "Bộ nhớ đệm",
@@ -61,11 +71,41 @@ struct SettingsRootView: View {
                     )
 
                     settingsRow(
+                        route: .security,
+                        symbol: "lock.shield.fill",
+                        title: "Bảo mật & Toàn vẹn",
+                        detail: MeineSecurityHardening.runAudit().isClean ? "Đã bảo vệ" : "Cảnh báo"
+                    )
+
+                    settingsRow(
                         route: .backup,
                         symbol: "archivebox",
                         title: "Sao lưu",
                         detail: "Xuất & Khôi phục"
                     )
+                }
+                .meineGlassListRow()
+
+                Section("Thông tin ứng dụng") {
+                    HStack(spacing: 14) {
+                        MeineIconBadge(
+                            systemName: "app.badge.checkmark.fill",
+                            tint: app.theme.accentColor,
+                            size: 32
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Phiên bản hiện tại")
+                                .font(.body.weight(.medium))
+                            Text(MeineAppVersionInfo.runtimeSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(MeineAppVersionInfo.displayString)
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(app.theme.accentColor)
+                    }
+                    .padding(.vertical, 2)
                 }
                 .meineGlassListRow()
             }
@@ -95,6 +135,12 @@ struct SettingsRootView: View {
                     PlayerReaderSettingsView()
                 case .ai:
                     ManageProvidersView()
+                        .hidesMeineTabBar()
+                case .localAI:
+                    LocalAIModelsView()
+                        .hidesMeineTabBar()
+                case .security:
+                    SecurityHardeningSettingsView()
                         .hidesMeineTabBar()
                 case .cache:
                     CacheQuotaView()

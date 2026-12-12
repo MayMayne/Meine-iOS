@@ -2774,11 +2774,15 @@ struct AudioPlayerView: View {
                 activeModal = .audioMode
             }
 
-            AirPlayRoutePickerButton(
-                tintColor: UIColor(stageInk.opacity(0.86)),
-                activeTintColor: UIColor(stageAccent)
-            )
+            ZStack {
+                AirPlayRoutePickerButton(
+                    tintColor: UIColor(stageInk.opacity(0.86)),
+                    activeTintColor: UIColor(stageAccent)
+                )
+                .frame(width: 22, height: 22)
+            }
             .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
             .accessibilityLabel("Chọn thiết bị phát AirPlay")
 
             bottomDockButton(

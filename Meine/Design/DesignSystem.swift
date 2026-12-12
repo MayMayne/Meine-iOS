@@ -1967,47 +1967,70 @@ struct SheetFeedbackBanner: View {
 // MARK: - GPU-Friendly Motion Tokens (Elastic Liquid Springs & Reduced-Motion Safe)
 
 enum MeineMotion {
-    static let revealCurve = Animation.easeOut(duration: 0.20)
-    static let quickState = Animation.easeOut(duration: 0.16)
-    static let drawerSpring = Animation.spring(duration: 0.34, bounce: 0.14)
-    static let pillSpring = Animation.spring(duration: 0.30, bounce: 0.22)
-    static let cardPress = Animation.spring(duration: 0.24, bounce: 0.18)
+    static let revealCurve = Animation.spring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12)
+    static let quickState = Animation.spring(response: 0.28, dampingFraction: 0.82)
+    static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.80, blendDuration: 0.10)
+    static let pillSpring = Animation.spring(response: 0.34, dampingFraction: 0.72, blendDuration: 0.08)
+    static let cardPress = Animation.spring(response: 0.24, dampingFraction: 0.68)
+    static let heroSpring = Animation.spring(response: 0.48, dampingFraction: 0.78, blendDuration: 0.14)
     static let reducedFade = Animation.easeOut(duration: 0.12)
 
     static func staggerDelay(for index: Int) -> Double {
-        0
+        min(Double(max(0, index)) * 0.032, 0.28)
     }
 }
 
-/// Tactile card press style with GPU-friendly scale & opacity feedback.
+/// Tactile card press style with elastic spring compression & micro-specular depth feedback.
 struct TactileCardButtonStyle: ButtonStyle {
-    var pressScale: CGFloat = 0.97
+    var pressScale: CGFloat = 0.955
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let scale: CGFloat = reduceMotion ? 1.0 : (configuration.isPressed ? pressScale : 1.0)
         configuration.label
             .scaleEffect(scale)
-            .opacity(configuration.isPressed ? 0.90 : 1.0)
+            .brightness(configuration.isPressed ? 0.03 : 0.0)
+            .opacity(configuration.isPressed ? 0.94 : 1.0)
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
     }
 }
 
-/// Instant, zero-stutter entrance modifier.
+/// Fluid staggered spring entrance with subtle upward lift & scale settle.
 struct ProgressiveRevealModifier: ViewModifier {
     var index: Int
     var active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
             .opacity(active ? 1 : 0)
+            .scaleEffect(reduceMotion ? 1.0 : (active ? 1.0 : 0.965))
+            .offset(y: reduceMotion ? 0 : (active ? 0 : 12))
+            .animation(
+                reduceMotion
+                    ? MeineMotion.reducedFade
+                    : MeineMotion.revealCurve.delay(MeineMotion.staggerDelay(for: index)),
+                value: active
+            )
     }
 }
 
-/// Zero-overhead passthrough (scrollTransition disabled for maximum 120Hz scroll smoothness).
+/// GPU-composited interactive viewport reveal (`scrollTransition`) delivering crisp depth & scale glides at 120Hz.
 struct ScrollRevealModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func body(content: Content) -> some View {
-        content
+        if reduceMotion {
+            content
+        } else {
+            content
+                .scrollTransition(.interactive.threshold(.visible(0.12))) { view, phase in
+                    view
+                        .opacity(phase.isIdentity ? 1.0 : 0.80)
+                        .scaleEffect(phase.isIdentity ? 1.0 : 0.955)
+                        .offset(y: phase.isIdentity ? 0 : (phase.value > 0 ? 10 : -6))
+                }
+        }
     }
 }
 

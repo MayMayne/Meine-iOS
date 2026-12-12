@@ -503,6 +503,27 @@ struct ActiveKineticLyricRowView: View {
                         )
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                // Rhythmic breathing instrumental interlude dots when > 3.5s musical break follows this line
+                if let nextStart = nextLineTime,
+                   nextStart - endBoundary > 3.5,
+                   now > endBoundary + 0.25,
+                   now < nextStart - 0.25 {
+                    let gapFrac = min(max((now - endBoundary) / max(0.5, nextStart - endBoundary), 0), 1)
+                    HStack(spacing: 8) {
+                        ForEach(0..<3, id: \.self) { dotIdx in
+                            let phase = max(0.0, sin((gapFrac * .pi * 6.0) - Double(dotIdx) * 0.85))
+                            let dotScale: CGFloat = reduceMotion ? 1.0 : CGFloat(0.76 + 0.36 * phase)
+                            Circle()
+                                .fill(accent.opacity(0.35 + 0.65 * phase))
+                                .frame(width: 7, height: 7)
+                                .scaleEffect(dotScale)
+                                .shadow(color: accent.opacity(0.45 * phase), radius: 5)
+                        }
+                    }
+                    .padding(.top, 4)
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
             }
             .multilineTextAlignment(textAlignment)
             .frame(maxWidth: .infinity, alignment: frameAlignment)
@@ -859,59 +880,60 @@ struct ActiveKineticLyricRowView: View {
 
         switch mode {
         case .appleGlowFlow:
-            // Apple Music-caliber smooth left-to-right liquid-light fill + buoyant float + gentle glow bloom
-            let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-2.6 * bell - 0.8 * progress) : (isSung ? -0.8 : 0))
-            let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.036 * bell) : 1.0)
-            let glowAlpha = isActive ? (0.48 * bell) : 0.0
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.32),
-                litLeading: stageInk,
-                litTrailing: stageInk,
-                activeEdgeTint: accent
-            )
-            .scaleEffect(scale)
-            .offset(y: lift)
-            .meineOptionalShadow(color: glowAlpha > 0.04 ? accent.opacity(glowAlpha) : nil, radius: 8, y: 0)
-
-        case .karaokeSweep:
-            // Vivid accent karaoke fill wipe left-to-right with crisp leading highlight & pop
-            let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-2.4 * bell) : 0)
-            let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.055 * bell) : 1.0)
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.28),
-                litLeading: accent,
-                litTrailing: stageInk,
-                activeEdgeTint: .white
-            )
-            .scaleEffect(scale)
-            .offset(y: lift)
-            .meineOptionalShadow(color: isActive ? accent.opacity(0.62 * bell) : nil, radius: 7, y: 0)
-
-        case .waveRipple:
-            // Traveling sinusoidal wave propagating cleanly across adjacent syllables/words
-            let waveDist = abs(activeCursor - (Double(idx) + 0.5))
-            let waveEnvelope = max(0.0, cos(min(waveDist / 2.2, 1.0) * .pi * 0.5))
-            let waveAmp = waveEnvelope * waveEnvelope
-            let lift: CGFloat = reduceMotion ? 0 : CGFloat(-7.5 * waveAmp)
-            let scale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.085 * waveAmp)
+            // Apple Music-caliber smooth left-to-right liquid-light fill + buoyant elastic float + anticipation ripple + dual-layer glow bloom
+            let approachEnv = max(0.0, 1.0 - abs(distFromHead - 0.35) / 1.45)
+            let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-4.2 * bell - 1.1 * progress) : (isSung ? -1.1 : CGFloat(-1.4 * approachEnv * approachEnv)))
+            let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.068 * bell) : CGFloat(1.0 + 0.018 * approachEnv))
+            let glowAlpha = isActive ? (0.68 * bell) : (isSung ? 0.14 : 0.0)
             featheredWordSweep(
                 token: token,
                 font: font,
                 progress: progress,
                 baseColor: stageInk.opacity(0.30),
                 litLeading: stageInk,
+                litTrailing: stageInk,
+                activeEdgeTint: accent
+            )
+            .scaleEffect(scale)
+            .offset(y: lift)
+            .meineOptionalShadow(color: glowAlpha > 0.04 ? accent.opacity(glowAlpha) : nil, radius: isActive ? 13 : 5, y: 0)
+
+        case .karaokeSweep:
+            // Vivid accent karaoke fill wipe left-to-right with crisp leading highlight, spring pop & glowing halo
+            let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-4.0 * bell) : (isSung ? -0.6 : 0))
+            let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.085 * bell) : 1.0)
+            featheredWordSweep(
+                token: token,
+                font: font,
+                progress: progress,
+                baseColor: stageInk.opacity(0.26),
+                litLeading: accent,
+                litTrailing: stageInk,
+                activeEdgeTint: .white
+            )
+            .scaleEffect(scale)
+            .offset(y: lift)
+            .meineOptionalShadow(color: isActive ? accent.opacity(0.78 * bell) : nil, radius: 11, y: 0)
+
+        case .waveRipple:
+            // Traveling sinusoidal wave propagating cleanly across adjacent syllables/words
+            let waveDist = abs(activeCursor - (Double(idx) + 0.5))
+            let waveEnvelope = max(0.0, cos(min(waveDist / 2.4, 1.0) * .pi * 0.5))
+            let waveAmp = waveEnvelope * waveEnvelope
+            let lift: CGFloat = reduceMotion ? 0 : CGFloat(-9.5 * waveAmp)
+            let scale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.11 * waveAmp)
+            featheredWordSweep(
+                token: token,
+                font: font,
+                progress: progress,
+                baseColor: stageInk.opacity(0.28),
+                litLeading: stageInk,
                 litTrailing: accent,
                 activeEdgeTint: accent
             )
             .scaleEffect(scale)
             .offset(y: lift)
-            .meineOptionalShadow(color: waveAmp > 0.25 ? accent.opacity(0.55 * waveAmp) : nil, radius: 8, y: 2)
+            .meineOptionalShadow(color: waveAmp > 0.20 ? accent.opacity(0.68 * waveAmp) : nil, radius: 10, y: 2)
 
         case .typewriterWord:
             // True word-timed character-by-character typewriter synced to exact TTML/KRC/QRC/YRC/ELRC timestamps!

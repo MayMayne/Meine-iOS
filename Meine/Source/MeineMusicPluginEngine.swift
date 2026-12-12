@@ -3383,8 +3383,8 @@ enum MeineNativeMusicEngine {
         comps.queryItems = q
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 7
-        req.setValue("MeineiOS/5.35", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 4.2
+        req.setValue("MeineiOS/5.38", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let root = JSONValue.decodeFast(from: data)?.object else { return nil }
@@ -4251,11 +4251,20 @@ enum MeineMusicUpstreamEngine {
             group.addTask {
                 await MeineNativeMusicEngine.fetchNetEaseYRCWithTranslation(songID: neSongID, title: title, artist: artist, duration: duration)
             }
-            // 1e) LRCLIB synced LRC
+            // 1e) LRCLIB synced LRC (with automatic cleaned-title fallback for Official MV / Remix / feat. suffixes)
             group.addTask {
-                guard let text = await LyricsAPIResolver.fetchFromLRCLIB(title: title, artist: artist, album: album, duration: duration) else {
-                    return nil
+                var fetched = await LyricsAPIResolver.fetchFromLRCLIB(title: title, artist: artist, album: album, duration: duration)
+                if fetched == nil {
+                    let cleanT = MeineNativeMusicEngine.stripTrackNoise(title)
+                    let primaryArtist = artist?
+                        .components(separatedBy: CharacterSet(charactersIn: "&,/×"))
+                        .first?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleanT != title || primaryArtist != artist {
+                        fetched = await LyricsAPIResolver.fetchFromLRCLIB(title: cleanT, artist: primaryArtist, album: nil, duration: duration)
+                    }
                 }
+                guard let text = fetched else { return nil }
                 let parsed = LyricParser.parseWithMode(text)
                 guard LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
                     return nil

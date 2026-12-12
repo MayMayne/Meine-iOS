@@ -10156,4 +10156,34 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertNil(VBookUpstreamEngine.sanitizeVBookImageURL("data:image/gif;base64,R0lGODlhAQABAAAAACw=", fallbackOrigin: origin))
     }
+
+    func testV538LocalAISecurityVersionAndMotion() {
+        // 1) Local AI Model Catalog packs (VieNeu-TTS v3, TTSVN, SenseVoice STT, Silero VAD, Voice Gender, PP-OCRv6, Samples)
+        XCTAssertGreaterThanOrEqual(LocalAIModelCatalog.allPacks.count, 7)
+        for pack in LocalAIModelCatalog.allPacks {
+            XCTAssertFalse(pack.files.isEmpty, "Pack \(pack.id) must declare downloadable model files")
+            for f in pack.files {
+                XCTAssertTrue(f.downloadURL.hasPrefix("https://"), "Model URL must be HTTPS: \(f.downloadURL)")
+            }
+        }
+        XCTAssertEqual(LocalAIModelCatalog.vieNeuNanoVoices.count, 11)
+        XCTAssertEqual(LocalAIModelCatalog.ttsvnVoices.count, 17)
+
+        // 2) Compile-time XOR/rotate obfuscated string vault round-trip
+        let secret = "https://secure.internal.meine/v1/token?k=9981"
+        let encoded = MeineObfuscatedVault.encode(secret)
+        XCTAssertNotEqual(Data(encoded), Data(secret.utf8))
+        XCTAssertEqual(MeineObfuscatedVault.decode(encoded), secret)
+
+        // 3) Security audit & App Version display
+        let audit = MeineSecurityHardening.runAudit()
+        XCTAssertTrue(audit.keychainHardwareBound)
+        XCTAssertFalse(MeineAppVersionInfo.shortVersion.isEmpty)
+        XCTAssertTrue(MeineAppVersionInfo.displayString.contains("v"))
+
+        // 4) MeineMotion staggered choreography
+        XCTAssertEqual(MeineMotion.staggerDelay(for: 0), 0.0, accuracy: 0.0001)
+        XCTAssertGreaterThan(MeineMotion.staggerDelay(for: 4), 0.05)
+        XCTAssertLessThanOrEqual(MeineMotion.staggerDelay(for: 100), 0.30)
+    }
 }

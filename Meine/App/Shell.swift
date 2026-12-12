@@ -28,8 +28,10 @@ private final class BGTaskCompletionOnce: @unchecked Sendable {
 @main
 struct MeineApp: App {
     @State private var app = AppModel()
+    @AppStorage("meine.security.privacyShield") private var privacyShieldEnabled: Bool = true
 
     init() {
+        MeineSecurityHardening.activateReleaseProtections()
         CustomFontManager.registerBundledComicFonts()
         _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
@@ -52,6 +54,7 @@ struct MeineApp: App {
                 .environment(app)
                 .preferredColorScheme(app.effectiveColorScheme)
                 .tint(app.theme.filledAccentColor)
+                .modifier(MeinePrivacyShieldModifier(enabled: privacyShieldEnabled))
                 .onAppear { app.loadPersisted() }
                 .onOpenURL { url in
                     app.handleIncomingExternalURL(url)
@@ -7650,6 +7653,36 @@ private struct SourceSitePickerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Đóng") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if let source = app.source(byID: sourceID) {
+                        let activeUps = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
+                        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let visibleUps: [UpstreamDescriptor] = q.isEmpty
+                            ? activeUps
+                            : activeUps.filter {
+                                $0.displayTitle.lowercased().contains(q)
+                                    || $0.kind.displayName.lowercased().contains(q)
+                                    || ($0.category ?? "").lowercased().contains(q)
+                            }
+                        let visibleIDs = Set(visibleUps.map(\.id))
+                        let allVisibleSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: draftUpstreamIDs)
+                        Button(allVisibleSelected ? "Bỏ chọn" : "Chọn tất cả") {
+                            HapticTap.selection()
+                            if allVisibleSelected {
+                                let remaining = draftUpstreamIDs.subtracting(visibleIDs)
+                                if let first = activeUps.first?.id, remaining.isEmpty {
+                                    draftUpstreamIDs = Set([first])
+                                } else {
+                                    draftUpstreamIDs = remaining
+                                }
+                            } else {
+                                draftUpstreamIDs.formUnion(visibleIDs)
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .disabled(visibleIDs.isEmpty)
+                    }
                 }
             }
         }
