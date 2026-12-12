@@ -1989,7 +1989,7 @@ final class AppModel {
         }
         progressByKey[key] = snapshot
         recentSnapshotsCache = nil
-        if let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID) {
+        if let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue) {
             recordPinnedItemSnapshot(sourceID: snapshot.ref.sourceID, item: resolvedItem)
         }
         persistSoon(immediate: false, debounceMs: 2_000)
@@ -6293,16 +6293,28 @@ final class AppModel {
             return parsed
         }
         switch up.kind {
-        case .mangadex, .cuutruyen, .otruyen, .hentaiPark:
+        case .mangadex, .cuutruyen, .otruyen, .hentaiPark, .suwayomi:
             return .manga
         case .wpManga:
             return (cfg["isAnime"]?.bool == true) ? .cinema : .manga
-        case .kkphim, .ophim, .phimapi, .nguonc, .iptvM3U, .xtreamCodes, .stremio:
+        case .iptvM3U, .xtreamCodes, .stremioAddon, .torrServer:
             return .cinema
-        case .meineMusic:
+        case .meineMusic, .podcastRSS:
             return .music
-        case .tytNovel:
+        case .opds:
             return .novel
+        case .rest, .scraper, .graphql:
+            let endpoint = (up.primaryEndpointURL ?? "").lowercased()
+            if endpoint.contains("phimapi") || endpoint.contains("kkphim") || endpoint.contains("ophim") || endpoint.contains("nguonc") {
+                return .cinema
+            }
+            if endpoint.contains("tytnovel") || endpoint.contains("truyenfull") || endpoint.contains("metruyen") {
+                return .novel
+            }
+            if endpoint.contains("otruyen") || endpoint.contains("mangadex") || endpoint.contains("cuutruyen") {
+                return .manga
+            }
+            return nil
         case .vbookJS:
             if let pt = cfg["pluginType"]?.string?.lowercased() {
                 if pt.contains("comic") || pt.contains("manga") { return .manga }
