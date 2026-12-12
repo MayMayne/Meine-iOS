@@ -2802,7 +2802,7 @@ enum VBookUpstreamEngine {
                 }
                 if let cover = obj["cover"]?.string {
                     let rewrittenCover = VBookDomainOverrideRegistry.rewriteString(cover, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
-                    if let resolved = DynamicAPIMapper.resolveAssetURL(rewrittenCover, baseURL: URL(string: bookURL), fallbackOrigin: origin) {
+                    if let resolved = DynamicAPIMapper.resolveAssetURL(rewrittenCover, baseURL: nil, fallbackOrigin: URL(string: bookURL) ?? origin) {
                         updated.coverURL = resolved
                         registerImageHostHeaders([resolved], refererBase: effectiveHost)
                     }
@@ -2890,7 +2890,7 @@ enum VBookUpstreamEngine {
                            let rel = URL(string: rewrittenRowURL, relativeTo: tocPageURL)?.absoluteURL.absoluteString {
                             return rel
                         }
-                        return DynamicAPIMapper.resolveAssetURL(rewrittenRowURL, baseURL: tocPageURL, fallbackOrigin: rowOrigin) ?? rewrittenRowURL
+                        return DynamicAPIMapper.resolveAssetURL(rewrittenRowURL, baseURL: nil, fallbackOrigin: rowOrigin ?? tocPageURL) ?? rewrittenRowURL
                     }()
                     let hash = String(StableHash.sha256Hex(of: resolvedURL).prefix(10))
                     let chapScheme = "vbook://chap|\(zipURL)|\(resolvedURL)"

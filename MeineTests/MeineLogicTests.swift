@@ -10226,7 +10226,7 @@ final class MeineLogicTests: XCTestCase {
             id: "vb-animevietsub",
             kind: .vbookJS,
             config: .object([
-                "zipURL": .string("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/plugins/animevietsub.zip"),
+                "pluginZipURL": .string("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/plugins/animevietsub.zip"),
                 "sourceURL": .string("https://animevietsub.sale")
             ]),
             name: "AnimeVietsub"
@@ -10234,7 +10234,7 @@ final class MeineLogicTests: XCTestCase {
         let vbSwapped = vbUp.replacingPrimaryURL("https://animevietsub.zone/")
         XCTAssertEqual(vbSwapped.primaryEndpointURL, "https://animevietsub.zone")
         XCTAssertEqual(
-            vbSwapped.config["zipURL"]?.string,
+            vbSwapped.config["pluginZipURL"]?.string,
             "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/plugins/animevietsub.zip"
         )
         XCTAssertEqual(
@@ -10333,7 +10333,7 @@ final class MeineLogicTests: XCTestCase {
         let ep1Sub = CatalogItem(id: "s1-e1-sub", title: "Tập 1", subtitle: "Vietsub", kind: .cinema, symbol: "film", seriesID: "series-1 ", edition: "Server #1 (Vietsub)", episode: 1)
         let ep2Sub = CatalogItem(id: "s1-e2-sub", title: "Tập 2", subtitle: "Vietsub", kind: .cinema, symbol: "film", seriesID: "series-1", edition: "Server #1 (Vietsub)", episode: 2)
         let ep1DubOnly = CatalogItem(id: "s1-e1-dub", title: "Tập 1", subtitle: "Thuyết Minh", kind: .cinema, symbol: "film", seriesID: " series-1", edition: "Server #2 (Thuyết Minh)", episode: 1)
-        let grouped = CatalogWorkGrouper.group(items: [ep1Sub, ep2Sub, ep1DubOnly])
+        let grouped = CatalogWorkGrouper.group(items: [ep1Sub, ep2Sub, ep1DubOnly], sourceID: SourceID(rawValue: "test.v539"))
         XCTAssertEqual(grouped.count, 1)
 
         let strictSiblingsMissingEp2 = AppModel.siblingEditionMatches(
