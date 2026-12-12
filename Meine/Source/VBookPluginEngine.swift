@@ -2330,6 +2330,36 @@ enum VBookUpstreamEngine {
         return HTMLParser.parse(rawHTML).text()
     }
 
+    struct VBookWebPlayerCandidate: Equatable, Hashable, Sendable {
+        let title: String
+        let url: String?
+        let html: String?
+        let baseURL: String?
+        let headers: [String: String]
+        let isExplicitWebView: Bool
+    }
+
+    struct VBookResolvedTrack: Sendable {
+        let streamURL: String?
+        let headers: [String: String]
+        let mirrors: [String]
+        let webCandidates: [VBookWebPlayerCandidate]
+        let prefersWebView: Bool
+    }
+
+    private static func cleanTrackURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("@url:") {
+            s = String(s.dropFirst("@url:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("`") && s.hasSuffix("`") && s.count >= 2 {
+                s = String(s.dropFirst().dropLast())
+            }
+        }
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        if s.hasPrefix("//") { s = "https:" + s }
+        return s
+    }
+
     private static func isDirectPlayableMediaURL(_ raw: String) -> Bool {
         let lower = raw.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
@@ -2342,8 +2372,9 @@ enum VBookUpstreamEngine {
         return false
     }
 
-    /// Resolves playable video/audio stream URL + headers via `chap.js` -> `track.js` -> `VaxWebViewMediaSniffer` embed fallback.
-    static func resolvePlayableTrack(detailSchemeURL: String) async -> (streamURL: String, headers: [String: String], mirrors: [String])? {
+    /// Full vBook video/audio resolver supporting `native` HLS/MP4, `webview`/`iframe` players (RoPhim, HHPanda, Bilibili TV),
+    /// and JSON-wrapped inline HTML embeds (Phim AI Hot), with multi-server selection and clean WebView fallback.
+    static func resolvePlayableTrackDetailed(detailSchemeURL: String) async -> VBookResolvedTrack? {
         guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return nil }
         let chapRes = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
@@ -2358,7 +2389,7 @@ enum VBookUpstreamEngine {
 
         let trackFile = pkg.manifest.script["track"]
         var resolvedURLs: [String] = []
-        var embedCandidates: [(url: String, headers: [String: String])] = []
+        var webCandidates: [VBookWebPlayerCandidate] = []
         var firstHeaders: [String: String] = [:]
 
         func extractHeaders(from obj: [String: JSONValue]) -> [String: String] {
@@ -2368,18 +2399,69 @@ enum VBookUpstreamEngine {
                     if let s = v.stringified, !s.isEmpty { out[k] = s }
                 }
             }
-            if out["Referer"] == nil, !pkg.baseHost.isEmpty {
+            if out["Referer"] == nil, let host = obj["host"]?.string, host.hasPrefix("http") {
+                out["Referer"] = host.hasSuffix("/") ? host : (host + "/")
+            } else if out["Referer"] == nil, !pkg.baseHost.isEmpty {
                 out["Referer"] = pkg.baseHost.hasSuffix("/") ? pkg.baseHost : (pkg.baseHost + "/")
             }
             return out
         }
 
-        func recordResolved(url: String, headers: [String: String], declaredType: String?) {
-            let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else { return }
+        func appendWebCandidate(_ cand: VBookWebPlayerCandidate) {
+            if !webCandidates.contains(where: { $0.url == cand.url && $0.html == cand.html }) {
+                webCandidates.append(cand)
+            }
+        }
+
+        func recordResolved(rawData: String, headers: [String: String], declaredType: String?, hostHint: String?, title: String) {
+            let trimmed = cleanTrackURL(rawData)
+            guard !trimmed.isEmpty else { return }
             let lowerType = (declaredType ?? "").lowercased()
-            if lowerType == "web" || lowerType == "iframe" || (!isDirectPlayableMediaURL(trimmed) && lowerType != "native") {
-                embedCandidates.append((trimmed, headers))
+            let isExplicitWV = (lowerType == "webview" || lowerType == "web" || lowerType == "iframe")
+            let base = hostHint ?? headers["Referer"] ?? (pkg.baseHost.isEmpty ? nil : (pkg.baseHost + "/"))
+
+            // Handle JSON-wrapped inline HTML/embed payload (e.g. Phim AI Hot: JSON.stringify({ data: "<iframe...>", host, embed }))
+            if trimmed.hasPrefix("{"), let parsed = JSONValue.decodeFast(from: Data(trimmed.utf8))?.object {
+                let html = parsed["data"]?.string
+                let embed = parsed["embed"]?.string.map(cleanTrackURL) ?? parsed["url"]?.string.map(cleanTrackURL)
+                let jsonHost = parsed["host"]?.string ?? base
+                if (html != nil && !html!.isEmpty) || (embed != nil && embed!.hasPrefix("http")) {
+                    appendWebCandidate(VBookWebPlayerCandidate(
+                        title: title,
+                        url: embed,
+                        html: html,
+                        baseURL: jsonHost,
+                        headers: headers,
+                        isExplicitWebView: true
+                    ))
+                    return
+                }
+            }
+
+            // Handle raw inline HTML (<iframe ...> or <video ...>)
+            if trimmed.hasPrefix("<") && (trimmed.lowercased().contains("<iframe") || trimmed.lowercased().contains("<video")) {
+                appendWebCandidate(VBookWebPlayerCandidate(
+                    title: title,
+                    url: nil,
+                    html: trimmed,
+                    baseURL: base,
+                    headers: headers,
+                    isExplicitWebView: true
+                ))
+                return
+            }
+
+            guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else { return }
+
+            if isExplicitWV || (!isDirectPlayableMediaURL(trimmed) && lowerType != "native") {
+                appendWebCandidate(VBookWebPlayerCandidate(
+                    title: title,
+                    url: trimmed,
+                    html: nil,
+                    baseURL: base,
+                    headers: headers,
+                    isExplicitWebView: isExplicitWV
+                ))
                 return
             }
             if resolvedURLs.isEmpty && !headers.isEmpty {
@@ -2390,69 +2472,129 @@ enum VBookUpstreamEngine {
             }
         }
 
-        for tr in tracks.prefix(4) {
+        for (idx, tr) in tracks.prefix(6).enumerated() {
+            let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
             let directTrackURL = tr["url"]?.string ?? tr["file"]?.string ?? tr["src"]?.string ?? tr["data"]?.string ?? tr.string ?? ""
             let trackData = tr["data"]?.string ?? tr.string ?? directTrackURL
             let trType = tr["type"]?.string
             guard !trackData.isEmpty else { continue }
 
-            if let trackFile, !isDirectPlayableMediaURL(trackData) {
+            var handledByTrackScript = false
+            if let trackFile {
                 let trRes = await VBookJSRuntime.executeScript(named: trackFile, in: pkg, arguments: [trackData])
                 if trRes.ok {
                     if case .object(let obj) = trRes.dataJSON {
                         let hdrs = extractHeaders(from: obj)
+                        let hostHint = obj["host"]?.string
                         if let stream = obj["data"]?.string ?? obj["url"]?.string ?? obj["file"]?.string ?? obj["src"]?.string {
-                            recordResolved(url: stream, headers: hdrs, declaredType: obj["type"]?.string ?? trType)
+                            recordResolved(rawData: stream, headers: hdrs, declaredType: obj["type"]?.string ?? trType, hostHint: hostHint, title: serverLabel)
+                            handledByTrackScript = true
                         } else if let nestedArr = obj["data"]?.array ?? obj["tracks"]?.array ?? obj["sources"]?.array {
-                            for item in nestedArr {
+                            for (nIdx, item) in nestedArr.enumerated() {
+                                let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
                                 if let s = item.string ?? item["data"]?.string ?? item["url"]?.string ?? item["file"]?.string {
-                                    recordResolved(url: s, headers: hdrs, declaredType: item["type"]?.string ?? obj["type"]?.string)
+                                    recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? obj["type"]?.string, hostHint: hostHint, title: nTitle)
+                                    handledByTrackScript = true
                                 }
                             }
                         }
                     } else if let arr = trRes.dataJSON.array {
-                        for item in arr {
+                        for (nIdx, item) in arr.enumerated() {
                             let hdrs = item.object.map(extractHeaders) ?? [:]
+                            let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
                             if let s = item.string ?? item["data"]?.string ?? item["url"]?.string ?? item["file"]?.string {
-                                recordResolved(url: s, headers: hdrs, declaredType: item["type"]?.string ?? trType)
+                                recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? trType, hostHint: item["host"]?.string, title: nTitle)
+                                handledByTrackScript = true
                             }
                         }
                     } else if let stream = trRes.dataJSON.string {
                         let fallbackHdr = pkg.baseHost.isEmpty ? [:] : ["Referer": pkg.baseHost + "/"]
-                        recordResolved(url: stream, headers: fallbackHdr, declaredType: trType)
+                        recordResolved(rawData: stream, headers: fallbackHdr, declaredType: trType, hostHint: nil, title: serverLabel)
+                        handledByTrackScript = true
                     }
                 }
-            } else if directTrackURL.hasPrefix("http") {
+            }
+
+            if !handledByTrackScript && directTrackURL.hasPrefix("http") {
                 let hdrs = tr.object.map(extractHeaders) ?? (pkg.baseHost.isEmpty ? [:] : ["Referer": pkg.baseHost + "/"])
-                recordResolved(url: directTrackURL, headers: hdrs, declaredType: trType)
+                recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
             }
         }
 
-        // If `chap.js`/`track.js` returned embed/iframe/web player URLs instead of raw `.m3u8`/`.mp4`, sniff via WKWebView!
-        if resolvedURLs.isEmpty, let firstEmbed = embedCandidates.first, let embedURL = URL(string: firstEmbed.url) {
+        // If native streams exist, register auth headers and return immediately (with webCandidates kept as fallback).
+        if let first = resolvedURLs.first {
+            if !firstHeaders.isEmpty {
+                let prefix = originPrefix(for: first) ?? first
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: firstHeaders)
+                if prefix != first {
+                    CloudHTTPAuthRegistry.shared.register(urlPrefix: first, headers: firstHeaders)
+                }
+            }
+            return VBookResolvedTrack(
+                streamURL: first,
+                headers: firstHeaders,
+                mirrors: Array(resolvedURLs.dropFirst()),
+                webCandidates: webCandidates,
+                prefersWebView: false
+            )
+        }
+
+        // No native stream yet — check webCandidates.
+        guard !webCandidates.isEmpty else { return nil }
+
+        // If the plugin explicitly requested `type: "webview"` (e.g. RoPhim AES-GCM/fake-PNG HLS, HHPanda streamfree iframe, Phim AI Hot YouTube),
+        // route directly to Meine's inline WebView Video Player — NEVER pass an HTML watch/embed page to AVPlayer or VLC!
+        if webCandidates.contains(where: \.isExplicitWebView) {
+            return VBookResolvedTrack(
+                streamURL: nil,
+                headers: webCandidates.first?.headers ?? [:],
+                mirrors: [],
+                webCandidates: webCandidates,
+                prefersWebView: true
+            )
+        }
+
+        // Untyped embed URLs: try sniffing a clean `.m3u8`/`.mp4` on up to 2 candidates; if none sniff, fall back cleanly to inline WebView Player.
+        for cand in webCandidates.prefix(2) {
+            guard let urlStr = cand.url, let embedURL = URL(string: urlStr) else { continue }
             if let sniffed = await VaxUpstreamEngine.sniffPlayableMedia(
                 embedURL: embedURL,
-                headers: firstEmbed.headers,
-                timeoutSeconds: 8.5
+                headers: cand.headers,
+                timeoutSeconds: 5.5
             ) {
-                resolvedURLs.append(sniffed.streamURL)
-                firstHeaders = sniffed.headers.isEmpty ? firstEmbed.headers : sniffed.headers
-            } else {
-                // Fall back to the raw URL in case AVPlayer/VLC can follow its redirect directly
-                resolvedURLs.append(firstEmbed.url)
-                firstHeaders = firstEmbed.headers
+                let hdrs = sniffed.headers.isEmpty ? cand.headers : sniffed.headers
+                if !hdrs.isEmpty {
+                    let prefix = originPrefix(for: sniffed.streamURL) ?? sniffed.streamURL
+                    CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: hdrs)
+                    if prefix != sniffed.streamURL {
+                        CloudHTTPAuthRegistry.shared.register(urlPrefix: sniffed.streamURL, headers: hdrs)
+                    }
+                }
+                return VBookResolvedTrack(
+                    streamURL: sniffed.streamURL,
+                    headers: hdrs,
+                    mirrors: [],
+                    webCandidates: webCandidates,
+                    prefersWebView: false
+                )
             }
         }
 
-        guard let first = resolvedURLs.first else { return nil }
-        if !firstHeaders.isEmpty {
-            let prefix = originPrefix(for: first) ?? first
-            CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: firstHeaders)
-            if prefix != first {
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: first, headers: firstHeaders)
-            }
-        }
-        return (first, firstHeaders, Array(resolvedURLs.dropFirst()))
+        return VBookResolvedTrack(
+            streamURL: nil,
+            headers: webCandidates.first?.headers ?? [:],
+            mirrors: [],
+            webCandidates: webCandidates,
+            prefersWebView: true
+        )
+    }
+
+    /// Legacy tuple adapter (used by AudioPlayerView) returning a native playable URL when available.
+    static func resolvePlayableTrack(detailSchemeURL: String) async -> (streamURL: String, headers: [String: String], mirrors: [String])? {
+        guard let detailed = await resolvePlayableTrackDetailed(detailSchemeURL: detailSchemeURL),
+              let first = detailed.streamURL else { return nil }
+        return (first, detailed.headers, detailed.mirrors)
     }
 
     private static func unpackChapScheme(_ schemeURL: String) async -> (LoadedVBookPackage, String)? {

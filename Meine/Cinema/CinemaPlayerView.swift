@@ -28,6 +28,11 @@ struct CinemaPlayerView: View {
     @State private var playbackErrorMessage: String? = nil
     @State private var activeMirrorIndex: Int = 0
     @State private var chrome = true
+    @State private var webPlayerCandidates: [VBookUpstreamEngine.VBookWebPlayerCandidate] = []
+    @State private var activeWebCandidateIndex: Int = 0
+    @State private var usingWebPlayer: Bool = false
+    @State private var webPlayerLoading: Bool = false
+    @State private var webPlayerReloadToken: Int = 0
 
     private var effectiveEngineMode: CinemaEngineMode {
         sessionEngineOverride ?? engineMode
@@ -262,37 +267,65 @@ struct CinemaPlayerView: View {
                     .opacity(0.001)
                     .allowsHitTesting(false)
 
-                videoStage(in: fullSize)
+                if usingWebPlayer, !webPlayerCandidates.isEmpty {
+                    let safeIdx = min(max(activeWebCandidateIndex, 0), webPlayerCandidates.count - 1)
+                    ZStack {
+                        CinemaWebPlayerView(
+                            candidate: webPlayerCandidates[safeIdx],
+                            reloadToken: webPlayerReloadToken,
+                            isLoading: $webPlayerLoading
+                        )
+                        .frame(width: fullSize.width, height: fullSize.height)
+
+                        if webPlayerLoading {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.15)
+                                .padding(14)
+                                .background(Color.black.opacity(0.62), in: Circle())
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .frame(width: fullSize.width, height: fullSize.height)
 
-                if app.cinemaBannerMaskFraction > 0.005 {
-                    bannerMaskOverlay(in: fullSize)
-                }
+                    VStack {
+                        webPlayerTopBar(insets: insets)
+                        Spacer()
+                    }
+                    .frame(width: fullSize.width, height: fullSize.height)
+                } else {
+                    videoStage(in: fullSize)
+                        .frame(width: fullSize.width, height: fullSize.height)
 
-                if danmakuOn {
-                    CinemaDanmakuLayer(
-                        lines: danmakuLines,
-                        speed: danmakuSpeed,
-                        opacity: danmakuOpacity,
-                        isPlaying: host.isPlaying,
-                        reduceMotion: reduceMotion,
-                        topInset: insets.top,
-                        trailingInset: insets.trailing
-                    )
-                }
+                    if app.cinemaBannerMaskFraction > 0.005 {
+                        bannerMaskOverlay(in: fullSize)
+                    }
 
-                captionOverlay(insets: insets)
+                    if danmakuOn {
+                        CinemaDanmakuLayer(
+                            lines: danmakuLines,
+                            speed: danmakuSpeed,
+                            opacity: danmakuOpacity,
+                            isPlaying: host.isPlaying,
+                            reduceMotion: reduceMotion,
+                            topInset: insets.top,
+                            trailingInset: insets.trailing
+                        )
+                    }
 
-                gestureCatcher(in: fullSize)
+                    captionOverlay(insets: insets)
 
-                CinemaScrubPreviewLeaf(state: scrubOverlay)
-                if let gestureMeter {
-                    meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
-                }
+                    gestureCatcher(in: fullSize)
 
-                if chrome {
-                    controlsOverlay(in: fullSize, insets: insets)
-                        .transition(.opacity)
+                    CinemaScrubPreviewLeaf(state: scrubOverlay)
+                    if let gestureMeter {
+                        meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
+                    }
+
+                    if chrome {
+                        controlsOverlay(in: fullSize, insets: insets)
+                            .transition(.opacity)
+                    }
                 }
 
                 if let errMsg = playbackErrorMessage {
@@ -661,6 +694,24 @@ struct CinemaPlayerView: View {
                 }
             }
 
+            if !webPlayerCandidates.isEmpty {
+                Button {
+                    HapticTap.selection()
+                    host.stopAll()
+                    playbackErrorMessage = nil
+                    usingWebPlayer = true
+                } label: {
+                    Label("Mở trình phát Web", systemImage: "safari.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(hudCyan.opacity(0.90), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
             if hasDriveID {
                 HStack(spacing: 10) {
                     Button {
@@ -700,6 +751,94 @@ struct CinemaPlayerView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func webPlayerTopBar(insets: EdgeInsets) -> some View {
+        let safeIdx = min(max(activeWebCandidateIndex, 0), max(0, webPlayerCandidates.count - 1))
+        HStack(spacing: 10) {
+            Button {
+                HapticTap.light()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+
+            Text(activeItem.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if webPlayerCandidates.count > 1 {
+                Menu {
+                    ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
+                        Button {
+                            HapticTap.selection()
+                            activeWebCandidateIndex = idx
+                        } label: {
+                            if idx == safeIdx {
+                                Label(cand.title, systemImage: "checkmark")
+                            } else {
+                                Text(cand.title)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "server.rack")
+                            .font(.caption.weight(.semibold))
+                        Text(webPlayerCandidates[safeIdx].title)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.18), in: Capsule())
+                }
+            }
+
+            Button {
+                HapticTap.light()
+                webPlayerReloadToken += 1
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tải lại trình phát Web")
+
+            if !cachedLiveChannelPool.isEmpty || cachedNextEpisode != nil {
+                Button {
+                    HapticTap.light()
+                    presentModal(.channels)
+                } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Danh sách tập")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+        .padding(.top, max(insets.top + 6, 12))
+        .padding(.horizontal, 14)
     }
 
     @ViewBuilder
@@ -4462,6 +4601,10 @@ struct CinemaPlayerView: View {
         let wasRecoveringFromError = playbackErrorMessage != nil
         playbackErrorMessage = nil
         activeMirrorIndex = 0
+        usingWebPlayer = false
+        webPlayerCandidates = []
+        activeWebCandidateIndex = 0
+        webPlayerLoading = false
         if sourceRefreshAttemptedItemID != target.id {
             sourceRefreshAttemptedItemID = nil
         }
@@ -4812,26 +4955,37 @@ struct CinemaPlayerView: View {
                 cachedResolvedPlayURLItemID = target.id
                 cachedResolvedPlayURL = url
             } else if let detail = target.detailURL, detail.hasPrefix("vbook://chap|"),
-                      let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail),
-                      let url = MediaLocator.url(for: resolvedVBook.streamURL) {
-                if !resolvedVBook.headers.isEmpty {
-                    if let hostName = url.host {
+                      let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail) {
+                webPlayerCandidates = resolvedVBook.webCandidates
+                activeWebCandidateIndex = 0
+                if (resolvedVBook.prefersWebView || resolvedVBook.streamURL == nil), !resolvedVBook.webCandidates.isEmpty {
+                    AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
+                    host.stopAll()
+                    isResolvingStream = false
+                    playbackErrorMessage = nil
+                    usingWebPlayer = true
+                    return
+                }
+                if let rawStream = resolvedVBook.streamURL, let url = MediaLocator.url(for: rawStream) {
+                    if !resolvedVBook.headers.isEmpty {
+                        if let hostName = url.host {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: hostName,
+                                headers: resolvedVBook.headers,
+                                allowHTTP: url.scheme?.lowercased() == "http",
+                                sourceID: sourceID.rawValue
+                            )
+                        }
                         CloudHTTPAuthRegistry.shared.register(
-                            host: hostName,
+                            urlPrefix: rawStream,
                             headers: resolvedVBook.headers,
-                            allowHTTP: url.scheme?.lowercased() == "http",
                             sourceID: sourceID.rawValue
                         )
                     }
-                    CloudHTTPAuthRegistry.shared.register(
-                        urlPrefix: resolvedVBook.streamURL,
-                        headers: resolvedVBook.headers,
-                        sourceID: sourceID.rawValue
-                    )
+                    playable = url
+                    cachedResolvedPlayURLItemID = target.id
+                    cachedResolvedPlayURL = url
                 }
-                playable = url
-                cachedResolvedPlayURLItemID = target.id
-                cachedResolvedPlayURL = url
             } else if let detail = target.detailURL, detail.hasPrefix("hentaipark://video|"),
                       let resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
                       let url = MediaLocator.url(for: resolvedHP.streamURL) {

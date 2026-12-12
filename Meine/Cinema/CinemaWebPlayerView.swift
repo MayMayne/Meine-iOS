@@ -1,0 +1,180 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+/// Full-bleed inline WKWebView video player matching vBook Android's `type: "webview"` playback spec.
+/// Supports:
+/// 1) Inline HTML `<iframe>`/`<video>` payloads (e.g. Phim AI Hot YouTube embeds)
+/// 2) Cross-origin iframe embeds requiring `Referer` via `loadHTMLString(wrapper, baseURL: referer)` (e.g. HHPanda `streamfree.vip`)
+/// 3) Same-origin full watch pages with AES-GCM/MSE JS players loaded via `URLRequest` (e.g. RoPhim)
+struct CinemaWebPlayerView: UIViewRepresentable {
+    let candidate: VBookUpstreamEngine.VBookWebPlayerCandidate
+    let reloadToken: Int
+    @Binding var isLoading: Bool
+
+    static func shouldWrapInIframe(embedURL: URL, baseURL: URL?) -> Bool {
+        guard let embedHost = embedURL.host?.lowercased() else { return false }
+        if let baseHost = baseURL?.host?.lowercased(), !baseHost.isEmpty {
+            let normEmbed = embedHost.hasPrefix("www.") ? String(embedHost.dropFirst(4)) : embedHost
+            let normBase = baseHost.hasPrefix("www.") ? String(baseHost.dropFirst(4)) : baseHost
+            // Cross-origin embed (e.g. streamfree.vip from hhpanda.st) MUST be wrapped in iframe with loadHTMLString(baseURL: referer)
+            // so WKWebView sends the exact Referer header without CORS/403 issues.
+            if normEmbed != normBase {
+                return true
+            }
+        }
+        let path = embedURL.path.lowercased()
+        return path.contains("/embed") || path.contains("/player") || path.contains("iframe")
+    }
+
+    static func buildWrapperHTML(innerHTML: String) -> String {
+        """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+        <meta name="referrer" content="unsafe-url">
+        <style>
+        html, body {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            background: #000; overflow: hidden;
+            display: flex; align-items: center; justify-content: center;
+        }
+        iframe, video {
+            width: 100vw; height: 100vh; border: 0; background: #000;
+        }
+        </style>
+        </head>
+        <body>\(innerHTML)</body>
+        </html>
+        """
+    }
+
+    static func buildIframeTag(for urlString: String) -> String {
+        var finalURL = urlString
+        if !finalURL.lowercased().contains("autoplay=") {
+            finalURL += finalURL.contains("?") ? "&autoplay=1" : "?autoplay=1"
+        }
+        let escaped = finalURL
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+        return #"<iframe src="\#(escaped)" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="unsafe-url"></iframe>"#
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isLoading: $isLoading)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsPictureInPictureMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .black
+        webView.scrollView.backgroundColor = .black
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+
+        let ua = candidate.headers["User-Agent"]
+            ?? candidate.headers["user-agent"]
+            ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+        webView.customUserAgent = ua
+
+        loadCandidate(into: webView, coordinator: context.coordinator)
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let key = "\(candidate.url ?? "")|\(candidate.html ?? "")|\(reloadToken)"
+        if context.coordinator.lastLoadedKey != key {
+            loadCandidate(into: webView, coordinator: context.coordinator)
+        }
+    }
+
+    private func loadCandidate(into webView: WKWebView, coordinator: Coordinator) {
+        let key = "\(candidate.url ?? "")|\(candidate.html ?? "")|\(reloadToken)"
+        coordinator.lastLoadedKey = key
+        DispatchQueue.main.async {
+            coordinator.isLoading.wrappedValue = true
+        }
+
+        let refererStr = candidate.headers["Referer"] ?? candidate.headers["referer"] ?? candidate.baseURL
+        let baseURL = refererStr.flatMap(URL.init(string:))
+
+        // 1) Explicit inline HTML (e.g. Phim AI Hot YouTube iframe)
+        if let rawHTML = candidate.html, !rawHTML.isEmpty {
+            let fullHTML = rawHTML.lowercased().contains("<html") ? rawHTML : Self.buildWrapperHTML(innerHTML: rawHTML)
+            webView.loadHTMLString(fullHTML, baseURL: baseURL)
+            return
+        }
+
+        guard let urlStr = candidate.url, let targetURL = URL(string: urlStr) else {
+            DispatchQueue.main.async { coordinator.isLoading.wrappedValue = false }
+            return
+        }
+
+        // 2) Cross-origin iframe embed (e.g. HHPanda streamfree.vip needing Referer: https://hhpanda.st/)
+        if let baseURL, Self.shouldWrapInIframe(embedURL: targetURL, baseURL: baseURL) {
+            let iframeHTML = Self.buildWrapperHTML(innerHTML: Self.buildIframeTag(for: urlStr))
+            webView.loadHTMLString(iframeHTML, baseURL: baseURL)
+            return
+        }
+
+        // 3) Same-origin full watch page (e.g. RoPhim /xem-phim/...)
+        var req = URLRequest(url: targetURL)
+        req.timeoutInterval = 25
+        for (k, v) in candidate.headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        webView.load(req)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.loadHTMLString("", baseURL: nil)
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let isLoading: Binding<Bool>
+        var lastLoadedKey: String = ""
+
+        init(isLoading: Binding<Bool>) {
+            self.isLoading = isLoading
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            DispatchQueue.main.async { self.isLoading.wrappedValue = true }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            DispatchQueue.main.async { self.isLoading.wrappedValue = false }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            DispatchQueue.main.async { self.isLoading.wrappedValue = false }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            DispatchQueue.main.async { self.isLoading.wrappedValue = false }
+        }
+
+        // Block popup ad windows cleanly
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            nil
+        }
+    }
+}

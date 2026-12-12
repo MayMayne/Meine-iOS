@@ -10186,4 +10186,23 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(MeineMotion.staggerDelay(for: 4), 0.05)
         XCTAssertLessThanOrEqual(MeineMotion.staggerDelay(for: 100), 0.30)
     }
+
+    func testV539VBookWebPlayerIframeAndHTMLWrapping() throws {
+        // Cross-origin embed (e.g. HHPanda streamfree.vip with Referer https://hhpanda.st/) MUST wrap in iframe
+        let hhpEmbed = try XCTUnwrap(URL(string: "https://streamfree.vip/v/abc123"))
+        let hhpBase = try XCTUnwrap(URL(string: "https://hhpanda.st/"))
+        XCTAssertTrue(CinemaWebPlayerView.shouldWrapInIframe(embedURL: hhpEmbed, baseURL: hhpBase))
+
+        // Same-origin full watch page (e.g. RoPhim /xem-phim/...) MUST load directly via URLRequest
+        let rophimWatch = try XCTUnwrap(URL(string: "https://www.rophim.red/xem-phim/test.123?ver=1&ss=1&ep=52"))
+        let rophimBase = try XCTUnwrap(URL(string: "https://www.rophim.red/"))
+        XCTAssertFalse(CinemaWebPlayerView.shouldWrapInIframe(embedURL: rophimWatch, baseURL: rophimBase))
+
+        // Iframe tag appends autoplay=1 & unsafe-url referrer policy; wrapper HTML includes referrer meta
+        let iframeTag = CinemaWebPlayerView.buildIframeTag(for: "https://streamfree.vip/v/abc123")
+        XCTAssertTrue(iframeTag.contains("autoplay=1"))
+        XCTAssertTrue(iframeTag.contains(#"referrerpolicy="unsafe-url""#))
+        let html = CinemaWebPlayerView.buildWrapperHTML(innerHTML: iframeTag)
+        XCTAssertTrue(html.contains(#"<meta name="referrer" content="unsafe-url">"#))
+    }
 }
