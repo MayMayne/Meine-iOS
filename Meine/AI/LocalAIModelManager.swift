@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 
 // MARK: - On-Device Local AI Model Pack Catalog (VieNeu-TTS v3, TTSVN, SenseVoice STT, Silero VAD, Voice Gender, PP-OCRv6)
@@ -253,7 +254,7 @@ final class LocalAIModelManager {
             let allPresent = pack.files.allSatisfy { file in
                 let fURL = dir.appendingPathComponent(file.relativePath)
                 guard let attrs = try? fm.attributesOfItem(atPath: fURL.path),
-                      let sz = attrs[.size] as? Int64 else { return false }
+                      let sz = (attrs[.size] as? NSNumber)?.int64Value else { return false }
                 return sz > 512
             }
             if allPresent {
@@ -298,7 +299,7 @@ final class LocalAIModelManager {
                     if Task.isCancelled { return }
                     let dest = dir.appendingPathComponent(file.relativePath)
                     if let attrs = try? fm.attributesOfItem(atPath: dest.path),
-                       let existingSize = attrs[.size] as? Int64,
+                       let existingSize = (attrs[.size] as? NSNumber)?.int64Value,
                        existingSize > 512,
                        existingSize >= Int64(Double(file.expectedBytes) * 0.85) {
                         completedBytes += max(file.expectedBytes, existingSize)
@@ -361,7 +362,6 @@ final class LocalAIModelManager {
 
 struct LocalAIModelsView: View {
     @Environment(AppModel.self) private var app
-    @State private var manager = LocalAIModelManager.shared
     @State private var selectedCategory: LocalAIModelCategory? = nil
 
     private var visiblePacks: [LocalAIModelPack] {
@@ -370,11 +370,12 @@ struct LocalAIModelsView: View {
     }
 
     var body: some View {
+        @Bindable var manager = LocalAIModelManager.shared
         List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
-                        MeineIconBadge(systemName: "cpu.fill", tint: app.theme.accentColor, size: 38)
+                        MeineIconBadge(systemName: "cpu.fill", tint: app.theme.filledAccentColor, size: 38)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Kho Mô hình AI Cục bộ (On-Device)")
                                 .font(.headline)
@@ -386,7 +387,7 @@ struct LocalAIModelsView: View {
                     HStack(spacing: 12) {
                         Label("\(manager.installedPackIDs.count)/\(LocalAIModelCatalog.allPacks.count) gói đã tải", systemImage: "checkmark.seal.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.accentColor)
+                            .foregroundStyle(app.theme.filledAccentColor)
                         Spacer()
                         Text(ByteCountFormatter.string(fromByteCount: manager.totalInstalledBytes, countStyle: .file))
                             .font(.caption.monospacedDigit())
@@ -419,9 +420,9 @@ struct LocalAIModelsView: View {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: pack.category.symbol)
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isInstalled ? app.theme.successColor : app.theme.accentColor)
+                                .foregroundStyle(isInstalled ? app.theme.successColor : app.theme.filledAccentColor)
                                 .frame(width: 28, height: 28)
-                                .background((isInstalled ? app.theme.successColor : app.theme.accentColor).opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background((isInstalled ? app.theme.successColor : app.theme.filledAccentColor).opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
@@ -441,7 +442,7 @@ struct LocalAIModelsView: View {
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(app.theme.accentColor.opacity(0.12), in: Capsule())
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
                                     Text(pack.formattedSize)
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
@@ -489,7 +490,7 @@ struct LocalAIModelsView: View {
                         if let progress {
                             VStack(alignment: .leading, spacing: 4) {
                                 ProgressView(value: progress)
-                                    .tint(app.theme.accentColor)
+                                    .tint(app.theme.filledAccentColor)
                                 if let status = manager.activeStatusText[pack.id] {
                                     Text(status)
                                         .font(.caption2)
@@ -538,7 +539,7 @@ struct LocalAIModelsView: View {
                 .foregroundStyle(isSelected ? Color.white : .primary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(isSelected ? app.theme.accentColor : Color.secondary.opacity(0.14), in: Capsule())
+                .background(isSelected ? app.theme.filledAccentColor : Color.secondary.opacity(0.14), in: Capsule())
         }
         .buttonStyle(.plain)
     }

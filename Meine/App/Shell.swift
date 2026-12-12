@@ -7657,13 +7657,13 @@ private struct SourceSitePickerSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     if let source = app.source(byID: sourceID) {
                         let activeUps = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
-                        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        let visibleUps: [UpstreamDescriptor] = q.isEmpty
+                        let foldedQ = GenreSlugHelper.fold(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let visibleUps: [UpstreamDescriptor] = foldedQ.isEmpty
                             ? activeUps
                             : activeUps.filter {
-                                $0.displayTitle.lowercased().contains(q)
-                                    || $0.kind.displayName.lowercased().contains(q)
-                                    || ($0.category ?? "").lowercased().contains(q)
+                                GenreSlugHelper.fold($0.displayTitle).contains(foldedQ)
+                                    || GenreSlugHelper.fold($0.kind.displayName).contains(foldedQ)
+                                    || GenreSlugHelper.fold($0.resolvedCategory).contains(foldedQ)
                             }
                         let visibleIDs = Set(visibleUps.map(\.id))
                         let allVisibleSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: draftUpstreamIDs)

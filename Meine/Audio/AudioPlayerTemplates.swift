@@ -4,12 +4,18 @@ import AVKit
 
 // MARK: - Native AirPlay / Audio Route Picker Button
 
+private final class CompactAirPlayRoutePickerView: AVRoutePickerView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -11, dy: -11).contains(point)
+    }
+}
+
 struct AirPlayRoutePickerButton: UIViewRepresentable {
     var tintColor: UIColor = .white
     var activeTintColor: UIColor = .systemBlue
 
     func makeUIView(context: Context) -> AVRoutePickerView {
-        let picker = AVRoutePickerView()
+        let picker = CompactAirPlayRoutePickerView(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
         picker.backgroundColor = .clear
         picker.prioritizesVideoDevices = false
         picker.tintColor = tintColor
@@ -20,6 +26,10 @@ struct AirPlayRoutePickerButton: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.tintColor = tintColor
         uiView.activeTintColor = activeTintColor
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: AVRoutePickerView, context: Context) -> CGSize? {
+        CGSize(width: 22, height: 22)
     }
 }
 

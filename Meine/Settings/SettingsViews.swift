@@ -90,8 +90,9 @@ struct SettingsRootView: View {
                     HStack(spacing: 14) {
                         MeineIconBadge(
                             systemName: "app.badge.checkmark.fill",
-                            tint: app.theme.accentColor,
-                            size: 32
+                            tint: app.theme.filledAccentColor,
+                            size: 32,
+                            cornerRadius: app.theme.controlCornerRadius
                         )
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Phiên bản hiện tại")
@@ -103,7 +104,7 @@ struct SettingsRootView: View {
                         Spacer()
                         Text(MeineAppVersionInfo.displayString)
                             .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(app.theme.accentColor)
+                            .foregroundStyle(app.theme.filledAccentColor)
                     }
                     .padding(.vertical, 2)
                 }

@@ -214,7 +214,7 @@ struct SecurityHardeningSettingsView: View {
             .meineGlassListRow()
 
             Section("Lớp bảo vệ nhị phân & Runtime") {
-                statusRow("Tước siêu dữ liệu Reflection (Swift)", active: report.reflectionMetadataStripped)
+                statusRow("Ẩn tên thuộc tính Swift Reflection (without-names)", active: report.reflectionMetadataStripped)
                 statusRow("Tước ký hiệu Swift & Dead Code Stripping", active: report.isReleaseHardened)
                 statusRow("Chống gắn Debugger (PT_DENY_ATTACH)", active: !report.isDebuggerAttached)
                 statusRow("Không phát hiện thư viện hook (Frida/Substrate)", active: report.suspiciousDylibs.isEmpty)
