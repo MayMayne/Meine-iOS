@@ -7290,7 +7290,7 @@ final class MeineLogicTests: XCTestCase {
         // Verify optical glass tone enums and shape tokens instantiate cleanly
         let pillShape = theme.pillShape()
         XCTAssertEqual(pillShape.kind, .capsule)
-        XCTAssertEqual(MeineMotion.staggerDelay(for: 3), 0)
+        XCTAssertEqual(MeineMotion.staggerDelay(for: 3), 0.096, accuracy: 0.001)
     }
 
     func testV517DriveDirectPlaybackRoutingAndExtendedMIMEPrecedence() throws {
