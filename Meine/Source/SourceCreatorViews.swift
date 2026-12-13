@@ -1383,7 +1383,7 @@ struct SourceImportSheet: View {
                     HStack(spacing: 10) {
                         Button {
                             HapticTap.success()
-                            UIPasteboard.general.string = MeineSourceMarkdownGuide.fullMarkdown
+                            ClipboardAutoImportCoordinator.copyToPasteboard(MeineSourceMarkdownGuide.fullMarkdown)
                             app.showHUD("Đã sao chép toàn bộ MEINE_SOURCE_GUIDE.md")
                         } label: {
                             Label("Chép .md", systemImage: "doc.on.doc")
@@ -1484,7 +1484,7 @@ struct SourceImportSheet: View {
                         HStack {
                             Spacer()
                             Button("Sao chép toàn văn") {
-                                UIPasteboard.general.string = MeineSourceMarkdownGuide.fullMarkdown
+                                ClipboardAutoImportCoordinator.copyToPasteboard(MeineSourceMarkdownGuide.fullMarkdown)
                                 app.showHUD("Đã sao chép Markdown")
                             }
                             .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
@@ -1541,7 +1541,7 @@ struct SourceImportSheet: View {
                         Spacer()
                         Button {
                             HapticTap.light()
-                            UIPasteboard.general.string = code
+                            ClipboardAutoImportCoordinator.copyToPasteboard(code)
                             app.showHUD("Đã chép mẫu JSON")
                         } label: {
                             Label("Chép mẫu", systemImage: "doc.on.doc")
@@ -1883,7 +1883,7 @@ struct SourceImportSheet: View {
                            let pretty = try? JSONSerialization.jsonObject(with: data),
                            let out = try? JSONSerialization.data(withJSONObject: pretty, options: [.prettyPrinted, .sortedKeys]),
                            let str = String(data: out, encoding: .utf8) {
-                            UIPasteboard.general.string = str
+                            ClipboardAutoImportCoordinator.copyToPasteboard(str)
                             app.showHUD("Đã sao chép JSON API")
                         }
                     } label: {
@@ -2239,6 +2239,19 @@ struct SourceImportSheet: View {
 
     private var apiHubBody: some View {
         let hasPayload = rawLargeJSONPayload != nil || !jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmedURLDraft = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extractedFromURLField: [MultiSourceTextExtractor.ExtractedSourceCandidate] = {
+            guard !trimmedURLDraft.isEmpty, trimmedURLDraft.utf8.count <= 65_536 else { return [] }
+            return MultiSourceTextExtractor.extract(from: trimmedURLDraft)
+        }()
+        let singleRemoteBrowseURL: String? = {
+            guard extractedFromURLField.count == 1,
+                  case .remoteURL(let singleURL, _, _) = extractedFromURLField[0] else {
+                return nil
+            }
+            return singleURL
+        }()
+
         return VStack(spacing: 0) {
             Picker("Chế độ API", selection: $apiSubMode) {
                 Text("Nhập URL / JSON / QR").tag(0)
@@ -2253,7 +2266,7 @@ struct SourceImportSheet: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        // Universal Multi-App URL Import (auto-routes API, vBook, Mihon, Stremio, OPDS, IPTV, Direct Player Link, Cloud!)
+                        // Universal Multi-App & Multi-Source Paragraph Import (1-tap headless batch import + optional single-repo interactive picker!)
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Image(systemName: "link.circle.fill")
@@ -2261,24 +2274,51 @@ struct SourceImportSheet: View {
                                     .foregroundStyle(app.theme.filledAccentColor)
                                 Text("Nhập từ liên kết")
                                     .font(.subheadline.weight(.semibold))
+                                if extractedFromURLField.count > 1 {
+                                    Spacer()
+                                    Text("Phát hiện \(extractedFromURLField.count) nguồn")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                                }
                             }
-                            Text("Hỗ trợ JSON/YAML, API, vBook, Mihon/Anikku, Stremio, OPDS, M3U, RSS, Cloud.")
+                            Text("Hỗ trợ dán 1 link hoặc cả đoạn văn chứa nhiều link JSON/YAML, Meine, Nhạc, vBook, Mihon, Stremio, OPDS, M3U, Xtream, RSS, Cloud.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            TextField("Dán liên kết nguồn, kho tiện ích hoặc API…", text: $urlText)
-                                .padding(11)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Button {
-                                Task { await loadURL() }
-                            } label: {
-                                Label(busy ? "Đang phân tích & tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
+                            TextField(
+                                "Dán 1 hoặc nhiều liên kết / cả đoạn văn chứa link nguồn…",
+                                text: $urlText,
+                                axis: .vertical
+                            )
+                            .lineLimit(1...5)
+                            .padding(11)
+                            .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                            .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await loadURL() }
+                                } label: {
+                                    Label(busy ? "Đang phân tích & tải…" : "Tải & Nạp ngay", systemImage: "arrow.down.circle.fill")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                                .disabled(busy || trimmedURLDraft.isEmpty)
+
+                                if let browseURL = singleRemoteBrowseURL {
+                                    Button {
+                                        Task { await browseSingleRepoURLInteractively(browseURL) }
+                                    } label: {
+                                        Label("Chọn lẻ trang…", systemImage: "checklist")
+                                    }
+                                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                                    .disabled(busy)
+                                }
                             }
-                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                            .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                         .padding(14)
                         .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
@@ -3098,10 +3138,56 @@ struct SourceImportSheet: View {
         return out
     }
 
+    @discardableResult
+    private func runHeadlessBatchImport(
+        candidates: [MultiSourceTextExtractor.ExtractedSourceCandidate],
+        resolverOrigin: BatchImportOrigin = .manualPaste
+    ) async -> Bool {
+        app.activeBackgroundStatus = candidates.count == 1
+            ? "Đang phân tích & nạp nguồn…"
+            : "Đang nạp \(candidates.count) nguồn…"
+        let outcomes = await BatchSourceAutoImporter.resolveAll(
+            candidates,
+            origin: resolverOrigin
+        ) { completed, total in
+            guard total > 1 else { return }
+            Task { @MainActor in
+                app.activeBackgroundStatus = "Đang nạp nguồn (\(completed)/\(total))…"
+            }
+        }
+        let summary = app.commitBatchImport(outcomes, origin: .manualPaste)
+        if summary.hasAnyRecognizedSource {
+            dismiss()
+            return true
+        }
+        inlineError = summary.firstFailureReason ?? "Không tìm thấy nguồn hợp lệ từ nội dung đã nhập."
+        return false
+    }
+
     private func openVBookRepo() async {
         inlineError = nil
-        let raw = vbookRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
+        let rawInput = vbookRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawInput.isEmpty else { return }
+
+        let extracted = MultiSourceTextExtractor.extract(from: rawInput)
+        if extracted.count > 1
+            || (extracted.count == 1 && {
+                if case .remoteURL = extracted[0] { return false }
+                return true
+            }()) {
+            vbookLoading = true
+            defer { vbookLoading = false }
+            _ = await runHeadlessBatchImport(candidates: extracted)
+            return
+        }
+
+        let raw: String = {
+            if extracted.count == 1, case .remoteURL(let cleanURL, _, _) = extracted[0] {
+                return cleanURL
+            }
+            return rawInput
+        }()
+
         if HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
             vbookLoading = true
             defer { vbookLoading = false }
@@ -3135,7 +3221,8 @@ struct SourceImportSheet: View {
             await openMihonRepo(overrideURL: raw)
             return
         }
-        guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
+        let normalizedGitHub = MultiSourceTextExtractor.normalizeGitHubRawURLIfApplicable(raw)
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: normalizedGitHub) else {
             inlineError = "URL kho tiện ích không hợp lệ."
             return
         }
@@ -3143,15 +3230,17 @@ struct SourceImportSheet: View {
         defer { vbookLoading = false }
 
         if url.pathExtension.lowercased() == "zip" {
-            let manifest = VBookRepoParser.makeManifestFromPluginZipURL(url)
-            app.importManifest(manifest)
-            dismiss()
+            let candidates: [MultiSourceTextExtractor.ExtractedSourceCandidate] = extracted.isEmpty
+                ? [.remoteURL(url: url.absoluteString, canonicalKey: MultiSourceTextExtractor.canonicalSourceURLKey(url.absoluteString), labelHint: nil)]
+                : extracted
+            _ = await runHeadlessBatchImport(candidates: candidates)
             return
         }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        MeineFastCDN.applyFastTransport(to: &req)
         do {
             let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
@@ -3169,6 +3258,8 @@ struct SourceImportSheet: View {
             } else if let mihonRepo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !mihonRepo.extensions.isEmpty {
                 app.saveMihonRepo(name: mihonRepo.name, repoURL: url.absoluteString, shortName: mihonRepo.shortName)
                 activePicker = .keiyoushiBrowser(mihonRepo)
+            } else if !extracted.isEmpty {
+                _ = await runHeadlessBatchImport(candidates: extracted)
             } else {
                 inlineError = "Tệp JSON không phải định dạng kho plugin Meine / MusicFree / vBook hoặc Mihon/Keiyoushi."
             }
@@ -3274,8 +3365,28 @@ struct SourceImportSheet: View {
 
     private func openMihonRepo(overrideURL: String? = nil) async {
         inlineError = nil
-        let raw = (overrideURL ?? mihonRepoURL).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
+        let rawInput = (overrideURL ?? mihonRepoURL).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawInput.isEmpty else { return }
+
+        let extracted = overrideURL == nil ? MultiSourceTextExtractor.extract(from: rawInput) : []
+        if extracted.count > 1
+            || (extracted.count == 1 && {
+                if case .remoteURL = extracted[0] { return false }
+                return true
+            }()) {
+            busy = true
+            defer { busy = false }
+            _ = await runHeadlessBatchImport(candidates: extracted)
+            return
+        }
+
+        let raw: String = {
+            if extracted.count == 1, case .remoteURL(let cleanURL, _, _) = extracted[0] {
+                return cleanURL
+            }
+            return rawInput
+        }()
+
         busy = true
         defer { busy = false }
         do {
@@ -3283,6 +3394,10 @@ struct SourceImportSheet: View {
             app.saveMihonRepo(name: repo.name, repoURL: raw, shortName: repo.shortName)
             activePicker = .keiyoushiBrowser(repo)
         } catch {
+            if !extracted.isEmpty {
+                _ = await runHeadlessBatchImport(candidates: extracted)
+                return
+            }
             inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
         }
     }
@@ -3315,8 +3430,13 @@ struct SourceImportSheet: View {
             return
         }
 
-        let rawURL = iptvURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else {
+        let rawURLInput = iptvURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanURLStr: String = {
+            let ext = MultiSourceTextExtractor.extract(from: rawURLInput)
+            if ext.count == 1, case .remoteURL(let u, _, _) = ext[0] { return u }
+            return rawURLInput
+        }()
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: cleanURLStr) else {
             iptvTestSummary = "URL danh sách IPTV không hợp lệ."
             return
         }
@@ -3349,11 +3469,16 @@ struct SourceImportSheet: View {
         defer { busy = false }
         let headers = iptvCustomHeaders()
         let rawPaste = iptvRawM3U.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawURL = iptvURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawURLInput = iptvURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = iptvName.trimmingCharacters(in: .whitespacesAndNewlines)
         let epg = iptvEPGURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if !rawPaste.isEmpty {
+            let pasteCandidates = MultiSourceTextExtractor.extract(from: rawPaste)
+            if pasteCandidates.count > 1 || (!rawPaste.contains("#EXTINF") && !pasteCandidates.isEmpty) {
+                _ = await runHeadlessBatchImport(candidates: pasteCandidates)
+                return
+            }
             let slug = String(StableHash.sha256Hex(of: rawPaste).prefix(10))
             let pasteUpID = "iptv-m3u-\(slug)"
             let parsed = IPTVExtendedParser.parseExtendedM3U(rawPaste, upstreamID: pasteUpID, defaultHeaders: headers)
@@ -3377,7 +3502,7 @@ struct SourceImportSheet: View {
                     accentHex: "#EF4444",
                     fontStyle: "cleanSans",
                     cardStyle: "glass",
-                    defaultLayout: "grid2",
+                    defaultLayout: "auto",
                     cornerRadius: 18
                 ),
                 upstreams: [UpstreamDescriptor(id: pasteUpID, kind: .iptvM3U, config: .object(cfg))],
@@ -3387,6 +3512,27 @@ struct SourceImportSheet: View {
             dismiss()
             return
         }
+
+        let urlCandidates = MultiSourceTextExtractor.extract(from: rawURLInput)
+        if urlCandidates.count > 1
+            || (urlCandidates.count == 1 && {
+                if case .remoteURL(let singleURL, _, _) = urlCandidates[0] {
+                    let low = singleURL.lowercased()
+                    return (low.contains("/player_api.php") || low.contains("/get.php"))
+                        && low.contains("username=") && low.contains("password=")
+                }
+                return true
+            }()) {
+            _ = await runHeadlessBatchImport(candidates: urlCandidates)
+            return
+        }
+
+        let rawURL: String = {
+            if urlCandidates.count == 1, case .remoteURL(let u, _, _) = urlCandidates[0] {
+                return u
+            }
+            return rawURLInput
+        }()
 
         guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else {
             inlineError = "URL danh sách IPTV không hợp lệ."
@@ -3401,10 +3547,15 @@ struct SourceImportSheet: View {
             req.timeoutInterval = 18
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
             if let (data, _) = try? await MeineNetwork.apiSession.data(for: req) {
-                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+                let unzipped = IPTVExtendedParser.gunzipIfNeeded(data)
+                let text = String(data: unzipped, encoding: .utf8) ?? String(data: unzipped, encoding: .isoLatin1) ?? ""
                 let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: urlUpID, origin: url, defaultHeaders: headers)
                 preloaded = parsed.items
                 if resolvedEPG.isEmpty, let autoEPG = parsed.epgURL { resolvedEPG = autoEPG }
+                if preloaded.isEmpty && headers.isEmpty && cleanName.isEmpty && epg.isEmpty && !urlCandidates.isEmpty {
+                    _ = await runHeadlessBatchImport(candidates: urlCandidates)
+                    return
+                }
             }
         }
         var cfg: [String: JSONValue] = ["url": .string(url.absoluteString)]
@@ -3415,6 +3566,7 @@ struct SourceImportSheet: View {
             id: SourceID(rawValue: "iptv.\(slug)"),
             name: cleanName.isEmpty ? (url.host ?? "IPTV Playlist") : cleanName,
             version: "1.0",
+            updateURL: url,
             design: SourceDesignTheme(
                 eyebrow: nil,
                 tagline: preloaded.isEmpty ? "Danh sách kênh IPTV trực tiếp" : "\(preloaded.count) kênh IPTV trực tiếp",
@@ -3422,7 +3574,7 @@ struct SourceImportSheet: View {
                 accentHex: "#EF4444",
                 fontStyle: "cleanSans",
                 cardStyle: "glass",
-                defaultLayout: "grid2",
+                defaultLayout: "auto",
                 cornerRadius: 18
             ),
             upstreams: [UpstreamDescriptor(id: urlUpID, kind: .iptvM3U, config: .object(cfg))],
@@ -3502,38 +3654,47 @@ struct SourceImportSheet: View {
     }
 
     private func loadURL() async {
+        guard !busy else { return }
         inlineError = nil
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+
+        var candidates = MultiSourceTextExtractor.extract(from: raw)
+        if candidates.isEmpty {
+            if !raw.contains(where: \.isWhitespace), let fallbackURL = CloudDriveDetector.normalizedHTTPURL(from: raw) {
+                let s = fallbackURL.absoluteString
+                candidates = [.remoteURL(url: s, canonicalKey: MultiSourceTextExtractor.canonicalSourceURLKey(s), labelHint: nil)]
+            } else if let yamlManifest = try? SourceImporter.decode(raw),
+                      (!yamlManifest.upstreams.isEmpty || !yamlManifest.catalog.isEmpty || yamlManifest.home != nil) {
+                _ = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: yamlManifest))], origin: .manualPaste)
+                dismiss()
+                return
+            } else {
+                inlineError = "Không tìm thấy liên kết hoặc cấu hình nguồn hợp lệ."
+                return
+            }
+        }
+
+        let resolverOrigin: BatchImportOrigin = {
+            if candidates.count == 1, case .remoteURL = candidates[0] {
+                return .manualSingleURL
+            }
+            return .manualPaste
+        }()
+
+        busy = true
+        defer { busy = false }
+        _ = await runHeadlessBatchImport(candidates: candidates, resolverOrigin: resolverOrigin)
+    }
+
+    private func browseSingleRepoURLInteractively(_ rawInput: String) async {
+        inlineError = nil
+        let raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
             inlineError = unsupported
             return
         }
-        // 0a) Direct media / stream player links (mp4, mkv, m3u8, mp3, flac, rtmp, rtsp...)
-        if IPTVExtendedParser.isDirectPlayerLinkURL(raw) {
-            let lower = raw.lowercased()
-            let inferredKind: MediaKind = (lower.contains(".mp3") || lower.contains(".flac") || lower.contains(".m4a") || lower.contains(".wav") || lower.contains(".ogg") || lower.contains(".aac")) ? .music : .cinema
-            let hostName = URL(string: raw)?.host ?? "Link phát trực tiếp"
-            if let manifest = IPTVExtendedParser.makeDirectMediaManifest(
-                name: hostName,
-                rawLinksText: raw,
-                defaultKind: inferredKind
-            ) {
-                app.importManifest(manifest)
-                dismiss()
-                return
-            }
-        }
-        // 0b) Direct vBook plugin.zip URL
-        if let directZipURL = URL(string: raw),
-           raw.lowercased().hasSuffix(".zip"),
-           (raw.lowercased().contains("plugin") || raw.lowercased().contains("vbook")) {
-            let manifest = VBookRepoParser.makeManifestFromPluginZipURL(directZipURL)
-            app.importManifest(manifest)
-            dismiss()
-            return
-        }
-        // 0b2) Hentai-Park extension repository (`github.com/twobirdsfly/Hentai-Park` or `assets/sources/index.json`)
         if HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -3541,7 +3702,6 @@ struct SourceImportSheet: View {
             activePicker = .hentaiParkBrowser(repo)
             return
         }
-        // 0b2.5) Meine Music & Lyrics / MusicFree / NuclearPlayer / LX Music repository or direct .js plugin
         if MeineMusicRepoParser.isMusicRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -3553,7 +3713,6 @@ struct SourceImportSheet: View {
             }
             return
         }
-        // 0b3) Meine Novel / Movie / Anime / Short plugin repository (`sources/meine/*.json`, legacy `sources/vax/*.json`, `meine://...`)
         if VaxRepoParser.isVaxRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -3565,7 +3724,6 @@ struct SourceImportSheet: View {
             }
             return
         }
-        // 0c) Mihon / Aidoku extension repository
         if MihonRepoParser.isMihonRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -3578,7 +3736,6 @@ struct SourceImportSheet: View {
             }
             return
         }
-        // 0d) vBook extension repository (`plugin.json` / `video_plugin.json` / `audio.json`)
         if VBookRepoParser.isLikelyVBookRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -3590,105 +3747,20 @@ struct SourceImportSheet: View {
             }
             return
         }
-        // 0e) Known Cloud Drive URL
-        if let detected = CloudDriveDetector.detect(raw) {
-            let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
-            app.importManifest(manifest)
-            dismiss()
-            return
-        }
-        // 0f) Native MangaDex / Cứu Truyện API or site URL
-        if let normMangaURL = CloudDriveDetector.normalizedHTTPURL(from: raw),
-           let mangaHost = normMangaURL.host?.lowercased() {
-            if mangaHost == "mangadex.org" || mangaHost.hasSuffix(".mangadex.org") {
-                let apiBase = LiveMangaSourceEngine.normalizedMangaDexAPIBase(normMangaURL.absoluteString)
-                let slug = StableHash.sha256Hex(of: apiBase).prefix(8)
-                let manifest = SourceManifest(
-                    id: SourceID(rawValue: "manga.mangadex.\(slug)"),
-                    name: "MangaDex (API VI)",
-                    version: "5.16",
-                    design: SourceDesignTheme(
-                        eyebrow: "NATIVE API · VI",
-                        tagline: "MangaDex v5 REST API",
-                        iconSymbol: "books.vertical.fill",
-                        accentHex: "#FF6740",
-                        fontStyle: "editorialSerif",
-                        cardStyle: "glass",
-                        defaultLayout: "auto"
-                    ),
-                    upstreams: [
-                        UpstreamDescriptor(
-                            id: "mangadex-vi-\(slug)",
-                            kind: .mangadex,
-                            config: .object([
-                                "baseURL": .string(apiBase),
-                                "lang": .string("vi"),
-                                "name": .string("MangaDex (API VI)"),
-                                "sourceName": .string("MangaDex (API VI)"),
-                                "category": .string("Truyện tranh")
-                            ]),
-                            name: "MangaDex (API VI)",
-                            category: "Truyện tranh"
-                        )
-                    ],
-                    catalog: []
-                )
-                app.importManifest(manifest)
-                dismiss()
-                return
-            }
-            if mangaHost.contains("cuutruyen") {
-                let origin = "\(normMangaURL.scheme ?? "https")://\(mangaHost)"
-                let slug = StableHash.sha256Hex(of: origin).prefix(8)
-                let manifest = SourceManifest(
-                    id: SourceID(rawValue: "manga.cuutruyen.\(slug)"),
-                    name: "Cứu Truyện (API VI)",
-                    version: "5.16",
-                    design: SourceDesignTheme(
-                        eyebrow: "NATIVE API · VI",
-                        tagline: "Cứu Truyện API v2 + DRM Descrambler",
-                        iconSymbol: "books.vertical.fill",
-                        accentHex: "#0EA5E9",
-                        fontStyle: "editorialSerif",
-                        cardStyle: "glass",
-                        defaultLayout: "auto"
-                    ),
-                    upstreams: [
-                        UpstreamDescriptor(
-                            id: "cuutruyen-vi-\(slug)",
-                            kind: .cuutruyen,
-                            config: .object([
-                                "baseURL": .string("\(origin)/api/v2"),
-                                "mirrors": .array([
-                                    .string("https://cuutruyen.net/api/v2"),
-                                    .string("https://hetcuutruyen.net/api/v2")
-                                ]),
-                                "lang": .string("vi"),
-                                "name": .string("Cứu Truyện (API VI)"),
-                                "sourceName": .string("Cứu Truyện (API VI)"),
-                                "category": .string("Truyện tranh")
-                            ]),
-                            name: "Cứu Truyện (API VI)",
-                            category: "Truyện tranh"
-                        )
-                    ],
-                    catalog: []
-                )
-                app.importManifest(manifest)
-                dismiss()
-                return
-            }
-        }
-        guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
+
+        let normalizedRaw = MultiSourceTextExtractor.normalizeGitHubRawURLIfApplicable(raw)
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: normalizedRaw) else {
             inlineError = "URL không hợp lệ."
             return
         }
+
         busy = true
         defer { busy = false }
         do {
             var req = URLRequest(url: url)
-            req.timeoutInterval = 18
+            req.timeoutInterval = 15
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
             let (data, response) = try await MeineNetwork.apiSession.data(for: req)
             let http = response as? HTTPURLResponse
             let code = http?.statusCode ?? 200
@@ -3697,123 +3769,73 @@ struct SourceImportSheet: View {
                 return
             }
             let etag = http?.value(forHTTPHeaderField: "ETag")
-            let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
 
-            enum SniffedPayload: Sendable {
+            enum InteractiveSniffedPayload: Sendable {
+                case hentaiParkRepo(HentaiParkRepoIndex)
                 case meineMusicRepo(MeineMusicRepoIndex)
                 case vaxRepo(VaxRepoIndex)
                 case vbookRepo(VBookRepoIndex)
                 case mihonRepo(MihonRepoIndex)
                 case manifest(SourceManifest)
-                case htmlWebsite
-                case unknown
+                case fallbackHeadless
             }
 
-            let sniffed: SniffedPayload = await Task.detached(priority: .userInitiated) {
-                // 0a) Meine Music / MusicFree / NuclearPlayer / LX Music repo index or raw .js
+            let sniffed: InteractiveSniffedPayload = await Task.detached(priority: .userInitiated) {
+                if let rootObj = JSONValue.decodeFast(from: data)?.object,
+                   rootObj["apiVersion"]?.int != nil,
+                   let rawSources = rootObj["sources"]?.array,
+                   rawSources.contains(where: { ($0["file"]?.string ?? "").lowercased().hasSuffix(".js") }),
+                   let hpRepo = HentaiParkRepoParser.parse(data: data, repoURL: url.absoluteString) {
+                    return .hentaiParkRepo(hpRepo)
+                }
                 if let musicRepo = MeineMusicRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                     return .meineMusicRepo(musicRepo)
                 }
-                // 0b) Meine Novel/Movie/Anime/Short repo index JSON (`meine.repo.v1` / legacy `meine.vax.repo.v1`)
                 if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                     return .vaxRepo(vaxRepo)
                 }
-                // 1) vBook repo index JSON (`plugin.json` / `video_plugin.json` / `audio.json`)
                 if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                     return .vbookRepo(vRepo)
                 }
-                // 2) Mihon / Aidoku repo index (`index.pb` / `index.min.json`)
                 if let repo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !repo.extensions.isEmpty {
                     return .mihonRepo(repo)
                 }
-                // 3) NuvioMobile plugin repository (`manifest.json` with `scrapers: [...]`)
                 if let nuvioManifest = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data, manifestURL: url) {
                     return .manifest(nuvioManifest)
                 }
-                // 4) Native Meine JSON/YAML manifest
-                if var manifest = try? SourceImporter.decode(data: data) {
+                if let stremioManifest = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
+                    return .manifest(stremioManifest)
+                }
+                if var manifest = try? SourceImporter.decode(data: data),
+                   (!manifest.upstreams.isEmpty || !manifest.catalog.isEmpty || manifest.home != nil) {
                     if manifest.updateURL == nil { manifest.updateURL = url }
                     manifest.etag = etag
                     return .manifest(manifest)
                 }
-                // 5) Stremio Addon manifest.json
-                if let stremioManifest = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
-                    return .manifest(stremioManifest)
-                }
-                // 6) OPDS 1.2 Atom XML / OPDS 2.0 JSON ebook catalog
-                if let opdsManifest = OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url) {
-                    return .manifest(opdsManifest)
-                }
-                // 7) IPTV M3U/M3U8 playlist (Extended M3U parser)
-                if let m3uManifest = IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url) {
-                    return .manifest(m3uManifest)
-                }
-                // 8) Podcast / Audio RSS 2.0 feed
-                if let rssManifest = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
-                    return .manifest(rssManifest)
-                }
-                // 9) HTML Website page (surface scraper removed — still probe Alist/Autoindex directories below)
-                if contentType.contains("text/html") || contentType.contains("application/xhtml") {
-                    return .htmlWebsite
-                }
-                if let head = String(data: data.prefix(512), encoding: .utf8)?.lowercased(),
-                   (head.contains("<!doctype html") || head.contains("<html") || head.contains("<head")) {
-                    return .htmlWebsite
-                }
-                return .unknown
+                return .fallbackHeadless
             }.value
 
             switch sniffed {
+            case .hentaiParkRepo(let hpRepo):
+                activePicker = .hentaiParkBrowser(hpRepo)
             case .meineMusicRepo(let musicRepo):
                 activePicker = .meineMusicBrowser(musicRepo)
-                return
             case .vaxRepo(let vaxRepo):
                 activePicker = .vaxBrowser(vaxRepo)
-                return
             case .vbookRepo(let vRepo):
                 activePicker = .vbookBrowser(vRepo)
-                return
             case .mihonRepo(let repo):
                 app.saveMihonRepo(name: repo.name, repoURL: url.absoluteString, shortName: repo.shortName)
                 activePicker = .keiyoushiBrowser(repo)
-                return
             case .manifest(let manifest):
                 presentOrImport(manifest)
-                return
-            case .htmlWebsite:
-                // Prefer Cloud/Autoindex probe first (e.g. Alist / Nginx HTTP Index)
-                if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
-                    let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
-                    app.importManifest(manifest)
-                    dismiss()
-                    return
-                }
-                if let webURL = URL(string: raw), let host = webURL.host, !host.isEmpty {
-                    let scheme = webURL.scheme ?? "https"
-                    let cleanOrigin = "\(scheme)://\(host)"
-                    let displayHost = host.replacingOccurrences(of: "www.", with: "")
-                    let entry = MihonSourceEntry(
-                        id: "web-\(StableHash.sha256Hex(of: cleanOrigin).prefix(10))",
-                        name: displayHost,
-                        lang: "vi",
-                        baseURL: cleanOrigin,
-                        mirrorURLs: [],
-                        isAnime: false
-                    )
-                    let manifest = MihonRepoParser.buildMeineManifest(for: entry, ext: nil)
-                    presentOrImport(manifest)
-                    return
-                }
-                inlineError = "URL trang web không hợp lệ."
-                return
-            case .unknown:
-                if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
-                    let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
-                    app.importManifest(manifest)
-                    dismiss()
-                    return
-                }
-                inlineError = "URL không khớp định dạng (API JSON/YAML, vBook, Mihon, Stremio, OPDS, IPTV M3U, RSS, Cloud)."
+            case .fallbackHeadless:
+                let cand = MultiSourceTextExtractor.ExtractedSourceCandidate.remoteURL(
+                    url: raw,
+                    canonicalKey: MultiSourceTextExtractor.canonicalSourceURLKey(raw),
+                    labelHint: nil
+                )
+                _ = await runHeadlessBatchImport(candidates: [cand], resolverOrigin: .manualSingleURL)
             }
         } catch {
             inlineError = "Không tải được nguồn từ URL: \(error.localizedDescription)"
@@ -3841,8 +3863,13 @@ struct SourceImportSheet: View {
         inlineError = nil
         cloudTestSummary = nil
         cloudPreviewItems = []
-        let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
+        let rawInput = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawInput.isEmpty else { return }
+        let raw: String = {
+            let ext = MultiSourceTextExtractor.extract(from: rawInput)
+            if ext.count == 1, case .remoteURL(let u, _, _) = ext[0] { return u }
+            return rawInput
+        }()
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
             cloudTestSucceeded = false
             cloudTestSummary = unsupported
@@ -3889,11 +3916,47 @@ struct SourceImportSheet: View {
 
     private func importCloudDrive() async {
         inlineError = nil
-        let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        if CloudDriveDetector.detect(raw) == nil && MihonRepoParser.isMihonRepoURL(raw) {
-            await openMihonRepo(overrideURL: raw)
+        let rawInput = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawInput.isEmpty else { return }
+
+        let creds = currentCloudCredentials()
+        let hasCustomCloudSettings = cloudProviderOverride != nil
+            || !creds.isEmpty
+            || !cloudSubpath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let candidates = MultiSourceTextExtractor.extract(from: rawInput)
+        if candidates.count > 1
+            || (candidates.count == 1 && {
+                if case .remoteURL = candidates[0] { return false }
+                return true
+            }()) {
+            busy = true
+            defer { busy = false }
+            _ = await runHeadlessBatchImport(candidates: candidates)
             return
+        }
+
+        let raw: String = {
+            if candidates.count == 1, case .remoteURL(let u, _, _) = candidates[0] {
+                return u
+            }
+            return rawInput
+        }()
+
+        if !hasCustomCloudSettings && CloudDriveDetector.detect(raw) == nil {
+            if MihonRepoParser.isMihonRepoURL(raw)
+                || VaxRepoParser.isVaxRepoURL(raw)
+                || MeineMusicRepoParser.isMusicRepoURL(raw)
+                || VBookRepoParser.isLikelyVBookRepoURL(raw)
+                || HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
+                busy = true
+                defer { busy = false }
+                let fallbackCands = candidates.isEmpty
+                    ? [.remoteURL(url: raw, canonicalKey: MultiSourceTextExtractor.canonicalSourceURLKey(raw), labelHint: nil)]
+                    : candidates
+                _ = await runHeadlessBatchImport(candidates: fallbackCands)
+                return
+            }
         }
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
             inlineError = unsupported
@@ -3902,8 +3965,11 @@ struct SourceImportSheet: View {
         busy = true
         defer { busy = false }
 
-        let creds = currentCloudCredentials()
         guard let detection = await resolveCloudDetection(raw: raw, creds: creds) else {
+            if !hasCustomCloudSettings && !candidates.isEmpty {
+                _ = await runHeadlessBatchImport(candidates: candidates)
+                return
+            }
             inlineError = "Không nhận diện được liên kết Cloud/NAS. Hãy chọn đúng dịch vụ ở góc trên hoặc kiểm tra lại URL."
             return
         }
@@ -3984,43 +4050,33 @@ struct SourceImportSheet: View {
         guard !busy else { return }
         inlineError = nil
         let payload = rawLargeJSONPayload ?? jsonText
-        guard !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
             inlineError = "Chưa có nội dung JSON / YAML để nạp."
             return
         }
         busy = true
         Task {
             defer { busy = false }
-            enum PastedJSONOutcome: Sendable {
-                case vbookRepo(VBookRepoIndex)
-                case mihonRepo(MihonRepoIndex)
-                case manifest(SourceManifest)
-                case error(String)
-            }
-            let outcome: PastedJSONOutcome = await Task.detached(priority: .userInitiated) {
-                let data = Data(payload.utf8)
-                if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: "pasted://vbook.json") {
-                    return .vbookRepo(vRepo)
-                }
-                if let mRepo = MihonRepoParser.parse(data: data, repoURL: "pasted://keiyoushi.json"), !mRepo.extensions.isEmpty {
-                    return .mihonRepo(mRepo)
-                }
-                do {
-                    let manifest = try SourceImporter.decode(payload)
-                    return .manifest(manifest)
-                } catch {
-                    return .error(error.localizedDescription)
-                }
+            let candidates = await Task.detached(priority: .userInitiated) {
+                MultiSourceTextExtractor.extract(from: payload)
             }.value
-            switch outcome {
-            case .vbookRepo(let vRepo):
-                activePicker = .vbookBrowser(vRepo)
-            case .mihonRepo(let mRepo):
-                activePicker = .keiyoushiBrowser(mRepo)
-            case .manifest(let manifest):
-                presentOrImport(manifest)
-            case .error(let msg):
-                inlineError = msg
+
+            if !candidates.isEmpty {
+                _ = await runHeadlessBatchImport(candidates: candidates)
+                return
+            }
+
+            do {
+                let manifest = try SourceImporter.decode(payload)
+                guard !manifest.upstreams.isEmpty || !manifest.catalog.isEmpty || manifest.home != nil else {
+                    inlineError = "Nội dung JSON / YAML chưa có nguồn (upstreams) hoặc danh mục (catalog)."
+                    return
+                }
+                _ = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifest))], origin: .manualPaste)
+                dismiss()
+            } catch {
+                inlineError = error.localizedDescription
             }
         }
     }
@@ -4076,7 +4132,7 @@ struct SourceImportSheet: View {
                                 accentHex: "#EF4444",
                                 fontStyle: "cleanSans",
                                 cardStyle: "glass",
-                                defaultLayout: "grid2"
+                                defaultLayout: "auto"
                             ),
                             upstreams: cfg.isEmpty ? [] : [UpstreamDescriptor(id: fileUpID, kind: .iptvM3U, config: .object(cfg))],
                             catalog: parsed.items
@@ -4121,27 +4177,45 @@ struct SourceImportSheet: View {
     }
 
     private func paste() {
+        guard !busy else { return }
         inlineError = nil
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            inlineError = "Clipboard đang trống."
+        guard let text = UIPasteboard.general.string,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            inlineError = "Bộ nhớ tạm đang trống."
             return
         }
+        ClipboardAutoImportCoordinator.markClipboardConsumed(text)
+
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
-            if MihonRepoParser.isMihonRepoURL(trimmed) {
-                urlText = trimmed
-            } else if CloudDriveDetector.detect(trimmed) != nil {
-                cloudURL = trimmed
-            } else {
-                urlText = trimmed
-            }
-            return
-        }
         if text.utf8.count > 65_536 {
             applyLargePastedPayload(text)
-        } else {
+        } else if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.hasPrefix("```") || trimmed.hasPrefix("#EXTM3U") {
             rawLargeJSONPayload = nil
             jsonText = text
+        } else {
+            urlText = trimmed
+        }
+
+        busy = true
+        Task {
+            defer { busy = false }
+            let candidates = await Task.detached(priority: .userInitiated) {
+                MultiSourceTextExtractor.extract(from: text)
+            }.value
+
+            if !candidates.isEmpty {
+                _ = await runHeadlessBatchImport(candidates: candidates, resolverOrigin: .manualPaste)
+                return
+            }
+
+            if let yamlManifest = try? SourceImporter.decode(trimmed),
+               (!yamlManifest.upstreams.isEmpty || !yamlManifest.catalog.isEmpty || yamlManifest.home != nil) {
+                _ = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: yamlManifest))], origin: .manualPaste)
+                dismiss()
+                return
+            }
+
+            inlineError = "Không tìm thấy liên kết hay dữ liệu nguồn hợp lệ trong bộ nhớ tạm."
         }
     }
 }
@@ -4372,7 +4446,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                     tagline: "\(picked.count) trang đã chọn",
                     iconSymbol: "books.vertical.fill",
                     accentHex: "#E11D48",
-                    fontStyle: "modernSans",
+                    fontStyle: "cleanSans",
                     cardStyle: "glass",
                     defaultLayout: "auto"
                 ),
@@ -4739,20 +4813,34 @@ struct VBookRepoBrowserSheet: View {
                 }
             }
             let allAudio = picked.allSatisfy { $0.mediaKind == .music }
-            let bundleAudioMode: String? = repo.defaultAudioMode ?? (allAudio ? "spokenWord" : nil)
-            let slug = String(StableHash.sha256Hex(of: "\(repo.repoURL)-\(picked.map(\.id).joined())").prefix(10))
+            let lowerRepo = repo.repoURL.lowercased()
+            let isSpokenWord = (repo.defaultAudioMode?.lowercased() == "spokenword")
+                || lowerRepo.hasSuffix("/audio.json")
+                || lowerRepo.contains("vbook_audio.json")
+                || allAudio
+            let bundleAudioMode: String? = isSpokenWord ? "spokenWord" : repo.defaultAudioMode
+            let canonicalURL = MultiSourceTextExtractor.canonicalSourceURLKey(repo.repoURL)
+            let hashBasis = canonicalURL.isEmpty ? repo.repoURL : canonicalURL
+            let slug = String(StableHash.sha256Hex(of: hashBasis).prefix(10))
+            let targetBundleID: SourceID = isSpokenWord
+                ? AppModel.defaultMeineAudioBundleID
+                : SourceID(rawValue: "vbook.bundle.\(slug)")
+            let targetName: String = isSpokenWord
+                ? "Meine Truyện Audio & ASMR"
+                : ((repo.author.isEmpty ? "Kho vBook" : repo.author) + " (\(picked.count) trang)")
             let combined = SourceManifest(
-                id: SourceID(rawValue: "vbook.bundle.\(slug)"),
-                name: (repo.author.isEmpty ? "Kho vBook" : repo.author) + " (\(picked.count) trang)",
+                id: targetBundleID,
+                name: targetName,
                 version: "1.0",
+                updateURL: repo.repoURL.hasPrefix("http") ? URL(string: repo.repoURL) : nil,
                 design: SourceDesignTheme(
-                    eyebrow: bundleAudioMode == "spokenWord" ? "MEINE · TRUYỆN AUDIO" : "VBOOK ĐA NGUỒN",
+                    eyebrow: isSpokenWord ? "MEINE · TRUYỆN AUDIO" : "VBOOK ĐA NGUỒN",
                     tagline: "\(picked.count) tiện ích đã chọn",
-                    iconSymbol: bundleAudioMode == "spokenWord" ? "headphones" : "puzzlepiece.extension.fill",
-                    accentHex: bundleAudioMode == "spokenWord" ? "#0D9488" : "#D97706",
-                    fontStyle: allAudio ? "cleanSans" : "editorialSerif",
+                    iconSymbol: isSpokenWord ? "headphones" : "puzzlepiece.extension.fill",
+                    accentHex: isSpokenWord ? "#0D9488" : "#D97706",
+                    fontStyle: isSpokenWord || allAudio ? "cleanSans" : "editorialSerif",
                     cardStyle: "glass",
-                    defaultLayout: allAudio ? "trackList" : "auto"
+                    defaultLayout: "auto"
                 ),
                 upstreams: upstreams,
                 defaultAudioMode: bundleAudioMode
@@ -5131,9 +5219,12 @@ final class LargePasteGuardedTextView: UITextView {
     var onLargePaste: ((String) -> Void)?
 
     override func paste(_ sender: Any?) {
-        if let pasted = UIPasteboard.general.string, pasted.utf8.count > 65_536 {
-            onLargePaste?(pasted)
-            return
+        if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+            ClipboardAutoImportCoordinator.markClipboardConsumed(pasted)
+            if pasted.utf8.count > 65_536 {
+                onLargePaste?(pasted)
+                return
+            }
         }
         super.paste(sender)
     }
@@ -5615,6 +5706,7 @@ struct VaxRepoBrowserSheet: View {
                 id: bundleID,
                 name: repo.category.displayTitle,
                 version: "1.0",
+                updateURL: URL(string: repo.repoURL),
                 design: SourceDesignTheme(
                     eyebrow: repo.category.eyebrow,
                     tagline: "\(entries.count) plugin từ \(repo.category.displayTitle)",
@@ -5622,7 +5714,7 @@ struct VaxRepoBrowserSheet: View {
                     accentHex: repo.category.accentHex,
                     fontStyle: "cleanSans",
                     cardStyle: "glass",
-                    defaultLayout: repo.category == .short ? "grid2" : "grid2"
+                    defaultLayout: "auto"
                 ),
                 upstreams: upstreams,
                 catalog: []
@@ -5894,6 +5986,7 @@ struct MeineMusicRepoBrowserSheet: View {
                 id: bundleID,
                 name: destinationName,
                 version: "1.0",
+                updateURL: repo.repoURL.hasPrefix("http") ? URL(string: repo.repoURL) : nil,
                 design: SourceDesignTheme(
                     eyebrow: "MEINE · NHẠC & LỜI",
                     tagline: "\(entries.count) plugin Nhạc · Lossless · Lời từng chữ",
@@ -5901,7 +5994,7 @@ struct MeineMusicRepoBrowserSheet: View {
                     accentHex: "#FF375F",
                     fontStyle: "cleanSans",
                     cardStyle: "glass",
-                    defaultLayout: "list"
+                    defaultLayout: "auto"
                 ),
                 upstreams: upstreams,
                 catalog: []

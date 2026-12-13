@@ -5712,15 +5712,18 @@ struct CloudDriveDetection: Sendable, Equatable {
 }
 
 enum CloudDriveDetector {
-    /// Normalizes `webdav://` -> `http://`, `webdavs://` -> `https://`, and validates HTTP(S) URLs.
+    /// Normalizes `webdav://` -> `http://`, `webdavs://` -> `https://`, `stremio://` -> `https://`, and validates HTTP(S) URLs.
     static func normalizedHTTPURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         var normalized = trimmed
-        if normalized.lowercased().hasPrefix("webdavs://") {
+        let lower = normalized.lowercased()
+        if lower.hasPrefix("webdavs://") {
             normalized = "https://" + normalized.dropFirst("webdavs://".count)
-        } else if normalized.lowercased().hasPrefix("webdav://") {
+        } else if lower.hasPrefix("webdav://") {
             normalized = "http://" + normalized.dropFirst("webdav://".count)
+        } else if lower.hasPrefix("stremio://") {
+            normalized = "https://" + normalized.dropFirst("stremio://".count)
         } else if !normalized.contains("://"), normalized.contains(".") {
             normalized = "https://" + normalized
         }
@@ -20763,7 +20766,7 @@ enum MeineStarterSources {
                 tagline: "Phim mới cập nhật · Phim bộ · Hoạt hình Vietsub/Thuyết minh",
                 iconSymbol: "film.stack.fill",
                 accentHex: "#EF4444",
-                fontStyle: "editorialSerif",
+                fontStyle: "cleanSans",
                 cardStyle: "glass",
                 defaultLayout: "auto"
             ),
@@ -21023,7 +21026,7 @@ enum MeineStarterSources {
                 tagline: "Nhạc thịnh hành toàn cầu · Full MP3 + Ảnh bìa HD",
                 iconSymbol: "music.note.list",
                 accentHex: "#EC4899",
-                fontStyle: "editorialSerif",
+                fontStyle: "cleanSans",
                 cardStyle: "glass",
                 defaultLayout: "auto"
             ),
@@ -21204,7 +21207,7 @@ enum NuvioPluginRepoParser {
                 tagline: "\(upstreams.count) plugin nguồn phim",
                 iconSymbol: "puzzlepiece.extension.fill",
                 accentHex: "#6366F1",
-                fontStyle: "modernSans",
+                fontStyle: "cleanSans",
                 cardStyle: "glass",
                 defaultLayout: "auto"
             ),

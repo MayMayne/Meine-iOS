@@ -901,6 +901,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private let meterCount = 16
     private let meterBars: UnsafeMutablePointer<Float>
     private let localMeterScratch: UnsafeMutablePointer<Float>
+    private var lastMeterUpdateHostTime: CFAbsoluteTime = 0
 
     init() {
         lock = .allocate(capacity: 1)
@@ -979,6 +980,21 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }
         os_unfair_lock_unlock(lock)
         return out
+    }
+
+    /// Zero-allocation vocal/mid-band energy snapshot (`meterBars[3...9]`) + live tap freshness (`< 0.28s`).
+    func snapshotVocalEnergy() -> (energy: Float, isLiveTap: Bool) {
+        var sum: Float = 0
+        let lastHost: CFAbsoluteTime
+        os_unfair_lock_lock(lock)
+        for i in 3...9 {
+            sum += meterBars[i]
+        }
+        lastHost = lastMeterUpdateHostTime
+        os_unfair_lock_unlock(lock)
+        let avg = min(max(sum / 7.0, 0), 1)
+        let isLive = lastHost > 0 && (CFAbsoluteTimeGetCurrent() - lastHost) < 0.28
+        return (avg, isLive)
     }
 
     private func resetFiltersOnAudioThread() {
@@ -1371,10 +1387,12 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             localMeterScratch[b] = localMeterScratch[b] * 0.70 + target * 0.30
         }
 
+        let nowHost = CFAbsoluteTimeGetCurrent()
         os_unfair_lock_lock(lock)
         for b in 0..<meterCount {
             meterBars[b] = localMeterScratch[b]
         }
+        lastMeterUpdateHostTime = nowHost
         os_unfair_lock_unlock(lock)
     }
 

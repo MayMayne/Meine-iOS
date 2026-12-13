@@ -1433,8 +1433,8 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testPlayerCustomArtStoreAndRingBufferExactDuration() throws {
-        XCTAssertEqual(LyricDisplayStyle.allCases.count, 11)
-        XCTAssertEqual(LyricDisplayStyle.effectStyles.count, 10)
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 15)
+        XCTAssertEqual(LyricDisplayStyle.effectStyles.count, 14)
         XCTAssertEqual(AudioEffectPalette.allCases.count, 6)
 
         // 1) Custom per-track cover persistence round-trip
@@ -1687,8 +1687,8 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV28LyricDisplayStyleSixModesAndBackwardDecoding() throws {
-        XCTAssertEqual(LyricDisplayStyle.allCases.count, 11)
-        XCTAssertEqual(LyricDisplayStyle.effectStyles.count, 10)
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 15)
+        XCTAssertEqual(LyricDisplayStyle.effectStyles.count, 14)
         XCTAssertFalse(LyricDisplayStyle.effectStyles.contains(.fullScreenFlow))
         for style in LyricDisplayStyle.allCases {
             XCTAssertFalse(style.title.isEmpty)
@@ -6628,9 +6628,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(parsed.lines[0].text, "Hello world")
         XCTAssertEqual(parsed.lines[0].backgroundLines.count, 1)
 
-        XCTAssertEqual(LyricDisplayStyle.recommendedStyles(for: .lrc, syncMode: .lineSynced).first, .standard)
-        XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .krc, syncMode: .wordSynced), .karaokeSweep)
-        XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .ttml, syncMode: .wordSynced), .karaokeSweep)
+        XCTAssertEqual(LyricDisplayStyle.recommendedStyles(for: .lrc, syncMode: .lineSynced).first, .editorialCinemaWave)
+        XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .krc, syncMode: .wordSynced), .karaokeNeonBounce)
+        XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .ttml, syncMode: .wordSynced), .appleVocalStage)
         XCTAssertEqual(LyricChibiMascot.allCases.count, 7)
     }
 
@@ -10825,5 +10825,372 @@ final class MeineLogicTests: XCTestCase {
             XCTAssertGreaterThan(energy, 0.01, "Spoken preset \(preset.rawValue) must output audible speech energy")
             XCTAssertLessThanOrEqual(peak, 1.0, "Spoken preset \(preset.rawValue) must never clip above 1.0")
         }
+    }
+
+    @MainActor
+    func testV541MultiSourceParagraphExtractorCanonicalDedupeAndBatchCommit() throws {
+        // 1) 5-way GitHub / refs/heads / jsDelivr / legacy vax->meine canonical URL equivalence
+        let k1 = MultiSourceTextExtractor.canonicalSourceURLKey("https://github.com/MayMayne/Meine-iOS/blob/main/sources/vax/movie.json")
+        let k2 = MultiSourceTextExtractor.canonicalSourceURLKey("https://raw.githubusercontent.com/MayMayne/Meine-iOS/refs/heads/main/sources/meine/movie.json")
+        let k3 = MultiSourceTextExtractor.canonicalSourceURLKey("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie.json")
+        let k4 = MultiSourceTextExtractor.canonicalSourceURLKey("https://github.com/MayMayne/Meine-iOS/raw/main/sources/meine/movie.json")
+        let k5 = MultiSourceTextExtractor.canonicalSourceURLKey("meine://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json")
+        XCTAssertEqual(k1, k2)
+        XCTAssertEqual(k2, k3)
+        XCTAssertEqual(k3, k4)
+        XCTAssertEqual(k4, k5)
+
+        // 2) 4-pass masked paragraph extractor: Markdown links, trailing punctuation, glued URLs, stremio://, inline #EXTM3U, and raw JSON (must NOT shred internal URLs!)
+        let messyParagraph = """
+        Mọi người nạp mấy nguồn mới này vào app nhé:
+        1. [Kho Phim Điện Ảnh](https://github.com/MayMayne/Meine-iOS/blob/main/sources/meine/movie.json),
+        2. Anime (https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/anime.json).
+        3. Dính liền nhau: https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/short.json,https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/video_clips.json;
+        4. Trùng link movie dạng jsDelivr (phải tự loại trùng): https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/vax/movie.json!
+        5. Stremio addon: stremio://v3-cinemeta.strem.io/manifest.json
+        #EXTM3U
+        #EXTINF:-1 group-title="VTV",VTV1 HD
+        https://live.example.com/vtv1/index.m3u8
+        {"id":"custom.inline.src","name":"Nguồn JSON Dán Thẳng","version":"1.0","catalog":[{"id":"i1","title":"Tập 1","subtitle":"HD","kind":"cinema","symbol":"film","streamURL":"https://cdn.example.com/ep1.m3u8"}],"upstreams":[{"id":"u1","kind":"kkphim","baseURL":"https://phimapi.com"}]}
+        """
+
+        let extracted = MultiSourceTextExtractor.extract(from: messyParagraph)
+        // Expected: 1 inlineJSON + 1 inlineM3U + 5 unique remoteURLs (`movie`, `anime`, `short`, `video_clips`, `stremio`) — and ZERO leaked `live.example.com`, `cdn.example.com`, or `phimapi.com` internal URLs!
+        let inlineJSONs = extracted.compactMap { cand -> String? in
+            if case .inlineJSON(let text, _) = cand { return text }
+            return nil
+        }
+        let inlineM3Us = extracted.compactMap { cand -> String? in
+            if case .inlineM3U(let text, _, _) = cand { return text }
+            return nil
+        }
+        let remoteURLs = extracted.compactMap { cand -> String? in
+            if case .remoteURL(let u, _, _) = cand { return u }
+            return nil
+        }
+        XCTAssertEqual(inlineJSONs.count, 1)
+        XCTAssertEqual(inlineM3Us.count, 1)
+        XCTAssertEqual(remoteURLs.count, 5, "Got remoteURLs: \(remoteURLs)")
+        XCTAssertFalse(remoteURLs.contains(where: { $0.contains("phimapi.com") || $0.contains("cdn.example.com") || $0.contains("live.example.com") }), "Internal JSON/M3U URLs must be masked and never shredded into standalone source URLs")
+        XCTAssertTrue(remoteURLs.allSatisfy { !$0.hasSuffix(",") && !$0.hasSuffix(".") && !$0.hasSuffix(")") && !$0.hasSuffix(";") && !$0.hasSuffix("!") })
+
+        // 3) Atomic `AppModel.commitBatchImport`: add -> skip unchanged -> merge new upstream
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v541-batch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let app = AppModel(storageDirectory: tmpDir, skipInitialBootWork: true)
+
+        let up1 = UpstreamDescriptor(id: "site.a", kind: .kkphim, displayName: "Site A", config: ["baseURL": .string("https://phimapi.com"), "repoURL": .string("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json")])
+        let manifestV1 = SourceManifest(
+            id: SourceID(rawValue: "test.v541.bundle"),
+            name: "Kho Test v5.41",
+            version: "1.0",
+            updateURL: URL(string: "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json"),
+            catalog: [],
+            home: nil,
+            design: nil,
+            upstreams: [up1]
+        )
+        let firstCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV1, isMergeBundle: true))], origin: .manualPaste)
+        XCTAssertEqual(firstCommit.addedSourceCount, 1)
+        XCTAssertEqual(firstCommit.skippedAlreadyInstalledCount, 0)
+        XCTAssertTrue(app.installedCanonicalSourceURLs().contains(k1))
+
+        // Re-committing identical bundle must be classified as `skippedAlreadyInstalled` with 0 mutations
+        let secondCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV1, isMergeBundle: true))], origin: .foregroundClipboard)
+        XCTAssertEqual(secondCommit.addedSourceCount, 0)
+        XCTAssertEqual(secondCommit.updatedSourceCount, 0)
+        XCTAssertEqual(secondCommit.skippedAlreadyInstalledCount, 1)
+
+        // Adding a 2nd upstream to the same bundle must merge cleanly (`updatedSourceCount == 1`, `addedUpstreamCount == 1`)
+        let up2 = UpstreamDescriptor(id: "site.b", kind: .ophim, displayName: "Site B", config: ["baseURL": .string("https://ophim1.com")])
+        var manifestV2 = manifestV1
+        manifestV2.upstreams = [up1, up2]
+        let thirdCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV2, isMergeBundle: true))], origin: .manualPaste)
+        XCTAssertEqual(thirdCommit.updatedSourceCount, 1)
+        XCTAssertEqual(thirdCommit.addedUpstreamCount, 1)
+        XCTAssertEqual(app.source(byID: manifestV1.id)?.upstreams.count, 2)
+    }
+
+    func testV541SourceDomainDetectorEditorialPartitionerAndZeroJumpLock() {
+        // 1) 9-domain deterministic classification & legacy `layoutPreset == nil` auto-healing
+        func makeSource(id: String, name: String, defaultAudioMode: String? = nil, upstreams: [UpstreamDescriptor] = []) -> SourceManifest {
+            SourceManifest(
+                id: SourceID(rawValue: id),
+                name: name,
+                version: "1.0",
+                catalog: [],
+                home: nil,
+                design: SourceDesignTheme(defaultLayout: "grid2"), // legacy source without layoutPreset
+                upstreams: upstreams,
+                defaultAudioMode: defaultAudioMode
+            )
+        }
+
+        let cinemaSrc = makeSource(id: "vax.meine.movie", name: "Meine Phim")
+        let animeSrc = makeSource(id: "vax.meine.anime", name: "Meine Anime")
+        let mangaSrc = makeSource(id: "keiyoushi.meine.manga", name: "Keiyoushi Truyện Tranh")
+        let novelSrc = makeSource(id: "vax.meine.novel", name: "Meine Tiểu Thuyết")
+        let audioSrc = makeSource(id: "meine.audio.bundle", name: "Meine Truyện Audio & ASMR", defaultAudioMode: "spokenWord")
+        let musicSrc = makeSource(id: "meine.music.bundle", name: "Meine Nhạc")
+        let clipsSrc = makeSource(id: "vax.meine.video_clips", name: "Meine Video & Clip")
+        let tvSrc = makeSource(id: "iptv.custom.vn", name: "Truyền hình IPTV", upstreams: [UpstreamDescriptor(id: "tv1", kind: .iptvM3U, config: ["m3uURL": .string("https://example.com/tv.m3u")])])
+        let shortSrc = makeSource(id: "vax.meine.short", name: "Meine Short")
+
+        XCTAssertEqual(SourceDomainDetector.detect(source: cinemaSrc), .cinema)
+        XCTAssertEqual(SourceDomainDetector.detect(source: animeSrc), .anime)
+        XCTAssertEqual(SourceDomainDetector.detect(source: mangaSrc), .manga)
+        XCTAssertEqual(SourceDomainDetector.detect(source: novelSrc), .novel)
+        XCTAssertEqual(SourceDomainDetector.detect(source: audioSrc), .spokenAudio)
+        XCTAssertEqual(SourceDomainDetector.detect(source: musicSrc), .music)
+        XCTAssertEqual(SourceDomainDetector.detect(source: clipsSrc), .videoClips)
+        XCTAssertEqual(SourceDomainDetector.detect(source: tvSrc), .liveTV)
+        XCTAssertEqual(SourceDomainDetector.detect(source: shortSrc), .shorts)
+
+        // Legacy `layoutPreset == nil` auto-heals to authentic domain visual profile
+        XCTAssertEqual(SourceDomainDetector.effectiveVisualProfile(for: mangaSrc).profile, .manga)
+        XCTAssertFalse(SourceDomainDetector.effectiveVisualProfile(for: mangaSrc).isMinimalPure)
+
+        // 2) Page-1 Starvation Guard (`mainWorks.count >= ceil(N * 0.42)`), Coverless Hero Exclusion, & `sort == .latest` Top Ranking Suppression
+        let page1Works: [CatalogWork] = (0..<20).map { idx in
+            let hasCover = idx != 0 // item 0 intentionally lacks coverURL — must NEVER enter Spotlight Hero, and must fall through to mainWorks!
+            let item = CatalogItem(
+                id: "item-\(idx)",
+                title: "Tác phẩm \(idx)",
+                subtitle: "2026 · Vietsub",
+                kind: .cinema,
+                symbol: "film",
+                coverURL: hasCover ? "https://cdn.example.com/poster-\(idx).jpg" : nil
+            )
+            return CatalogWork(
+                id: "work-\(idx)",
+                sourceID: cinemaSrc.id,
+                kind: .cinema,
+                title: item.title,
+                subtitle: item.subtitle,
+                coverURL: item.coverURL,
+                primaryItem: item,
+                episodes: [item],
+                chapters: []
+            )
+        }
+
+        let sections = SourceDomainDetector.defaultSections(for: .cinema)
+        let popularPlan = SourceEditorialPartitioner.partition(
+            works: page1Works,
+            profile: .cinema,
+            isMinimalPure: false,
+            sections: sections,
+            isFocusedFilterActive: false,
+            sort: .popular,
+            favoriteLiveChannelIDs: [],
+            lockedUpperIDs: nil
+        )
+        XCTAssertGreaterThanOrEqual(popularPlan.mainWorks.count, 9, "20-item Page 1 must reserve >= 42% (>= 9 items) for mainCollection")
+        let heroSlice = popularPlan.upperSlices.first(where: { $0.kind == .spotlightHero })
+        XCTAssertNotNil(heroSlice)
+        XCTAssertFalse(heroSlice?.works.contains(where: { $0.id == "work-0" }) == true, "Coverless work-0 must never be picked for Spotlight Hero")
+
+        // When `sort == .latest`, `topRanking` slice must be suppressed so chronological updates aren't mislabeled as #1-#10 Top Trending
+        let latestPlan = SourceEditorialPartitioner.partition(
+            works: page1Works,
+            profile: .cinema,
+            isMinimalPure: false,
+            sections: sections,
+            isFocusedFilterActive: false,
+            sort: .latest,
+            favoriteLiveChannelIDs: [],
+            lockedUpperIDs: nil
+        )
+        XCTAssertNil(latestPlan.upperSlices.first(where: { $0.kind == .topRanking }))
+
+        // 3) Page-1 -> Page-2 Zero-Jump Lock (`lockedUpperIDs` keeps upper sections 100% identical when 24 new Page-2 works append!)
+        let page2Extra: [CatalogWork] = (20..<44).map { idx in
+            let item = CatalogItem(
+                id: "item-\(idx)",
+                title: "Tác phẩm \(idx)",
+                subtitle: "2026",
+                kind: .cinema,
+                symbol: "film",
+                coverURL: "https://cdn.example.com/poster-\(idx).jpg"
+            )
+            return CatalogWork(
+                id: "work-\(idx)",
+                sourceID: cinemaSrc.id,
+                kind: .cinema,
+                title: item.title,
+                subtitle: item.subtitle,
+                coverURL: item.coverURL,
+                primaryItem: item,
+                episodes: [item],
+                chapters: []
+            )
+        }
+        let lockedPlanPage2 = SourceEditorialPartitioner.partition(
+            works: page1Works + page2Extra,
+            profile: .cinema,
+            isMinimalPure: false,
+            sections: sections,
+            isFocusedFilterActive: false,
+            sort: .popular,
+            favoriteLiveChannelIDs: [],
+            lockedUpperIDs: popularPlan.claimedUpperIDs
+        )
+        XCTAssertEqual(
+            popularPlan.upperSlices.map { $0.works.map(\.id) },
+            lockedPlanPage2.upperSlices.map { $0.works.map(\.id) },
+            "Infinite scroll Page 2 append must never mutate or jump Page 1 upper editorial slices"
+        )
+        XCTAssertEqual(lockedPlanPage2.mainWorks.count, popularPlan.mainWorks.count + 24)
+    }
+
+    func testV541TTMLSpecCompleteParserWordFusionAndFormatSignatureStyles() throws {
+        // 1) Spec-complete TTML parser: XML namespace prefixes (`tt:`), bare `&`, SMPTE 30fps frames, ticks (`t`), container-relative spans, `<ttm:agent>`, word-timed `x-translation`, and clean `x-bg`
+        let complexTTML = """
+        <tt:tt xmlns:tt="http://www.w3.org/ns/ttml"
+               xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+               xmlns:ttp="http://www.w3.org/ns/ttml#parameter"
+               xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+               ttp:tickRate="10000000"
+               ttp:frameRate="30"
+               itunes:timing="Word">
+          <tt:head>
+            <tt:metadata>
+              <ttm:agent type="person" xml:id="v1"/>
+              <ttm:agent type="person" xml:id="v2"/>
+              <ttm:agent type="group" xml:id="v1000"/>
+            </tt:metadata>
+          </tt:head>
+          <tt:body>
+            <tt:div begin="00:01:17.000" end="00:01:26.000">
+              <tt:p begin="00:01:17.000" end="00:01:20.000" ttm:agent="v1">
+                <tt:span begin="0.00s" end="0.50s">Rock & Roll</tt:span>
+                <tt:span begin="0.50s" end="1.20s">tonight</tt:span>
+                <tt:span ttm:role="x-translation"><tt:span begin="0.00s" end="0.50s">Cháy</tt:span> <tt:span begin="0.50s" end="1.20s">đêm nay</tt:span></tt:span>
+                <tt:span ttm:role="x-bg"><tt:span begin="1.25s" end="1.90s">(yeah yeah)</tt:span></tt:span>
+              </tt:p>
+              <tt:p begin="00:01:20:15" end="825000000t" ttm:agent="v2">
+                <tt:span begin="00:01:20:15" end="00:01:21.200">Hát</tt:span>
+                <tt:span begin="00:01:21.200" end="825000000t">vang</tt:span>
+              </tt:p>
+              <tt:p begin="00:01:23.000" end="00:01:25.500" ttm:agent="v1000">
+                <tt:span begin="00:01:23.000" end="00:01:24.200">Cùng</tt:span>
+                <tt:span begin="00:01:24.200" end="00:01:25.500">hòa ca</tt:span>
+              </tt:p>
+            </tt:div>
+          </tt:body>
+        </tt:tt>
+        """
+
+        let parsed = LyricParser.parseWithMode(complexTTML, formatHint: .ttml)
+        XCTAssertEqual(parsed.format, .ttml)
+        XCTAssertEqual(parsed.syncMode, .wordSynced)
+        XCTAssertEqual(parsed.format.precisionBadge(syncMode: parsed.syncMode), "TTML · TỪNG CHỮ")
+        XCTAssertEqual(parsed.lines.count, 3)
+
+        // Line 0: container-relative `<span begin="0.00s" end="0.50s">` inside `<p begin="77.0s">` must rebase to `77.00s..77.50s`!
+        let l0 = parsed.lines[0]
+        XCTAssertEqual(l0.agentRole, .primary)
+        XCTAssertEqual(l0.text, "Rock & Roll tonight")
+        XCTAssertEqual(l0.words.count, 2)
+        XCTAssertEqual(l0.words[0].startTime, 77.0, accuracy: 0.02)
+        XCTAssertEqual(l0.words[0].endTime, 77.5, accuracy: 0.02)
+        XCTAssertEqual(l0.words[1].startTime, 77.5, accuracy: 0.02)
+        XCTAssertEqual(l0.words[1].endTime, 78.2, accuracy: 0.02)
+        XCTAssertEqual(l0.translatedText, "Cháy đêm nay")
+        XCTAssertEqual(l0.backgroundLines.count, 1)
+        XCTAssertEqual(l0.backgroundLines.first?.text, "yeah yeah", "Outer parentheses on x-bg must be stripped so ((yeah yeah)) never renders")
+
+        // Line 1: SMPTE `00:01:20:15` at 30fps = `80.50s`, ticks `825000000t` at `10000000` = `82.50s`, `v2` = `.secondary`
+        let l1 = parsed.lines[1]
+        XCTAssertEqual(l1.agentRole, .secondary)
+        XCTAssertEqual(l1.time, 80.5, accuracy: 0.02)
+        XCTAssertEqual(l1.words.last?.endTime ?? 0, 82.5, accuracy: 0.02)
+
+        // Line 2: `v1000` (`type="group"`) = `.chorus`
+        XCTAssertEqual(parsed.lines[2].agentRole, .chorus)
+
+        // Line-only Apple Music TTML (`itunes:timing="Line"`) must report `.lineSynced` and `"TTML · THEO CÂU"`
+        let lineOnlyTTML = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Line">
+          <body><div>
+            <p begin="00:10.000" end="00:13.200">Ánh trăng khuya rơi trên phố vắng</p>
+            <p begin="00:14.000" end="00:17.200">Gió heo may mang theo nỗi nhớ</p>
+          </div></body>
+        </tt>
+        """
+        let lineParsed = LyricParser.parseWithMode(lineOnlyTTML, formatHint: .ttml)
+        XCTAssertEqual(lineParsed.syncMode, .lineSynced)
+        XCTAssertEqual(lineParsed.format.precisionBadge(syncMode: lineParsed.syncMode), "TTML · THEO CÂU")
+
+        // 2) Cross-Provider Word Fusion (`fuseWordTimingsIntoLineTTML`): +2.4s MV intro offset + repeated chorus immunity + 20s interlude stretch guard!
+        let ttmlBase: [LyricLine] = [
+            LyricLine(time: 10.0, text: "Ánh trăng khuya rơi trên phố", translatedText: "Late moonlight on the street", agent: "v1", backgroundLines: [LyricLine(time: 12.6, text: "phố khuya")], agentRole: .primary),
+            LyricLine(time: 14.0, text: "Cứ yêu đi đừng lo ngày mai", agent: "v1000", agentRole: .chorus),
+            LyricLine(time: 18.0, text: "Gió heo may mang theo nỗi nhớ", agent: "v2", agentRole: .secondary),
+            LyricLine(time: 22.0, text: "Đêm bình yên bên hiên nhà vắng", agent: "v1", agentRole: .primary),
+            // 20-second instrumental interlude gap (`22.0 -> 42.0`)!
+            LyricLine(time: 42.0, text: "Cứ yêu đi đừng lo ngày mai", agent: "v1000", agentRole: .chorus),
+            LyricLine(time: 46.0, text: "Bình minh lên xóa tan màn sương", agent: "v1", agentRole: .primary)
+        ]
+
+        func makeWordLine(baseTime: Double, words: [String]) -> LyricLine {
+            let spans: [LyricWord] = words.enumerated().map { idx, tok in
+                let st = baseTime + Double(idx) * 0.42
+                return LyricWord(text: tok, startTime: st, endTime: st + 0.38)
+            }
+            return LyricLine(time: baseTime, text: words.joined(separator: " "), words: spans)
+        }
+
+        let mvOffset = 2.40 // MV intro is +2.40s later than album TTML!
+        let peerWordLines: [LyricLine] = [
+            makeWordLine(baseTime: 10.0 + mvOffset, words: ["Ánh", "trăng", "khuya", "rơi", "trên", "phố"]),
+            makeWordLine(baseTime: 14.0 + mvOffset, words: ["Cứ", "yêu", "đi", "đừng", "lo", "ngày", "mai"]),
+            makeWordLine(baseTime: 18.0 + mvOffset, words: ["Gió", "heo", "may", "mang", "theo", "nỗi", "nhớ"]),
+            makeWordLine(baseTime: 22.0 + mvOffset, words: ["Đêm", "bình", "yên", "bên", "hiên", "nhà", "vắng"]),
+            makeWordLine(baseTime: 42.0 + mvOffset, words: ["Cứ", "yêu", "đi", "đừng", "lo", "ngày", "mai"]),
+            makeWordLine(baseTime: 46.0 + mvOffset, words: ["Bình", "minh", "lên", "xóa", "tan", "màn", "sương"])
+        ]
+
+        let fused = try XCTUnwrap(LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: ttmlBase, wordLines: peerWordLines))
+        XCTAssertEqual(fused.count, ttmlBase.count)
+        XCTAssertFalse(fused[0].words.isEmpty)
+        XCTAssertEqual(fused[0].words.first?.startTime ?? 0, 10.0, accuracy: 0.25, "MV +2.4s offset must be subtracted back onto album TTML clock")
+        XCTAssertEqual(fused[0].agentRole, .primary)
+        XCTAssertEqual(fused[0].translatedText, "Late moonlight on the street")
+        XCTAssertEqual(fused[0].backgroundLines.first?.text, "phố khuya")
+        // Pre-interlude line (`time: 22.0`, followed by `42.0` 20s later) must NEVER be stretched across the 20s instrumental gap!
+        let preInterludeEnd = try XCTUnwrap(fused[3].words.last?.endTime)
+        XCTAssertLessThanOrEqual(preInterludeEnd, 26.5, "Pre-interlude vocal line must never stretch across a 20s instrumental interlude")
+
+        // 3) `(feat. ...)` featured-artist extraction in `MeineMusicPluginEngine.strictLyricsTrackMatchScore` (`IMG_5324.png` case!)
+        let matchedFeatScore = MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+            targetTitle: "LAVIEM (feat. Quang Hùng MasterD) - TINH HÀ SAY HI",
+            targetArtist: "TINH HÀ SAY HI",
+            targetDuration: 214.0,
+            candidateTitle: "Laviem",
+            candidateArtist: "Quang Hùng MasterD",
+            candidateDuration: 213.2
+        )
+        XCTAssertNotNil(matchedFeatScore, "Featured artist inside title must match lyric provider crediting the solo artist")
+
+        let rejectedWrongArtist = MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+            targetTitle: "LAVIEM (feat. Quang Hùng MasterD) - TINH HÀ SAY HI",
+            targetArtist: "TINH HÀ SAY HI",
+            targetDuration: 214.0,
+            candidateTitle: "Laviem",
+            candidateArtist: "Sơn Tùng M-TP",
+            candidateDuration: 214.0
+        )
+        XCTAssertNil(rejectedWrongArtist, "Unrelated artist sharing only song title must still be strictly rejected")
+
+        // 4) Format-Signature Display Styles (`TTML`, `KRC`/`QRC`/`YRC`, `ELRC`, `LRC`)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .wordSynced), .appleVocalStage)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .lineSynced), .appleVocalStage)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .krc, syncMode: .wordSynced), .karaokeNeonBounce)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .qrc, syncMode: .wordSynced), .karaokeNeonBounce)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .yrc, syncMode: .wordSynced), .karaokeNeonBounce)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .elrc, syncMode: .wordSynced), .enhancedWordCascade)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .lrc, syncMode: .lineSynced), .editorialCinemaWave)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .plain, syncMode: .unsynced), .standard)
     }
 }

@@ -109,6 +109,7 @@ struct AudioPlayerView: View {
     @State private var lyricFontScale: Double = 1.0
     @State private var lyricTimeOffset: Double = 0
     @State private var isSearchingAllLyricsAPIs = false
+    @State private var userPinnedLyricOptionForTrack: Bool = false
     @State private var backdropMode: AudioBackdropMode = .blurredArtwork
 
     private var effectiveLyricTimeOffset: Double {
@@ -447,7 +448,14 @@ struct AudioPlayerView: View {
                 await refreshPreblurredBackdropIfActive()
             }
             .onChange(of: parsedLines) { _, _ in syncActiveLyricsToApp() }
-            .onChange(of: lyricSyncMode) { _, _ in syncActiveLyricsToApp() }
+            .onChange(of: lyricSyncMode) { _, _ in
+                applyAutoFormatLyricStyleIfEnabled()
+                syncActiveLyricsToApp()
+            }
+            .onChange(of: lyricFormat) { _, _ in
+                applyAutoFormatLyricStyleIfEnabled()
+                syncActiveLyricsToApp()
+            }
             .onChange(of: aiTranslatedLines) { _, _ in syncActiveLyricsToApp() }
             .onChange(of: showAITranslation) { _, _ in syncActiveLyricsToApp() }
             .onChange(of: lyricTimeOffset) { _, _ in syncActiveLyricsToApp() }
@@ -1993,18 +2001,73 @@ struct AudioPlayerView: View {
     /// Resolves the concrete kinetic/display effect without letting legacy `.fullScreenFlow` wipe the animation style.
     private var activeLyricEffect: LyricDisplayStyle {
         if lyricViewStyle == .fullScreenFlow {
-            return .karaokeSweep
+            return LyricDisplayStyle.signatureStyle(for: lyricFormat, syncMode: lyricSyncMode)
         }
         return lyricViewStyle
     }
 
+    private static func lyricFormatStyleKey(format: LyricFormat, syncMode: LyricSyncMode) -> String {
+        "\(format.rawValue)_\(syncMode == .wordSynced ? "word" : "line")"
+    }
+
+    private var currentLyricFormatStyleKey: String {
+        Self.lyricFormatStyleKey(format: lyricFormat, syncMode: lyricSyncMode)
+    }
+
+    private var autoFormatLyricStyleBinding: Binding<Bool> {
+        Binding(
+            get: { app.audioLyricAutoMatchFormat },
+            set: { enabled in
+                HapticTap.selection()
+                app.audioLyricAutoMatchFormat = enabled
+                if enabled {
+                    applyAutoFormatLyricStyleIfEnabled()
+                }
+                app.persistSoon()
+            }
+        )
+    }
+
+    private func applyAutoFormatLyricStyleIfEnabled(format: LyricFormat? = nil, syncMode: LyricSyncMode? = nil) {
+        guard app.audioLyricAutoMatchFormat else { return }
+        let fmt = format ?? lyricFormat
+        let mode = syncMode ?? lyricSyncMode
+        let formatKey = Self.lyricFormatStyleKey(format: fmt, syncMode: mode)
+        let resolved = app.audioLyricStyleByFormat[formatKey]
+            ?? LyricDisplayStyle.signatureStyle(for: fmt, syncMode: mode)
+        if lyricViewStyle != resolved {
+            lyricViewStyle = resolved
+        }
+        if app.audioLyricDisplayStyle != resolved {
+            app.audioLyricDisplayStyle = resolved
+        }
+    }
+
+    private func recordManualLyricStyleSelection(_ style: LyricDisplayStyle) {
+        guard style != .fullScreenFlow else { return }
+        lyricViewStyle = style
+        app.audioLyricDisplayStyle = style
+        if app.audioLyricAutoMatchFormat {
+            app.audioLyricStyleByFormat[currentLyricFormatStyleKey] = style
+        }
+        app.persistSoon()
+    }
+
     private func openLyrics(style: LyricDisplayStyle? = nil) {
-        let requested = style ?? lyricViewStyle
+        let requested: LyricDisplayStyle
+        if app.audioLyricAutoMatchFormat && !lines.isEmpty && style != .fullScreenFlow {
+            let formatKey = currentLyricFormatStyleKey
+            requested = app.audioLyricStyleByFormat[formatKey]
+                ?? LyricDisplayStyle.signatureStyle(for: lyricFormat, syncMode: lyricSyncMode)
+        } else {
+            requested = style ?? lyricViewStyle
+        }
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
             if requested == .fullScreenFlow {
                 isImmersiveFullScreen = true
             } else {
                 lyricViewStyle = requested
+                app.audioLyricDisplayStyle = requested
                 isImmersiveFullScreen = false
             }
             lyricsFull = true
@@ -2032,9 +2095,7 @@ struct AudioPlayerView: View {
             enterImmersiveFullScreenLyrics()
             return
         }
-        app.audioLyricDisplayStyle = style
-        app.persistSoon()
-        lyricViewStyle = style
+        recordManualLyricStyleSelection(style)
         isImmersiveFullScreen = false
         lyricsFull = true
         fullScreenHintTask?.cancel()
@@ -2266,6 +2327,11 @@ struct AudioPlayerView: View {
             MeineGlassContainer(spacing: 8) {
                 HStack(spacing: 6) {
                     Menu {
+                        Section {
+                            Toggle(isOn: autoFormatLyricStyleBinding) {
+                                Label("Tự động hiệu ứng theo định dạng", systemImage: "wand.and.stars")
+                            }
+                        }
                         Section("Hiệu ứng chạy lời") {
                             ForEach(LyricDisplayStyle.effectStyles) { style in
                                 Button {
@@ -2601,11 +2667,19 @@ struct AudioPlayerView: View {
                 Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
             }
             Menu {
+                Toggle(isOn: autoFormatLyricStyleBinding) {
+                    Label("Tự động hiệu ứng theo định dạng", systemImage: "wand.and.stars")
+                }
+                Divider()
                 ForEach(LyricDisplayStyle.effectStyles) { style in
                     Button {
                         switchLyricStyle(to: style)
                     } label: {
-                        Label(style.title, systemImage: style.symbol)
+                        if activeLyricEffect == style {
+                            Label(style.title, systemImage: "checkmark")
+                        } else {
+                            Label(style.title, systemImage: style.symbol)
+                        }
                     }
                 }
                 Divider()
@@ -3075,7 +3149,7 @@ struct AudioPlayerView: View {
                                 activeLineID: activeLine,
                                 isSynced: lyricsAreSynced,
                                 unsyncedPreview: unsyncedLyricPreview,
-                                lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
+                                lyricBadge: lines.isEmpty ? nil : lyricFormat.precisionBadge(syncMode: lyricSyncMode),
                                 stageInk: stageInk,
                                 secondaryInk: stageSecondaryInk,
                                 accent: stageAccent,
@@ -3300,6 +3374,79 @@ struct AudioPlayerView: View {
         return 3.8
     }
 
+    private func resolveMultiAgentStageRoles(in targetLines: [LyricLine]) -> (hasMultiAgent: Bool, primaryAgentID: String?) {
+        let hasExplicitRole = targetLines.contains { $0.agentRole != .primary }
+        var uniqueAgents: [String] = []
+        for rawAgent in targetLines.compactMap(\.agent) where !rawAgent.isEmpty {
+            if !uniqueAgents.contains(rawAgent) {
+                uniqueAgents.append(rawAgent)
+            }
+        }
+        return (hasExplicitRole || uniqueAgents.count > 1, uniqueAgents.first)
+    }
+
+    private func resolvedExplicitAgentRole(
+        for line: LyricLine,
+        hasMultiAgent: Bool,
+        primaryAgentID: String?
+    ) -> LyricAgentRole? {
+        if line.agentRole != .primary {
+            return line.agentRole
+        }
+        if hasMultiAgent {
+            if let agent = line.agent, !agent.isEmpty, let primaryAgentID, agent != primaryAgentID {
+                return .secondary
+            }
+            return .primary
+        }
+        return nil
+    }
+
+    private static func textAlignment(for role: LyricAgentRole?, fallback: TextAlignment) -> TextAlignment {
+        guard let role else { return fallback }
+        switch role {
+        case .primary: return .leading
+        case .secondary: return .trailing
+        case .chorus: return .center
+        }
+    }
+
+    private static func frameAlignment(for role: LyricAgentRole?, fallback: Alignment) -> Alignment {
+        guard let role else { return fallback }
+        switch role {
+        case .primary: return .leading
+        case .secondary: return .trailing
+        case .chorus: return .center
+        }
+    }
+
+    private static func horizontalAlignment(for role: LyricAgentRole?, fallback: HorizontalAlignment) -> HorizontalAlignment {
+        guard let role else { return fallback }
+        switch role {
+        case .primary: return .leading
+        case .secondary: return .trailing
+        case .chorus: return .center
+        }
+    }
+
+    private static func unitPointAnchor(for alignment: Alignment) -> UnitPoint {
+        switch alignment {
+        case .leading: return .leading
+        case .trailing: return .trailing
+        default: return .center
+        }
+    }
+
+    private static func cleanWhisperDisplayText(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while (s.hasPrefix("(") && s.hasSuffix(")")) || (s.hasPrefix("（") && s.hasSuffix("）")) {
+            let inner = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.isEmpty { break }
+            s = inner
+        }
+        return s
+    }
+
     private func centerSpotlightLyricsStage(fullScreen: Bool) -> some View {
         let currentActive = activeLine
         let activeIdx = lines.firstIndex(where: { $0.id == currentActive })
@@ -3307,6 +3454,10 @@ struct AudioPlayerView: View {
         let activeObj: LyricLine? = activeIdx.map { lines[$0] }
         let nextLine1: LyricLine? = activeIdx.flatMap { $0 + 1 < lines.count ? lines[$0 + 1] : nil }
         let nextLine2: LyricLine? = activeIdx.flatMap { $0 + 2 < lines.count ? lines[$0 + 2] : nil }
+        let agentInfo = resolveMultiAgentStageRoles(in: lines)
+        let spotlightKineticStyle: LyricDisplayStyle = (activeLyricEffect == .centerSpotlight)
+            ? LyricDisplayStyle.signatureStyle(for: lyricFormat, syncMode: lyricSyncMode)
+            : activeLyricEffect
 
         return VStack(spacing: fullScreen ? 24 : 18) {
             Spacer(minLength: 8)
@@ -3314,6 +3465,7 @@ struct AudioPlayerView: View {
             // Previous Verse Echo (tap to jump back or exit in portrait full-screen)
             Group {
                 if let prev = prevLine {
+                    let prevRole = resolvedExplicitAgentRole(for: prev, hasMultiAgent: agentInfo.hasMultiAgent, primaryAgentID: agentInfo.primaryAgentID)
                     Button {
                         if fullScreen && !currentIsLandscape {
                             closeFullLyrics()
@@ -3325,10 +3477,10 @@ struct AudioPlayerView: View {
                         Text(prev.text)
                             .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: (fullScreen ? 20 : 17) * lyricFontScale, fallbackDesign: .default).weight(.medium))
                             .foregroundStyle(stageSecondaryInk.opacity(0.44))
-                            .multilineTextAlignment(.center)
+                            .multilineTextAlignment(Self.textAlignment(for: prevRole, fallback: .center))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: Self.frameAlignment(for: prevRole, fallback: .center))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -3337,15 +3489,21 @@ struct AudioPlayerView: View {
                 }
             }
 
-            // Center Spotlight Active Verse (60Hz Word-by-Word Kinetic Renderer)
+            // Center Spotlight Active Verse (120Hz ProMotion Word-by-Word Kinetic Renderer)
             Group {
                 if let active = activeObj {
+                    let activeRole = resolvedExplicitAgentRole(
+                        for: active,
+                        hasMultiAgent: agentInfo.hasMultiAgent,
+                        primaryAgentID: agentInfo.primaryAgentID
+                    )
                     ActiveKineticLyricRowView(
                         line: active,
                         nextLineTime: nextLine1?.time,
                         translation: effectiveTranslation(for: active),
-                        displayStyle: .karaokeSweep,
+                        displayStyle: spotlightKineticStyle,
                         syncMode: lyricSyncMode,
+                        lyricFormat: lyricFormat,
                         chibi: app.audioLyricChibi,
                         customChibiID: app.audioCustomChibiID,
                         isPlaying: engine.playing,
@@ -3354,9 +3512,13 @@ struct AudioPlayerView: View {
                         secondaryInk: stageSecondaryInk,
                         fontName: app.theme.lyricFontName,
                         fontSize: (fullScreen ? 32 : 28) * lyricFontScale,
-                        centered: true,
-                        isSecondaryDuetAgent: false,
+                        centered: activeRole == nil || activeRole == .chorus,
+                        isSecondaryDuetAgent: activeRole == .secondary,
+                        agentRole: activeRole,
                         userAlignment: .center,
+                        vocalEnergyProvider: {
+                            engine.liveVocalEnergy()
+                        },
                         liveTimeProvider: { date in
                             (scrubState.previewSeconds ?? engine.currentLiveSeconds(at: date)) + effectiveLyricTimeOffset
                         }
@@ -3383,13 +3545,12 @@ struct AudioPlayerView: View {
                     )
                 } else {
                     VStack(spacing: 12) {
-                        HStack(spacing: 10) {
-                            ForEach(0..<3, id: \.self) { _ in
-                                Circle()
-                                    .fill(lyricHighlightAccent.opacity(engine.playing ? 0.85 : 0.45))
-                                    .frame(width: 9, height: 9)
-                            }
-                        }
+                        LyricInterludeBreathingDotsView(
+                            isPlaying: engine.playing,
+                            accent: lyricHighlightAccent,
+                            dotSize: 9,
+                            spacing: 10
+                        )
                         if let first = lines.first {
                             Text(first.text)
                                 .font(.title3.weight(.semibold))
@@ -3405,6 +3566,7 @@ struct AudioPlayerView: View {
             // Upcoming 2 Lines Preview (tap to jump ahead or exit in portrait full-screen)
             VStack(spacing: 10) {
                 if let next1 = nextLine1 {
+                    let next1Role = resolvedExplicitAgentRole(for: next1, hasMultiAgent: agentInfo.hasMultiAgent, primaryAgentID: agentInfo.primaryAgentID)
                     Button {
                         if fullScreen && !currentIsLandscape {
                             closeFullLyrics()
@@ -3416,15 +3578,16 @@ struct AudioPlayerView: View {
                         Text(next1.text)
                             .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: (fullScreen ? 21 : 18) * lyricFontScale, fallbackDesign: .default).weight(.medium))
                             .foregroundStyle(stageInk.opacity(0.52))
-                            .multilineTextAlignment(.center)
+                            .multilineTextAlignment(Self.textAlignment(for: next1Role, fallback: .center))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: Self.frameAlignment(for: next1Role, fallback: .center))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 if let next2 = nextLine2 {
+                    let next2Role = resolvedExplicitAgentRole(for: next2, hasMultiAgent: agentInfo.hasMultiAgent, primaryAgentID: agentInfo.primaryAgentID)
                     Button {
                         if fullScreen && !currentIsLandscape {
                             closeFullLyrics()
@@ -3436,9 +3599,9 @@ struct AudioPlayerView: View {
                         Text(next2.text)
                             .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: (fullScreen ? 17 : 15) * lyricFontScale, fallbackDesign: .default))
                             .foregroundStyle(stageSecondaryInk.opacity(0.32))
-                            .multilineTextAlignment(.center)
+                            .multilineTextAlignment(Self.textAlignment(for: next2Role, fallback: .center))
                             .lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: Self.frameAlignment(for: next2Role, fallback: .center))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -3461,11 +3624,17 @@ struct AudioPlayerView: View {
         let effectiveCentered = centered || displayStyle.isCenteredStyle
         let rowSpacing: CGFloat = {
             if fullScreenFlow { return 26 }
+            if displayStyle == .appleVocalStage { return lyricsFull ? 22 : 16 }
+            if displayStyle == .editorialCinemaWave { return lyricsFull ? 22 : 16 }
             if displayStyle == .bilingualFocus { return 16 }
             if displayStyle == .editorialWave { return 22 }
             if displayStyle == .kineticFlip { return 24 }
             return lyricsFull ? 20 : 14
         }()
+        let allowStaticDepthBlur = displayStyle == .appleVocalStage
+            && lyricsAreSynced
+            && !reduceMotion
+            && !ProcessInfo.processInfo.isLowPowerModeEnabled
 
         return ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
@@ -3566,33 +3735,45 @@ struct AudioPlayerView: View {
                         }
 
                         if lyricsAreSynced && currentActive < 0 {
-                            HStack(spacing: 8) {
-                                ForEach(0..<3, id: \.self) { _ in
-                                    Circle()
-                                        .fill(stageInk.opacity(engine.playing ? 0.65 : 0.35))
-                                        .frame(width: 8, height: 8)
-                                }
-                            }
+                            LyricInterludeBreathingDotsView(
+                                isPlaying: engine.playing,
+                                accent: displayStyle == .appleVocalStage ? stageInk : lyricHighlightAccent,
+                                dotSize: 8,
+                                spacing: 8
+                            )
                             .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 8)
                             .id(-1)
                         }
 
-                        let allAgents = lines.compactMap(\.agent)
-                        let hasDuet = Set(allAgents).count > 1
-                        let primaryAgent = allAgents.first
+                        let agentInfo = resolveMultiAgentStageRoles(in: lines)
+                        let fallbackRowAlign: Alignment = effectiveCentered ? .center : app.audioLyricAlignment.frameAlignment
 
                         ForEach(Array(lines.enumerated()), id: \.element.id) { idx, line in
                             let isActive = lyricsAreSynced ? (line.id == currentActive) : true
                             let nextTime = (idx + 1 < lines.count) ? lines[idx + 1].time : nil
-                            let isSecondaryDuet = hasDuet && line.agent != nil && line.agent != primaryAgent
-                            let signedDistance = lyricsAreSynced ? (line.id - max(0, currentActive)) : 0
-                            let distance = abs(signedDistance)
+                            let explicitRole = resolvedExplicitAgentRole(
+                                for: line,
+                                hasMultiAgent: agentInfo.hasMultiAgent,
+                                primaryAgentID: agentInfo.primaryAgentID
+                            )
+                            let isSecondaryDuet = (explicitRole == .secondary)
+                            let rowFrameAlignment = Self.frameAlignment(for: explicitRole, fallback: fallbackRowAlign)
+                            let signedDistance = lyricsAreSynced
+                                ? (currentActive < 0 ? (line.id + 1) : (line.id - currentActive))
+                                : 0
+                            let distance = max(1, abs(signedDistance))
                             let lineOpacity: Double = !lyricsAreSynced
                                 ? 0.92
                                 : (isActive ? 1.0 : max(fullScreenFlow ? 0.24 : 0.30, (displayStyle == .bilingualFocus ? 0.66 : 0.58) - Double(distance) * 0.11))
+                            let depthBlurRadius: CGFloat = (allowStaticDepthBlur && !isActive)
+                                ? (distance == 1 ? 1.0 : (distance == 2 ? 2.0 : 3.2))
+                                : 0
+                            let inactiveScale: CGFloat = (!isActive && lyricsAreSynced && displayStyle == .editorialCinemaWave && !reduceMotion)
+                                ? 0.96
+                                : 1.0
 
-                            // Active line uses isolated 60Hz TimelineView + Chibi rail while non-active rows stay 0Hz!
+                            // Active line uses isolated 120Hz ProMotion TimelineView + Chibi rail while non-active rows stay 0Hz!
                             lyricRowView(
                                 line: line,
                                 nextLineTime: nextTime,
@@ -3600,11 +3781,14 @@ struct AudioPlayerView: View {
                                 centered: effectiveCentered,
                                 fullScreenFlow: fullScreenFlow,
                                 displayStyle: displayStyle,
-                                isSecondaryDuetAgent: isSecondaryDuet
+                                isSecondaryDuetAgent: isSecondaryDuet,
+                                explicitAgentRole: explicitRole
                             )
                             .padding(.horizontal, fullScreenFlow ? 10 : 4)
+                            .scaleEffect(inactiveScale, anchor: Self.unitPointAnchor(for: rowFrameAlignment))
+                            .blur(radius: depthBlurRadius)
                             .opacity(lineOpacity)
-                            .frame(maxWidth: .infinity, alignment: isSecondaryDuet ? .trailing : app.audioLyricAlignment.frameAlignment)
+                            .frame(maxWidth: .infinity, alignment: rowFrameAlignment)
                             .id(line.id)
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -3689,7 +3873,8 @@ struct AudioPlayerView: View {
         centered: Bool,
         fullScreenFlow: Bool,
         displayStyle: LyricDisplayStyle = .standard,
-        isSecondaryDuetAgent: Bool = false
+        isSecondaryDuetAgent: Bool = false,
+        explicitAgentRole: LyricAgentRole? = nil
     ) -> some View {
         let baseSize: Double = fullScreenFlow
             ? (isActive ? 29 : 21)
@@ -3706,6 +3891,7 @@ struct AudioPlayerView: View {
                 translation: translation,
                 displayStyle: displayStyle,
                 syncMode: lyricSyncMode,
+                lyricFormat: lyricFormat,
                 chibi: app.audioLyricChibi,
                 customChibiID: app.audioCustomChibiID,
                 isPlaying: engine.playing,
@@ -3716,7 +3902,11 @@ struct AudioPlayerView: View {
                 fontSize: scaledSize,
                 centered: centered,
                 isSecondaryDuetAgent: isSecondaryDuetAgent,
+                agentRole: explicitAgentRole,
                 userAlignment: app.audioLyricAlignment,
+                vocalEnergyProvider: {
+                    engine.liveVocalEnergy()
+                },
                 liveTimeProvider: { date in
                     (scrubState.previewSeconds ?? engine.currentLiveSeconds(at: date)) + effectiveLyricTimeOffset
                 }
@@ -3742,21 +3932,34 @@ struct AudioPlayerView: View {
                     .padding(.vertical, 4)
             }
         } else {
-            let inactiveAlign: HorizontalAlignment = isSecondaryDuetAgent ? .trailing : app.audioLyricAlignment.swiftUIAlignment
-            let inactiveTextAlign: TextAlignment = isSecondaryDuetAgent ? .trailing : app.audioLyricAlignment.textAlignment
+            let fallbackHoriz: HorizontalAlignment = centered ? .center : app.audioLyricAlignment.swiftUIAlignment
+            let fallbackText: TextAlignment = centered ? .center : app.audioLyricAlignment.textAlignment
+            let inactiveAlign = Self.horizontalAlignment(for: explicitAgentRole ?? (isSecondaryDuetAgent ? .secondary : nil), fallback: fallbackHoriz)
+            let inactiveTextAlign = Self.textAlignment(for: explicitAgentRole ?? (isSecondaryDuetAgent ? .secondary : nil), fallback: fallbackText)
 
             VStack(alignment: inactiveAlign, spacing: 6) {
                 Text(line.text)
-                    .font(font.weight(displayStyle == .bilingualFocus || displayStyle == .kineticFlip ? .semibold : .medium))
+                    .font(font.weight(displayStyle == .bilingualFocus || displayStyle == .kineticFlip || displayStyle == .appleVocalStage || displayStyle == .editorialCinemaWave ? .semibold : .medium))
                     .foregroundStyle(stageInk.opacity(0.66))
                     .fixedSize(horizontal: false, vertical: true)
 
                 if !line.backgroundLines.isEmpty {
                     ForEach(line.backgroundLines) { bg in
-                        Text("(\(bg.text))")
-                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(11, scaledSize * 0.72), fallbackDesign: .default).italic())
-                            .foregroundStyle(stageSecondaryInk.opacity(0.62))
-                            .fixedSize(horizontal: false, vertical: true)
+                        let cleanBg = Self.cleanWhisperDisplayText(bg.text)
+                        if displayStyle == .appleVocalStage {
+                            Text(cleanBg)
+                                .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(11, scaledSize * 0.72), fallbackDesign: .default).italic())
+                                .foregroundStyle(stageSecondaryInk.opacity(0.68))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(stageInk.opacity(0.07), in: Capsule())
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("(\(cleanBg))")
+                                .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(11, scaledSize * 0.72), fallbackDesign: .default).italic())
+                                .foregroundStyle(stageSecondaryInk.opacity(0.62))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 
@@ -3866,7 +4069,6 @@ struct AudioPlayerView: View {
         for (idx, word) in words.enumerated() {
             let end = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
             let progress = min(max((now - word.time) / (end - word.time), 0), 1)
-            let isLit = progress > 0.02
             let opacity: Double
             if progress >= 0.85 {
                 opacity = 1.0
@@ -3883,7 +4085,7 @@ struct AudioPlayerView: View {
                 resolvedColor = stageInk.opacity(opacity)
             }
             let segment = Text(word.text + spacer)
-                .font(font.weight(isLit ? .bold : .medium))
+                .font(font.weight(.bold))
                 .foregroundColor(resolvedColor)
             combined = combined + segment
         }
@@ -4543,7 +4745,7 @@ struct AudioPlayerView: View {
                 Text("Tuỳ chỉnh lời bài hát")
                     .font(.headline)
                 Spacer()
-                Text(lyricFormat.badge)
+                Text(lyricFormat.precisionBadge(syncMode: lyricSyncMode))
                     .font(.system(.caption2, design: .monospaced).weight(.bold))
                     .foregroundStyle(app.theme.filledAccentColor)
                     .padding(.horizontal, 8)
@@ -4618,6 +4820,7 @@ struct AudioPlayerView: View {
                 chipFill: app.theme.chipUnselectedFill,
                 borderColor: app.theme.hairlineBorderColor,
                 onSelectOption: { opt in
+                    userPinnedLyricOptionForTrack = true
                     if app.isLyricsDisabled(forTrackID: current.id) {
                         app.setLyricsDisabled(false, forTrackID: current.id)
                     }
@@ -4636,8 +4839,33 @@ struct AudioPlayerView: View {
 
             // 1. Format-Matched Kinetic Lyric Effects + Chibi Companion
             let recommendedSet = Set(LyricDisplayStyle.recommendedStyles(for: lyricFormat, syncMode: lyricSyncMode))
-            let bestSuggested = LyricDisplayStyle.defaultStyle(for: lyricFormat, syncMode: lyricSyncMode)
+            let bestSuggested = LyricDisplayStyle.signatureStyle(for: lyricFormat, syncMode: lyricSyncMode)
             VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: autoFormatLyricStyleBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("Tự động hiệu ứng theo định dạng")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                        }
+                        Text("Tự chuyển \(bestSuggested.title) cho \(lyricFormat.precisionBadge(syncMode: lyricSyncMode))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .tint(app.theme.filledAccentColor)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+                )
+
                 HStack {
                     Text("Hiệu ứng chạy lời")
                         .font(.subheadline.weight(.semibold))
@@ -4645,6 +4873,7 @@ struct AudioPlayerView: View {
                     if activeLyricEffect != bestSuggested {
                         Button {
                             HapticTap.selection()
+                            app.audioLyricStyleByFormat.removeValue(forKey: currentLyricFormatStyleKey)
                             lyricViewStyle = bestSuggested
                             app.audioLyricDisplayStyle = bestSuggested
                             app.persistSoon()
@@ -4673,9 +4902,7 @@ struct AudioPlayerView: View {
                         let isRecommended = recommendedSet.contains(style)
                         Button {
                             HapticTap.selection()
-                            lyricViewStyle = style
-                            app.audioLyricDisplayStyle = style
-                            app.persistSoon()
+                            recordManualLyricStyleSelection(style)
                         } label: {
                             HStack(spacing: 4) {
                                 Label(style.title, systemImage: style.symbol)
@@ -6100,6 +6327,7 @@ struct AudioPlayerView: View {
                     lyricSyncMode = app.activeLyrics.syncMode
                     lyricFormat = app.activeLyrics.format
                     aiTranslatedLines = app.activeLyrics.aiTranslations
+                    applyAutoFormatLyricStyleIfEnabled(format: app.activeLyrics.format, syncMode: app.activeLyrics.syncMode)
                     syncTrackedActiveLine()
                 }
                 if !app.activeLyrics.artworkPalette.isEmpty {
@@ -6484,13 +6712,18 @@ struct AudioPlayerView: View {
             let decodedText: String? = KRCBinaryDecoder.isBinaryKRC(data)
                 ? KRCBinaryDecoder.decodeIfBinaryKRC(data)
                 : TextEncodingDecoder.decode(data)
+            let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+            let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
             let opt = LyricTrackOption(
                 id: "import:\(url.lastPathComponent):\(UUID().uuidString.prefix(6))",
                 label: "\(parsed.format.badge) · \(url.deletingPathExtension().lastPathComponent)",
                 formatRaw: parsed.format.rawValue,
                 url: nil,
                 inlineText: decodedText,
-                isEmbedded: false
+                isEmbedded: false,
+                isWordSynced: parsed.syncMode == .wordSynced,
+                hasTranslation: hasTrans,
+                previewLine: preview
             )
             added.append(opt)
         }
@@ -6509,6 +6742,146 @@ struct AudioPlayerView: View {
             selectLyricOption(first)
         }
         app.showHUD("Đã thêm \(added.count) định dạng lời · Có thể đổi định dạng bất cứ lúc nào")
+    }
+
+    private static func normalizeLineForTranslationRemap(_ text: String) -> String {
+        let folded = text
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+            .lowercased()
+        var scalars = String.UnicodeScalarView()
+        var lastSpace = true
+        for sc in folded.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(sc) {
+                scalars.append(sc)
+                lastSpace = false
+            } else if !lastSpace {
+                scalars.append(" ")
+                lastSpace = true
+            }
+        }
+        return String(scalars).trimmingCharacters(in: .whitespaces)
+    }
+
+    private func remapAITranslations(
+        existingTranslations: [Int: String],
+        oldLines: [LyricLine],
+        newLines: [LyricLine]
+    ) -> [Int: String] {
+        guard !existingTranslations.isEmpty, !oldLines.isEmpty, !newLines.isEmpty else { return [:] }
+        var queuesByNorm: [String: [String]] = [:]
+        var firstByNorm: [String: String] = [:]
+        for old in oldLines {
+            guard let trans = existingTranslations[old.id], !trans.isEmpty else { continue }
+            let key = Self.normalizeLineForTranslationRemap(old.text)
+            guard !key.isEmpty else { continue }
+            queuesByNorm[key, default: []].append(trans)
+            if firstByNorm[key] == nil {
+                firstByNorm[key] = trans
+            }
+        }
+        var cursorByNorm: [String: Int] = [:]
+        var remapped: [Int: String] = [:]
+        for line in newLines {
+            let key = Self.normalizeLineForTranslationRemap(line.text)
+            guard !key.isEmpty else { continue }
+            if let list = queuesByNorm[key] {
+                let idx = cursorByNorm[key, default: 0]
+                if idx < list.count {
+                    remapped[line.id] = list[idx]
+                    cursorByNorm[key] = idx + 1
+                } else if let fallback = firstByNorm[key] {
+                    remapped[line.id] = fallback
+                }
+            }
+        }
+        return remapped
+    }
+
+    private func attemptCrossProviderTTMLWordFusion(
+        ttmlLines: [LyricLine],
+        excludingOptionID: String?
+    ) -> [LyricLine]? {
+        guard !ttmlLines.isEmpty else { return nil }
+        let sortedPeers = availableLyricOptions
+            .filter { $0.id != excludingOptionID }
+            .sorted { optionSyncRank($0) > optionSyncRank($1) }
+        for peer in sortedPeers {
+            let peerFmt = LyricFormat(rawValue: peer.formatRaw.lowercased())
+            let rawText: String?
+            if let inline = peer.inlineText, !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rawText = LyricsAPIResolver.extractLyrics(from: Data(inline.utf8)) ?? inline
+            } else if let rawURL = peer.url, rawURL.hasPrefix("inline-lyrics:") {
+                rawText = String(rawURL.dropFirst("inline-lyrics:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                rawText = nil
+            }
+            guard let rawText, !rawText.isEmpty else { continue }
+            let peerParsed = LyricParser.parseWithMode(rawText, formatHint: peerFmt)
+            guard peerParsed.syncMode == .wordSynced, !peerParsed.lines.isEmpty else { continue }
+            if let fused = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: ttmlLines, wordLines: peerParsed.lines) {
+                return fused
+            }
+        }
+        return nil
+    }
+
+    private func markOptionHydratedSyncState(
+        optionID: String,
+        format: LyricFormat,
+        isWordSynced: Bool,
+        inlineText: String? = nil,
+        hasTranslation: Bool? = nil,
+        previewLine: String? = nil
+    ) {
+        guard let idx = availableLyricOptions.firstIndex(where: { $0.id == optionID }) else { return }
+        var updated = availableLyricOptions[idx]
+        updated.formatRaw = format.rawValue
+        updated.isWordSynced = isWordSynced
+        if let inlineText, updated.inlineText == nil {
+            updated.inlineText = inlineText
+        }
+        if let hasTranslation {
+            updated.hasTranslation = hasTranslation
+        }
+        if let previewLine, (updated.previewLine?.isEmpty ?? true) {
+            updated.previewLine = previewLine
+        }
+        availableLyricOptions[idx] = updated
+        availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+    }
+
+    private func performLiveHotUpgrade(
+        optionID: String,
+        upgradedLines: [LyricLine],
+        upgradedFormat: LyricFormat,
+        upgradedSyncMode: LyricSyncMode
+    ) {
+        let trackID = current.id
+        let preservedAI = remapAITranslations(
+            existingTranslations: aiTranslatedLines,
+            oldLines: parsedLines,
+            newLines: upgradedLines
+        )
+        lyricOptionLoadTask?.cancel()
+        lyricOptionLoadTask = nil
+        let loadToken = UUID()
+        activeLyricLoadToken = loadToken
+        selectedLyricOptionID = optionID
+        parsedLines = upgradedLines
+        lyricSyncMode = upgradedSyncMode
+        lyricFormat = upgradedFormat
+        aiTranslatedLines = preservedAI
+        loadingLyrics = false
+        applyAutoFormatLyricStyleIfEnabled(format: upgradedFormat, syncMode: upgradedSyncMode)
+        syncTrackedActiveLine(at: engine.currentLiveSeconds(at: Date()))
+        if preservedAI.isEmpty && !translatingLyrics {
+            restoreCachedAITranslationIfAvailable(
+                for: trackID,
+                optionKey: optionID,
+                expectedLyricToken: loadToken,
+                lines: upgradedLines
+            )
+        }
     }
 
     private func selectLyricOption(_ opt: LyricTrackOption, triedIDs: Set<String> = []) {
@@ -6530,16 +6903,32 @@ struct AudioPlayerView: View {
         if let rawInline = opt.inlineText, !rawInline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let decodedInline = LyricsAPIResolver.extractLyrics(from: Data(rawInline.utf8)) ?? rawInline
             let parsed = LyricParser.parseWithMode(decodedInline, formatHint: hint)
-            parsedLines = parsed.lines
-            lyricSyncMode = parsed.syncMode
-            lyricFormat = parsed.format
-            syncTrackedActiveLine()
+            var finalLines = parsed.lines
+            var finalSyncMode = parsed.syncMode
+            let finalFormat = parsed.format
+            if finalFormat == .ttml && finalSyncMode == .lineSynced,
+               let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: finalLines, excludingOptionID: opt.id) {
+                finalLines = fused
+                finalSyncMode = .wordSynced
+            }
+            markOptionHydratedSyncState(
+                optionID: opt.id,
+                format: finalFormat,
+                isWordSynced: finalSyncMode == .wordSynced,
+                hasTranslation: finalLines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) },
+                previewLine: finalLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+            )
+            parsedLines = finalLines
+            lyricSyncMode = finalSyncMode
+            lyricFormat = finalFormat
+            applyAutoFormatLyricStyleIfEnabled(format: finalFormat, syncMode: finalSyncMode)
+            syncTrackedActiveLine(at: engine.currentLiveSeconds(at: Date()))
             loadingLyrics = false
             restoreCachedAITranslationIfAvailable(
                 for: trackID,
                 optionKey: opt.id,
                 expectedLyricToken: loadToken,
-                lines: parsed.lines
+                lines: finalLines
             )
             return
         }
@@ -6547,16 +6936,33 @@ struct AudioPlayerView: View {
             if rawURL.hasPrefix("inline-lyrics:") {
                 let text = String(rawURL.dropFirst("inline-lyrics:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let parsed = LyricParser.parseWithMode(text, formatHint: hint)
-                parsedLines = parsed.lines
-                lyricSyncMode = parsed.syncMode
-                lyricFormat = parsed.format
-                syncTrackedActiveLine()
+                var finalLines = parsed.lines
+                var finalSyncMode = parsed.syncMode
+                let finalFormat = parsed.format
+                if finalFormat == .ttml && finalSyncMode == .lineSynced,
+                   let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: finalLines, excludingOptionID: opt.id) {
+                    finalLines = fused
+                    finalSyncMode = .wordSynced
+                }
+                markOptionHydratedSyncState(
+                    optionID: opt.id,
+                    format: finalFormat,
+                    isWordSynced: finalSyncMode == .wordSynced,
+                    inlineText: text,
+                    hasTranslation: finalLines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) },
+                    previewLine: finalLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                )
+                parsedLines = finalLines
+                lyricSyncMode = finalSyncMode
+                lyricFormat = finalFormat
+                applyAutoFormatLyricStyleIfEnabled(format: finalFormat, syncMode: finalSyncMode)
+                syncTrackedActiveLine(at: engine.currentLiveSeconds(at: Date()))
                 loadingLyrics = false
                 restoreCachedAITranslationIfAvailable(
                     for: trackID,
                     optionKey: opt.id,
                     expectedLyricToken: loadToken,
-                    lines: parsed.lines
+                    lines: finalLines
                 )
                 return
             }
@@ -6573,20 +6979,48 @@ struct AudioPlayerView: View {
                         let unwrappedText = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: sourceLyricsPath)
                         let effectiveData = unwrappedText.map { Data($0.utf8) } ?? rawData
                         let hintName = url.lastPathComponent.isEmpty ? rawURL : url.lastPathComponent
+                        let decodedHydratedText: String? = unwrappedText
+                            ?? (KRCBinaryDecoder.isBinaryKRC(effectiveData)
+                                ? KRCBinaryDecoder.decodeIfBinaryKRC(effectiveData)
+                                : TextEncodingDecoder.decode(effectiveData))
                         let parsed = await Task.detached(priority: .userInitiated) {
                             LyricParser.parseData(effectiveData, filenameHint: hintName, formatHint: hint)
                         }.value
                         if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken, !parsed.lines.isEmpty {
-                            parsedLines = parsed.lines
-                            lyricSyncMode = parsed.syncMode
-                            lyricFormat = parsed.format
-                            syncTrackedActiveLine()
+                            var finalLines = parsed.lines
+                            var finalSyncMode = parsed.syncMode
+                            let finalFormat = parsed.format
+                            if finalFormat == .ttml && finalSyncMode == .lineSynced,
+                               let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: finalLines, excludingOptionID: opt.id) {
+                                finalLines = fused
+                                finalSyncMode = .wordSynced
+                            }
+                            markOptionHydratedSyncState(
+                                optionID: opt.id,
+                                format: finalFormat,
+                                isWordSynced: finalSyncMode == .wordSynced,
+                                inlineText: decodedHydratedText,
+                                hasTranslation: finalLines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) },
+                                previewLine: finalLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                            )
+                            // If this unverified URL turned out to be line-only and couldn't fuse, prefer an already-verified word-synced peer unless pinned
+                            if !userPinnedLyricOptionForTrack,
+                               finalSyncMode != .wordSynced,
+                               let superiorWordPeer = availableLyricOptions.first(where: { $0.id != opt.id && $0.isWordSynced && !nextTried.contains($0.id) }) {
+                                selectLyricOption(superiorWordPeer, triedIDs: nextTried)
+                                return
+                            }
+                            parsedLines = finalLines
+                            lyricSyncMode = finalSyncMode
+                            lyricFormat = finalFormat
+                            applyAutoFormatLyricStyleIfEnabled(format: finalFormat, syncMode: finalSyncMode)
+                            syncTrackedActiveLine(at: engine.currentLiveSeconds(at: Date()))
                             resolved = true
                             restoreCachedAITranslationIfAvailable(
                                 for: trackID,
                                 optionKey: opt.id,
                                 expectedLyricToken: loadToken,
-                                lines: parsed.lines
+                                lines: finalLines
                             )
                         }
                     }
@@ -6793,8 +7227,10 @@ struct AudioPlayerView: View {
     private func optionSyncRank(_ opt: LyricTrackOption) -> Int {
         if opt.id.hasPrefix("import:") { return 400 }
         let fmt = LyricFormat(rawValue: opt.formatRaw.lowercased()) ?? .lrc
+        let formatBonus = fmt.syncPriority * 6
         let syncTier: Int = {
             if let inline = opt.inlineText, !inline.isEmpty {
+                if opt.isWordSynced { return 200 }
                 let parsed = LyricParser.parseWithMode(inline, formatHint: fmt)
                 switch parsed.syncMode {
                 case .wordSynced: return 200
@@ -6802,19 +7238,32 @@ struct AudioPlayerView: View {
                 case .unsynced: return 0
                 }
             }
-            let lowLabel = opt.label.lowercased()
-            if lowLabel.contains("từng chữ") || fmt == .ttml || fmt == .yrc || fmt == .krc || fmt == .qrc || fmt == .elrc {
+            if let rawURL = opt.url, rawURL.hasPrefix("inline-lyrics:") {
+                if opt.isWordSynced { return 200 }
+                let text = String(rawURL.dropFirst("inline-lyrics:".count))
+                let parsed = LyricParser.parseWithMode(text, formatHint: fmt)
+                switch parsed.syncMode {
+                case .wordSynced: return 200
+                case .lineSynced: return 100
+                case .unsynced: return 0
+                }
+            }
+            if opt.isWordSynced || fmt == .krc || fmt == .qrc || fmt == .yrc {
                 return 200
+            }
+            let lowLabel = opt.label.lowercased()
+            if fmt == .ttml || fmt == .elrc || lowLabel.contains("từng chữ") {
+                return 150
             }
             return fmt == .plain ? 0 : 100
         }()
         let translationBonus: Int = {
-            if opt.label.lowercased().contains("song ngữ") || (opt.inlineText?.contains("x-translation") == true) {
+            if opt.hasTranslation || opt.label.lowercased().contains("song ngữ") || (opt.inlineText?.contains("x-translation") == true) {
                 return 18
             }
             return 0
         }()
-        let base = syncTier + fmt.syncPriority * 6 + translationBonus
+        let base = syncTier + formatBonus + translationBonus
         return opt.isEmbedded ? max(0, base - 2) : base + 4
     }
 
@@ -6827,6 +7276,7 @@ struct AudioPlayerView: View {
         spokenBookmarks = SpokenAudioBookmarkStore.load(for: "\(currentSourceID.rawValue)::\(track.id)")
         availableLyricOptions = []
         selectedLyricOptionID = nil
+        userPinnedLyricOptionForTrack = false
         parsedLines = []
         trackedActiveLineIndex = -1
         aiTranslatedLines = [:]
@@ -6890,17 +7340,22 @@ struct AudioPlayerView: View {
            !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !collected.contains(where: { $0.inlineText == inline }) {
             let parsed = LyricParser.parseWithMode(inline, formatHint: tagFormatHint)
+            let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+            let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
             addOption(LyricTrackOption(
                 id: "inline:\(track.id)",
                 label: "\(parsed.format.badge) · Có sẵn",
                 formatRaw: parsed.format.rawValue,
                 url: nil,
                 inlineText: inline,
-                isEmbedded: false
+                isEmbedded: false,
+                isWordSynced: parsed.syncMode == .wordSynced,
+                hasTranslation: hasTrans,
+                previewLine: preview
             ))
         }
 
-        // Always sort Word-Synced > Line-Synced > Plain Text!
+        // Always sort Word-Synced > Unverified TTML/ELRC URL > Line-Synced > Plain Text!
         collected.sort { optionSyncRank($0) > optionSyncRank($1) }
         availableLyricOptions = collected
         if let first = collected.first {
@@ -6931,13 +7386,18 @@ struct AudioPlayerView: View {
                     let decodedText = KRCBinaryDecoder.isBinaryKRC(data)
                         ? KRCBinaryDecoder.decodeIfBinaryKRC(data)
                         : TextEncodingDecoder.decode(data)
+                    let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+                    let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
                     return LyricTrackOption(
                         id: "offline:\(trackID)",
                         label: "\(parsed.format.badge) · Offline",
                         formatRaw: parsed.format.rawValue,
                         url: nil,
                         inlineText: decodedText,
-                        isEmbedded: false
+                        isEmbedded: false,
+                        isWordSynced: parsed.syncMode == .wordSynced,
+                        hasTranslation: hasTrans,
+                        previewLine: preview
                     )
                 }.value
                 if let offlineOpt, !Task.isCancelled, current.id == trackID {
@@ -6946,9 +7406,13 @@ struct AudioPlayerView: View {
                         availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
                     }
                     let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID })
-                    let shouldAdoptOffline = currentSelected == nil
-                        || (parsedLines.isEmpty && !(currentSelected?.id.hasPrefix("import:") ?? false))
+                    let isImportPinned = currentSelected?.id.hasPrefix("import:") ?? false
+                    let shouldAdoptOffline = !userPinnedLyricOptionForTrack && !isImportPinned && (
+                        currentSelected == nil
+                        || parsedLines.isEmpty
                         || (!lyricsAreSynced && optionSyncRank(offlineOpt) > optionSyncRank(currentSelected!))
+                        || (lyricSyncMode == .lineSynced && offlineOpt.isWordSynced)
+                    )
                     if shouldAdoptOffline {
                         selectLyricOption(offlineOpt)
                     }
@@ -6958,22 +7422,46 @@ struct AudioPlayerView: View {
             func registerEmbeddedLyrics(_ rawText: String) {
                 let parsed = LyricParser.parseWithMode(rawText)
                 guard !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID else { return }
+                let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+                let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
                 let embOpt = LyricTrackOption(
                     id: "embedded:\(track.id)",
                     label: "\(parsed.format.badge) · Nhúng trong file",
                     formatRaw: parsed.format.rawValue,
                     url: nil,
                     inlineText: rawText,
-                    isEmbedded: true
+                    isEmbedded: true,
+                    isWordSynced: parsed.syncMode == .wordSynced,
+                    hasTranslation: hasTrans,
+                    previewLine: preview
                 )
                 if !availableLyricOptions.contains(where: { $0.isEmbedded }) {
                     availableLyricOptions.append(embOpt)
                     availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
                 }
-                let shouldUpgrade = (parsedLines.isEmpty && selectedLyricOptionID == nil)
-                    || (!lyricsAreSynced && parsed.isSynced)
-                if shouldUpgrade {
+                let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
+                guard !userPinnedLyricOptionForTrack, !isImportPinned else { return }
+                if (parsedLines.isEmpty && selectedLyricOptionID == nil) || (!lyricsAreSynced && parsed.isSynced) {
                     selectLyricOption(embOpt)
+                } else if lyricSyncMode == .lineSynced && parsed.syncMode == .wordSynced {
+                    if lyricFormat == .ttml,
+                       let activeID = selectedLyricOptionID,
+                       let fused = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: parsed.lines) {
+                        markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true)
+                        performLiveHotUpgrade(
+                            optionID: activeID,
+                            upgradedLines: fused,
+                            upgradedFormat: .ttml,
+                            upgradedSyncMode: .wordSynced
+                        )
+                    } else {
+                        performLiveHotUpgrade(
+                            optionID: embOpt.id,
+                            upgradedLines: parsed.lines,
+                            upgradedFormat: parsed.format,
+                            upgradedSyncMode: .wordSynced
+                        )
+                    }
                 }
             }
 
@@ -6990,7 +7478,9 @@ struct AudioPlayerView: View {
                     }
                 }
                 availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
-                if (selectedLyricOptionID == nil || !lyricsAreSynced), let firstDisk = localSidecars.first {
+                if !userPinnedLyricOptionForTrack,
+                   (selectedLyricOptionID == nil || !lyricsAreSynced),
+                   let firstDisk = localSidecars.first {
                     selectLyricOption(firstDisk)
                 }
             }
@@ -7099,8 +7589,8 @@ struct AudioPlayerView: View {
                 }
             }
 
-            // Phase 5: Always attempt Word-Synced upgrade whenever `lyricSyncMode != .wordSynced` (never clobbering user imports!)
-            // Runs custom Lyrics API template + Two-Stage Meine Music Waterfall (Owning plugin + Paxsenix Apple TTML + Boidu + NetEase YRC+tlyric + LRCLIB -> Stage 2 lrc.red + KuGou KRC + MusicFree lyrics plugins)!
+            // Phase 5: Always attempt Word-Synced upgrade whenever `lyricSyncMode != .wordSynced` (never clobbering user imports or manual pins!)
+            // Runs custom Lyrics API template + Two-Stage Meine Music Waterfall (Owning plugin + Paxsenix Apple TTML + Boidu + NetEase YRC + LRCMux + QQ QRC + KuGou KRC + lrc.red + LRCLIB)!
             guard !Task.isCancelled, current.id == trackID else { return }
             let userImportedActive = selectedLyricOptionID?.hasPrefix("import:") ?? false
             if !userImportedActive && (parsedLines.isEmpty || lyricSyncMode != .wordSynced) {
@@ -7118,32 +7608,80 @@ struct AudioPlayerView: View {
                           LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: trackDuration),
                           !Task.isCancelled,
                           current.id == trackID else { return false }
-                    let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
-                    let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
+
+                    let optionID = "\(idPrefix):\(track.id)"
+                    var effectiveLines = parsed.lines
+                    var effectiveSyncMode = parsed.syncMode
+                    if parsed.format == .ttml && parsed.syncMode == .lineSynced,
+                       let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: parsed.lines, excludingOptionID: optionID) {
+                        effectiveLines = fused
+                        effectiveSyncMode = .wordSynced
+                    }
+
+                    let preview = effectiveLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                    let hasTrans = effectiveLines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
                     let opt = LyricTrackOption(
-                        id: "\(idPrefix):\(track.id)",
+                        id: optionID,
                         label: sourceLabel,
                         formatRaw: parsed.format.rawValue,
                         url: nil,
                         inlineText: rawText,
                         isEmbedded: false,
                         providerName: sourceLabel,
-                        isWordSynced: parsed.syncMode == .wordSynced,
+                        isWordSynced: effectiveSyncMode == .wordSynced,
                         hasTranslation: hasTrans,
                         previewLine: preview
                     )
-                    if !availableLyricOptions.contains(where: { $0.id == opt.id }) {
+                    if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == opt.id }) {
+                        availableLyricOptions[existingIdx] = opt
+                    } else {
                         availableLyricOptions.append(opt)
-                        availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
                     }
+                    availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+
+                    let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
+                    guard !userPinnedLyricOptionForTrack, !isImportPinned else {
+                        return effectiveSyncMode == .wordSynced
+                    }
+
                     let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID })
-                    let shouldUse = parsedLines.isEmpty
-                        || currentSelected == nil
-                        || (optionSyncRank(opt) > optionSyncRank(currentSelected!) && !(currentSelected?.id.hasPrefix("import:") ?? false))
-                    if shouldUse {
+                    if parsedLines.isEmpty || currentSelected == nil || (!lyricsAreSynced && effectiveSyncMode != .unsynced) {
                         selectLyricOption(opt)
+                        return effectiveSyncMode == .wordSynced
                     }
-                    return parsed.syncMode == .wordSynced
+
+                    // Live mid-song hot-upgrade: Stage-2 `.wordSynced` arrives while current active is `.lineSynced`
+                    if lyricSyncMode == .lineSynced && effectiveSyncMode == .wordSynced {
+                        if lyricFormat == .ttml,
+                           let activeID = selectedLyricOptionID,
+                           let fusedActive = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: effectiveLines) {
+                            markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true)
+                            performLiveHotUpgrade(
+                                optionID: activeID,
+                                upgradedLines: fusedActive,
+                                upgradedFormat: .ttml,
+                                upgradedSyncMode: .wordSynced
+                            )
+                        } else {
+                            performLiveHotUpgrade(
+                                optionID: opt.id,
+                                upgradedLines: effectiveLines,
+                                upgradedFormat: parsed.format,
+                                upgradedSyncMode: .wordSynced
+                            )
+                        }
+                        return true
+                    }
+
+                    if let currentSelected, optionSyncRank(opt) > optionSyncRank(currentSelected) {
+                        performLiveHotUpgrade(
+                            optionID: opt.id,
+                            upgradedLines: effectiveLines,
+                            upgradedFormat: parsed.format,
+                            upgradedSyncMode: effectiveSyncMode
+                        )
+                    }
+                    return effectiveSyncMode == .wordSynced
                 }
 
                 if track.lyricsURL == nil,
@@ -7190,7 +7728,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs (Apple Music TTML, Paxsenix, Boidu, NetEase YRC, LRCLIB, KuGou KRC, lrc.red…)
+    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs (Apple Music TTML, Paxsenix, Boidu, LRCMux, QQ QRC, NetEase YRC, LRCLIB, KuGou KRC, lrc.red…)
     /// so the user can pick any API result directly inside the Lyrics Settings sheet (matching IMG_5168).
     private func searchAllLyricsAPIsForCurrentTrack() {
         guard !isSearchingAllLyricsAPIs else { return }
@@ -7223,17 +7761,25 @@ struct AudioPlayerView: View {
                 let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
                 let parsed = LyricParser.parseWithMode(cand.text, formatHint: hint)
                 guard !parsed.lines.isEmpty else { continue }
-                let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
-                let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
+                let optionID = "\(cand.id):\(trackID)"
+                var effectiveLines = parsed.lines
+                var effectiveSyncMode = parsed.syncMode
+                if parsed.format == .ttml && parsed.syncMode == .lineSynced,
+                   let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: parsed.lines, excludingOptionID: optionID) {
+                    effectiveLines = fused
+                    effectiveSyncMode = .wordSynced
+                }
+                let preview = effectiveLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                let hasTrans = effectiveLines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
                 let opt = LyricTrackOption(
-                    id: "\(cand.id):\(trackID)",
+                    id: optionID,
                     label: cand.label,
                     formatRaw: parsed.format.rawValue,
                     url: nil,
                     inlineText: cand.text,
                     isEmbedded: false,
                     providerName: cand.label,
-                    isWordSynced: parsed.syncMode == .wordSynced,
+                    isWordSynced: effectiveSyncMode == .wordSynced,
                     hasTranslation: hasTrans,
                     previewLine: preview
                 )
@@ -7245,8 +7791,32 @@ struct AudioPlayerView: View {
                 }
             }
             availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+            let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
             if parsedLines.isEmpty, let first = availableLyricOptions.first {
                 selectLyricOption(first)
+            } else if !userPinnedLyricOptionForTrack && !isImportPinned && lyricSyncMode == .lineSynced,
+                      let bestWordOpt = availableLyricOptions.first(where: { $0.isWordSynced }),
+                      let rawInline = bestWordOpt.inlineText {
+                let bestFmt = LyricFormat(rawValue: bestWordOpt.formatRaw.lowercased()) ?? .lrc
+                let bestParsed = LyricParser.parseWithMode(rawInline, formatHint: bestFmt)
+                if lyricFormat == .ttml,
+                   let activeID = selectedLyricOptionID,
+                   let fused = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: bestParsed.lines) {
+                    markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true)
+                    performLiveHotUpgrade(
+                        optionID: activeID,
+                        upgradedLines: fused,
+                        upgradedFormat: .ttml,
+                        upgradedSyncMode: .wordSynced
+                    )
+                } else if bestParsed.syncMode == .wordSynced {
+                    performLiveHotUpgrade(
+                        optionID: bestWordOpt.id,
+                        upgradedLines: bestParsed.lines,
+                        upgradedFormat: bestParsed.format,
+                        upgradedSyncMode: .wordSynced
+                    )
+                }
             }
             if candidates.isEmpty {
                 app.showHUD("Không tìm thấy thêm nguồn lời từ các API")
@@ -7390,6 +7960,7 @@ struct AudioPlayerView: View {
         translatingLyrics = false
         aiTranslatedLines = [:]
         lyricTranslationError = nil
+        userPinnedLyricOptionForTrack = false
         app.activeAutomixNextIndex = nil
         engine.cancelAutomix()
 
@@ -9596,6 +10167,10 @@ final class AudioPlaybackEngine {
     @ObservationIgnored private var measuredPeak: Float = 0.92
     @ObservationIgnored private var fading = false
     @ObservationIgnored private var diagnosticEntries: [AudioDiagnosticEntry] = []
+    @ObservationIgnored private var vlcAnchorMediaSeconds: Double = 0
+    @ObservationIgnored private var vlcAnchorWallTime: CFAbsoluteTime = 0
+    @ObservationIgnored private var vlcLastReportedRawMs: Double = -1
+    @ObservationIgnored private var vlcLastInterpolatedSeconds: Double = 0
 
     #if canImport(VLCKitSPM)
     /// Single persistent VLCMediaPlayer created lazily once and NEVER deallocated on stop/track switch
@@ -9662,6 +10237,11 @@ final class AudioPlaybackEngine {
 
     func spectrumBars() -> [Float] {
         activeDSPProcessor.snapshotSpectrumBars()
+    }
+
+    func liveVocalEnergy() -> (energy: Float, isLiveTap: Bool) {
+        guard playing else { return (0, false) }
+        return activeDSPProcessor.snapshotVocalEnergy()
     }
 
     /// Gates CloudMediaChunkBuffer strictly to Cloud/Drive progressive streams (never third-party music plugin MP3/M4A!).
@@ -9752,6 +10332,18 @@ final class AudioPlaybackEngine {
             return target
         }
         guard playing else { return effectiveAudioSeconds }
+        if usingVLC {
+            if isBuffering || vlcAnchorWallTime <= 0 {
+                return max(0, max(effectiveAudioSeconds, vlcLastInterpolatedSeconds))
+            }
+            let targetWall = CFAbsoluteTimeGetCurrent() + date.timeIntervalSinceNow
+            let elapsed = min(max(0, targetWall - vlcAnchorWallTime), 0.65)
+            let extrapolated = vlcAnchorMediaSeconds + elapsed * Double(effectiveVarispeedRate)
+            let bounded = duration > 0 ? min(duration, extrapolated) : extrapolated
+            let monotonic = max(vlcLastInterpolatedSeconds, bounded)
+            vlcLastInterpolatedSeconds = monotonic
+            return max(0, monotonic)
+        }
         if usingEngine, let core = ringCore {
             return core.currentSeconds(latencyCompensationSeconds: currentEngineOutputLatencySeconds())
         }
@@ -11092,6 +11684,11 @@ final class AudioPlaybackEngine {
         vlcHasSeenOpening = false
         vlcHasEverPlayed = false
         vlcLoadStartedAt = Date()
+        let startPos = max(0, seek)
+        vlcAnchorMediaSeconds = startPos
+        vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+        vlcLastReportedRawMs = -1
+        vlcLastInterpolatedSeconds = startPos
 
         let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
         let media = VLCMedia(url: vlcResolved.url)
@@ -11139,6 +11736,12 @@ final class AudioPlaybackEngine {
     func pause() {
         #if canImport(VLCKitSPM)
         if usingVLC {
+            let frozen = currentLiveSeconds(at: Date())
+            vlcAnchorMediaSeconds = frozen
+            vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+            vlcLastInterpolatedSeconds = frozen
+            seconds = frozen
+            effectiveAudioSeconds = frozen
             vlcPlayer?.pause()
             playing = false
             return
@@ -11168,6 +11771,10 @@ final class AudioPlaybackEngine {
         refreshOutputLatencyCache()
         #if canImport(VLCKitSPM)
         if usingVLC {
+            let resumeAnchor = max(0, max(effectiveAudioSeconds, vlcLastInterpolatedSeconds))
+            vlcAnchorMediaSeconds = resumeAnchor
+            vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+            vlcLastInterpolatedSeconds = resumeAnchor
             vlcPlayer?.play()
             vlcPlayer?.rate = effectiveVarispeedRate
             playing = true
@@ -11240,6 +11847,10 @@ final class AudioPlaybackEngine {
         vlcHasEverPlayed = false
         vlcLoadStartedAt = nil
         #endif
+        vlcAnchorMediaSeconds = 0
+        vlcAnchorWallTime = 0
+        vlcLastReportedRawMs = -1
+        vlcLastInterpolatedSeconds = 0
         // CRITICAL (P0-4): Stop & detach AVAudioEngine/sourceNode BEFORE releasing ringCore
         // so AudioRingBufferCore.deinit NEVER executes on the real-time CoreAudio render thread!
         engine?.stop()
@@ -11293,6 +11904,10 @@ final class AudioPlaybackEngine {
             if let orig = originalStreamURL, !orig.isFileURL {
                 CloudMediaChunkBuffer.shared.notifySeekInitiated(for: orig)
             }
+            vlcAnchorMediaSeconds = target
+            vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+            vlcLastReportedRawMs = -1
+            vlcLastInterpolatedSeconds = target
             pendingSeekDeadline = Date().addingTimeInterval(0.45)
             let ms = Int32(min(max(0, target * 1000.0), Double(Int32.max)))
             vlcPlayer?.time = VLCTime(int: ms)
@@ -11380,6 +11995,8 @@ final class AudioPlaybackEngine {
             let st = vp.state
             if st == .opening {
                 vlcHasSeenOpening = true
+            } else if st == .buffering {
+                if !isBuffering { isBuffering = true }
             }
             if st == .error {
                 isBuffering = false
@@ -11390,7 +12007,10 @@ final class AudioPlaybackEngine {
             }
             if st == .playing {
                 vlcHasEverPlayed = true
-                if isBuffering { isBuffering = false }
+                if isBuffering {
+                    isBuffering = false
+                    vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+                }
                 PlaybackBandwidthGate.setActive(false)
                 if abs(vp.rate - effectiveVarispeedRate) > 0.02 {
                     vp.rate = effectiveVarispeedRate
@@ -11416,13 +12036,28 @@ final class AudioPlaybackEngine {
                     pendingSeekTarget = nil
                     pendingSeekDeadline = nil
                     let sec = ms / 1000.0
+                    vlcLastReportedRawMs = ms
+                    vlcAnchorMediaSeconds = sec
+                    vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+                    vlcLastInterpolatedSeconds = sec
                     setPlaybackTime(raw: sec, effective: sec, force: true)
                 } else {
                     setPlaybackTime(raw: target, effective: target)
                 }
             } else if ms >= 0 {
                 let sec = ms / 1000.0
-                setPlaybackTime(raw: sec, effective: sec)
+                if abs(ms - vlcLastReportedRawMs) >= 0.5 {
+                    vlcLastReportedRawMs = ms
+                    vlcAnchorMediaSeconds = sec
+                    vlcAnchorWallTime = CFAbsoluteTimeGetCurrent()
+                    if sec < vlcLastInterpolatedSeconds - 0.45 {
+                        vlcLastInterpolatedSeconds = sec
+                    } else {
+                        vlcLastInterpolatedSeconds = max(vlcLastInterpolatedSeconds, sec)
+                    }
+                }
+                let liveEffective = (playing && !isBuffering) ? currentLiveSeconds(at: date) : sec
+                setPlaybackTime(raw: sec, effective: liveEffective)
             }
             if (st == .stopped || st == .stopping) && playing {
                 let elapsed = vlcLoadStartedAt.map { date.timeIntervalSince($0) } ?? 99
@@ -12274,6 +12909,10 @@ private struct LyricsAPICandidatePickerCard: View {
                 VStack(spacing: 0) {
                     ForEach(Array(options.enumerated()), id: \.element.id) { idx, opt in
                         let picked = opt.id == selectedID && !isDisabledForTrack
+                        let optFormat = LyricFormat(rawValue: opt.formatRaw.lowercased()) ?? .lrc
+                        let optSyncMode: LyricSyncMode = opt.isWordSynced
+                            ? .wordSynced
+                            : (optFormat == .plain ? .unsynced : .lineSynced)
                         Button {
                             HapticTap.selection()
                             onSelectOption(opt)
@@ -12285,7 +12924,7 @@ private struct LyricsAPICandidatePickerCard: View {
                                             .font(.caption.weight(.bold))
                                             .foregroundStyle(ink)
                                             .lineLimit(1)
-                                        Text(opt.isWordSynced ? "\(opt.formatRaw.uppercased()) · Từng chữ" : opt.formatRaw.uppercased())
+                                        Text(optFormat.precisionBadge(syncMode: optSyncMode))
                                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                             .foregroundStyle(opt.isWordSynced ? accent : .secondary)
                                             .padding(.horizontal, 6)

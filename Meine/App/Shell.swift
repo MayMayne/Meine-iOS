@@ -175,8 +175,6 @@ struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     @State private var tabBarChrome = TabBarChromeState()
-    @State private var lastClipboardChangeCount = -1
-    @State private var clipboardTask: Task<Void, Never>?
 
     var body: some View {
         @Bindable var app = app
@@ -210,7 +208,6 @@ struct RootTabView: View {
         .environment(tabBarChrome)
         .background {
             BackgroundAudioTickerHost()
-            ClipboardAlertHost()
             // Permanent non-interactive full-opacity window docks tucked cleanly behind MetallicCanvasBackground
             // so AVPictureInPictureController always has valid hardware-composited frames when leaving the app!
             ZStack {
@@ -221,6 +218,9 @@ struct RootTabView: View {
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+        }
+        .task {
+            ClipboardAutoImportCoordinator.shared.checkAndAutoImportOnForeground(app: app)
         }
         .onChange(of: tab) { _, next in
             if app.activeRootTab != next {
@@ -252,7 +252,7 @@ struct RootTabView: View {
         .onChange(of: scenePhase) { _, phase in
             app.cinemaSession.handleScenePhase(phase)
             if phase == .active {
-                detectClipboard()
+                ClipboardAutoImportCoordinator.shared.checkAndAutoImportOnForeground(app: app)
                 Task(priority: .utility) {
                     await app.syncDocumentsLibrarySources(force: false)
                 }
@@ -305,30 +305,6 @@ struct RootTabView: View {
             }
         }
     }
-
-    private func detectClipboard() {
-        // Never interrupt when the user is actively pasting inside SourceImportSheet, picking a folder, signing in via OAuth, or watching/listening full-screen
-        guard !app.isSourceImportSheetPresented, !app.isPresentingSystemPicker, !app.isOAuthSheetPresented, !app.isInMediaPlayer, !app.presentMiniPlayer, !app.cinemaSession.isFullscreenPresented else { return }
-        let pb = UIPasteboard.general
-        let currentCount = pb.changeCount
-        guard currentCount != lastClipboardChangeCount else { return }
-        lastClipboardChangeCount = currentCount
-        // `hasStrings` never triggers iOS paste permission dialog
-        guard pb.hasStrings else { return }
-        guard let text = pb.string, !text.isEmpty, text.utf8.count <= 2_000_000 else { return }
-        let existingKeys = Set(app.sources.map { "\($0.id.rawValue)|\($0.version)" })
-        clipboardTask?.cancel()
-        clipboardTask = Task {
-            let detected = await Task.detached(priority: .utility) {
-                ClipboardSourceDetector.detect(text)
-            }.value
-            guard !Task.isCancelled, let manifest = detected else { return }
-            if existingKeys.contains("\(manifest.id.rawValue)|\(manifest.version)") { return }
-            if !app.isSourceImportSheetPresented && !app.isPresentingSystemPicker && !app.isOAuthSheetPresented {
-                app.pendingClipboard = manifest
-            }
-        }
-    }
 }
 
 private struct BottomChromeOverlay: View {
@@ -370,28 +346,6 @@ private struct BackgroundAudioTickerHost: View {
                     app.tickBackgroundAudio(now: Date())
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
-            }
-    }
-}
-
-private struct ClipboardAlertHost: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        let presented = Binding<Bool>(
-            get: { app.pendingClipboard != nil },
-            set: { if !$0 { app.pendingClipboard = nil } }
-        )
-        Color.clear
-            .frame(width: 0, height: 0)
-            .alert("Nạp nguồn từ Clipboard?", isPresented: presented) {
-                Button("Nạp ngay") {
-                    if let pending = app.pendingClipboard { app.importManifest(pending) }
-                    app.pendingClipboard = nil
-                }
-                Button("Bỏ qua", role: .cancel) { app.pendingClipboard = nil }
-            } message: {
-                Text(app.pendingClipboard?.name ?? "")
             }
     }
 }
@@ -1064,7 +1018,7 @@ struct HomeView: View {
         case .addSource:
             SourceImportSheet()
         case .designStudio(let src):
-            SourceDesignStudioSheet(source: src)
+            SourceDesignStudioSheet(source: app.source(byID: src.id) ?? src)
         case .manageSource(let sid):
             NavigationStack {
                 SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
@@ -1422,7 +1376,7 @@ struct HomeView: View {
                         .foregroundStyle(isSelected ? selectedInk : unselectedInk)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .frame(minHeight: 42)
+                        .frame(minHeight: 44)
                         .background {
                             if isSelected {
                                 if reduceMotion {
@@ -1439,6 +1393,20 @@ struct HomeView: View {
                         }
                     }
                     .buttonStyle(TactileCardButtonStyle())
+                    .contextMenu {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .designStudio(src)
+                        } label: {
+                            Label("Bố cục & Sắp xếp UI", systemImage: "rectangle.3.group")
+                        }
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .manageSource(src.id)
+                        } label: {
+                            Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
+                        }
+                    }
                     .accessibilityLabel("Nguồn \(src.name)")
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
@@ -1468,7 +1436,7 @@ struct HomeView: View {
                         .foregroundStyle(isGroupSelected ? app.theme.filledAccentInkColor : unselectedInk)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .frame(minHeight: 42)
+                        .frame(minHeight: 44)
                         .background {
                             if isGroupSelected {
                                 if reduceMotion {
@@ -1515,7 +1483,7 @@ struct HomeView: View {
                         .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .frame(minHeight: 42)
+                        .frame(minHeight: 44)
                         .background {
                             if on {
                                 if reduceMotion {
@@ -1559,7 +1527,7 @@ struct HomeView: View {
                         .foregroundStyle(unselectedInk)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .frame(minHeight: 42)
+                        .frame(minHeight: 44)
                         .background {
                             pillShape
                                 .fill(unselectedFill)
@@ -1754,9 +1722,14 @@ struct HomeView: View {
         }
 
         // Customizable Music Widgets Shelf (Loại 1: Thẻ nhạc CD/Vinyl/Cassette/DAP · Loại 2: Lời đồng bộ) — flat on canvas, zero nested cards!
-        let isMusicSourceShelf = isMusicFocused
-            || source.upstreams.contains(where: { $0.kind == .meineMusic })
-            || selectedCategory == "Nhạc"
+        let detectedDomain = SourceDomainDetector.detect(source: source)
+        let isSpokenAudioSource = detectedDomain == .spokenAudio
+            || source.defaultAudioMode?.lowercased() == "spokenword"
+        let isMusicSourceShelf = !isSpokenAudioSource && (
+            isMusicFocused
+                || source.upstreams.contains(where: { $0.kind == .meineMusic })
+                || selectedCategory == "Nhạc"
+        )
         if isMusicSourceShelf {
             let fallbackTrack = musicItems.first
                 ?? browseState.items.first(where: { $0.kind == .music })
@@ -1814,27 +1787,60 @@ struct HomeView: View {
             .padding(.bottom, 16)
         }
 
-        if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
-            sourceHeroBanner(source: source, urlString: bannerURL, workCount: scopedAllWorks.count, accent: accent)
-                .padding(.bottom, 18)
-        }
-
-        if showExternalContinue {
-            ContinueRibbonSection(allowedIDs: [source.id], accent: accent)
-                .padding(.bottom, 18)
-        }
-
-        if showExternalShorts {
-            shortsPosterStrip(source: source, items: shortsItems, accent: accent)
-                .padding(.bottom, 18)
-        }
-
         let usingLiveBrowse = supportsBrowse && (
             !browseState.items.isEmpty
                 || browseState.isLoading
                 || browseState.errorMessage != nil
                 || !browseState.selectedGenres.isEmpty
         )
+        let rawBrowseWorks = browseState.works
+        let browseWorks: [CatalogWork] = {
+            guard selectedCategory != "Tất cả" else { return rawBrowseWorks }
+            switch selectedCategory {
+            case "Phim":
+                return rawBrowseWorks.filter { $0.kind == .cinema || $0.kind == .shortFilm }
+            case "Shorts":
+                return rawBrowseWorks.filter { $0.kind == .shorts }
+            case "Truyện tranh":
+                return rawBrowseWorks.filter { $0.kind == .manga }
+            case "Tiểu thuyết":
+                return rawBrowseWorks.filter { $0.kind == .novel }
+            case "Nhạc":
+                return rawBrowseWorks.filter { $0.kind == .music }
+            default:
+                return rawBrowseWorks
+            }
+        }()
+        let isFocusedLiveFilter = selectedCategory != "Tất cả"
+            || !browseState.selectedGenres.isEmpty
+            || !activeFilterTags.isEmpty
+        let hasFilter = (selectedCategory != "Tất cả") || !activeFilterTags.isEmpty
+        let isMultiSiteStaticOverview = activeUps.count > 1 && (activeUpstreamIDs.isEmpty || activeUpstreamIDs.count >= 2)
+        let excludeInlineShorts = showExternalShorts && selectedCategory == "Tất cả" && isMultiSiteStaticOverview
+        let baseStaticWorks = excludeInlineShorts
+            ? scopedAllWorks.filter { $0.kind != .shorts }
+            : scopedAllWorks
+        let groupedWorks = hasFilter ? filteredWorks(from: baseStaticWorks) : baseStaticWorks
+        let usesCustomHomeSDUI = (source.home != nil) && usesSDUI && activeFilterTags.isEmpty && selectedCategory == "Tất cả"
+        let editorialHandlesLive = usingLiveBrowse && !(browseState.errorMessage != nil && browseState.items.isEmpty) && !browseWorks.isEmpty
+        let editorialHandlesStatic = !usingLiveBrowse && !usesCustomHomeSDUI && !scopedAllWorks.isEmpty && !groupedWorks.isEmpty && !isMultiSiteStaticOverview && preferredLayout != "editorial"
+        let editorialHandlesContinue = editorialHandlesLive || editorialHandlesStatic
+        let upstreamSig = activeUpstreamIDs.sorted().joined(separator: ",")
+
+        if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
+            sourceHeroBanner(source: source, urlString: bannerURL, workCount: scopedAllWorks.count, accent: accent)
+                .padding(.bottom, 18)
+        }
+
+        if showExternalContinue && !editorialHandlesContinue {
+            ContinueRibbonSection(allowedIDs: [source.id], accent: accent)
+                .padding(.bottom, 18)
+        }
+
+        if showExternalShorts && !(editorialHandlesContinue && detectedDomain == .shorts) {
+            shortsPosterStrip(source: source, items: shortsItems, accent: accent)
+                .padding(.bottom, 18)
+        }
 
         if !usingLiveBrowse {
             SourceHydratingBanner(
@@ -1991,31 +1997,32 @@ struct HomeView: View {
                     .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: Color.orange.opacity(0.35))
                     .padding(.bottom, 12)
                 }
-                let rawBrowseWorks = browseState.works
-                let browseWorks: [CatalogWork] = {
-                    guard selectedCategory != "Tất cả" else { return rawBrowseWorks }
-                    switch selectedCategory {
-                    case "Phim":
-                        return rawBrowseWorks.filter { $0.kind == .cinema || $0.kind == .shortFilm }
-                    case "Shorts":
-                        return rawBrowseWorks.filter { $0.kind == .shorts }
-                    case "Truyện tranh":
-                        return rawBrowseWorks.filter { $0.kind == .manga }
-                    case "Tiểu thuyết":
-                        return rawBrowseWorks.filter { $0.kind == .novel }
-                    case "Nhạc":
-                        return rawBrowseWorks.filter { $0.kind == .music }
-                    default:
-                        return rawBrowseWorks
-                    }
-                }()
-                let customCols = source.design?.gridColumns
-                let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
+
                 if !browseWorks.isEmpty {
-                    sourceWorkGrid(
+                    SourceEditorialComposerView(
                         source: source,
                         works: browseWorks,
-                        columns: adaptiveColumns(for: viewportWidth, base: baseCols),
+                        viewportWidth: viewportWidth,
+                        accent: accent,
+                        isFocusedFilterActive: isFocusedLiveFilter,
+                        sort: browseState.sort,
+                        currentPage: max(1, browseState.currentPage),
+                        isLoading: browseState.isLoading,
+                        hasNextPage: browseState.hasNextPage,
+                        upstreamSignature: upstreamSig,
+                        showContinueRail: showExternalContinue,
+                        onRenderContinueRail: {
+                            AnyView(ContinueRibbonSection(allowedIDs: [source.id], accent: accent))
+                        },
+                        onOpenRoute: { route in
+                            homePath.append(route)
+                        },
+                        onPlayMusicQueue: { queue, startIdx, shuffle in
+                            playEditorialMusicQueue(for: source, queue: queue, startIndex: startIdx, shuffle: shuffle)
+                        },
+                        onAddToPlaylist: { sid, item in
+                            activeSheet = .addToPlaylist(sid, item)
+                        },
                         onPrefetchIndex: browseState.hasNextPage ? { idx, total in
                             app.prefetchNextBrowsePageIfNeeded(
                                 sourceID: source.id,
@@ -2030,6 +2037,7 @@ struct HomeView: View {
                     )
                     .padding(.bottom, 18)
                 }
+
                 if browseState.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().tint(accent)
@@ -2074,20 +2082,16 @@ struct HomeView: View {
                 .padding(.bottom, 18)
             }
         } else if !scopedAllWorks.isEmpty {
-            if isDefaultSingleSite && !showExternalHeroBanner && headerStyle != "minimal" {
-                isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: scopedAllWorks.count, headerStyle: headerStyle)
-                    .padding(.bottom, 18)
-            } else if let firstSong = musicItems.first {
-                musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
-                    .padding(.bottom, 18)
+            if !editorialHandlesStatic {
+                if isDefaultSingleSite && !showExternalHeroBanner && headerStyle != "minimal" {
+                    isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: scopedAllWorks.count, headerStyle: headerStyle)
+                        .padding(.bottom, 18)
+                } else if let firstSong = musicItems.first {
+                    musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
+                        .padding(.bottom, 18)
+                }
             }
 
-            let excludeInlineShorts = showExternalShorts && selectedCategory == "Tất cả"
-            let hasFilter = (selectedCategory != "Tất cả") || !activeFilterTags.isEmpty
-            let baseWorks = excludeInlineShorts
-                ? scopedAllWorks.filter { $0.kind != .shorts }
-                : scopedAllWorks
-            let groupedWorks = hasFilter ? filteredWorks(from: baseWorks) : baseWorks
             let customCols = source.design?.gridColumns
 
             if groupedWorks.isEmpty && !showExternalShorts {
@@ -2103,7 +2107,7 @@ struct HomeView: View {
                 .padding(.vertical, 36)
             } else if !groupedWorks.isEmpty {
                 // Paginated carousels emitted directly into outer LazyVStack (zero nested LazyVStacks!)
-                if activeUps.count > 1 && (activeUpstreamIDs.isEmpty || activeUpstreamIDs.count >= 2) {
+                if isMultiSiteStaticOverview {
                     let targetUps = activeUpstreamIDs.isEmpty
                         ? activeUps
                         : activeUps.filter { activeUpstreamIDs.contains($0.id) }
@@ -2152,9 +2156,10 @@ struct HomeView: View {
 
                                 if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
                                     VStack(spacing: 9) {
-                                        ForEach(Array(siteWorks.prefix(6))) { work in
+                                        ForEach(Array(siteWorks.prefix(6).enumerated()), id: \.element.id) { tIdx, work in
                                             NavigationLink(value: Route.entry(for: work)) {
                                                 TrackRowView(
+                                                    index: tIdx + 1,
                                                     sourceID: source.id,
                                                     item: work.primaryItem,
                                                     accent: accent,
@@ -2230,23 +2235,6 @@ struct HomeView: View {
                             .padding(.bottom, 18)
                         }
                     }
-                } else if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
-                    ForEach(groupedWorks) { work in
-                        NavigationLink(value: Route.entry(for: work)) {
-                            TrackRowView(
-                                sourceID: source.id,
-                                item: work.primaryItem,
-                                accent: accent,
-                                sourceNameBadge: nil,
-                                workOverride: work
-                            )
-                        }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                        .contextMenu {
-                            trackContextMenu(sourceID: source.id, item: work.primaryItem)
-                        }
-                        .padding(.bottom, 9)
-                    }
                 } else if preferredLayout == "editorial" {
                     let featured = Array(groupedWorks.prefix(6))
                     let remainder = Array(groupedWorks.dropFirst(6))
@@ -2268,12 +2256,51 @@ struct HomeView: View {
                     }
                     .padding(.bottom, 18)
                 } else {
-                    let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
-                    sourceWorkGrid(source: source, works: groupedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
-                        .padding(.bottom, 18)
+                    SourceEditorialComposerView(
+                        source: source,
+                        works: groupedWorks,
+                        viewportWidth: viewportWidth,
+                        accent: accent,
+                        isFocusedFilterActive: hasFilter,
+                        sort: .popular,
+                        currentPage: 1,
+                        isLoading: false,
+                        hasNextPage: false,
+                        upstreamSignature: upstreamSig,
+                        showContinueRail: showExternalContinue,
+                        onRenderContinueRail: {
+                            AnyView(ContinueRibbonSection(allowedIDs: [source.id], accent: accent))
+                        },
+                        onOpenRoute: { route in
+                            homePath.append(route)
+                        },
+                        onPlayMusicQueue: { queue, startIdx, shuffle in
+                            playEditorialMusicQueue(for: source, queue: queue, startIndex: startIdx, shuffle: shuffle)
+                        },
+                        onAddToPlaylist: { sid, item in
+                            activeSheet = .addToPlaylist(sid, item)
+                        }
+                    )
+                    .padding(.bottom, 18)
                 }
             }
         }
+    }
+
+    private func playEditorialMusicQueue(for source: SourceManifest, queue: [CatalogItem], startIndex: Int, shuffle: Bool) {
+        guard !queue.isEmpty else { return }
+        let safeIdx = min(max(0, startIndex), queue.count - 1)
+        let target = queue[safeIdx]
+        let entries = queue.map { AudioQueueEntry(sourceID: source.id, item: $0) }
+        app.activeAudioShuffle = shuffle
+        app.pendingPlaylistEntries = entries
+        app.activeAudioQueueEntries = entries
+        app.activeAudioSourceID = source.id
+        app.activeAudioItem = target
+        app.activeAudioQueue = queue
+        app.activeAudioQueueIndex = safeIdx
+        app.forceResumeOnPlayerOpen = true
+        app.presentMiniPlayer = true
     }
 
     // MARK: - Unified Multi-Site & Multi-Genre Control Bar
@@ -2474,6 +2501,25 @@ struct HomeView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Mở trang nguồn trong WebView")
                     }
+
+                    Button {
+                        HapticTap.light()
+                        activeSheet = .designStudio(source)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "rectangle.3.group")
+                                .font(.caption.weight(.semibold))
+                            Text("Bố cục")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(app.theme.chipUnselectedFill, in: pillShape)
+                        .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Sắp xếp bố cục & thiết kế nguồn \(source.name)")
                 }
             }
 
@@ -2801,15 +2847,15 @@ struct HomeView: View {
                 }
                 Button {
                     HapticTap.light()
-                    activeSheet = .manageSource(source.id)
+                    activeSheet = .designStudio(source)
                 } label: {
-                    Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
+                    Label("Bố cục & Sắp xếp UI nguồn", systemImage: "rectangle.3.group")
                 }
                 Button {
                     HapticTap.light()
-                    activeSheet = .designStudio(source)
+                    activeSheet = .manageSource(source.id)
                 } label: {
-                    Label("Thiết kế nguồn", systemImage: "paintbrush.pointed")
+                    Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
                 }
                 Divider()
             } else if app.isMergedHome {
@@ -2819,6 +2865,15 @@ struct HomeView: View {
                 } label: {
                     Label("Tuỳ chọn nhóm gộp", systemImage: "slider.horizontal.3")
                 }
+            }
+
+            Button {
+                HapticTap.light()
+                Task {
+                    await ClipboardAutoImportCoordinator.shared.pasteAndImportManually(app: app)
+                }
+            } label: {
+                Label("Dán nguồn từ bộ nhớ tạm", systemImage: "doc.on.clipboard.fill")
             }
 
             Button {
@@ -3729,10 +3784,17 @@ struct HomeView: View {
             Text("Chưa có nguồn nào")
                 .font(.headline)
                 .foregroundStyle(app.theme.inkColor)
-            MeineActionButton(title: "Thêm nguồn", systemImage: "plus", prominent: true) {
-                activeSheet = .addSource
+            HStack(spacing: 10) {
+                MeineActionButton(title: "Thêm nguồn", systemImage: "plus", prominent: true) {
+                    activeSheet = .addSource
+                }
+                MeineActionButton(title: "Dán từ bộ nhớ tạm", systemImage: "doc.on.clipboard", prominent: false) {
+                    Task {
+                        await ClipboardAutoImportCoordinator.shared.pasteAndImportManually(app: app)
+                    }
+                }
             }
-            .frame(maxWidth: 200)
+            .frame(maxWidth: 360)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
@@ -4916,10 +4978,13 @@ struct TrackRowView: View {
     }
 
     private var subtitleLine: String {
-        if let workOverride { return workOverride.subtitle }
-        if let a = item.artist, !a.isEmpty { return a }
-        if let al = item.album, !al.isEmpty { return al }
-        return item.subtitle
+        let raw: String = {
+            if let workOverride, !workOverride.subtitle.isEmpty { return workOverride.subtitle }
+            if let a = item.artist, !a.isEmpty { return a }
+            if let al = item.album, !al.isEmpty { return al }
+            return item.subtitle
+        }()
+        return CatalogWorkGrouper.stripInternalNoiseTokens(from: raw)
     }
 
     var body: some View {
@@ -4932,6 +4997,13 @@ struct TrackRowView: View {
         let coverShape = app.theme.controlShape()
 
         HStack(spacing: 12) {
+            if index > 0 {
+                Text("\(index)")
+                    .font(.system(.subheadline, design: .rounded).monospacedDigit().weight(index <= 3 ? .black : .bold))
+                    .foregroundStyle(index <= 3 ? accent : .secondary)
+                    .frame(minWidth: 22, alignment: .center)
+            }
+
             ZStack {
                 coverShape
                     .fill(
@@ -5066,7 +5138,7 @@ struct XyrisCardDeck: View {
                                 .foregroundStyle(isAccentSurface ? .white : app.theme.inkColor)
                                 .lineLimit(2)
 
-                            Text(work?.subtitle ?? item.artist ?? item.subtitle)
+                            Text(CatalogWorkGrouper.stripInternalNoiseTokens(from: work?.subtitle ?? item.artist ?? item.subtitle))
                                 .font(.caption)
                                 .foregroundStyle(isAccentSurface ? Color.white.opacity(0.82) : app.theme.secondaryInkColor)
                                 .lineLimit(1)
@@ -7375,7 +7447,7 @@ private struct PublicPlaylistShareSheet: View {
 
                 HStack(spacing: 12) {
                     Button {
-                        UIPasteboard.general.string = cachedJSON
+                        ClipboardAutoImportCoordinator.copyToPasteboard(cachedJSON)
                         app.showHUD("Đã sao chép JSON")
                     } label: {
                         Label("Chép JSON", systemImage: "doc.on.doc")

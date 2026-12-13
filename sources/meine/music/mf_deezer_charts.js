@@ -274,7 +274,7 @@ module.exports = {
       });
       var ld = lr.data;
       if (ld && typeof ld === "object") {
-        var lrc = ld.syncedLyrics || ld.elrc || ld.lrc || ld.plainLyrics || "";
+        var lrc = ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics || "";
         if (lrc) return { rawLrc: String(lrc) };
       }
     } catch (e) {}

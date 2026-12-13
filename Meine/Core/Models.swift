@@ -100,6 +100,136 @@ struct NovelVolume: Codable, Hashable, Sendable, Identifiable {
     var chapters: [TextChapter]
 }
 
+enum SourceDomainProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cinema
+    case anime
+    case manga
+    case novel
+    case spokenAudio
+    case music
+    case videoClips
+    case liveTV
+    case shorts
+
+    var id: String { rawValue }
+
+    var badgeTitle: String {
+        switch self {
+        case .cinema: return "Điện ảnh & Phim bộ"
+        case .anime: return "Anime & Donghua"
+        case .manga: return "Truyện tranh & Webtoon"
+        case .novel: return "Hiệu sách Tiểu thuyết"
+        case .spokenAudio: return "Truyện Audio & Sách nói"
+        case .music: return "Bảng xếp hạng Nhạc"
+        case .videoClips: return "Video Clip & Stream 16:9"
+        case .liveTV: return "Truyền hình Trực tiếp"
+        case .shorts: return "Phim ngắn Lướt dọc"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .cinema: return "film.stack.fill"
+        case .anime: return "sparkles.tv.fill"
+        case .manga: return "book.pages.fill"
+        case .novel: return "book.closed.fill"
+        case .spokenAudio: return "headphones"
+        case .music: return "music.note.list"
+        case .videoClips: return "play.rectangle.fill"
+        case .liveTV: return "tv.fill"
+        case .shorts: return "play.rectangle.on.rectangle.fill"
+        }
+    }
+}
+
+enum SourceEditorialPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case autoDomain
+    case cinemaMagazine
+    case bookshelf3Col
+    case chartRanking
+    case widescreen16x9
+    case minimalPure
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .autoDomain: return "Tự động theo loại nguồn"
+        case .cinemaMagazine: return "Tạp chí Điện ảnh"
+        case .bookshelf3Col: return "Kệ sách 3 cột"
+        case .chartRanking: return "Bảng xếp hạng"
+        case .widescreen16x9: return "Khung ngang 16:9"
+        case .minimalPure: return "Tối giản"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .autoDomain: return "Bố cục đặc trưng riêng cho Phim, Anime, Truyện, Sách nói, Nhạc, Clip & TV"
+        case .cinemaMagazine: return "Banner tiêu điểm · Top 10 số lớn · Kệ ngang · Lưới poster 2 cột"
+        case .bookshelf3Col: return "Bento 1+2 tiêu điểm · Nhảy nhanh chương mới · Kệ bìa sách 3 cột"
+        case .chartRanking: return "Tâm điểm BXH · Bảng xếp hạng 3 hàng vuốt ngang · Danh sách gọn"
+        case .widescreen16x9: return "Thẻ ngang 16:9 chuẩn video clip & phát sóng · Lưới ngang 2 cột"
+        case .minimalPure: return "Bỏ qua kệ tiêu điểm trên, vào thẳng kho nội dung cuộn vô tận"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .autoDomain: return "wand.and.stars"
+        case .cinemaMagazine: return "film.stack"
+        case .bookshelf3Col: return "books.vertical"
+        case .chartRanking: return "chart.bar.xaxis"
+        case .widescreen16x9: return "play.rectangle"
+        case .minimalPure: return "square.grid.2x2"
+        }
+    }
+}
+
+enum SourceSectionKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case continueRail
+    case spotlightHero
+    case topRanking
+    case freshUpdates
+    case mainCollection
+
+    var id: String { rawValue }
+
+    var defaultTitle: String {
+        switch self {
+        case .continueRail: return "Tiếp tục"
+        case .spotlightHero: return "Tiêu điểm nổi bật"
+        case .topRanking: return "Bảng xếp hạng thịnh hành"
+        case .freshUpdates: return "Mới cập nhật"
+        case .mainCollection: return "Kho nội dung chính"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .continueRail: return "play.circle.fill"
+        case .spotlightHero: return "sparkles.rectangle.stack.fill"
+        case .topRanking: return "number.square.fill"
+        case .freshUpdates: return "clock.badge.sparkles"
+        case .mainCollection: return "square.grid.2x2.fill"
+        }
+    }
+}
+
+struct SourceSectionConfig: Codable, Hashable, Sendable, Identifiable {
+    var kind: SourceSectionKind
+    var isEnabled: Bool
+    var customTitle: String?
+
+    var id: String { kind.rawValue }
+
+    init(kind: SourceSectionKind, isEnabled: Bool = true, customTitle: String? = nil) {
+        self.kind = kind
+        self.isEnabled = (kind == .mainCollection) ? true : isEnabled
+        self.customTitle = customTitle
+    }
+}
+
 struct SourceDesignTheme: Codable, Hashable, Sendable {
     var eyebrow: String?
     var tagline: String?
@@ -114,10 +244,12 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
     var defaultLayout: String?   // "auto", "sdui", "editorial", "trackList", "grid2", "grid3"
     var headerStyle: String?     // "minimal", "heroBanner", "magazine", "floating", "compact"
     var colorScheme: String?     // "auto", "dark", "light"
-    var gridColumns: Int?        // 2, 3, 4
-    var posterAspect: String?    // "poster", "landscape", "square", "wide"
+    var gridColumns: Int?        // nil / 0 = auto, 2, 3, 4
+    var posterAspect: String?    // "auto", "poster", "landscape", "square", "wide"
     var heroBannerURL: String?
     var cornerRadius: Double?
+    var layoutPreset: SourceEditorialPreset?
+    var sections: [SourceSectionConfig]?
 
     init(
         eyebrow: String? = nil,
@@ -136,7 +268,9 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
         gridColumns: Int? = nil,
         posterAspect: String? = nil,
         heroBannerURL: String? = nil,
-        cornerRadius: Double? = nil
+        cornerRadius: Double? = nil,
+        layoutPreset: SourceEditorialPreset? = nil,
+        sections: [SourceSectionConfig]? = nil
     ) {
         self.eyebrow = eyebrow
         self.tagline = tagline
@@ -155,6 +289,8 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
         self.posterAspect = posterAspect
         self.heroBannerURL = heroBannerURL
         self.cornerRadius = cornerRadius
+        self.layoutPreset = layoutPreset
+        self.sections = sections
     }
 
     /// Trimmed accent hex rejecting empty values and legacy neutral placeholder `#1E1E1E`.

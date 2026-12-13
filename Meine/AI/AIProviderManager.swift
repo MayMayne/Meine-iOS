@@ -3402,7 +3402,7 @@ private struct OAuthLoginSheet: View {
             }
             Spacer()
             Button {
-                UIPasteboard.general.string = uri
+                ClipboardAutoImportCoordinator.copyToPasteboard(uri)
                 HapticTap.light()
                 copiedLinkHint = "Đã chép Redirect URI."
             } label: {
@@ -3449,7 +3449,7 @@ private struct OAuthLoginSheet: View {
             .buttonStyle(MeineButtonStyle(.secondary))
 
             Button {
-                UIPasteboard.general.string = session.authorizeURL.absoluteString
+                ClipboardAutoImportCoordinator.copyToPasteboard(session.authorizeURL.absoluteString)
                 HapticTap.light()
                 copiedLinkHint = "Đã sao chép liên kết OAuth. Hãy mở trên máy tính/Web App, đăng nhập rồi dán URL kết quả hoặc mã code vào Bước 2."
             } label: {
@@ -3728,7 +3728,7 @@ struct AIProviderDetailView: View {
                             }
                             Spacer()
                             Button {
-                                UIPasteboard.general.string = expectedURI
+                                ClipboardAutoImportCoordinator.copyToPasteboard(expectedURI)
                                 HapticTap.light()
                                 statusError = false
                                 statusBanner = "Đã chép Redirect URI."
@@ -4433,7 +4433,7 @@ private struct DeviceCodeLoginSheet: View {
                             if let url = URL(string: auth.openURL),
                                let safeItem = SafariURLItem(validatedURL: url) {
                                 Button {
-                                    UIPasteboard.general.string = auth.userCode
+                                    ClipboardAutoImportCoordinator.copyToPasteboard(auth.userCode)
                                     HapticTap.medium()
                                     safariItem = safeItem
                                 } label: {
@@ -4444,7 +4444,7 @@ private struct DeviceCodeLoginSheet: View {
 
                             if let url = URL(string: auth.openURL) {
                                 Button {
-                                    UIPasteboard.general.string = auth.userCode
+                                    ClipboardAutoImportCoordinator.copyToPasteboard(auth.userCode)
                                     HapticTap.light()
                                     statusText = "Đang chờ bạn xác nhận trên trình duyệt ngoài…"
                                     openURL(url)
@@ -4456,7 +4456,7 @@ private struct DeviceCodeLoginSheet: View {
 
                             HStack(spacing: 10) {
                                 Button {
-                                    UIPasteboard.general.string = auth.userCode
+                                    ClipboardAutoImportCoordinator.copyToPasteboard(auth.userCode)
                                     HapticTap.light()
                                     statusText = "Đã sao chép mã \(auth.userCode)."
                                 } label: {
@@ -4465,7 +4465,7 @@ private struct DeviceCodeLoginSheet: View {
                                 .buttonStyle(MeineButtonStyle(.subtle, compact: true))
 
                                 Button {
-                                    UIPasteboard.general.string = auth.openURL
+                                    ClipboardAutoImportCoordinator.copyToPasteboard(auth.openURL)
                                     HapticTap.light()
                                     statusText = "Đã chép link — mở trên PC rồi nhập mã \(auth.userCode)."
                                 } label: {
@@ -4603,7 +4603,7 @@ private struct DeviceCodeLoginSheet: View {
                 scope: instance.oauthScope
             )
             auth = res
-            UIPasteboard.general.string = res.userCode
+            ClipboardAutoImportCoordinator.copyToPasteboard(res.userCode)
             HapticTap.light()
             statusText = "Đang chờ xác thực…"
 

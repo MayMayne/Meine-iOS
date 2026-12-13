@@ -771,6 +771,8 @@ final class AppModel {
     var audioLyricsBlurMatchesPlayer: Bool = false
     var audioCustomBackdropGlobal: Bool = false
     var audioLyricDisplayStyle: LyricDisplayStyle = .standard
+    var audioLyricAutoMatchFormat: Bool = true
+    var audioLyricStyleByFormat: [String: LyricDisplayStyle] = [:]
     var audioLyricFontScale: Double = 1.0
     var audioLyricAlignment: LyricTextAlignment = .leading
     var audioLyricEffectColorMode: LyricEffectColorMode = .artworkAuto
@@ -3010,6 +3012,509 @@ final class AppModel {
             }
         }
         return addedOrMatchedIDs
+    }
+
+    // MARK: - V2 Batch & Foreground Clipboard Source Auto-Import Commit Engine
+
+    nonisolated static func normalizedUpstreamSiteKey(_ up: UpstreamDescriptor) -> String {
+        switch up.kind {
+        case .meineMusic:
+            let key = (up.config["key"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let engine = (up.config["engine"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                return "meineMusic|\(engine)|\(key)"
+            }
+        case .vaxJS:
+            let rawScript = up.config["scriptURL"]?.string ?? ""
+            let canonScript = MultiSourceTextExtractor.canonicalSourceURLKey(rawScript)
+            if !canonScript.isEmpty {
+                return "vaxJS|script|\(canonScript)"
+            }
+            let key = (up.config["key"]?.string ?? up.id).lowercased()
+            return "vaxJS|\(key)"
+        case .vbookJS:
+            let rawZip = up.config["pluginZipURL"]?.string ?? up.config["zipURL"]?.string ?? up.config["path"]?.string ?? ""
+            let canonZip = MultiSourceTextExtractor.canonicalSourceURLKey(rawZip)
+            if !canonZip.isEmpty {
+                return "vbookJS|zip|\(canonZip)"
+            }
+        case .hentaiPark:
+            let key = (up.config["key"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                return "hentaiPark|\(key)"
+            }
+        case .iptvM3U:
+            if let inlineText = up.config["m3uText"]?.string, !inlineText.isEmpty {
+                return "iptvM3U|inline|\(StableHash.sha256Hex(of: inlineText).prefix(16))"
+            }
+            let rawM3U = up.config["m3uURL"]?.string ?? up.config["url"]?.string ?? ""
+            let canonM3U = MultiSourceTextExtractor.canonicalSourceURLKey(rawM3U)
+            if !canonM3U.isEmpty {
+                return "iptvM3U|url|\(canonM3U)"
+            }
+        case .xtreamCodes:
+            let srv = MultiSourceTextExtractor.canonicalSourceURLKey(up.config["serverURL"]?.string ?? up.config["url"]?.string ?? "")
+            if !srv.isEmpty {
+                return "xtreamCodes|\(srv)|\(up.id.lowercased())"
+            }
+        case .directMedia:
+            let links = up.config["links"]?.string ?? up.config["url"]?.string ?? ""
+            if !links.isEmpty {
+                return "directMedia|\(StableHash.sha256Hex(of: links).prefix(16))"
+            }
+        default:
+            break
+        }
+
+        let profileID = (up.config["linkedProfileID"]?.string ?? "").lowercased()
+        let folderPath = (up.config["path"]?.string ?? up.config["folderID"]?.string ?? up.config["folderName"]?.string ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            .lowercased()
+        let scriptURL = (up.config["scriptURL"]?.string ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "/sources/vax/", with: "/sources/meine/")
+        if !scriptURL.isEmpty {
+            return "\(up.kind.rawValue)|script|\(scriptURL)"
+        }
+        if !profileID.isEmpty || up.kind == .pikpak || up.kind == .local {
+            return "\(up.kind.rawValue)|\(profileID)|\(folderPath)|\(up.id.lowercased())"
+        }
+        if let raw = up.primaryEndpointURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")), !raw.isEmpty {
+            if let u = URL(string: raw.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "")),
+               let host = u.host?.lowercased() {
+                let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+                let lang = (up.config["lang"]?.string ?? "").lowercased()
+                let pathSuffix = folderPath.isEmpty ? u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() : folderPath
+                if up.kind.isCloudStorage {
+                    return "\(up.kind.rawValue)|\(cleanHost)|\(pathSuffix)"
+                }
+                return "\(up.kind.rawValue)|\(cleanHost)|\(lang)"
+            }
+            return "\(up.kind.rawValue)|\(raw.lowercased())"
+        }
+        return up.id.lowercased()
+    }
+
+    /// Indexes all installed source `updateURL`s and upstream `repoURL`, `pluginZipURL`, `scriptURL`,
+    /// `m3uURL`, `serverURL`, and `primaryEndpointURL` values via `MultiSourceTextExtractor.canonicalSourceURLKey`.
+    func installedCanonicalSourceURLs() -> Set<String> {
+        var keys = Set<String>()
+        keys.reserveCapacity(sources.count * 4)
+
+        func insertIfValid(_ raw: String?) {
+            guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !s.isEmpty,
+                  !s.contains("{"),
+                  !s.contains("}"),
+                  !s.lowercased().hasPrefix("pasted://") else {
+                return
+            }
+            let key = MultiSourceTextExtractor.canonicalSourceURLKey(s)
+            if !key.isEmpty {
+                keys.insert(key)
+            }
+        }
+
+        for source in sources {
+            insertIfValid(source.updateURL?.absoluteString)
+            insertIfValid(sourceRuntimeByID[source.id.rawValue]?.repoURL)
+            for up in source.upstreams {
+                insertIfValid(up.config["repoURL"]?.string)
+                insertIfValid(up.config["pluginZipURL"]?.string)
+                insertIfValid(up.config["scriptURL"]?.string)
+                insertIfValid(up.config["m3uURL"]?.string)
+                insertIfValid(up.config["url"]?.string)
+                insertIfValid(up.config["serverURL"]?.string)
+                insertIfValid(up.primaryEndpointURL)
+            }
+        }
+        return keys
+    }
+
+    private func upsertMihonRepoWithoutPersist(_ reg: BatchMihonRepoRegistration) -> Bool {
+        let normalized = MihonRepoParser.normalizedRepoURLString(from: reg.repoURL)
+        guard !normalized.isEmpty else { return false }
+        let lowerNorm = normalized.lowercased()
+        let cleanName = reg.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanName.isEmpty ? (URL(string: normalized)?.host ?? "Kho tiện ích") : cleanName
+        let shortCode = reg.shortName.isEmpty ? "EXT" : reg.shortName
+
+        if let idx = savedMihonRepos.firstIndex(where: { $0.repoURL.lowercased() == lowerNorm }) {
+            var changed = false
+            if savedMihonRepos[idx].id != SavedMihonRepo.officialKeiyoushi.id && !cleanName.isEmpty && savedMihonRepos[idx].name != resolvedName {
+                savedMihonRepos[idx].name = resolvedName
+                changed = true
+            }
+            if !reg.shortName.isEmpty && savedMihonRepos[idx].shortName != shortCode {
+                savedMihonRepos[idx].shortName = shortCode
+                changed = true
+            }
+            return changed
+        } else {
+            let repoID = "repo.\(StableHash.sha256Hex(of: lowerNorm).prefix(10))"
+            savedMihonRepos.append(SavedMihonRepo(
+                id: repoID,
+                name: resolvedName,
+                repoURL: normalized,
+                shortName: shortCode,
+                addedAt: Date()
+            ))
+            return true
+        }
+    }
+
+    /// Commits a batch of resolved source manifests/bundles atomically with 1 `rebuildSourceIndex()`,
+    /// 1 `persistSoon()`, `0` cache wipes on unchanged already-installed sources, single-source Home hydration,
+    /// and a clear Vietnamese HUD summary.
+    @MainActor
+    @discardableResult
+    func commitBatchImport(_ outcomes: [BatchSourceOutcome], origin: BatchImportOrigin) -> BatchImportSummary {
+        var summary = BatchImportSummary()
+        var touchedSourceIDs: [SourceID] = []
+        var cacheClearSourceKeys: Set<String> = []
+        var fallbackAlreadyInstalledID: SourceID? = nil
+        var didMutate = false
+        var didMutateMetadataOnly = false
+
+        for outcome in outcomes {
+            switch outcome {
+            case .lyricsIntegratedNote(_, let count):
+                summary.lyricsIntegratedCount += max(1, count)
+
+            case .ignoredNonSource:
+                summary.ignoredNonSourceCount += 1
+
+            case .failed(_, let reason):
+                summary.failedCount += 1
+                if summary.firstFailureReason == nil {
+                    summary.firstFailureReason = reason
+                }
+
+            case .resolved(let entry):
+                if let repoReg = entry.savedMihonRepo {
+                    if upsertMihonRepoWithoutPersist(repoReg) {
+                        didMutateMetadataOnly = true
+                    }
+                }
+
+                var incoming = Self.scrubInlineCredentials(from: entry.manifest)
+                _ = Self.reapplyPersistedDomainOverrides(to: &incoming)
+                incoming.catalog = MediaFolderGrouper.repairLegacyCatalog(incoming.catalog, sourceID: incoming.id.rawValue)
+
+                let sourceID = incoming.id
+                let sourceKey = sourceID.rawValue
+
+                if let sIdx = sources.firstIndex(where: { $0.id == sourceID }) {
+                    // Compare against existing source using `normalizedUpstreamSiteKey`
+                    let existing = sources[sIdx]
+                    var mergedUps = existing.upstreams
+                    var existingByKey: [String: Int] = [:]
+                    var existingIDs = Set<String>()
+                    for (uIdx, up) in mergedUps.enumerated() {
+                        existingByKey[Self.normalizedUpstreamSiteKey(up)] = uIdx
+                        existingIDs.insert(up.id)
+                    }
+
+                    var newlyAddedUpCount = 0
+                    var reEnabledOrFilledCount = 0
+
+                    for incUp in incoming.upstreams {
+                        let key = Self.normalizedUpstreamSiteKey(incUp)
+                        if let matchIdx = existingByKey[key] {
+                            if !entry.isMergeBundle && incoming.upstreams.count == 1 && !mergedUps[matchIdx].enabled && incUp.enabled {
+                                mergedUps[matchIdx].enabled = true
+                                reEnabledOrFilledCount += 1
+                            }
+                            if mergedUps[matchIdx].name?.isEmpty != false, let incName = incUp.name, !incName.isEmpty {
+                                mergedUps[matchIdx].name = incName
+                            }
+                        } else {
+                            var cleanUp = incUp
+                            cleanUp.enabled = true
+                            if existingIDs.contains(cleanUp.id) {
+                                let suffix = String(StableHash.sha256Hex(of: "\(cleanUp.id)|\(key)|\(mergedUps.count)").prefix(6))
+                                cleanUp.id = "\(cleanUp.id)-\(suffix)"
+                            }
+                            existingIDs.insert(cleanUp.id)
+                            existingByKey[key] = mergedUps.count
+                            mergedUps.append(cleanUp)
+                            newlyAddedUpCount += 1
+                        }
+                    }
+
+                    let existingItemIDs = Set(existing.catalog.map(\.id))
+                    let newCatalogItems = incoming.catalog.filter { !existingItemIDs.contains($0.id) }
+
+                    if newlyAddedUpCount == 0 && reEnabledOrFilledCount == 0 && newCatalogItems.isEmpty {
+                        // `.skippedAlreadyInstalled` -> 0 cache wipes!
+                        if sources[sIdx].updateURL == nil, let incUpdate = incoming.updateURL {
+                            sources[sIdx].updateURL = incUpdate
+                            didMutateMetadataOnly = true
+                        }
+                        summary.skippedAlreadyInstalledCount += 1
+                        if fallbackAlreadyInstalledID == nil {
+                            fallbackAlreadyInstalledID = sourceID
+                        }
+                        continue
+                    }
+
+                    // `.updatedExisting` -> preserve user domain overrides, password locks, and custom layoutPreset/sections
+                    var updated = existing
+                    if existing.upstreams.count == 1 && mergedUps.count > 1,
+                       let origUID = existing.upstreams.first?.id, !origUID.isEmpty {
+                        let upTag = "up:\(origUID)"
+                        for cIdx in updated.catalog.indices where !updated.catalog[cIdx].tags.contains(where: { $0.hasPrefix("up:") }) {
+                            updated.catalog[cIdx].tags.append(upTag)
+                        }
+                    }
+
+                    updated.upstreams = mergedUps
+                    updated.passwordProtected = existing.passwordProtected || incoming.passwordProtected
+                    if var existingDesign = existing.design {
+                        if existingDesign.layoutPreset == nil {
+                            existingDesign.layoutPreset = incoming.design?.layoutPreset
+                        }
+                        if existingDesign.sections == nil {
+                            existingDesign.sections = incoming.design?.sections
+                        }
+                        updated.design = existingDesign
+                    } else {
+                        updated.design = incoming.design
+                    }
+                    if updated.updateURL == nil {
+                        updated.updateURL = incoming.updateURL
+                    }
+                    if updated.defaultAudioMode == nil {
+                        updated.defaultAudioMode = incoming.defaultAudioMode
+                    }
+                    if let etag = incoming.etag, !etag.isEmpty {
+                        updated.etag = etag
+                    }
+                    if !newCatalogItems.isEmpty {
+                        let combinedCatalog = existing.catalog + newCatalogItems
+                        updated.catalog = Self.preserveHarvestedMetadata(incoming: combinedCatalog, existing: existing.catalog)
+                    }
+
+                    _ = Self.reapplyPersistedDomainOverrides(to: &updated)
+                    CloudHTTPAuthRegistry.shared.registerFromManifest(updated)
+
+                    if !entry.preserveDefaultSFW, let explicitNSFW = entry.showNSFWOverride {
+                        var rec = runtimeRecord(for: sourceID)
+                        rec.showNSFWOverride = explicitNSFW
+                        sourceRuntimeByID[sourceKey] = rec
+                    }
+
+                    sources[sIdx] = updated
+                    invalidateSourceCaches(for: sourceID)
+                    clearBrowseStates(for: sourceID)
+                    sourceHydrationErrors.removeValue(forKey: sourceKey)
+                    hydratedUpstreamKeys = hydratedUpstreamKeys.filter { !$0.hasPrefix("\(sourceKey)::") }
+                    cacheClearSourceKeys.insert(sourceKey)
+
+                    summary.updatedSourceCount += 1
+                    summary.addedUpstreamCount += newlyAddedUpCount
+                    if !touchedSourceIDs.contains(sourceID) {
+                        touchedSourceIDs.append(sourceID)
+                    }
+                    if summary.primaryImportedSourceID == nil {
+                        summary.primaryImportedSourceID = sourceID
+                        summary.primaryImportedSourceName = updated.name
+                    }
+                    didMutate = true
+                } else {
+                    // `.addedNew`
+                    CloudHTTPAuthRegistry.shared.registerFromManifest(incoming)
+                    removedSourceIDs.remove(sourceKey)
+                    sourceHydrationErrors.removeValue(forKey: sourceKey)
+
+                    if !entry.preserveDefaultSFW, let explicitNSFW = entry.showNSFWOverride {
+                        var rec = runtimeRecord(for: sourceID)
+                        rec.showNSFWOverride = explicitNSFW
+                        sourceRuntimeByID[sourceKey] = rec
+                    }
+
+                    if sourceID == Self.defaultMeineMusicBundleID && activeUpstreamIDsBySource[sourceKey] == nil {
+                        if let pref = entry.preferredInitialUpstreamIDs, !pref.isEmpty {
+                            activeUpstreamIDsBySource[sourceKey] = pref
+                        } else if let firstRec = incoming.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID)).first {
+                            activeUpstreamIDsBySource[sourceKey] = [firstRec.id]
+                        }
+                    }
+
+                    sources.append(incoming)
+                    invalidateSourceCaches(for: sourceID)
+
+                    summary.addedSourceCount += 1
+                    summary.addedUpstreamCount += max(1, incoming.upstreams.count)
+                    touchedSourceIDs.append(sourceID)
+                    if summary.primaryImportedSourceID == nil {
+                        summary.primaryImportedSourceID = sourceID
+                        summary.primaryImportedSourceName = incoming.name
+                    }
+                    didMutate = true
+                }
+            }
+        }
+
+        activeBackgroundStatus = nil
+
+        if !cacheClearSourceKeys.isEmpty {
+            let keysToClear = cacheClearSourceKeys
+            Task(priority: .utility) {
+                for key in keysToClear {
+                    await BrowsePageCache.shared.clear(sourceID: key)
+                    await SourceGenreCache.shared.clear(sourceID: key)
+                }
+            }
+        }
+
+        if let primaryID = summary.primaryImportedSourceID {
+            if origin != .foregroundClipboard || selectedHomeSource == nil || !isMergedHome {
+                setActiveHomeSource(primaryID.rawValue)
+                if origin != .foregroundClipboard {
+                    isMergedHome = false
+                }
+            }
+        } else if origin != .foregroundClipboard, let existingID = fallbackAlreadyInstalledID {
+            setActiveHomeSource(existingID.rawValue)
+            isMergedHome = false
+        }
+
+        if didMutate || didMutateMetadataOnly {
+            rebuildSourceIndex()
+            persistSoon()
+        }
+
+        // Hydrate ONLY the single active/focused Home source (avoiding N-source hydration storms!)
+        let focusedSourceID: SourceID? = selectedHomeSource?.id ?? summary.primaryImportedSourceID
+        if let focusedID = focusedSourceID,
+           touchedSourceIDs.contains(focusedID),
+           let focusedManifest = source(byID: focusedID) {
+            let focusedKey = focusedID.rawValue
+            let includeNSFW = effectiveShowNSFW(for: focusedID)
+            let defaultUps = effectiveUpstreamIDs(for: focusedManifest)
+            let usesBrowseTabs = UpstreamRunner.supportsBrowseTabs(
+                for: focusedManifest,
+                includeNSFW: includeNSFW,
+                upstreamIDs: defaultUps
+            )
+
+            if focusedManifest.hasDynamicUpstream && focusedManifest.catalog.isEmpty && !usesBrowseTabs {
+                hydratingSourceIDs.insert(focusedKey)
+            } else {
+                hydratingSourceIDs.remove(focusedKey)
+            }
+
+            if focusedManifest.hasDynamicUpstream {
+                if !focusedManifest.catalog.isEmpty {
+                    lastCloudHydrationAt[focusedKey] = Date()
+                    prefetchLeadingCovers(for: focusedManifest)
+                    let upCacheKey: String? = defaultUps.isEmpty ? nil : defaultUps.sorted().joined(separator: ",")
+                    let scopedItems = defaultUps.isEmpty
+                        ? focusedManifest.catalog
+                        : focusedManifest.catalog.filter { item in
+                            defaultUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
+                        }
+                    if !scopedItems.isEmpty {
+                        Task(priority: .utility) {
+                            let works = CatalogWorkGrouper.group(items: scopedItems, sourceID: focusedID)
+                            await BrowsePageCache.shared.set(
+                                sourceID: focusedKey,
+                                upstreamID: upCacheKey,
+                                sort: .popular,
+                                genreSlug: nil,
+                                items: scopedItems,
+                                works: works,
+                                hasNextPage: usesBrowseTabs
+                            )
+                        }
+                    }
+                    if focusedManifest.catalog.contains(where: { $0.kind == .music }) {
+                        harvestMetadataForSource(focusedID)
+                    }
+                } else if usesBrowseTabs {
+                    loadBrowseTab(sourceID: focusedID, upstreamIDs: defaultUps, reset: true)
+                } else {
+                    Task(priority: .userInitiated) { [weak self] in
+                        await self?.rehydrateSource(focusedID, force: true, upstreamIDs: defaultUps.isEmpty ? nil : defaultUps)
+                    }
+                }
+            } else {
+                prefetchLeadingCovers(for: focusedManifest)
+                if focusedManifest.catalog.contains(where: { $0.kind == .music }) {
+                    harvestMetadataForSource(focusedID)
+                }
+            }
+        }
+
+        if let hudText = Self.buildBatchImportHUDMessage(summary: summary, origin: origin) {
+            showHUD(hudText, duration: 4.0)
+        }
+
+        return summary
+    }
+
+    private nonisolated static func buildBatchImportHUDMessage(
+        summary: BatchImportSummary,
+        origin: BatchImportOrigin
+    ) -> String? {
+        let added = summary.addedSourceCount
+        let updated = summary.updatedSourceCount
+        let skipped = summary.skippedAlreadyInstalledCount
+        let lyrics = summary.lyricsIntegratedCount
+
+        if added > 0 && updated > 0 {
+            var parts: [String] = ["Đã nạp \(added) nguồn mới", "cập nhật \(updated) nguồn"]
+            if skipped > 0 { parts.append("bỏ qua \(skipped) nguồn đã có") }
+            if lyrics > 0 { parts.append("tích hợp lời nhạc") }
+            return parts.joined(separator: " · ")
+        }
+        if added == 1 && updated == 0 {
+            let name = summary.primaryImportedSourceName ?? "nguồn mới"
+            if skipped > 0 {
+                return "Đã nạp \(name) · bỏ qua \(skipped) nguồn đã có"
+            }
+            if lyrics > 0 {
+                return "Đã nạp \(name) · tích hợp sẵn \(lyrics) plugin lời nhạc"
+            }
+            return origin == .foregroundClipboard
+                ? "Đã tự động nạp nguồn \(name)"
+                : "Đã nạp nguồn \(name)"
+        }
+        if added > 1 && updated == 0 {
+            if skipped > 0 {
+                return "Đã nạp \(added) nguồn mới · bỏ qua \(skipped) nguồn đã có"
+            }
+            return origin == .foregroundClipboard
+                ? "Đã tự động nạp \(added) nguồn mới từ bộ nhớ tạm"
+                : "Đã nạp thành công \(added) nguồn mới"
+        }
+        if added == 0 && updated > 0 {
+            if updated == 1, let name = summary.primaryImportedSourceName {
+                if summary.addedUpstreamCount > 0 {
+                    return "Đã cập nhật \(name) (+\(summary.addedUpstreamCount) trang mới)"
+                }
+                return "Đã cập nhật nguồn \(name)"
+            }
+            return summary.addedUpstreamCount > 0
+                ? "Đã cập nhật \(updated) nguồn (+\(summary.addedUpstreamCount) trang mới)"
+                : "Đã cập nhật \(updated) nguồn"
+        }
+        if lyrics > 0 {
+            return "Các plugin lời bài hát (\(lyrics)) đã tự động tích hợp sẵn trong trình phát nhạc"
+        }
+        if skipped > 0 {
+            guard origin != .foregroundClipboard else { return nil }
+            return skipped == 1
+                ? "Nguồn này đã được cài đặt sẵn trong Meine"
+                : "Tất cả \(skipped) nguồn đã được cài đặt sẵn"
+        }
+        guard origin != .foregroundClipboard else { return nil }
+        if summary.failedCount > 0, let reason = summary.firstFailureReason, !reason.isEmpty {
+            return "Không nạp được nguồn: \(reason)"
+        }
+        return "Không tìm thấy nguồn hợp lệ trong nội dung đã dán"
     }
 
     func prefetchLeadingCovers(for source: SourceManifest, limit: Int = 12) {
@@ -7248,6 +7753,8 @@ final class AppModel {
             if let lSync = blob.audioLyricsBlurMatchesPlayer { audioLyricsBlurMatchesPlayer = lSync }
             if let cGlob = blob.audioCustomBackdropGlobal { audioCustomBackdropGlobal = cGlob }
             if let lds = blob.audioLyricDisplayStyle { audioLyricDisplayStyle = lds }
+            if let lAuto = blob.audioLyricAutoMatchFormat { audioLyricAutoMatchFormat = lAuto }
+            if let lByFmt = blob.audioLyricStyleByFormat { audioLyricStyleByFormat = lByFmt }
             if let lfs = blob.audioLyricFontScale { audioLyricFontScale = min(max(lfs, 0.85), 1.35) }
             if let lAlign = blob.audioLyricAlignment { audioLyricAlignment = lAlign }
             if let lcm = blob.audioLyricEffectColorMode { audioLyricEffectColorMode = lcm }
@@ -7378,6 +7885,7 @@ final class AppModel {
                 }
             }
         } else {
+            UserDefaults.standard.set(true, forKey: migratedV528Key)
             rebuildSourceIndex()
         }
 
@@ -7865,7 +8373,9 @@ final class AppModel {
             musicWidgets: musicWidgets,
             audioLyricAlignment: audioLyricAlignment,
             audioLyricDeviceOffsets: audioLyricDeviceOffsets.isEmpty ? nil : audioLyricDeviceOffsets,
-            disabledLyricsTrackIDs: disabledLyricsTrackIDs.isEmpty ? nil : Array(disabledLyricsTrackIDs)
+            disabledLyricsTrackIDs: disabledLyricsTrackIDs.isEmpty ? nil : Array(disabledLyricsTrackIDs),
+            audioLyricAutoMatchFormat: audioLyricAutoMatchFormat,
+            audioLyricStyleByFormat: audioLyricStyleByFormat.isEmpty ? nil : audioLyricStyleByFormat
         )
 
         let dir = supportDir()
@@ -8404,7 +8914,7 @@ final class AppModel {
         let masterRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook.json"
         let candidateSources = sources.filter { src in
             let sid = src.id.rawValue
-            guard sid.hasPrefix("vbook.") else { return false }
+            guard sid.hasPrefix("vbook.") || sid == Self.defaultMeineAudioBundleID.rawValue else { return false }
             let vbookUps = src.upstreams.filter { $0.kind == .vbookJS }
             guard !vbookUps.isEmpty else { return false }
             if vbookUps.contains(where: { up in
@@ -8413,7 +8923,7 @@ final class AppModel {
             }) {
                 return true
             }
-            return sid.hasPrefix("vbook.bundle.") && vbookUps.count >= 4
+            return (sid.hasPrefix("vbook.bundle.") || sid == Self.defaultMeineAudioBundleID.rawValue) && vbookUps.count >= 4
         }
         guard !candidateSources.isEmpty else { return }
 
@@ -8784,6 +9294,8 @@ struct LibraryBlob: Codable, Sendable {
     var audioLyricAlignment: LyricTextAlignment?
     var audioLyricDeviceOffsets: [String: Double]?
     var disabledLyricsTrackIDs: [String]?
+    var audioLyricAutoMatchFormat: Bool?
+    var audioLyricStyleByFormat: [String: LyricDisplayStyle]?
 }
 
 extension AppModel {

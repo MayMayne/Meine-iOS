@@ -116,13 +116,13 @@
           timeout: 6000
         });
         var ld = lm.data;
-        var lt = (ld && (ld.syncedLyrics || ld.elrc || ld.lrc || ld.plainLyrics)) || "";
+        var lt = (ld && (ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics)) || "";
         if (lt && String(lt).length > 15) return { rawLrc: String(lt) };
       } catch (e2) {}
       try {
         var lm2 = await axiosRef.get("https://api.lrcmux.dev/api/lyrics", { params: { title: t }, headers: { "User-Agent": UA }, timeout: 6000 });
         var ld2 = lm2.data;
-        var lt2 = (ld2 && (ld2.syncedLyrics || ld2.elrc || ld2.lrc || ld2.plainLyrics)) || "";
+        var lt2 = (ld2 && (ld2.ttml || ld2.richSyncedLyrics || ld2.yrc || ld2.krc || ld2.qrc || ld2.elrc || ld2.syncedLyrics || ld2.lrc || ld2.plainLyrics)) || "";
         if (lt2 && String(lt2).length > 15) return { rawLrc: String(lt2) };
       } catch (e2b) {}
       var fb = await searchNetEaseFallback(t + " " + a);

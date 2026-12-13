@@ -214,8 +214,10 @@ private enum SourceManagerSheet: Identifiable {
 
 struct SourceManagerView: View {
     @Environment(AppModel.self) private var app
+    @AppStorage(ClipboardAutoImportCoordinator.autoImportStorageKey) private var autoImportClipboardOnForeground: Bool = true
     @State private var activeSheet: SourceManagerSheet?
     @State private var updatingAll = false
+    @State private var pastingClipboard = false
     @State private var updatingSourceIDs: Set<String> = []
 
     private func healthColor(for rec: SourceRuntimeRecord) -> Color {
@@ -236,6 +238,34 @@ struct SourceManagerView: View {
                     Label("Hiện nội dung 18+ (NSFW)", systemImage: "eye.trianglebadge.exclamationmark")
                 }
                 .tint(app.theme.filledAccentColor)
+            }
+
+            Section {
+                Toggle(isOn: $autoImportClipboardOnForeground) {
+                    Label("Tự động nạp nguồn từ bộ nhớ tạm khi mở ứng dụng", systemImage: "clipboard.fill")
+                }
+                .tint(app.theme.filledAccentColor)
+
+                Button {
+                    guard !pastingClipboard else { return }
+                    HapticTap.medium()
+                    pastingClipboard = true
+                    Task {
+                        await ClipboardAutoImportCoordinator.shared.pasteAndImportManually(app: app)
+                        pastingClipboard = false
+                    }
+                } label: {
+                    HStack {
+                        Label("Dán nhiều nguồn từ bộ nhớ tạm", systemImage: "doc.on.clipboard.fill")
+                        Spacer()
+                        if pastingClipboard { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(pastingClipboard)
+            } header: {
+                Text("Bộ nhớ tạm")
+            } footer: {
+                Text("Mẹo: Mở Cài đặt › Meine › Dán từ ứng dụng khác › Cho phép để iOS tự động nạp mượt mà không hiện hộp thoại hỏi lại.")
             }
 
             Section("Nguồn") {
@@ -1397,7 +1427,7 @@ struct SourceDetailManagementView: View {
 
                 Button {
                     prepareRawJSON(for: source)
-                    UIPasteboard.general.string = rawJSONDraft
+                    ClipboardAutoImportCoordinator.copyToPasteboard(rawJSONDraft)
                     app.showHUD("Đã chép Manifest JSON của \(source.name)")
                 } label: {
                     Label("Sao chép Manifest JSON", systemImage: "doc.on.doc")

@@ -507,7 +507,7 @@ struct MangaReaderView: View {
                                 Spacer()
                                 Button {
                                     HapticTap.light()
-                                    UIPasteboard.general.string = bubble.originalText
+                                    ClipboardAutoImportCoordinator.copyToPasteboard(bubble.originalText)
                                     app.showHUD("Đã chép chữ gốc")
                                 } label: {
                                     Label("Chép", systemImage: "doc.on.doc")
@@ -535,7 +535,7 @@ struct MangaReaderView: View {
                                 Spacer()
                                 Button {
                                     HapticTap.light()
-                                    UIPasteboard.general.string = bubble.translatedText
+                                    ClipboardAutoImportCoordinator.copyToPasteboard(bubble.translatedText)
                                     app.showHUD("Đã chép bản dịch")
                                 } label: {
                                     Label("Chép", systemImage: "doc.on.doc")

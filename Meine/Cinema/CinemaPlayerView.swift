@@ -2097,7 +2097,7 @@ struct CinemaPlayerView: View {
                             Button {
                                 HapticTap.light()
                                 let srt = liveSTT.exportGeneratedSRT()
-                                UIPasteboard.general.string = srt
+                                ClipboardAutoImportCoordinator.copyToPasteboard(srt)
                                 app.showHUD("Đã sao chép \(liveSTT.generatedCues.count) câu .SRT")
                             } label: {
                                 Label("Sao chép .SRT (\(liveSTT.generatedCues.count))", systemImage: "doc.on.doc")

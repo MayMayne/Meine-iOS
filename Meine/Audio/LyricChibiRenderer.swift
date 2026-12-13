@@ -366,7 +366,41 @@ struct LyricChibiSpriteView: View {
     }
 }
 
-// MARK: - Isolated 60Hz Kinetic Active-Row Renderer (Dead-Reckoned Playback Sync + Format-Matched Effects)
+// MARK: - 120Hz Sinusoidal Breathing Interlude Wave (Pre-Vocal Intro & >3.5s Instrumental Breaks)
+
+struct LyricInterludeBreathingDotsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    var isPlaying: Bool
+    var accent: Color
+    var dotSize: CGFloat = 8
+    var spacing: CGFloat = 8
+
+    var body: some View {
+        let activeTick = isPlaying && scenePhase == .active
+        TimelineView(.animation(minimumInterval: nil, paused: !activeTick)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            HStack(spacing: spacing) {
+                ForEach(0..<3, id: \.self) { dotIdx in
+                    let phase = isPlaying
+                        ? (0.5 + 0.5 * sin((t * .pi * 2.1) - Double(dotIdx) * 0.85))
+                        : 0.28
+                    let dotScale: CGFloat = reduceMotion ? 1.0 : CGFloat(0.76 + 0.36 * phase)
+                    let dotLift: CGFloat = reduceMotion ? 0 : CGFloat(-2.2 * phase)
+                    Circle()
+                        .fill(accent.opacity(0.32 + 0.68 * phase))
+                        .frame(width: dotSize, height: dotSize)
+                        .scaleEffect(dotScale)
+                        .offset(y: dotLift)
+                        .shadow(color: accent.opacity(0.46 * phase), radius: 5)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Isolated 120Hz ProMotion Kinetic Active-Row Renderer (Dead-Reckoned Playback Sync + Signature Format Motion)
 
 struct ActiveKineticLyricRowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -377,6 +411,7 @@ struct ActiveKineticLyricRowView: View {
     var translation: String?
     var displayStyle: LyricDisplayStyle
     var syncMode: LyricSyncMode
+    var lyricFormat: LyricFormat = .lrc
     var chibi: LyricChibiMascot
     var customChibiID: String? = nil
     var isPlaying: Bool
@@ -387,12 +422,15 @@ struct ActiveKineticLyricRowView: View {
     var fontSize: Double
     var centered: Bool
     var isSecondaryDuetAgent: Bool
+    var agentRole: LyricAgentRole? = nil
     var userAlignment: LyricTextAlignment? = nil
+    var vocalEnergyProvider: @MainActor () -> (energy: Float, isLiveTap: Bool) = { (0, false) }
     var liveTimeProvider: @MainActor (Date) -> Double
 
     @State private var wordFrames: [Int: CGRect] = [:]
     @State private var flowWidth: CGFloat = 240
     @State private var didAppearFlip: Bool = false
+    @State private var cinemaAppearWallTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
 
     private var hasActiveCustomChibi: Bool {
         guard let cid = customChibiID, !cid.isEmpty else { return false }
@@ -403,14 +441,33 @@ struct ActiveKineticLyricRowView: View {
         hasActiveCustomChibi || chibi != .none
     }
 
+    private var effectiveExplicitRole: LyricAgentRole? {
+        if isSecondaryDuetAgent { return .secondary }
+        if let agentRole { return agentRole }
+        if line.agentRole != .primary { return line.agentRole }
+        return nil
+    }
+
     private var flowHorizontalAlignment: HorizontalAlignment {
-        if isSecondaryDuetAgent { return .trailing }
+        if let role = effectiveExplicitRole {
+            switch role {
+            case .primary: return .leading
+            case .secondary: return .trailing
+            case .chorus: return .center
+            }
+        }
         if let userAlignment { return userAlignment.swiftUIAlignment }
         return centered ? .center : .leading
     }
 
     private var textAlignment: TextAlignment {
-        if isSecondaryDuetAgent { return .trailing }
+        if let role = effectiveExplicitRole {
+            switch role {
+            case .primary: return .leading
+            case .secondary: return .trailing
+            case .chorus: return .center
+            }
+        }
         if let userAlignment { return userAlignment.textAlignment }
         return centered ? .center : .leading
     }
@@ -427,21 +484,26 @@ struct ActiveKineticLyricRowView: View {
         let needsContinuousAnimation = hasActiveChibi
             || (syncMode == .wordSynced && !line.words.isEmpty)
             || !line.backgroundLines.isEmpty
+            || displayStyle == .appleVocalStage
+            || displayStyle == .karaokeNeonBounce
+            || displayStyle == .enhancedWordCascade
+            || displayStyle == .editorialCinemaWave
             || displayStyle == .karaokeSweep
             || displayStyle == .waveRipple
             || displayStyle == .typewriterGlow
             || displayStyle == .cometSweep
             || displayStyle == .liquidPulse
             || displayStyle == .kineticFlip
-        let activeTick = isPlaying && !reduceMotion && scenePhase == .active && needsContinuousAnimation
+        let activeTick = isPlaying && scenePhase == .active && needsContinuousAnimation
         let endBoundary = max(line.time + 0.45, line.endTime ?? nextLineTime ?? (line.time + 3.5))
         let customScale = CGFloat(CustomChibiManager.shared.profile(for: customChibiID)?.scale ?? 1.0)
         let headShift: CGFloat = hasActiveChibi ? (hasActiveCustomChibi ? max(42, 46 * customScale) : 44) : 0
 
-        return TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !activeTick)) { ctx in
+        return TimelineView(.animation(minimumInterval: nil, paused: !activeTick)) { ctx in
             let now = liveTimeProvider(ctx.date)
             let lineDur = max(0.35, endBoundary - line.time)
             let lineProgress = min(max((now - line.time) / lineDur, 0), 1)
+            let vocalEnergy = resolvedVocalEnergy(now: now, date: ctx.date)
 
             VStack(alignment: flowHorizontalAlignment, spacing: 7) {
                 if displayStyle == .editorialWave {
@@ -454,6 +516,7 @@ struct ActiveKineticLyricRowView: View {
                 primaryLineBody(
                     now: now,
                     lineProgress: lineProgress,
+                    vocalEnergy: vocalEnergy,
                     font: primaryFont
                 )
                 .padding(.top, headShift)
@@ -472,10 +535,15 @@ struct ActiveKineticLyricRowView: View {
                     }
                 }
 
-                // TTML Nested Background Vocals (`ttm:role="x-bg"`) with word-by-word kinetic sweep
+                // TTML Nested Background Vocals (`ttm:role="x-bg"`) with frosted whisper pill / word-by-word kinetic sweep
                 if !line.backgroundLines.isEmpty {
                     ForEach(line.backgroundLines) { bg in
-                        backgroundVocalView(bg: bg, now: now, baseFontSize: max(12, fontSize * 0.76))
+                        backgroundVocalView(
+                            bg: bg,
+                            now: now,
+                            vocalEnergy: vocalEnergy,
+                            baseFontSize: max(12, fontSize * 0.76)
+                        )
                     }
                 }
 
@@ -497,28 +565,32 @@ struct ActiveKineticLyricRowView: View {
                         )
                         .italic(displayStyle == .editorialWave)
                         .foregroundStyle(
-                            (displayStyle == .karaokeSweep || displayStyle == .waveRipple || displayStyle == .typewriterGlow || displayStyle == .cometSweep || displayStyle == .bilingualFocus)
+                            (displayStyle == .karaokeSweep || displayStyle == .karaokeNeonBounce || displayStyle == .enhancedWordCascade || displayStyle == .waveRipple || displayStyle == .typewriterGlow || displayStyle == .cometSweep || displayStyle == .bilingualFocus)
                                 ? accent.opacity(0.94)
                                 : stageInk.opacity(0.86)
                         )
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                // Rhythmic breathing instrumental interlude dots when > 3.5s musical break follows this line
+                // Live 3-dot `• • •` sinusoidal breathing wave when > 3.5s musical break follows this line
                 if let nextStart = nextLineTime,
                    nextStart - endBoundary > 3.5,
-                   now > endBoundary + 0.25,
-                   now < nextStart - 0.25 {
-                    let gapFrac = min(max((now - endBoundary) / max(0.5, nextStart - endBoundary), 0), 1)
+                   now > endBoundary + 0.20,
+                   now < nextStart - 0.20 {
+                    let waveTime = ctx.date.timeIntervalSinceReferenceDate
                     HStack(spacing: 8) {
                         ForEach(0..<3, id: \.self) { dotIdx in
-                            let phase = max(0.0, sin((gapFrac * .pi * 6.0) - Double(dotIdx) * 0.85))
+                            let phase = isPlaying
+                                ? (0.5 + 0.5 * sin((waveTime * .pi * 2.1) - Double(dotIdx) * 0.85))
+                                : 0.30
                             let dotScale: CGFloat = reduceMotion ? 1.0 : CGFloat(0.76 + 0.36 * phase)
+                            let dotLift: CGFloat = reduceMotion ? 0 : CGFloat(-2.2 * phase)
                             Circle()
-                                .fill(accent.opacity(0.35 + 0.65 * phase))
-                                .frame(width: 7, height: 7)
+                                .fill(accent.opacity(0.32 + 0.68 * phase))
+                                .frame(width: 7.5, height: 7.5)
                                 .scaleEffect(dotScale)
-                                .shadow(color: accent.opacity(0.45 * phase), radius: 5)
+                                .offset(y: dotLift)
+                                .shadow(color: accent.opacity(0.46 * phase), radius: 5)
                         }
                     }
                     .padding(.top, 4)
@@ -533,6 +605,7 @@ struct ActiveKineticLyricRowView: View {
                 perspective: 0.65
             )
             .onAppear {
+                cinemaAppearWallTime = CFAbsoluteTimeGetCurrent()
                 if displayStyle == .kineticFlip {
                     didAppearFlip = false
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.36, dampingFraction: 0.76)) {
@@ -542,6 +615,7 @@ struct ActiveKineticLyricRowView: View {
             }
             .onChange(of: line.id) { _, _ in
                 wordFrames = [:]
+                cinemaAppearWallTime = CFAbsoluteTimeGetCurrent()
                 if displayStyle == .kineticFlip {
                     didAppearFlip = false
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.36, dampingFraction: 0.76)) {
@@ -553,8 +627,30 @@ struct ActiveKineticLyricRowView: View {
     }
 
     private var frameAlignment: Alignment {
-        if isSecondaryDuetAgent { return .trailing }
+        if let role = effectiveExplicitRole {
+            switch role {
+            case .primary: return .leading
+            case .secondary: return .trailing
+            case .chorus: return .center
+            }
+        }
+        if let userAlignment { return userAlignment.frameAlignment }
         return centered ? .center : .leading
+    }
+
+    /// Reads zero-allocation DSP vocal/mid-band energy (`meterBars[3...9]`) when a live PCM tap is active,
+    /// gracefully falling back to a multi-harmonic vocal breath envelope on HLS / VLC streams.
+    private func resolvedVocalEnergy(now: Double, date: Date) -> Double {
+        let needsVocalEnergy = (displayStyle == .karaokeNeonBounce || displayStyle == .editorialCinemaWave)
+        guard needsVocalEnergy, isPlaying else { return 0.0 }
+        let sample = vocalEnergyProvider()
+        if sample.isLiveTap {
+            return Double(min(max(sample.energy, 0), 1))
+        }
+        let t = date.timeIntervalSinceReferenceDate
+        let primaryBreath = 0.5 + 0.5 * sin(t * 3.4 + now * 0.7)
+        let harmonic = 0.5 + 0.5 * cos(t * 5.3 - 0.8)
+        return min(1.0, max(0.08, 0.22 + 0.54 * primaryBreath * (0.55 + 0.45 * harmonic)))
     }
 
     @ViewBuilder
@@ -563,25 +659,34 @@ struct ActiveKineticLyricRowView: View {
         LyricChibiSpriteView(
             mascot: chibi,
             customChibiID: customChibiID,
-            phase: lineProgress * 3.0,
+            phase: activePosition.phase,
             hopHeight: activePosition.hop,
             reduceMotion: reduceMotion
         )
         .position(x: activePosition.x, y: max(headShift * 0.5, activePosition.y))
-        .animation(reduceMotion ? .linear(duration: 0.12) : .interpolatingSpring(stiffness: 210, damping: 20), value: activePosition.wordIndex)
+        .animation(reduceMotion ? .linear(duration: 0.12) : .interpolatingSpring(stiffness: 225, damping: 19), value: activePosition.wordIndex)
     }
 
-    private func resolveChibiTarget(now: Double, lineProgress: Double) -> (x: CGFloat, y: CGFloat, hop: Double, wordIndex: Int) {
+    private func resolveChibiTarget(now: Double, lineProgress: Double) -> (x: CGFloat, y: CGFloat, hop: Double, phase: Double, wordIndex: Int) {
         if syncMode == .wordSynced && !line.words.isEmpty && !wordFrames.isEmpty {
             var activeIdx = 0
             for (idx, w) in line.words.enumerated() {
                 let end = max(w.time + 0.08, w.endTime ?? (w.time + 0.35))
+                let dur = end - w.time
                 if now >= w.time && now <= end {
-                    let frac = min(max((now - w.time) / (end - w.time), 0), 1)
+                    let frac = min(max((now - w.time) / dur, 0), 1)
                     if let frame = wordFrames[idx] {
-                        let cx = frame.minX + frame.width * (0.2 + 0.6 * frac)
-                        let hop = sin(frac * .pi)
-                        return (min(max(18, cx), max(18, flowWidth - 18)), max(18, frame.minY + 18), hop, idx)
+                        let isLongSustain = dur > 0.65
+                        let bounceCycles = isLongSustain ? max(2.0, round(dur / 0.40)) : 1.0
+                        let hop = isLongSustain
+                            ? abs(sin(frac * .pi * bounceCycles)) * (0.76 + 0.24 * sin(frac * .pi))
+                            : sin(frac * .pi)
+                        let swayX: CGFloat = (!reduceMotion && isLongSustain)
+                            ? CGFloat(sin(frac * .pi * bounceCycles * 2.0) * min(5.5, Double(frame.width) * 0.14))
+                            : 0
+                        let cx = frame.minX + frame.width * (0.2 + 0.6 * frac) + swayX
+                        let phase = isLongSustain ? ((now - w.time) * 2.6) : (lineProgress * 3.0)
+                        return (min(max(18, cx), max(18, flowWidth - 18)), max(18, frame.minY + 18), hop, phase, idx)
                     }
                 }
                 if now >= w.time {
@@ -589,10 +694,10 @@ struct ActiveKineticLyricRowView: View {
                 }
             }
             if let fallbackFrame = wordFrames[activeIdx] {
-                return (min(max(18, fallbackFrame.midX), max(18, flowWidth - 18)), max(18, fallbackFrame.minY + 18), 0.15, activeIdx)
+                return (min(max(18, fallbackFrame.midX), max(18, flowWidth - 18)), max(18, fallbackFrame.minY + 18), 0.15, lineProgress * 3.0, activeIdx)
             }
         }
-        // Line-synced track: glide gently along the 28pt headroom rail
+        // Line-synced track: glide gently along the headroom rail
         let usable = max(40, flowWidth - 32)
         let x: CGFloat
         switch flowHorizontalAlignment {
@@ -602,10 +707,13 @@ struct ActiveKineticLyricRowView: View {
             x = 16 + usable * CGFloat(lineProgress)
         }
         let bounce = abs(sin(lineProgress * .pi * 4.0))
-        return (x, 14, bounce, Int((lineProgress * 6.0).rounded(.down)))
+        return (x, 14, bounce, lineProgress * 3.0, Int((lineProgress * 6.0).rounded(.down)))
     }
 
     private enum WordKineticMode {
+        case appleVocalStage
+        case karaokeNeonBounce
+        case enhancedWordCascade
         case appleGlowFlow
         case karaokeSweep
         case waveRipple
@@ -616,31 +724,241 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func primaryLineBody(now: Double, lineProgress: Double, font: Font) -> some View {
+    private func primaryLineBody(now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
         let hasWords = (syncMode == .wordSynced && !line.words.isEmpty)
         switch displayStyle {
+        case .appleVocalStage:
+            appleVocalStageBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
+        case .karaokeNeonBounce:
+            karaokeNeonBounceBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
+        case .enhancedWordCascade:
+            enhancedWordCascadeBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
+        case .editorialCinemaWave:
+            editorialCinemaWaveBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
         case .karaokeSweep:
-            karaokeSweepBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
+            karaokeSweepBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
         case .waveRipple:
-            waveRippleBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
+            waveRippleBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
         case .typewriterGlow:
-            typewriterGlowBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
+            typewriterGlowBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
         case .cometSweep:
-            cometSweepBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
+            cometSweepBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
         case .liquidPulse:
-            liquidPulseBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
+            liquidPulseBody(hasWords: hasWords, now: now, lineProgress: lineProgress, vocalEnergy: vocalEnergy, font: font)
         case .kineticFlip:
-            kineticFlipBody(hasWords: hasWords, now: now, font: font)
+            kineticFlipBody(hasWords: hasWords, now: now, vocalEnergy: vocalEnergy, font: font)
         case .standard, .fullScreenFlow, .centerSpotlight, .editorialWave, .bilingualFocus:
-            defaultLineBody(hasWords: hasWords, now: now, font: font)
+            defaultLineBody(hasWords: hasWords, now: now, vocalEnergy: vocalEnergy, font: font)
+        }
+    }
+
+    // MARK: - 4 Signature Format-Matched 120Hz Renderers
+
+    @ViewBuilder
+    private func appleVocalStageBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
+        if hasWords {
+            wordFlowView(
+                words: line.words,
+                now: now,
+                vocalEnergy: vocalEnergy,
+                font: font,
+                mode: .appleVocalStage,
+                trackChibiFrames: hasActiveChibi
+            )
+        } else {
+            let lineFloat: CGFloat = reduceMotion ? 0 : CGFloat(-1.6 * sin(lineProgress * .pi))
+            let lineScale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.018 * sin(lineProgress * .pi))
+            appleVocalLineSheenText(text: line.text, font: font, progress: lineProgress)
+                .scaleEffect(lineScale)
+                .offset(y: lineFloat)
         }
     }
 
     @ViewBuilder
-    private func karaokeSweepBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+    private func karaokeNeonBounceBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
+        let haloMul = 1.0 + 0.22 * vocalEnergy
         VStack(alignment: flowHorizontalAlignment, spacing: 8) {
             if hasWords {
-                wordFlowView(words: line.words, now: now, font: font, mode: .karaokeSweep, trackChibiFrames: hasActiveChibi)
+                wordFlowView(
+                    words: line.words,
+                    now: now,
+                    vocalEnergy: vocalEnergy,
+                    font: font,
+                    mode: .karaokeNeonBounce,
+                    trackChibiFrames: hasActiveChibi
+                )
+            } else {
+                sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
+                    .shadow(color: accent.opacity(min(1.0, 0.42 * haloMul)), radius: CGFloat(8.0 * haloMul), y: 0)
+            }
+            GeometryReader { pGeo in
+                let barW = max(CGFloat(8), pGeo.size.width * CGFloat(lineProgress))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(stageInk.opacity(0.15))
+                    Capsule()
+                        .fill(LinearGradient(colors: [accent.opacity(0.72), accent, .white], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: barW)
+                        .shadow(color: accent.opacity(min(1.0, 0.58 * haloMul)), radius: CGFloat(4.5 * haloMul))
+                }
+            }
+            .frame(maxWidth: 176, minHeight: 3.5, maxHeight: 3.5)
+        }
+    }
+
+    @ViewBuilder
+    private func enhancedWordCascadeBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
+        let cursorProgress: Double = {
+            if hasWords {
+                let rawCursor = continuousActiveWordCursor(words: line.words, now: now)
+                return min(max(rawCursor / Double(max(1, line.words.count)), 0.0), 1.0)
+            }
+            return lineProgress
+        }()
+
+        VStack(alignment: flowHorizontalAlignment, spacing: 8) {
+            if hasWords {
+                wordFlowView(
+                    words: line.words,
+                    now: now,
+                    vocalEnergy: vocalEnergy,
+                    font: font,
+                    mode: .enhancedWordCascade,
+                    trackChibiFrames: hasActiveChibi
+                )
+            } else {
+                sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
+            }
+
+            // Smooth continuous word-cursor progress underline rail
+            GeometryReader { rGeo in
+                let span = rGeo.size.width
+                let headX = max(CGFloat(6), span * CGFloat(cursorProgress))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(stageInk.opacity(0.14))
+                        .frame(height: 2.8)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [accent.opacity(0.32), accent, Color.white.opacity(0.95)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: headX, height: 2.8)
+                        .shadow(color: accent.opacity(0.55), radius: 4)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 6.5, height: 6.5)
+                        .shadow(color: accent, radius: 5)
+                        .offset(x: max(CGFloat(0), headX - 3.25))
+                        .opacity(cursorProgress > 0.005 && cursorProgress < 0.995 ? 1.0 : 0.0)
+                }
+            }
+            .frame(maxWidth: 204, minHeight: 6.5, maxHeight: 6.5)
+        }
+    }
+
+    @ViewBuilder
+    private func editorialCinemaWaveBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
+        let wallElapsed = max(0, CFAbsoluteTimeGetCurrent() - cinemaAppearWallTime)
+        let mediaElapsed = now >= line.time ? (now - line.time) : 0
+        let entryT = min(1.0, max(wallElapsed, mediaElapsed) / 0.42)
+        let entryEase = 1.0 - pow(1.0 - entryT, 3.0)
+        let springCurve = min(1.06, max(0.0, 1.0 - exp(-6.2 * entryT) * cos(8.8 * entryT)))
+        let breathMicro = reduceMotion ? 0.0 : (0.005 * vocalEnergy * entryEase)
+        let cinemaScale: CGFloat = reduceMotion ? 1.0 : CGFloat(0.96 + 0.08 * springCurve + breathMicro)
+        let allowOpticalBlur = !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        let unblurRadius: CGFloat = allowOpticalBlur ? CGFloat(1.8 * (1.0 - entryEase)) : 0
+        let auraStrength = 0.12 + 0.22 * vocalEnergy
+        let rimStrength = 0.22 + 0.38 * vocalEnergy
+
+        VStack(alignment: flowHorizontalAlignment, spacing: 10) {
+            if hasWords {
+                wordFlowView(
+                    words: line.words,
+                    now: now,
+                    vocalEnergy: vocalEnergy,
+                    font: font,
+                    mode: .appleGlowFlow,
+                    trackChibiFrames: hasActiveChibi
+                )
+            } else {
+                // Crisp whole-line cinema typography (never faking syllable timestamps!)
+                Text(line.text)
+                    .font(font.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .shadow(color: accent.opacity(0.18 + 0.34 * vocalEnergy), radius: CGFloat(6.0 + 8.0 * vocalEnergy), y: 0)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Live vocal-energy-modulated intra-line ambient glow bar
+            GeometryReader { bGeo in
+                let width = bGeo.size.width
+                let barW = max(CGFloat(12), width * CGFloat(min(max(lineProgress, 0.03), 1.0)))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(stageInk.opacity(0.14))
+                        .frame(height: 3.2)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    accent.opacity(0.36 + 0.34 * vocalEnergy),
+                                    accent,
+                                    Color.white.opacity(0.70 + 0.30 * vocalEnergy)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: barW, height: 3.2)
+                        .shadow(color: accent.opacity(0.45 + 0.45 * vocalEnergy), radius: CGFloat(4.0 + 7.5 * vocalEnergy))
+                }
+            }
+            .frame(maxWidth: 212, minHeight: 4, maxHeight: 4)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            accent.opacity(auraStrength * 0.72),
+                            stageInk.opacity(0.06 + 0.05 * vocalEnergy)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.18 + 0.22 * vocalEnergy),
+                                    accent.opacity(rimStrength)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.95
+                        )
+                )
+                .shadow(color: accent.opacity(0.14 + 0.26 * vocalEnergy), radius: CGFloat(10.0 + 10.0 * vocalEnergy), y: 2)
+        )
+        .blur(radius: unblurRadius)
+        .scaleEffect(cinemaScale)
+    }
+
+    // MARK: - Classic Kinetic Renderers
+
+    @ViewBuilder
+    private func karaokeSweepBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
+        VStack(alignment: flowHorizontalAlignment, spacing: 8) {
+            if hasWords {
+                wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .karaokeSweep, trackChibiFrames: hasActiveChibi)
             } else {
                 sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
             }
@@ -658,9 +976,9 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func waveRippleBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+    private func waveRippleBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
         if hasWords {
-            wordFlowView(words: line.words, now: now, font: font, mode: .waveRipple, trackChibiFrames: hasActiveChibi)
+            wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .waveRipple, trackChibiFrames: hasActiveChibi)
         } else {
             let scale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.018 * sin(lineProgress * .pi * 2.0))
             sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
@@ -670,9 +988,9 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func typewriterGlowBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+    private func typewriterGlowBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
         if hasWords {
-            wordFlowView(words: line.words, now: now, font: font, mode: .typewriterWord, trackChibiFrames: hasActiveChibi)
+            wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .typewriterWord, trackChibiFrames: hasActiveChibi)
         } else {
             let count = line.text.count
             let litChars = min(count, max(1, Int(Double(count) * (0.12 + 0.88 * lineProgress))))
@@ -698,10 +1016,10 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func cometSweepBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+    private func cometSweepBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
         VStack(alignment: flowHorizontalAlignment, spacing: 8) {
             if hasWords {
-                wordFlowView(words: line.words, now: now, font: font, mode: .cometSweep, trackChibiFrames: hasActiveChibi)
+                wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .cometSweep, trackChibiFrames: hasActiveChibi)
             } else {
                 sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
             }
@@ -725,11 +1043,11 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func liquidPulseBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+    private func liquidPulseBody(hasWords: Bool, now: Double, lineProgress: Double, vocalEnergy: Double, font: Font) -> some View {
         let beatGlow: Double = reduceMotion ? 0.28 : (0.18 + 0.22 * abs(sin(lineProgress * .pi * 4.0)))
         VStack(spacing: 7) {
             if hasWords {
-                wordFlowView(words: line.words, now: now, font: font, mode: .liquidPulse, trackChibiFrames: hasActiveChibi)
+                wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .liquidPulse, trackChibiFrames: hasActiveChibi)
             } else {
                 sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
             }
@@ -757,10 +1075,10 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func kineticFlipBody(hasWords: Bool, now: Double, font: Font) -> some View {
+    private func kineticFlipBody(hasWords: Bool, now: Double, vocalEnergy: Double, font: Font) -> some View {
         Group {
             if hasWords {
-                wordFlowView(words: line.words, now: now, font: font, mode: .kineticFlip, trackChibiFrames: hasActiveChibi)
+                wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .kineticFlip, trackChibiFrames: hasActiveChibi)
             } else {
                 Text(line.text)
                     .font(font.weight(.bold))
@@ -781,15 +1099,39 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func defaultLineBody(hasWords: Bool, now: Double, font: Font) -> some View {
+    private func defaultLineBody(hasWords: Bool, now: Double, vocalEnergy: Double, font: Font) -> some View {
         if hasWords {
-            wordFlowView(words: line.words, now: now, font: font, mode: .appleGlowFlow, trackChibiFrames: hasActiveChibi)
+            wordFlowView(words: line.words, now: now, vocalEnergy: vocalEnergy, font: font, mode: .appleGlowFlow, trackChibiFrames: hasActiveChibi)
         } else {
             Text(line.text)
                 .font(font.weight(.bold))
                 .foregroundStyle(stageInk)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// Returns true when a word ends with clause/sentence punctuation so `.appleVocalStage` compresses
+    /// trailing breath-pause tails and completes the lexical sweep crisply on the sung syllable.
+    private static func hasTrailingClausePunctuation(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let wrappers: Set<Character> = ["\"", "'", "”", "’", ")", "]", "»"]
+        var idx = trimmed.index(before: trimmed.endIndex)
+        while wrappers.contains(trimmed[idx]) {
+            if idx == trimmed.startIndex { return false }
+            idx = trimmed.index(before: idx)
+        }
+        let punctuation: Set<Character> = [",", ".", "!", "?", "…", ";", ":", "—", "–", "。", "，", "！", "？", "；", "："]
+        return punctuation.contains(trimmed[idx])
+    }
+
+    private func effectiveSweepDuration(for word: LyricWord, mode: WordKineticMode) -> Double {
+        let rawEnd = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
+        let dur = rawEnd - word.time
+        if mode == .appleVocalStage && Self.hasTrailingClausePunctuation(word.text) {
+            return dur < 0.25 ? dur : max(0.22, min(dur * 0.86, dur - 0.14))
+        }
+        return dur
     }
 
     /// Computes continuous floating-point index of the actively sung word (e.g. `2.45` means 45% through word #2)
@@ -816,10 +1158,24 @@ struct ActiveKineticLyricRowView: View {
         return Double(words.count) + 0.5
     }
 
+    private static func didWordLayoutShift(from old: [Int: CGRect], to updated: [Int: CGRect]) -> Bool {
+        guard old.count == updated.count else { return true }
+        for (idx, newRect) in updated {
+            guard let oldRect = old[idx] else { return true }
+            if abs(oldRect.midX - newRect.midX) > 2.5
+                || abs(oldRect.minY - newRect.minY) > 14.0
+                || abs(oldRect.width - newRect.width) > 2.5 {
+                return true
+            }
+        }
+        return false
+    }
+
     @ViewBuilder
     private func wordFlowView(
         words: [LyricWord],
         now: Double,
+        vocalEnergy: Double,
         font: Font,
         mode: WordKineticMode,
         trackChibiFrames: Bool
@@ -828,9 +1184,12 @@ struct ActiveKineticLyricRowView: View {
 
         LyricWordFlowLayout(alignment: flowHorizontalAlignment, lineSpacing: 5) {
             ForEach(Array(words.enumerated()), id: \.offset) { idx, word in
-                let end = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
-                let rawProgress = (now - word.time) / (end - word.time)
+                let rawEnd = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
+                let wordDuration = rawEnd - word.time
+                let sweepDur = effectiveSweepDuration(for: word, mode: mode)
+                let rawProgress = (now - word.time) / sweepDur
                 let progress = min(max(rawProgress, 0), 1)
+                let elapsedInWord = max(0, now - word.time)
                 let hasSpaceAfter = (idx + 1 < words.count && word.trailingSpace)
                 let joinsNext = (idx + 1 < words.count && !word.trailingSpace)
                 let token = word.text + (hasSpaceAfter ? " " : "")
@@ -839,27 +1198,39 @@ struct ActiveKineticLyricRowView: View {
                     token: token,
                     idx: idx,
                     progress: progress,
+                    wordDuration: wordDuration,
+                    elapsedInWord: elapsedInWord,
                     activeCursor: activeCursor,
+                    vocalEnergy: vocalEnergy,
                     font: font,
-                    mode: mode
+                    mode: mode,
+                    trackChibiFrames: trackChibiFrames
                 )
                 .layoutValue(key: LyricWordJoinsNextKey.self, value: joinsNext)
-                .background {
-                    if trackChibiFrames {
-                        GeometryReader { wg in
-                            Color.clear.preference(
-                                key: LyricWordFrameKey.self,
-                                value: [idx: wg.frame(in: .named("activeLyricFlow"))]
-                            )
-                        }
-                    }
-                }
             }
         }
         .coordinateSpace(name: "activeLyricFlow")
         .onPreferenceChange(LyricWordFrameKey.self) { frames in
-            if trackChibiFrames && frames != wordFrames {
+            if trackChibiFrames && Self.didWordLayoutShift(from: wordFrames, to: frames) {
                 wordFrames = frames
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func attachWordFrameReader<Content: View>(
+        _ content: Content,
+        idx: Int,
+        enabled: Bool
+    ) -> some View {
+        content.background {
+            if enabled {
+                GeometryReader { wg in
+                    Color.clear.preference(
+                        key: LyricWordFrameKey.self,
+                        value: [idx: wg.frame(in: .named("activeLyricFlow"))]
+                    )
+                }
             }
         }
     }
@@ -869,9 +1240,13 @@ struct ActiveKineticLyricRowView: View {
         token: String,
         idx: Int,
         progress: Double,
+        wordDuration: Double,
+        elapsedInWord: Double,
         activeCursor: Double,
+        vocalEnergy: Double,
         font: Font,
-        mode: WordKineticMode
+        mode: WordKineticMode,
+        trackChibiFrames: Bool
     ) -> some View {
         let isActive = progress > 0.001 && progress < 0.999
         let isSung = progress >= 0.999
@@ -879,20 +1254,103 @@ struct ActiveKineticLyricRowView: View {
         let distFromHead = activeCursor - Double(idx)
 
         switch mode {
+        case .appleVocalStage:
+            // TTML Signature: 0.28 -> 1.0 feathered alpha mask + active edge specular bloom (visible even on .pureWhite)
+            // + -2.5pt peak active float settling smoothly to -0.7pt + 1.035x scale
+            let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-0.7 * progress - 2.15 * bell) : (isSung ? -0.7 : 0))
+            let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.035 * bell) : 1.0)
+            let bloomAlpha = isActive ? (0.54 * bell) : 0.0
+            attachWordFrameReader(
+                appleVocalWordSweep(token: token, font: font, progress: progress, bell: bell),
+                idx: idx,
+                enabled: trackChibiFrames
+            )
+            .scaleEffect(scale)
+            .offset(y: lift)
+            .meineOptionalShadow(color: bloomAlpha > 0.03 ? Color.white.opacity(bloomAlpha * 0.78) : nil, radius: 9, y: 0)
+            .meineOptionalShadow(color: bloomAlpha > 0.03 ? accent.opacity(bloomAlpha * 0.72) : nil, radius: 14, y: 0)
+
+        case .karaokeNeonBounce:
+            // KRC / QRC / YRC Signature: dual-tone accent -> white syllable wipe, -4.6pt / 1.085x spring pop,
+            // >0.65s held-vowel sustain shimmer + ±1.2pt 5.5Hz vibrato + pulsing halo, +0..22% vocal-energy halo modulation
+            let isHeldSustain = wordDuration > 0.65 && (elapsedInWord > 0.001 && elapsedInWord < wordDuration)
+            let sustainProgress = isHeldSustain ? min(max(elapsedInWord / wordDuration, 0), 1) : progress
+            let sustainEnv = isHeldSustain ? sin(sustainProgress * .pi) : 0.0
+            let vibratoOffset: CGFloat = (!reduceMotion && isHeldSustain)
+                ? CGFloat(1.2 * sin(elapsedInWord * .pi * 2.0 * 5.5) * sustainEnv)
+                : 0
+            let baseLift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-4.6 * bell) : (isSung ? -0.65 : 0))
+            let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.085 * bell) : (isHeldSustain ? CGFloat(1.0 + 0.045 * sustainEnv) : 1.0))
+            let haloEnergyMul = 1.0 + 0.22 * vocalEnergy
+            let sustainPulse = isHeldSustain ? (0.72 + 0.28 * sin(elapsedInWord * .pi * 2.0 * 4.2)) : 0.0
+            let haloAlpha: Double = isHeldSustain
+                ? min(1.0, (0.64 + 0.28 * sustainPulse) * haloEnergyMul)
+                : (isActive ? min(1.0, 0.80 * bell * haloEnergyMul) : 0.0)
+            let haloRadius: CGFloat = CGFloat((isHeldSustain ? (12.0 + 6.5 * sustainPulse) : 11.5) * haloEnergyMul)
+
+            attachWordFrameReader(
+                karaokeNeonWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    isHeldSustain: isHeldSustain,
+                    elapsedInWord: elapsedInWord,
+                    sustainEnv: sustainEnv
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
+            )
+            .scaleEffect(scale)
+            .offset(y: baseLift + vibratoOffset)
+            .meineOptionalShadow(color: haloAlpha > 0.04 ? accent.opacity(haloAlpha) : nil, radius: haloRadius, y: 0)
+
+        case .enhancedWordCascade:
+            // ELRC Signature: crisp word-by-word spotlight cascade (+4pt -> 0pt, 0.28 -> 1.0, 1.05 -> 1.0)
+            // + 2-word comet luminance trail
+            let cascadeEase = 1.0 - pow(1.0 - progress, 2.4)
+            let lift: CGFloat = reduceMotion ? 0 : CGFloat(4.0 * (1.0 - cascadeEase))
+            let scale: CGFloat = reduceMotion ? 1.0 : (progress <= 0.001 ? 1.0 : CGFloat(1.0 + 0.05 * (1.0 - cascadeEase)))
+            let inCometTrail = distFromHead >= 0 && distFromHead <= 2.2
+            let trailStrength = inCometTrail ? max(0.0, 1.0 - distFromHead / 2.2) : 0.0
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.28),
+                    litLeading: stageInk,
+                    litTrailing: trailStrength > 0.25 ? accent : stageInk,
+                    activeEdgeTint: .white
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
+            )
+            .scaleEffect(scale)
+            .offset(y: lift)
+            .meineOptionalShadow(
+                color: trailStrength > 0.06 ? accent.opacity(0.78 * trailStrength) : nil,
+                radius: CGFloat(4.0 + 9.0 * trailStrength),
+                y: 0
+            )
+
         case .appleGlowFlow:
-            // Apple Music-caliber smooth left-to-right liquid-light fill + buoyant elastic float + anticipation ripple + dual-layer glow bloom
+            // Smooth left-to-right liquid-light fill + buoyant elastic float + anticipation ripple + dual-layer glow bloom
             let approachEnv = max(0.0, 1.0 - abs(distFromHead - 0.35) / 1.45)
             let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-4.2 * bell - 1.1 * progress) : (isSung ? -1.1 : CGFloat(-1.4 * approachEnv * approachEnv)))
             let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.068 * bell) : CGFloat(1.0 + 0.018 * approachEnv))
             let glowAlpha = isActive ? (0.68 * bell) : (isSung ? 0.14 : 0.0)
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.30),
-                litLeading: stageInk,
-                litTrailing: stageInk,
-                activeEdgeTint: accent
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.30),
+                    litLeading: stageInk,
+                    litTrailing: stageInk,
+                    activeEdgeTint: accent
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
             )
             .scaleEffect(scale)
             .offset(y: lift)
@@ -902,14 +1360,18 @@ struct ActiveKineticLyricRowView: View {
             // Vivid accent karaoke fill wipe left-to-right with crisp leading highlight, spring pop & glowing halo
             let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-4.0 * bell) : (isSung ? -0.6 : 0))
             let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.085 * bell) : 1.0)
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.26),
-                litLeading: accent,
-                litTrailing: stageInk,
-                activeEdgeTint: .white
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.26),
+                    litLeading: accent,
+                    litTrailing: stageInk,
+                    activeEdgeTint: .white
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
             )
             .scaleEffect(scale)
             .offset(y: lift)
@@ -922,51 +1384,60 @@ struct ActiveKineticLyricRowView: View {
             let waveAmp = waveEnvelope * waveEnvelope
             let lift: CGFloat = reduceMotion ? 0 : CGFloat(-9.5 * waveAmp)
             let scale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.11 * waveAmp)
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.28),
-                litLeading: stageInk,
-                litTrailing: accent,
-                activeEdgeTint: accent
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.28),
+                    litLeading: stageInk,
+                    litTrailing: accent,
+                    activeEdgeTint: accent
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
             )
             .scaleEffect(scale)
             .offset(y: lift)
             .meineOptionalShadow(color: waveAmp > 0.20 ? accent.opacity(0.68 * waveAmp) : nil, radius: 10, y: 2)
 
         case .typewriterWord:
-            // True word-timed character-by-character typewriter synced to exact TTML/KRC/QRC/YRC/ELRC timestamps!
+            // True word-timed character-by-character typewriter with constant .bold glyph metrics (zero layout width jitter!)
             let chars = Array(token)
             let litCount = isSung ? chars.count : (progress <= 0.001 ? 0 : min(chars.count, max(1, Int(ceil(Double(chars.count) * progress)))))
             let typedPart = String(chars.prefix(litCount))
             let untypedPart = String(chars.dropFirst(litCount))
-            HStack(spacing: 0) {
-                (Text(typedPart).foregroundColor(isActive ? accent : stageInk)
-                 + Text(untypedPart).foregroundColor(stageInk.opacity(0.20)))
-                    .font(font.weight(.bold))
-                if isActive && !reduceMotion {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(accent)
-                        .frame(width: 2.2, height: CGFloat(fontSize) * 0.92)
-                        .opacity(0.55 + 0.45 * sin(progress * .pi * 6.0))
+            let baseText = (Text(typedPart).foregroundColor(isActive ? accent : stageInk)
+                + Text(untypedPart).foregroundColor(stageInk.opacity(0.20)))
+                .font(font.weight(.bold))
+                .overlay(alignment: .trailing) {
+                    if isActive && !reduceMotion {
+                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                            .fill(accent)
+                            .frame(width: 2.2, height: CGFloat(fontSize) * 0.92)
+                            .opacity(0.55 + 0.45 * sin(progress * .pi * 6.0))
+                    }
                 }
-            }
-            .meineOptionalShadow(color: isActive ? accent.opacity(0.55) : nil, radius: 6, y: 0)
+            attachWordFrameReader(baseText, idx: idx, enabled: trackChibiFrames)
+                .meineOptionalShadow(color: isActive ? accent.opacity(0.55) : nil, radius: 6, y: 0)
 
         case .cometSweep:
             // Glowing comet head + decaying luminance trail across last 2 sung words
             let inCometTrail = distFromHead >= 0 && distFromHead <= 2.6
             let trailStrength = inCometTrail ? max(0, 1.0 - distFromHead / 2.6) : 0.0
             let lift: CGFloat = reduceMotion ? 0 : CGFloat(-3.2 * trailStrength)
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.26),
-                litLeading: stageInk,
-                litTrailing: accent,
-                activeEdgeTint: .white
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.26),
+                    litLeading: stageInk,
+                    litTrailing: accent,
+                    activeEdgeTint: .white
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
             )
             .offset(y: lift)
             .meineOptionalShadow(color: trailStrength > 0.08 ? accent.opacity(0.82 * trailStrength) : nil, radius: CGFloat(4 + 9 * trailStrength), y: 0)
@@ -977,14 +1448,18 @@ struct ActiveKineticLyricRowView: View {
             let pulseBump = isActive ? sin(easeOut * .pi) : 0.0
             let scale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.11 * pulseBump)
             let lift: CGFloat = reduceMotion ? 0 : CGFloat(-3.0 * pulseBump)
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.30),
-                litLeading: accent,
-                litTrailing: stageInk,
-                activeEdgeTint: .white
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.30),
+                    litLeading: accent,
+                    litTrailing: stageInk,
+                    activeEdgeTint: .white
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
             )
             .scaleEffect(scale)
             .offset(y: lift)
@@ -996,18 +1471,182 @@ struct ActiveKineticLyricRowView: View {
             let flipEase = 1.0 - pow(1.0 - flipFrac, 3.0)
             let angle: Double = reduceMotion ? 0 : (progress <= 0.001 ? 26.0 : (26.0 * (1.0 - flipEase)))
             let lift: CGFloat = reduceMotion ? 0 : (progress <= 0.001 ? 3.5 : CGFloat(3.5 * (1.0 - flipEase) - 1.5 * bell))
-            featheredWordSweep(
-                token: token,
-                font: font,
-                progress: progress,
-                baseColor: stageInk.opacity(0.28),
-                litLeading: stageInk,
-                litTrailing: accent,
-                activeEdgeTint: accent
+            attachWordFrameReader(
+                featheredWordSweep(
+                    token: token,
+                    font: font,
+                    progress: progress,
+                    baseColor: stageInk.opacity(0.28),
+                    litLeading: stageInk,
+                    litTrailing: accent,
+                    activeEdgeTint: accent
+                ),
+                idx: idx,
+                enabled: trackChibiFrames
             )
             .rotation3DEffect(.degrees(angle), axis: (1, 0, 0), perspective: 0.55)
             .offset(y: lift)
             .meineOptionalShadow(color: isActive ? accent.opacity(0.42 * bell) : nil, radius: 6, y: 0)
+        }
+    }
+
+    /// Apple Vocal Stage word sweep: `0.28 -> 1.0` feathered alpha mask + dedicated active-edge specular bloom crest
+    /// that remains clearly luminous even when `accent` and `stageInk` are both `.pureWhite`!
+    @ViewBuilder
+    private func appleVocalWordSweep(
+        token: String,
+        font: Font,
+        progress: Double,
+        bell: Double
+    ) -> some View {
+        let baseColor = stageInk.opacity(0.28)
+        if progress <= 0.001 {
+            Text(token)
+                .font(font.weight(.bold))
+                .foregroundStyle(baseColor)
+        } else if progress >= 0.999 {
+            Text(token)
+                .font(font.weight(.bold))
+                .foregroundStyle(stageInk)
+        } else {
+            let p = CGFloat(min(max(progress, 0.01), 0.99))
+            let feather: CGFloat = 0.18
+            let solidEnd = max(0, p - feather * 0.5)
+            let fadeEnd = min(1, p + feather * 0.5)
+            let crestStart = max(0, p - 0.16)
+            let crestPeak = p
+            let crestEnd = min(1, p + 0.09)
+
+            Text(token)
+                .font(font.weight(.bold))
+                .foregroundStyle(baseColor)
+                .overlay(alignment: .leading) {
+                    Text(token)
+                        .font(font.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .white, location: 0),
+                                    .init(color: .white, location: solidEnd),
+                                    .init(color: .clear, location: max(solidEnd + 0.001, fadeEnd)),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                }
+                .overlay(alignment: .leading) {
+                    Text(token)
+                        .font(font.weight(.bold))
+                        .foregroundStyle(Color.white)
+                        .shadow(color: Color.white.opacity(0.95 * bell), radius: 5.0, y: 0)
+                        .shadow(color: accent.opacity(0.82 * bell), radius: 10.0, y: 0)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0),
+                                    .init(color: .clear, location: crestStart),
+                                    .init(color: .white, location: max(crestStart + 0.001, crestPeak)),
+                                    .init(color: .clear, location: max(crestPeak + 0.001, crestEnd)),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                }
+        }
+    }
+
+    /// Dual-tone `accent -> white` syllable wipe for `.karaokeNeonBounce`, plus a traveling specular sustain shimmer
+    /// whenever a held vowel lasts longer than `0.65s`.
+    @ViewBuilder
+    private func karaokeNeonWordSweep(
+        token: String,
+        font: Font,
+        progress: Double,
+        isHeldSustain: Bool,
+        elapsedInWord: Double,
+        sustainEnv: Double
+    ) -> some View {
+        let baseColor = stageInk.opacity(0.26)
+        if progress <= 0.001 {
+            Text(token)
+                .font(font.weight(.bold))
+                .foregroundStyle(baseColor)
+        } else if progress >= 0.999 && !isHeldSustain {
+            Text(token)
+                .font(font.weight(.bold))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [accent, Color.white.opacity(0.92)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        } else {
+            let p = CGFloat(min(max(progress, 0.01), 0.995))
+            let feather: CGFloat = 0.15
+            let solidEnd = max(0, p - feather * 0.5)
+            let fadeEnd = min(1, p + feather * 0.5)
+
+            Text(token)
+                .font(font.weight(.bold))
+                .foregroundStyle(baseColor)
+                .overlay(alignment: .leading) {
+                    Text(token)
+                        .font(font.weight(.bold))
+                        .foregroundStyle(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: accent, location: 0),
+                                    .init(color: accent, location: max(0.04, solidEnd * 0.82)),
+                                    .init(color: .white, location: max(0.08, fadeEnd))
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .white, location: 0),
+                                    .init(color: .white, location: solidEnd),
+                                    .init(color: .clear, location: max(solidEnd + 0.001, fadeEnd)),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                }
+                .overlay(alignment: .leading) {
+                    if isHeldSustain {
+                        let shimmerPhase = CGFloat((elapsedInWord * 1.9).truncatingRemainder(dividingBy: 1.0))
+                        let center = min(max(0.05, shimmerPhase * max(0.25, p)), 0.95)
+                        let sStart = max(0, center - 0.16)
+                        let sEnd = min(1, center + 0.16)
+                        Text(token)
+                            .font(font.weight(.bold))
+                            .foregroundStyle(Color.white)
+                            .shadow(color: Color.white.opacity(0.90 * sustainEnv), radius: 5.5, y: 0)
+                            .mask(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0),
+                                        .init(color: .clear, location: sStart),
+                                        .init(color: .white.opacity(0.92 * sustainEnv), location: max(sStart + 0.001, center)),
+                                        .init(color: .clear, location: max(center + 0.001, sEnd)),
+                                        .init(color: .clear, location: 1.0)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                    }
+                }
         }
     }
 
@@ -1069,6 +1708,59 @@ struct ActiveKineticLyricRowView: View {
         }
     }
 
+    /// Graceful intra-line luminous vocal sheen for line-only `.appleVocalStage` TTML & whisper vocals.
+    private func appleVocalLineSheenText(text: String, font: Font, progress: Double) -> some View {
+        let clamped = CGFloat(min(max(progress, 0.02), 1.0))
+        let feather: CGFloat = 0.14
+        let solidEnd = max(0, clamped - feather * 0.5)
+        let fadeEnd = min(1, clamped + feather * 0.5)
+        let crestStart = max(0, clamped - 0.12)
+        let crestEnd = min(1, clamped + 0.08)
+        let sheenBell = sin(Double(clamped) * .pi)
+
+        return Text(text)
+            .font(font.weight(.bold))
+            .foregroundStyle(stageInk.opacity(0.28))
+            .overlay(alignment: .leading) {
+                Text(text)
+                    .font(font.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white, location: 0),
+                                .init(color: .white, location: solidEnd),
+                                .init(color: .clear, location: max(solidEnd + 0.001, fadeEnd)),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+            }
+            .overlay(alignment: .leading) {
+                Text(text)
+                    .font(font.weight(.bold))
+                    .foregroundStyle(Color.white)
+                    .shadow(color: Color.white.opacity(0.85 * sheenBell), radius: 6, y: 0)
+                    .shadow(color: accent.opacity(0.70 * sheenBell), radius: 12, y: 0)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .clear, location: crestStart),
+                                .init(color: .white, location: max(crestStart + 0.001, clamped)),
+                                .init(color: .clear, location: max(clamped + 0.001, crestEnd)),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+            }
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func sweepMaskLineText(text: String, font: Font, progress: Double) -> some View {
         let clamped = CGFloat(min(max(progress, 0.02), 1.0))
         let feather: CGFloat = 0.08
@@ -1103,29 +1795,87 @@ struct ActiveKineticLyricRowView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private static func stripOuterWhisperParens(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while (s.hasPrefix("(") && s.hasSuffix(")")) || (s.hasPrefix("（") && s.hasSuffix("）")) {
+            let inner = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.isEmpty { break }
+            s = inner
+        }
+        return s
+    }
+
     @ViewBuilder
-    private func backgroundVocalView(bg: LyricLine, now: Double, baseFontSize: Double) -> some View {
+    private func backgroundVocalView(bg: LyricLine, now: Double, vocalEnergy: Double, baseFontSize: Double) -> some View {
         let bgEnd = max(bg.time + 0.3, bg.endTime ?? (bg.time + 2.5))
         let bgProgress = min(max((now - bg.time) / max(0.25, bgEnd - bg.time), 0), 1)
         let bgActive = (now >= bg.time && now <= bgEnd)
+        let cleanBgText = Self.stripOuterWhisperParens(bg.text)
         let bgFont = CustomFontManager.resolvedFont(
             choice: fontName,
             size: baseFontSize,
             fallbackDesign: .default
         ).italic()
-        if !bg.words.isEmpty {
+
+        if displayStyle == .appleVocalStage {
+            // Animated frosted `x-bg` whisper pill (never double-wrapping parentheses)
+            let pillScale: CGFloat = reduceMotion ? 1.0 : (bgActive ? 1.018 : 0.985)
+            Group {
+                if !bg.words.isEmpty {
+                    wordFlowView(
+                        words: bg.words,
+                        now: now,
+                        vocalEnergy: vocalEnergy,
+                        font: bgFont,
+                        mode: .appleVocalStage,
+                        trackChibiFrames: false
+                    )
+                } else {
+                    appleVocalLineSheenText(text: cleanBgText, font: bgFont, progress: bgProgress)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .opacity(bgActive ? 0.80 : 0.45)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(stageInk.opacity(bgActive ? 0.08 : 0.04))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(bgActive ? 0.34 : 0.14),
+                                        accent.opacity(bgActive ? 0.36 : 0.12)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.8
+                            )
+                    )
+            )
+            .scaleEffect(pillScale)
+            .opacity(bgActive ? 0.96 : 0.68)
+            .meineOptionalShadow(color: bgActive ? Color.white.opacity(0.20) : nil, radius: 7, y: 0)
+            .animation(reduceMotion ? .linear(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.80), value: bgActive)
+        } else if !bg.words.isEmpty {
             HStack(spacing: 2) {
                 Text("(")
                     .font(bgFont.weight(.medium))
                     .foregroundStyle(secondaryInk.opacity(bgActive ? 0.72 : 0.45))
-                wordFlowView(words: bg.words, now: now, font: bgFont, mode: .appleGlowFlow, trackChibiFrames: false)
+                wordFlowView(words: bg.words, now: now, vocalEnergy: vocalEnergy, font: bgFont, mode: .appleGlowFlow, trackChibiFrames: false)
                 Text(")")
                     .font(bgFont.weight(.medium))
                     .foregroundStyle(secondaryInk.opacity(bgActive ? 0.72 : 0.45))
             }
             .opacity(bgActive ? 0.94 : 0.68)
         } else {
-            sweepMaskLineText(text: "(\(bg.text))", font: bgFont, progress: bgProgress)
+            sweepMaskLineText(text: "(\(cleanBgText))", font: bgFont, progress: bgProgress)
                 .opacity(bgActive ? 0.92 : 0.65)
         }
     }
