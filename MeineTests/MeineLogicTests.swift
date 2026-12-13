@@ -10896,10 +10896,10 @@ final class MeineLogicTests: XCTestCase {
             name: "Kho Test v5.41",
             version: "1.0",
             updateURL: URL(string: uniqueRepoURL),
-            catalog: [],
-            home: nil,
             design: nil,
-            upstreams: [up1]
+            upstreams: [up1],
+            home: nil,
+            catalog: []
         )
         let firstCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV1, isMergeBundle: true))], origin: .manualPaste)
         XCTAssertEqual(firstCommit.addedSourceCount, 1)
@@ -10937,10 +10937,10 @@ final class MeineLogicTests: XCTestCase {
                 id: SourceID(rawValue: id),
                 name: name,
                 version: "1.0",
-                catalog: [],
-                home: nil,
                 design: SourceDesignTheme(defaultLayout: "grid2"), // legacy source without layoutPreset
                 upstreams: upstreams,
+                home: nil,
+                catalog: [],
                 defaultAudioMode: defaultAudioMode
             )
         }
@@ -11168,8 +11168,8 @@ final class MeineLogicTests: XCTestCase {
         let preInterludeEnd = try XCTUnwrap(fused[3].words.last?.endTime)
         XCTAssertLessThanOrEqual(preInterludeEnd, 26.5, "Pre-interlude vocal line must never stretch across a 20s instrumental interlude")
 
-        // 3) `(feat. ...)` featured-artist extraction in `MeineMusicPluginEngine.strictLyricsTrackMatchScore` (`IMG_5324.png` case!)
-        let matchedFeatScore = MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+        // 3) `(feat. ...)` featured-artist extraction in `MeineNativeMusicEngine.strictLyricsTrackMatchScore` (`IMG_5324.png` case!)
+        let matchedFeatScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
             targetTitle: "LAVIEM (feat. Quang Hùng MasterD) - TINH HÀ SAY HI",
             targetArtist: "TINH HÀ SAY HI",
             targetDuration: 214.0,
@@ -11179,7 +11179,7 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertNotNil(matchedFeatScore, "Featured artist inside title must match lyric provider crediting the solo artist")
 
-        let rejectedWrongArtist = MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+        let rejectedWrongArtist = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
             targetTitle: "LAVIEM (feat. Quang Hùng MasterD) - TINH HÀ SAY HI",
             targetArtist: "TINH HÀ SAY HI",
             targetDuration: 214.0,
