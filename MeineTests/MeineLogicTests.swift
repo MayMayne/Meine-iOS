@@ -10851,7 +10851,7 @@ final class MeineLogicTests: XCTestCase {
         #EXTM3U
         #EXTINF:-1 group-title="VTV",VTV1 HD
         https://live.example.com/vtv1/index.m3u8
-        {"id":"custom.inline.src","name":"Nguồn JSON Dán Thẳng","version":"1.0","catalog":[{"id":"i1","title":"Tập 1","subtitle":"HD","kind":"cinema","symbol":"film","streamURL":"https://cdn.example.com/ep1.m3u8"}],"upstreams":[{"id":"u1","kind":"kkphim","baseURL":"https://phimapi.com"}]}
+        {"id":"custom.inline.src","name":"Nguồn JSON Dán Thẳng","version":"1.0","catalog":[{"id":"i1","title":"Tập 1","subtitle":"HD","kind":"cinema","symbol":"film","streamURL":"https://cdn.example.com/ep1.m3u8"}],"upstreams":[{"id":"u1","kind":"rest","config":{"url":"https://phimapi.com"}}]}
         """
 
         let extracted = MultiSourceTextExtractor.extract(from: messyParagraph)
@@ -10875,16 +10875,27 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(remoteURLs.allSatisfy { !$0.hasSuffix(",") && !$0.hasSuffix(".") && !$0.hasSuffix(")") && !$0.hasSuffix(";") && !$0.hasSuffix("!") })
 
         // 3) Atomic `AppModel.commitBatchImport`: add -> skip unchanged -> merge new upstream
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v541-batch-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let app = AppModel(storageDirectory: tmpDir, skipInitialBootWork: true)
+        let app = AppModel()
+        let testBundleID = SourceID(rawValue: "test.v541.bundle.\(UUID().uuidString.prefix(8))")
+        let uniqueRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/test-\(testBundleID.rawValue).json"
+        let uniqueKey = MultiSourceTextExtractor.canonicalSourceURLKey(uniqueRepoURL)
+        defer { app.removeSource(testBundleID) }
 
-        let up1 = UpstreamDescriptor(id: "site.a", kind: .kkphim, displayName: "Site A", config: ["baseURL": .string("https://phimapi.com"), "repoURL": .string("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json")])
+        let up1 = UpstreamDescriptor(
+            id: "site.a",
+            kind: .vaxJS,
+            config: .object([
+                "baseURL": .string("https://phimapi.com"),
+                "scriptURL": .string("https://phimapi.com/plugin-a.js"),
+                "repoURL": .string(uniqueRepoURL)
+            ]),
+            name: "Site A"
+        )
         let manifestV1 = SourceManifest(
-            id: SourceID(rawValue: "test.v541.bundle"),
+            id: testBundleID,
             name: "Kho Test v5.41",
             version: "1.0",
-            updateURL: URL(string: "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie.json"),
+            updateURL: URL(string: uniqueRepoURL),
             catalog: [],
             home: nil,
             design: nil,
@@ -10893,7 +10904,7 @@ final class MeineLogicTests: XCTestCase {
         let firstCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV1, isMergeBundle: true))], origin: .manualPaste)
         XCTAssertEqual(firstCommit.addedSourceCount, 1)
         XCTAssertEqual(firstCommit.skippedAlreadyInstalledCount, 0)
-        XCTAssertTrue(app.installedCanonicalSourceURLs().contains(k1))
+        XCTAssertTrue(app.installedCanonicalSourceURLs().contains(uniqueKey))
 
         // Re-committing identical bundle must be classified as `skippedAlreadyInstalled` with 0 mutations
         let secondCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV1, isMergeBundle: true))], origin: .foregroundClipboard)
@@ -10902,13 +10913,21 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(secondCommit.skippedAlreadyInstalledCount, 1)
 
         // Adding a 2nd upstream to the same bundle must merge cleanly (`updatedSourceCount == 1`, `addedUpstreamCount == 1`)
-        let up2 = UpstreamDescriptor(id: "site.b", kind: .ophim, displayName: "Site B", config: ["baseURL": .string("https://ophim1.com")])
+        let up2 = UpstreamDescriptor(
+            id: "site.b",
+            kind: .vaxJS,
+            config: .object([
+                "baseURL": .string("https://ophim1.com"),
+                "scriptURL": .string("https://ophim1.com/plugin-b.js")
+            ]),
+            name: "Site B"
+        )
         var manifestV2 = manifestV1
         manifestV2.upstreams = [up1, up2]
         let thirdCommit = app.commitBatchImport([.resolved(BatchResolvedManifestEntry(manifest: manifestV2, isMergeBundle: true))], origin: .manualPaste)
         XCTAssertEqual(thirdCommit.updatedSourceCount, 1)
         XCTAssertEqual(thirdCommit.addedUpstreamCount, 1)
-        XCTAssertEqual(app.source(byID: manifestV1.id)?.upstreams.count, 2)
+        XCTAssertEqual(app.source(byID: testBundleID)?.upstreams.count, 2)
     }
 
     func testV541SourceDomainDetectorEditorialPartitionerAndZeroJumpLock() {
@@ -10933,7 +10952,11 @@ final class MeineLogicTests: XCTestCase {
         let audioSrc = makeSource(id: "meine.audio.bundle", name: "Meine Truyện Audio & ASMR", defaultAudioMode: "spokenWord")
         let musicSrc = makeSource(id: "meine.music.bundle", name: "Meine Nhạc")
         let clipsSrc = makeSource(id: "vax.meine.video_clips", name: "Meine Video & Clip")
-        let tvSrc = makeSource(id: "iptv.custom.vn", name: "Truyền hình IPTV", upstreams: [UpstreamDescriptor(id: "tv1", kind: .iptvM3U, config: ["m3uURL": .string("https://example.com/tv.m3u")])])
+        let tvSrc = makeSource(
+            id: "iptv.custom.vn",
+            name: "Truyền hình IPTV",
+            upstreams: [UpstreamDescriptor(id: "tv1", kind: .iptvM3U, config: .object(["m3uURL": .string("https://example.com/tv.m3u")]))]
+        )
         let shortSrc = makeSource(id: "vax.meine.short", name: "Meine Short")
 
         XCTAssertEqual(SourceDomainDetector.detect(source: cinemaSrc), .cinema)
@@ -10951,28 +10974,20 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(SourceDomainDetector.effectiveVisualProfile(for: mangaSrc).isMinimalPure)
 
         // 2) Page-1 Starvation Guard (`mainWorks.count >= ceil(N * 0.42)`), Coverless Hero Exclusion, & `sort == .latest` Top Ranking Suppression
-        let page1Works: [CatalogWork] = (0..<20).map { idx in
-            let hasCover = idx != 0 // item 0 intentionally lacks coverURL — must NEVER enter Spotlight Hero, and must fall through to mainWorks!
-            let item = CatalogItem(
+        let page1Items: [CatalogItem] = (0..<20).map { idx in
+            let hasCover = idx != 0 // item 0 intentionally lacks coverURL — must NEVER enter Spotlight Hero!
+            return CatalogItem(
                 id: "item-\(idx)",
-                title: "Tác phẩm \(idx)",
+                title: "Phim Độc Lập Alpha \(idx)",
                 subtitle: "2026 · Vietsub",
                 kind: .cinema,
                 symbol: "film",
                 coverURL: hasCover ? "https://cdn.example.com/poster-\(idx).jpg" : nil
             )
-            return CatalogWork(
-                id: "work-\(idx)",
-                sourceID: cinemaSrc.id,
-                kind: .cinema,
-                title: item.title,
-                subtitle: item.subtitle,
-                coverURL: item.coverURL,
-                primaryItem: item,
-                episodes: [item],
-                chapters: []
-            )
         }
+        let page1Works = CatalogWorkGrouper.group(items: page1Items, sourceID: cinemaSrc.id)
+        XCTAssertEqual(page1Works.count, 20)
+        let coverlessWorkID = page1Works[0].id
 
         let sections = SourceDomainDetector.defaultSections(for: .cinema)
         let popularPlan = SourceEditorialPartitioner.partition(
@@ -10988,7 +11003,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(popularPlan.mainWorks.count, 9, "20-item Page 1 must reserve >= 42% (>= 9 items) for mainCollection")
         let heroSlice = popularPlan.upperSlices.first(where: { $0.kind == .spotlightHero })
         XCTAssertNotNil(heroSlice)
-        XCTAssertFalse(heroSlice?.works.contains(where: { $0.id == "work-0" }) == true, "Coverless work-0 must never be picked for Spotlight Hero")
+        XCTAssertFalse(heroSlice?.works.contains(where: { $0.id == coverlessWorkID }) == true, "Coverless work must never be picked for Spotlight Hero")
 
         // When `sort == .latest`, `topRanking` slice must be suppressed so chronological updates aren't mislabeled as #1-#10 Top Trending
         let latestPlan = SourceEditorialPartitioner.partition(
@@ -11004,27 +11019,17 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNil(latestPlan.upperSlices.first(where: { $0.kind == .topRanking }))
 
         // 3) Page-1 -> Page-2 Zero-Jump Lock (`lockedUpperIDs` keeps upper sections 100% identical when 24 new Page-2 works append!)
-        let page2Extra: [CatalogWork] = (20..<44).map { idx in
-            let item = CatalogItem(
+        let page2Items: [CatalogItem] = (20..<44).map { idx in
+            CatalogItem(
                 id: "item-\(idx)",
-                title: "Tác phẩm \(idx)",
+                title: "Phim Độc Lập Beta \(idx)",
                 subtitle: "2026",
                 kind: .cinema,
                 symbol: "film",
                 coverURL: "https://cdn.example.com/poster-\(idx).jpg"
             )
-            return CatalogWork(
-                id: "work-\(idx)",
-                sourceID: cinemaSrc.id,
-                kind: .cinema,
-                title: item.title,
-                subtitle: item.subtitle,
-                coverURL: item.coverURL,
-                primaryItem: item,
-                episodes: [item],
-                chapters: []
-            )
         }
+        let page2Extra = CatalogWorkGrouper.group(items: page2Items, sourceID: cinemaSrc.id)
         let lockedPlanPage2 = SourceEditorialPartitioner.partition(
             works: page1Works + page2Extra,
             profile: .cinema,
@@ -11074,7 +11079,7 @@ final class MeineLogicTests: XCTestCase {
               </tt:p>
               <tt:p begin="00:01:23.000" end="00:01:25.500" ttm:agent="v1000">
                 <tt:span begin="00:01:23.000" end="00:01:24.200">Cùng</tt:span>
-                <tt:span begin="00:01:24.200" end="00:01:25.500">hòa ca</tt:span>
+                <tt:span begin="00:01:24.200" end="855000000t">hòa ca</tt:span>
               </tt:p>
             </tt:div>
           </tt:body>
@@ -11092,11 +11097,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(l0.agentRole, .primary)
         XCTAssertEqual(l0.text, "Rock & Roll tonight")
         XCTAssertEqual(l0.words.count, 2)
-        XCTAssertEqual(l0.words[0].startTime, 77.0, accuracy: 0.02)
-        XCTAssertEqual(l0.words[0].endTime, 77.5, accuracy: 0.02)
-        XCTAssertEqual(l0.words[1].startTime, 77.5, accuracy: 0.02)
-        XCTAssertEqual(l0.words[1].endTime, 78.2, accuracy: 0.02)
-        XCTAssertEqual(l0.translatedText, "Cháy đêm nay")
+        XCTAssertEqual(l0.words[0].time, 77.0, accuracy: 0.02)
+        XCTAssertEqual(l0.words[0].endTime ?? 0, 77.5, accuracy: 0.02)
+        XCTAssertEqual(l0.words[1].time, 77.5, accuracy: 0.02)
+        XCTAssertEqual(l0.words[1].endTime ?? 0, 78.2, accuracy: 0.02)
+        XCTAssertEqual(l0.translation, "Cháy đêm nay")
         XCTAssertEqual(l0.backgroundLines.count, 1)
         XCTAssertEqual(l0.backgroundLines.first?.text, "yeah yeah", "Outer parentheses on x-bg must be stripped so ((yeah yeah)) never renders")
 
@@ -11123,40 +11128,41 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(lineParsed.format.precisionBadge(syncMode: lineParsed.syncMode), "TTML · THEO CÂU")
 
         // 2) Cross-Provider Word Fusion (`fuseWordTimingsIntoLineTTML`): +2.4s MV intro offset + repeated chorus immunity + 20s interlude stretch guard!
+        let bgCue = LyricLine(id: 99, time: 12.6, endTime: 13.1, text: "phố khuya", words: [])
         let ttmlBase: [LyricLine] = [
-            LyricLine(time: 10.0, text: "Ánh trăng khuya rơi trên phố", translatedText: "Late moonlight on the street", agent: "v1", backgroundLines: [LyricLine(time: 12.6, text: "phố khuya")], agentRole: .primary),
-            LyricLine(time: 14.0, text: "Cứ yêu đi đừng lo ngày mai", agent: "v1000", agentRole: .chorus),
-            LyricLine(time: 18.0, text: "Gió heo may mang theo nỗi nhớ", agent: "v2", agentRole: .secondary),
-            LyricLine(time: 22.0, text: "Đêm bình yên bên hiên nhà vắng", agent: "v1", agentRole: .primary),
+            LyricLine(id: 0, time: 10.0, endTime: 13.2, text: "Ánh trăng khuya rơi trên phố", words: [], translation: "Late moonlight on the street", agent: "v1", agentRole: .primary, backgroundLines: [bgCue]),
+            LyricLine(id: 1, time: 14.0, endTime: 17.2, text: "Cứ yêu đi đừng lo ngày mai", words: [], agent: "v1000", agentRole: .chorus),
+            LyricLine(id: 2, time: 18.0, endTime: 21.2, text: "Gió heo may mang theo nỗi nhớ", words: [], agent: "v2", agentRole: .secondary),
+            LyricLine(id: 3, time: 22.0, endTime: nil, text: "Đêm bình yên bên hiên nhà vắng", words: [], agent: "v1", agentRole: .primary),
             // 20-second instrumental interlude gap (`22.0 -> 42.0`)!
-            LyricLine(time: 42.0, text: "Cứ yêu đi đừng lo ngày mai", agent: "v1000", agentRole: .chorus),
-            LyricLine(time: 46.0, text: "Bình minh lên xóa tan màn sương", agent: "v1", agentRole: .primary)
+            LyricLine(id: 4, time: 42.0, endTime: 45.2, text: "Cứ yêu đi đừng lo ngày mai", words: [], agent: "v1000", agentRole: .chorus),
+            LyricLine(id: 5, time: 46.0, endTime: 49.2, text: "Bình minh lên xóa tan màn sương", words: [], agent: "v1", agentRole: .primary)
         ]
 
-        func makeWordLine(baseTime: Double, words: [String]) -> LyricLine {
+        func makeWordLine(id: Int, baseTime: Double, words: [String]) -> LyricLine {
             let spans: [LyricWord] = words.enumerated().map { idx, tok in
                 let st = baseTime + Double(idx) * 0.42
-                return LyricWord(text: tok, startTime: st, endTime: st + 0.38)
+                return LyricWord(time: st, endTime: st + 0.38, text: tok, trailingSpace: idx + 1 < words.count)
             }
-            return LyricLine(time: baseTime, text: words.joined(separator: " "), words: spans)
+            return LyricLine(id: id, time: baseTime, endTime: spans.last?.endTime, text: words.joined(separator: " "), words: spans)
         }
 
         let mvOffset = 2.40 // MV intro is +2.40s later than album TTML!
         let peerWordLines: [LyricLine] = [
-            makeWordLine(baseTime: 10.0 + mvOffset, words: ["Ánh", "trăng", "khuya", "rơi", "trên", "phố"]),
-            makeWordLine(baseTime: 14.0 + mvOffset, words: ["Cứ", "yêu", "đi", "đừng", "lo", "ngày", "mai"]),
-            makeWordLine(baseTime: 18.0 + mvOffset, words: ["Gió", "heo", "may", "mang", "theo", "nỗi", "nhớ"]),
-            makeWordLine(baseTime: 22.0 + mvOffset, words: ["Đêm", "bình", "yên", "bên", "hiên", "nhà", "vắng"]),
-            makeWordLine(baseTime: 42.0 + mvOffset, words: ["Cứ", "yêu", "đi", "đừng", "lo", "ngày", "mai"]),
-            makeWordLine(baseTime: 46.0 + mvOffset, words: ["Bình", "minh", "lên", "xóa", "tan", "màn", "sương"])
+            makeWordLine(id: 0, baseTime: 10.0 + mvOffset, words: ["Ánh", "trăng", "khuya", "rơi", "trên", "phố"]),
+            makeWordLine(id: 1, baseTime: 14.0 + mvOffset, words: ["Cứ", "yêu", "đi", "đừng", "lo", "ngày", "mai"]),
+            makeWordLine(id: 2, baseTime: 18.0 + mvOffset, words: ["Gió", "heo", "may", "mang", "theo", "nỗi", "nhớ"]),
+            makeWordLine(id: 3, baseTime: 22.0 + mvOffset, words: ["Đêm", "bình", "yên", "bên", "hiên", "nhà", "vắng"]),
+            makeWordLine(id: 4, baseTime: 42.0 + mvOffset, words: ["Cứ", "yêu", "đi", "đừng", "lo", "ngày", "mai"]),
+            makeWordLine(id: 5, baseTime: 46.0 + mvOffset, words: ["Bình", "minh", "lên", "xóa", "tan", "màn", "sương"])
         ]
 
         let fused = try XCTUnwrap(LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: ttmlBase, wordLines: peerWordLines))
         XCTAssertEqual(fused.count, ttmlBase.count)
         XCTAssertFalse(fused[0].words.isEmpty)
-        XCTAssertEqual(fused[0].words.first?.startTime ?? 0, 10.0, accuracy: 0.25, "MV +2.4s offset must be subtracted back onto album TTML clock")
+        XCTAssertEqual(fused[0].words.first?.time ?? 0, 10.0, accuracy: 0.25, "MV +2.4s offset must be subtracted back onto album TTML clock")
         XCTAssertEqual(fused[0].agentRole, .primary)
-        XCTAssertEqual(fused[0].translatedText, "Late moonlight on the street")
+        XCTAssertEqual(fused[0].translation, "Late moonlight on the street")
         XCTAssertEqual(fused[0].backgroundLines.first?.text, "phố khuya")
         // Pre-interlude line (`time: 22.0`, followed by `42.0` 20s later) must NEVER be stretched across the 20s instrumental gap!
         let preInterludeEnd = try XCTUnwrap(fused[3].words.last?.endTime)

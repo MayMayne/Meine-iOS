@@ -7885,7 +7885,7 @@ final class AppModel {
                 }
             }
         } else {
-            UserDefaults.standard.set(true, forKey: migratedV528Key)
+            UserDefaults.standard.set(true, forKey: "meine.migratedCleanSlate.v528")
             rebuildSourceIndex()
         }
 
