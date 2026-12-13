@@ -9291,7 +9291,7 @@ struct AudioPlayerView: View {
                 let nowSec = engine.effectiveAudioSeconds
                 return spokenBookmarks
                     .min(by: { abs($0.seconds - nowSec) < abs($1.seconds - nowSec) })
-                    .map { "bm-\($0.id.uuidString)" }
+                    .map { "bm-\($0.id)" }
             }
         }()
         let activeTabCount: Int = {
@@ -9408,7 +9408,7 @@ struct AudioPlayerView: View {
                                         .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.plain)
-                                    .id("bm-\(bm.id.uuidString)")
+                                    .id("bm-\(bm.id)")
                                     .swipeActions {
                                         Button(role: .destructive) {
                                             spokenBookmarks = SpokenAudioBookmarkStore.remove(id: bm.id, for: spokenBookmarkMediaKey)
