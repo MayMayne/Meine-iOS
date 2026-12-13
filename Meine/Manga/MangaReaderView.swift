@@ -3563,196 +3563,236 @@ private struct MangaCachedPageView: View {
     @State private var isTranslating = false
     @State private var cachedPageKey: String = ""
 
+    private func buildTranslateTaskID(modelID: String, hasDisplayedPage: Bool) -> String {
+        guard translateEnabled else { return "off" }
+        let parts: [String] = [
+            chapterID,
+            String(index),
+            String(autoCrop),
+            translateBackend.rawValue,
+            targetLanguage.code,
+            ocrSpeed.rawValue,
+            ocrEngineModeRaw,
+            translationSettings.sourceLanguage.rawValue,
+            modelID,
+            contextDigest,
+            String(translateRevision),
+            String(hasDisplayedPage)
+        ]
+        return parts.joined(separator: "-")
+    }
+
     var body: some View {
         let displayedPage = decodedPage ?? (retryNonce == 0 ? cache.syncCachedPage(at: index, autoCrop: autoCrop) : nil)
         let effectiveAspect = cache.syncCachedAspectRatio(at: index) ?? aspectHint
         let modelID = (translateEnabled && translateBackend == .aiGateway) ? aiConfig.model : ""
-        let translateTaskID: String = {
-            guard translateEnabled else { return "off" }
-            return "\(chapterID)-\(index)-\(autoCrop)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(ocrEngineModeRaw)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(contextDigest)-\(translateRevision)-\(displayedPage != nil)"
-        }()
+        let loadTaskID = [chapterID, String(index), String(autoCrop), String(retryNonce)].joined(separator: "-")
+        let translateTaskID = buildTranslateTaskID(modelID: modelID, hasDisplayedPage: displayedPage != nil)
 
-        Group {
-            if let displayedPage {
-                let pxW = CGFloat(max(1, displayedPage.pixelWidth))
-                let pxH = CGFloat(max(1, displayedPage.pixelHeight))
-                let ptPerPx: CGFloat = {
-                    if let maxH = height, maxH > 1 {
-                        return min(width / pxW, maxH / pxH)
-                    }
-                    return width / pxW
-                }()
-                let renderW = (height != nil) ? (pxW * ptPerPx) : width
-                let renderH = pxH * ptPerPx
-                let outerH = height ?? renderH
+        pageVisualContent(displayedPage: displayedPage, effectiveAspect: effectiveAspect)
+            .onChange(of: autoCrop) { _, _ in
+                bubbles = []
+            }
+            .onDisappear {
+                // Release SwiftUI-retained tile bitmaps off-screen while preserving exact aspectHint so scroll offset stays rock-solid.
+                decodedPage = nil
+            }
+            .task(id: loadTaskID) {
+                await runPageLoadTask()
+            }
+            .task(id: translateTaskID) {
+                await runTranslateTask(displayedPage: displayedPage, modelID: modelID)
+            }
+    }
 
-                ZStack {
-                    VStack(spacing: 0) {
-                        ForEach(Array(displayedPage.tiles.enumerated()), id: \.offset) { tileIdx, tileImg in
-                            let tilePixelH = displayedPage.tilePixelHeights.indices.contains(tileIdx)
-                                ? displayedPage.tilePixelHeights[tileIdx]
-                                : Int((tileImg.size.height * tileImg.scale).rounded())
-                            Image(uiImage: tileImg)
-                                .resizable()
-                                .interpolation(.high)
-                                .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
-                                .frame(width: renderW, height: CGFloat(max(1, tilePixelH)) * ptPerPx)
-                        }
-                    }
-                    .frame(width: renderW, height: renderH)
-                    .overlay {
-                        if translateEnabled && !bubbles.isEmpty {
-                            MangaBubbleOverlayView(
-                                bubbles: bubbles,
-                                peekOriginal: peekOriginal,
-                                smartInvert: smartInvert,
-                                settings: translationSettings,
-                                customFonts: customFonts,
-                                pageImage: displayedPage.singleImage,
-                                decodedPage: displayedPage,
-                                pageKey: cachedPageKey,
-                                onLongPressBubble: onLongPressBubble
-                            )
-                        }
-                    }
-
-                    if translateEnabled && isTranslating {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                HStack(spacing: 5) {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .tint(.white)
-                                    Text("Đang dịch…")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .meinePlayerGlassCapsule(tone: .pill)
-                                .padding(10)
-                            }
-                            Spacer()
-                        }
-                        .allowsHitTesting(false)
-                    }
-                }
-                .frame(width: width, height: outerH)
-            } else if failed {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.badge.exclamationmark")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("Không tải được trang \(index + 1)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        HapticTap.light()
-                        retryNonce &+= 1
-                    } label: {
-                        Label("Thử lại", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 36)
-                            .background(Color.accentColor.opacity(0.18), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
+    @ViewBuilder
+    private func pageVisualContent(displayedPage: DecodedMangaPage?, effectiveAspect: CGFloat) -> some View {
+        if let displayedPage {
+            renderedTiledPageView(displayedPage)
+        } else if failed {
+            failedPagePlaceholder(effectiveAspect: effectiveAspect)
+        } else {
+            ProgressView()
                 .frame(width: width, height: height ?? (width * effectiveAspect))
-            } else {
-                ProgressView()
-                    .frame(width: width, height: height ?? (width * effectiveAspect))
+        }
+    }
+
+    private func renderedTiledPageView(_ displayedPage: DecodedMangaPage) -> some View {
+        let pxW = CGFloat(max(1, displayedPage.pixelWidth))
+        let pxH = CGFloat(max(1, displayedPage.pixelHeight))
+        let ptPerPx: CGFloat = {
+            if let maxH = height, maxH > 1 {
+                return min(width / pxW, maxH / pxH)
             }
-        }
-        .onChange(of: autoCrop) { _, _ in
-            bubbles = []
-        }
-        .onDisappear {
-            // Release SwiftUI-retained tile bitmaps off-screen while preserving exact aspectHint so scroll offset stays rock-solid.
-            decodedPage = nil
-        }
-        .task(id: "\(chapterID)-\(index)-\(autoCrop)-\(retryNonce)") {
-            failed = false
-            if retryNonce == 0, let syncHit = cache.syncCachedPage(at: index, autoCrop: autoCrop) {
-                decodedPage = syncHit
-                if syncHit.pixelWidth > 0 {
-                    aspectHint = syncHit.aspectRatio
+            return width / pxW
+        }()
+        let renderW = (height != nil) ? (pxW * ptPerPx) : width
+        let renderH = pxH * ptPerPx
+        let outerH = height ?? renderH
+
+        return ZStack {
+            VStack(spacing: 0) {
+                ForEach(Array(displayedPage.tiles.enumerated()), id: \.offset) { tileIdx, tileImg in
+                    let tilePixelH = displayedPage.tilePixelHeights.indices.contains(tileIdx)
+                        ? displayedPage.tilePixelHeights[tileIdx]
+                        : Int((tileImg.size.height * tileImg.scale).rounded())
+                    Image(uiImage: tileImg)
+                        .resizable()
+                        .interpolation(.high)
+                        .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
+                        .frame(width: renderW, height: CGFloat(max(1, tilePixelH)) * ptPerPx)
                 }
-                return
             }
-            if let cachedAspect = await cache.cachedAspectRatio(at: index), cachedAspect > 0.2 {
-                aspectHint = cachedAspect
+            .frame(width: renderW, height: renderH)
+            .overlay {
+                if translateEnabled && !bubbles.isEmpty {
+                    MangaBubbleOverlayView(
+                        bubbles: bubbles,
+                        peekOriginal: peekOriginal,
+                        smartInvert: smartInvert,
+                        settings: translationSettings,
+                        customFonts: customFonts,
+                        pageImage: displayedPage.singleImage,
+                        decodedPage: displayedPage,
+                        pageKey: cachedPageKey,
+                        onLongPressBubble: onLongPressBubble
+                    )
+                }
             }
-            let page = await cache.decodedPage(at: index, autoCrop: autoCrop, forceReload: retryNonce > 0)
-            guard !Task.isCancelled else { return }
-            decodedPage = page
-            if let page, page.pixelWidth > 0 {
-                aspectHint = page.aspectRatio
-            } else {
-                failed = true
+
+            if translateEnabled && isTranslating {
+                translatingStatusBadge
             }
         }
-        .task(id: translateTaskID) {
-            guard translateEnabled, let page = displayedPage else {
-                if !translateEnabled { bubbles = [] }
-                isTranslating = false
-                return
+        .frame(width: width, height: outerH)
+    }
+
+    private var translatingStatusBadge: some View {
+        VStack {
+            HStack {
+                Spacer()
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                    Text("Đang dịch…")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .meinePlayerGlassCapsule(tone: .pill)
+                .padding(10)
             }
-            let pageKey = await cache.pageCacheKey(at: index)
-            self.cachedPageKey = pageKey
-            let srcLang = translationSettings.sourceLanguage
-            if let hit = await MangaBubbleTranslationEngine.shared.cachedBubbles(
+            Spacer()
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func failedPagePlaceholder(effectiveAspect: CGFloat) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "photo.badge.exclamationmark")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text("Không tải được trang \(index + 1)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                HapticTap.light()
+                retryNonce &+= 1
+            } label: {
+                Label("Thử lại", systemImage: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 36)
+                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(width: width, height: height ?? (width * effectiveAspect))
+    }
+
+    private func runPageLoadTask() async {
+        failed = false
+        if retryNonce == 0, let syncHit = cache.syncCachedPage(at: index, autoCrop: autoCrop) {
+            decodedPage = syncHit
+            if syncHit.pixelWidth > 0 {
+                aspectHint = syncHit.aspectRatio
+            }
+            return
+        }
+        if let cachedAspect = await cache.cachedAspectRatio(at: index), cachedAspect > 0.2 {
+            aspectHint = cachedAspect
+        }
+        let page = await cache.decodedPage(at: index, autoCrop: autoCrop, forceReload: retryNonce > 0)
+        guard !Task.isCancelled else { return }
+        decodedPage = page
+        if let page, page.pixelWidth > 0 {
+            aspectHint = page.aspectRatio
+        } else {
+            failed = true
+        }
+    }
+
+    private func runTranslateTask(displayedPage: DecodedMangaPage?, modelID: String) async {
+        guard translateEnabled, let page = displayedPage else {
+            if !translateEnabled { bubbles = [] }
+            isTranslating = false
+            return
+        }
+        let pageKey = await cache.pageCacheKey(at: index)
+        self.cachedPageKey = pageKey
+        let srcLang = translationSettings.sourceLanguage
+        if let hit = await MangaBubbleTranslationEngine.shared.cachedBubbles(
+            pageKey: pageKey,
+            targetLang: targetLanguage.code,
+            backend: translateBackend,
+            ocrSpeed: ocrSpeed,
+            sourceLanguage: srcLang,
+            autoCrop: autoCrop,
+            modelID: modelID,
+            storyContext: storyContext
+        ) {
+            bubbles = hit
+            isTranslating = false
+            return
+        }
+        isTranslating = true
+        defer { isTranslating = false }
+        let fontHints: [(id: String, role: String, name: String)] = customFonts
+            .filter { $0.supportsVietnamese }
+            .prefix(12)
+            .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
+        let effectiveAIConfig: AIGatewayConfig
+        if let refreshAIConfig {
+            effectiveAIConfig = await refreshAIConfig()
+        } else {
+            effectiveAIConfig = aiConfig
+        }
+        do {
+            let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
+                image: page.singleImage,
+                decodedPage: page,
                 pageKey: pageKey,
-                targetLang: targetLanguage.code,
+                seriesTitle: seriesTitle,
+                targetLanguage: targetLanguage,
                 backend: translateBackend,
                 ocrSpeed: ocrSpeed,
                 sourceLanguage: srcLang,
                 autoCrop: autoCrop,
-                modelID: modelID,
-                storyContext: storyContext
-            ) {
-                bubbles = hit
-                isTranslating = false
-                return
-            }
-            isTranslating = true
-            defer { isTranslating = false }
-            let fontHints: [(id: String, role: String, name: String)] = customFonts
-                .filter { $0.supportsVietnamese }
-                .prefix(12)
-                .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
-            let effectiveAIConfig: AIGatewayConfig
-            if let refreshAIConfig {
-                effectiveAIConfig = await refreshAIConfig()
-            } else {
-                effectiveAIConfig = aiConfig
-            }
-            do {
-                let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
-                    image: page.singleImage,
-                    decodedPage: page,
-                    pageKey: pageKey,
-                    seriesTitle: seriesTitle,
-                    targetLanguage: targetLanguage,
-                    backend: translateBackend,
-                    ocrSpeed: ocrSpeed,
-                    sourceLanguage: srcLang,
-                    autoCrop: autoCrop,
-                    isRTLPage: isRTLPage,
-                    storyContext: storyContext,
-                    customFontHints: fontHints,
-                    aiConfig: effectiveAIConfig,
-                    colabOCRServerURL: translationSettings.colabOCRServerURL,
-                    maskStyle: translationSettings.maskStyle,
-                    maskBorderPaddingPx: translationSettings.maskBorderPaddingPx
-                )
-                guard !Task.isCancelled else { return }
-                bubbles = translated
-            } catch {
-                guard !Task.isCancelled else { return }
-                onTranslateError("Dịch trang \(index + 1): \(error.localizedDescription)")
-            }
+                isRTLPage: isRTLPage,
+                storyContext: storyContext,
+                customFontHints: fontHints,
+                aiConfig: effectiveAIConfig,
+                colabOCRServerURL: translationSettings.colabOCRServerURL,
+                maskStyle: translationSettings.maskStyle,
+                maskBorderPaddingPx: translationSettings.maskBorderPaddingPx
+            )
+            guard !Task.isCancelled else { return }
+            bubbles = translated
+        } catch {
+            guard !Task.isCancelled else { return }
+            onTranslateError("Dịch trang \(index + 1): \(error.localizedDescription)")
         }
     }
 }

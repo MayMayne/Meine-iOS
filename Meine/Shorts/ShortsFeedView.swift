@@ -886,8 +886,8 @@ struct ShortsFeedView: View {
                     return ref
                 }
             }
-            let detail = entry.item.detailURL
-            if detail.hasPrefix("http://") || detail.hasPrefix("https://"),
+            if let detail = entry.item.detailURL,
+               (detail.hasPrefix("http://") || detail.hasPrefix("https://")),
                let dURL = URL(string: detail),
                let scheme = dURL.scheme,
                let host = dURL.host {
@@ -3404,118 +3404,7 @@ private struct ShortsSubtitleSettingsSheet: View {
                 .tint(accent)
 
                 if subtitleTTS.useAI {
-                    let ttsProviders = app.ttsCapableAIProviders
-                    if !ttsProviders.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(ttsProviders) { prov in
-                                    let on = app.activeTTSProviderInstance?.id == prov.id
-                                    MeineChoiceChip(
-                                        title: prov.label,
-                                        systemImage: prov.vendor.symbol,
-                                        isSelected: on
-                                    ) {
-                                        app.selectActiveTTSProvider(prov.id)
-                                        if prov.vendor == .localOnDevice {
-                                            localMgr.refreshInstalledState()
-                                            sanitizeLocalAIVoiceOverrideIfNeeded(for: prov)
-                                        }
-                                        subtitleTTS.handleSeek()
-                                    }
-                                }
-                            }
-                        }
-                        if let activeTTS = app.activeTTSProviderInstance {
-                            if activeTTS.vendor == .localOnDevice {
-                                let installedPresets = installedLocalAIVoicePresets(for: activeTTS)
-                                if !installedPresets.isEmpty {
-                                    let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let effectiveVoice: String = {
-                                        if !curOverride.isEmpty,
-                                           installedPresets.contains(where: { $0.id.caseInsensitiveCompare(curOverride) == .orderedSame }) {
-                                            return curOverride
-                                        }
-                                        return installedPresets[0].id
-                                    }()
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 8) {
-                                            ForEach(installedPresets) { p in
-                                                let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
-                                                MeineChoiceChip(title: p.name, isSelected: sel) {
-                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
-                                                    localMgr.preferredLocalTTSVoice = p.id
-                                                    let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
-                                                        $0.caseInsensitiveCompare(p.id) == .orderedSame
-                                                    }
-                                                    let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
-                                                    if activeTTS.id != targetProvID,
-                                                       ttsProviders.contains(where: { $0.id == targetProvID }) {
-                                                        app.selectActiveTTSProvider(targetProvID)
-                                                    }
-                                                    subtitleTTS.handleSeek()
-                                                    app.persistSoon()
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let dlProgress = localMgr.activeVoiceDownloads["viet_thao"]
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        if let prog = dlProgress {
-                                            HStack(spacing: 8) {
-                                                ProgressView(value: min(max(prog, 0.0), 1.0))
-                                                    .tint(accent)
-                                                Text("\(Int((min(max(prog, 0.0), 1.0) * 100).rounded()))%")
-                                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                                    .foregroundStyle(.white)
-                                            }
-                                        } else {
-                                            Button {
-                                                HapticTap.medium()
-                                                localMgr.preferredLocalTTSVoice = "viet_thao"
-                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = "viet_thao"
-                                                localMgr.downloadTTSVNVoice(id: "viet_thao")
-                                                app.persistSoon()
-                                            } label: {
-                                                Label("Tải giọng Việt AI Cục bộ (~64 MB)", systemImage: "arrow.down.circle.fill")
-                                                    .font(.caption.weight(.semibold))
-                                            }
-                                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                                        }
-                                        if let err = localMgr.lastErrorByVoice["viet_thao"], !err.isEmpty {
-                                            Text(err)
-                                                .font(.caption2)
-                                                .foregroundStyle(.red.opacity(0.9))
-                                        }
-                                    }
-                                }
-                            } else {
-                                let presets = AIVoicePreset.presets(forInstance: activeTTS)
-                                let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
-                                if !presets.isEmpty {
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 8) {
-                                            ForEach(presets) { p in
-                                                let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
-                                                MeineChoiceChip(title: p.name, isSelected: sel) {
-                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
-                                                    subtitleTTS.handleSeek()
-                                                    app.persistSoon()
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .onAppear {
-                    if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
-                        localMgr.refreshInstalledState()
-                        sanitizeLocalAIVoiceOverrideIfNeeded(for: activeTTS)
-                    }
+                    ttsDubbingAIProviderAndVoicePicker(accent: accent)
                 }
 
                 HStack {
@@ -3543,6 +3432,139 @@ private struct ShortsSubtitleSettingsSheet: View {
         }
         .padding(14)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onAppear {
+            if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
+                localMgr.refreshInstalledState()
+                sanitizeLocalAIVoiceOverrideIfNeeded(for: activeTTS)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ttsDubbingAIProviderAndVoicePicker(accent: Color) -> some View {
+        let localMgr = LocalAIModelManager.shared
+        let ttsProviders = app.ttsCapableAIProviders
+        if !ttsProviders.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ttsProviders) { prov in
+                        let on = app.activeTTSProviderInstance?.id == prov.id
+                        MeineChoiceChip(
+                            title: prov.label,
+                            systemImage: prov.vendor.symbol,
+                            isSelected: on
+                        ) {
+                            app.selectActiveTTSProvider(prov.id)
+                            if prov.vendor == .localOnDevice {
+                                localMgr.refreshInstalledState()
+                                sanitizeLocalAIVoiceOverrideIfNeeded(for: prov)
+                            }
+                            subtitleTTS.handleSeek()
+                        }
+                    }
+                }
+            }
+            if let activeTTS = app.activeTTSProviderInstance {
+                if activeTTS.vendor == .localOnDevice {
+                    ttsDubbingLocalVoiceSection(activeTTS: activeTTS, ttsProviders: ttsProviders, accent: accent)
+                } else {
+                    ttsDubbingCloudVoiceSection(activeTTS: activeTTS)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ttsDubbingLocalVoiceSection(
+        activeTTS: AIProviderInstance,
+        ttsProviders: [AIProviderInstance],
+        accent: Color
+    ) -> some View {
+        let localMgr = LocalAIModelManager.shared
+        let installedPresets = installedLocalAIVoicePresets(for: activeTTS)
+        if !installedPresets.isEmpty {
+            let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveVoice: String = {
+                if !curOverride.isEmpty,
+                   installedPresets.contains(where: { $0.id.caseInsensitiveCompare(curOverride) == .orderedSame }) {
+                    return curOverride
+                }
+                return installedPresets[0].id
+            }()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(installedPresets) { p in
+                        let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                        MeineChoiceChip(title: p.name, isSelected: sel) {
+                            app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                            localMgr.preferredLocalTTSVoice = p.id
+                            let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
+                                $0.caseInsensitiveCompare(p.id) == .orderedSame
+                            }
+                            let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
+                            if activeTTS.id != targetProvID,
+                               ttsProviders.contains(where: { $0.id == targetProvID }) {
+                                app.selectActiveTTSProvider(targetProvID)
+                            }
+                            subtitleTTS.handleSeek()
+                            app.persistSoon()
+                        }
+                    }
+                }
+            }
+        } else {
+            let dlProgress = localMgr.activeVoiceDownloads["viet_thao"]
+            VStack(alignment: .leading, spacing: 6) {
+                if let prog = dlProgress {
+                    let clamped = min(max(prog, 0.0), 1.0)
+                    HStack(spacing: 8) {
+                        ProgressView(value: clamped)
+                            .tint(accent)
+                        Text("\(Int((clamped * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                } else {
+                    Button {
+                        HapticTap.medium()
+                        localMgr.preferredLocalTTSVoice = "viet_thao"
+                        app.cinemaDefaults.subtitleDubbingAIVoiceOverride = "viet_thao"
+                        localMgr.downloadTTSVNVoice(id: "viet_thao")
+                        app.persistSoon()
+                    } label: {
+                        Label("Tải giọng Việt AI Cục bộ (~64 MB)", systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                }
+                if let err = localMgr.lastErrorByVoice["viet_thao"], !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red.opacity(0.9))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ttsDubbingCloudVoiceSection(activeTTS: AIProviderInstance) -> some View {
+        let presets = AIVoicePreset.presets(forInstance: activeTTS)
+        let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
+        if !presets.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(presets) { p in
+                        let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                        MeineChoiceChip(title: p.name, isSelected: sel) {
+                            app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                            subtitleTTS.handleSeek()
+                            app.persistSoon()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func appearanceSection(accent: Color) -> some View {
