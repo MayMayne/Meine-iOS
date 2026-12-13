@@ -549,10 +549,11 @@ struct WorkDetailView: View {
         }()
 
         var castNames = EditorialMetadataSanitizer.cleanPersonList(work.cast)
-        if let cleanDirector {
+        if cleanDirector != nil {
             let dirSet = Set(dirNames.map { $0.lowercased() })
-            if castNames.count > 1 {
-                castNames.removeAll { dirSet.contains($0.lowercased()) && castNames.count > 1 }
+            let filtered = castNames.filter { !dirSet.contains($0.lowercased()) }
+            if !filtered.isEmpty {
+                castNames = filtered
             }
         }
         return (cleanDirector, cleanAuthor, castNames)
