@@ -54,8 +54,8 @@ jobs:
               break
             fi
             echo "downloadPlatform iOS failed on attempt $attempt; resetting simulator service & retrying..."
-            killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
-            xcodebuild -runFirstLaunch || true
+            sudo killall -9 com.apple.CoreSimulator.CoreSimulatorService com.apple.CoreSimulator.simdiskimaged 2>/dev/null || killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
+            sudo xcodebuild -runFirstLaunch || xcodebuild -runFirstLaunch || true
             sleep 8
           done
 

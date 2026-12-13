@@ -1674,7 +1674,7 @@ struct MangaReaderView: View {
                     let isFinished: Bool = {
                         guard let snap else { return false }
                         if case .mangaPaged(let p, let t) = snap.payload { return t > 0 && p + 1 >= t }
-                        return snap.isFinished
+                        return (snap.completionFraction ?? 0) >= 0.99
                     }()
 
                     Button {
