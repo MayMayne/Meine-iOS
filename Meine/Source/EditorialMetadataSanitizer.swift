@@ -266,11 +266,12 @@ enum EditorialMetadataSanitizer {
         var seen: Set<String> = []
         var out: [String] = []
         for raw in inputs {
+            guard let precleaned = cleanText(raw) else { continue }
             let expanded: [String]
-            if raw.contains(",") || raw.contains("/") || raw.contains("·") || raw.contains("|") {
-                expanded = raw.components(separatedBy: CharacterSet(charactersIn: ",/|·•"))
+            if precleaned.contains(",") || precleaned.contains(";") || precleaned.contains("/") || precleaned.contains("·") || precleaned.contains("|") || precleaned.contains("•") {
+                expanded = precleaned.components(separatedBy: CharacterSet(charactersIn: ",;/|·•"))
             } else {
-                expanded = [raw]
+                expanded = [precleaned]
             }
             for token in expanded {
                 guard let norm = normalizeGenreLabel(token) else { continue }
@@ -288,7 +289,8 @@ enum EditorialMetadataSanitizer {
         var seen: Set<String> = []
         var out: [String] = []
         for raw in inputs {
-            let parts = raw.components(separatedBy: CharacterSet(charactersIn: ",;/|•"))
+            guard let precleaned = cleanText(raw) else { continue }
+            let parts = precleaned.components(separatedBy: CharacterSet(charactersIn: ",;/|•"))
             for part in parts {
                 guard let clean = cleanText(part), clean.count >= 2, clean.count <= 64 else { continue }
                 let key = clean.lowercased()

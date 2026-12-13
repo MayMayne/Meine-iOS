@@ -126,6 +126,7 @@ enum HLSAdCleaner {
     static func rewriteMasterPlaylist(
         _ raw: String,
         baseURL: URL,
+        proxySubtitles: Bool = false,
         proxyURLBuilder: (URL) -> URL
     ) -> String {
         let lines = raw
@@ -147,11 +148,9 @@ enum HLSAdCleaner {
             }
             if trimmed.hasPrefix("#EXT-X-MEDIA") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
                 let upper = trimmed.uppercased()
-                let shouldProxySubPlaylist = trimmed.hasPrefix("#EXT-X-MEDIA")
-                    && (upper.contains("TYPE=AUDIO")
-                        || upper.contains("TYPE=\"AUDIO\"")
-                        || upper.contains("TYPE=SUBTITLES")
-                        || upper.contains("TYPE=\"SUBTITLES\""))
+                let isAudio = upper.contains("TYPE=AUDIO") || upper.contains("TYPE=\"AUDIO\"")
+                let isSubs = proxySubtitles && (upper.contains("TYPE=SUBTITLES") || upper.contains("TYPE=\"SUBTITLES\""))
+                let shouldProxySubPlaylist = trimmed.hasPrefix("#EXT-X-MEDIA") && (isAudio || isSubs)
                 out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: shouldProxySubPlaylist, proxyURLBuilder: proxyURLBuilder))
                 continue
             }
@@ -1173,7 +1172,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         var masterLookaheadChoice: (url: URL, isAudioOnly: Bool, isSingleHighBitrateMuxed: Bool)?
         if let baseURL {
             if isMaster {
-                rewritten = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: baseURL) { variant in
+                rewritten = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: baseURL, proxySubtitles: true) { variant in
                     Self.customVariantPlaylistURL(for: variant) ?? variant
                 }
                 if let choice = HLSPlaylistSegmentTableParser.pickLookaheadVariant(fromMaster: unwrapped, baseURL: baseURL) {
@@ -1481,7 +1480,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 if HLSAdCleaner.isMasterPlaylist(entry.body) {
                     let outBody: String
                     if let base = entry.baseURL {
-                        outBody = HLSAdCleaner.rewriteMasterPlaylist(entry.body, baseURL: base) { variantURL in
+                        outBody = HLSAdCleaner.rewriteMasterPlaylist(entry.body, baseURL: base, proxySubtitles: true) { variantURL in
                             let vScheme = (variantURL.scheme ?? "").lowercased()
                             if vScheme.hasPrefix("meine-hls") { return variantURL }
                             if !entry.headers.isEmpty, let vh = variantURL.host?.lowercased() {
@@ -1685,7 +1684,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         aliasKeys: [originalURL.absoluteString]
                     )
                 }
-                finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: effectiveBase) { variantURL in
+                finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: effectiveBase, proxySubtitles: true) { variantURL in
                     self.stateLock.withLock {
                         self.cleanAdsPreferenceByURL[variantURL.absoluteString] = shouldCleanAds
                     }
@@ -2062,7 +2061,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 if let choice = HLSPlaylistSegmentTableParser.pickLookaheadVariant(fromMaster: cleanedLocal, baseURL: baseURL) {
                     masterLookaheadChoice = choice
                 }
-                baseResolved = HLSAdCleaner.rewriteMasterPlaylist(cleanedLocal, baseURL: baseURL) { variant in
+                baseResolved = HLSAdCleaner.rewriteMasterPlaylist(cleanedLocal, baseURL: baseURL, proxySubtitles: true) { variant in
                     self.makeProxyURL(upstream: variant, port: port)
                 }
             } else {
@@ -2575,7 +2574,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         )
         let finalPlaylist: String
         if HLSAdCleaner.isMasterPlaylist(unwrappedRaw) {
-            finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrappedRaw, baseURL: effectiveBase) { variantURL in
+            finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrappedRaw, baseURL: effectiveBase, proxySubtitles: true) { variantURL in
                 if !inherited.isEmpty, let vh = variantURL.host?.lowercased() {
                     var safe = MeineHLSResourceLoader.segmentSafeHeaders(from: inherited, for: variantURL)
                     if let cookie = inherited.first(where: { $0.key.lowercased() == "cookie" })?.value, !cookie.isEmpty {
@@ -3377,7 +3376,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     let port = owner.currentListeningPort()
                     let rewritten: String
                     if HLSAdCleaner.isMasterPlaylist(raw) && port > 0 {
-                        rewritten = HLSAdCleaner.rewriteMasterPlaylist(raw, baseURL: effectiveBase) { variantURL in
+                        rewritten = HLSAdCleaner.rewriteMasterPlaylist(raw, baseURL: effectiveBase, proxySubtitles: true) { variantURL in
                             let scheme = variantURL.scheme?.lowercased() ?? ""
                             guard scheme == "http" || scheme == "https" else { return variantURL }
                             if variantURL.host == "127.0.0.1" || variantURL.host == "localhost" { return variantURL }
