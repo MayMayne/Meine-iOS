@@ -1072,7 +1072,7 @@ final class ShortsPlayerPool {
             return false
         }
         if currentItem.audioMix != nil { return true }
-        let variants = (try? await currentItem.asset.load(.variants)) ?? []
+        let variants = (try? await (currentItem.asset as? AVURLAsset)?.load(.variants)) ?? []
         if !variants.isEmpty {
             lockOutAudioTapPermanently(for: currentItem)
             activeAudioTapLockedOut = true

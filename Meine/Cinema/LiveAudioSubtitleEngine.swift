@@ -3728,7 +3728,7 @@ final class LiveAudioSubtitleEngine {
                             end: c.end,
                             originalText: c.text,
                             translatedText: tr,
-                            state: tr != nil ? .translated : .pending
+                            state: tr != nil ? .finalReady : .pending
                         )
                     )
                 }

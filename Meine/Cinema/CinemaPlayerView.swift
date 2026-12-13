@@ -10499,7 +10499,7 @@ final class CinemaPlaybackHost {
         avItemInspectionTask = Task { @MainActor [weak self] in
             guard let self, !self.usingVLC, self.player.currentItem === targetItem else { return }
 
-            let variants = (try? await asset.load(.variants)) ?? []
+            let variants = (try? await (asset as? AVURLAsset)?.load(.variants)) ?? []
             guard !Task.isCancelled, !self.usingVLC, self.player.currentItem === targetItem else { return }
             if !variants.isEmpty {
                 self.lockOutAudioTapPermanently(for: targetItem)
@@ -11266,7 +11266,7 @@ final class CinemaPlaybackHost {
             return
         }
         if hasLiveAudioTap && currentItem.audioMix != nil { return }
-        let variants = (try? await currentItem.asset.load(.variants)) ?? []
+        let variants = (try? await (currentItem.asset as? AVURLAsset)?.load(.variants)) ?? []
         guard player.currentItem === currentItem else {
             hasLiveAudioTap = false
             return
