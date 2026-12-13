@@ -497,20 +497,33 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
       }
 
       async function switchHeavyKind(nextKind) {
-        if (state.activeHeavyKind && state.activeHeavyKind !== nextKind) {
-          if (state.ttsvnSession) {
-            await releaseSession(state.ttsvnSession);
-            state.ttsvnSession = null;
-            state.ttsvnVoiceID = null;
-          }
+        if (nextKind === 'ttsvn') {
+          // Lightweight ~18MB Piper VITS stays co-resident with senseVoiceSession (~230MB) for zero-thrash Live STT + Thuyết Minh!
           if (state.vieneu) {
             await releaseSession(state.vieneu.sText);
             await releaseSession(state.vieneu.sDur);
             await releaseSession(state.vieneu.sVe);
             await releaseSession(state.vieneu.sDec);
             state.vieneu = null;
+            if (state.activeHeavyKind === 'vieneu') state.activeHeavyKind = null;
           }
-          if (state.senseVoiceSession) {
+          if (!state.activeHeavyKind) state.activeHeavyKind = 'ttsvn';
+          return;
+        }
+        if (state.activeHeavyKind && state.activeHeavyKind !== nextKind) {
+          if (nextKind === 'vieneu' && state.ttsvnSession) {
+            await releaseSession(state.ttsvnSession);
+            state.ttsvnSession = null;
+            state.ttsvnVoiceID = null;
+          }
+          if (state.vieneu && nextKind !== 'vieneu') {
+            await releaseSession(state.vieneu.sText);
+            await releaseSession(state.vieneu.sDur);
+            await releaseSession(state.vieneu.sVe);
+            await releaseSession(state.vieneu.sDec);
+            state.vieneu = null;
+          }
+          if (state.senseVoiceSession && nextKind === 'vieneu') {
             await releaseSession(state.senseVoiceSession);
             state.senseVoiceSession = null;
           }

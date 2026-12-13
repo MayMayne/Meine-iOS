@@ -28,6 +28,9 @@ private enum AudioPlayerModal: String, Identifiable {
     case googleDriveAuth
     case googleDrivePreview
     case widgetStudio
+    case spokenSpeed
+    case spokenVoiceFX
+    case spokenChaptersBookmarks
 
     var id: String { rawValue }
 }
@@ -178,8 +181,20 @@ struct AudioPlayerView: View {
 
     @State private var restored = false
     @State private var startTime = Date()
+    @State private var embeddedChapters: [SpokenAudioChapter] = []
+    @State private var spokenBookmarks: [SpokenAudioBookmark] = []
+    @State private var spokenDrawerTab: Int = 0
 
     private var engine: AudioPlaybackEngine { app.audioEngine }
+    private var audioExperience: AudioExperienceKind {
+        app.resolvedAudioExperience(for: current, in: currentSourceID)
+    }
+    private var isSpokenWordStage: Bool {
+        audioExperience.isSpokenWord
+    }
+    private var spokenBookmarkMediaKey: String {
+        "\(currentSourceID.rawValue)::\(current.id)"
+    }
     private var lyricsAreSynced: Bool { lyricSyncMode != .unsynced }
     /// Song album cover artwork (completely decoupled from song backdrop photo).
     private var displayedArtwork: UIImage? { customCoverImage ?? artworkImage }
@@ -214,7 +229,7 @@ struct AudioPlayerView: View {
     }
 
     private var playerGeometryStage: some View {
-        let hideSystemChrome = currentIsLandscape || (lyricsFull && isImmersiveFullScreen)
+        let hideSystemChrome = !isSpokenWordStage && (currentIsLandscape || (lyricsFull && isImmersiveFullScreen))
         return GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             let safe = MeineSafeArea.resolved(geo.safeAreaInsets, size: geo.size)
@@ -235,12 +250,12 @@ struct AudioPlayerView: View {
             .onAppear {
                 if currentIsLandscape != isLandscape {
                     currentIsLandscape = isLandscape
-                    if isLandscape { scheduleLandscapeAutoHide() }
+                    if isLandscape && !isSpokenWordStage { scheduleLandscapeAutoHide() }
                 }
             }
             .onChange(of: isLandscape) { _, nowLandscape in
                 currentIsLandscape = nowLandscape
-                if nowLandscape {
+                if nowLandscape && !isSpokenWordStage {
                     landscapeChromeVisible = true
                     scheduleLandscapeAutoHide()
                 } else {
@@ -268,7 +283,10 @@ struct AudioPlayerView: View {
         stageHeight: CGFloat
     ) -> some View {
         ZStack {
-            if isLandscape {
+            if isSpokenWordStage {
+                spokenWordStageContainer(size: size, safe: safe, isLandscape: isLandscape)
+                    .transition(.opacity)
+            } else if isLandscape {
                 // TRUE IMMERSIVE EDGE-TO-EDGE LANDSCAPE FULLSCREEN STAGE
                 landscapeStageContainer(size: size, safeInsets: safe)
                     .frame(width: size.width, height: size.height)
@@ -825,6 +843,12 @@ struct AudioPlayerView: View {
             GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
         case .widgetStudio:
             MusicWidgetStudioSheet(editingWidget: app.activeHomeMusicWidget())
+        case .spokenSpeed:
+            spokenSpeedSheet
+        case .spokenVoiceFX:
+            spokenVoiceFXSheet
+        case .spokenChaptersBookmarks:
+            spokenChaptersBookmarksSheet
         }
     }
 
@@ -874,10 +898,13 @@ struct AudioPlayerView: View {
     private func playbackPollLoop() async {
         while !Task.isCancelled {
             let now = Date()
-            let effectiveCrossfade = app.audioAutomixEnabled ? 0 : crossfade
-            engine.tick(date: now, crossfade: effectiveCrossfade, replayGain: replayGainEnabled)
+            let spoken = isSpokenWordStage
+            let effectiveCrossfade = (spoken || app.audioAutomixEnabled) ? 0 : crossfade
+            engine.tick(date: now, crossfade: effectiveCrossfade, replayGain: spoken ? false : replayGainEnabled)
             engine.syncAutomixState()
-            syncTrackedActiveLine()
+            if !spoken {
+                syncTrackedActiveLine()
+            }
             if now.timeIntervalSince(pollClock.lastSleepTick) >= 0.25 {
                 pollClock.lastSleepTick = now
                 applySleep(now: now)
@@ -897,13 +924,13 @@ struct AudioPlayerView: View {
                 }
             }
 
-            // DJ Automix orchestration: handle completion unconditionally, and arm crossfade + bass-swap before EOF!
+            // DJ Automix orchestration (strictly disabled in Spoken-Word Audiobook/Podcast/Radio mode!)
             let automixDone = engine.consumeAutomixCompleted()
             if automixDone.completed {
                 let plannedIdx = app.activeAutomixNextIndex
                 app.activeAutomixNextIndex = nil
                 automixArmedTrackID = nil
-                if lyricLoopRange == nil && app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack,
+                if !spoken && lyricLoopRange == nil && app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack,
                    let nextIdx = plannedIdx ?? nextIndex(forward: true),
                    queueEntries.indices.contains(nextIdx) {
                     queueIndex = nextIdx
@@ -911,7 +938,7 @@ struct AudioPlayerView: View {
                 } else {
                     engine.cancelAutomix()
                 }
-            } else if lyricLoopRange == nil && app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing && !engine.isAutomixing {
+            } else if !spoken && lyricLoopRange == nil && app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing && !engine.isAutomixing {
                 let remaining = engine.duration - engine.seconds
                 let mixDur = min(max(3.5, app.audioAutomixDuration), max(3.5, engine.duration * 0.25))
                 if engine.duration > 18 && remaining <= mixDur && remaining > 1.2 && automixArmedTrackID != current.id {
@@ -2556,6 +2583,12 @@ struct AudioPlayerView: View {
 
     private var topChromeDisplayMenuSection: some View {
         Section("Hiển thị & Lời") {
+            Button {
+                HapticTap.selection()
+                switchPlayerExperienceMode(to: .spokenWord)
+            } label: {
+                Label("Chuyển giao diện Sách nói / Audio", systemImage: "headphones.circle")
+            }
             Button {
                 syncActiveLyricsToApp()
                 activeModal = .widgetStudio
@@ -6575,12 +6608,20 @@ struct AudioPlayerView: View {
         restored = true
         let ref = app.mediaRef(sourceID: currentSourceID, item: current)
         guard let snapshot = app.progress(for: ref),
-              case .music(let sec, _, let mode, let shuf) = snapshot.payload else { return 0 }
+              case .music(let sec, _, let mode, let shuf, let savedDur) = snapshot.payload else { return 0 }
         repeatMode = mode
         shuffle = shuf
         app.activeAudioRepeatMode = mode
         app.activeAudioShuffle = shuf
-        if let toast = ResumePolicy.musicResumeToast(seconds: sec, duration: current.duration ?? 0) {
+        if audioExperience == .liveRadio { return 0 }
+        let knownDur = savedDur ?? current.duration ?? 0
+        if knownDur > 0 {
+            let ratio = ResumePolicy.effectiveAudioCompletionRatio(forDuration: knownDur)
+            if (sec / knownDur) >= ratio {
+                return 0
+            }
+        }
+        if let toast = ResumePolicy.musicResumeToast(seconds: sec, duration: knownDur) {
             app.showHUD(toast)
             return sec
         }
@@ -6782,12 +6823,27 @@ struct AudioPlayerView: View {
         metadataTask?.cancel()
         embeddedArtist = nil
         embeddedTitle = nil
+        embeddedChapters = []
+        spokenBookmarks = SpokenAudioBookmarkStore.load(for: "\(currentSourceID.rawValue)::\(track.id)")
         availableLyricOptions = []
         selectedLyricOptionID = nil
         parsedLines = []
         trackedActiveLineIndex = -1
         aiTranslatedLines = [:]
         lyricTranslationError = nil
+
+        if isSpokenWordStage {
+            loadingLyrics = false
+            syncActiveLyricsToApp()
+            let trackID = track.id
+            metadataTask = Task {
+                if let chaps = await loadEmbeddedSpokenChapters(for: track), !Task.isCancelled, current.id == trackID {
+                    embeddedChapters = chaps
+                }
+            }
+            return
+        }
+
         loadingLyrics = true
         let initialToken = UUID()
         activeLyricLoadToken = initialToken
@@ -7559,20 +7615,49 @@ struct AudioPlayerView: View {
             guard !Task.isCancelled, current.id == trackID else { return }
             gateAcquired = false
             engine.lastPlaybackErrorMessage = nil
-            engine.apply(bands: bands, bass: bassBoost)
-            engine.applyAudioMode(
-                spatial: spatialMode,
-                speed: speedPreset,
-                vibe: vibeMode,
-                ambientLayer: ambientLayer,
-                ambientLevel: ambientLevel
-            )
+            let spoken = app.resolvedAudioExperience(for: playableItem, in: sid).isSpokenWord
+            MediaRemoteCoordinator.shared.preferSkipIntervals = spoken
+            MediaRemoteCoordinator.shared.refreshCommands()
+            if spoken {
+                engine.cancelAutomix()
+                engine.apply(bands: Array(repeating: 0, count: 10), bass: 0)
+                engine.applyAudioMode(
+                    spatial: .normal,
+                    speed: .normal,
+                    vibe: .none,
+                    ambientLayer: .none,
+                    ambientLevel: 0
+                )
+                engine.applySpokenWordProfile(
+                    enabled: true,
+                    rate: app.spokenWordPlaybackRate,
+                    presetRaw: app.spokenWordPresetRaw,
+                    smartVoiceBoost: app.spokenWordSmartVoiceBoost,
+                    trimSilence: app.spokenWordTrimSilence
+                )
+            } else {
+                engine.applySpokenWordProfile(
+                    enabled: false,
+                    rate: 1.0,
+                    presetRaw: "off",
+                    smartVoiceBoost: false,
+                    trimSilence: false
+                )
+                engine.apply(bands: bands, bass: bassBoost)
+                engine.applyAudioMode(
+                    spatial: spatialMode,
+                    speed: speedPreset,
+                    vibe: vibeMode,
+                    ambientLayer: ambientLayer,
+                    ambientLevel: ambientLevel
+                )
+            }
             engine.play(
                 item: playableItem,
                 seek: seek,
-                bands: bands,
-                bass: bassBoost,
-                replayGain: replayGainEnabled,
+                bands: spoken ? Array(repeating: 0, count: 10) : bands,
+                bass: spoken ? 0 : bassBoost,
+                replayGain: spoken ? false : replayGainEnabled,
                 sourceIDKey: sid.rawValue,
                 alreadyResolved: true,
                 deferredOriginURL: rawDeferredOrigin
@@ -7602,9 +7687,11 @@ struct AudioPlayerView: View {
 
     private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem, sourceIDKey: String) {
         prefetchTask?.cancel()
+        if audioExperience == .liveRadio { return }
         let trackID = currentTrack.id
         let alreadyLocal = engine.isUsingLocalDSPEngine
-        let automixOn = app.audioAutomixEnabled
+        let spoken = isSpokenWordStage
+        let automixOn = !spoken && app.audioAutomixEnabled
         let nextTrack: CatalogItem? = nextIndex(forward: true).flatMap { queue.indices.contains($0) ? queue[$0] : nil }
         let isGoogleDriveTrack = currentTrack.streamURL.flatMap(MediaLocator.url).map {
             !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
@@ -7617,20 +7704,18 @@ struct AudioPlayerView: View {
         } ?? false
 
         prefetchTask = Task(priority: .utility) {
-            // Delay 4s so the active track starts & stabilizes with 100% of network bandwidth (0 T=0ms storm!)
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled, current.id == trackID else { return }
-            // Never launch a full background download just for Automix while streaming Google Drive actively!
             let needsLocalFile = isGoogleDriveTrack
                 ? engine.requiresLocalEngineFallback
-                : (engine.requiresLocalEngineFallback || automixOn)
+                : (engine.requiresLocalEngineFallback || automixOn || (spoken && app.spokenWordTrimSilence))
             if !alreadyLocal && (needsLocalFile || !isCloudTrack) {
                 let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack, sourceIDKey: sourceIDKey)
                 guard !Task.isCancelled else { return }
-                if let saved, current.id == trackID, (engine.requiresLocalEngineFallback || automixOn) {
+                if let saved, current.id == trackID, (engine.requiresLocalEngineFallback || automixOn || (spoken && app.spokenWordTrimSilence)) {
                     if engine.requiresLocalEngineFallback {
                         await engine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: currentTrack)
-                    } else if automixOn {
+                    } else if automixOn || (spoken && app.spokenWordTrimSilence) {
                         await engine.ensureLocalStudioEngine(localURL: saved, originalItem: currentTrack)
                     }
                     updateNowPlaying()
@@ -7778,19 +7863,39 @@ struct AudioPlayerView: View {
 
     private func applySleep(now: Date) {
         var timer = app.sleepTimer
+        let spoken = isSpokenWordStage
         if let deadline = timer.deadline {
             let remaining = deadline.timeIntervalSince(now)
             if remaining <= 0 {
                 engine.pause()
+                if spoken && audioExperience != .liveRadio {
+                    let rewound = max(0, engine.effectiveAudioSeconds - 10.0)
+                    engine.seek(to: rewound)
+                }
                 timer.deadline = nil
                 timer.fadeStarted = nil
                 app.sleepTimer = timer
                 engine.setSleepGain(1.0)
+                persist()
                 return
             }
-            if remaining <= 60, timer.fadeStarted == nil {
+            let fadeWindow: Double = spoken ? 8.0 : 60.0
+            if remaining <= fadeWindow, timer.fadeStarted == nil {
                 timer.fadeStarted = now
                 app.sleepTimer = timer
+            }
+            if spoken, let fadeStart = timer.fadeStarted {
+                let elapsed = max(0, now.timeIntervalSince(fadeStart))
+                let gain = Float(max(0, 1.0 - elapsed / 8.0))
+                engine.setSleepGain(gain)
+                if gain <= 0 {
+                    engine.pause()
+                    if audioExperience != .liveRadio {
+                        engine.seek(to: max(0, engine.effectiveAudioSeconds - 10.0))
+                    }
+                    persist()
+                }
+                return
             }
         }
         let gain = SleepFade.gain(now: now, fadeStarted: app.sleepTimer.fadeStarted)
@@ -7800,23 +7905,930 @@ struct AudioPlayerView: View {
 
     private func computeSleepLeft(now: Date) -> String? {
         guard let deadline = app.sleepTimer.deadline else {
-            return app.sleepTimer.endOfTrack ? "Hết bài" : nil
+            if app.sleepTimer.endOfTrack {
+                return isSpokenWordStage ? "Hết tập" : "Hết bài"
+            }
+            return nil
         }
         return TimeCodes.format(max(0, deadline.timeIntervalSince(now)))
     }
 
     private func persist() {
+        guard audioExperience != .liveRadio else { return }
+        let dur: Double? = engine.duration > 1.0 ? engine.duration : current.duration
         app.saveProgress(
             ProgressSnapshot(
                 ref: app.mediaRef(sourceID: currentSourceID, item: current),
                 updatedAt: Date(),
-                payload: .music(seconds: engine.effectiveAudioSeconds, trackID: current.id, repeatMode: repeatMode, shuffle: shuffle)
+                payload: .music(
+                    seconds: engine.effectiveAudioSeconds,
+                    trackID: current.id,
+                    repeatMode: repeatMode,
+                    shuffle: shuffle,
+                    duration: dur
+                )
             )
         )
     }
 
     private func hzLabel(_ hz: Float) -> String {
         hz >= 1000 ? "\(Int(hz / 1000))k" : "\(Int(hz))"
+    }
+
+    // MARK: - Simple, Elegant Spoken-Word Audio Player Stage (Audiobook · Podcast · ASMR · Live Radio)
+
+    private func switchPlayerExperienceMode(to targetOverride: AudioExperienceOverride) {
+        app.setAudioExperienceOverride(targetOverride, forTrackID: current.id)
+        let nowSpoken = app.resolvedAudioExperience(for: current, in: currentSourceID).isSpokenWord
+        MediaRemoteCoordinator.shared.preferSkipIntervals = nowSpoken
+        MediaRemoteCoordinator.shared.refreshCommands()
+        if nowSpoken {
+            lyricsFull = false
+            isImmersiveFullScreen = false
+            engine.cancelAutomix()
+            engine.apply(bands: Array(repeating: 0, count: 10), bass: 0)
+            engine.applyAudioMode(
+                spatial: .normal,
+                speed: .normal,
+                vibe: .none,
+                ambientLayer: .none,
+                ambientLevel: 0
+            )
+            engine.applySpokenWordProfile(
+                enabled: true,
+                rate: app.spokenWordPlaybackRate,
+                presetRaw: app.spokenWordPresetRaw,
+                smartVoiceBoost: app.spokenWordSmartVoiceBoost,
+                trimSilence: app.spokenWordTrimSilence
+            )
+            loadLyricsAndMetadata(for: current)
+            app.showHUD("Đã chuyển sang Giao diện Sách nói · Audio")
+        } else {
+            engine.applySpokenWordProfile(
+                enabled: false,
+                rate: 1.0,
+                presetRaw: "off",
+                smartVoiceBoost: false,
+                trimSilence: false
+            )
+            engine.apply(bands: bands, bass: bassBoost)
+            engine.applyAudioMode(
+                spatial: spatialMode,
+                speed: speedPreset,
+                vibe: vibeMode,
+                ambientLayer: ambientLayer,
+                ambientLevel: ambientLevel
+            )
+            loadLyricsAndMetadata(for: current)
+            app.showHUD("Đã chuyển sang Giao diện Nhạc & Lyrics")
+        }
+        updateNowPlaying()
+    }
+
+    private func applyLiveSpokenProfileChanges() {
+        engine.applySpokenWordProfile(
+            enabled: true,
+            rate: app.spokenWordPlaybackRate,
+            presetRaw: app.spokenWordPresetRaw,
+            smartVoiceBoost: app.spokenWordSmartVoiceBoost,
+            trimSilence: app.spokenWordTrimSilence
+        )
+        updateNowPlaying()
+    }
+
+    private func loadEmbeddedSpokenChapters(for track: CatalogItem) async -> [SpokenAudioChapter]? {
+        let asset: AVAsset? = {
+            if let active = engine.activeURLAsset { return active }
+            if let raw = track.streamURL, let u = MediaLocator.url(for: raw) {
+                return AVURLAsset(url: u)
+            }
+            return nil
+        }()
+        guard let asset else { return nil }
+        guard let locales = try? await asset.load(.availableChapterLocales), !locales.isEmpty else {
+            return nil
+        }
+        let groups = (try? await asset.loadChapterMetadataGroups(
+            withTitleLocale: locales[0],
+            containingItemsWithCommonKeys: [.commonKeyTitle]
+        )) ?? []
+        guard !groups.isEmpty else { return nil }
+        var out: [SpokenAudioChapter] = []
+        out.reserveCapacity(groups.count)
+        for (idx, grp) in groups.enumerated() {
+            let start = grp.timeRange.start.seconds
+            let dur = grp.timeRange.duration.seconds
+            guard start.isFinite, dur.isFinite, dur > 0 else { continue }
+            var title = ""
+            for item in grp.items {
+                if let s = try? await item.load(.stringValue), !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    title = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            if title.isEmpty { title = "Chương \(idx + 1)" }
+            out.append(SpokenAudioChapter(
+                id: idx,
+                title: title,
+                startSeconds: max(0, start),
+                endSeconds: max(start + 0.5, start + dur)
+            ))
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    private var activeEmbeddedChapter: SpokenAudioChapter? {
+        guard !embeddedChapters.isEmpty else { return nil }
+        let pos = engine.effectiveAudioSeconds
+        return embeddedChapters.last(where: { pos >= $0.startSeconds - 0.15 }) ?? embeddedChapters.first
+    }
+
+    private func formatSpokenRemainingSummary(elapsed: Double, total: Double, rate: Float) -> String {
+        guard total.isFinite, total > 1 else { return "" }
+        let rawRemain = max(0, total - max(0, elapsed))
+        let safeRate = Double(max(0.5, rate))
+        let adjustedSeconds = Int((rawRemain / safeRate).rounded())
+        let hrs = adjustedSeconds / 3600
+        let mins = (adjustedSeconds % 3600) / 60
+        let secs = adjustedSeconds % 60
+        let timeLabel: String
+        if hrs > 0 {
+            timeLabel = "\(hrs)g \(mins)p"
+        } else if mins > 0 {
+            timeLabel = "\(mins) phút"
+        } else {
+            timeLabel = "\(secs) giây"
+        }
+        if abs(rate - 1.0) >= 0.04 {
+            return "Còn \(timeLabel) ở \(String(format: "%.2g×", rate))"
+        }
+        return "Còn \(timeLabel)"
+    }
+
+    @ViewBuilder
+    private func spokenWordStageContainer(size: CGSize, safe: EdgeInsets, isLandscape: Bool) -> some View {
+        let horizontalPad = max(max(safe.leading, safe.trailing) + 22, 22)
+        let activePresetObj = SpokenWordDSPPreset(rawValue: app.spokenWordPresetRaw) ?? .off
+        let isLiveRadio = (audioExperience == .liveRadio)
+        let sourceName = app.source(byID: currentSourceID)?.name ?? audioExperience.badgeTitle
+
+        VStack(spacing: 0) {
+            // 1. Minimal Editorial Top Bar
+            HStack(spacing: 10) {
+                Button {
+                    HapticTap.light()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(stageInk)
+                        .frame(width: 40, height: 40)
+                        .meinePlayerGlassCircle(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Thu gọn trình phát")
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Button {
+                        HapticTap.selection()
+                        switchPlayerExperienceMode(to: .music)
+                    } label: {
+                        Label("Chuyển giao diện Nhạc & Lyrics", systemImage: "music.note.list")
+                    }
+                    if app.audioExperienceOverride(for: current, in: currentSourceID) != .auto {
+                        Button {
+                            HapticTap.selection()
+                            switchPlayerExperienceMode(to: .auto)
+                        } label: {
+                            Label("Đặt lại Tự động nhận diện", systemImage: "sparkles")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        activeModal = .addToPlaylist
+                    } label: {
+                        Label("Thêm vào danh sách phát", systemImage: "text.badge.plus")
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: audioExperience == .liveRadio ? "dot.radiowaves.left.and.right" : (audioExperience == .podcast ? "mic.fill" : "headphones"))
+                            .font(.caption.weight(.semibold))
+                        Text(sourceName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .opacity(0.7)
+                    }
+                    .foregroundStyle(stageInk.opacity(0.92))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    HapticTap.light()
+                    let added = SpokenAudioBookmarkStore.add(
+                        seconds: engine.effectiveAudioSeconds,
+                        note: activeEmbeddedChapter?.title ?? "Mốc \(TimeCodes.format(engine.effectiveAudioSeconds))",
+                        for: spokenBookmarkMediaKey
+                    )
+                    spokenBookmarks = added
+                    app.showHUD("Đã lưu dấu trang tại \(TimeCodes.format(engine.effectiveAudioSeconds))")
+                } label: {
+                    Image(systemName: spokenBookmarks.isEmpty ? "bookmark" : "bookmark.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(spokenBookmarks.isEmpty ? stageInk : lyricHighlightAccent)
+                        .frame(width: 40, height: 40)
+                        .meinePlayerGlassCircle(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+                }
+                .buttonStyle(.plain)
+                .disabled(isLiveRadio)
+                .opacity(isLiveRadio ? 0.35 : 1)
+                .accessibilityLabel("Đánh dấu mốc thời gian")
+            }
+
+            if isLandscape {
+                HStack(spacing: 28) {
+                    spokenWordArtworkCard(maxSide: min(size.height - safe.top - safe.bottom - 88, 220), isLiveRadio: isLiveRadio)
+                    VStack(alignment: .leading, spacing: 14) {
+                        spokenWordEditorialMetadata(alignment: .leading)
+                        spokenWordTimelineSection(isLiveRadio: isLiveRadio)
+                        spokenWordTransportRow(isLiveRadio: isLiveRadio)
+                        spokenWordBottomDock(activePreset: activePresetObj, isLiveRadio: isLiveRadio)
+                    }
+                    .frame(maxWidth: 460)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer(minLength: 14)
+
+                spokenWordArtworkCard(
+                    maxSide: min(size.width - horizontalPad * 2 - 20, max(180, size.height * 0.33)),
+                    isLiveRadio: isLiveRadio
+                )
+
+                Spacer(minLength: 16)
+
+                spokenWordEditorialMetadata(alignment: .center)
+                    .padding(.bottom, 16)
+
+                spokenWordTimelineSection(isLiveRadio: isLiveRadio)
+                    .padding(.bottom, 18)
+
+                spokenWordTransportRow(isLiveRadio: isLiveRadio)
+                    .padding(.bottom, 22)
+
+                spokenWordBottomDock(activePreset: activePresetObj, isLiveRadio: isLiveRadio)
+            }
+        }
+        .padding(.horizontal, horizontalPad)
+        .padding(.top, max(safe.top, 12) + 6)
+        .padding(.bottom, max(safe.bottom, 12))
+    }
+
+    @ViewBuilder
+    private func spokenWordArtworkCard(maxSide: CGFloat, isLiveRadio: Bool) -> some View {
+        let side = max(148, maxSide)
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let art = displayedArtwork {
+                    Image(uiImage: art)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                (meshColors.first ?? app.theme.filledAccentColor).opacity(0.42),
+                                (meshColors.dropFirst().first ?? Color.black).opacity(0.75)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        Image(systemName: isLiveRadio ? "dot.radiowaves.left.and.right" : "book.pages.fill")
+                            .font(.system(size: side * 0.28, weight: .light))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                }
+            }
+            .frame(width: side, height: side)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(stageInk.opacity(0.14), lineWidth: 0.8)
+            )
+            .shadow(color: .black.opacity(isLightStageBackdrop ? 0.16 : 0.36), radius: 22, x: 0, y: 12)
+
+            if isLiveRadio {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                    Text("TRỰC TIẾP")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(0.5)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.72), in: Capsule())
+                .padding(12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func spokenWordEditorialMetadata(alignment: HorizontalAlignment) -> some View {
+        let rawSub = CatalogWorkGrouper.stripInternalNoiseTokens(embeddedArtist ?? current.artist ?? current.subtitle)
+        let cleanSubtitle = rawSub.isEmpty ? audioExperience.badgeTitle : rawSub
+        let textAlign: TextAlignment = alignment == .leading ? .leading : .center
+
+        VStack(alignment: alignment, spacing: 6) {
+            Text(embeddedTitle ?? current.title)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(stageInk)
+                .multilineTextAlignment(textAlign)
+                .lineLimit(2)
+
+            Text(cleanSubtitle)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(stageSecondaryInk)
+                .multilineTextAlignment(textAlign)
+                .lineLimit(1)
+
+            if let chap = activeEmbeddedChapter {
+                Button {
+                    HapticTap.selection()
+                    spokenDrawerTab = 1
+                    activeModal = .spokenChaptersBookmarks
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "list.bullet.indent")
+                            .font(.caption2.weight(.semibold))
+                        Text(chap.title)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(lyricHighlightAccent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+            } else if queue.count > 1 {
+                Text("Tập \(queueIndex + 1) / \(queue.count)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(stageSecondaryInk.opacity(0.85))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .center)
+    }
+
+    @ViewBuilder
+    private func spokenWordTimelineSection(isLiveRadio: Bool) -> some View {
+        if isLiveRadio {
+            HStack(spacing: 8) {
+                Image(systemName: engine.isBuffering ? "antenna.radiowaves.left.and.right.slash" : "waveform")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(lyricHighlightAccent)
+                Text(engine.isBuffering ? "Đang kết nối sóng phát thanh…" : "Đang phát sóng trực tiếp · \(engine.currentOutputDeviceName)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(stageSecondaryInk)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+        } else {
+            VStack(spacing: 6) {
+                AudioTimelineBarView(
+                    engine: engine,
+                    trackID: current.id,
+                    tint: lyricHighlightAccent,
+                    stageInk: stageInk,
+                    secondaryInk: stageSecondaryInk,
+                    reduceMotion: reduceMotion,
+                    onPreviewChange: { preview in
+                        scrubState.previewSeconds = preview
+                        scrubState.isScrubbing = (preview != nil)
+                    },
+                    onCommitSeek: { target in
+                        scrubState.previewSeconds = nil
+                        scrubState.isScrubbing = false
+                        seekTrack(to: target)
+                    }
+                )
+
+                AudioLiveObserverLeaf {
+                    let pos = scrubState.previewSeconds ?? engine.effectiveAudioSeconds
+                    let dur = max(engine.duration, 1)
+                    HStack {
+                        Text(TimeCodes.format(pos))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(stageSecondaryInk)
+
+                        Spacer()
+
+                        Text(formatSpokenRemainingSummary(elapsed: pos, total: dur, rate: engine.effectiveVarispeedRate))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(stageInk.opacity(0.88))
+
+                        Spacer()
+
+                        Text(TimeCodes.format(dur))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(stageSecondaryInk)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func spokenWordTransportRow(isLiveRadio: Bool) -> some View {
+        HStack(spacing: 22) {
+            Button {
+                HapticTap.light()
+                if let chap = activeEmbeddedChapter,
+                   let idx = embeddedChapters.firstIndex(of: chap) {
+                    if engine.effectiveAudioSeconds - chap.startSeconds > 4.0 {
+                        seekTrack(to: chap.startSeconds)
+                    } else if idx > 0 {
+                        seekTrack(to: embeddedChapters[idx - 1].startSeconds)
+                    } else {
+                        skip(-1)
+                    }
+                } else {
+                    skip(-1)
+                }
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(stageInk.opacity(queue.count > 1 || !embeddedChapters.isEmpty ? 0.88 : 0.35))
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tập hoặc chương trước")
+
+            Button {
+                HapticTap.light()
+                seekTrack(to: max(0, engine.effectiveAudioSeconds - 15))
+            } label: {
+                Image(systemName: "gobackward.15")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(isLiveRadio ? stageInk.opacity(0.32) : stageInk)
+                    .frame(width: 50, height: 50)
+            }
+            .buttonStyle(.plain)
+            .disabled(isLiveRadio)
+            .accessibilityLabel("Lùi 15 giây")
+
+            Button {
+                HapticTap.medium()
+                if engine.playing {
+                    engine.pause()
+                    persist()
+                } else {
+                    engine.resume()
+                }
+                updateNowPlaying()
+            } label: {
+                ZStack {
+                    if engine.isBuffering {
+                        ProgressView()
+                            .tint(stageInk)
+                    } else {
+                        Image(systemName: engine.playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 27, weight: .bold))
+                            .foregroundStyle(stageInk)
+                            .offset(x: engine.playing ? 0 : 1.5)
+                    }
+                }
+                .frame(width: 68, height: 68)
+                .meinePlayerGlassCircle(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
+
+            Button {
+                HapticTap.light()
+                let maxDur = engine.duration > 1 ? max(0, engine.duration - 0.5) : (engine.effectiveAudioSeconds + 30)
+                seekTrack(to: min(maxDur, engine.effectiveAudioSeconds + 30))
+            } label: {
+                Image(systemName: "goforward.30")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(isLiveRadio ? stageInk.opacity(0.32) : stageInk)
+                    .frame(width: 50, height: 50)
+            }
+            .buttonStyle(.plain)
+            .disabled(isLiveRadio)
+            .accessibilityLabel("Tiến 30 giây")
+
+            Button {
+                HapticTap.light()
+                if let chap = activeEmbeddedChapter,
+                   let idx = embeddedChapters.firstIndex(of: chap),
+                   idx + 1 < embeddedChapters.count {
+                    seekTrack(to: embeddedChapters[idx + 1].startSeconds)
+                } else {
+                    skip(1)
+                }
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(stageInk.opacity(queue.count > 1 || !embeddedChapters.isEmpty ? 0.88 : 0.35))
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tập hoặc chương tiếp")
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func spokenWordBottomDock(activePreset: SpokenWordDSPPreset, isLiveRadio: Bool) -> some View {
+        let hasVoiceFX = activePreset != .off || app.spokenWordSmartVoiceBoost || app.spokenWordTrimSilence
+        let rateLabel = String(format: "%.2g×", app.spokenWordPlaybackRate)
+
+        HStack(spacing: 8) {
+            spokenDockButton(
+                title: isLiveRadio ? "1×" : rateLabel,
+                subtitle: "Tốc độ",
+                symbol: "gauge.with.dots.needle.67percent",
+                isActive: !isLiveRadio && abs(app.spokenWordPlaybackRate - 1.0) >= 0.04,
+                disabled: isLiveRadio
+            ) {
+                activeModal = .spokenSpeed
+            }
+
+            spokenDockButton(
+                title: activePreset == .off ? (app.spokenWordSmartVoiceBoost ? "Tăng giọng" : "Giọng gốc") : activePreset.shortLabel,
+                subtitle: "Âm thanh",
+                symbol: "waveform.badge.magnifyingglass",
+                isActive: hasVoiceFX,
+                disabled: false
+            ) {
+                activeModal = .spokenVoiceFX
+            }
+
+            spokenDockButton(
+                title: sleepLeftText ?? "Tắt",
+                subtitle: "Hẹn giờ",
+                symbol: "moon.zzz.fill",
+                isActive: sleepLeftText != nil,
+                disabled: false
+            ) {
+                activeModal = .sleep
+            }
+
+            spokenDockButton(
+                title: !embeddedChapters.isEmpty ? "\(embeddedChapters.count) ch." : "\(max(1, queue.count)) tập",
+                subtitle: spokenBookmarks.isEmpty ? "Mục lục" : "\(spokenBookmarks.count) mốc",
+                symbol: "list.bullet.rectangle.portrait",
+                isActive: !spokenBookmarks.isEmpty,
+                disabled: false
+            ) {
+                spokenDrawerTab = !embeddedChapters.isEmpty ? 1 : 0
+                activeModal = .spokenChaptersBookmarks
+            }
+        }
+    }
+
+    private func spokenDockButton(
+        title: String,
+        subtitle: String,
+        symbol: String,
+        isActive: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            HapticTap.selection()
+            action()
+        } label: {
+            VStack(spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(title)
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(isActive ? lyricHighlightAccent : stageInk)
+
+                Text(subtitle)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(stageSecondaryInk)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .padding(.horizontal, 6)
+            .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.42 : 1)
+    }
+
+    // MARK: - Spoken-Word Half-Sheet Drawers (Speed · Voice FX · Chapters & Bookmarks)
+
+    private var spokenSpeedSheet: some View {
+        let quickRates: [Float] = [0.75, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+        return NavigationStack {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text("Tốc độ đọc (Giữ chuẩn cao độ giọng)")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(String(format: "%.2f×", app.spokenWordPlaybackRate))
+                        .font(.headline.monospacedDigit().weight(.bold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { Double(app.spokenWordPlaybackRate) },
+                        set: { newVal in
+                            let snapped = Float((newVal * 20.0).rounded() / 20.0)
+                            app.spokenWordPlaybackRate = min(max(snapped, 0.75), 3.0)
+                            applyLiveSpokenProfileChanges()
+                        }
+                    ),
+                    in: 0.75...3.0,
+                    step: 0.05
+                )
+                .tint(app.theme.filledAccentColor)
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 10)], spacing: 10) {
+                    ForEach(quickRates, id: \.self) { r in
+                        let picked = abs(app.spokenWordPlaybackRate - r) < 0.02
+                        Button {
+                            HapticTap.selection()
+                            app.spokenWordPlaybackRate = r
+                            applyLiveSpokenProfileChanges()
+                        } label: {
+                            Text(String(format: "%.2g×", r))
+                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    picked ? app.theme.filledAccentColor : app.theme.chipUnselectedFill,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .navigationTitle("Tốc độ nghe")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đặt lại 1×") {
+                        HapticTap.light()
+                        app.spokenWordPlaybackRate = 1.0
+                        applyLiveSpokenProfileChanges()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { activeModal = nil }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.height(340), .medium])
+        .presentationDragIndicator(.visible)
+        .meineSheetPresentation()
+    }
+
+    private var spokenVoiceFXSheet: some View {
+        NavigationStack {
+            List {
+                Section("Hiệu ứng giọng đọc") {
+                    ForEach(SpokenWordDSPPreset.allCases) { preset in
+                        let selected = app.spokenWordPresetRaw == preset.rawValue
+                        Button {
+                            HapticTap.selection()
+                            app.spokenWordPresetRaw = preset.rawValue
+                            applyLiveSpokenProfileChanges()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: preset.symbol)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(selected ? app.theme.filledAccentColor : .secondary)
+                                    .frame(width: 26)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(preset.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if selected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Section("Tối ưu thông minh") {
+                    Toggle(isOn: Binding(
+                        get: { app.spokenWordSmartVoiceBoost },
+                        set: { next in
+                            app.spokenWordSmartVoiceBoost = next
+                            applyLiveSpokenProfileChanges()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Tăng giọng thông minh")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Nâng các đoạn thoại nhỏ mà không khuếch đại tiếng xì nền khi ngừng nói")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(app.theme.filledAccentColor)
+
+                    if audioExperience != .liveRadio {
+                        Toggle(isOn: Binding(
+                            get: { app.spokenWordTrimSilence },
+                            set: { next in
+                                app.spokenWordTrimSilence = next
+                                applyLiveSpokenProfileChanges()
+                                if next && !engine.isUsingLocalDSPEngine {
+                                    scheduleBackgroundCacheAndPrefetch(currentTrack: current, sourceIDKey: currentSourceID.rawValue)
+                                }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Rút gọn khoảng lặng dài")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Lướt nhanh khoảng nghỉ dài nhưng vẫn giữ nhịp thở tự nhiên & đúng mốc thời gian")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(app.theme.filledAccentColor)
+                    }
+                }
+            }
+            .navigationTitle("Hiệu ứng Audio")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { activeModal = nil }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .meineSheetPresentation()
+    }
+
+    private var spokenChaptersBookmarksSheet: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Mục lục", selection: $spokenDrawerTab) {
+                    Text("Danh sách tập (\(queue.count))").tag(0)
+                    if !embeddedChapters.isEmpty {
+                        Text("Chương (\(embeddedChapters.count))").tag(1)
+                    }
+                    Text("Dấu trang (\(spokenBookmarks.count))").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                List {
+                    if spokenDrawerTab == 0 {
+                        ForEach(Array(queue.enumerated()), id: \.offset) { idx, ep in
+                            let isCur = idx == queueIndex
+                            Button {
+                                HapticTap.selection()
+                                queueIndex = idx
+                                playCurrent(seek: 0)
+                                activeModal = nil
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isCur ? "waveform.circle.fill" : "play.circle")
+                                        .foregroundStyle(isCur ? app.theme.filledAccentColor : .secondary)
+                                    Text(ep.title)
+                                        .font(.subheadline.weight(isCur ? .bold : .regular))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else if spokenDrawerTab == 1 {
+                        ForEach(embeddedChapters) { chap in
+                            let isCur = activeEmbeddedChapter?.id == chap.id
+                            Button {
+                                HapticTap.selection()
+                                seekTrack(to: chap.startSeconds)
+                                activeModal = nil
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(chap.title)
+                                            .font(.subheadline.weight(isCur ? .bold : .regular))
+                                            .foregroundStyle(isCur ? app.theme.filledAccentColor : .primary)
+                                        Text("\(TimeCodes.format(chap.startSeconds)) → \(TimeCodes.format(chap.endSeconds))")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if isCur {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        if audioExperience != .liveRadio {
+                            Button {
+                                HapticTap.light()
+                                spokenBookmarks = SpokenAudioBookmarkStore.add(
+                                    seconds: engine.effectiveAudioSeconds,
+                                    note: activeEmbeddedChapter?.title ?? "Mốc tại \(TimeCodes.format(engine.effectiveAudioSeconds))",
+                                    for: spokenBookmarkMediaKey
+                                )
+                            } label: {
+                                Label("Lưu dấu trang tại \(TimeCodes.format(engine.effectiveAudioSeconds))", systemImage: "plus.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                        }
+
+                        if spokenBookmarks.isEmpty {
+                            Text("Chưa có dấu trang nào cho tập này.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(spokenBookmarks) { bm in
+                                Button {
+                                    HapticTap.selection()
+                                    seekTrack(to: bm.seconds)
+                                    activeModal = nil
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(bm.note)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text(TimeCodes.format(bm.seconds))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "arrow.uturn.forward.circle")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .swipeActions {
+                                    Button(role: .destructive) {
+                                        spokenBookmarks = SpokenAudioBookmarkStore.remove(id: bm.id, for: spokenBookmarkMediaKey)
+                                    } label: {
+                                        Label("Xoá", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Tập & Dấu trang")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { activeModal = nil }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .meineSheetPresentation()
     }
 }
 
@@ -8449,6 +9461,12 @@ final class AudioPlaybackEngine {
     var ambientLayer: AmbientBeatLayer = .none
     var ambientLevel: Float = 0.35
 
+    private(set) var isSpokenWordMode: Bool = false
+    private(set) var spokenWordRate: Float = 1.0
+    private(set) var spokenPreset: SpokenWordDSPPreset = .off
+    private(set) var spokenSmartVoiceBoost: Bool = false
+    private(set) var spokenTrimSilence: Bool = false
+
     private(set) var activeDeckBURL: URL?
     private(set) var activeDeckBTitle: String?
 
@@ -8456,15 +9474,26 @@ final class AudioPlaybackEngine {
     var isLiveDSPActive: Bool { usingEngine || streamingTapActive }
 
     var effectiveVarispeedRate: Float {
-        customVarispeedRate ?? speedPreset.varispeedRate
+        if isSpokenWordMode {
+            return min(max(spokenWordRate, 0.75), 3.0)
+        }
+        return customVarispeedRate ?? speedPreset.varispeedRate
+    }
+
+    var activeTimePitchAlgorithm: AVAudioTimePitchAlgorithm {
+        isSpokenWordMode ? .timeDomain : .varispeed
     }
 
     var effectiveReverbMix: Float {
-        customReverbMix ?? min(0.74, (spatialMode.reverbWetDryMix + speedPreset.extraReverbWetDry) / 100.0)
+        if isSpokenWordMode { return 0 }
+        return customReverbMix ?? min(0.74, (spatialMode.reverbWetDryMix + speedPreset.extraReverbWetDry) / 100.0)
     }
 
     var isAnyEffectRequested: Bool {
-        spatialMode != .normal
+        if isSpokenWordMode {
+            return spokenPreset != .off || spokenSmartVoiceBoost || spokenTrimSilence
+        }
+        return spatialMode != .normal
             || speedPreset.requiresLocalEngineDSP
             || vibeMode != .none
             || ambientLayer != .none
@@ -8554,6 +9583,7 @@ final class AudioPlaybackEngine {
 
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var sourceNode: AVAudioSourceNode?
+    @ObservationIgnored private var timePitch: AVAudioUnitTimePitch?
     @ObservationIgnored private var varispeed: AVAudioUnitVarispeed?
     @ObservationIgnored private var ringCore: AudioRingBufferCore?
     @ObservationIgnored private var sampleRate: Double = 44_100
@@ -8751,17 +9781,23 @@ final class AudioPlaybackEngine {
     }
 
     private func currentDSPParameters(forEngine: Bool? = nil) -> AudioDSPParameters {
-        let engineGain = (forEngine ?? usingEngine) ? currentLinearVolume() : 1.0
+        let onEngine = (forEngine ?? usingEngine)
+        let engineGain = onEngine ? currentLinearVolume() : 1.0
+        // -2.8 dB (0.724) headroom pre-attenuation prevents WSOLA overlap-add clipping in AVAudioUnitTimePitch at 1.1x-3.0x!
+        let tpHeadroom: Float = (onEngine && isSpokenWordMode && effectiveVarispeedRate > 1.05) ? 0.724 : 1.0
         return AudioDSPParameters(
-            eqGains: lastBands.count == 10 ? lastBands : Array(repeating: 0, count: 10),
-            bassBoostDB: lastBass,
-            spatialMode: spatialMode,
-            vibeMode: vibeMode,
+            eqGains: isSpokenWordMode ? Array(repeating: 0, count: 10) : (lastBands.count == 10 ? lastBands : Array(repeating: 0, count: 10)),
+            bassBoostDB: isSpokenWordMode ? 0 : lastBass,
+            spatialMode: isSpokenWordMode ? .normal : spatialMode,
+            vibeMode: isSpokenWordMode ? .none : vibeMode,
+            spokenPreset: isSpokenWordMode ? spokenPreset : .off,
+            smartVoiceBoost: isSpokenWordMode ? spokenSmartVoiceBoost : false,
+            timePitchHeadroom: tpHeadroom,
             reverbMix: effectiveReverbMix,
             outputGain: engineGain,
-            ambientLayer: ambientLayer,
-            ambientLevel: ambientLevel,
-            stereoWidth: resolvedStereoWidth()
+            ambientLayer: isSpokenWordMode ? .none : ambientLayer,
+            ambientLevel: isSpokenWordMode ? 0 : ambientLevel,
+            stereoWidth: isSpokenWordMode ? 1.0 : resolvedStereoWidth()
         )
     }
 
@@ -8807,6 +9843,56 @@ final class AudioPlaybackEngine {
         }
     }
 
+    private func syncActiveSpeedUnits() {
+        let r = effectiveVarispeedRate
+        if usingEngine {
+            if isSpokenWordMode {
+                varispeed?.rate = 1.0
+                varispeed?.bypass = true
+                timePitch?.pitch = 0
+                timePitch?.rate = r
+                timePitch?.bypass = abs(r - 1.0) < 0.005
+            } else {
+                timePitch?.rate = 1.0
+                timePitch?.bypass = true
+                varispeed?.rate = r
+                varispeed?.bypass = abs(r - 1.0) < 0.005
+            }
+            preparingLocalDSP = false
+        } else if let player {
+            player.currentItem?.audioTimePitchAlgorithm = activeTimePitchAlgorithm
+            if playing {
+                player.rate = r
+            }
+        }
+        #if canImport(VLCKitSPM)
+        if usingVLC, let vp = vlcPlayer {
+            vp.rate = r
+        }
+        #endif
+    }
+
+    /// Configures pitch-preserved `0.75x–3.0x` playback + Speech EQ + Noise-Gated Smart Voice Boost + Silence Trimming
+    /// for spoken-word audiobooks, podcasts, ASMR, and live radio, completely isolated from Music Varispeed/8D/Automix!
+    func applySpokenWordProfile(
+        enabled: Bool,
+        rate: Float,
+        presetRaw: String,
+        smartVoiceBoost: Bool,
+        trimSilence: Bool
+    ) {
+        self.isSpokenWordMode = enabled
+        self.spokenWordRate = min(max(rate, 0.75), 3.0)
+        self.spokenPreset = enabled ? (SpokenWordDSPPreset(rawValue: presetRaw) ?? .off) : .off
+        self.spokenSmartVoiceBoost = enabled && smartVoiceBoost
+        self.spokenTrimSilence = enabled && trimSilence
+        ringCore?.setTrimSilence(self.spokenTrimSilence)
+
+        syncDSPParameters()
+        attachStreamingTapIfNeeded()
+        syncActiveSpeedUnits()
+    }
+
     func applyAudioMode(
         spatial: SpatialAudioMode,
         speed: AudioSpeedPreset,
@@ -8827,44 +9913,17 @@ final class AudioPlaybackEngine {
 
         syncDSPParameters()
         attachStreamingTapIfNeeded()
-
-        if usingEngine {
-            let r = effectiveVarispeedRate
-            varispeed?.rate = r
-            varispeed?.bypass = abs(r - 1.0) < 0.005
-            preparingLocalDSP = false
-        } else if let player {
-            player.currentItem?.audioTimePitchAlgorithm = .varispeed
-            if playing {
-                player.rate = effectiveVarispeedRate
-            }
-        }
-        #if canImport(VLCKitSPM)
-        if usingVLC, let vp = vlcPlayer {
-            vp.rate = effectiveVarispeedRate
-        }
-        #endif
+        syncActiveSpeedUnits()
     }
 
     func setCustomVarispeedRate(_ rate: Float) {
         customVarispeedRate = min(max(rate, 0.60), 1.55)
-        let r = effectiveVarispeedRate
-        if usingEngine {
-            varispeed?.rate = r
-            varispeed?.bypass = abs(r - 1.0) < 0.005
-        } else if let player, playing {
-            player.currentItem?.audioTimePitchAlgorithm = .varispeed
-            player.rate = r
-        }
+        syncActiveSpeedUnits()
     }
 
     func clearCustomVarispeedOverride() {
         customVarispeedRate = nil
-        let r = effectiveVarispeedRate
-        if usingEngine {
-            varispeed?.rate = r
-            varispeed?.bypass = abs(r - 1.0) < 0.005
-        }
+        syncActiveSpeedUnits()
     }
 
     func setCustomReverbMix(_ mix: Float) {
@@ -9466,9 +10525,8 @@ final class AudioPlaybackEngine {
         }
         self.activeURLAsset = asset
         let playerItem = AVPlayerItem(asset: asset)
-        // Start with tight 3s forward buffer for instant startup, ramping smoothly to 12s once playing!
         playerItem.preferredForwardBufferDuration = url.isFileURL ? 2.0 : 3.0
-        playerItem.audioTimePitchAlgorithm = .varispeed
+        playerItem.audioTimePitchAlgorithm = activeTimePitchAlgorithm
 
         let player = AVPlayer(playerItem: playerItem)
         // CRITICAL: Keep stall minimization ON for remote Drive/Cloud streams so AVPlayer automatically re-buffers
@@ -10141,7 +11199,7 @@ final class AudioPlaybackEngine {
                 audioDemandPaused = false
                 CloudStreamResourceLoader.shared.setDemandPaused(for: active, paused: false)
             }
-            player?.currentItem?.audioTimePitchAlgorithm = .varispeed
+            player?.currentItem?.audioTimePitchAlgorithm = activeTimePitchAlgorithm
             if player?.currentItem?.status == .readyToPlay || pendingSeekTarget == nil {
                 player?.rate = effectiveVarispeedRate
             }
@@ -10189,6 +11247,7 @@ final class AudioPlaybackEngine {
         engine?.stop()
         engine = nil
         sourceNode = nil
+        timePitch = nil
         varispeed = nil
         ringCore?.close()
         ringCore = nil
@@ -10460,6 +11519,7 @@ final class AudioPlaybackEngine {
         let processor: MeineAudioDSPProcessor
         let engine: AVAudioEngine
         let sourceNode: AVAudioSourceNode
+        let timePitch: AVAudioUnitTimePitch
         let varispeed: AVAudioUnitVarispeed
         let rms: Float
         let peak: Float
@@ -10475,7 +11535,9 @@ final class AudioPlaybackEngine {
         processor: MeineAudioDSPProcessor,
         rate: Float
     ) async throws -> PreparedRingEngine {
-        // Compute exact codec/VBR duration off MainActor so VBR MP3 & HE-AAC never drift on timeline/lyrics!
+        let (spokenMode, trimSilence) = await MainActor.run {
+            (self.isSpokenWordMode, self.isSpokenWordMode && self.spokenTrimSilence)
+        }
         let exactAssetDur: Double? = await {
             let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             guard let cm = try? await asset.load(.duration) else { return nil }
@@ -10485,7 +11547,12 @@ final class AudioPlaybackEngine {
         return try await Task.detached(priority: .userInitiated) {
             let loudness = Self.measureLoudness(at: url)
             let rgLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
-            let core = try AudioRingBufferCore(url: url, processor: processor, exactDuration: exactAssetDur)
+            let core = try AudioRingBufferCore(
+                url: url,
+                processor: processor,
+                exactDuration: exactAssetDur,
+                trimSilence: trimSilence
+            )
             core.startDecodeWorker(initialSeconds: seek)
 
             guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: core.sampleRate, channels: 2) else {
@@ -10493,7 +11560,6 @@ final class AudioPlaybackEngine {
                 throw NSError(domain: "MeineAudio", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tạo được định dạng stereo"])
             }
 
-            // Hint hardware DAC sample rate to match source audio (reduces unnecessary mixer resampling artifacts)
             try? AVAudioSession.sharedInstance().setPreferredSampleRate(core.sampleRate)
 
             let audioEngine = AVAudioEngine()
@@ -10502,13 +11568,31 @@ final class AudioPlaybackEngine {
                 core.render(frameCount: Int(frameCount), audioBufferList: audioBufferList)
                 return noErr
             }
+            let pitchUnit = AVAudioUnitTimePitch()
             let speedUnit = AVAudioUnitVarispeed()
-            speedUnit.rate = rate
-            speedUnit.bypass = abs(rate - 1.0) < 0.005
+            // CRITICAL: 3.0x rate pulls up to 3x input frames per render slice -> raise maximumFramesToRender to 4096!
+            srcNode.auAudioUnit.maximumFramesToRender = 4096
+            pitchUnit.auAudioUnit.maximumFramesToRender = 4096
+            speedUnit.auAudioUnit.maximumFramesToRender = 4096
+
+            if spokenMode {
+                pitchUnit.pitch = 0
+                pitchUnit.rate = rate
+                pitchUnit.bypass = abs(rate - 1.0) < 0.005
+                speedUnit.rate = 1.0
+                speedUnit.bypass = true
+            } else {
+                pitchUnit.rate = 1.0
+                pitchUnit.bypass = true
+                speedUnit.rate = rate
+                speedUnit.bypass = abs(rate - 1.0) < 0.005
+            }
 
             audioEngine.attach(srcNode)
+            audioEngine.attach(pitchUnit)
             audioEngine.attach(speedUnit)
-            audioEngine.connect(srcNode, to: speedUnit, format: stereoFormat)
+            audioEngine.connect(srcNode, to: pitchUnit, format: stereoFormat)
+            audioEngine.connect(pitchUnit, to: speedUnit, format: stereoFormat)
             audioEngine.connect(speedUnit, to: audioEngine.mainMixerNode, format: stereoFormat)
             audioEngine.prepare()
 
@@ -10517,6 +11601,7 @@ final class AudioPlaybackEngine {
                 processor: processor,
                 engine: audioEngine,
                 sourceNode: srcNode,
+                timePitch: pitchUnit,
                 varispeed: speedUnit,
                 rms: loudness.rms,
                 peak: loudness.peak,
@@ -10528,10 +11613,10 @@ final class AudioPlaybackEngine {
     private func commitPreparedRingEngine(_ prepared: PreparedRingEngine, url: URL, seek: Double, autoPlay: Bool) throws {
         engineGeneration &+= 1
         let gen = engineGeneration
-        // Stop outgoing engine BEFORE closing outgoing ringCore & starting incoming engine (zero CoreAudio overlap!)
         engine?.stop()
         engine = nil
         sourceNode = nil
+        timePitch = nil
         varispeed = nil
         ringCore?.close()
         ringCore = nil
@@ -10569,6 +11654,7 @@ final class AudioPlaybackEngine {
         self.ringCore = prepared.core
         self.engine = prepared.engine
         self.sourceNode = prepared.sourceNode
+        self.timePitch = prepared.timePitch
         self.varispeed = prepared.varispeed
         self.sampleRate = prepared.core.sampleRate
         self.duration = effDur
@@ -10582,11 +11668,13 @@ final class AudioPlaybackEngine {
         self.lastAppliedVolume = -1
 
         observeEngineConfigurationChange(prepared.engine, generation: gen)
+        ringCore?.setTrimSilence(isSpokenWordMode && spokenTrimSilence)
         syncDSPParameters()
+        syncActiveSpeedUnits()
         applyVolume(force: true)
         prepared.core.setPlaying(autoPlay)
         playing = autoPlay
-        log("ENGINE", "RingBuffer AVAudioEngine live sr=\(Int(sampleRate))Hz dur=\(String(format: "%.1f", duration))s rate=\(String(format: "%.2fx", effectiveVarispeedRate))")
+        log("ENGINE", "RingBuffer AVAudioEngine live sr=\(Int(sampleRate))Hz dur=\(String(format: "%.1f", duration))s rate=\(String(format: "%.2fx", effectiveVarispeedRate)) spoken=\(isSpokenWordMode)")
     }
 
     private nonisolated static func measureLoudness(at url: URL) -> (rms: Float, peak: Float) {

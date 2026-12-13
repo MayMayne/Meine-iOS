@@ -4646,6 +4646,7 @@ struct VBookRepoBrowserSheet: View {
         case all = "Tất cả"
         case novel = "Truyện chữ"
         case comic = "Truyện tranh"
+        case shorts = "Phim ngắn"
         case video = "Video"
         case audio = "Âm thanh"
 
@@ -4656,6 +4657,7 @@ struct VBookRepoBrowserSheet: View {
             case .all: return true
             case .novel: return entry.mediaKind == .novel
             case .comic: return entry.mediaKind == .manga
+            case .shorts: return entry.mediaKind == .shorts
             case .video: return entry.mediaKind == .cinema
             case .audio: return entry.mediaKind == .music
             }
@@ -4690,8 +4692,9 @@ struct VBookRepoBrowserSheet: View {
     private func badgeColor(for kind: MediaKind) -> Color {
         switch kind {
         case .manga: return Color(hex: "#E11D48")
+        case .shorts: return Color(hex: "#F43F5E")
         case .cinema: return Color(hex: "#2563EB")
-        case .music: return Color(hex: "#7C3AED")
+        case .music: return Color(hex: "#0D9488")
         default: return Color(hex: "#D97706")
         }
     }
@@ -4699,6 +4702,7 @@ struct VBookRepoBrowserSheet: View {
     private func kindLabel(_ kind: MediaKind) -> String {
         switch kind {
         case .manga: return "Truyện tranh"
+        case .shorts: return "Phim ngắn"
         case .cinema: return "Video"
         case .music: return "Âm thanh"
         default: return "Truyện chữ"
@@ -4719,7 +4723,11 @@ struct VBookRepoBrowserSheet: View {
         if combineIntoSingleSource && picked.count > 1 {
             var upstreams: [UpstreamDescriptor] = []
             for entry in picked {
-                let single = VBookRepoParser.makeManifest(from: entry, repoURL: repo.repoURL)
+                let single = VBookRepoParser.makeManifest(
+                    from: entry,
+                    repoURL: repo.repoURL,
+                    repoDefaultAudioMode: repo.defaultAudioMode
+                )
                 if var up = single.upstreams.first {
                     let uniq = String(StableHash.sha256Hex(of: "\(entry.id)|\(entry.name)|\(entry.path)|\(entry.source)").prefix(10))
                     up.id = "vbook-\(uniq)"
@@ -4730,26 +4738,33 @@ struct VBookRepoBrowserSheet: View {
                     upstreams.append(up)
                 }
             }
+            let allAudio = picked.allSatisfy { $0.mediaKind == .music }
+            let bundleAudioMode: String? = repo.defaultAudioMode ?? (allAudio ? "spokenWord" : nil)
             let slug = String(StableHash.sha256Hex(of: "\(repo.repoURL)-\(picked.map(\.id).joined())").prefix(10))
             let combined = SourceManifest(
                 id: SourceID(rawValue: "vbook.bundle.\(slug)"),
                 name: (repo.author.isEmpty ? "Kho vBook" : repo.author) + " (\(picked.count) trang)",
                 version: "1.0",
+                defaultAudioMode: bundleAudioMode,
                 design: SourceDesignTheme(
-                    eyebrow: "VBOOK ĐA NGUỒN",
+                    eyebrow: bundleAudioMode == "spokenWord" ? "MEINE · TRUYỆN AUDIO" : "VBOOK ĐA NGUỒN",
                     tagline: "\(picked.count) tiện ích đã chọn",
-                    iconSymbol: "puzzlepiece.extension.fill",
-                    accentHex: "#D97706",
-                    fontStyle: "editorialSerif",
+                    iconSymbol: bundleAudioMode == "spokenWord" ? "headphones" : "puzzlepiece.extension.fill",
+                    accentHex: bundleAudioMode == "spokenWord" ? "#0D9488" : "#D97706",
+                    fontStyle: allAudio ? "cleanSans" : "editorialSerif",
                     cardStyle: "glass",
-                    defaultLayout: "auto"
+                    defaultLayout: allAudio ? "trackList" : "auto"
                 ),
                 upstreams: upstreams
             )
             onImportManifest(combined, true)
         } else {
             for (idx, entry) in picked.enumerated() {
-                let m = VBookRepoParser.makeManifest(from: entry, repoURL: repo.repoURL)
+                let m = VBookRepoParser.makeManifest(
+                    from: entry,
+                    repoURL: repo.repoURL,
+                    repoDefaultAudioMode: repo.defaultAudioMode
+                )
                 onImportManifest(m, idx == picked.count - 1)
             }
         }
@@ -5499,7 +5514,7 @@ struct VaxRepoBrowserSheet: View {
             case .movie: return t == "MOVIE" || (category == .movie && t != "ANIME" && t != "SHORTFILM" && t != "SHORT" && t != "IPTV" && t != "VIDEO")
             case .anime: return category == .anime || t == "ANIME"
             case .shortFilm: return category == .short || t == "SHORTFILM" || t == "SHORT"
-            case .videoTV: return t == "IPTV" || t == "VIDEO"
+            case .videoTV: return category == .videoClips || t == "IPTV" || t == "VIDEO" || t == "CLIP" || t == "LIVESTREAM"
             }
         }
     }
@@ -5522,6 +5537,7 @@ struct VaxRepoBrowserSheet: View {
         case .short: return [.all, .shortFilm]
         case .movie: return [.all, .movie, .anime, .shortFilm, .videoTV]
         case .tv: return [.all, .videoTV]
+        case .videoClips: return [.all, .videoTV]
         }
     }
 
@@ -5530,8 +5546,9 @@ struct VaxRepoBrowserSheet: View {
         case .novel: return "Tìm nguồn truyện chữ (VD: TruyệnFull, MêTruyệnChữ…)"
         case .movie: return "Tìm nguồn phim (VD: KKPhim, Rổ Phim, PhimMoi…)"
         case .anime: return "Tìm nguồn Anime (VD: AnimeVietsub, AnimeHay, Anime47…)"
-        case .short: return "Tìm nguồn Phim ngắn (VD: ShortMax, DramaBox, ReelShort…)"
+        case .short: return "Tìm nguồn Phim ngắn (VD: ShortMax, DramaBox, 2048AI, TikTok…)"
         case .tv: return "Tìm kênh Truyền hình / IPTV (VD: VTV, TV360, Live…)"
+        case .videoClips: return "Tìm nguồn Video Clip & Livestream (VD: YouTube, Dailymotion…)"
         }
     }
 
@@ -5542,6 +5559,7 @@ struct VaxRepoBrowserSheet: View {
         case .anime: return "anime"
         case .short: return "phim ngắn"
         case .tv: return "truyền hình / IPTV"
+        case .videoClips: return "video clip & livestream"
         }
     }
 

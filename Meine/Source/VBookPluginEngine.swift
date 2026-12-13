@@ -24,15 +24,21 @@ struct VBookRepoEntry: Codable, Identifiable, Hashable, Sendable {
     var tag: String?
 
     var mediaKind: MediaKind {
-        let lower = type.lowercased()
+        let lower = type.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         switch lower {
-        case "comic", "manga", "manhua", "manhwa", "webtoon": return .manga
-        case "video", "movie", "anime", "film", "cinema", "short", "drama", "tv": return .cinema
-        case "audio", "music", "podcast", "radio": return .music
+        case "comic", "manga", "manhua", "manhwa", "webtoon":
+            return .manga
+        case "short", "shorts", "short_drama", "shortdrama", "short_video", "reel":
+            return .shorts
+        case "video", "movie", "anime", "film", "cinema", "drama", "tv", "video_clip", "clip", "livestream":
+            return .cinema
+        case "audio", "music", "podcast", "radio", "audiobook", "asmr":
+            return .music
         default:
             if lower.contains("comic") || lower.contains("manga") { return .manga }
+            if lower == "short" || lower.hasPrefix("short_") || lower.hasSuffix("_short") { return .shorts }
             if lower.contains("video") || lower.contains("movie") || lower.contains("anime") { return .cinema }
-            if lower.contains("audio") || lower.contains("music") { return .music }
+            if lower.contains("audio") || lower.contains("music") || lower.contains("podcast") || lower.contains("asmr") { return .music }
             return .novel
         }
     }
@@ -44,9 +50,14 @@ struct VBookRepoEntry: Codable, Identifiable, Hashable, Sendable {
     }
 
     var isNSFW: Bool {
-        tag?.lowercased().contains("nsfw") == true
-            || name.lowercased().contains("hentai")
-            || description.lowercased().contains("18+")
+        if tag?.lowercased().contains("nsfw") == true { return true }
+        let hay = "\(name) \(source) \(description)".lowercased()
+        let nsfwTokens = [
+            "hentai", "18+", "91porna", "vlxx", "jav", "viet69", "sextoico",
+            "stripchat", "xpink", "asmr18", "asmr+18", "asmrgay", "2048ai",
+            "truyện sex", "truyen sex", "phim sex"
+        ]
+        return nsfwTokens.contains(where: { hay.contains($0) })
     }
 }
 
@@ -54,6 +65,7 @@ struct VBookRepoIndex: Sendable {
     var repoURL: String
     var author: String
     var description: String
+    var defaultAudioMode: String? = nil
     var entries: [VBookRepoEntry]
 }
 
@@ -104,8 +116,12 @@ enum VBookRepoParser {
         if lower.contains("vbook") && lower.hasSuffix(".json") { return true }
         if lower.contains("/vbook.json")
             || lower.contains("/vbook_movie.json")
+            || lower.contains("/vbook_short.json")
+            || lower.contains("/vbook_clips.json")
+            || lower.contains("/vbook_audio.json")
             || lower.contains("/vbook_comic.json")
             || lower.contains("/vbook_novel.json")
+            || lower.contains("/sources/meine/audio.json")
             || lower.contains("/tyt.json")
             || (lower.contains("tyt") && lower.hasSuffix(".json")) {
             return true
@@ -200,10 +216,14 @@ enum VBookRepoParser {
 
         guard !entries.isEmpty else { return nil }
         let meta = root["metadata"]
+        let lowerRepo = repoURL.lowercased()
+        let inferredAudioMode = meta?["defaultAudioMode"]?.string
+            ?? ((lowerRepo.contains("vbook_audio") || lowerRepo.hasSuffix("/audio.json")) ? "spokenWord" : nil)
         return VBookRepoIndex(
             repoURL: repoURL,
             author: meta?["author"]?.string ?? "vBook Repository",
             description: meta?["description"]?.string ?? "",
+            defaultAudioMode: inferredAudioMode,
             entries: entries
         )
     }
@@ -231,14 +251,24 @@ enum VBookRepoParser {
         throw lastError
     }
 
-    static func makeManifest(from entry: VBookRepoEntry, repoURL: String? = nil) -> SourceManifest {
+    static func makeManifest(from entry: VBookRepoEntry, repoURL: String? = nil, repoDefaultAudioMode: String? = nil) -> SourceManifest {
         let slug = String(StableHash.sha256Hex(of: "\(entry.path)|\(entry.source)|\(entry.name)").prefix(10))
         let kind = entry.mediaKind
+        let lowerType = entry.type.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAudioMode: String? = {
+            guard kind == .music else { return nil }
+            if let explicit = repoDefaultAudioMode, !explicit.isEmpty { return explicit }
+            if ["audio", "podcast", "radio", "audiobook", "asmr"].contains(lowerType) {
+                return "spokenWord"
+            }
+            return nil
+        }()
         let accent: String = {
             switch kind {
             case .manga: return "#E11D48"
+            case .shorts: return "#F43F5E"
             case .cinema: return "#2563EB"
-            case .music: return "#7C3AED"
+            case .music: return effectiveAudioMode == "spokenWord" ? "#0D9488" : "#7C3AED"
             default: return "#D97706"
             }
         }()
@@ -250,6 +280,9 @@ enum VBookRepoParser {
             "locale": .string(entry.locale),
             "defaultKind": .string(kind.rawValue)
         ]
+        if let effectiveAudioMode {
+            cfg["defaultAudioMode"] = .string(effectiveAudioMode)
+        }
         if let repoURL, !repoURL.isEmpty {
             cfg["repoURL"] = .string(repoURL)
         }
@@ -259,10 +292,11 @@ enum VBookRepoParser {
             version: "\(entry.version)",
             updateURL: nil,
             passwordProtected: false,
+            defaultAudioMode: effectiveAudioMode,
             design: SourceDesignTheme(
-                eyebrow: "VBOOK · \(entry.type.uppercased())",
+                eyebrow: effectiveAudioMode == "spokenWord" ? "MEINE · TRUYỆN AUDIO" : "VBOOK · \(entry.type.uppercased())",
                 tagline: entry.description.isEmpty ? (URL(string: entry.source)?.host ?? "vBook Extension") : entry.description,
-                iconSymbol: kind.symbol,
+                iconSymbol: effectiveAudioMode == "spokenWord" ? "headphones" : kind.symbol,
                 accentHex: accent,
                 fontStyle: kind == .novel ? "editorialSerif" : "cleanSans",
                 cardStyle: "glass",
@@ -272,7 +306,10 @@ enum VBookRepoParser {
                 UpstreamDescriptor(
                     id: "vbook-\(slug)",
                     kind: .vbookJS,
-                    config: .object(cfg)
+                    config: .object(cfg),
+                    name: entry.name,
+                    isNSFW: entry.isNSFW,
+                    enabled: true
                 )
             ],
             mirrors: [],
@@ -286,6 +323,15 @@ enum VBookRepoParser {
         let title = (customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? customName!.trimmingCharacters(in: .whitespacesAndNewlines)
             : (fallbackName.isEmpty || fallbackName == "/" ? "vBook Plugin" : fallbackName.capitalized)
+        let typeStr: String = {
+            switch defaultKind {
+            case .manga: return "comic"
+            case .shorts: return "short"
+            case .cinema: return "video"
+            case .music: return "audio"
+            default: return "novel"
+            }
+        }()
         let entry = VBookRepoEntry(
             name: title,
             author: "vBook",
@@ -294,7 +340,7 @@ enum VBookRepoParser {
             source: "",
             icon: nil,
             description: "Tiện ích mở rộng vBook (.zip)",
-            type: defaultKind == .manga ? "comic" : (defaultKind == .cinema ? "video" : (defaultKind == .music ? "audio" : "novel")),
+            type: typeStr,
             locale: "vi_VN",
             tag: nil
         )
@@ -346,15 +392,21 @@ struct LoadedVBookPackage: Sendable {
     }
 
     var mediaKind: MediaKind {
-        let lower = (manifest.metadata.type ?? "novel").lowercased()
+        let lower = (manifest.metadata.type ?? "novel").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         switch lower {
-        case "comic", "manga", "manhua", "manhwa", "webtoon": return .manga
-        case "video", "movie", "anime", "film", "cinema", "short", "drama", "tv": return .cinema
-        case "audio", "music", "podcast", "radio": return .music
+        case "comic", "manga", "manhua", "manhwa", "webtoon":
+            return .manga
+        case "short", "shorts", "short_drama", "shortdrama", "short_video", "reel":
+            return .shorts
+        case "video", "movie", "anime", "film", "cinema", "drama", "tv", "video_clip", "clip", "livestream":
+            return .cinema
+        case "audio", "music", "podcast", "radio", "audiobook", "asmr":
+            return .music
         default:
             if lower.contains("comic") || lower.contains("manga") { return .manga }
+            if lower == "short" || lower.hasPrefix("short_") || lower.hasSuffix("_short") { return .shorts }
             if lower.contains("video") || lower.contains("movie") || lower.contains("anime") { return .cinema }
-            if lower.contains("audio") || lower.contains("music") { return .music }
+            if lower.contains("audio") || lower.contains("music") || lower.contains("podcast") || lower.contains("asmr") { return .music }
             return .novel
         }
     }
@@ -2501,23 +2553,11 @@ enum VBookUpstreamEngine {
     }
 
     private static func registerImageHostHeaders(_ urls: [String], refererBase: String) {
-        guard !refererBase.isEmpty else { return }
-        let cleanRef = refererBase.hasSuffix("/") ? refererBase : (refererBase + "/")
-        let hdrs: [String: String] = [
-            "Referer": cleanRef,
-            "User-Agent": LiveMangaSourceEngine.browserUA
-        ]
-        var seenHosts = Set<String>()
-        for raw in urls {
-            guard let u = URL(string: raw),
-                  let host = u.host?.lowercased(),
-                  seenHosts.insert(host).inserted else { continue }
-            CloudHTTPAuthRegistry.shared.register(
-                host: host,
-                headers: hdrs,
-                allowHTTP: u.scheme?.lowercased() == "http"
-            )
-        }
+        CloudHTTPAuthRegistry.shared.registerSafeImageReferer(
+            imageURLs: urls,
+            refererBase: refererBase,
+            userAgent: LiveMangaSourceEngine.browserUA
+        )
     }
 
     private static func cacheKey(for pkg: LoadedVBookPackage, effectiveHost: String) -> String {
@@ -2574,7 +2614,7 @@ enum VBookUpstreamEngine {
         )
         let cKey = cacheKey(for: pkg, effectiveHost: effectiveHost)
         let origin = URL(string: effectiveHost)
-        let kind = pkg.mediaKind
+        let kind = MediaKind.parseFlexible(config["defaultKind"]?.string ?? "") ?? pkg.mediaKind
 
         // 1) Strict per-plugin Genre script if genre selected (NEVER cross-contaminate hosts or silently dump home page!)
         if let genre, !genre.name.isEmpty {
@@ -2734,7 +2774,8 @@ enum VBookUpstreamEngine {
             pkg: pkg
         )
         let res = await VBookJSRuntime.executeScript(named: searchFile, in: pkg, arguments: [query, "\(page)"], overrideBaseHost: effectiveHost)
-        let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: "\(upstreamID)-s", pkg: pkg, origin: URL(string: effectiveHost), effectiveHost: effectiveHost, defaultKind: pkg.mediaKind), zipURL: zipURL)
+        let searchKind = MediaKind.parseFlexible(config["defaultKind"]?.string ?? "") ?? pkg.mediaKind
+        let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: "\(upstreamID)-s", pkg: pkg, origin: URL(string: effectiveHost), effectiveHost: effectiveHost, defaultKind: searchKind), zipURL: zipURL)
         if !items.isEmpty {
             registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
         }
@@ -3010,7 +3051,8 @@ enum VBookUpstreamEngine {
                         ?? entry["data"]?.string
                         ?? entry["image"]?.string
                     guard let rawLink,
-                          let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: origin) else { continue }
+                          let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: origin),
+                          !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) else { continue }
                     out.append(resolved)
                     if let hdrs = entry["headers"]?.object, !hdrs.isEmpty, let host = URL(string: resolved)?.host {
                         var hDict: [String: String] = [:]
@@ -3024,24 +3066,71 @@ enum VBookUpstreamEngine {
                 }
             } else if let htmlOrText = res.dataJSON.string, !htmlOrText.isEmpty, let pageOrigin = origin {
                 let doc = HTMLParser.parse(htmlOrText, baseURL: pageOrigin)
-                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "")
+                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "", rawHTML: htmlOrText)
             }
         }
 
-        // Fallback: if chap.js failed or returned 0 pages, scrape chapter HTML directly
-        if out.isEmpty, let pageURL = URL(string: chapURL), let pageOrigin = origin {
+        let isDuaLeo = lowerChap.contains("dualeotruyen")
+        let refererHeader: String? = effectiveHost.isEmpty ? nil : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
+
+        // Fallback & DuaLeo V12 upgrade: if chap.js returned <= 2 pages (e.g. site banners only) or failed, inspect chapter HTML directly
+        var fetchedHTML: String? = nil
+        if (isDuaLeo && out.count < 3) || out.count <= 2, let pageURL = URL(string: chapURL), let pageOrigin = origin {
             var req = URLRequest(url: pageURL)
-            req.timeoutInterval = 8
+            req.timeoutInterval = 10
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            if !effectiveHost.isEmpty {
-                req.setValue(effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"), forHTTPHeaderField: "Referer")
+            if let refererHeader {
+                req.setValue(refererHeader, forHTTPHeaderField: "Referer")
             }
             MeineFastCDN.applyFastTransport(to: &req)
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let html = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) {
-                let doc = HTMLParser.parse(html, baseURL: pageOrigin)
-                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "")
+               let http = resp as? HTTPURLResponse {
+                let html = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) ?? ""
+                fetchedHTML = html
+                if (200..<300).contains(http.statusCode), !html.isEmpty {
+                    if isDuaLeo {
+                        let v12Pages = DuaLeoV10Decoder.extractPages(fromHTML: html, pageURL: pageURL)
+                        if v12Pages.count > out.count {
+                            out = v12Pages
+                        }
+                    }
+                    if out.count < 3 {
+                        let detailed = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: html, pageURL: pageOrigin)
+                        if detailed.pages.count > out.count {
+                            out = detailed.pages
+                        }
+                    }
+                    if out.isEmpty {
+                        let doc = HTMLParser.parse(html, baseURL: pageOrigin)
+                        let scraped = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "", rawHTML: html)
+                        if scraped.count > out.count {
+                            out = scraped
+                        }
+                    }
+                }
+            }
+        }
+
+        // Escalate to offscreen WKWebView when chapter relies on <canvas>, JS image injection, or WebKit cookie challenge
+        if out.count < 3, let pageURL = URL(string: chapURL) {
+            let lowerHTML = (fetchedHTML ?? "").lowercased()
+            let needsWebView = fetchedHTML == nil
+                || isDuaLeo
+                || lowerHTML.contains("<canvas")
+                || lowerHTML.contains("__v7")
+                || lowerHTML.contains("data-sv1")
+                || lowerHTML.contains("cf-browser-verification")
+                || lowerHTML.contains("just a moment")
+            if needsWebView {
+                let wvPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
+                    url: pageURL,
+                    referer: refererHeader,
+                    timeout: 14.0
+                ).filter { !MangaChapterPageResolver.isBannerOrPlaceholderImageURL($0) }
+                if wvPages.count > out.count {
+                    out = wvPages
+                }
             }
         }
 

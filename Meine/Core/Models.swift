@@ -882,9 +882,41 @@ enum RepeatMode: String, Codable, Sendable, Hashable, CaseIterable {
     case off, one, all
 }
 
+enum AudioExperienceKind: String, Codable, Sendable, Hashable, CaseIterable {
+    case music
+    case audiobook
+    case podcast
+    case liveRadio
+
+    var isSpokenWordExperience: Bool { self != .music }
+
+    var categoryPillTitle: String {
+        switch self {
+        case .music: return "ÂM NHẠC"
+        case .audiobook: return "TRUYỆN AUDIO · SÁCH NÓI"
+        case .podcast: return "PODCAST"
+        case .liveRadio: return "RADIO TRỰC TIẾP"
+        }
+    }
+}
+
+enum AudioExperienceOverride: String, Codable, Sendable, Hashable, CaseIterable {
+    case auto
+    case spokenWord
+    case music
+
+    var displayTitle: String {
+        switch self {
+        case .auto: return "Tự động nhận diện"
+        case .spokenWord: return "Giao diện Audio / Sách nói"
+        case .music: return "Giao diện Nhạc & Lyrics"
+        }
+    }
+}
+
 enum ProgressPayload: Equatable, Codable, Sendable {
     case cinema(current: Duration, duration: Duration, completed: Bool)
-    case music(seconds: Double, trackID: String, repeatMode: RepeatMode, shuffle: Bool)
+    case music(seconds: Double, trackID: String, repeatMode: RepeatMode, shuffle: Bool, duration: Double? = nil)
     case mangaPaged(page: Int, total: Int)
     case mangaWebtoon(yOffset: Double)
     case novel(chapterID: String, paragraphIndex: Int, workPercent: Double)
@@ -908,7 +940,10 @@ struct ProgressSnapshot: Equatable, Codable, Sendable {
             return min(1, max(0, Double(page + 1) / Double(total)))
         case .novel(_, _, let workPercent):
             return min(1, max(0, workPercent))
-        case .music, .mangaWebtoon:
+        case .music(let seconds, _, _, _, let dur):
+            guard let d = dur, d > 0 else { return nil }
+            return min(1, max(0, seconds / d))
+        case .mangaWebtoon:
             return nil
         }
     }

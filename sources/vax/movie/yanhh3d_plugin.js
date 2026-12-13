@@ -428,9 +428,19 @@ function parseListResponse(html, $url) {
             var href = this.find("a").attr("href");
             var quality = this.find(".tick-dub").text();
             var title = this.find("a").attr("title");
-            var src = this.find("img").attr("src");
-            if (src.indexOf("http") == -1) {
-                src = BASEURL + src;
+            var $im = this.find("img");
+            var candidates = [$im.attr("data-src"), $im.attr("data-original"), $im.attr("data-lazy-src"), $im.attr("src")];
+            var src = "";
+            for (var ci = 0; ci < candidates.length; ci++) {
+                var c = String(candidates[ci] || "").trim();
+                if (c && c.indexOf("data:") !== 0) { src = c; break; }
+            }
+            if (src) {
+                if (src.indexOf("//") === 0) {
+                    src = "https:" + src;
+                } else if (src.indexOf("http") !== 0) {
+                    src = BASEURL.replace(/\/+$/, "") + (src.charAt(0) === "/" ? "" : "/") + src;
+                }
             }
 
             if (href && href.indexOf("http") > -1) {
@@ -513,13 +523,13 @@ function parseMovieDetail(htmlContent, url) {
         var rmatch = htmlContent.match(/meta\s+property="og:url"\s+content="([^"]+)"/i);
         if (rmatch && rmatch[1]) lurl = rmatch[1];
 
-        rmatch = htmlContent.match(/meta\s+property="og:image"\s+content="([^"]+)"/i);
+        rmatch = htmlContent.match(/meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i);
         if (rmatch && rmatch[1]) limg = rmatch[1];
 
-        rmatch = htmlContent.match(/meta\s+property="og:title"\s+content="([^"]+)"/i);
+        rmatch = htmlContent.match(/meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i);
         if (rmatch && rmatch[1]) lname = rmatch[1];
 
-        rmatch = htmlContent.match(/meta\s+property="og:description"\s+content="([^"]+)"/i);
+        rmatch = htmlContent.match(/meta\s+property=["']og:description["']\s+content=["']([^"']+)["']/i);
         if (rmatch && rmatch[1]) ldes = rmatch[1];
 
         rmatch = htmlContent.match(/meta\s+property="video:duration"\s+content="([^"]+)"/i);

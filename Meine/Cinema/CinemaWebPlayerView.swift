@@ -27,8 +27,32 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         return path.contains("/embed") || path.contains("/player") || path.contains("iframe")
     }
 
-    static func buildWrapperHTML(innerHTML: String) -> String {
-        """
+    static func isVerticalShortEmbed(_ raw: String) -> Bool {
+        let low = raw.lowercased()
+        return low.contains("/shorts/") || low.contains("tiktok.com") || low.contains("91porna")
+    }
+
+    static func buildWrapperHTML(innerHTML: String, isVerticalShort: Bool = false) -> String {
+        let portraitRule: String = isVerticalShort
+            ? """
+            @media (orientation: portrait) {
+                iframe, video {
+                    width: 100% !important; height: 100% !important;
+                }
+            }
+            """
+            : """
+            @media (orientation: portrait) {
+                iframe, video {
+                    width: 100% !important;
+                    height: auto !important;
+                    aspect-ratio: 16 / 9;
+                    max-height: 100% !important;
+                    flex: 0 0 auto;
+                }
+            }
+            """
+        return """
         <!DOCTYPE html>
         <html>
         <head>
@@ -38,12 +62,13 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         <style>
         html, body {
             margin: 0; padding: 0; width: 100%; height: 100%;
-            background: #000; overflow: hidden;
+            background: #000 !important; overflow: hidden;
             display: flex; align-items: center; justify-content: center;
         }
         iframe, video {
-            width: 100vw; height: 100vh; border: 0; background: #000;
+            width: 100%; height: 100%; border: 0; background: #000;
         }
+        \(portraitRule)
         </style>
         </head>
         <body>\(innerHTML)</body>
@@ -85,6 +110,25 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         config.allowsAirPlayForMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
+        // Scope pure-black backdrop strictly to top frame or dedicated video player frames (never Turnstile/auth/modal child iframes).
+        let backdropJS = """
+        (function(){
+          try {
+            var host = (location.hostname || '').toLowerCase();
+            if (host.indexOf('challenges.cloudflare') !== -1 || host.indexOf('accounts.google') !== -1 || host.indexOf('recaptcha') !== -1 || host.indexOf('hcaptcha') !== -1) return;
+            var isTop = (window === window.top);
+            var hasVideo = !!document.querySelector('video, .jwplayer, .plyr, .artplayer-app, .video-js, #player');
+            if (!isTop && !hasVideo) return;
+            var st = document.createElement('style');
+            st.textContent = 'html, body { background-color: #000 !important; }';
+            (document.head || document.documentElement).appendChild(st);
+          } catch(e) {}
+        })();
+        """
+        config.userContentController.addUserScript(
+            WKUserScript(source: backdropJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        )
+
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
         webView.backgroundColor = .black
@@ -121,7 +165,11 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         // 1) Explicit inline HTML (e.g. Phim AI Hot YouTube iframe)
         if let rawHTML = candidate.html, !rawHTML.isEmpty {
-            let fullHTML = rawHTML.lowercased().contains("<html") ? rawHTML : Self.buildWrapperHTML(innerHTML: rawHTML)
+            webView.scrollView.contentInset = .zero
+            let isVert = Self.isVerticalShortEmbed(rawHTML)
+            let fullHTML = rawHTML.lowercased().contains("<html")
+                ? rawHTML
+                : Self.buildWrapperHTML(innerHTML: rawHTML, isVerticalShort: isVert)
             webView.loadHTMLString(fullHTML, baseURL: baseURL)
             return
         }
@@ -133,12 +181,15 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         // 2) Cross-origin iframe embed (e.g. HHPanda streamfree.vip needing Referer: https://hhpanda.st/)
         if let baseURL, Self.shouldWrapInIframe(embedURL: targetURL, baseURL: baseURL) {
-            let iframeHTML = Self.buildWrapperHTML(innerHTML: Self.buildIframeTag(for: urlStr))
+            webView.scrollView.contentInset = .zero
+            let isVert = Self.isVerticalShortEmbed(urlStr)
+            let iframeHTML = Self.buildWrapperHTML(innerHTML: Self.buildIframeTag(for: urlStr), isVerticalShort: isVert)
             webView.loadHTMLString(iframeHTML, baseURL: baseURL)
             return
         }
 
-        // 3) Same-origin full watch page (e.g. RoPhim /xem-phim/...)
+        // 3) Same-origin full watch page (e.g. RoPhim /xem-phim/...) — add top safe-area inset so CinemaPlayerView's top bar doesn't occlude page player controls
+        webView.scrollView.contentInset = UIEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
         var req = URLRequest(url: targetURL)
         req.timeoutInterval = 25
         for (k, v) in candidate.headers {

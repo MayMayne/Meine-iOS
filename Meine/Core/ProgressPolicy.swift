@@ -33,7 +33,7 @@ enum ResumePolicy {
                 return ResumeDecision(action: .resume(from: current, toast: toast))
             }
             return ResumeDecision(action: .restart)
-        case .music(let seconds, let trackID, let repeatMode, let shuffle):
+        case .music(let seconds, let trackID, let repeatMode, let shuffle, _):
             return ResumeDecision(action: .restoreMusic(seconds: seconds, trackID: trackID, repeatMode: repeatMode, shuffle: shuffle))
         case .mangaPaged(let page, _):
             return ResumeDecision(action: .restoreMangaPaged(page))
@@ -44,15 +44,20 @@ enum ResumePolicy {
         }
     }
 
+    static func effectiveAudioCompletionRatio(forDuration duration: Double) -> Double {
+        guard duration >= 600 else { return completionRatio }
+        return max(completionRatio, min(0.985, (duration - 30.0) / duration))
+    }
+
     static func musicResumeToast(seconds: Double, duration: Double) -> String? {
         guard seconds > minResumeSeconds else { return nil }
-        if duration > 0 && seconds / duration >= completionRatio { return nil }
+        if duration > 0 && seconds / duration >= effectiveAudioCompletionRatio(forDuration: duration) { return nil }
         return "Đã tiếp tục phát từ \(TimeCodes.format(seconds))"
     }
 
     static func markCompleted(current: Double, duration: Double) -> Bool {
         guard duration > 0 else { return false }
-        return current / duration >= completionRatio
+        return current / duration >= effectiveAudioCompletionRatio(forDuration: duration)
     }
 
     private static func seconds(_ duration: Duration) -> Double {

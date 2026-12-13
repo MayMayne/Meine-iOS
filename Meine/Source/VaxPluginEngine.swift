@@ -15,6 +15,7 @@ enum VaxRepoCategory: String, Codable, Sendable, CaseIterable {
     case anime
     case short
     case tv
+    case videoClips = "video_clips"
 
     var displayTitle: String {
         switch self {
@@ -23,6 +24,7 @@ enum VaxRepoCategory: String, Codable, Sendable, CaseIterable {
         case .anime: return "Meine Anime"
         case .short: return "Meine Short"
         case .tv: return "Meine Truyền Hình & IPTV"
+        case .videoClips: return "Meine Video Clip & Livestream"
         }
     }
 
@@ -33,6 +35,7 @@ enum VaxRepoCategory: String, Codable, Sendable, CaseIterable {
         case .anime: return "MEINE · ANIME & DONGHUA"
         case .short: return "MEINE · PHIM NGẮN LƯỚT DỌC"
         case .tv: return "MEINE · TRUYỀN HÌNH & IPTV"
+        case .videoClips: return "MEINE · VIDEO CLIP & LIVESTREAM"
         }
     }
 
@@ -43,6 +46,7 @@ enum VaxRepoCategory: String, Codable, Sendable, CaseIterable {
         case .anime: return "#7C3AED"
         case .short: return "#E11D48"
         case .tv: return "#10B981"
+        case .videoClips: return "#0EA5E9"
         }
     }
 
@@ -53,15 +57,16 @@ enum VaxRepoCategory: String, Codable, Sendable, CaseIterable {
         case .anime: return "sparkles.tv.fill"
         case .short: return "play.rectangle.on.rectangle.fill"
         case .tv: return "tv.fill"
+        case .videoClips: return "play.tv.fill"
         }
     }
 
-    /// All video/anime/short/tv JS plugins live in `sources/meine/movie/` so zero JS duplication is needed.
+    /// All video/anime/short/tv/videoClips JS plugins live in `sources/meine/movie/` so zero JS duplication is needed.
     var defaultRawBaseURL: String {
         switch self {
         case .novel:
             return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/novel"
-        case .movie, .anime, .short, .tv:
+        case .movie, .anime, .short, .tv, .videoClips:
             return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie"
         }
     }
@@ -77,31 +82,38 @@ struct VaxPluginEntry: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var version: String
     var type: String        // NOVEL | MOVIE | ANIME | SHORTFILM | VIDEO | IPTV
-    var file: String        // e.g. "truyenfull_plugin.js" or "bluphim_plugin.js"
+    var file: String        // e.g. "truyenfull_plugin.js" or "bluphim_plugin.js" or plugin.zip URL
     var baseUrl: String?
     var iconUrl: String?
     var author: String?
     var description: String?
     var isNSFW: Bool?
     var kind: String? = nil
+    var pluginZipURL: String? = nil
     var m3uUrl: String? = nil
     var epgUrl: String? = nil
 
     var effectiveNSFW: Bool {
         if let explicit = isNSFW, explicit { return true }
-        let hay = "\(key) \(name) \(description ?? "")".lowercased()
-        return hay.contains("4kav")
-            || hay.contains("18+")
-            || hay.contains("hentai")
-            || hay.contains("truyện sex")
-            || hay.contains("truyen sex")
-            || hay.contains("người lớn")
+        let hay = "\(key) \(name) \(baseUrl ?? "") \(description ?? "")".lowercased()
+        let tokens = [
+            "4kav", "18+", "hentai", "truyện sex", "truyen sex", "người lớn",
+            "91porna", "vlxx", "jav", "viet69", "sextoico", "stripchat",
+            "xpink", "2048ai", "asmr18", "asmrgay", "phim sex"
+        ]
+        return tokens.contains(where: { hay.contains($0) })
     }
 
     var isIPTVM3UEntry: Bool {
         kind?.lowercased() == "iptvm3u"
             || type.uppercased() == "IPTV_M3U"
             || m3uUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    var isVBookJSEntry: Bool {
+        if kind?.lowercased() == "vbookjs" { return true }
+        if let z = pluginZipURL?.trimmingCharacters(in: .whitespacesAndNewlines), !z.isEmpty { return true }
+        return file.lowercased().hasSuffix(".zip")
     }
 
     func resolvedMediaKind(category: VaxRepoCategory) -> MediaKind {
@@ -122,9 +134,14 @@ struct VaxPluginEntry: Codable, Identifiable, Hashable, Sendable {
         case "NOVEL": return "Tiểu thuyết"
         case "ANIME": return "Anime"
         case "SHORTFILM", "SHORT": return "Phim ngắn"
-        case "IPTV", "IPTV_M3U", "IPTVM3U", "VIDEO": return "Video / TV"
-        default: return "Phim"
+        case "VIDEO", "CLIP", "VIDEO_CLIP", "LIVESTREAM": return "Video / Clip"
+        case "IPTV", "IPTV_M3U", "IPTVM3U": return "Truyền hình / IPTV"
+        default: return categoryLabelFallback
         }
+    }
+
+    private var categoryLabelFallback: String {
+        isVBookJSEntry ? "Video / Clip" : "Phim"
     }
 
     var badgeText: String {
@@ -132,6 +149,7 @@ struct VaxPluginEntry: Codable, Identifiable, Hashable, Sendable {
         case "NOVEL": return "NOVEL"
         case "ANIME": return "ANIME"
         case "SHORTFILM", "SHORT": return "SHORT"
+        case "VIDEO", "CLIP", "VIDEO_CLIP", "LIVESTREAM": return "CLIP"
         case "IPTV", "IPTV_M3U", "IPTVM3U": return "LIVE"
         default: return "MOVIE"
         }
@@ -170,6 +188,42 @@ struct VaxPluginEntry: Codable, Identifiable, Hashable, Sendable {
                 config: .object(cfg),
                 name: name,
                 category: "IPTV M3U",
+                isNSFW: effectiveNSFW,
+                enabled: true
+            )
+        }
+        if isVBookJSEntry {
+            let rawZip = (pluginZipURL?.isEmpty == false ? pluginZipURL! : file).trimmingCharacters(in: .whitespacesAndNewlines)
+            let zipURL = VBookRepoParser.normalizeGitHubZipURL(rawZip)
+            let resolvedKind = resolvedMediaKind(category: category)
+            let pluginType = resolvedKind == .shorts ? "short" : "video"
+            var cfg: [String: JSONValue] = [
+                "key": .string(key),
+                "pluginZipURL": .string(zipURL),
+                "pluginName": .string(name),
+                "pluginType": .string(pluginType),
+                "category": .string(category.rawValue),
+                "version": .string(version),
+                "nsfw": .bool(effectiveNSFW),
+                "defaultKind": .string(resolvedKind.rawValue)
+            ]
+            if let baseUrl, !baseUrl.isEmpty {
+                cfg["sourceURL"] = .string(baseUrl)
+                cfg["baseURL"] = .string(baseUrl)
+            }
+            if let description, !description.isEmpty {
+                cfg["description"] = .string(description)
+            }
+            if let iconUrl, !iconUrl.isEmpty {
+                cfg["iconURL"] = .string(iconUrl)
+            }
+            let slug = String(StableHash.sha256Hex(of: "\(zipURL)|\(baseUrl ?? "")|\(name)").prefix(10))
+            return UpstreamDescriptor(
+                id: "vbook-\(slug)",
+                kind: .vbookJS,
+                config: .object(cfg),
+                name: name,
+                category: categoryLabel,
                 isNSFW: effectiveNSFW,
                 enabled: true
             )
@@ -222,7 +276,7 @@ struct VaxRepoIndex: Identifiable, Hashable, Sendable {
     var plugins: [VaxPluginEntry]
 }
 
-// MARK: - Meine Repository Parser (Supports 4 Split Repos: Novel, Movie, Anime, Short + Legacy Vax Compat)
+// MARK: - Meine Repository Parser (Supports Split Repos: Novel, Movie, Anime, Short, TV, VideoClips + Legacy Vax Compat)
 
 enum VaxRepoParser {
     static let defaultNovelRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/novel.json"
@@ -230,14 +284,16 @@ enum VaxRepoParser {
     static let defaultAnimeRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/anime.json"
     static let defaultShortRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/short.json"
     static let defaultTVRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/tv.json"
+    static let defaultVideoClipsRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/video_clips.json"
 
     static func isVaxRepoURL(_ raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
         if lower.hasPrefix("meine-vax://") { return true }
-        if lower == "meine://novel" || lower == "meine://movie" || lower == "meine://anime" || lower == "meine://short" || lower == "meine://tv"
+        if lower == "meine://novel" || lower == "meine://movie" || lower == "meine://anime" || lower == "meine://short" || lower == "meine://tv" || lower == "meine://clips" || lower == "meine://video_clips"
             || lower.hasPrefix("meine://novel/") || lower.hasPrefix("meine://movie/")
-            || lower.hasPrefix("meine://anime/") || lower.hasPrefix("meine://short/") || lower.hasPrefix("meine://tv/") {
+            || lower.hasPrefix("meine://anime/") || lower.hasPrefix("meine://short/")
+            || lower.hasPrefix("meine://tv/") || lower.hasPrefix("meine://clips/") || lower.hasPrefix("meine://video_clips/") {
             return true
         }
         if lower.contains("/sources/meine/novel.json")
@@ -245,11 +301,13 @@ enum VaxRepoParser {
             || lower.contains("/sources/meine/anime.json")
             || lower.contains("/sources/meine/short.json")
             || lower.contains("/sources/meine/tv.json")
+            || lower.contains("/sources/meine/video_clips.json")
             || lower.contains("/sources/vax/novel.json")
             || lower.contains("/sources/vax/movie.json")
             || lower.contains("/sources/vax/anime.json")
             || lower.contains("/sources/vax/short.json")
-            || lower.contains("/sources/vax/tv.json") {
+            || lower.contains("/sources/vax/tv.json")
+            || lower.contains("/sources/vax/video_clips.json") {
             return true
         }
         if lower.contains("vaxplugin.alokillgtv.workers.dev") || lower.contains("vaxplugins.alokillgtv.workers.dev") {
@@ -276,6 +334,9 @@ enum VaxRepoParser {
         if lower == "meine-vax://tv" || lower.hasPrefix("meine-vax://tv/") || lower == "meine://tv" || lower.hasPrefix("meine://tv/") {
             return defaultTVRepoURL
         }
+        if lower == "meine-vax://video_clips" || lower.hasPrefix("meine-vax://video_clips/") || lower == "meine://clips" || lower.hasPrefix("meine://clips/") || lower == "meine://video_clips" || lower.hasPrefix("meine://video_clips/") {
+            return defaultVideoClipsRepoURL
+        }
         if lower.contains("github.com/") && lower.contains("/blob/") {
             return trimmed
                 .replacingOccurrences(of: "github.com/", with: "raw.githubusercontent.com/")
@@ -287,7 +348,7 @@ enum VaxRepoParser {
     static func parseRepoIndex(data: Data, repoURL: String) -> VaxRepoIndex? {
         guard let root = JSONValue.decodeFast(from: data) else { return nil }
 
-        // Format A: `meine.repo.v1` or legacy `meine.vax.repo.v1` manifest JSON (Novel / Movie / Anime / Short / TV)
+        // Format A: `meine.repo.v1` or legacy `meine.vax.repo.v1` manifest JSON (Novel / Movie / Anime / Short / TV / VideoClips)
         if let obj = root.object,
            let pluginsArr = obj["plugins"]?.array,
            !pluginsArr.isEmpty {
@@ -301,6 +362,7 @@ enum VaxRepoParser {
             let lowerURL = repoURL.lowercased()
             let inferredCat: VaxRepoCategory = {
                 if let exact = VaxRepoCategory(rawValue: catRaw) { return exact }
+                if lowerURL.contains("video_clips") || catRaw == "clips" || catRaw == "videoclips" { return .videoClips }
                 if lowerURL.contains("novel") { return .novel }
                 if lowerURL.contains("anime") { return .anime }
                 if lowerURL.contains("short") { return .short }
@@ -309,7 +371,12 @@ enum VaxRepoParser {
             }()
             let looksLikeRepo = lowerSchema.hasPrefix("meine.repo")
                 || lowerSchema.hasPrefix("meine.vax")
-                || pluginsArr.contains(where: { ($0["file"]?.string?.hasSuffix(".js") == true || $0["kind"]?.string?.lowercased() == "iptvm3u") && $0["key"]?.string != nil && $0["engine"]?.string == nil })
+                || pluginsArr.contains(where: {
+                    let k = ($0["kind"]?.string ?? "").lowercased()
+                    let f = ($0["file"]?.string ?? "").lowercased()
+                    return (f.hasSuffix(".js") || f.hasSuffix(".zip") || k == "iptvm3u" || k == "vbookjs")
+                        && $0["key"]?.string != nil && $0["engine"]?.string == nil
+                })
             guard looksLikeRepo else { return nil }
 
             let rawBase = (obj["rawBaseURL"]?.string ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -328,6 +395,7 @@ enum VaxRepoParser {
                 case .anime: return "ANIME"
                 case .short: return "SHORTFILM"
                 case .tv: return "IPTV"
+                case .videoClips: return "VIDEO"
                 case .movie: return "MOVIE"
                 }
             }()
@@ -337,15 +405,16 @@ enum VaxRepoParser {
             for row in pluginsArr {
                 guard let key = row["key"]?.string, !key.isEmpty else { continue }
                 let m3u = row["m3uUrl"]?.string ?? row["m3uURL"]?.string
+                let zip = row["pluginZipURL"]?.string ?? row["pluginZipUrl"]?.string ?? row["zip"]?.string
                 let urlFallback = row["url"]?.string
-                let file = row["file"]?.string ?? m3u ?? urlFallback ?? ""
+                let file = row["file"]?.string ?? zip ?? m3u ?? urlFallback ?? ""
                 guard !file.isEmpty else { continue }
                 let id = row["id"]?.string ?? key
                 let rawName = row["name"]?.string ?? key
                 let cleanName = rawName
                     .replacingOccurrences(of: "VAX ", with: "Meine ")
                     .replacingOccurrences(of: "Vax ", with: "Meine ")
-                let version = row["version"]?.string ?? "1.0"
+                let version = row["version"]?.string ?? row["version"]?.int.map(String.init) ?? "1.0"
                 let type = row["type"]?.string ?? defaultPluginType
                 entries.append(VaxPluginEntry(
                     key: key,
@@ -360,6 +429,7 @@ enum VaxRepoParser {
                     description: row["description"]?.string,
                     isNSFW: row["isNSFW"]?.bool,
                     kind: row["kind"]?.string,
+                    pluginZipURL: zip,
                     m3uUrl: m3u,
                     epgUrl: row["epgUrl"]?.string ?? row["epgURL"]?.string
                 ))
@@ -5690,6 +5760,7 @@ enum VaxUpstreamEngine {
             case .anime: return "ANIME"
             case .short: return "SHORT"
             case .tv: return "LIVE"
+            case .videoClips: return "CLIP"
             case .movie: return defaultKind == .shorts ? "SHORT" : "HD"
             }
         }()
@@ -5758,6 +5829,17 @@ enum VaxUpstreamEngine {
                 seriesTitle: title,
                 detailURL: detailURL
             ))
+        }
+        if let pluginOrigin, !pluginOrigin.isEmpty {
+            let coverURLs = items.compactMap(\.coverURL)
+            if !coverURLs.isEmpty {
+                CloudHTTPAuthRegistry.shared.registerSafeImageReferer(
+                    imageURLs: coverURLs,
+                    refererBase: pluginOrigin,
+                    userAgent: browserUA,
+                    sourceID: key
+                )
+            }
         }
         return items
     }

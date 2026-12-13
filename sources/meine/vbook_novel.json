@@ -1,7 +1,7 @@
 {
   "metadata": {
-    "author": "Meine · vBook Truyện Chữ",
-    "description": "Kho vBook Truyện Chữ đã lọc sạch trùng lặp & kiểm thử chạy thật (171 nguồn · 171 tải tức thì)"
+    "author": "Meine · vBook Tiểu Thuyết",
+    "description": "Kho vBook Tiểu Thuyết & Truyện Chữ thuần khiết (146 nguồn)"
   },
   "data": [
     {
@@ -335,17 +335,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Kenh Truyen Ma",
-      "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/plugin.zip",
-      "version": 2,
-      "source": "https://kenhtruyenma.com",
-      "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/icon.png",
-      "description": "Nghe truyện ma, truyện audio, sách nói online miễn phí.",
-      "type": "audio",
-      "locale": "vi_VN"
-    },
-    {
       "name": "Vozer",
       "author": "mizhm",
       "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/vozer/plugin.zip",
@@ -365,17 +354,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/hangtruyenchu_ok/icon.png",
       "description": "Đọc truyện tại Hang Truyện Chữ",
       "type": "novel",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Machu Team",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/machuteam/plugin.zip",
-      "version": 2,
-      "source": "https://machuteam.vn",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/machuteam/icon.png",
-      "description": "Nghe audio từ machuteam",
-      "type": "audio",
       "locale": "vi_VN"
     },
     {
@@ -500,17 +478,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Viblo",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/VN_news/viblo/plugin.zip",
-      "version": 8,
-      "source": "https://viblo.asia",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/VN_news/viblo/icon.png",
-      "description": "Đọc viblo trên vBook",
-      "type": "news",
-      "locale": "vi_VN"
-    },
-    {
       "name": "Tiệm Truyện Chữ",
       "author": "Will Sun",
       "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/tiemtruyenchu.com.zip",
@@ -519,17 +486,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/tiemtruyenchu.com.png",
       "description": "Đọc truyện trên trang tiemtruyenchu.com",
       "type": "novel",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "LoveCutes",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/lovecutes/plugin.zip",
-      "version": 2,
-      "source": "https://www.lovecutes.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/lovecutes/icon.png",
-      "description": "Đọc bộ ảnh và video người đẹp, cosplay, AI beauty trên LoveCutes",
-      "type": "news",
       "locale": "vi_VN"
     },
     {
@@ -585,17 +541,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/truyencv/icon.png",
       "description": "Đọc truyện trên trang TruyệnCV",
       "type": "novel",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Hướng dẫn sử dụng VBook",
-      "author": "ngatngay,duongden - repo kychi",
-      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/news/kychi_vbook_docs/plugin.zip",
-      "version": 8,
-      "source": "https://vbookapp.gitbook.io/huong-dan-su-dung",
-      "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/news/kychi_vbook_docs/icon.png",
-      "description": "Hướng dẫn sử dụng Vbook. Đóng góp bởi ngatngay, duongden",
-      "type": "news",
       "locale": "vi_VN"
     },
     {
@@ -673,17 +618,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/navyteamn-novel/icon.png",
       "description": "Đọc tiểu thuyết và truyện chữ trên Navy Team",
       "type": "novel",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "Zing Audio",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/zingaudio/plugin.zip",
-      "version": 2,
-      "source": "https://zingaudio.org",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/zingaudio/icon.png",
-      "description": "Nghe truyện audio chọn lọc từ Zing Audio",
-      "type": "audio",
       "locale": "vi_VN"
     },
     {
@@ -1061,17 +995,6 @@
       "locale": "zh_CN"
     },
     {
-      "name": "ASMR基佬中心",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrgay/plugin.zip",
-      "version": 1,
-      "source": "https://www.asmrgay.com",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrgay/icon.png",
-      "description": "Kho audio ASMR / 中文音声 / 同人音声 trên asmrgay.com (OpenList)",
-      "type": "audio",
-      "locale": "zh"
-    },
-    {
       "name": "Book QQ",
       "author": "Nhocconsr",
       "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/bookqq/plugin.zip",
@@ -1094,17 +1017,6 @@
       "locale": "zh_CN"
     },
     {
-      "name": "sohu",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/VN_news/sohu/plugin.zip",
-      "version": 7,
-      "source": "https://m.sohu.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/VN_news/sohu/icon.png",
-      "description": "Đọc sohu trên vBook",
-      "type": "news",
-      "locale": "zh_CN"
-    },
-    {
       "name": "deqixsorg",
       "author": "Đường đen",
       "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/deqixsorg/plugin.zip",
@@ -1113,28 +1025,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/deqixsorg/icon.png",
       "description": "Đọc truyện trên trang deqixs.org",
       "type": "chinese_novel",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "JKF Forum",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/jkforum/plugin.zip",
-      "version": 2,
-      "source": "https://jkforum.net",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/jkforum/icon.png",
-      "description": "Đọc bài viết của diễn đàn JKF 捷克論壇.",
-      "type": "forum",
-      "locale": "zh_TW"
-    },
-    {
-      "name": "5sing Kugou",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/5singkugou/plugin.zip",
-      "version": 2,
-      "source": "https://5sing.kugou.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/5singkugou/icon.png",
-      "description": "Nghe nhạc từ 5sing",
-      "type": "audio",
       "locale": "zh_CN"
     },
     {
@@ -1169,17 +1059,6 @@
       "description": "Đọc truyện trên trang hetushu.com",
       "type": "chinese_novel",
       "locale": "zh_CN"
-    },
-    {
-      "name": "Octave",
-      "author": "vBook",
-      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/octave/plugin.zip",
-      "version": 3,
-      "source": "https://music.octavestreaming.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/octave/icon.png",
-      "description": "Nghe nhạc miễn phí trên Octave (album, playlist, nghệ sĩ, radio, podcast)",
-      "type": "audio",
-      "locale": "global"
     },
     {
       "name": "po18sm",
@@ -1292,28 +1171,6 @@
       "locale": "zh_CN"
     },
     {
-      "name": "NetEase Music",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/netease/plugin.zip",
-      "version": 2,
-      "source": "https://music.163.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/netease/icon.png",
-      "description": "Nghe nhạc từ netease",
-      "type": "audio",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "Japanese ASMR",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/japaneseasmr/plugin.zip",
-      "version": 2,
-      "source": "https://japaneseasmr.com",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/japaneseasmr/icon.png",
-      "description": "Nghe ASMR / drama CD tiếng Nhật từ japaneseasmr.com",
-      "type": "audio",
-      "locale": "ja"
-    },
-    {
       "name": "Elysia",
       "author": "Moleys",
       "path": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/elysia/plugin.zip",
@@ -1356,28 +1213,6 @@
       "description": "Đọc truyện trên trang rourouwu",
       "type": "chinese_novel",
       "locale": "zh_CN"
-    },
-    {
-      "name": "Cool18 Forum",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/cool18-forum/plugin.zip",
-      "version": 1,
-      "source": "https://www.cool18.com/bj",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/cool18-forum/icon.png",
-      "description": "Đọc diễn đàn cool18.com",
-      "type": "forum",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "Frostedsakura Stash",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/frostedsakura/plugin.zip",
-      "version": 1,
-      "source": "https://stash.frostedsakura.my.id",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/frostedsakura/icon.png",
-      "description": "Kho ASMR / stream VTuber trên stash.frostedsakura.my.id (OpenList)",
-      "type": "audio",
-      "locale": "en"
     },
     {
       "name": "sjks88",
@@ -1479,28 +1314,6 @@
       "locale": "zh_CN"
     },
     {
-      "name": "ASMR One",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrone/plugin.zip",
-      "version": 3,
-      "source": "https://asmr.one",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrone/icon.png",
-      "description": "Nghe ASMR / drama CD từ asmr.one (kèm phụ đề lrc/vtt khi có)",
-      "type": "audio",
-      "locale": "ja"
-    },
-    {
-      "name": "ASMR+18",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmr18/plugin.zip",
-      "version": 1,
-      "source": "https://asmr18.fans",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmr18/icon.png",
-      "description": "Nghe ASMR / drama CD tiếng Nhật (DLsite) từ asmr18.fans",
-      "type": "audio",
-      "locale": "ja"
-    },
-    {
       "name": "kanshuwu",
       "author": "B",
       "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/kanshuwu/plugin.zip",
@@ -1509,17 +1322,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/kanshuwu/icon.png",
       "description": "Đọc truyện trên trang http://www.kanshuwu.org",
       "type": "chinese_novel",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "91ChiGua",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/91chigua/plugin.zip",
-      "version": 3,
-      "source": "https://www.91cg1.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/91chigua/icon.png",
-      "description": "Đọc tin tức, bài viết từ 91吃瓜网",
-      "type": "news",
       "locale": "zh_CN"
     },
     {
@@ -1575,17 +1377,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/shuqi.com/icon.png",
       "description": "Đọc truyện trên shuqi.com",
       "type": "chinese_novel",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "baikebaidu",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/baike/plugin.zip",
-      "version": 5,
-      "source": "https://baike.baidu.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/baike/icon.png",
-      "description": "Đọc bài đăng baikebaidu.",
-      "type": "news",
       "locale": "zh_CN"
     },
     {
@@ -1666,17 +1457,6 @@
       "locale": "zh_CN"
     },
     {
-      "name": "ASMRchive",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrchive/plugin.zip",
-      "version": 1,
-      "source": "https://asmrchive.moe",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrchive/icon.png",
-      "description": "Kho lưu trữ ASMR của VTuber (YouTube, Twitch, rplay) từ asmrchive.moe",
-      "type": "audio",
-      "locale": "en"
-    },
-    {
       "name": "Sáng Tác Việt Pro",
       "author": "Klein",
       "path": "https://cdn.jsdelivr.net/gh/chillguyk5/vbook_Klein@77b5a04/stv/plugin.zip",
@@ -1699,17 +1479,6 @@
       "locale": "zh-CN"
     },
     {
-      "name": "QQ Music",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/qqmusic/plugin.zip",
-      "version": 3,
-      "source": "ttps://y.qq.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/qqmusic/icon.png",
-      "description": "Nghe nhạc từ qqmusic",
-      "type": "audio",
-      "locale": "zh_CN"
-    },
-    {
       "name": "Sfacg 💰",
       "author": "Moleys",
       "path": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/sfacg/plugin.zip",
@@ -1718,28 +1487,6 @@
       "icon": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/sfacg/icon.png",
       "description": "Đọc truyện trên trang https://book.sfacg.com",
       "type": "chinese_novel",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "HaijiaoLove",
-      "author": "community",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/haijiaolove/plugin.zip",
-      "version": 4,
-      "source": "https://www.haijiaolove.xyz",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/haijiaolove/icon.png",
-      "description": "Đọc truyện từ HaijiaoLove",
-      "type": "news",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "Kugou Music",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/kugou/plugin.zip",
-      "version": 3,
-      "source": "https://songsearch.kugou.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/kugou/icon.png",
-      "description": "Nghe nhạc từ Kuguo",
-      "type": "audio",
       "locale": "zh_CN"
     },
     {
@@ -1809,17 +1556,6 @@
       "locale": "zh_CN"
     },
     {
-      "name": "Hentaifox.com",
-      "author": "TH03",
-      "path": "https://cdn.jsdelivr.net/gh/TuanHai03/vbook-extensions@main/htfox/plugin.zip",
-      "version": 3,
-      "source": "http://hentaifox.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/hishirooo/vbook-ext@main/htfox/icon.png",
-      "description": "Đọc truyện trên trang http://hentaifox.com/",
-      "type": "novel",
-      "locale": "vi_VN"
-    },
-    {
       "name": "haitanglin",
       "author": "hajljnopera",
       "path": "https://cdn.jsdelivr.net/gh/hajljnopera/vbook-ext@main/haitanglin/plugin.zip",
@@ -1851,17 +1587,6 @@
       "description": "Chỉ dùng được trên vBook beta. Đọc manga, truyện tranh và tiểu thuyết trên Mino Truyện.\nSearch mặc định ở kho Tiểu thuyết; có thể đổi sang Manga, Truyện tranh hoặc 18+ trong cấu hình.\nNội dung 18+ chỉ xuất hiện ở trang chủ, thể loại và search khi bật cấu hình; link trực tiếp vẫn đọc được.",
       "type": "novel",
       "locale": "vi_VN"
-    },
-    {
-      "name": "Hentai ASMR",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/hentaiasmr/plugin.zip",
-      "version": 1,
-      "source": "https://hentaiasmr.moe",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/hentaiasmr/icon.png",
-      "description": "Nghe ASMR / drama CD 18+ tiếng Nhật (kèm EN, 中文) từ hentaiasmr.moe",
-      "type": "audio",
-      "locale": "ja"
     },
     {
       "name": "WTR-LAB",

@@ -688,6 +688,7 @@ struct MangaReaderView: View {
         let inkSecondary: Color = inkPrimary.opacity(0.68)
         let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
         let chapterWebURL = UpstreamRunner.webURL(forChapter: chapter.item, in: activeSource)
+        let nextChapterIndex: Int? = (chapter.chapterIndex + 1 < seriesChapters.count) ? (chapter.chapterIndex + 1) : nil
 
         VStack(spacing: 14) {
             Image(systemName: "wifi.exclamationmark")
@@ -730,6 +731,21 @@ struct MangaReaderView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+
+            if let nextChapterIndex {
+                Button {
+                    HapticTap.medium()
+                    Task { await switchToChapter(nextChapterIndex, startAtLastPage: false) }
+                } label: {
+                    Label("Chuyển chương tiếp", systemImage: "forward.end.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(inkPrimary)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 42)
+                        .background(inkPrimary.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(24)
@@ -802,9 +818,11 @@ struct MangaReaderView: View {
                                         handleWebtoonPageAppear(chapter: chapter, pageIndex: index)
                                     }
                             }
-                        }
 
-                        tachimangaChapterDivider(after: chapter)
+                            if chapter.pageCount > 0 {
+                                tachimangaChapterDivider(after: chapter)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, horizontalPadding)

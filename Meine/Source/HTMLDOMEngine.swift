@@ -1393,7 +1393,7 @@ enum CSSWebScraperEngine {
             }
         } else if work.kind == .manga {
             let imgSel = (config["chapterImageSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let pages = extractChapterImages(doc: doc, originURL: detailURL, selector: imgSel)
+            let pages = extractChapterImages(doc: doc, originURL: detailURL, selector: imgSel, rawHTML: html)
             if !pages.isEmpty {
                 registerImageHeaders(for: pages, originURL: detailURL, config: config)
                 var single = updated.primaryItem
@@ -1417,7 +1417,7 @@ enum CSSWebScraperEngine {
         }
         let doc = HTMLParser.parse(html, baseURL: url)
         let sel = (config["chapterImageSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let pages = extractChapterImages(doc: doc, originURL: url, selector: sel)
+        let pages = extractChapterImages(doc: doc, originURL: url, selector: sel, rawHTML: html)
         if !pages.isEmpty {
             registerImageHeaders(for: pages, originURL: url, config: config)
         }
@@ -1545,7 +1545,7 @@ enum CSSWebScraperEngine {
         guard let img else { return nil }
         let candidates = (preferredAttr.isEmpty ? [] : [preferredAttr]) + [
             "data-src", "data-original", "data-lazy-src", "data-lazy",
-            "data-srcset", "srcset", "data-cdn", "data-sv1", "data-cfsrc",
+            "data-srcset", "srcset", "data-cdn", "data-sv1", "data-sv2", "data-cfsrc",
             "data-echo", "data-url", "data-bg", "src"
         ]
         for attr in candidates {
@@ -1617,7 +1617,19 @@ enum CSSWebScraperEngine {
         return found
     }
 
-    static func extractChapterImages(doc: HTMLNode, originURL: URL, selector: String) -> [String] {
+    static func extractChapterImages(doc: HTMLNode, originURL: URL, selector: String, rawHTML: String? = nil) -> [String] {
+        if selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let rawHTML, !rawHTML.isEmpty {
+            if originURL.host?.lowercased().contains("dualeotruyen") == true {
+                let decoded = DuaLeoV10Decoder.extractPages(fromHTML: rawHTML, pageURL: originURL)
+                if decoded.count >= 3 {
+                    return decoded
+                }
+            }
+            let detailed = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: rawHTML, pageURL: originURL)
+            if !detailed.pages.isEmpty {
+                return detailed.pages
+            }
+        }
         let excludedContainers = ["header", "footer", "nav", "aside"]
         let excludedTokens = [
             "comment", "comments", "fb-comments", "disqus", "sidebar", "related",
@@ -1645,7 +1657,7 @@ enum CSSWebScraperEngine {
         if !selector.isEmpty {
             imgNodes = doc.select(selector)
         } else {
-            let containers = doc.select(".reading-content img, .chapter-content img, .page-break img, .reader-area img, .comic-content img, .list-image-detail img, #chapter-content img, #chapter_content img, #image-list img, img.wp-manga-chapter-img, img.ts-main-image")
+            let containers = doc.select(".reading-content img, .chapter-content img, .page-break img, .reader-area img, .comic-content img, .list-image-detail img, .box_doc img, #chapter-content img, #chapter_content img, #image-list img, img.wp-manga-chapter-img, img.ts-main-image")
             imgNodes = containers.isEmpty ? doc.select("img") : containers
         }
         var out: [String] = []
@@ -1656,6 +1668,7 @@ enum CSSWebScraperEngine {
                   let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) else { continue }
             let lower = resolved.lowercased()
             if isProbableAdAssetURL(lower)
+                || MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved)
                 || lower.contains("/avatar") || lower.contains("/comment") || lower.contains("/sticker")
                 || lower.contains("/emoji") || lower.contains("/meme") || lower.contains("/thumb/")
                 || lower.contains("gravatar.com") || lower.contains("fbcdn.net") || lower.contains("googleusercontent.com/a/") {

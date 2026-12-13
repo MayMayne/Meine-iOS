@@ -1826,14 +1826,275 @@ actor AIGatewayClient {
         return output
     }
 
-    /// Transcribes a WAV clip using OpenAI/Groq/Whisper-compatible `/audio/transcriptions` multipart upload and returns SRT text.
-    func transcribeAudio(
+    struct TranscribedAudioSegment: Sendable {
+        var start: Double
+        var end: Double
+        var text: String
+        var detectedLanguage: String?
+    }
+
+    private nonisolated static let knownHallucinationSubstrings: [String] = [
+        "thank you for watching", "thanks for watching", "subtitles by", "amara.org",
+        "hãy đăng ký kênh", "cảm ơn các bạn đã xem", "đăng ký kênh để",
+        "ご視聴ありがとうございました", "チャンネル登録", "mbc 뉴스", "자막 제공",
+        "请不吝点赞", "字幕由", "优优独播剧场"
+    ]
+
+    nonisolated static func isLikelyHallucinatedTranscript(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let low = trimmed.lowercased()
+        if knownHallucinationSubstrings.contains(where: { low.contains($0) }) {
+            return true
+        }
+        // Reject pure punctuation/music-note repetitions
+        let stripped = trimmed.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        return stripped.isEmpty
+    }
+
+    /// Unified Cloud AI audio-clip transcription (& optional 1-shot Vietnamese translation) supporting:
+    /// 1) Gemini native multimodal `inlineData` (`audio/wav`) -> 1-shot Vietnamese or original cues with glossary context
+    /// 2) OpenAI / Groq / Whisper `/audio/transcriptions` `verbose_json` with `no_speech_prob <= 0.60` hallucination filtering
+    /// 3) OpenAI / OpenRouter / Antigravity `chat/completions` `input_audio` fallback when `/audio/transcriptions` is unsupported
+    func transcribeAudioClipSegments(
         wavData: Data,
         language: String? = nil,
+        translateToVietnamese: Bool = true,
+        movieTitle: String = "",
+        context: StoryAIContext? = nil,
         using overrideConfig: AIGatewayConfig? = nil
-    ) async throws -> String {
+    ) async throws -> [TranscribedAudioSegment] {
         let cfg = overrideConfig ?? config
-        guard !wavData.isEmpty else { return "" }
+        guard !wavData.isEmpty else { return [] }
+        let trimmedBase = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let lowerBase = trimmedBase.lowercased()
+
+        if cfg.provider == .gemini || lowerBase.contains("generativelanguage.googleapis.com") {
+            return try await transcribeViaGeminiMultimodal(
+                wavData: wavData,
+                language: language,
+                translateToVietnamese: translateToVietnamese,
+                movieTitle: movieTitle,
+                context: context,
+                config: cfg
+            )
+        }
+
+        if cfg.provider == .antigravity || lowerBase.contains("openrouter.ai") {
+            return try await transcribeViaOpenAIChatInputAudio(
+                wavData: wavData,
+                language: language,
+                translateToVietnamese: translateToVietnamese,
+                movieTitle: movieTitle,
+                context: context,
+                config: cfg
+            )
+        }
+
+        do {
+            let whisperSegs = try await transcribeViaWhisperVerboseJSON(
+                wavData: wavData,
+                language: language,
+                config: cfg
+            )
+            guard !whisperSegs.isEmpty else { return [] }
+            if translateToVietnamese {
+                let needsTrans = whisperSegs.contains { seg in
+                    let lang = (seg.detectedLanguage ?? language ?? "").lowercased()
+                    return !lang.hasPrefix("vi")
+                }
+                if needsTrans {
+                    var translatedOut = whisperSegs
+                    let texts = whisperSegs.map(\.text)
+                    if let batch = try? await NonAITranslator.translateGoogleWeb(texts, targetLang: "vi"),
+                       batch.count == translatedOut.count {
+                        for i in translatedOut.indices where !batch[i].isEmpty {
+                            translatedOut[i].text = batch[i]
+                        }
+                    }
+                    return translatedOut
+                }
+            }
+            return whisperSegs
+        } catch AIGatewayError.httpError(let code, _) where code == 400 || code == 404 || code == 405 {
+            return try await transcribeViaOpenAIChatInputAudio(
+                wavData: wavData,
+                language: language,
+                translateToVietnamese: translateToVietnamese,
+                movieTitle: movieTitle,
+                context: context,
+                config: cfg
+            )
+        }
+    }
+
+    private func transcribeViaGeminiMultimodal(
+        wavData: Data,
+        language: String?,
+        translateToVietnamese: Bool,
+        movieTitle: String,
+        context: StoryAIContext?,
+        config cfg: AIGatewayConfig
+    ) async throws -> [TranscribedAudioSegment] {
+        let endpoint = try translateEndpoint(for: cfg)
+        hostsCalled.append(endpoint.host ?? endpoint.absoluteString)
+
+        var promptLines: [String] = [
+            translateToVietnamese
+                ? "Nghe đoạn âm thanh phim này và xuất phụ đề tiếng Việt chuẩn xác, tự nhiên theo định dạng JSON array: [{\"start\":0.0,\"end\":2.5,\"text\":\"...\"}]."
+                : "Transcribe this movie audio clip accurately into a JSON array: [{\"start\":0.0,\"end\":2.5,\"text\":\"...\"}].",
+            "Nếu đoạn âm thanh chỉ có nhạc nền, tiếng ồn hoặc im lặng (không có lời thoại rõ ràng), BẮT BUỘC trả về mảng rỗng: [].",
+            "Không bịa lời, không chèn giải thích, chỉ trả về JSON array hợp lệ."
+        ]
+        if let language, !language.isEmpty {
+            promptLines.append("Ngôn ngữ gốc gợi ý: \(language).")
+        }
+        if !movieTitle.isEmpty {
+            promptLines.append("Tên phim: \(movieTitle).")
+        }
+        if let ctx = context, !ctx.glossary.isEmpty {
+            let pairs = ctx.glossary.prefix(12).map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            promptLines.append("Thuật ngữ/Tên riêng: \(pairs).")
+        }
+
+        let b64 = wavData.base64EncodedString()
+        let payload: [String: Any] = [
+            "contents": [[
+                "role": "user",
+                "parts": [
+                    ["inlineData": ["mimeType": "audio/wav", "data": b64]],
+                    ["text": promptLines.joined(separator: "\n")]
+                ]
+            ]],
+            "generationConfig": [
+                "temperature": 0.1,
+                "responseMimeType": "application/json"
+            ]
+        ]
+
+        var finalURL = endpoint
+        if !cfg.useBearerAuth && !cfg.apiKey.isEmpty,
+           var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
+            var q = comps.queryItems ?? []
+            if !q.contains(where: { $0.name == "key" }) {
+                q.append(URLQueryItem(name: "key", value: cfg.apiKey))
+            }
+            comps.queryItems = q
+            if let built = comps.url { finalURL = built }
+        }
+
+        var req = URLRequest(url: finalURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if cfg.useBearerAuth && !cfg.apiKey.isEmpty {
+            req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (_, data) = try await perform(request: req, url: finalURL, config: cfg)
+        guard let text = try extractText(data) else { return [] }
+        return Self.parseJSONOrSRTSegments(text)
+    }
+
+    private func transcribeViaOpenAIChatInputAudio(
+        wavData: Data,
+        language: String?,
+        translateToVietnamese: Bool,
+        movieTitle: String,
+        context: StoryAIContext?,
+        config cfg: AIGatewayConfig
+    ) async throws -> [TranscribedAudioSegment] {
+        let endpoint = try translateEndpoint(for: cfg)
+        hostsCalled.append(endpoint.host ?? endpoint.absoluteString)
+        let b64 = wavData.base64EncodedString()
+        let chosenModel: String = {
+            let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if m.lowercased().contains("audio") || m.lowercased().contains("gemini") || m.lowercased().contains("omni") {
+                return m
+            }
+            if (endpoint.host ?? "").lowercased().contains("openrouter.ai") {
+                return "google/gemini-2.5-flash"
+            }
+            return m.isEmpty ? "gpt-4o-mini-audio-preview" : m
+        }()
+
+        var instruction = translateToVietnamese
+            ? "Nghe đoạn thoại phim và trả về JSON array [{\"start\":0.0,\"end\":2.5,\"text\":\"phụ đề tiếng Việt\"}]. Nếu không có lời thoại rõ ràng, trả về []."
+            : "Transcribe spoken dialogue into JSON array [{\"start\":0.0,\"end\":2.5,\"text\":\"...\"}]. Return [] if no clear speech."
+        if !movieTitle.isEmpty { instruction += " Phim: \(movieTitle)." }
+        if let language, !language.isEmpty { instruction += " Ngôn ngữ gốc: \(language)." }
+        if let ctx = context, !ctx.glossary.isEmpty {
+            let pairs = ctx.glossary.prefix(10).map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            instruction += " Từ điển: \(pairs)."
+        }
+
+        let payload: [String: Any] = [
+            "model": chosenModel,
+            "temperature": 0.1,
+            "messages": [[
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": instruction],
+                    ["type": "input_audio", "input_audio": ["data": b64, "format": "wav"]]
+                ]
+            ]]
+        ]
+
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !cfg.apiKey.isEmpty {
+            req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (_, data) = try await perform(request: req, url: endpoint, config: cfg)
+        guard let text = try extractText(data) else { return [] }
+        return Self.parseJSONOrSRTSegments(text)
+    }
+
+    private nonisolated static func parseJSONOrSRTSegments(_ raw: String) -> [TranscribedAudioSegment] {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+            cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let startBracket = cleaned.firstIndex(of: "["),
+           let endBracket = cleaned.lastIndex(of: "]"),
+           startBracket <= endBracket {
+            let slice = String(cleaned[startBracket...endBracket])
+            if let d = slice.data(using: .utf8),
+               let arr = JSONValue.decodeFast(from: d)?.array {
+                var out: [TranscribedAudioSegment] = []
+                for row in arr {
+                    let txt = (row["text"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !isLikelyHallucinatedTranscript(txt) else { continue }
+                    let s = max(0, row["start"]?.double ?? Double(row["start"]?.int ?? 0))
+                    let e = max(s + 0.6, row["end"]?.double ?? Double(row["end"]?.int ?? 0))
+                    out.append(TranscribedAudioSegment(start: s, end: e, text: txt, detectedLanguage: nil))
+                }
+                return out
+            }
+        }
+        // Fallback: SRT or plain text
+        if cleaned.contains("-->") {
+            let parsed = SubtitleParser.parse(cleaned, format: .srt)
+            return parsed.compactMap { cue in
+                guard !isLikelyHallucinatedTranscript(cue.text) else { return nil }
+                return TranscribedAudioSegment(start: cue.start, end: max(cue.start + 0.6, cue.end), text: cue.text, detectedLanguage: nil)
+            }
+        }
+        guard !isLikelyHallucinatedTranscript(cleaned), !cleaned.hasPrefix("{") else { return [] }
+        return [TranscribedAudioSegment(start: 0, end: 3.2, text: cleaned, detectedLanguage: nil)]
+    }
+
+    private func transcribeViaWhisperVerboseJSON(
+        wavData: Data,
+        language: String?,
+        config cfg: AIGatewayConfig
+    ) async throws -> [TranscribedAudioSegment] {
         let trimmedBase = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !trimmedBase.isEmpty else {
             throw AIGatewayError.transport("Chưa cấu hình AI Base URL.")
@@ -1868,10 +2129,13 @@ actor AIGatewayClient {
             body.append(Data("\(value)\r\n".utf8))
         }
         appendField("model", chosenModel)
-        appendField("response_format", "srt")
+        appendField("response_format", "verbose_json")
+        appendField("temperature", "0")
         if let language, !language.isEmpty {
             let shortCode = String(language.split(separator: "-").first ?? Substring(language))
-            appendField("language", shortCode)
+            if shortCode.lowercased() != "auto" {
+                appendField("language", shortCode)
+            }
         }
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".utf8))
@@ -1881,7 +2145,7 @@ actor AIGatewayClient {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 90
+        req.timeoutInterval = 30
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if !cfg.apiKey.isEmpty {
             req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
@@ -1891,9 +2155,9 @@ actor AIGatewayClient {
         }
         req.httpBody = body
 
+        let data: Data
         do {
-            let (_, data) = try await perform(request: req, url: url, config: cfg)
-            return String(data: data, encoding: .utf8) ?? ""
+            (_, data) = try await perform(request: req, url: url, config: cfg)
         } catch AIGatewayError.unauthorized(let code) where cfg.useBearerAuth {
             if let handler = authRefreshHandler,
                let refreshed = await handler(),
@@ -1902,11 +2166,61 @@ actor AIGatewayClient {
                 nextCfg.apiKey = refreshed.apiKey
                 if !refreshed.baseURL.isEmpty { nextCfg.baseURL = refreshed.baseURL }
                 req.setValue("Bearer \(nextCfg.apiKey)", forHTTPHeaderField: "Authorization")
-                let (_, data) = try await perform(request: req, url: url, config: nextCfg)
-                return String(data: data, encoding: .utf8) ?? ""
+                (_, data) = try await perform(request: req, url: url, config: nextCfg)
+            } else {
+                throw AIGatewayError.unauthorized(http: code)
             }
-            throw AIGatewayError.unauthorized(http: code)
         }
+
+        if let root = JSONValue.decodeFast(from: data) {
+            let detectedLang = root["language"]?.string
+            if let segs = root["segments"]?.array {
+                var out: [TranscribedAudioSegment] = []
+                for s in segs {
+                    let noSpeech = s["no_speech_prob"]?.double ?? 0.0
+                    if noSpeech > 0.60 { continue }
+                    let avgLogProb = s["avg_logprob"]?.double ?? 0.0
+                    if avgLogProb < -1.35 && noSpeech > 0.35 { continue }
+                    let txt = (s["text"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !Self.isLikelyHallucinatedTranscript(txt) else { continue }
+                    let start = max(0, s["start"]?.double ?? 0)
+                    let end = max(start + 0.5, s["end"]?.double ?? (start + 2.5))
+                    out.append(TranscribedAudioSegment(start: start, end: end, text: txt, detectedLanguage: detectedLang))
+                }
+                return out
+            }
+            if let singleText = root["text"]?.string, !Self.isLikelyHallucinatedTranscript(singleText) {
+                return [TranscribedAudioSegment(start: 0, end: 3.0, text: singleText.trimmingCharacters(in: .whitespacesAndNewlines), detectedLanguage: detectedLang)]
+            }
+        }
+        let fallbackRaw = String(data: data, encoding: .utf8) ?? ""
+        return Self.parseJSONOrSRTSegments(fallbackRaw)
+    }
+
+    /// Transcribes a WAV clip using Gemini multimodal, OpenAI/Groq/Whisper `/audio/transcriptions`, or `input_audio` chat and returns SRT text.
+    func transcribeAudio(
+        wavData: Data,
+        language: String? = nil,
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> String {
+        let segs = try await transcribeAudioClipSegments(
+            wavData: wavData,
+            language: language,
+            translateToVietnamese: false,
+            using: overrideConfig
+        )
+        guard !segs.isEmpty else { return "" }
+        func fmtSRT(_ sec: Double) -> String {
+            let msTotal = max(0, Int((sec * 1000).rounded()))
+            let h = msTotal / 3_600_000
+            let m = (msTotal % 3_600_000) / 60_000
+            let s = (msTotal % 60_000) / 1000
+            let ms = msTotal % 1000
+            return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
+        }
+        return segs.enumerated().map { idx, seg in
+            "\(idx + 1)\n\(fmtSRT(seg.start)) --> \(fmtSRT(seg.end))\n\(seg.text)"
+        }.joined(separator: "\n\n")
     }
 
     private func perform(request: URLRequest, url: URL, config cfg: AIGatewayConfig) async throws -> (Int, Data) {

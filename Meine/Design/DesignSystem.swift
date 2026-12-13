@@ -6263,27 +6263,47 @@ struct DrawerChrome<C: View>: View {
 
 // MARK: - Cached Cover Artwork Pipeline (96MB Memory NSCache + Actor-Free ThumbnailDiskCache + LIFO Cancellable Coordinator)
 
+enum CoverLoadOutcome: Sendable {
+    case loaded(UIImage)
+    case cancelledOrDeferred
+    case permanentFailure
+
+    var image: UIImage? {
+        if case .loaded(let img) = self { return img }
+        return nil
+    }
+}
+
 private actor CoverImageCoordinator {
     static let shared = CoverImageCoordinator()
 
+    enum AcquiredSlotKind: Sendable {
+        case visible
+        case prefetch
+    }
+
     private struct InFlightEntry {
-        var task: Task<UIImage?, Never>
-        var callers: Set<UUID>
-        var isPrefetch: Bool
+        var task: Task<CoverLoadOutcome, Never>
+        var visibleCallers: Set<UUID>
+        var prefetchCallers: Set<UUID>
+        var waiterID: UUID
+
+        var hasAnyCaller: Bool { !visibleCallers.isEmpty || !prefetchCallers.isEmpty }
+        var isPrefetchOnly: Bool { visibleCallers.isEmpty }
     }
 
     private var inFlight: [String: InFlightEntry] = [:]
     private var negativeCache: [String: Date] = [:]
     private var visibleActiveSlots: Int = 0
     private let baseMaxVisibleConcurrent: Int = 10
-    private var visibleWaiters: [(id: UUID, isDrive: Bool, cont: CheckedContinuation<Bool, Never>)] = []
+    private var visibleWaiters: [(id: UUID, isDrive: Bool, cont: CheckedContinuation<AcquiredSlotKind?, Never>)] = []
 
     private var driveActiveSlots: Int = 0
     private let maxDriveConcurrent: Int = 3
 
     private var prefetchActiveSlots: Int = 0
     private let maxPrefetchConcurrent: Int = 4
-    private var prefetchWaiters: [(id: UUID, isDrive: Bool, cont: CheckedContinuation<Bool, Never>)] = []
+    private var prefetchWaiters: [(id: UUID, isDrive: Bool, cont: CheckedContinuation<AcquiredSlotKind?, Never>)] = []
 
     private var cancelledWaiters: Set<UUID> = []
 
@@ -6307,8 +6327,8 @@ private actor CoverImageCoordinator {
         let ttl: TimeInterval
         switch statusCode {
         case 404, 410: ttl = 600 // 10 min for permanently missing thumbnails
-        case 401, 403: ttl = 180 // 3 min for auth/forbidden
-        case 429, 503: ttl = 20  // Short 20s backoff for transient rate limits (never blank posters for 10 min!)
+        case 401, 403: ttl = 90  // 90s for auth/forbidden
+        case 429, 503: ttl = 15  // Short 15s backoff for transient rate limits
         default: return
         }
         negativeCache[urlString] = Date().addingTimeInterval(ttl)
@@ -6327,35 +6347,48 @@ private actor CoverImageCoordinator {
         return visibleActiveSlots < effectiveMaxVisibleConcurrent
     }
 
-    private func acquireSlot(isPrefetch: Bool, isDrive: Bool) async -> Bool {
-        if Task.isCancelled { return false }
-        if canAcquire(isPrefetch: isPrefetch, isDrive: isDrive) {
-            if isPrefetch { prefetchActiveSlots += 1 } else { visibleActiveSlots += 1 }
-            if isDrive { driveActiveSlots += 1 }
-            return true
+    private func acquireSlot(memKey: String, waiterID: UUID, initialIsPrefetch: Bool, isDrive: Bool) async -> AcquiredSlotKind? {
+        if Task.isCancelled { return nil }
+        let currentlyPrefetch = inFlight[memKey]?.isPrefetchOnly ?? initialIsPrefetch
+        if canAcquire(isPrefetch: currentlyPrefetch, isDrive: isDrive) {
+            if currentlyPrefetch {
+                prefetchActiveSlots += 1
+                if isDrive { driveActiveSlots += 1 }
+                return .prefetch
+            } else {
+                visibleActiveSlots += 1
+                if isDrive { driveActiveSlots += 1 }
+                return .visible
+            }
         }
-        if isPrefetch && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) {
-            return false
+        if currentlyPrefetch && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) {
+            return nil
         }
 
-        let waiterID = UUID()
         let acquired = await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            await withCheckedContinuation { (cont: CheckedContinuation<AcquiredSlotKind?, Never>) in
                 if self.cancelledWaiters.remove(waiterID) != nil || Task.isCancelled {
-                    cont.resume(returning: false)
+                    cont.resume(returning: nil)
                     return
                 }
-                if isPrefetch && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) {
-                    cont.resume(returning: false)
+                let effectivePrefetch = self.inFlight[memKey]?.isPrefetchOnly ?? initialIsPrefetch
+                if effectivePrefetch && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) {
+                    cont.resume(returning: nil)
                     return
                 }
-                if self.canAcquire(isPrefetch: isPrefetch, isDrive: isDrive) {
-                    if isPrefetch { self.prefetchActiveSlots += 1 } else { self.visibleActiveSlots += 1 }
-                    if isDrive { self.driveActiveSlots += 1 }
-                    cont.resume(returning: true)
+                if self.canAcquire(isPrefetch: effectivePrefetch, isDrive: isDrive) {
+                    if effectivePrefetch {
+                        self.prefetchActiveSlots += 1
+                        if isDrive { self.driveActiveSlots += 1 }
+                        cont.resume(returning: .prefetch)
+                    } else {
+                        self.visibleActiveSlots += 1
+                        if isDrive { self.driveActiveSlots += 1 }
+                        cont.resume(returning: .visible)
+                    }
                     return
                 }
-                if isPrefetch {
+                if effectivePrefetch {
                     self.prefetchWaiters.append((waiterID, isDrive, cont))
                 } else {
                     self.visibleWaiters.append((waiterID, isDrive, cont))
@@ -6371,19 +6404,20 @@ private actor CoverImageCoordinator {
     private func cancelWaiter(id: UUID) {
         if let idx = visibleWaiters.firstIndex(where: { $0.id == id }) {
             let entry = visibleWaiters.remove(at: idx)
-            entry.cont.resume(returning: false)
+            entry.cont.resume(returning: nil)
         } else if let idx = prefetchWaiters.firstIndex(where: { $0.id == id }) {
             let entry = prefetchWaiters.remove(at: idx)
-            entry.cont.resume(returning: false)
+            entry.cont.resume(returning: nil)
         } else {
             cancelledWaiters.insert(id)
         }
     }
 
-    private func releaseSlot(isPrefetch: Bool, isDrive: Bool) {
-        if isPrefetch {
+    private func releaseSlot(kind: AcquiredSlotKind, isDrive: Bool) {
+        switch kind {
+        case .prefetch:
             prefetchActiveSlots = max(0, prefetchActiveSlots - 1)
-        } else {
+        case .visible:
             visibleActiveSlots = max(0, visibleActiveSlots - 1)
         }
         if isDrive {
@@ -6400,7 +6434,7 @@ private actor CoverImageCoordinator {
                 visibleWaiters.remove(at: idx)
                 visibleActiveSlots += 1
                 if entry.isDrive { driveActiveSlots += 1 }
-                entry.cont.resume(returning: true)
+                entry.cont.resume(returning: .visible)
             }
             idx -= 1
         }
@@ -6409,43 +6443,71 @@ private actor CoverImageCoordinator {
             let entry = prefetchWaiters[pIdx]
             if ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive {
                 prefetchWaiters.remove(at: pIdx)
-                entry.cont.resume(returning: false)
+                entry.cont.resume(returning: nil)
             } else if canAcquire(isPrefetch: true, isDrive: entry.isDrive) {
                 prefetchWaiters.remove(at: pIdx)
                 prefetchActiveSlots += 1
                 if entry.isDrive { driveActiveSlots += 1 }
-                entry.cont.resume(returning: true)
+                entry.cont.resume(returning: .prefetch)
             }
             pIdx -= 1
         }
     }
 
-    private func isCurrentlyPrefetchOnly(memKey: String) -> Bool {
-        inFlight[memKey]?.isPrefetch ?? false
+    private func evictIfStillPrefetchOnly(memKey: String) -> Bool {
+        guard let entry = inFlight[memKey] else { return true }
+        if entry.isPrefetchOnly {
+            inFlight.removeValue(forKey: memKey)
+            return true
+        }
+        return false
     }
 
-    private func retainTask(memKey: String, callerID: UUID, url: URL, bucket: Int, isPrefetch: Bool) -> Task<UIImage?, Never> {
+    private func retainTask(memKey: String, callerID: UUID, url: URL, bucket: Int, isPrefetch: Bool) -> Task<CoverLoadOutcome, Never> {
         if var existing = inFlight[memKey] {
-            existing.callers.insert(callerID)
-            if !isPrefetch { existing.isPrefetch = false }
+            if isPrefetch {
+                existing.prefetchCallers.insert(callerID)
+            } else {
+                existing.visibleCallers.insert(callerID)
+                if let pIdx = prefetchWaiters.firstIndex(where: { $0.id == existing.waiterID }) {
+                    let promoted = prefetchWaiters.remove(at: pIdx)
+                    visibleWaiters.append(promoted)
+                    inFlight[memKey] = existing
+                    drainWaiters()
+                    return existing.task
+                }
+            }
             inFlight[memKey] = existing
             return existing.task
         }
+        let waiterID = UUID()
         let taskPriority: TaskPriority = isPrefetch ? .utility : .userInitiated
         let isDrive = Self.isDriveThumbnailURL(url)
-        let task = Task<UIImage?, Never>(priority: taskPriority) { [weak self] in
-            guard let self else { return nil }
+        let task = Task<CoverLoadOutcome, Never>(priority: taskPriority) { [weak self] in
+            guard let self else { return .cancelledOrDeferred }
             let urlString = url.absoluteString
             if !url.isFileURL, url.scheme?.lowercased() != "meine-cover", await self.isNegativelyCached(urlString) {
-                return nil
+                return .permanentFailure
             }
-            let acquired = await self.acquireSlot(isPrefetch: isPrefetch, isDrive: isDrive)
-            guard acquired else { return nil }
-            defer { Task { await self.releaseSlot(isPrefetch: isPrefetch, isDrive: isDrive) } }
-            guard !Task.isCancelled else { return nil }
-            if await self.isCurrentlyPrefetchOnly(memKey: memKey), (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) { return nil }
+            var slotKind = await self.acquireSlot(memKey: memKey, waiterID: waiterID, initialIsPrefetch: isPrefetch, isDrive: isDrive)
+            if slotKind == nil {
+                let evicted = await self.evictIfStillPrefetchOnly(memKey: memKey)
+                if evicted || Task.isCancelled {
+                    return .cancelledOrDeferred
+                }
+                slotKind = await self.acquireSlot(memKey: memKey, waiterID: UUID(), initialIsPrefetch: false, isDrive: isDrive)
+            }
+            guard let activeSlotKind = slotKind else {
+                _ = await self.evictIfStillPrefetchOnly(memKey: memKey)
+                return .cancelledOrDeferred
+            }
+            defer { Task { await self.releaseSlot(kind: activeSlotKind, isDrive: isDrive) } }
+            guard !Task.isCancelled else { return .cancelledOrDeferred }
+            if (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive),
+               await self.evictIfStillPrefetchOnly(memKey: memKey) {
+                return .cancelledOrDeferred
+            }
 
-            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (applies to BOTH local files/archives & HTTP URLs so Frame 1 renders immediately!)
             let diskHit: UIImage? = await Task.detached(priority: taskPriority) {
                 if let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) {
                     if let fast = UIImage(data: thumbData) {
@@ -6463,16 +6525,16 @@ private actor CoverImageCoordinator {
             }.value
             if let diskHit {
                 CoverImagePipeline.storeMemory(diskHit, for: memKey)
-                return diskHit
+                return .loaded(diskHit)
             }
 
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled else { return .cancelledOrDeferred }
 
             if url.scheme?.lowercased() == "meine-cover",
                let parsedCover = LocalFileAccessBroker.parseArchiveCoverURL(url) {
                 let archiveURL = parsedCover.archiveURL
                 let ready = await LocalFileAccessHelper.ensureLocalReady(archiveURL, timeoutSeconds: 8)
-                guard ready, !Task.isCancelled else { return nil }
+                guard ready, !Task.isCancelled else { return .cancelledOrDeferred }
                 let loaded: UIImage? = await Task.detached(priority: taskPriority) {
                     if parsedCover.kind == "pdf" {
                         return MangaPDFRenderer.renderPage(at: archiveURL, pageIndex: 0, maxPixelWidth: CGFloat(max(240, bucket)))
@@ -6491,14 +6553,15 @@ private actor CoverImageCoordinator {
                             ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
                         }
                     }
+                    return .loaded(loaded)
                 }
-                return loaded
+                return .permanentFailure
             }
 
             if url.isFileURL {
                 let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(url)
                 let ready = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 8)
-                guard ready, !Task.isCancelled else { return nil }
+                guard ready, !Task.isCancelled else { return .cancelledOrDeferred }
                 let loaded: UIImage? = await Task.detached(priority: taskPriority) {
                     guard let data = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL), !data.isEmpty else { return nil }
                     return CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
@@ -6510,20 +6573,24 @@ private actor CoverImageCoordinator {
                             ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
                         }
                     }
+                    return .loaded(loaded)
                 }
-                return loaded
+                return .permanentFailure
             }
 
-            if await self.isCurrentlyPrefetchOnly(memKey: memKey) && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) { return nil }
+            if (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive),
+               await self.evictIfStillPrefetchOnly(memKey: memKey) {
+                return .cancelledOrDeferred
+            }
             let isDeferredCloud = url.scheme?.lowercased() == "meine-cloud"
             var effectiveURL = isDeferredCloud
                 ? (await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url)).url
                 : url
             guard effectiveURL.scheme?.lowercased() == "http" || effectiveURL.scheme?.lowercased() == "https" else {
-                return nil
+                return .permanentFailure
             }
             func makeCoverRequest(for target: URL) -> URLRequest {
-                var req = URLRequest(url: target, timeoutInterval: 14)
+                var req = URLRequest(url: target, timeoutInterval: 20)
                 req.cachePolicy = .returnCacheDataElseLoad
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
@@ -6539,7 +6606,7 @@ private actor CoverImageCoordinator {
             var req = makeCoverRequest(for: effectiveURL)
             guard var (data, resp) = try? await MeineNetwork.imageSession.data(for: req),
                   var httpResp = resp as? HTTPURLResponse else {
-                return nil
+                return .cancelledOrDeferred
             }
             if isDeferredCloud && (httpResp.statusCode == 401 || httpResp.statusCode == 403 || httpResp.statusCode == 410),
                !Task.isCancelled {
@@ -6557,10 +6624,15 @@ private actor CoverImageCoordinator {
             guard (200..<300).contains(httpResp.statusCode),
                   !data.isEmpty,
                   !Task.isCancelled else {
-                if !Task.isCancelled && httpResp.statusCode >= 400 {
+                if Task.isCancelled { return .cancelledOrDeferred }
+                if httpResp.statusCode == 429 || httpResp.statusCode >= 500 {
+                    await self.recordNegativeFailure(urlString: urlString, statusCode: httpResp.statusCode)
+                    return .cancelledOrDeferred
+                }
+                if httpResp.statusCode >= 400 {
                     await self.recordNegativeFailure(urlString: urlString, statusCode: httpResp.statusCode)
                 }
-                return nil
+                return .permanentFailure
             }
 
             let decoded: UIImage? = await Task.detached(priority: taskPriority) {
@@ -6573,16 +6645,25 @@ private actor CoverImageCoordinator {
                         ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
                     }
                 }
+                return .loaded(decoded)
             }
-            return decoded
+            return .permanentFailure
         }
-        inFlight[memKey] = InFlightEntry(task: task, callers: [callerID], isPrefetch: isPrefetch)
+        inFlight[memKey] = InFlightEntry(
+            task: task,
+            visibleCallers: isPrefetch ? [] : [callerID],
+            prefetchCallers: isPrefetch ? [callerID] : [],
+            waiterID: waiterID
+        )
         return task
     }
 
-    private func releaseTask(memKey: String, callerID: UUID, cancelled: Bool) {
-        guard var entry = inFlight[memKey], entry.callers.remove(callerID) != nil else { return }
-        if entry.callers.isEmpty {
+    private func releaseTask(memKey: String, callerID: UUID, isPrefetch: Bool, cancelled: Bool) {
+        guard var entry = inFlight[memKey] else { return }
+        let removedVisible = entry.visibleCallers.remove(callerID) != nil
+        let removedPrefetch = entry.prefetchCallers.remove(callerID) != nil
+        guard removedVisible || removedPrefetch else { return }
+        if !entry.hasAnyCaller {
             if cancelled {
                 entry.task.cancel()
             }
@@ -6592,15 +6673,15 @@ private actor CoverImageCoordinator {
         }
     }
 
-    func fetch(memKey: String, url: URL, bucket: Int, isPrefetch: Bool = false) async -> UIImage? {
+    func fetchOutcome(memKey: String, url: URL, bucket: Int, isPrefetch: Bool = false) async -> CoverLoadOutcome {
         let callerID = UUID()
         let task = retainTask(memKey: memKey, callerID: callerID, url: url, bucket: bucket, isPrefetch: isPrefetch)
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { await self.releaseTask(memKey: memKey, callerID: callerID, cancelled: true) }
+            Task { await self.releaseTask(memKey: memKey, callerID: callerID, isPrefetch: isPrefetch, cancelled: true) }
         }
-        releaseTask(memKey: memKey, callerID: callerID, cancelled: false)
+        releaseTask(memKey: memKey, callerID: callerID, isPrefetch: isPrefetch, cancelled: false)
         return result
     }
 }
@@ -6651,7 +6732,7 @@ enum CoverImagePipeline {
         return cache
     }()
 
-    private static let fallbackBuckets: [Int] = [360, 512, 240, 720, 180]
+    static let fallbackBuckets: [Int] = [384, 720, 160]
 
     static func clearMemory() {
         memoryCache.removeAllObjects()
@@ -6731,13 +6812,18 @@ enum CoverImagePipeline {
         return fallback.preparingForDisplay() ?? fallback
     }
 
-    static func load(urlString: String, maxPixelSize: Int = 512, isPrefetch: Bool = false) async -> UIImage? {
+    static func loadOutcome(urlString: String, maxPixelSize: Int = 512, isPrefetch: Bool = false) async -> CoverLoadOutcome {
+        guard !urlString.isEmpty else { return .permanentFailure }
         let (memKey, bucket) = cacheKey(urlString: urlString, maxPixelSize: maxPixelSize)
         if let cached = memoryImage(for: memKey) {
-            return cached
+            return .loaded(cached)
         }
-        guard let url = MediaLocator.url(for: urlString) else { return nil }
-        return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, bucket: bucket, isPrefetch: isPrefetch)
+        guard let url = MediaLocator.url(for: urlString) else { return .permanentFailure }
+        return await CoverImageCoordinator.shared.fetchOutcome(memKey: memKey, url: url, bucket: bucket, isPrefetch: isPrefetch)
+    }
+
+    static func load(urlString: String, maxPixelSize: Int = 512, isPrefetch: Bool = false) async -> UIImage? {
+        (await loadOutcome(urlString: urlString, maxPixelSize: maxPixelSize, isPrefetch: isPrefetch)).image
     }
 
     /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` concurrently (automatically paused during scroll flings or active playback).
@@ -6760,7 +6846,7 @@ enum CoverImagePipeline {
                 for raw in snapshot {
                     group.addTask {
                         if ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive { return }
-                        _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize, isPrefetch: true)
+                        _ = await CoverImagePipeline.loadOutcome(urlString: raw, maxPixelSize: maxPixelSize, isPrefetch: true)
                     }
                 }
             }
@@ -6830,14 +6916,38 @@ struct CachedCoverImage: View {
         if CoverImagePipeline.memoryImage(for: expectedKey) != nil {
             return
         }
-        let loaded = await CoverImagePipeline.load(urlString: urlString, maxPixelSize: maxPixelSize)
-        if !Task.isCancelled {
-            if let loaded {
+        for attempt in 0..<3 {
+            if Task.isCancelled { return }
+            if attempt > 0 {
+                var scrollChecks = 0
+                while ScrollMotionGate.isCurrentlyScrolling && scrollChecks < 12 && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    scrollChecks += 1
+                }
+                let backoffNs: UInt64 = attempt == 1 ? 600_000_000 : 1_400_000_000
+                try? await Task.sleep(nanoseconds: backoffNs)
+                if Task.isCancelled { return }
+                if let hit = CoverImagePipeline.memoryImage(for: expectedKey) {
+                    loadedKey = expectedKey
+                    image = hit
+                    return
+                }
+            }
+            let outcome = await CoverImagePipeline.loadOutcome(urlString: urlString, maxPixelSize: maxPixelSize)
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .loaded(let loaded):
                 loadedKey = expectedKey
                 image = loaded
-            } else if !isLocalCoverURL {
-                loadedKey = expectedKey
-                image = nil
+                return
+            case .permanentFailure:
+                if !isLocalCoverURL {
+                    loadedKey = expectedKey
+                    image = nil
+                }
+                return
+            case .cancelledOrDeferred:
+                continue
             }
         }
     }

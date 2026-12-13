@@ -1,0 +1,133 @@
+{
+  "metadata": {
+    "author": "Meine · Truyện Audio, Sách Nói & ASMR",
+    "description": "Kho Truyện Audio, Sách Nói, Truyện Ma & ASMR phi âm nhạc (11 nguồn)",
+    "defaultAudioMode": "spokenWord"
+  },
+  "data": [
+    {
+      "name": "Kenh Truyen Ma",
+      "author": "kychi",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/plugin.zip",
+      "version": 2,
+      "source": "https://kenhtruyenma.com",
+      "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/icon.png",
+      "description": "Nghe truyện ma, truyện audio, sách nói online miễn phí.",
+      "type": "audio",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Zing Audio",
+      "author": "Đường đen",
+      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/zingaudio/plugin.zip",
+      "version": 2,
+      "source": "https://zingaudio.org",
+      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/zingaudio/icon.png",
+      "description": "Nghe truyện audio chọn lọc từ Zing Audio",
+      "type": "audio",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Machu Team",
+      "author": "Đường đen",
+      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/machuteam/plugin.zip",
+      "version": 2,
+      "source": "https://machuteam.vn",
+      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/machuteam/icon.png",
+      "description": "Nghe audio từ machuteam",
+      "type": "audio",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "ASMR Moon",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/asmrmoon/plugin.zip",
+      "version": 2,
+      "source": "https://asmrmoon.com",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/asmrmoon/icon.png",
+      "description": "Nghe/xem ASMR online từ asmrmoon.com (中/日韩/English). Tự nhận audio hay video cho từng album, không cần đăng nhập.",
+      "type": "audio",
+      "locale": "zh_CN"
+    },
+    {
+      "name": "ASMR One",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrone/plugin.zip",
+      "version": 3,
+      "source": "https://asmr.one",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrone/icon.png",
+      "description": "Nghe ASMR / drama CD từ asmr.one (kèm phụ đề lrc/vtt khi có)",
+      "type": "audio",
+      "locale": "ja"
+    },
+    {
+      "name": "ASMR+18",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmr18/plugin.zip",
+      "version": 1,
+      "source": "https://asmr18.fans",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmr18/icon.png",
+      "description": "Nghe ASMR / drama CD tiếng Nhật (DLsite) từ asmr18.fans",
+      "type": "audio",
+      "locale": "ja",
+      "tag": "nsfw"
+    },
+    {
+      "name": "ASMRchive",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrchive/plugin.zip",
+      "version": 1,
+      "source": "https://asmrchive.moe",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrchive/icon.png",
+      "description": "Kho lưu trữ ASMR của VTuber (YouTube, Twitch, rplay) từ asmrchive.moe",
+      "type": "audio",
+      "locale": "en"
+    },
+    {
+      "name": "ASMR基佬中心",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrgay/plugin.zip",
+      "version": 1,
+      "source": "https://www.asmrgay.com",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrgay/icon.png",
+      "description": "Kho audio ASMR / 中文音声 / 同人音声 trên asmrgay.com (OpenList)",
+      "type": "audio",
+      "locale": "zh",
+      "tag": "nsfw"
+    },
+    {
+      "name": "Frostedsakura Stash",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/frostedsakura/plugin.zip",
+      "version": 1,
+      "source": "https://stash.frostedsakura.my.id",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/frostedsakura/icon.png",
+      "description": "Kho ASMR / stream VTuber trên stash.frostedsakura.my.id (OpenList)",
+      "type": "audio",
+      "locale": "en"
+    },
+    {
+      "name": "Hentai ASMR",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/hentaiasmr/plugin.zip",
+      "version": 1,
+      "source": "https://hentaiasmr.moe",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/hentaiasmr/icon.png",
+      "description": "Nghe ASMR / drama CD 18+ tiếng Nhật (kèm EN, 中文) từ hentaiasmr.moe",
+      "type": "audio",
+      "locale": "ja",
+      "tag": "nsfw"
+    },
+    {
+      "name": "Japanese ASMR",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/japaneseasmr/plugin.zip",
+      "version": 2,
+      "source": "https://japaneseasmr.com",
+      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/japaneseasmr/icon.png",
+      "description": "Nghe ASMR / drama CD tiếng Nhật từ japaneseasmr.com",
+      "type": "audio",
+      "locale": "ja"
+    }
+  ]
+}

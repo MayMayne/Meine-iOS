@@ -1,7 +1,7 @@
 {
   "metadata": {
     "author": "Meine · vBook Truyện Tranh",
-    "description": "Kho vBook Truyện Tranh đã lọc sạch trùng lặp & kiểm thử chạy thật (45 nguồn · 45 tải tức thì)"
+    "description": "Kho vBook Truyện Tranh & Manga đã lọc sạch gallery lỗi (39 nguồn)"
   },
   "data": [
     {
@@ -31,7 +31,7 @@
       "author": "Will Sun",
       "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/nettruyenviet.zip",
       "version": 2,
-      "source": "https://nettruyenviet10.com",
+      "source": "https://nettruyenar.com",
       "icon": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/nettruyenviet.png",
       "description": "Đọc truyện trên trang nettruyenviet.com",
       "type": "comic",
@@ -181,17 +181,6 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Everia",
-      "author": "Kou",
-      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/everia/plugin.zip",
-      "version": 10,
-      "source": "https://everia.club",
-      "icon": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/everia/icon.png",
-      "description": "Xem ảnh trên trang Everia",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
       "name": "Truyện QQ",
       "author": "vBook",
       "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/truyen_qq.zip",
@@ -324,17 +313,6 @@
       "locale": "en"
     },
     {
-      "name": "Cup2D",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/cup2d/plugin.zip",
-      "version": 2,
-      "source": "https://cup2d.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/cup2d/icon.png",
-      "description": "Đọc bộ ảnh cosplay, người đẹp trên Cup2D",
-      "type": "comic",
-      "locale": "en_US"
-    },
-    {
       "name": "ManhwaBuddy",
       "author": "Will Sun",
       "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/manhwabuddy.com.zip",
@@ -342,17 +320,6 @@
       "source": "https://manhwabuddy.com",
       "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/manhwabuddy.com.png",
       "description": "Read comics on manhwabuddy.com",
-      "type": "comic",
-      "locale": "en_US"
-    },
-    {
-      "name": "misskon",
-      "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/misskon/plugin.zip",
-      "version": 1,
-      "source": "https://misskon.com",
-      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/misskon/icon.png",
-      "description": "Xem những hình ảnh nóng bỏng tại Misskon",
       "type": "comic",
       "locale": "en_US"
     },
@@ -379,28 +346,6 @@
       "locale": "en_US"
     },
     {
-      "name": "cosplaytele",
-      "author": "3690",
-      "path": "https://cdn.jsdelivr.net/gh/gh369-639/vbook-ext-public@main/cosplaytele/plugin.zip",
-      "version": 1,
-      "source": "https://cosplaytele.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/gh369-639/vbook-ext-public@main/cosplaytele/icon.png",
-      "description": "noDes",
-      "type": "comic",
-      "locale": "zh_CN"
-    },
-    {
-      "name": "Danbooru",
-      "author": "Nahona",
-      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/danbooru.zip",
-      "version": 1,
-      "source": "https://danbooru.donmai.us",
-      "icon": "https://danbooru.donmai.us/favicon.ico",
-      "description": "Đọc truyện trên trang Danbooru",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
       "name": "NetTruyen18",
       "author": "ivanzzz",
       "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/comic/nettruyen18_ok/plugin.zip",
@@ -408,17 +353,6 @@
       "source": "https://nettruyen18.com",
       "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/comic/nettruyen18_ok/icon.png",
       "description": "NetTruyen18 - truyện tranh online",
-      "type": "comic",
-      "locale": "vi_VN"
-    },
-    {
-      "name": "XX Knix",
-      "author": "Kou",
-      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/knix/plugin.zip",
-      "version": 10,
-      "source": "https://xx.knit.bid",
-      "icon": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/knix/icon.png",
-      "description": "Xem ảnh trên trang XX Knix",
       "type": "comic",
       "locale": "vi_VN"
     },

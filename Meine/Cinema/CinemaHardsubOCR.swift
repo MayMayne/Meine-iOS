@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage
+import CoreVideo
 import CryptoKit
 import Foundation
 import Observation
@@ -74,7 +75,7 @@ enum HardsubSourceLanguage: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
-// MARK: - Edited / OCR-Extracted SRT Persistence Store
+// MARK: - Edited / OCR-Extracted SRT Persistence Store (With 4s Debounced Background Flush)
 
 struct EditedSubtitleRecord: Codable, Sendable {
     var mediaKey: String
@@ -91,6 +92,15 @@ struct EditedSubtitleRecord: Codable, Sendable {
 }
 
 enum SubtitleEditStore {
+    private final class DebounceBox: @unchecked Sendable {
+        let lock = NSLock()
+        let writeQueue = DispatchQueue(label: "app.meine.subtitle.editstore", qos: .utility)
+        var pendingByKey: [String: (cues: [SubtitleCue], translated: [Int: String])] = [:]
+        var timersByKey: [String: DispatchWorkItem] = [:]
+    }
+
+    private static let debounceBox = DebounceBox()
+
     private static func storageDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -106,6 +116,56 @@ enum SubtitleEditStore {
 
     static func save(mediaKey: String, cues: [SubtitleCue], translatedByCueID: [Int: String]) {
         guard !mediaKey.isEmpty else { return }
+        debounceBox.lock.lock()
+        debounceBox.pendingByKey.removeValue(forKey: mediaKey)
+        if let work = debounceBox.timersByKey.removeValue(forKey: mediaKey) {
+            work.cancel()
+        }
+        debounceBox.lock.unlock()
+        writeSynchronously(mediaKey: mediaKey, cues: cues, translatedByCueID: translatedByCueID)
+    }
+
+    /// Coalesces rapid live Hardsub OCR cue updates onto a background `4.0s` debounce timer (flushed immediately on `stopLive()`).
+    static func scheduleDebouncedSave(
+        mediaKey: String,
+        cues: [SubtitleCue],
+        translatedByCueID: [Int: String],
+        delaySeconds: Double = 4.0
+    ) {
+        guard !mediaKey.isEmpty else { return }
+        debounceBox.lock.lock()
+        debounceBox.pendingByKey[mediaKey] = (cues, translatedByCueID)
+        debounceBox.timersByKey[mediaKey]?.cancel()
+        let work = DispatchWorkItem {
+            var payload: (cues: [SubtitleCue], translated: [Int: String])? = nil
+            debounceBox.lock.lock()
+            payload = debounceBox.pendingByKey.removeValue(forKey: mediaKey)
+            debounceBox.timersByKey.removeValue(forKey: mediaKey)
+            debounceBox.lock.unlock()
+            if let payload {
+                writeSynchronously(mediaKey: mediaKey, cues: payload.cues, translatedByCueID: payload.translated)
+            }
+        }
+        debounceBox.timersByKey[mediaKey] = work
+        debounceBox.lock.unlock()
+        debounceBox.writeQueue.asyncAfter(deadline: .now() + max(0.25, delaySeconds), execute: work)
+    }
+
+    static func flushPendingSaves() {
+        debounceBox.lock.lock()
+        let pending = debounceBox.pendingByKey
+        debounceBox.pendingByKey.removeAll()
+        let timers = debounceBox.timersByKey.values
+        debounceBox.timersByKey.removeAll()
+        debounceBox.lock.unlock()
+        for t in timers { t.cancel() }
+        for (key, payload) in pending {
+            writeSynchronously(mediaKey: key, cues: payload.cues, translatedByCueID: payload.translated)
+        }
+    }
+
+    private static func writeSynchronously(mediaKey: String, cues: [SubtitleCue], translatedByCueID: [Int: String]) {
+        guard !mediaKey.isEmpty else { return }
         let record = EditedSubtitleRecord(
             mediaKey: mediaKey,
             cues: cues.map { .init(id: $0.id, start: $0.start, end: $0.end, text: $0.text) },
@@ -120,6 +180,12 @@ enum SubtitleEditStore {
 
     static func load(mediaKey: String) -> (cues: [SubtitleCue], translatedByCueID: [Int: String])? {
         guard !mediaKey.isEmpty else { return nil }
+        debounceBox.lock.lock()
+        if let pending = debounceBox.pendingByKey[mediaKey], !pending.cues.isEmpty {
+            debounceBox.lock.unlock()
+            return (pending.cues, pending.translated)
+        }
+        debounceBox.lock.unlock()
         let url = fileURL(for: mediaKey)
         guard let data = try? Data(contentsOf: url),
               let record = try? JSONDecoder().decode(EditedSubtitleRecord.self, from: data),
@@ -132,10 +198,13 @@ enum SubtitleEditStore {
 
     static func clear(mediaKey: String) {
         guard !mediaKey.isEmpty else { return }
+        debounceBox.lock.lock()
+        debounceBox.pendingByKey.removeValue(forKey: mediaKey)
+        debounceBox.timersByKey.removeValue(forKey: mediaKey)?.cancel()
+        debounceBox.lock.unlock()
         try? FileManager.default.removeItem(at: fileURL(for: mediaKey))
     }
 
-    /// Shifts all cue start/end times by `deltaSeconds`, clamping safely at `>= 0` and preserving minimum duration.
     static func shiftTimings(cues: [SubtitleCue], deltaSeconds: Double) -> [SubtitleCue] {
         cues.map { cue in
             let newStart = max(0, cue.start + deltaSeconds)
@@ -144,7 +213,6 @@ enum SubtitleEditStore {
         }
     }
 
-    /// Sorts cues chronologically and renumbers IDs sequentially while remapping `translatedByCueID`.
     static func renumberAndSort(
         cues: [SubtitleCue],
         translatedByCueID: [Int: String]
@@ -169,35 +237,239 @@ enum SubtitleEditStore {
     }
 }
 
-// MARK: - Hardsub Vision OCR Utilities (Off-Main-Thread Safe)
+// MARK: - Plane-0 Stride-Safe 32x8 Sobel Glyph-Edge Signature & Hardsub Vision OCR Utilities
+
+struct ROIGlyphEdgeSignature: Sendable, Equatable {
+    var bins: [UInt8]
+    var activeCellRatio: Float
+    var totalEdgeDensity: Float
+
+    var isBlankDialogueFree: Bool {
+        totalEdgeDensity < 0.010 && activeCellRatio < 0.025
+    }
+
+    static let empty = ROIGlyphEdgeSignature(bins: [], activeCellRatio: 0, totalEdgeDensity: 0)
+}
 
 enum HardsubOCRHelper {
-    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
 
-    /// Crops `cgImage` to `zone` and runs Vision `.accurate` OCR returning clean joined hardsub text.
-    static func recognizeHardsub(in cgImage: CGImage, zone: HardsubCropZone, language: HardsubSourceLanguage) -> String? {
+    /// Computes a `32x8` localized high-contrast glyph-stroke signature directly on `420f`/`420v` Plane-0 Luma
+    /// using exact `CVPixelBufferGetBytesPerRowOfPlane(pb, 0)` stride arithmetic (zero full-frame Metal conversion!).
+    nonisolated static func computeROIGlyphEdgeSignature(
+        pixelBuffer: CVPixelBuffer,
+        zone: HardsubCropZone,
+        preferredTransform: CGAffineTransform = .identity
+    ) -> ROIGlyphEdgeSignature? {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseRaw = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        let luma = baseRaw.assumingMemoryBound(to: UInt8.self)
+        let planeW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let planeH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let rowStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard planeW >= 64, planeH >= 64, rowStride >= planeW else { return nil }
+
+        let norm = mappedTopLeftROIRect(zone: zone, preferredTransform: preferredTransform)
+        let x0 = max(0, min(planeW - 4, Int(floor(norm.minX * CGFloat(planeW)))))
+        let y0 = max(0, min(planeH - 4, Int(floor(norm.minY * CGFloat(planeH)))))
+        let x1 = max(x0 + 4, min(planeW - 2, Int(ceil(norm.maxX * CGFloat(planeW)))))
+        let y1 = max(y0 + 4, min(planeH - 2, Int(ceil(norm.maxY * CGFloat(planeH)))))
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        guard roiW >= 32, roiH >= 16 else { return nil }
+
+        let gridCols = 32
+        let gridRows = 8
+        var bins = [UInt8](repeating: 0, count: gridCols * gridRows)
+        var totalHits = 0
+        var totalSamples = 0
+        var activeCells = 0
+
+        for gr in 0..<gridRows {
+            let cy0 = y0 + (gr * roiH) / gridRows
+            let cy1 = max(cy0 + 1, y0 + ((gr + 1) * roiH) / gridRows)
+            let stepY = max(1, (cy1 - cy0) / 6)
+            for gc in 0..<gridCols {
+                let cx0 = x0 + (gc * roiW) / gridCols
+                let cx1 = max(cx0 + 2, x0 + ((gc + 1) * roiW) / gridCols)
+                let stepX = max(1, (cx1 - cx0) / 6)
+                var cellHits = 0
+                var cellCount = 0
+
+                var py = cy0
+                while py < cy1 {
+                    let rowPtr = luma.advanced(by: py * rowStride)
+                    let nextRowPtr = luma.advanced(by: (py + 1) * rowStride)
+                    var px = cx0
+                    while px < cx1 {
+                        let c = Int(rowPtr[px])
+                        let dx = abs(Int(rowPtr[px + 2]) - c)
+                        let dy = abs(Int(nextRowPtr[px]) - c)
+                        // Burned-in subtitle strokes have sharp outline-to-fill contrast (dx + dy >= 46)
+                        if dx + dy >= 46 {
+                            cellHits += 1
+                        }
+                        cellCount += 1
+                        px += stepX
+                    }
+                    py += stepY
+                }
+
+                let ratio = cellCount > 0 ? Float(cellHits) / Float(cellCount) : 0
+                let quantized = UInt8(min(255, Int((ratio * 340.0).rounded())))
+                bins[gr * gridCols + gc] = quantized
+                if ratio >= 0.085 {
+                    activeCells += 1
+                }
+                totalHits += cellHits
+                totalSamples += cellCount
+            }
+        }
+
+        let totalDensity = totalSamples > 0 ? Float(totalHits) / Float(totalSamples) : 0
+        let activeRatio = Float(activeCells) / Float(gridCols * gridRows)
+        return ROIGlyphEdgeSignature(
+            bins: bins,
+            activeCellRatio: activeRatio,
+            totalEdgeDensity: totalDensity
+        )
+    }
+
+    /// Computes normalized L1 distance (`0...1`) between two `32x8` glyph-edge signatures.
+    nonisolated static func signatureDistance(_ a: ROIGlyphEdgeSignature, _ b: ROIGlyphEdgeSignature) -> Float {
+        guard !a.bins.isEmpty, a.bins.count == b.bins.count else { return 1.0 }
+        var diffSum = 0
+        for i in 0..<a.bins.count {
+            diffSum += abs(Int(a.bins[i]) - Int(b.bins[i]))
+        }
+        return Float(diffSum) / Float(a.bins.count * 255)
+    }
+
+    /// Maps top-left normalized `zone` into raw unrotated buffer space when `preferredTransform` carries a 90/180/270 rotation.
+    private nonisolated static func mappedTopLeftROIRect(
+        zone: HardsubCropZone,
+        preferredTransform: CGAffineTransform
+    ) -> CGRect {
+        let r = zone.normalizedTopLeftRect
+        guard !preferredTransform.isIdentity else { return r }
+        let angle = atan2(preferredTransform.b, preferredTransform.a)
+        let deg = ((angle * 180.0 / .pi).rounded() + 360.0).truncatingRemainder(dividingBy: 360.0)
+        if abs(deg - 90) < 20 {
+            return CGRect(x: r.minY, y: 1.0 - r.maxX, width: r.height, height: r.width)
+        } else if abs(deg - 180) < 20 {
+            return CGRect(x: 1.0 - r.maxX, y: 1.0 - r.maxY, width: r.width, height: r.height)
+        } else if abs(deg - 270) < 20 {
+            return CGRect(x: 1.0 - r.maxY, y: r.minX, width: r.height, height: r.width)
+        }
+        return r
+    }
+
+    /// Renders ONLY the Y-flipped subtitle ROI strip from `pixelBuffer` into a pre-cropped `CGImage` (4.5x less GPU work than full-frame!).
+    nonisolated static func cgImageForROI(
+        from pixelBuffer: CVPixelBuffer,
+        zone: HardsubCropZone,
+        preferredTransform: CGAffineTransform = .identity
+    ) -> CGImage? {
+        var ci = CIImage(cvPixelBuffer: pixelBuffer)
+        if !preferredTransform.isIdentity {
+            let angle = atan2(preferredTransform.b, preferredTransform.a)
+            let deg = ((angle * 180.0 / .pi).rounded() + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let orientation: CGImagePropertyOrientation
+            if abs(deg - 90) < 20 {
+                orientation = .right
+            } else if abs(deg - 180) < 20 {
+                orientation = .down
+            } else if abs(deg - 270) < 20 {
+                orientation = .left
+            } else {
+                orientation = .up
+            }
+            if orientation != .up {
+                ci = ci.oriented(orientation)
+            }
+        }
+        let ext = ci.extent
+        guard ext.width >= 64, ext.height >= 64 else { return nil }
+        let norm = zone.normalizedTopLeftRect
+        // CoreImage uses bottom-left origin -> flip Y axis (`1.0 - norm.maxY`)!
+        let ciCrop = CGRect(
+            x: floor(ext.minX + norm.minX * ext.width),
+            y: floor(ext.minY + (1.0 - norm.maxY) * ext.height),
+            width: floor(norm.width * ext.width),
+            height: floor(norm.height * ext.height)
+        ).intersection(ext)
+        guard ciCrop.width >= 32, ciCrop.height >= 16 else { return nil }
+        return sharedCIContext.createCGImage(ci, from: ciCrop)
+    }
+
+    /// Captures ONLY the ROI strip of a VLC drawable `UIView` at `scale = 1.0` (15x lighter than `@3x` full-screen `drawHierarchy`).
+    @MainActor
+    static func captureVLCROICGImage(from view: UIView, zone: HardsubCropZone) -> CGImage? {
+        let bounds = view.bounds
+        guard bounds.width > 48, bounds.height > 48 else { return nil }
+        let norm = zone.normalizedTopLeftRect
+        let roiRect = CGRect(
+            x: floor(bounds.minX + norm.minX * bounds.width),
+            y: floor(bounds.minY + norm.minY * bounds.height),
+            width: max(32, floor(norm.width * bounds.width)),
+            height: max(20, floor(norm.height * bounds.height))
+        )
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: roiRect.size, format: fmt)
+        let img = renderer.image { _ in
+            let drawRect = CGRect(
+                x: -roiRect.minX,
+                y: -roiRect.minY,
+                width: bounds.width,
+                height: bounds.height
+            )
+            view.drawHierarchy(in: drawRect, afterScreenUpdates: false)
+        }
+        return img.cgImage
+    }
+
+    /// Crops `cgImage` to `zone` (unless `isPreCroppedROI == true`) and runs Vision `.accurate` OCR returning clean joined hardsub text.
+    nonisolated static func recognizeHardsub(
+        in cgImage: CGImage,
+        zone: HardsubCropZone,
+        language: HardsubSourceLanguage,
+        effectiveLanguages: [String]? = nil,
+        isPreCroppedROI: Bool = false
+    ) -> String? {
         let w = CGFloat(cgImage.width)
         let h = CGFloat(cgImage.height)
-        guard w >= 64, h >= 64 else { return nil }
-        let norm = zone.normalizedTopLeftRect
-        let cropRect = CGRect(
-            x: floor(norm.minX * w),
-            y: floor(norm.minY * h),
-            width: floor(norm.width * w),
-            height: floor(norm.height * h)
-        ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
-        guard cropRect.width >= 32, cropRect.height >= 16,
-              let cropped = cgImage.cropping(to: cropRect) else {
-            return nil
+        let targetCG: CGImage
+        if isPreCroppedROI {
+            guard w >= 32, h >= 16 else { return nil }
+            targetCG = cgImage
+        } else {
+            guard w >= 64, h >= 64 else { return nil }
+            let norm = zone.normalizedTopLeftRect
+            let cropRect = CGRect(
+                x: floor(norm.minX * w),
+                y: floor(norm.minY * h),
+                width: floor(norm.width * w),
+                height: floor(norm.height * h)
+            ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+            guard cropRect.width >= 32, cropRect.height >= 16,
+                  let cropped = cgImage.cropping(to: cropRect) else {
+                return nil
+            }
+            targetCG = cropped
         }
 
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = true
-        req.recognitionLanguages = language.recognitionLanguages
-        req.minimumTextHeight = 0.055
+        req.recognitionLanguages = effectiveLanguages ?? language.recognitionLanguages
+        req.minimumTextHeight = 0.048
 
-        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+        let handler = VNImageRequestHandler(cgImage: targetCG, options: [:])
         do {
             try handler.perform([req])
         } catch {
@@ -205,12 +477,10 @@ enum HardsubOCRHelper {
         }
         guard let obs = req.results, !obs.isEmpty else { return nil }
 
-        // Keep high-confidence horizontal subtitle lines, sorted top-to-bottom (descending Vision minY)
         let lines: [(y: CGFloat, text: String)] = obs.compactMap { item in
-            guard let top = item.topCandidates(1).first, top.confidence >= 0.42 else { return nil }
+            guard let top = item.topCandidates(1).first, top.confidence >= 0.40 else { return nil }
             let clean = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty, clean.count <= 140 else { return nil }
-            // Ignore obvious single-character noise or pure numeric timestamps / channel watermarks
             if clean.count == 1 && clean.unicodeScalars.allSatisfy({ $0.isASCII }) { return nil }
             return (item.boundingBox.midY, clean)
         }
@@ -221,14 +491,21 @@ enum HardsubOCRHelper {
         return joined.isEmpty ? nil : joined
     }
 
-    /// Hybrid Vision + On-Device `PP-OCRv6` hardsub recognizer: uses Apple Vision first and rescues missed/low-confidence
-    /// CJK/English subtitle crops via `LocalAIRuntimeEngine.shared.recognizeTextPPOCR` when `pp-ocrv6-onnx` is installed.
-    static func recognizeHardsubWithLocalFallback(
+    /// Hybrid Vision + On-Device `PP-OCRv6` hardsub recognizer.
+    nonisolated static func recognizeHardsubWithLocalFallback(
         in cgImage: CGImage,
         zone: HardsubCropZone,
-        language: HardsubSourceLanguage
+        language: HardsubSourceLanguage,
+        effectiveLanguages: [String]? = nil,
+        isPreCroppedROI: Bool = false
     ) async -> String? {
-        if let visionText = recognizeHardsub(in: cgImage, zone: zone, language: language) {
+        if let visionText = recognizeHardsub(
+            in: cgImage,
+            zone: zone,
+            language: language,
+            effectiveLanguages: effectiveLanguages,
+            isPreCroppedROI: isPreCroppedROI
+        ) {
             return visionText
         }
         guard language != .vietnamese else { return nil }
@@ -239,14 +516,23 @@ enum HardsubOCRHelper {
 
         let w = CGFloat(cgImage.width)
         let h = CGFloat(cgImage.height)
-        let norm = zone.normalizedTopLeftRect
-        // Tight single-line lower-center subtitle band inside the zone for CTC line recognizer
-        let bandRect = CGRect(
-            x: floor((norm.minX + norm.width * 0.06) * w),
-            y: floor((norm.minY + norm.height * 0.35) * h),
-            width: floor((norm.width * 0.88) * w),
-            height: floor((norm.height * 0.48) * h)
-        ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        let bandRect: CGRect
+        if isPreCroppedROI {
+            bandRect = CGRect(
+                x: floor(w * 0.06),
+                y: floor(h * 0.32),
+                width: floor(w * 0.88),
+                height: floor(h * 0.52)
+            ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        } else {
+            let norm = zone.normalizedTopLeftRect
+            bandRect = CGRect(
+                x: floor((norm.minX + norm.width * 0.06) * w),
+                y: floor((norm.minY + norm.height * 0.35) * h),
+                width: floor((norm.width * 0.88) * w),
+                height: floor((norm.height * 0.48) * h)
+            ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        }
         guard bandRect.width >= 48, bandRect.height >= 16,
               let subCrop = cgImage.cropping(to: bandRect),
               let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: subCrop),
@@ -257,7 +543,7 @@ enum HardsubOCRHelper {
         return pp.text
     }
 
-    static func cgImage(from pixelBuffer: CVPixelBuffer, preferredTransform: CGAffineTransform = .identity) -> CGImage? {
+    nonisolated static func cgImage(from pixelBuffer: CVPixelBuffer, preferredTransform: CGAffineTransform = .identity) -> CGImage? {
         var ci = CIImage(cvPixelBuffer: pixelBuffer)
         if !preferredTransform.isIdentity {
             let angle = atan2(preferredTransform.b, preferredTransform.a)
@@ -279,20 +565,30 @@ enum HardsubOCRHelper {
         return sharedCIContext.createCGImage(ci, from: ci.extent)
     }
 
-    /// Fast 16x4 grayscale luma fingerprint of the hardsub ROI to skip Vision OCR on unchanged video frames.
-    static func roiLumaFingerprint(cgImage: CGImage, zone: HardsubCropZone) -> [UInt8] {
-        let w = CGFloat(cgImage.width)
-        let h = CGFloat(cgImage.height)
-        let norm = zone.normalizedTopLeftRect
-        let cropRect = CGRect(
-            x: floor(norm.minX * w),
-            y: floor(norm.minY * h),
-            width: floor(norm.width * w),
-            height: floor(norm.height * h)
-        ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
-        guard let cropped = cgImage.cropping(to: cropRect) else { return [] }
-        let gw = 16
-        let gh = 4
+    /// Fast `32x8` edge-energy fingerprint on a pre-cropped or full `CGImage` (used for VLC & batch `AVAssetImageGenerator`).
+    nonisolated static func roiLumaFingerprint(
+        cgImage: CGImage,
+        zone: HardsubCropZone,
+        isPreCroppedROI: Bool = false
+    ) -> [UInt8] {
+        let target: CGImage
+        if isPreCroppedROI {
+            target = cgImage
+        } else {
+            let w = CGFloat(cgImage.width)
+            let h = CGFloat(cgImage.height)
+            let norm = zone.normalizedTopLeftRect
+            let cropRect = CGRect(
+                x: floor(norm.minX * w),
+                y: floor(norm.minY * h),
+                width: floor(norm.width * w),
+                height: floor(norm.height * h)
+            ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+            guard let cropped = cgImage.cropping(to: cropRect) else { return [] }
+            target = cropped
+        }
+        let gw = 32
+        let gh = 8
         var pixels = [UInt8](repeating: 0, count: gw * gh)
         guard let ctx = CGContext(
             data: &pixels,
@@ -304,21 +600,24 @@ enum HardsubOCRHelper {
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return [] }
         ctx.interpolationQuality = .low
-        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+        ctx.draw(target, in: CGRect(x: 0, y: 0, width: gw, height: gh))
         return pixels
     }
 
-    static func lumaDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+    nonisolated static func lumaDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
         guard !a.isEmpty, a.count == b.count else { return 255.0 }
         var sum = 0
+        var maxCellDiff = 0
         for i in 0..<a.count {
-            sum += abs(Int(a[i]) - Int(b[i]))
+            let d = abs(Int(a[i]) - Int(b[i]))
+            sum += d
+            if d > maxCellDiff { maxCellDiff = d }
         }
-        return Double(sum) / Double(a.count)
+        let mean = Double(sum) / Double(a.count)
+        return max(mean, Double(maxCellDiff) * 0.22)
     }
 
-    /// Normalized text Dice similarity (`0...1`) for merging adjacent identical/near-identical OCR hardsub frames.
-    static func textSimilarity(_ a: String, _ b: String) -> Double {
+    nonisolated static func textSimilarity(_ a: String, _ b: String) -> Double {
         let na = normalizeForComparison(a)
         let nb = normalizeForComparison(b)
         if na == nb { return 1.0 }
@@ -344,23 +643,68 @@ enum HardsubOCRHelper {
         return Double(2 * overlap) / Double((ca.count - 1) + (cb.count - 1))
     }
 
-    static func normalizeForComparison(_ raw: String) -> String {
+    nonisolated static func normalizeForComparison(_ raw: String) -> String {
         raw.lowercased()
             .replacingOccurrences(of: #"[\s\p{P}]+"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Classifies dominant CJK script markers for guarded `.auto` Vision language narrowing.
+    nonisolated static func classifyCJKScript(in text: String) -> String? {
+        var hasKana = false
+        var hasHangul = false
+        var hanCount = 0
+        var asciiAlphaCount = 0
+        var totalLetters = 0
+
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) {
+                hasKana = true
+                totalLetters += 1
+            } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) {
+                hasHangul = true
+                totalLetters += 1
+            } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                hanCount += 1
+                totalLetters += 1
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
+                asciiAlphaCount += 1
+                totalLetters += 1
+            }
+        }
+        guard totalLetters >= 2 else { return nil }
+        // Never classify mostly-Latin title/credit lines as locking out CJK!
+        if Double(asciiAlphaCount) / Double(totalLetters) > 0.70 {
+            return nil
+        }
+        if hasHangul { return "ko" }
+        if hasKana { return "ja" }
+        if hanCount >= 2 { return "zh" }
+        return nil
+    }
 }
 
-// MARK: - Live Rolling & Batch Hardsub OCR Engine
+// MARK: - Live Rolling 4.5 Hz + Ahead-of-Playhead HLS Lookahead & Batch Hardsub OCR Engine
 
 @MainActor
 @Observable
 final class CinemaHardsubOCREngine {
     var isLiveRunning = false
     var isBatchExtracting = false
-    var cropZone: HardsubCropZone = .bottom24
-    var sourceLanguage: HardsubSourceLanguage = .auto
+    var cropZone: HardsubCropZone = .bottom24 {
+        didSet {
+            lastEdgeSignature = .empty
+            lastAuxEdgeSignature = .empty
+        }
+    }
+    var sourceLanguage: HardsubSourceLanguage = .auto {
+        didSet {
+            resetAutoLanguageNarrowing()
+        }
+    }
     var liveAITranslate = true
+    var translationEngine: LiveSTTTranslationEngine = .aiHybrid
     var targetLanguage: LyricTranslationLanguage = .vi
 
     var liveOriginalText: String = ""
@@ -383,14 +727,32 @@ final class CinemaHardsubOCREngine {
     }
 
     @ObservationIgnored private var liveTask: Task<Void, Never>?
+    @ObservationIgnored private var auxLookaheadTask: Task<Void, Never>?
     @ObservationIgnored private var batchTask: Task<Void, Never>?
     @ObservationIgnored private var videoOutput: AVPlayerItemVideoOutput?
     @ObservationIgnored private weak var attachedItem: AVPlayerItem?
+    @ObservationIgnored private var transformLoadedForItemID: ObjectIdentifier?
     @ObservationIgnored private var attachedTransform: CGAffineTransform = .identity
+
+    // Single auxiliary muted lookahead HLS AVPlayer mutex (disabled in Shorts & under serious thermal state)
+    @ObservationIgnored private var auxPlayer: AVPlayer?
+    @ObservationIgnored private var auxVideoOutput: AVPlayerItemVideoOutput?
+    @ObservationIgnored private var auxStreamKey: String = ""
+
+    @ObservationIgnored private var lastEdgeSignature: ROIGlyphEdgeSignature = .empty
+    @ObservationIgnored private var lastAuxEdgeSignature: ROIGlyphEdgeSignature = .empty
     @ObservationIgnored private var lastFingerprint: [UInt8] = []
     @ObservationIgnored private var translationCache: [String: String] = [:]
     @ObservationIgnored private var translationOrder: [String] = []
-    @ObservationIgnored private var translateTask: Task<Void, Never>?
+    @ObservationIgnored private var inFlightTranslations: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingCuesForOriginal: [String: [SubtitleCue]] = [:]
+    @ObservationIgnored private var recentDialogueHistory: [(source: String, translated: String)] = []
+    @ObservationIgnored private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
+
+    // Guarded `.auto` language narrowing counters
+    @ObservationIgnored private var autoScriptCounts: [String: Int] = [:]
+    @ObservationIgnored private var narrowedRecognitionLanguages: [String]? = nil
+
     @ObservationIgnored private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
 
     init() {
@@ -399,8 +761,9 @@ final class CinemaHardsubOCREngine {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            // Synchronously halt Metal CIContext OCR BEFORE iOS enters background/PiP (prevents background GPU SIGKILL!)
+            // Synchronously halt Metal CIContext OCR & flush pending SRT edits BEFORE iOS enters background/PiP!
             MainActor.assumeIsolated {
+                SubtitleEditStore.flushPendingSaves()
                 guard let self, self.isLiveRunning else { return }
                 self.stopLive()
             }
@@ -413,15 +776,59 @@ final class CinemaHardsubOCREngine {
         }
     }
 
+    func setTranslationContextProvider(_ provider: (@MainActor () -> LiveSTTTranslationContext)?) {
+        translationContextProvider = provider
+    }
+
+    private func resetAutoLanguageNarrowing() {
+        autoScriptCounts.removeAll()
+        narrowedRecognitionLanguages = nil
+    }
+
+    private func effectiveRecognitionLanguages() -> [String] {
+        if sourceLanguage == .auto, let narrowed = narrowedRecognitionLanguages {
+            return narrowed
+        }
+        return sourceLanguage.recognitionLanguages
+    }
+
+    private func observeRecognizedLineForAutoNarrowing(_ text: String) {
+        guard sourceLanguage == .auto, narrowedRecognitionLanguages == nil else { return }
+        guard let script = HardsubOCRHelper.classifyCJKScript(in: text) else { return }
+        let next = (autoScriptCounts[script] ?? 0) + 1
+        autoScriptCounts[script] = next
+        if script == "ko" && next >= 5 {
+            narrowedRecognitionLanguages = ["ko-KR", "en-US"]
+        } else if script == "ja" && next >= 5 {
+            narrowedRecognitionLanguages = ["ja-JP", "en-US"]
+        } else if script == "zh" && next >= 6 && (autoScriptCounts["ja"] ?? 0) == 0 {
+            narrowedRecognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        }
+    }
+
     private func cacheTranslation(_ translated: String, for original: String) {
         if translationCache[original] == nil {
             translationOrder.append(original)
-            if translationOrder.count > 256 {
+            if translationOrder.count > 384 {
                 let evict = translationOrder.removeFirst()
                 translationCache.removeValue(forKey: evict)
             }
         }
         translationCache[original] = translated
+    }
+
+    private func recordDialogueHistory(source: String, translated: String) {
+        let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, !t.isEmpty else { return }
+        if recentDialogueHistory.last?.source == s {
+            recentDialogueHistory[recentDialogueHistory.count - 1] = (s, t)
+        } else {
+            recentDialogueHistory.append((s, t))
+            if recentDialogueHistory.count > 6 {
+                recentDialogueHistory.removeFirst(recentDialogueHistory.count - 6)
+            }
+        }
     }
 
     func startLive(
@@ -450,90 +857,126 @@ final class CinemaHardsubOCREngine {
         vlcDrawable: @escaping @MainActor () -> UIView?,
         currentTime: @escaping @MainActor () -> Double,
         isPlaying: @escaping @MainActor () -> Bool,
+        playbackRate: (@MainActor () -> Double)? = nil,
+        isScrubbing: (@MainActor () -> Bool)? = nil,
+        lookaheadStreamProvider: (@MainActor () -> (url: URL?, headers: [String: String], allowLookahead: Bool))? = nil,
         aiConfigProvider: @escaping @MainActor () async -> AIGatewayConfig,
         onCueDiscovered: @escaping @MainActor (SubtitleCue, String?) -> Void
     ) {
         stopLive()
         isLiveRunning = true
+        lastEdgeSignature = .empty
+        lastAuxEdgeSignature = .empty
         lastFingerprint = []
+        resetAutoLanguageNarrowing()
         liveOriginalText = ""
         liveTranslatedText = ""
-        statusMessage = "Đang quét phụ đề cứng (Hardsub OCR)…"
+        statusMessage = "Đang quét phụ đề cứng 4.5Hz + AI…"
 
         if !usingVLC() {
             attachVideoOutputIfNeeded(to: playerProvider().currentItem)
+        }
+
+        if let lookaheadStreamProvider {
+            startAuxiliaryHLSLookaheadLoop(
+                usingVLC: usingVLC,
+                currentTime: currentTime,
+                isPlaying: isPlaying,
+                playbackRate: playbackRate ?? { 1.0 },
+                isScrubbing: isScrubbing ?? { false },
+                streamProvider: lookaheadStreamProvider,
+                aiConfigProvider: aiConfigProvider,
+                onCueDiscovered: onCueDiscovered
+            )
         }
 
         liveTask = Task { [weak self] in
             guard let self else { return }
             var activeCueStart: Double = 0
             var activeCueText: String = ""
-            var activeCueID: Int = Int(Date().timeIntervalSince1970) & 0xFFFF
+            var activeCueID: Int = Int(Date().timeIntervalSince1970 * 10) & 0x7FFFF
+            var consecutiveBlankTicks: Int = 0
+            var ticksSinceLastOCR: Int = 0
 
             while !Task.isCancelled && self.isLiveRunning {
-                try? await Task.sleep(nanoseconds: 550_000_000)
+                try? await Task.sleep(nanoseconds: 220_000_000) // ~4.55 Hz high-cadence scan
                 guard !Task.isCancelled && self.isLiveRunning else { break }
                 guard UIApplication.shared.applicationState == .active else { continue }
+                if isScrubbing?() == true { continue }
                 guard isPlaying() else { continue }
 
                 let t = currentTime()
                 let zone = self.cropZone
                 let lang = self.sourceLanguage
+                let effLangs = self.effectiveRecognitionLanguages()
 
-                var frameCG: CGImage? = nil
+                var roiCG: CGImage? = nil
+                var frameLooksBlank = false
+                var frameUnchanged = false
+
                 if usingVLC() {
-                    if let view = vlcDrawable(), view.bounds.width > 32, view.bounds.height > 32 {
-                        let renderer = UIGraphicsImageRenderer(bounds: view.bounds)
-                        let img = renderer.image { _ in
-                            view.drawHierarchy(in: view.bounds, afterScreenUpdates: false)
+                    if let view = vlcDrawable(),
+                       let captured = HardsubOCRHelper.captureVLCROICGImage(from: view, zone: zone) {
+                        let prevFP = self.lastFingerprint
+                        let nextFP = HardsubOCRHelper.roiLumaFingerprint(cgImage: captured, zone: zone, isPreCroppedROI: true)
+                        self.lastFingerprint = nextFP
+                        if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, nextFP) < 3.4 && ticksSinceLastOCR < 7 {
+                            frameUnchanged = true
+                        } else {
+                            roiCG = captured
                         }
-                        frameCG = img.cgImage
+                    } else {
+                        continue
                     }
                 } else {
                     let curItem = playerProvider().currentItem
                     self.attachVideoOutputIfNeeded(to: curItem)
-                    if let curItem, let track = try? await curItem.asset.loadTracks(withMediaType: .video).first,
-                       let tr = try? await track.load(.preferredTransform) {
-                        self.attachedTransform = tr
+                    await self.ensurePreferredTransformLoadedOnce(for: curItem)
+                    guard let output = self.videoOutput else { continue }
+                    let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
+                    guard output.hasNewPixelBuffer(forItemTime: hostTime),
+                          let pb = output.copyPixelBuffer(forItemTime: hostTime, itemTimeForDisplay: nil) else {
+                        continue
                     }
-                    if let output = self.videoOutput {
-                        let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
-                        if output.hasNewPixelBuffer(forItemTime: hostTime),
-                           let pb = output.copyPixelBuffer(forItemTime: hostTime, itemTimeForDisplay: nil) {
-                            frameCG = HardsubOCRHelper.cgImage(from: pb, preferredTransform: self.attachedTransform)
+
+                    let tr = self.attachedTransform
+                    let prevSig = self.lastEdgeSignature
+                    if let sig = HardsubOCRHelper.computeROIGlyphEdgeSignature(
+                        pixelBuffer: pb,
+                        zone: zone,
+                        preferredTransform: tr
+                    ) {
+                        self.lastEdgeSignature = sig
+                        if sig.isBlankDialogueFree {
+                            frameLooksBlank = true
+                        } else if !prevSig.bins.isEmpty
+                            && !activeCueText.isEmpty
+                            && HardsubOCRHelper.signatureDistance(prevSig, sig) < 0.032
+                            && ticksSinceLastOCR < 7 {
+                            frameUnchanged = true
+                        } else {
+                            roiCG = HardsubOCRHelper.cgImageForROI(from: pb, zone: zone, preferredTransform: tr)
                         }
+                    } else {
+                        roiCG = HardsubOCRHelper.cgImageForROI(from: pb, zone: zone, preferredTransform: tr)
                     }
                 }
 
-                guard let cg = frameCG else { continue }
-                let prevFP = self.lastFingerprint
-                let (nextFP, recognized): ([UInt8], String?) = await Task.detached(priority: .userInitiated) {
-                    let fp = HardsubOCRHelper.roiLumaFingerprint(cgImage: cg, zone: zone)
-                    if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, fp) < 4.2 {
-                        return (fp, nil)
-                    }
-                    let text = await HardsubOCRHelper.recognizeHardsubWithLocalFallback(in: cg, zone: zone, language: lang)
-                    return (fp, text)
-                }.value
+                if frameUnchanged {
+                    ticksSinceLastOCR += 1
+                    continue
+                }
 
-                guard !Task.isCancelled && self.isLiveRunning else { break }
-                self.lastFingerprint = nextFP
-
-                // If frame luma didn't change, keep existing caption alive without re-OCR
-                if recognized == nil {
-                    if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, nextFP) < 4.2 {
-                        continue
-                    }
-                    // ROI changed significantly and no text was detected -> clear live line
-                    if !activeCueText.isEmpty {
+                if frameLooksBlank {
+                    consecutiveBlankTicks += 1
+                    if consecutiveBlankTicks >= 1 && !activeCueText.isEmpty {
                         let finalCue = SubtitleCue(
                             id: activeCueID,
                             start: activeCueStart,
-                            end: max(t, activeCueStart + 0.8),
+                            end: max(t, activeCueStart + 0.55),
                             text: activeCueText
                         )
-                        let cachedTrans = self.translationCache[activeCueText]
-                        onCueDiscovered(finalCue, cachedTrans)
+                        onCueDiscovered(finalCue, self.translationCache[activeCueText])
                         activeCueText = ""
                         self.liveOriginalText = ""
                         self.liveTranslatedText = ""
@@ -542,42 +985,76 @@ final class CinemaHardsubOCREngine {
                     continue
                 }
 
-                guard let text = recognized else { continue }
-                let sim = HardsubOCRHelper.textSimilarity(activeCueText, text)
-                if !activeCueText.isEmpty && sim >= 0.76 {
-                    // Same subtitle still on screen — extend cleanly
+                guard let cg = roiCG else { continue }
+                ticksSinceLastOCR = 0
+                let recognized: String? = await Task.detached(priority: .userInitiated) {
+                    await HardsubOCRHelper.recognizeHardsubWithLocalFallback(
+                        in: cg,
+                        zone: zone,
+                        language: lang,
+                        effectiveLanguages: effLangs,
+                        isPreCroppedROI: true
+                    )
+                }.value
+
+                guard !Task.isCancelled && self.isLiveRunning else { break }
+
+                guard let text = recognized else {
+                    consecutiveBlankTicks += 1
+                    if consecutiveBlankTicks >= 2 && !activeCueText.isEmpty {
+                        let finalCue = SubtitleCue(
+                            id: activeCueID,
+                            start: activeCueStart,
+                            end: max(t, activeCueStart + 0.55),
+                            text: activeCueText
+                        )
+                        onCueDiscovered(finalCue, self.translationCache[activeCueText])
+                        activeCueText = ""
+                        self.liveOriginalText = ""
+                        self.liveTranslatedText = ""
+                        self.liveCaptionKey = ""
+                    }
                     continue
                 }
 
-                // Commit previous cue before starting the new one
+                consecutiveBlankTicks = 0
+                self.observeRecognizedLineForAutoNarrowing(text)
+
+                let sim = HardsubOCRHelper.textSimilarity(activeCueText, text)
+                if !activeCueText.isEmpty && sim >= 0.78 {
+                    // Keep active subtitle on screen; if translation finished in background, sync it
+                    if self.liveTranslatedText.isEmpty, let hit = self.translationCache[activeCueText] ?? self.translationCache[text] {
+                        self.liveTranslatedText = hit
+                    }
+                    continue
+                }
+
+                // Commit previous cue with exact end time before displaying the new line
                 if !activeCueText.isEmpty {
                     let prevCue = SubtitleCue(
                         id: activeCueID,
                         start: activeCueStart,
-                        end: max(t, activeCueStart + 0.6),
+                        end: max(t, activeCueStart + 0.45),
                         text: activeCueText
                     )
                     onCueDiscovered(prevCue, self.translationCache[activeCueText])
                 }
 
                 activeCueID &+= 1
-                activeCueStart = max(0, t - 0.25)
+                activeCueStart = max(0, t - 0.14)
                 activeCueText = text
                 self.liveOriginalText = text
                 self.liveCaptionKey = "hs-\(activeCueID)-\(Int(activeCueStart * 10))"
 
+                let immediateCue = SubtitleCue(id: activeCueID, start: activeCueStart, end: activeCueStart + 2.8, text: text)
                 if let cached = self.translationCache[text] {
                     self.liveTranslatedText = cached
-                    onCueDiscovered(
-                        SubtitleCue(id: activeCueID, start: activeCueStart, end: activeCueStart + 3.0, text: text),
-                        cached
-                    )
+                    onCueDiscovered(immediateCue, cached)
                 } else {
                     self.liveTranslatedText = ""
-                    let immediateCue = SubtitleCue(id: activeCueID, start: activeCueStart, end: activeCueStart + 3.0, text: text)
                     onCueDiscovered(immediateCue, nil)
                     if self.liveAITranslate {
-                        self.translateLiveLine(
+                        self.enqueueLineTranslation(
                             cue: immediateCue,
                             aiConfigProvider: aiConfigProvider,
                             onTranslated: onCueDiscovered
@@ -588,53 +1065,384 @@ final class CinemaHardsubOCREngine {
         }
     }
 
-    private func translateLiveLine(
+    // MARK: - Sequential Forward Muted Auxiliary HLS Lookahead (`[t + 3.5s .. t + 10.5s]`, Zero Seek Loop!)
+
+    private func startAuxiliaryHLSLookaheadLoop(
+        usingVLC: @escaping @MainActor () -> Bool,
+        currentTime: @escaping @MainActor () -> Double,
+        isPlaying: @escaping @MainActor () -> Bool,
+        playbackRate: @escaping @MainActor () -> Double,
+        isScrubbing: @escaping @MainActor () -> Bool,
+        streamProvider: @escaping @MainActor () -> (url: URL?, headers: [String: String], allowLookahead: Bool),
+        aiConfigProvider: @escaping @MainActor () async -> AIGatewayConfig,
+        onCueDiscovered: @escaping @MainActor (SubtitleCue, String?) -> Void
+    ) {
+        auxLookaheadTask?.cancel()
+        auxLookaheadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var auxOpenText: String = ""
+            var auxOpenStart: Double = 0
+            var auxCueSeq: Int = 500_000
+            var lastRepositionAt: Date = .distantPast
+            var auxBlankTicks: Int = 0
+
+            while !Task.isCancelled && self.isLiveRunning {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                guard !Task.isCancelled && self.isLiveRunning else { break }
+                guard UIApplication.shared.applicationState == .active else {
+                    self.auxPlayer?.pause()
+                    continue
+                }
+
+                // Thermal & mode safety gate
+                if ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+                    self.teardownAuxiliaryLookaheadPlayer()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+                if usingVLC() || isScrubbing() || !isPlaying() {
+                    self.auxPlayer?.pause()
+                    continue
+                }
+
+                let info = streamProvider()
+                guard info.allowLookahead,
+                      let streamURL = info.url,
+                      HLSAdCleaner.isHLSURL(streamURL) else {
+                    self.teardownAuxiliaryLookaheadPlayer()
+                    continue
+                }
+                // Only run lookahead on VOD HLS (live IPTV streams have no future segments!)
+                if let table = MeineHLSResourceLoader.shared.segmentTable(forStreamURL: streamURL), !table.isVOD {
+                    self.teardownAuxiliaryLookaheadPlayer()
+                    continue
+                }
+
+                self.ensureAuxiliaryLookaheadPlayer(for: streamURL, headers: info.headers)
+                guard let aux = self.auxPlayer,
+                      let auxItem = aux.currentItem,
+                      auxItem.status == .readyToPlay,
+                      let auxOut = self.auxVideoOutput else {
+                    continue
+                }
+
+                let mainT = max(0, currentTime())
+                let auxT = max(0, aux.currentTime().seconds.isFinite ? aux.currentTime().seconds : 0)
+                let desiredScanRate = Float(min(2.25, max(1.65, playbackRate() + 0.55)))
+
+                // Reposition ONLY when out of window `[mainT + 1.6s .. mainT + 22s]`, with 2.2s cooldown (never seek-loop!)
+                if (auxT < mainT + 1.6 || auxT > mainT + 22.0) && Date().timeIntervalSince(lastRepositionAt) >= 2.2 {
+                    lastRepositionAt = Date()
+                    let target = CMTime(seconds: mainT + 3.8, preferredTimescale: 600)
+                    let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
+                    aux.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+                    if aux.rate != desiredScanRate {
+                        aux.rate = desiredScanRate
+                    }
+                    continue
+                }
+
+                // Horizon throttle: pause once `10.5s` ahead, resume smoothly when within `6.5s` ahead
+                if auxT > mainT + 10.5 {
+                    if aux.rate != 0 { aux.pause() }
+                    continue
+                } else if aux.rate == 0 && auxT <= mainT + 7.5 {
+                    aux.rate = desiredScanRate
+                } else if aux.rate > 0 && abs(aux.rate - desiredScanRate) > 0.1 {
+                    aux.rate = desiredScanRate
+                }
+
+                let itemTime = auxOut.itemTime(forHostTime: CACurrentMediaTime())
+                guard auxOut.hasNewPixelBuffer(forItemTime: itemTime),
+                      let pb = auxOut.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
+                    continue
+                }
+
+                let cueTimestamp = itemTime.seconds.isFinite && itemTime.seconds > 0 ? itemTime.seconds : auxT
+                let zone = self.cropZone
+                let lang = self.sourceLanguage
+                let effLangs = self.effectiveRecognitionLanguages()
+                let prevSig = self.lastAuxEdgeSignature
+
+                if let sig = HardsubOCRHelper.computeROIGlyphEdgeSignature(pixelBuffer: pb, zone: zone) {
+                    self.lastAuxEdgeSignature = sig
+                    if sig.isBlankDialogueFree {
+                        auxBlankTicks += 1
+                        if auxBlankTicks >= 1 && !auxOpenText.isEmpty {
+                            auxCueSeq &+= 1
+                            let committed = SubtitleCue(
+                                id: auxCueSeq,
+                                start: auxOpenStart,
+                                end: max(cueTimestamp, auxOpenStart + 0.65),
+                                text: auxOpenText
+                            )
+                            onCueDiscovered(committed, self.translationCache[auxOpenText])
+                            auxOpenText = ""
+                        }
+                        continue
+                    }
+                    if !prevSig.bins.isEmpty && !auxOpenText.isEmpty && HardsubOCRHelper.signatureDistance(prevSig, sig) < 0.034 {
+                        continue
+                    }
+                }
+
+                guard let roiCG = HardsubOCRHelper.cgImageForROI(from: pb, zone: zone) else { continue }
+                let recognized: String? = await Task.detached(priority: .utility) {
+                    HardsubOCRHelper.recognizeHardsub(
+                        in: roiCG,
+                        zone: zone,
+                        language: lang,
+                        effectiveLanguages: effLangs,
+                        isPreCroppedROI: true
+                    )
+                }.value
+
+                guard !Task.isCancelled && self.isLiveRunning else { break }
+
+                guard let text = recognized else {
+                    auxBlankTicks += 1
+                    if auxBlankTicks >= 2 && !auxOpenText.isEmpty {
+                        auxCueSeq &+= 1
+                        let committed = SubtitleCue(
+                            id: auxCueSeq,
+                            start: auxOpenStart,
+                            end: max(cueTimestamp, auxOpenStart + 0.65),
+                            text: auxOpenText
+                        )
+                        onCueDiscovered(committed, self.translationCache[auxOpenText])
+                        auxOpenText = ""
+                    }
+                    continue
+                }
+
+                auxBlankTicks = 0
+                self.observeRecognizedLineForAutoNarrowing(text)
+
+                if !auxOpenText.isEmpty && HardsubOCRHelper.textSimilarity(auxOpenText, text) >= 0.78 {
+                    continue
+                }
+
+                if !auxOpenText.isEmpty {
+                    auxCueSeq &+= 1
+                    let prevCommitted = SubtitleCue(
+                        id: auxCueSeq,
+                        start: auxOpenStart,
+                        end: max(cueTimestamp, auxOpenStart + 0.55),
+                        text: auxOpenText
+                    )
+                    onCueDiscovered(prevCommitted, self.translationCache[auxOpenText])
+                }
+
+                auxOpenStart = max(0, cueTimestamp - 0.12)
+                auxOpenText = text
+                auxCueSeq &+= 1
+                let lookaheadCue = SubtitleCue(
+                    id: auxCueSeq,
+                    start: auxOpenStart,
+                    end: auxOpenStart + 2.8,
+                    text: text
+                )
+                if let cached = self.translationCache[text] {
+                    onCueDiscovered(lookaheadCue, cached)
+                } else {
+                    onCueDiscovered(lookaheadCue, nil)
+                    if self.liveAITranslate {
+                        self.enqueueLineTranslation(
+                            cue: lookaheadCue,
+                            aiConfigProvider: aiConfigProvider,
+                            onTranslated: onCueDiscovered
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func ensureAuxiliaryLookaheadPlayer(for streamURL: URL, headers: [String: String]) {
+        let key = streamURL.absoluteString
+        if auxStreamKey == key, auxPlayer != nil { return }
+        teardownAuxiliaryLookaheadPlayer()
+        auxStreamKey = key
+
+        let safeHeaders = MeineHLSResourceLoader.segmentSafeHeaders(from: headers, for: streamURL)
+        var assetOpts: [String: Any] = [:]
+        if !safeHeaders.isEmpty {
+            assetOpts["AVURLAssetHTTPHeaderFieldsKey"] = safeHeaders
+        }
+        let asset = AVURLAsset(url: streamURL, options: assetOpts.isEmpty ? nil : assetOpts)
+        if MeineHLSResourceLoader.isCustomHLSScheme(streamURL) {
+            asset.resourceLoader.setDelegate(MeineHLSResourceLoader.shared, queue: MeineHLSResourceLoader.shared.loaderQueue)
+        }
+        let item = AVPlayerItem(asset: asset)
+        item.preferredPeakBitRate = 900_000
+        item.preferredForwardBufferDuration = 8.0
+
+        let outAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        ]
+        let out = AVPlayerItemVideoOutput(pixelBufferAttributes: outAttrs)
+        item.add(out)
+
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        player.automaticallyWaitsToMinimizeStalling = true
+        if #available(iOS 15.0, *) {
+            player.audiovisualBackgroundPlaybackPolicy = .pauses
+        }
+        self.auxVideoOutput = out
+        self.auxPlayer = player
+    }
+
+    private func teardownAuxiliaryLookaheadPlayer() {
+        auxPlayer?.pause()
+        if let out = auxVideoOutput, let item = auxPlayer?.currentItem {
+            item.remove(out)
+        }
+        auxPlayer?.replaceCurrentItem(with: nil)
+        auxVideoOutput = nil
+        auxPlayer = nil
+        auxStreamKey = ""
+        lastAuxEdgeSignature = .empty
+    }
+
+    // MARK: - Non-Cancelling Concurrent Line Translation (`inFlightTranslations`, Instant Google + Contextual AI Upgrade)
+
+    private func enqueueLineTranslation(
         cue: SubtitleCue,
         aiConfigProvider: @escaping @MainActor () async -> AIGatewayConfig,
         onTranslated: @escaping @MainActor (SubtitleCue, String?) -> Void
     ) {
-        translateTask?.cancel()
-        let line = cue.text
+        let line = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return }
+
+        if let cached = translationCache[line] {
+            onTranslated(cue, cached)
+            return
+        }
+
+        // Coalesce identical lines discovered by lookahead & live scanner without ever cancelling!
+        pendingCuesForOriginal[line, default: []].append(cue)
+        if inFlightTranslations[line] != nil {
+            return
+        }
+
+        // Bound concurrency to 8 simultaneous lines; evict oldest key reference without cancelling if over cap
+        if inFlightTranslations.count >= 8, let oldestKey = inFlightTranslations.keys.first {
+            inFlightTranslations.removeValue(forKey: oldestKey)
+        }
+
         let targetLang = targetLanguage
-        translateTask = Task { [weak self] in
+        let preferredEngine = translationEngine
+        let sourceLangTitle = sourceLanguage == .auto ? "Ngôn ngữ gốc trong phim" : sourceLanguage.title
+        let historySnap = recentDialogueHistory
+        let ctxSnap = translationContextProvider?() ?? LiveSTTTranslationContext()
+
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                self.inFlightTranslations.removeValue(forKey: line)
+                self.pendingCuesForOriginal.removeValue(forKey: line)
+            }
+
             let cfg = await aiConfigProvider()
             guard !Task.isCancelled else { return }
-            do {
-                let translated: String
-                if !cfg.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cfg.allowsKeylessRequest {
-                    let sys = "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Chỉ trả về duy nhất câu dịch sang \(targetLang.title), tự nhiên, ngắn gọn, không giải thích."
-                    translated = try await AIGatewayClient.shared.completePrompt(
-                        system: sys,
-                        user: line,
-                        using: cfg,
-                        timeoutSeconds: 12
-                    ).trimmingCharacters(in: .whitespacesAndNewlines)
-                } else {
-                    let batch = try await NonAITranslator.translateGoogleWeb([line])
-                    translated = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hasAI: Bool = {
+                if ctxSnap.hasConfiguredAI { return true }
+                let trimmedKey = cfg.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedBase = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedModel = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmedBase.isEmpty && !trimmedModel.isEmpty && (!trimmedKey.isEmpty || cfg.allowsKeylessRequest)
+            }()
+            let effConfig = ctxSnap.hasConfiguredAI ? ctxSnap.aiConfig : cfg
+            let effEngine = LiveAudioSubtitleEngine.resolveEffectiveTranslationEngine(
+                preferred: preferredEngine,
+                hasConfiguredAI: hasAI
+            )
+
+            func broadcastTranslation(_ translated: String, recordHistory: Bool) {
+                let clean = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return }
+                self.cacheTranslation(clean, for: line)
+                if recordHistory {
+                    self.recordDialogueHistory(source: line, translated: clean)
                 }
-                guard !Task.isCancelled, !translated.isEmpty else { return }
-                self.cacheTranslation(translated, for: line)
-                if self.liveOriginalText == line {
-                    self.liveTranslatedText = translated
-                    self.liveCaptionKey = "hs-tr-\(cue.id)"
+                if self.liveOriginalText == line || HardsubOCRHelper.textSimilarity(self.liveOriginalText, line) >= 0.86 {
+                    self.liveTranslatedText = clean
+                    self.liveCaptionKey = "hs-tr-\(cue.id)-\(clean.hashValue & 0xFFFF)"
                 }
-                onTranslated(cue, translated)
-            } catch {
-                // Keep original OCR text visible if translation fails
+                let waitingCues = self.pendingCuesForOriginal[line] ?? [cue]
+                for c in waitingCues {
+                    onTranslated(c, clean)
+                }
+            }
+
+            // Stage 1 (`.googleFast` or `.aiHybrid`): ultra-fast ~100ms Google draft so subtitle never lags behind video!
+            var appliedDraft = false
+            if effEngine == .googleFast || effEngine == .aiHybrid {
+                if let batch = try? await NonAITranslator.translateGoogleWeb([line], targetLang: targetLang.rawValue),
+                   let draft = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !draft.isEmpty {
+                    appliedDraft = true
+                    broadcastTranslation(draft, recordHistory: effEngine == .googleFast)
+                }
+            }
+
+            // Stage 2 (`.ai` or `.aiHybrid`): character/context-aware AI refinement upgrading the cue in-place
+            if effEngine == .ai || effEngine == .aiHybrid {
+                do {
+                    let aiText: String
+                    if targetLang == .vi {
+                        aiText = try await AIGatewayClient.shared.translateLiveSubtitle(
+                            phrase: line,
+                            sourceLanguage: sourceLangTitle,
+                            movieTitle: ctxSnap.movieTitle,
+                            context: ctxSnap.storyContext,
+                            recentHistory: historySnap,
+                            using: effConfig
+                        )
+                    } else {
+                        let sys = "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Chỉ trả về duy nhất câu dịch sang \(targetLang.title), tự nhiên, ngắn gọn, không giải thích."
+                        aiText = try await AIGatewayClient.shared.completePrompt(
+                            system: sys,
+                            user: line,
+                            using: effConfig,
+                            timeoutSeconds: 12
+                        )
+                    }
+                    let cleanAI = aiText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanAI.isEmpty {
+                        broadcastTranslation(cleanAI, recordHistory: true)
+                    }
+                } catch {
+                    if !appliedDraft,
+                       let batch = try? await NonAITranslator.translateGoogleWeb([line], targetLang: targetLang.rawValue),
+                       let fallback = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !fallback.isEmpty {
+                        broadcastTranslation(fallback, recordHistory: true)
+                    }
+                }
             }
         }
+        inFlightTranslations[line] = task
     }
 
     func stopLive() {
         isLiveRunning = false
         liveTask?.cancel()
         liveTask = nil
-        translateTask?.cancel()
-        translateTask = nil
+        auxLookaheadTask?.cancel()
+        auxLookaheadTask = nil
+        for (_, t) in inFlightTranslations {
+            t.cancel()
+        }
+        inFlightTranslations.removeAll()
+        pendingCuesForOriginal.removeAll()
+        teardownAuxiliaryLookaheadPlayer()
         attachedTransform = .identity
+        transformLoadedForItemID = nil
+        lastEdgeSignature = .empty
         detachVideoOutput()
+        SubtitleEditStore.flushPendingSaves()
         liveOriginalText = ""
         liveTranslatedText = ""
         liveCaptionKey = ""
@@ -646,7 +1454,7 @@ final class CinemaHardsubOCREngine {
     func startBatchExtraction(
         asset: AVAsset,
         duration: Double,
-        stepSeconds: Double = 1.2,
+        stepSeconds: Double = 1.0,
         onComplete: @escaping @MainActor ([SubtitleCue]) -> Void
     ) {
         cancelBatchExtraction()
@@ -668,12 +1476,12 @@ final class CinemaHardsubOCREngine {
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 960, height: 540)
-            let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
+            let tol = CMTime(seconds: 0.22, preferredTimescale: 600)
             generator.requestedTimeToleranceBefore = tol
             generator.requestedTimeToleranceAfter = tol
 
             var sampleTimes: [Double] = []
-            var t = 0.5
+            var t = 0.4
             while t < duration {
                 sampleTimes.append(t)
                 t += step
@@ -701,7 +1509,7 @@ final class CinemaHardsubOCREngine {
                     let prevFP = lastFP
                     let (fp, text, unchanged): ([UInt8], String?, Bool) = await Task.detached(priority: .utility) {
                         let nextFP = HardsubOCRHelper.roiLumaFingerprint(cgImage: cg, zone: zone)
-                        if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, nextFP) < 3.8 {
+                        if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, nextFP) < 3.4 {
                             return (nextFP, nil, true)
                         }
                         let recognized = await HardsubOCRHelper.recognizeHardsubWithLocalFallback(in: cg, zone: zone, language: lang)
@@ -712,9 +1520,8 @@ final class CinemaHardsubOCREngine {
                     if unchanged {
                         if openText != nil { openEnd = sec + step }
                     } else if let text {
-                        if let cur = openText, HardsubOCRHelper.textSimilarity(cur, text) >= 0.76 {
+                        if let cur = openText, HardsubOCRHelper.textSimilarity(cur, text) >= 0.78 {
                             openEnd = sec + step
-                            // Keep the longer/clearer OCR capture of the same line
                             if text.count > cur.count { openText = text }
                         } else {
                             if let cur = openText {
@@ -779,12 +1586,26 @@ final class CinemaHardsubOCREngine {
         cancelBatchExtraction()
     }
 
+    private func ensurePreferredTransformLoadedOnce(for item: AVPlayerItem?) async {
+        guard let item else { return }
+        let oid = ObjectIdentifier(item)
+        guard transformLoadedForItemID != oid else { return }
+        transformLoadedForItemID = oid
+        if let track = try? await item.asset.loadTracks(withMediaType: .video).first,
+           let tr = try? await track.load(.preferredTransform) {
+            attachedTransform = tr
+        } else {
+            attachedTransform = .identity
+        }
+    }
+
     private func attachVideoOutputIfNeeded(to item: AVPlayerItem?) {
         guard let item else { return }
         if attachedItem === item, videoOutput != nil { return }
         detachVideoOutput()
+        // Bi-planar full-range YpCbCr (`420f`) avoids per-frame YUV->32BGRA conversion overhead and exposes Plane-0 Luma directly!
         let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
         ]
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
         item.add(output)
@@ -798,6 +1619,7 @@ final class CinemaHardsubOCREngine {
         }
         videoOutput = nil
         attachedItem = nil
+        transformLoadedForItemID = nil
     }
 }
 

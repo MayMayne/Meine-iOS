@@ -1,7 +1,7 @@
 {
   "id": "keiyoushi.meine.manga",
   "name": "Keiyoushi (Truyện Tranh)",
-  "version": "5.19",
+  "version": "5.40",
   "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json",
   "passwordProtected": false,
   "design": {
@@ -19,8 +19,9 @@
       "kind": "wpManga",
       "enabled": true,
       "config": {
-        "baseURL": "https://dualeotruyenxm.com",
+        "baseURL": "https://dualeotruyenzp.com",
         "mirrors": [
+          "https://dualeotruyenxm.com",
           "https://dualeotruyentj.com"
         ],
         "lang": "vi",
@@ -42,10 +43,9 @@
       "kind": "wpManga",
       "enabled": true,
       "config": {
-        "baseURL": "https://nettruyenviet10.com",
+        "baseURL": "https://nettruyenar.com",
         "mirrors": [
-          "https://nettruyenviet11.com",
-          "https://nettruyenar.com"
+          "https://nettruyenviet10.com"
         ],
         "lang": "vi",
         "sourceName": "NetTruyen (Web VI)"

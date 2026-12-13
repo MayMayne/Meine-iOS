@@ -62,6 +62,9 @@ final class MediaRemoteCoordinator {
         var onNext: (@MainActor () -> Void)?
         var onPrevious: (@MainActor () -> Void)?
         var onSeek: (@MainActor (Double) -> Void)?
+        var onSkipBackward: (@MainActor (Double) -> Void)? = nil
+        var onSkipForward: (@MainActor (Double) -> Void)? = nil
+        var preferSkipIntervals: (@MainActor () -> Bool)? = nil
     }
 
     static let shared = MediaRemoteCoordinator()
@@ -91,6 +94,10 @@ final class MediaRemoteCoordinator {
         syncEnabledState()
     }
 
+    func refreshCommands() {
+        syncEnabledState()
+    }
+
     private func currentHandlers() -> Handlers? {
         if activeOwner != .none, let h = registered[activeOwner] {
             return h
@@ -101,12 +108,24 @@ final class MediaRemoteCoordinator {
     private func syncEnabledState() {
         let center = MPRemoteCommandCenter.shared()
         let h = currentHandlers()
+        let useSkips = (h?.preferSkipIntervals?() == true)
         center.playCommand.isEnabled = (h != nil)
         center.pauseCommand.isEnabled = (h != nil)
         center.togglePlayPauseCommand.isEnabled = (h != nil)
-        center.nextTrackCommand.isEnabled = (h?.onNext != nil)
-        center.previousTrackCommand.isEnabled = (h?.onPrevious != nil)
         center.changePlaybackPositionCommand.isEnabled = (h?.onSeek != nil)
+        if useSkips {
+            center.skipBackwardCommand.preferredIntervals = [15]
+            center.skipForwardCommand.preferredIntervals = [30]
+            center.skipBackwardCommand.isEnabled = (h?.onSkipBackward != nil)
+            center.skipForwardCommand.isEnabled = (h?.onSkipForward != nil)
+            center.nextTrackCommand.isEnabled = (h?.onNext != nil)
+            center.previousTrackCommand.isEnabled = (h?.onPrevious != nil)
+        } else {
+            center.skipBackwardCommand.isEnabled = false
+            center.skipForwardCommand.isEnabled = false
+            center.nextTrackCommand.isEnabled = (h?.onNext != nil)
+            center.previousTrackCommand.isEnabled = (h?.onPrevious != nil)
+        }
     }
 
     private func installCenterTargetsIfNeeded() {
@@ -119,6 +138,8 @@ final class MediaRemoteCoordinator {
         center.nextTrackCommand.removeTarget(nil)
         center.previousTrackCommand.removeTarget(nil)
         center.changePlaybackPositionCommand.removeTarget(nil)
+        center.skipBackwardCommand.removeTarget(nil)
+        center.skipForwardCommand.removeTarget(nil)
 
         center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -155,6 +176,20 @@ final class MediaRemoteCoordinator {
             let target = posEvent.positionTime
             Task { @MainActor [weak self] in
                 self?.currentHandlers()?.onSeek?(target)
+            }
+            return .success
+        }
+        center.skipBackwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15.0
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onSkipBackward?(interval)
+            }
+            return .success
+        }
+        center.skipForwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 30.0
+            Task { @MainActor [weak self] in
+                self?.currentHandlers()?.onSkipForward?(interval)
             }
             return .success
         }

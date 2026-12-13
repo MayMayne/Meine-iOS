@@ -1,5 +1,6 @@
 import CoreMedia
 import CoreText
+import CryptoKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -10365,5 +10366,465 @@ final class MeineLogicTests: XCTestCase {
         let secretPayload = MeineObfuscatedVault.encode("meine-authentic-endpoint")
         XCTAssertEqual(MeineObfuscatedVault.decodeBinaryBound(secretPayload, executableName: "Meine"), "meine-authentic-endpoint")
         XCTAssertNotEqual(MeineObfuscatedVault.decodeBinaryBound(secretPayload, executableName: "ClonedRebrandApp"), "meine-authentic-endpoint")
+    }
+
+    // MARK: - Meine v5.40 Unit Tests
+
+    func testV540DuaLeoV12DecryptionAndMetadataNoiseStrip() throws {
+        // 1) Home Card raw metadata noise stripping (`up:vax.anime.yanhh3d`, `up:vbook-1fe70787ca`, `mode:auto`)
+        XCTAssertEqual(
+            CatalogWorkGrouper.stripInternalNoiseTokens(from: "up:vax.anime.yanhh3d · Tập 18 · Vietsub"),
+            "Tập 18 · Vietsub"
+        )
+        XCTAssertEqual(
+            CatalogWorkGrouper.stripInternalNoiseTokens(from: "up:vbook-1fe70787ca"),
+            ""
+        )
+        XCTAssertEqual(
+            CatalogWorkGrouper.stripInternalNoiseTokens(from: "mode:auto | Full HD"),
+            "Full HD"
+        )
+
+        // 2) Full cryptographic round-trip for Dưa Leo Truyện V12 DRM (`Wm3B` 5-part config + LCG canvas/img + SHA256/HMAC-SHA256 decoy filtering)
+        func toURLSafeB64(_ data: Data) -> String {
+            data.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+
+        let kHex = "00112233445566778899aabbccddeeff"
+        let secret = Data([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        let symKey = SymmetricKey(data: secret)
+        let prefix = "v12_"
+        let seedX = 0x5A
+        let mulM = 73
+        let addC = 19
+
+        func makeObfuscatedPath(cleanName: String, validHMAC: Bool) -> String {
+            let nonce = Data([1, 2, 3, 4, 5, 6, 7, 8])
+            var mat = Data()
+            mat.append(secret)
+            var beZero = UInt16(0).bigEndian
+            withUnsafeBytes(of: &beZero) { mat.append(contentsOf: $0) }
+            mat.append(nonce)
+            let stream = Array(SHA256.hash(data: mat))
+            let nameBytes = Array(cleanName.utf8)
+            var cipher = [UInt8](repeating: 0, count: nameBytes.count)
+            for i in 0..<nameBytes.count {
+                cipher[i] = nameBytes[i] ^ stream[i]
+            }
+            let cipherData = Data(cipher)
+            let nameData = Data(nameBytes)
+            var macInput = Data()
+            macInput.append(cipherData)
+            macInput.append(nonce)
+            macInput.append(nameData)
+            let fullMac = Data(HMAC<SHA256>.authenticationCode(for: macInput, using: symKey))
+            let mac10 = validHMAC ? Data(fullMac.prefix(10)) : Data(repeating: 0xEE, count: 10)
+            var packed = Data()
+            packed.append(nonce)
+            packed.append(cipherData)
+            packed.append(mac10)
+            return "/chap10/\(prefix)\(toURLSafeB64(packed)).webp0"
+        }
+
+        func maskV12Token(plain: String, seedMask: Int, mul: Int, add: Int, mix: Int, seedAtEnd: Bool) -> String {
+            let seedByte: UInt8 = 0x37
+            let plainBytes = Array(plain.utf8)
+            var state = (Int(seedByte) ^ seedMask) & 0xFF
+            var enc = [UInt8](repeating: 0, count: plainBytes.count)
+            for i in 0..<plainBytes.count {
+                state = ((state * mul) + add) & 0xFF
+                let mixed = Int(plainBytes[i]) ^ state ^ ((i * mix) & 0xFF)
+                enc[i] = UInt8(mixed & 0xFF)
+            }
+            let combined = seedAtEnd ? (enc + [seedByte]) : ([seedByte] + enc)
+            return toURLSafeB64(Data(combined))
+        }
+
+        let canvasTok1 = maskV12Token(
+            plain: makeObfuscatedPath(cleanName: "page_001", validHMAC: true),
+            seedMask: seedX ^ 0x6e,
+            mul: 113,
+            add: 77,
+            mix: 23,
+            seedAtEnd: false
+        )
+        let imgTok2 = maskV12Token(
+            plain: makeObfuscatedPath(cleanName: "page_002", validHMAC: true),
+            seedMask: seedX,
+            mul: mulM,
+            add: addC,
+            mix: 37,
+            seedAtEnd: true
+        )
+        let decoyTok = maskV12Token(
+            plain: makeObfuscatedPath(cleanName: "trap_ad", validHMAC: false),
+            seedMask: seedX,
+            mul: mulM,
+            add: addC,
+            mix: 37,
+            seedAtEnd: true
+        )
+
+        let cfgArray: [Any] = [
+            "v12-cvs",
+            seedX,
+            "data-imge02",
+            ["https://img.dualeocdn.test"],
+            mulM,
+            kHex,
+            "data-imga01",
+            [canvasTok1],
+            prefix,
+            addC,
+            "v12-img",
+            "data-imgb03"
+        ]
+        let cfgPlain = try JSONSerialization.data(withJSONObject: cfgArray)
+        let seed4 = Data([0x12, 0x34, 0x56, 0x78])
+        let cfgEnc = DuaLeoV10Decoder.xorPayload(cfgPlain, seed2: seed4, tag: "Wm3B")
+        var fullBin = Data(seed4)
+        fullBin.append(cfgEnc)
+        let fullB64 = toURLSafeB64(fullBin)
+        let step = max(1, fullB64.count / 5)
+        var parts: [String] = []
+        var cursor = fullB64.startIndex
+        for idx in 0..<5 {
+            let end = (idx == 4) ? fullB64.endIndex : fullB64.index(cursor, offsetBy: step)
+            parts.append(String(fullB64[cursor..<end]))
+            cursor = end
+        }
+
+        func split3(_ s: String) -> (String, String, String) {
+            let k = max(1, s.count / 3)
+            let i1 = s.index(s.startIndex, offsetBy: k)
+            let i2 = s.index(i1, offsetBy: k)
+            return (String(s[..<i1]), String(s[i1..<i2]), String(s[i2...]))
+        }
+        let (a2, e2, b2) = split3(imgTok2)
+        let (ad, ed, bd) = split3(decoyTok)
+
+        let v12HTML = """
+        <html><body>
+          <img src="https://dualeotruyenzp.com/uploads/banner-top-vip.gif" />
+          <canvas class="v12-cvs"></canvas>
+          <img class="v12-img" data-imga01="\(a2)" data-imge02="\(e2)" data-imgb03="\(b2)" />
+          <img class="v12-img" data-imga01="\(ad)" data-imge02="\(ed)" data-imgb03="\(bd)" />
+          <script data-decoy999="ignored" data-zcfg01="\(parts[0])" data-ycfg02="\(parts[1])" data-xcfg03="\(parts[2])" data-wcfg04="\(parts[3])" data-vcfg05="\(parts[4])"></script>
+        </body></html>
+        """
+        let pageURL = try XCTUnwrap(URL(string: "https://dualeotruyenzp.com/truyen-tranh/test/chap-10.html"))
+        let pages = DuaLeoV10Decoder.extractV12Pages(fromHTML: v12HTML, pageURL: pageURL)
+        XCTAssertEqual(pages, [
+            "https://img.dualeocdn.test/chap10/page_001.webp",
+            "https://img.dualeocdn.test/chap10/page_002.webp"
+        ])
+
+        // 3) NetTruyen `data-sv2` CDN extraction & banner filtering
+        let sv2HTML = """
+        <div class="reading-detail box_doc">
+          <div class="page-chapter"><img src="/assets/images/loading.svg" data-sv2="https://cdn2.nettruyenar.com/manga/ch1/001.jpg" /></div>
+          <div class="page-chapter"><img src="/assets/images/loading.svg" data-sv2="https://cdn2.nettruyenar.com/manga/ch1/002.jpg" /></div>
+        </div>
+        """
+        let sv2Pages = MangaChapterPageResolver.extractHTMLChapterImages(
+            html: sv2HTML,
+            pageURL: try XCTUnwrap(URL(string: "https://nettruyenar.com/truyen-tranh/one-piece/chap-1"))
+        )
+        XCTAssertEqual(sv2Pages, [
+            "https://cdn2.nettruyenar.com/manga/ch1/001.jpg",
+            "https://cdn2.nettruyenar.com/manga/ch1/002.jpg"
+        ])
+    }
+
+    func testV540SourceTaxonomySplitHybridShortClipsAndAudioCatalogs() throws {
+        // 1) VaxRepoCategory.videoClips & hybrid vBookJS entries inside Meine Short (`2048AI`, `91PornShort`)
+        XCTAssertTrue(VaxRepoCategory.allCases.contains(.videoClips))
+        let hybridShortRepoJSON = """
+        {
+          "schema": "meine.repo.v1",
+          "category": "short",
+          "name": "Meine Short",
+          "rawBaseURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie",
+          "plugins": [
+            {
+              "key": "2048ai",
+              "name": "2048AI Short",
+              "version": "1.0.4",
+              "engine": "vbookJS",
+              "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/2048ai.zip",
+              "baseUrl": "https://2048ai.net",
+              "isNSFW": true
+            }
+          ]
+        }
+        """
+        let parsedShortRepo = try XCTUnwrap(VaxRepoParser.parseRepoIndex(
+            data: Data(hybridShortRepoJSON.utf8),
+            repoURL: VaxRepoCategory.short.defaultRepoURL
+        ))
+        XCTAssertEqual(parsedShortRepo.category, .short)
+        let entry = try XCTUnwrap(parsedShortRepo.plugins.first)
+        XCTAssertTrue(entry.isVBookJSEntry)
+        let hybridUpstream = entry.makeUpstreamDescriptor(
+            rawBase: VaxRepoCategory.short.defaultRawBaseURL,
+            category: .short
+        )
+        XCTAssertEqual(hybridUpstream.kind, .vbookJS)
+        XCTAssertEqual(hybridUpstream.config["defaultKind"]?.string, "shorts")
+        XCTAssertEqual(hybridUpstream.config["isNSFW"]?.bool, true)
+
+        // 2) vBook split short & spoken-word audio repo recognition (`type: "short"`, `defaultAudioMode: "spokenWord"`)
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/audio.json"))
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook_short.json"))
+        XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook_clips.json"))
+
+        let audioRepoJSON = """
+        {
+          "metadata": {
+            "author": "Meine",
+            "description": "Meine Audio · Truyện & Radio",
+            "defaultAudioMode": "spokenWord"
+          },
+          "data": [
+            {
+              "name": "Mê Truyện Audio",
+              "author": "Meine",
+              "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/metruyenaudio.zip",
+              "version": 3,
+              "source": "https://metruyenaudio.com",
+              "description": "Nghe truyện audio",
+              "type": "audio",
+              "locale": "vi_VN"
+            },
+            {
+              "name": "Short Reel Vertical",
+              "author": "Meine",
+              "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/reel.zip",
+              "version": 1,
+              "source": "https://reel.example",
+              "description": "Short dọc",
+              "type": "short",
+              "locale": "vi_VN"
+            }
+          ]
+        }
+        """
+        let parsedAudioRepo = try XCTUnwrap(VBookRepoParser.parseRepoIndex(
+            data: Data(audioRepoJSON.utf8),
+            repoURL: "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/audio.json"
+        ))
+        XCTAssertEqual(parsedAudioRepo.defaultAudioMode, "spokenWord")
+        XCTAssertEqual(parsedAudioRepo.entries.first?.mediaKind, .music)
+        XCTAssertEqual(parsedAudioRepo.entries.last?.mediaKind, .shorts)
+    }
+
+    func testV540HLSPreStripSequenceDisguisedMPEGTSAndElementaryDemux() throws {
+        // 1) Pre-strip `rawMediaSequence` preservation across stripped mid-roll ad segments for AES-128 implicit IV!
+        let rawPlaylistWithAd = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:6
+        #EXT-X-MEDIA-SEQUENCE:100
+        #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.cinema.test/enc.key"
+        #EXTINF:5.0,
+        https://cdn.cinema.test/seg_100.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:5.0,
+        https://ads.evil.test/preroll_01.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:5.0,
+        https://cdn.cinema.test/seg_102.ts
+        #EXT-X-ENDLIST
+        """
+        let cleanedPlaylist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:6
+        #EXT-X-MEDIA-SEQUENCE:100
+        #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.cinema.test/enc.key"
+        #EXTINF:5.0,
+        https://cdn.cinema.test/seg_100.ts
+        #EXTINF:5.0,
+        https://cdn.cinema.test/seg_102.ts
+        #EXT-X-ENDLIST
+        """
+        let plURL = try XCTUnwrap(URL(string: "https://cdn.cinema.test/index.m3u8"))
+        let table = try XCTUnwrap(HLSPlaylistSegmentTableParser.buildTable(
+            cleanedPlaylist: cleanedPlaylist,
+            rawPreCleanPlaylist: rawPlaylistWithAd,
+            playlistURL: plURL,
+            baseURL: plURL,
+            headers: ["Referer": "https://cinema.test/"]
+        ))
+        XCTAssertEqual(table.segments.count, 2)
+        XCTAssertEqual(table.segments[0].rawMediaSequence, 100)
+        XCTAssertEqual(table.segments[1].rawMediaSequence, 102, "Segment after stripped ad MUST retain original CDN sequence 102 for AES-128 IV!")
+
+        let iv102 = StreamLookaheadAudioExtractor.implicitHLSIV(for: 102)
+        XCTAssertEqual(iv102.count, 16)
+        XCTAssertEqual(iv102.last, 102)
+        XCTAssertEqual(iv102.prefix(15), Data(repeating: 0, count: 15))
+
+        // 2) Disguised MPEG-TS 4-sync-byte detector: accepts PNG-prefixed TS, rejects ISO-BMFF `ftyp` & random binary coincidence
+        var fourTSPackets = Data(repeating: 0xFF, count: 188 * 4)
+        for p in 0..<4 { fourTSPackets[p * 188] = 0x47 }
+        XCTAssertEqual(LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: fourTSPackets), 0)
+
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        var pngDisguisedTS = pngHeader
+        pngDisguisedTS.append(fourTSPackets)
+        XCTAssertEqual(LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: pngDisguisedTS), pngHeader.count)
+
+        var fakeMP4 = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]) // "ftyp"
+        fakeMP4.append(fourTSPackets)
+        XCTAssertNil(LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: fakeMP4), "ISO-BMFF ftyp container must NEVER be stripped!")
+
+        var nonDisguisedBinary = Data([0x13, 0x37, 0x99, 0xAA, 0xBB, 0xCC])
+        nonDisguisedBinary.append(fourTSPackets)
+        XCTAssertNil(LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: nonDisguisedBinary), "Offset > 0 without known disguise magic header must be rejected")
+
+        // 3) Synthetic 3-packet 188B MPEG-TS PAT (0x0000) -> PMT (0x0100, stream_type 0x0F ADTS AAC on PID 0x0101) -> PES (0xC0) demuxer
+        var pat = [UInt8](repeating: 0xFF, count: 188)
+        pat[0] = 0x47; pat[1] = 0x40; pat[2] = 0x00; pat[3] = 0x10 // PUSI=1, PID=0x0000
+        pat[4] = 0x00 // pointer_field
+        pat[5] = 0x00; pat[6] = 0xB0; pat[7] = 0x0D // table_id=0x00, section_length=13
+        pat[8] = 0x00; pat[9] = 0x01; pat[10] = 0xC1; pat[11] = 0x00; pat[12] = 0x00
+        pat[13] = 0x00; pat[14] = 0x01; pat[15] = 0xE1; pat[16] = 0x00 // program 1 -> PMT PID 0x0100
+
+        var pmt = [UInt8](repeating: 0xFF, count: 188)
+        pmt[0] = 0x47; pmt[1] = 0x41; pmt[2] = 0x00; pmt[3] = 0x10 // PUSI=1, PID=0x0100
+        pmt[4] = 0x00 // pointer_field
+        pmt[5] = 0x02; pmt[6] = 0xB0; pmt[7] = 0x12 // table_id=0x02, section_length=18
+        pmt[8] = 0x00; pmt[9] = 0x01; pmt[10] = 0xC1; pmt[11] = 0x00; pmt[12] = 0x00
+        pmt[13] = 0xE1; pmt[14] = 0x01; pmt[15] = 0xF0; pmt[16] = 0x00 // PCR PID, program_info_length=0
+        pmt[17] = 0x0F; pmt[18] = 0xE1; pmt[19] = 0x01; pmt[20] = 0xF0; pmt[21] = 0x00 // stream_type=0x0F (ADTS AAC), PID=0x0101
+
+        let expectedES = Data((0..<96).map { UInt8(($0 * 7 + 0x21) & 0xFF) })
+        var pesPkt = [UInt8](repeating: 0x00, count: 188)
+        pesPkt[0] = 0x47; pesPkt[1] = 0x41; pesPkt[2] = 0x01; pesPkt[3] = 0x30 // PUSI=1, PID=0x0101, adaptation + payload (afc=3)
+        let pesTotal = 9 + expectedES.count
+        let stuffTotal = 188 - 4 - pesTotal // adaptation field fills exact remainder so PES payload isn't padded with trailing bytes
+        pesPkt[4] = UInt8(stuffTotal - 1)
+        if stuffTotal > 1 {
+            for k in 5..<(4 + stuffTotal) { pesPkt[k] = 0xFF }
+        }
+        let pOff = 4 + stuffTotal
+        pesPkt[pOff] = 0x00; pesPkt[pOff + 1] = 0x00; pesPkt[pOff + 2] = 0x01; pesPkt[pOff + 3] = 0xC0 // Audio PES stream_id
+        pesPkt[pOff + 4] = 0x00; pesPkt[pOff + 5] = UInt8(3 + expectedES.count)
+        pesPkt[pOff + 6] = 0x80; pesPkt[pOff + 7] = 0x00; pesPkt[pOff + 8] = 0x00 // hdr_data_length = 0
+        for (idx, b) in expectedES.enumerated() {
+            pesPkt[pOff + 9 + idx] = b
+        }
+
+        var syntheticTS = Data(pat)
+        syntheticTS.append(contentsOf: pmt)
+        syntheticTS.append(contentsOf: pesPkt)
+        let demuxed = try XCTUnwrap(StreamLookaheadAudioExtractor.demuxMPEGTSAudioElementaryStream(tsData: syntheticTS))
+        XCTAssertEqual(demuxed.fileExtension, "aac")
+        XCTAssertEqual(demuxed.data, expectedES)
+    }
+
+    @MainActor
+    func testV540ZeroMicLiveSTTCueSortingSpeechBandAndHardsubCJK() {
+        // 1) Out-of-order lookahead STT cue insertion keeps sorted timeline + binary search `findActiveCue`
+        var cues: [SubtitleCue] = []
+        cues = LiveAudioSubtitleEngine.mergeLiveCue(existing: cues, text: "Câu thoại thứ hai", at: 18.0, minDuration: 2.5)
+        cues = LiveAudioSubtitleEngine.mergeLiveCue(existing: cues, text: "Câu thoại đầu tiên", at: 6.0, minDuration: 2.5)
+        cues = LiveAudioSubtitleEngine.mergeLiveCue(existing: cues, text: "Câu thoại thứ ba", at: 30.0, minDuration: 2.5)
+        XCTAssertEqual(cues.map(\.text), ["Câu thoại đầu tiên", "Câu thoại thứ hai", "Câu thoại thứ ba"])
+        XCTAssertEqual(cues.map(\.id), [1, 2, 3])
+        XCTAssertEqual(LiveAudioSubtitleEngine.findActiveCue(in: cues, at: 7.2)?.text, "Câu thoại đầu tiên")
+        XCTAssertEqual(LiveAudioSubtitleEngine.findActiveCue(in: cues, at: 19.1)?.text, "Câu thoại thứ hai")
+        XCTAssertNil(LiveAudioSubtitleEngine.findActiveCue(in: cues, at: 14.0))
+
+        // 2) Speech-band 300–3400 Hz energy analyzer passes 1 kHz dialogue while rejecting 40 Hz sub-bass rumble
+        let sr = 16_000.0
+        let n = 4096
+        let voice1kHz = (0..<n).map { i in Float(0.25 * sin(2.0 * Double.pi * 1000.0 * Double(i) / sr)) }
+        let rumble40Hz = (0..<n).map { i in Float(0.25 * sin(2.0 * Double.pi * 40.0 * Double(i) / sr)) }
+        let voiceRMS = SpeechBandEnergyAnalyzer.speechBandRMS(samples16k: voice1kHz)
+        let rumbleRMS = SpeechBandEnergyAnalyzer.speechBandRMS(samples16k: rumble40Hz)
+        XCTAssertGreaterThan(voiceRMS, 0.08)
+        XCTAssertGreaterThan(voiceRMS, rumbleRMS * 2.5, "300-3400 Hz speech filter must strongly attenuate 40 Hz BGM/explosion rumble")
+
+        // 3) Hardsub CJK script disambiguation (Kana -> ja-JP, Hangul -> ko-KR, pure Hanzi >= 3 chars -> zh-Hans)
+        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "これは日本語の字幕です"), "ja-JP")
+        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "오늘 날씨가 정말 좋네요"), "ko-KR")
+        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "今日苍穹之上必有一战"), "zh-Hans")
+        XCTAssertNil(HardsubOCRHelper.classifyCJKScript(in: "Hello English Subtitle"))
+    }
+
+    func testV540SpokenWordAudioClassificationResumePolicyBookmarksAndDSP() {
+        // 1) Spoken-Word vs Music experience classification + 1-tap override
+        let musicSource = SourceManifest(name: "Meine Nhạc", version: "5.40", catalog: [])
+        var audioSource = SourceManifest(name: "Meine Audio · Truyện & Radio", version: "5.40", catalog: [])
+        audioSource.defaultAudioMode = "spokenWord"
+
+        let popSong = CatalogItem(id: "s1", title: "Chúng Ta Của Hiện Tại", subtitle: "Sơn Tùng M-TP", kind: .music, symbol: "music.note", streamURL: "https://cdn.music.test/song.flac")
+        let audioStory = CatalogItem(id: "a1", title: "Tập 12: Phàm Nhân Tu Tiên", subtitle: "Mê Truyện Audio", kind: .music, symbol: "waveform", streamURL: "https://cdn.audio.test/chap12.mp3")
+        let m4bBook = CatalogItem(id: "b1", title: "Sherlock Holmes Complete", subtitle: "Arthur Conan Doyle", kind: .music, symbol: "book.fill", streamURL: "https://cdn.audio.test/sherlock.m4b")
+        let vovRadio = CatalogItem(id: "r1", title: "VOV Giao Thông FM 91MHz", subtitle: "Trực tiếp", kind: .music, symbol: "dot.radiowaves.left.and.right", streamURL: "https://live.vov.test/fm91.m3u8")
+
+        XCTAssertEqual(AppModel.classifyAudioExperience(item: popSong, source: musicSource), .music)
+        XCTAssertEqual(AppModel.classifyAudioExperience(item: audioStory, source: audioSource), .audiobook)
+        XCTAssertEqual(AppModel.classifyAudioExperience(item: m4bBook, source: musicSource), .audiobook)
+        XCTAssertEqual(AppModel.classifyAudioExperience(item: vovRadio, source: audioSource), .liveRadio)
+        XCTAssertEqual(AppModel.classifyAudioExperience(item: audioStory, source: audioSource, overrideMode: .music), .music)
+        XCTAssertEqual(AppModel.classifyAudioExperience(item: popSong, source: musicSource, overrideMode: .spokenWord), .audiobook)
+
+        // 2) Long-form audiobook ResumePolicy completion threshold scaling (0.95 -> 0.992 -> 0.995)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 210), 0.95, accuracy: 0.0001)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 2_400), 0.985, accuracy: 0.0001)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 5_400), 0.992, accuracy: 0.0001)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 10_800), 0.995, accuracy: 0.0001)
+
+        // 3) SpokenAudioBookmarkStore CRUD & 2-second deduplication
+        let bmKey = "test.v540.bookmark.\(UUID().uuidString)"
+        defer {
+            for b in SpokenAudioBookmarkStore.load(for: bmKey) {
+                SpokenAudioBookmarkStore.remove(id: b.id, for: bmKey)
+            }
+        }
+        let added1 = SpokenAudioBookmarkStore.add(seconds: 125.0, note: "Đoạn mở đầu", for: bmKey)
+        XCTAssertEqual(added1.count, 1)
+        let deduped = SpokenAudioBookmarkStore.add(seconds: 126.2, note: "Đoạn mở đầu (cập nhật)", for: bmKey)
+        XCTAssertEqual(deduped.count, 1)
+        XCTAssertEqual(deduped.first?.note, "Đoạn mở đầu (cập nhật)")
+        let added2 = SpokenAudioBookmarkStore.add(seconds: 480.0, note: "Cao trào", for: bmKey)
+        XCTAssertEqual(added2.count, 2)
+        let afterRemove = SpokenAudioBookmarkStore.remove(id: added2[0].id, for: bmKey)
+        XCTAssertEqual(afterRemove.count, 1)
+
+        // 4) SpokenWordDSPPreset + Smart Voice Boost + WSOLA timePitchHeadroom stereo DSP processing
+        let dsp = MeineAudioDSPProcessor()
+        let frameCount = 2048
+        let sr = 48_000.0
+        for preset in SpokenWordDSPPreset.allCases where preset != .off {
+            var params = AudioDSPParameters()
+            params.spokenPreset = preset
+            params.smartVoiceBoost = true
+            params.timePitchHeadroom = 0.724 // 2.0x WSOLA headroom (-2.8 dB)
+            dsp.updateParameters(params)
+
+            var left = (0..<frameCount).map { i in Float(0.22 * sin(2.0 * Double.pi * 850.0 * Double(i) / sr)) }
+            var right = (0..<frameCount).map { i in Float(0.20 * sin(2.0 * Double.pi * 850.0 * Double(i) / sr + 0.2)) }
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    dsp.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: frameCount, sampleRate: sr)
+                }
+            }
+            var peak: Float = 0
+            var energy: Float = 0
+            for i in 0..<frameCount {
+                XCTAssertTrue(left[i].isFinite && right[i].isFinite, "Non-finite sample in spoken preset \(preset.rawValue)")
+                peak = max(peak, abs(left[i]), abs(right[i]))
+                energy += left[i] * left[i] + right[i] * right[i]
+            }
+            XCTAssertGreaterThan(energy, 0.01, "Spoken preset \(preset.rawValue) must output audible speech energy")
+            XCTAssertLessThanOrEqual(peak, 1.0, "Spoken preset \(preset.rawValue) must never clip above 1.0")
+        }
     }
 }

@@ -499,12 +499,15 @@ final class HeadlessWebViewFetcher: NSObject {
               window.__meineHooked = true;
               window.__meineImgs = [];
               window.__meineCanvasUrls = new Map();
-              function upgradeURL(u) {
-                return (typeof u === 'string' && u.startsWith('http://')) ? ('https://' + u.slice(7)) : u;
+              function normalizeURL(u) {
+                if (typeof u !== 'string') return u;
+                var t = u.trim();
+                if (t.startsWith('//')) return (location.protocol || 'https:') + t;
+                return t;
               }
               function pushURL(u) {
                 if (!u || typeof u !== 'string') return;
-                u = upgradeURL(u.trim());
+                u = normalizeURL(u);
                 if (!u.startsWith('http://') && !u.startsWith('https://')) return;
                 if (window.__meineImgs.indexOf(u) === -1) window.__meineImgs.push(u);
               }
@@ -514,9 +517,9 @@ final class HeadlessWebViewFetcher: NSObject {
                   Object.defineProperty(HTMLImageElement.prototype, 'src', {
                     get: desc.get,
                     set: function(v) {
-                      var up = upgradeURL(v);
-                      pushURL(up);
-                      return desc.set.call(this, up);
+                      var norm = normalizeURL(v);
+                      pushURL(norm);
+                      return desc.set.call(this, norm);
                     },
                     configurable: true
                   });
@@ -526,7 +529,7 @@ final class HeadlessWebViewFetcher: NSObject {
                 var origSetAttr = Element.prototype.setAttribute;
                 Element.prototype.setAttribute = function(k, v) {
                   if (this.tagName === 'IMG' && (k === 'src' || k === 'data-src' || k === 'data-original')) {
-                    v = upgradeURL(v);
+                    v = normalizeURL(v);
                     pushURL(v);
                   }
                   return origSetAttr.call(this, k, v);
@@ -537,12 +540,12 @@ final class HeadlessWebViewFetcher: NSObject {
                 CanvasRenderingContext2D.prototype.drawImage = function() {
                   try {
                     var img = arguments[0];
-                    var src = img && (img.currentSrc || img.src);
+                    var src = img && (img.currentSrc || img.src || img.__v7Url);
                     if (typeof src === 'string' && /^https?:/.test(src)) {
-                      var up = upgradeURL(src);
-                      pushURL(up);
+                      var norm = normalizeURL(src);
+                      pushURL(norm);
                       if (this.canvas && !window.__meineCanvasUrls.has(this.canvas)) {
-                        window.__meineCanvasUrls.set(this.canvas, up);
+                        window.__meineCanvasUrls.set(this.canvas, norm);
                       }
                     }
                   } catch(e) {}
@@ -943,16 +946,19 @@ final class HeadlessWebViewFetcher: NSObject {
           };
           const imageSrc = (el) => {
             if (isExcludedNode(el)) return null;
-            let raw = el.currentSrc || el.src || el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || '';
+            let raw = el.__v7Url || el.currentSrc || el.src || el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2') || '';
             if (!raw && el.style && el.style.backgroundImage) {
               const m = el.style.backgroundImage.match(/url\\(["']?([^"')]+)["']?\\)/i);
               if (m && m[1]) raw = m[1];
             }
-            if (raw && raw.startsWith('//')) raw = 'https:' + raw;
+            if (raw && raw.startsWith('//')) raw = (location.protocol || 'https:') + raw;
             return isGarbage(raw) ? null : raw.trim();
           };
           const slotUrl = (el) => {
             if (!el || !el.isConnected || isExcludedNode(el)) return null;
+            if (typeof el.__v7Url === 'string' && !isGarbage(el.__v7Url)) {
+              return el.__v7Url.startsWith('//') ? ((location.protocol || 'https:') + el.__v7Url) : el.__v7Url.trim();
+            }
             const bindings = window.__meineCanvasUrls;
             if (bindings && bindings.has(el)) {
               const bound = bindings.get(el);
@@ -964,14 +970,17 @@ final class HeadlessWebViewFetcher: NSObject {
               const direct = imageSrc(el);
               if (direct) return direct;
             }
-            const lazyDirect = el.getAttribute && (el.getAttribute('data-src') || el.getAttribute('data-original'));
+            const lazyDirect = el.getAttribute && (el.getAttribute('data-src') || el.getAttribute('data-original') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2'));
             if (lazyDirect) {
-              const norm = lazyDirect.startsWith('//') ? ('https:' + lazyDirect) : lazyDirect.trim();
+              const norm = lazyDirect.startsWith('//') ? ((location.protocol || 'https:') + lazyDirect) : lazyDirect.trim();
               if (!isGarbage(norm)) return norm;
             }
             if (!el.querySelector) return null;
             const inner = el.querySelector('img, canvas');
             if (!inner || isExcludedNode(inner)) return null;
+            if (typeof inner.__v7Url === 'string' && !isGarbage(inner.__v7Url)) {
+              return inner.__v7Url.startsWith('//') ? ((location.protocol || 'https:') + inner.__v7Url) : inner.__v7Url.trim();
+            }
             if (bindings && bindings.has(inner)) {
               const b = bindings.get(inner);
               if (!isGarbage(b)) return b;
@@ -983,7 +992,7 @@ final class HeadlessWebViewFetcher: NSObject {
             return null;
           };
           const findContainer = () => {
-            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, #chapter_content, .read-content, .view-content, .manga-reading-content, .chapter-images, .list-image-detail, .chapter-c, .box_view, .view_chap, .content_chap, .reader-content, .story-see-content, .viewer-cnt, .comic_wraCon');
+            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, #chapter_content, .read-content, .view-content, .manga-reading-content, .chapter-images, .list-image-detail, .box_doc, .chapter-c, .box_view, .view_chap, .content_chap, .reader-content, .story-see-content, .viewer-cnt, .comic_wraCon');
             if (known && !isExcludedNode(known) && known.querySelectorAll('img, canvas, .lazy[data-src]').length >= 2) return known;
             let best = null;
             let bestCount = 3;
@@ -1026,17 +1035,20 @@ final class HeadlessWebViewFetcher: NSObject {
                   unresolved.push(i);
                 }
               }
-              // Fast pass 2: only scroll & wait for truly lazy/canvas unresolved slots, with 1.2s quiescence and 9s hard cap
+              // Fast pass 2: only scroll & wait for truly lazy/canvas unresolved slots, extending quiescence when <canvas> slots exist
+              const hasCanvasSlots = unresolved.some((idx) => slots[idx] && (slots[idx].tagName === 'CANVAS' || (slots[idx].querySelector && slots[idx].querySelector('canvas'))));
+              const quiescenceLimit = hasCanvasSlots ? 3000 : 1200;
               if (unresolved.length > 0 && !(slots.length >= 2 && out.length >= slots.length)) {
                 for (let k = 0; k < unresolved.length; k++) {
-                  if (Date.now() - startedAt > 9000) break;
-                  if (out.length >= 4 && Date.now() - lastGainAt > 1200) break;
+                  if (Date.now() - startedAt > 9500) break;
+                  if (out.length >= 4 && Date.now() - lastGainAt > quiescenceLimit) break;
                   const i = unresolved[k];
                   const el = slots[i];
                   let found = slotUrl(el);
                   if (!found) {
                     const slotStart = Date.now();
-                    while (el.isConnected && Date.now() - slotStart < 550 && Date.now() - startedAt < 9000) {
+                    const slotCap = (el && el.tagName === 'CANVAS') ? 1100 : 550;
+                    while (el.isConnected && Date.now() - slotStart < slotCap && Date.now() - startedAt < 9500) {
                       try { el.scrollIntoView({ block: 'center' }); } catch(e) {}
                       await sleep(90);
                       found = slotUrl(el);

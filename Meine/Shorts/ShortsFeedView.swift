@@ -900,7 +900,6 @@ struct ShortsFeedView: View {
         let title = entry.item.title
         let seriesKey = seriesCacheKey(for: entry)
         liveSTT.sessionOwner = .shorts
-        liveSTT.allowMicrophoneFallback = !subtitleTTS.isEnabled
         liveSTT.setTranslationContextProvider { [app] in
             LiveSTTTranslationContext(
                 movieTitle: title,
@@ -908,23 +907,16 @@ struct ShortsFeedView: View {
                 storyContext: app.contexts[seriesKey]
             )
         }
-        let attachedDSP = await pool.attachAudioDSPForLiveSTT()
-        if attachedDSP {
-            await liveSTT.startInternalAudioTap(
-                dsp: pool.audioDSP,
-                isPlaying: { [pool] in pool.isPlaying() },
-                getCurrentTime: { [pool] in pool.currentTime() }
-            )
-        } else if !subtitleTTS.isEnabled {
-            await liveSTT.startMicrophoneFallback(
-                dsp: pool.audioDSP,
-                isPlaying: { [pool] in pool.isPlaying() },
-                getCurrentTime: { [pool] in pool.currentTime() }
-            )
-        } else {
-            liveSTT.statusMessage = "Đang bật Thuyết minh TTS — tắt TTS hoặc dùng Dịch Hardsub OCR cho luồng HLS."
-            app.showHUD("Tắt TTS hoặc dùng OCR Hardsub cho video HLS")
-        }
+        _ = await pool.attachAudioDSPForLiveSTT()
+        let activeStreamURL = (pool.currentActivePlayer.currentItem?.asset as? AVURLAsset)?.url
+            ?? resolvedStreams[entry.id]?.url
+        await liveSTT.startLiveSubtitles(
+            streamURL: activeStreamURL,
+            isUsingVLC: false,
+            dsp: pool.audioDSP,
+            isPlaying: { [pool] in pool.isPlaying() },
+            getCurrentTime: { [pool] in pool.currentTime() }
+        )
     }
 
     private func toggleHardsubOCR(_ enable: Bool) {
@@ -932,25 +924,32 @@ struct ShortsFeedView: View {
             hardsubOCR.stopLive()
             return
         }
+        if let entry = currentEntry {
+            let title = entry.item.title
+            let seriesKey = seriesCacheKey(for: entry)
+            hardsubOCR.setTranslationContextProvider { [app] in
+                LiveSTTTranslationContext(
+                    movieTitle: title,
+                    aiConfig: app.aiConfig,
+                    storyContext: app.contexts[seriesKey]
+                )
+            }
+        }
+        // Auxiliary lookahead AVPlayer is intentionally omitted in ShortsFeedView to keep 2-player swipe pool feather-light!
         hardsubOCR.startLive(
             playerProvider: { [pool] in pool.currentActivePlayer },
             usingVLC: { false },
             vlcDrawable: { nil },
             currentTime: { [pool] in pool.currentTime() },
             isPlaying: { [pool] in pool.isPlaying() },
-            aiConfigProvider: { [app] in app.aiConfig },
+            aiConfigProvider: { [app] in await app.ensureFreshActiveAIConfig() },
             onCueDiscovered: { _, _ in }
         )
     }
 
     private func toggleSubtitleTTS(_ enable: Bool) {
         subtitleTTS.isEnabled = enable
-        liveSTT.allowMicrophoneFallback = !enable
         if enable {
-            // Strict TTS-vs-Mic mutex: stop microphone STT if active so TTS output doesn't feed back into mic!
-            if liveSTT.isRunning && liveSTT.mode == .microphoneFallback {
-                liveSTT.stop(dsp: pool.audioDSP)
-            }
             app.showHUD("Đã bật Thuyết minh phụ đề")
         } else {
             subtitleTTS.stop()
@@ -1591,6 +1590,27 @@ struct ShortsFeedView: View {
                         mirrorURL = parsed
                         mirrorMime = res.mimeType
                         mirrorSubs = res.subtitles
+                    }
+                } else if rawMirror.hasPrefix("vbook://chap|") {
+                    if let res = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: rawMirror),
+                       let rawStream = res.streamURL,
+                       let parsed = MediaLocator.url(for: rawStream) {
+                        if !res.headers.isEmpty {
+                            if let hostName = parsed.host {
+                                CloudHTTPAuthRegistry.shared.register(
+                                    host: hostName,
+                                    headers: res.headers,
+                                    allowHTTP: parsed.scheme?.lowercased() == "http",
+                                    sourceID: entry.sourceID.rawValue
+                                )
+                            }
+                            CloudHTTPAuthRegistry.shared.register(
+                                urlPrefix: rawStream,
+                                headers: res.headers,
+                                sourceID: entry.sourceID.rawValue
+                            )
+                        }
+                        mirrorURL = parsed
                     }
                 } else {
                     mirrorURL = MediaLocator.url(for: rawMirror)
@@ -3090,16 +3110,33 @@ private struct ShortsSubtitleSettingsSheet: View {
                 get: { liveSTT.isRunning },
                 set: { onToggleLiveSTT($0) }
             )) {
-                Label("Phụ đề trực tiếp từ Âm thanh (STT)", systemImage: "waveform.and.mic")
+                Label("Phụ đề trực tiếp từ Âm thanh (AI)", systemImage: "ear.and.waveform")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.white)
             }
             .tint(accent)
 
-            HStack {
+            HStack(spacing: 8) {
+                Picker("Nhận diện", selection: Binding(
+                    get: { liveSTT.recognitionEngine },
+                    set: {
+                        liveSTT.recognitionEngine = $0
+                        if liveSTT.isRunning { onToggleLiveSTT(true) }
+                    }
+                )) {
+                    ForEach(LiveSTTRecognitionEngine.allCases) { eng in
+                        Text(eng.title).tag(eng)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.caption)
+
                 Picker("Giọng gốc", selection: Binding(
                     get: { liveSTT.language },
-                    set: { liveSTT.language = $0 }
+                    set: {
+                        liveSTT.language = $0
+                        if liveSTT.isRunning { onToggleLiveSTT(true) }
+                    }
                 )) {
                     ForEach(LiveSTTLanguage.allCases) { lang in
                         Text(lang.title).tag(lang)
@@ -3107,11 +3144,12 @@ private struct ShortsSubtitleSettingsSheet: View {
                 }
                 .pickerStyle(.menu)
                 .font(.caption)
+
                 Spacer()
                 if isLoadedHLS {
-                    Text("HLS · dùng Mic/OCR")
+                    Text("HLS · Tách luồng AI")
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(.white.opacity(0.65))
                 }
             }
 

@@ -1,0 +1,172 @@
+{
+  "metadata": {
+    "author": "Meine · vBook Video Clip & Livestream",
+    "description": "Kho Video Clip, Livestream & Giải trí tách riêng khỏi phim dài (14 nguồn)"
+  },
+  "data": [
+    {
+      "name": "Dailymotion",
+      "author": "QuocBao",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/dailymotion/plugin.zip",
+      "version": 3,
+      "source": "https://www.dailymotion.com/",
+      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/dailymotion/icon.png",
+      "description": "Xem video trên Dailymotion. Đăng nhập trong trình duyệt tích hợp nếu không xem được.",
+      "type": "video",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Twitch",
+      "author": "QuocBao",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/twitch.tv/plugin.zip",
+      "version": 1,
+      "source": "https://m.twitch.tv",
+      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/twitch.tv/icon.png",
+      "description": "Xem live stream và VOD Twitch.",
+      "type": "video",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "Phim AI Hot",
+      "author": "RyoK",
+      "path": "https://cdn.jsdelivr.net/gh/Khang-ayart/vbook-extensions@main/dist/phimai-online.zip",
+      "version": 1,
+      "source": "https://phimai.online",
+      "icon": "https://cdn.jsdelivr.net/gh/Khang-ayart/vbook-extensions@main/plugins/phimai-online/icon.png",
+      "description": "Xem phim AI hot trên YouTube, gom sẵn theo thể loại (phimai.online)",
+      "type": "video",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "stripchat",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/stripchat/plugin.zip",
+      "version": 2,
+      "source": "https://vi.stripchat.global",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/stripchat/icon.png",
+      "description": "Xem live stream Stripchat.",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "XPINK",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/xpink-video/plugin.zip",
+      "version": 1,
+      "source": "https://xpink-video.com",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/xpink-video/icon.png",
+      "description": "Video X (Twitter) theo bảng xếp hạng.",
+      "type": "video",
+      "locale": "ja_JP",
+      "tag": "nsfw"
+    },
+    {
+      "name": "PandaLive",
+      "author": "Kou",
+      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/pandalive/plugin.zip",
+      "version": 1,
+      "source": "https://m.pandalive.co.kr",
+      "icon": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/pandalive/icon.png",
+      "description": "Xem livestream PandaLive",
+      "type": "video",
+      "locale": "kr_KR"
+    },
+    {
+      "name": "VLXX",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/vlxx/plugin.zip",
+      "version": 3,
+      "source": "https://vlxx.limo",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/vlxx/icon.png",
+      "description": "Xem phim online, cập nhật liên tục. Nếu domain đổi, sửa trong config.",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "xjavmoi",
+      "author": "Alex",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/xjavmoi/plugin.zip",
+      "version": 1,
+      "source": "https://z.javmoi.blog",
+      "icon": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/xjavmoi/icon.png",
+      "description": "Xem phim JAV mới cập nhật liên tục — JAVMới (x.javmoi.blog)",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "AVDB",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/plugin.zip",
+      "version": 2,
+      "source": "https://avdbapi.com",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/icon.png",
+      "description": "Xem phim JAV online - AVDB API (470k+ phim)",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "JavHD",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/javhd/plugin.zip",
+      "version": 10,
+      "source": "https://javhdz.shop",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/javhd/icon.png",
+      "description": "Xem phim JAV HD online. Web thường xuyên đổi domain, nên search google và sửa domain trong config nếu không truy cập được.",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "Setoico",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/setoico/plugin.zip",
+      "version": 1,
+      "source": "https://x.sextoico.blog",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/setoico/icon.png",
+      "description": "Xem phim online, cập nhật liên tục.",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "Viet69",
+      "author": "Alex",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/viet69/plugin.zip",
+      "version": 1,
+      "source": "https://viet69.be",
+      "icon": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/viet69/icon.png",
+      "description": "Phim sex Việt Nam tổng hợp từ viet69.be",
+      "type": "video",
+      "locale": "vi_VN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "WatchHentai.net",
+      "author": "Will Sun",
+      "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/watchhentai.net.zip",
+      "version": 4,
+      "source": "https://watchhentai.net",
+      "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/watchhentai.net.png",
+      "description": "Watch videos on watchhentai.net",
+      "type": "video",
+      "locale": "en_US",
+      "tag": "nsfw"
+    },
+    {
+      "name": "JavML",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/javml/plugin.zip",
+      "version": 1,
+      "source": "https://javml.com",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/javml/icon.png",
+      "description": "Xem phim JAV online chất lượng cao từ javml.com. Tự đổi fingerprint cookie mỗi lần phát để bỏ qua giới hạn xem thử.",
+      "type": "video",
+      "locale": "zh_CN",
+      "tag": "nsfw"
+    }
+  ]
+}

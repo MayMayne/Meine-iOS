@@ -2,7 +2,7 @@
   "schema": "meine.repo.v1",
   "category": "movie",
   "name": "Meine Phim (Tổng Hợp HD/4K)",
-  "description": "Kho nguồn phim bộ, phim lẻ, chiếu rạp Vietsub & Thuyết minh đã lọc sạch nguồn chết và tối ưu metadata.",
+  "description": "Kho nguồn phim lẻ & phim bộ định dạng ngang chuẩn (40 nguồn).",
   "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
   "verifiedAt": "2026-12-11T00:50:09Z",
   "plugins": [
@@ -137,19 +137,6 @@
       "isNSFW": false
     },
     {
-      "key": "4kav",
-      "id": "4kav",
-      "name": "4KAV",
-      "version": "1.2",
-      "type": "MOVIE",
-      "file": "4kav_plugin.js",
-      "baseUrl": "https://4k-av.com",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/4kav.png",
-      "author": "Alokillgtv",
-      "description": "Kho phim 4K chất lượng cao (18+).",
-      "isNSFW": true
-    },
-    {
       "key": "bluphim",
       "id": "bluphim",
       "name": "Blu Phim",
@@ -199,19 +186,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/coigiday.png",
       "author": "alokillgtv",
       "description": "Phim bộ, phim lẻ chọn lọc Vietsub cập nhật liên tục.",
-      "isNSFW": false
-    },
-    {
-      "key": "dailymotion",
-      "id": "dailymotion",
-      "name": "Dailymotion",
-      "version": "1.2",
-      "type": "VIDEO",
-      "file": "dailymotion_plugin.js",
-      "baseUrl": "https://dailymotion.com",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dailymotion.png",
-      "author": "Alokillgtv",
-      "description": "Video, show truyền hình & phim tổng hợp trực tiếp từ Dailymotion.",
       "isNSFW": false
     },
     {
@@ -537,32 +511,6 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/xem20.png",
       "author": "Meine",
       "description": "Kho phim điện ảnh & phim bộ HD Vietsub từ Xem20.",
-      "isNSFW": false
-    },
-    {
-      "key": "youtube",
-      "id": "youtube",
-      "name": "YouTube Video",
-      "version": "6.2",
-      "type": "VIDEO",
-      "file": "youtube_plugin.js",
-      "baseUrl": "https://youtube.alokillgtv02.workers.dev",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/youtube.png",
-      "author": "Alokillgtv",
-      "description": "Xem video, phim ngắn & chương trình giải trí từ YouTube.",
-      "isNSFW": false
-    },
-    {
-      "key": "youtubevip",
-      "id": "youtubevip",
-      "name": "YouTube VIP",
-      "version": "1.3.1",
-      "type": "VIDEO",
-      "file": "youtubevip_plugin.js",
-      "baseUrl": "https://youtube.alokillgtv02.workers.dev",
-      "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon/youtube.png",
-      "author": "Alokillgtv",
-      "description": "Luồng phát YouTube chất lượng cao không quảng cáo.",
       "isNSFW": false
     },
     {

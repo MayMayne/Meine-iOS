@@ -296,7 +296,9 @@ final class AppModel {
     nonisolated static let defaultVaxAnimeBundleID = SourceID(rawValue: "vax.meine.anime")
     nonisolated static let defaultVaxShortBundleID = SourceID(rawValue: "vax.meine.short")
     nonisolated static let defaultVaxTVBundleID = SourceID(rawValue: "vax.meine.tv")
+    nonisolated static let defaultVaxVideoClipsBundleID = SourceID(rawValue: "vax.meine.video_clips")
     nonisolated static let defaultMeineMusicBundleID = SourceID(rawValue: "meine.music.bundle")
+    nonisolated static let defaultMeineAudioBundleID = SourceID(rawValue: "meine.audio.bundle")
 
     private static let preferredMusicQualityDefaultsKey = "meine.audio.preferredQuality.v1"
     var preferredMusicQuality: MeineMusicQuality = MeineMusicQuality(
@@ -314,6 +316,7 @@ final class AppModel {
         case .anime: return defaultVaxAnimeBundleID
         case .short: return defaultVaxShortBundleID
         case .tv: return defaultVaxTVBundleID
+        case .videoClips: return defaultVaxVideoClipsBundleID
         }
     }
 
@@ -362,7 +365,9 @@ final class AppModel {
                 || src.id == Self.defaultVaxAnimeBundleID
                 || src.id == Self.defaultVaxShortBundleID
                 || src.id == Self.defaultVaxTVBundleID
-                || src.id == Self.defaultMeineMusicBundleID {
+                || src.id == Self.defaultVaxVideoClipsBundleID
+                || src.id == Self.defaultMeineMusicBundleID
+                || src.id == Self.defaultMeineAudioBundleID {
                 return false
             }
             return src.id.rawValue == "meine.manga.verified-bundle"
@@ -522,9 +527,213 @@ final class AppModel {
     var musicWidgets: [MusicWidgetConfig] = MusicWidgetConfig.defaultPair
     let downloads = OfflineDownloadManager()
     var activeAudioArtwork: UIImage? = nil
-    var isInMediaPlayer = false
+    var mediaPlayerActiveCount: Int = 0
+    var isInMediaPlayer: Bool {
+        get { mediaPlayerActiveCount > 0 }
+        set { mediaPlayerActiveCount = newValue ? max(1, mediaPlayerActiveCount) : 0 }
+    }
+    func enterMediaPlayer() {
+        mediaPlayerActiveCount += 1
+    }
+    func leaveMediaPlayer() {
+        mediaPlayerActiveCount = max(0, mediaPlayerActiveCount - 1)
+    }
     var isAudioPlayerVisible = false
     var presentMiniPlayer = false
+    @ObservationIgnored private var lastBackgroundAudioProgressSaveAt: Date = .distantPast
+    var spokenWordPlaybackRate: Float = {
+        let v = UserDefaults.standard.float(forKey: "meine.audio.spokenWordRate.v1")
+        return (v >= 0.5 && v <= 3.5) ? v : 1.0
+    }() {
+        didSet {
+            let clamped = min(max(spokenWordPlaybackRate, 0.75), 3.0)
+            if clamped != spokenWordPlaybackRate {
+                spokenWordPlaybackRate = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "meine.audio.spokenWordRate.v1")
+        }
+    }
+    var spokenWordPresetRaw: String = UserDefaults.standard.string(forKey: "meine.audio.spokenWordPreset.v1") ?? "voiceClarity" {
+        didSet {
+            UserDefaults.standard.set(spokenWordPresetRaw, forKey: "meine.audio.spokenWordPreset.v1")
+        }
+    }
+    var spokenWordSmartVoiceBoost: Bool = {
+        if UserDefaults.standard.object(forKey: "meine.audio.spokenWordSmartBoost.v1") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "meine.audio.spokenWordSmartBoost.v1")
+    }() {
+        didSet {
+            UserDefaults.standard.set(spokenWordSmartVoiceBoost, forKey: "meine.audio.spokenWordSmartBoost.v1")
+        }
+    }
+    var spokenWordTrimSilence: Bool = UserDefaults.standard.bool(forKey: "meine.audio.spokenWordTrimSilence.v1") {
+        didSet {
+            UserDefaults.standard.set(spokenWordTrimSilence, forKey: "meine.audio.spokenWordTrimSilence.v1")
+        }
+    }
+    var audioExperienceOverrides: [String: AudioExperienceOverride] = {
+        guard let raw = UserDefaults.standard.dictionary(forKey: "meine.audio.experienceOverrides.v1") as? [String: String] else {
+            return [:]
+        }
+        var out: [String: AudioExperienceOverride] = [:]
+        for (k, v) in raw {
+            if let mode = AudioExperienceOverride(rawValue: v), mode != .auto {
+                out[k] = mode
+            }
+        }
+        return out
+    }() {
+        didSet {
+            var raw: [String: String] = [:]
+            for (k, v) in audioExperienceOverrides where v != .auto {
+                raw[k] = v.rawValue
+            }
+            UserDefaults.standard.set(raw, forKey: "meine.audio.experienceOverrides.v1")
+        }
+    }
+
+    func setAudioExperienceOverride(_ overrideMode: AudioExperienceOverride, forSource sourceID: SourceID) {
+        let key = "source::\(sourceID.rawValue)"
+        if overrideMode == .auto {
+            audioExperienceOverrides.removeValue(forKey: key)
+        } else {
+            audioExperienceOverrides[key] = overrideMode
+        }
+        MediaRemoteCoordinator.shared.refreshCommands()
+    }
+
+    func setAudioExperienceOverride(_ overrideMode: AudioExperienceOverride, forTrackID itemID: String) {
+        let key = "track::\(itemID)"
+        if overrideMode == .auto {
+            audioExperienceOverrides.removeValue(forKey: key)
+        } else {
+            audioExperienceOverrides[key] = overrideMode
+        }
+        MediaRemoteCoordinator.shared.refreshCommands()
+    }
+
+    func audioExperienceOverride(for item: CatalogItem, in sourceID: SourceID?) -> AudioExperienceOverride {
+        if let trackOv = audioExperienceOverrides["track::\(item.id)"] {
+            return trackOv
+        }
+        if let sid = sourceID, let srcOv = audioExperienceOverrides["source::\(sid.rawValue)"] {
+            return srcOv
+        }
+        return .auto
+    }
+
+    func resolvedAudioExperience(for item: CatalogItem, in sourceID: SourceID?) -> AudioExperienceKind {
+        let src = sourceID.flatMap { source(byID: $0) }
+        return Self.classifyAudioExperience(
+            item: item,
+            source: src,
+            overrideMode: audioExperienceOverride(for: item, in: sourceID)
+        )
+    }
+
+    nonisolated static func classifyAudioExperience(
+        item: CatalogItem,
+        source: SourceManifest?,
+        overrideMode: AudioExperienceOverride = .auto
+    ) -> AudioExperienceKind {
+        let streamLower = (item.streamURL ?? item.detailURL ?? "").lowercased()
+        let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "") \(item.genres.joined(separator: " ")) \(source?.name ?? "")".lowercased()
+        let isLive = item.isLiveChannel
+            || ((streamLower.contains(".m3u8") || streamLower.hasPrefix("rtmp://"))
+                && (hay.contains("radio") || hay.contains("vov") || hay.contains("fm ") || hay.contains("trực tiếp") || hay.contains("live")))
+
+        switch overrideMode {
+        case .music:
+            return .music
+        case .spokenWord:
+            if isLive { return .liveRadio }
+            if hay.contains("podcast") { return .podcast }
+            return .audiobook
+        case .auto:
+            break
+        }
+
+        if let source {
+            if source.id == defaultMeineMusicBundleID {
+                return .music
+            }
+            if source.id == defaultMeineAudioBundleID || source.defaultAudioMode?.lowercased() == "spokenword" {
+                if isLive { return .liveRadio }
+                if hay.contains("podcast") { return .podcast }
+                return .audiobook
+            }
+            let matchingUpstream: UpstreamDescriptor? = {
+                for tag in item.tags where tag.lowercased().hasPrefix("up:") {
+                    let uid = String(tag.dropFirst(3))
+                    if let found = source.upstreams.first(where: { $0.id == uid }) { return found }
+                }
+                return source.upstreams.count == 1 ? source.upstreams.first : nil
+            }()
+            if let up = matchingUpstream {
+                if up.kind == .meineMusic { return .music }
+                if up.config["defaultAudioMode"]?.string?.lowercased() == "spokenword" {
+                    return isLive ? .liveRadio : (hay.contains("podcast") ? .podcast : .audiobook)
+                }
+                if up.kind == .vbookJS {
+                    let pType = (up.config["pluginType"]?.string ?? "").lowercased()
+                    if ["audio", "audiobook", "podcast", "radio", "asmr"].contains(pType) {
+                        if pType == "radio" || isLive { return .liveRadio }
+                        if pType == "podcast" || hay.contains("podcast") { return .podcast }
+                        return .audiobook
+                    }
+                }
+            } else if !source.upstreams.isEmpty && source.upstreams.allSatisfy({ up in
+                up.kind == .vbookJS && ["audio", "audiobook", "podcast", "radio", "asmr"].contains((up.config["pluginType"]?.string ?? "").lowercased())
+            }) {
+                return isLive ? .liveRadio : (hay.contains("podcast") ? .podcast : .audiobook)
+            }
+        }
+
+        if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(item.detailURL) {
+            return .music
+        }
+        if isLive { return .liveRadio }
+        if streamLower.contains(".m4b") { return .audiobook }
+        let spokenTokens = [
+            "truyện ma", "truyen ma", "truyện audio", "truyen audio", "sách nói", "sach noi",
+            "audiobook", "audio book", "asmr", "drama cd", "đọc truyện đêm khuya", "radio truyện"
+        ]
+        if spokenTokens.contains(where: { hay.contains($0) }) {
+            return .audiobook
+        }
+        if hay.contains("podcast") {
+            return .podcast
+        }
+        return .music
+    }
+
+    func saveBackgroundAudioProgressIfNeeded(force: Bool = false) {
+        guard let track = activeAudioItem,
+              let sid = activeAudioSourceID else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastBackgroundAudioProgressSaveAt) < 5.0 {
+            return
+        }
+        let exp = resolvedAudioExperience(for: track, in: sid)
+        guard exp != .liveRadio else { return }
+        let sec = max(0, audioEngine.effectiveAudioSeconds)
+        guard sec > 0.5 || force else { return }
+        let dur = audioEngine.duration > 1.0 ? audioEngine.duration : nil
+        lastBackgroundAudioProgressSaveAt = now
+        saveProgress(ProgressSnapshot(
+            ref: MediaRef(sourceID: sid, itemID: ItemID(rawValue: track.id), kind: .music),
+            updatedAt: now,
+            payload: .music(
+                seconds: sec,
+                trackID: track.id,
+                repeatMode: activeAudioRepeatMode,
+                shuffle: activeAudioShuffle,
+                duration: dur
+            )
+        ))
+    }
+
     @ObservationIgnored var isSourceImportSheetPresented = false
     var isSearchingSource = false
     @ObservationIgnored var isPresentingSystemPicker = false
@@ -1130,63 +1339,85 @@ final class AppModel {
 
     func tickBackgroundAudio(now: Date) {
         guard let currentTrack = activeAudioItem else { return }
+        let experience = resolvedAudioExperience(for: currentTrack, in: activeAudioSourceID)
+        let isSpoken = experience.isSpokenWord
         // Check `shouldAdvance` BEFORE `guard audioEngine.playing` because track completion flips `playing = false`!
         if audioEngine.shouldAdvance {
             audioEngine.shouldAdvance = false
+            saveBackgroundAudioProgressIfNeeded(force: true)
             advanceBackgroundAudio()
             return
         }
         guard audioEngine.playing else { return }
-        let effectiveCrossfade = audioAutomixEnabled ? 0 : audioCrossfade
+        let effectiveCrossfade = (isSpoken || audioAutomixEnabled) ? 0 : audioCrossfade
         audioEngine.tick(date: now, crossfade: effectiveCrossfade, replayGain: audioReplayGainEnabled)
-        audioEngine.syncAutomixState()
+        if !isSpoken {
+            audioEngine.syncAutomixState()
+        }
+        saveBackgroundAudioProgressIfNeeded(force: false)
 
+        let fadeWindow: TimeInterval = isSpoken ? 8.0 : 60.0
         if let deadline = sleepTimer.deadline {
             let remaining = deadline.timeIntervalSince(now)
             if remaining <= 0 {
                 audioEngine.pause()
+                if isSpoken && experience != .liveRadio {
+                    let rewound = max(0, audioEngine.effectiveAudioSeconds - 10.0)
+                    audioEngine.seek(to: rewound)
+                }
+                saveBackgroundAudioProgressIfNeeded(force: true)
                 sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
                 audioEngine.setSleepGain(1.0)
                 publishBackgroundNowPlaying()
                 return
             }
-            if remaining <= 60, sleepTimer.fadeStarted == nil {
+            if remaining <= fadeWindow, sleepTimer.fadeStarted == nil {
                 sleepTimer.fadeStarted = now
             }
         }
-        let gain = SleepFade.gain(now: now, fadeStarted: sleepTimer.fadeStarted)
+        let gain = SleepFade.gain(now: now, fadeStarted: sleepTimer.fadeStarted, window: fadeWindow)
         audioEngine.setSleepGain(gain)
         if gain <= 0 {
             audioEngine.pause()
+            if isSpoken && experience != .liveRadio {
+                let rewound = max(0, audioEngine.effectiveAudioSeconds - 10.0)
+                audioEngine.seek(to: rewound)
+            }
+            saveBackgroundAudioProgressIfNeeded(force: true)
+            sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
+            audioEngine.setSleepGain(1.0)
             publishBackgroundNowPlaying()
             return
         }
 
-        // Handle DJ Automix seamlessly even when AudioPlayerView is minimized to the Mini-Bar!
-        let done = audioEngine.consumeAutomixCompleted()
-        if done.completed {
-            backgroundAutomixArmedTrackID = nil
-            let plannedIdx = activeAutomixNextIndex
-            activeAutomixNextIndex = nil
-            if !sleepTimer.endOfTrack, let nextIdx = plannedIdx ?? resolvedNextBackgroundIndex() {
-                advanceBackgroundTo(index: nextIdx, seek: max(0, done.elapsedSeconds))
-            } else {
-                audioEngine.cancelAutomix()
-                advanceBackgroundAudio()
+        // Handle DJ Automix seamlessly ONLY for music tracks (never cross-mix spoken word / audiobooks!)
+        if !isSpoken {
+            let done = audioEngine.consumeAutomixCompleted()
+            if done.completed {
+                backgroundAutomixArmedTrackID = nil
+                let plannedIdx = activeAutomixNextIndex
+                activeAutomixNextIndex = nil
+                if !sleepTimer.endOfTrack, let nextIdx = plannedIdx ?? resolvedNextBackgroundIndex() {
+                    advanceBackgroundTo(index: nextIdx, seek: max(0, done.elapsedSeconds))
+                } else {
+                    audioEngine.cancelAutomix()
+                    advanceBackgroundAudio()
+                }
+                return
             }
-            return
-        }
 
-        if audioAutomixEnabled && activeAudioRepeatMode != .one && !sleepTimer.endOfTrack && !audioEngine.isAutomixing {
-            let remaining = audioEngine.duration - audioEngine.seconds
-            let mixDur = min(max(3.5, audioAutomixDuration), max(3.5, audioEngine.duration * 0.25))
-            if audioEngine.duration > 18 && remaining <= mixDur && remaining > 1.2 && backgroundAutomixArmedTrackID != currentTrack.id {
-                triggerBackgroundAutomix(currentTrack: currentTrack, duration: min(mixDur, max(2.0, remaining - 0.3)))
+            if audioAutomixEnabled && activeAudioRepeatMode != .one && !sleepTimer.endOfTrack && !audioEngine.isAutomixing {
+                let remaining = audioEngine.duration - audioEngine.seconds
+                let mixDur = min(max(3.5, audioAutomixDuration), max(3.5, audioEngine.duration * 0.25))
+                if audioEngine.duration > 18 && remaining <= mixDur && remaining > 1.2 && backgroundAutomixArmedTrackID != currentTrack.id {
+                    triggerBackgroundAutomix(currentTrack: currentTrack, duration: min(mixDur, max(2.0, remaining - 0.3)))
+                }
             }
         }
 
         if audioEngine.shouldAdvance {
             audioEngine.shouldAdvance = false
+            saveBackgroundAudioProgressIfNeeded(force: true)
             advanceBackgroundAudio()
         }
     }
@@ -1283,6 +1514,7 @@ final class AppModel {
     }
 
     private func advanceBackgroundAudio() {
+        saveBackgroundAudioProgressIfNeeded(force: true)
         if sleepTimer.endOfTrack {
             activeAutomixNextIndex = nil
             audioEngine.cancelAutomix()
@@ -1304,6 +1536,7 @@ final class AppModel {
     }
 
     private func advanceBackgroundTo(index idx: Int, seek: Double) {
+        saveBackgroundAudioProgressIfNeeded(force: true)
         guard let entry = backgroundEntry(at: idx) else {
             audioEngine.pause()
             publishBackgroundNowPlaying()
@@ -1594,6 +1827,7 @@ final class AppModel {
                 },
                 onPause: { [weak self] in
                     guard let self else { return }
+                    self.saveBackgroundAudioProgressIfNeeded(force: true)
                     self.audioEngine.pause()
                     self.publishBackgroundNowPlaying()
                 },
@@ -1602,6 +1836,8 @@ final class AppModel {
                     if !self.audioEngine.playing {
                         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
                         MediaRemoteCoordinator.shared.activate(.music)
+                    } else {
+                        self.saveBackgroundAudioProgressIfNeeded(force: true)
                     }
                     self.audioEngine.toggle()
                     self.publishBackgroundNowPlaying()
@@ -1615,7 +1851,29 @@ final class AppModel {
                 onSeek: { [weak self] target in
                     guard let self else { return }
                     self.audioEngine.seek(to: target)
+                    self.saveBackgroundAudioProgressIfNeeded(force: true)
                     self.publishBackgroundNowPlaying()
+                },
+                onSkipBackward: { [weak self] delta in
+                    guard let self else { return }
+                    let step = delta > 0 ? delta : 15.0
+                    self.audioEngine.seek(to: max(0, self.audioEngine.effectiveAudioSeconds - step))
+                    self.saveBackgroundAudioProgressIfNeeded(force: true)
+                    self.publishBackgroundNowPlaying()
+                },
+                onSkipForward: { [weak self] delta in
+                    guard let self else { return }
+                    let step = delta > 0 ? delta : 30.0
+                    let dur = self.audioEngine.duration
+                    let raw = self.audioEngine.effectiveAudioSeconds + step
+                    self.audioEngine.seek(to: dur > 0 ? min(dur, raw) : raw)
+                    self.saveBackgroundAudioProgressIfNeeded(force: true)
+                    self.publishBackgroundNowPlaying()
+                },
+                preferSkipIntervals: { [weak self] in
+                    guard let self, let track = self.activeAudioItem else { return false }
+                    let exp = self.resolvedAudioExperience(for: track, in: self.activeAudioSourceID)
+                    return exp.isSpokenWord && exp != .liveRadio
                 }
             )
         )
@@ -1636,13 +1894,16 @@ final class AppModel {
         ShortsPlayerPool.shared.stopPiPIfActive()
         AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
         MediaRemoteCoordinator.shared.activate(.music)
+        MediaRemoteCoordinator.shared.refreshCommands()
 
         let trackID = track.id
         let sid = activeAudioSourceID ?? sources.first?.id ?? Self.cloudTransientSourceID
+        let experience = resolvedAudioExperience(for: track, in: sid)
+        let isSpoken = experience.isSpokenWord
         activeAudioArtwork = nil
 
-        // Hydrate artwork + time-synced lyrics in background so Widgets, MiniBar, Lock Screen, and Music PiP stay alive even when AudioPlayerView is closed!
-        let installedMusic = allInstalledMusicUpstreams()
+        // Hydrate artwork + lyrics in background; for spoken-word audio skip external MusicFree lyrics APIs while still loading attached .lrc/.vtt subtitles!
+        let installedMusic = isSpoken ? [] : allInstalledMusicUpstreams()
         activeLyrics.hydrateInBackground(
             track: track,
             sourceID: sid,
@@ -1673,15 +1934,21 @@ final class AppModel {
             let musicSchemeRaw: String? = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL)
                 ? track.streamURL
                 : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+            let vbookChapRaw: String? = {
+                if let s = track.streamURL, s.hasPrefix("vbook://chap|") { return s }
+                if let d = track.detailURL, d.hasPrefix("vbook://chap|") { return d }
+                return nil
+            }()
 
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
             } else if let musicSchemeRaw {
+                let allMusic = allInstalledMusicUpstreams()
                 let preferredQ = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
                 guard let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
                     trackURL: musicSchemeRaw,
                     preferredQuality: preferredQ,
-                    installedUpstreams: installedMusic,
+                    installedUpstreams: allMusic,
                     forceRefresh: false
                 ), let resolvedURL = MediaLocator.url(for: resolvedMusic.streamURL) else {
                     guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
@@ -1703,23 +1970,72 @@ final class AppModel {
                     provider: resolvedMusic.providerName,
                     isPreview: resolvedMusic.isPreview
                 )
+            } else if let vbookChapRaw {
+                let resolved = await VBookUpstreamEngine.resolveVideoOrAudioStreams(detailSchemeURL: vbookChapRaw)
+                guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                if let primary = resolved.primary {
+                    playable.streamURL = primary
+                } else {
+                    showHUD("Không lấy được luồng âm thanh từ nguồn này")
+                    return
+                }
             } else if let linkedDeferred = downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
                 playable.streamURL = linkedDeferred.absoluteString
             }
-            audioEngine.applyAudioMode(
-                spatial: audioSpatialMode,
-                speed: audioSpeedPreset,
-                vibe: audioVibeMode,
-                ambientLayer: audioAmbientLayer,
-                ambientLevel: audioAmbientLevel
-            )
-            audioEngine.play(item: playable, seek: seek, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled, sourceIDKey: sid.rawValue) { [weak self] msg in
+            if isSpoken {
+                audioEngine.applyAudioMode(
+                    spatial: .normal,
+                    speed: .normal,
+                    vibe: .none,
+                    ambientLayer: .none,
+                    ambientLevel: 0
+                )
+                audioEngine.applySpokenWordProfile(
+                    enabled: true,
+                    rate: spokenWordPlaybackRate,
+                    presetRaw: spokenWordPresetRaw,
+                    smartVoiceBoost: spokenWordSmartVoiceBoost,
+                    trimSilence: spokenWordTrimSilence
+                )
+            } else {
+                audioEngine.applySpokenWordProfile(
+                    enabled: false,
+                    rate: 1.0,
+                    presetRaw: "off",
+                    smartVoiceBoost: false,
+                    trimSilence: false
+                )
+                audioEngine.applyAudioMode(
+                    spatial: audioSpatialMode,
+                    speed: audioSpeedPreset,
+                    vibe: audioVibeMode,
+                    ambientLayer: audioAmbientLayer,
+                    ambientLevel: audioAmbientLevel
+                )
+            }
+            let effectiveSeek: Double = {
+                if seek > 0 { return seek }
+                if isSpoken, experience != .liveRadio,
+                   let snap = progress(for: MediaRef(sourceID: sid, itemID: ItemID(rawValue: trackID), kind: .music)),
+                   case .music(let savedSec, _, _, _, let savedDur) = snap.payload,
+                   savedSec >= 5.0 {
+                    if let d = savedDur, d > 0 {
+                        let ratio = ResumePolicy.effectiveAudioCompletionRatio(forDuration: d)
+                        if (savedSec / d) < ratio { return savedSec }
+                    } else {
+                        return savedSec
+                    }
+                }
+                return seek
+            }()
+            audioEngine.play(item: playable, seek: effectiveSeek, bands: isSpoken ? Array(repeating: 0, count: 10) : audioBands, bass: isSpoken ? 0 : audioBassBoost, replayGain: isSpoken ? false : audioReplayGainEnabled, sourceIDKey: sid.rawValue) { [weak self] msg in
                 self?.showHUD(msg)
             }
             publishBackgroundNowPlaying()
+            guard experience != .liveRadio else { return }
             let following = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0)?.item }
-            let automixOn = audioAutomixEnabled
-            let trackURL = track.streamURL.flatMap(MediaLocator.url)
+            let automixOn = !isSpoken && audioAutomixEnabled
+            let trackURL = playable.streamURL.flatMap(MediaLocator.url)
             let isGoogleDriveTrack = trackURL.map {
                 !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
             } ?? false
@@ -1729,26 +2045,29 @@ final class AppModel {
             backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
-                let needsLocalFile = await MainActor.run { [weak self] in
-                    guard let self, self.activeAudioItem?.id == trackID else { return false }
-                    // Never trigger a duplicate whole-file Drive download solely for Automix while streaming!
-                    return self.audioEngine.requiresLocalEngineFallback || (automixOn && !isGoogleDriveTrack)
+                let (needsLocalFile, tooLongForCache) = await MainActor.run { [weak self] in
+                    guard let self, self.activeAudioItem?.id == trackID else { return (false, true) }
+                    let dur = self.audioEngine.duration
+                    let longTrack = isSpoken && (dur <= 0 || dur > 35 * 60)
+                    // Never trigger a duplicate whole-file Drive/audiobook download solely for Automix while streaming!
+                    let needs = self.audioEngine.requiresLocalEngineFallback || (automixOn && !isGoogleDriveTrack)
+                    return (needs, longTrack)
                 }
-                if needsLocalFile || (!isCloudTrack && musicSchemeRaw == nil) {
-                    let saved = await AudioStreamCache.shared.cacheInBackground(item: track, sourceIDKey: sid.rawValue)
+                if !tooLongForCache && (needsLocalFile || (!isSpoken && !isCloudTrack && musicSchemeRaw == nil)) {
+                    let saved = await AudioStreamCache.shared.cacheInBackground(item: playable, sourceIDKey: sid.rawValue)
                     guard !Task.isCancelled else { return }
                     if let saved {
                         await MainActor.run { [weak self] in
                             guard let self, self.activeAudioItem?.id == trackID else { return }
                             if self.audioEngine.requiresLocalEngineFallback {
-                                Task { await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track) }
+                                Task { await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: playable) }
                             } else if automixOn {
-                                Task { await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: track) }
+                                Task { await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: playable) }
                             }
                         }
                     }
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isSpoken else { return }
                 if let following, following.id != track.id, !MeineMusicUpstreamEngine.isTrackScheme(following.streamURL) {
                     await AudioStreamCache.shared.prefetchNext(item: following, sourceIDKey: sid.rawValue)
                 }
@@ -1977,7 +2296,7 @@ final class AppModel {
             case let (.cinema(a, d1, c1), .cinema(b, d2, c2))
                 where c1 == c2 && abs(a.components.seconds - b.components.seconds) < 2 && abs(d1.components.seconds - d2.components.seconds) < 1:
                 return
-            case let (.music(a, t1, r1, s1), .music(b, t2, r2, s2))
+            case let (.music(a, t1, r1, s1, _), .music(b, t2, r2, s2, _))
                 where t1 == t2 && r1 == r2 && s1 == s2 && abs(a - b) < 2.0:
                 return
             case let (.mangaWebtoon(y1), .mangaWebtoon(y2))
@@ -2862,10 +3181,18 @@ final class AppModel {
                     self.hydratedUpstreamKeys.insert("\(key)::\(uid)")
                 }
                 self.sourceHydrationErrors.removeValue(forKey: key)
-                // Clear stale browseStates errors for this source so `usingLiveBrowse` never hides freshly loaded manga!
+                // Clear stale browseStates errors strictly for upstreams that actually succeeded!
                 let browsePrefix = "\(key)::"
                 for bk in Array(self.browseStates.keys) where bk.hasPrefix(browsePrefix) {
-                    if self.browseStates[bk]?.errorMessage != nil {
+                    let suffix = String(bk.dropFirst(browsePrefix.count))
+                    let shouldClear: Bool = if targetUpstreamIDs.isEmpty {
+                        true
+                    } else if succeededTargetIDs.isEmpty {
+                        false
+                    } else {
+                        succeededTargetIDs.contains { uid in suffix == uid || suffix.contains(uid) }
+                    }
+                    if shouldClear && self.browseStates[bk]?.errorMessage != nil {
                         self.browseStates[bk]?.errorMessage = nil
                     }
                 }
@@ -4219,12 +4546,16 @@ final class AppModel {
         UserDefaults.standard.dictionary(forKey: upstreamDomainOverridesDefaultsKey) as? [String: String] ?? [:]
     }
 
+    nonisolated static func savePersistedDomainOverrides(_ map: [String: String]) {
+        UserDefaults.standard.set(map, forKey: upstreamDomainOverridesDefaultsKey)
+    }
+
     nonisolated static func savePersistedDomainOverride(sourceID: SourceID, upstreamID: String, url: String) {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var map = loadPersistedDomainOverrides()
         map["\(sourceID.rawValue)::\(upstreamID)"] = trimmed
-        UserDefaults.standard.set(map, forKey: upstreamDomainOverridesDefaultsKey)
+        savePersistedDomainOverrides(map)
     }
 
     nonisolated static func removePersistedDomainOverrides(forSourceID sourceID: SourceID, upstreamID: String? = nil) {
@@ -5946,57 +6277,17 @@ final class AppModel {
         var st = browseStates[key] ?? SourceBrowseState()
         st.isLoading = false
         if let err = result.error, result.items.isEmpty {
-            if !paintedCache {
-                st.errorMessage = err
-            }
-            // Multi-hop automatic failover (up to 3 hops per session) across sibling upstreams of the SAME MediaKind
-            // so if one API, web mirror, or vBook/Meine plugin is ISP-blocked/down, Meine smoothly switches to the next
-            // healthy sibling of the same media category without jumping across Comic <-> Movie <-> Novel!
-            if reset,
-               chosenGenres.isEmpty,
-               !paintedCache,
-               upstreamIDs.count == 1,
-               let failedID = upstreamIDs.first,
-               let failedUp = src.upstreams.first(where: { $0.id == failedID }),
-               (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen || failedUp.kind == .wpManga || failedUp.kind == .vbookJS || failedUp.kind == .vaxJS) {
-                var failedSet = failedBrowseUpstreamsBySource[sourceID.rawValue] ?? []
-                failedSet.insert(failedID)
-                failedBrowseUpstreamsBySource[sourceID.rawValue] = failedSet
-                if failedSet.count <= 3 {
-                    let activeUps = src.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
-                    let failedMediaKind = Self.inferredMediaKind(for: failedUp)
-                    let candidates: [UpstreamDescriptor]
-                    if failedUp.kind == .vbookJS || failedUp.kind == .vaxJS {
-                        candidates = activeUps.filter { cand in
-                            guard !failedSet.contains(cand.id) else { return false }
-                            if let failedMediaKind, let candKind = Self.inferredMediaKind(for: cand) {
-                                return candKind == failedMediaKind
-                            }
-                            return cand.kind == failedUp.kind
-                        }
-                    } else {
-                        let mangaKinds: Set<UpstreamKind> = [.mangadex, .cuutruyen, .wpManga]
-                        candidates = activeUps.filter { cand in
-                            guard !failedSet.contains(cand.id), mangaKinds.contains(cand.kind) else { return false }
-                            if let failedMediaKind, let candKind = Self.inferredMediaKind(for: cand) {
-                                return candKind == failedMediaKind
-                            }
-                            return true
-                        }
-                    }
-                    let nextUp: UpstreamDescriptor? = (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen)
-                        ? (candidates.first(where: { $0.kind == .wpManga }) ?? candidates.first)
-                        : candidates.first
-                    if let nextUp {
-                        browseStates[key] = st
-                        activeBrowseTasks.removeValue(forKey: key)
-                        activeUpstreamIDsBySource[sourceID.rawValue] = [nextUp.id]
-                        showHUD("\(failedUp.displayTitle) tạm lỗi — tự chuyển sang \(nextUp.displayTitle)")
-                        loadBrowseTab(sourceID: sourceID, upstreamIDs: Set([nextUp.id]), sort: chosenSort, reset: true)
-                        return
-                    }
+            st.errorMessage = err
+        } else if reset && chosenGenres.isEmpty && result.items.isEmpty && result.error == nil {
+            let activeName: String = {
+                if upstreamIDs.count == 1,
+                   let uid = upstreamIDs.first,
+                   let up = src.upstreams.first(where: { $0.id == uid }) {
+                    return up.displayTitle
                 }
-            }
+                return src.name
+            }()
+            st.errorMessage = "Nguồn \(activeName) hiện không trả về danh sách trang chủ. Bấm Thử lại hoặc Mở Web để kiểm tra."
         } else if !result.items.isEmpty || !paintedCache {
             if !result.items.isEmpty {
                 for id in upstreamIDs {
@@ -7163,7 +7454,8 @@ final class AppModel {
                                 genreSlug: nil,
                                 items: scopedItems,
                                 works: works,
-                                hasNextPage: true
+                                hasNextPage: true,
+                                seedAsStale: true
                             )
                         }
                     }
@@ -7804,7 +8096,308 @@ final class AppModel {
     /// `MayMayne/Meine-iOS/.../sources/meine/vbook*.json`) against the live curated repo index so dead plugins
     /// removed in repo updates (e.g. `9y02`, reducing `56 trang` -> `45 trang` in `IMG_5308.png`) are pruned
     /// automatically while preserving user cherry-picks and manual `"Đổi link"` (`userOverrideURL`) overrides.
+    /// One-time v5.40 taxonomy & live-domain reconciliation:
+    /// 1) Refreshes unmodified domains (`yanhh3d.you`, `nettruyenar.com`, `dualeotruyenzp.com`) while preserving user `"Đổi link"` overrides.
+    /// 2) Splits vertical short plugins (`2048AI`, `91Porna Shorts`, `TikTok`, `FreeReels`, `HuangGuoAI`, `FQ Video`, `Hồng quả`, Vax shorts) into `Meine Short`.
+    /// 3) Splits spoken-word audio / ASMR plugins out of novel/video bundles into `Meine Truyện Audio` (`defaultAudioMode = "spokenWord"`),
+    ///    migrating `userOverrides`, `progressByKey`, `vault`, and `collections` so zero user history is lost.
+    private func performV540TaxonomyAndDomainMigrationIfNeeded() async {
+        let flagKey = "meine.migrated.v540.taxonomySplit"
+        guard !UserDefaults.standard.bool(forKey: flagKey) else { return }
+        var userOverrides = Self.loadPersistedDomainOverrides()
+        var dirtySourceIDs: Set<SourceID> = []
+        var overridesDirty = false
+
+        let verticalShortZipTokens: [String] = [
+            "/2048ai/plugin.zip", "/91porna/plugin.zip", "/tiktok/plugin.zip",
+            "/freereels/plugin.zip", "/huangguoai/plugin.zip", "/fq-video/plugin.zip",
+            "/video/hongguo/plugin.zip"
+        ]
+        let spokenAudioZipTokens: [String] = [
+            "kychi_kenhtruyenma/plugin.zip", "/audio/zingaudio/plugin.zip", "/audio/machuteam/plugin.zip",
+            "/asmrmoon/plugin.zip", "/asmrone/plugin.zip", "/asmr18/plugin.zip",
+            "/asmrchive/plugin.zip", "/frostedsakura/plugin.zip", "/japaneseasmr/plugin.zip",
+            "/asmrgay/plugin.zip", "/hentaiasmr/plugin.zip"
+        ]
+        let vaxShortKeys: Set<String> = [
+            "nartodrama", "phimngan", "dramabox", "pinedrama", "gamomephim",
+            "shortflix", "minidrama", "shortmax", "netshort", "shortaura",
+            "shorthot", "xemshort", "yini", "reelshort", "goodshort", "meloshort", "flickreels", "freereels"
+        ]
+
+        func migrateItemReferences(from oldSID: SourceID, to newSID: SourceID, movedUpstreamIDs: Set<String>, movedItems: [CatalogItem]) {
+            guard oldSID != newSID, !movedUpstreamIDs.isEmpty else { return }
+            let movedItemIDs = Set(movedItems.map(\.id))
+            for uid in movedUpstreamIDs {
+                let oldOvKey = "\(oldSID.rawValue)::\(uid)"
+                let newOvKey = "\(newSID.rawValue)::\(uid)"
+                if let ov = userOverrides[oldOvKey] {
+                    userOverrides[newOvKey] = ov
+                    userOverrides.removeValue(forKey: oldOvKey)
+                    overridesDirty = true
+                }
+            }
+            guard !movedItemIDs.isEmpty else { return }
+            var updatedProgress: [String: ProgressSnapshot] = [:]
+            for (k, var snap) in progressByKey {
+                if snap.ref.sourceID == oldSID && movedItemIDs.contains(snap.ref.itemID.rawValue) {
+                    snap.ref = MediaRef(sourceID: newSID, itemID: snap.ref.itemID, kind: snap.ref.kind)
+                    updatedProgress[progressKey(snap.ref)] = snap
+                } else {
+                    updatedProgress[k] = snap
+                }
+            }
+            progressByKey = updatedProgress
+            recentSnapshotsCache = nil
+
+            for idx in vault.indices where vault[idx].ref.sourceID == oldSID && movedItemIDs.contains(vault[idx].ref.itemID.rawValue) {
+                vault[idx].ref = MediaRef(sourceID: newSID, itemID: vault[idx].ref.itemID, kind: vault[idx].ref.kind)
+            }
+            for cIdx in publicCollections.indices {
+                for rIdx in publicCollections[cIdx].items.indices {
+                    let r = publicCollections[cIdx].items[rIdx]
+                    if r.sourceID == oldSID && movedItemIDs.contains(r.itemID.rawValue) {
+                        publicCollections[cIdx].items[rIdx] = MediaRef(sourceID: newSID, itemID: r.itemID, kind: r.kind)
+                    }
+                }
+            }
+            for cIdx in privateCollections.indices {
+                for rIdx in privateCollections[cIdx].items.indices {
+                    let r = privateCollections[cIdx].items[rIdx]
+                    if r.sourceID == oldSID && movedItemIDs.contains(r.itemID.rawValue) {
+                        privateCollections[cIdx].items[rIdx] = MediaRef(sourceID: newSID, itemID: r.itemID, kind: r.kind)
+                    }
+                }
+            }
+        }
+
+        var movedToShort: [(fromSID: SourceID, upstream: UpstreamDescriptor, items: [CatalogItem])] = []
+        var movedToAudio: [(fromSID: SourceID, upstream: UpstreamDescriptor, items: [CatalogItem])] = []
+
+        for sIdx in sources.indices {
+            var src = sources[sIdx]
+            let sid = src.id
+            let sidRaw = sid.rawValue
+            var srcChanged = false
+            var keptUps: [UpstreamDescriptor] = []
+
+            for var up in src.upstreams {
+                let hasUserOverride = !(up.config["userOverrideURL"]?.string ?? "").isEmpty
+                    || userOverrides["\(sidRaw)::\(up.id)"] != nil
+
+                // 1) Refresh unmodified Vax & Keiyoushi live domains
+                if !hasUserOverride, var cfg = up.config.object {
+                    if up.kind == .vaxJS && (cfg["key"]?.string?.lowercased() == "yanhh3d") {
+                        if cfg["baseURL"]?.string != "https://yanhh3d.you" {
+                            cfg["baseURL"] = .string("https://yanhh3d.you")
+                            cfg["sourceURL"] = .string("https://yanhh3d.you")
+                            up.config = .object(cfg)
+                            srcChanged = true
+                        }
+                    } else if up.kind == .wpManga {
+                        let baseLow = (cfg["baseURL"]?.string ?? "").lowercased()
+                        if baseLow.contains("nettruyenviet10.com") {
+                            cfg["baseURL"] = .string("https://nettruyenar.com")
+                            up.config = .object(cfg)
+                            srcChanged = true
+                        } else if baseLow.contains("dualeotruyenxm.com") {
+                            cfg["baseURL"] = .string("https://dualeotruyenzp.com")
+                            up.config = .object(cfg)
+                            srcChanged = true
+                        }
+                    } else if up.kind == .vbookJS {
+                        let zipLow = (cfg["pluginZipURL"]?.string ?? "").lowercased()
+                        let srcLow = (cfg["sourceURL"]?.string ?? "").lowercased()
+                        if zipLow.contains("nettruyenviet") && srcLow.contains("nettruyenviet10.com") {
+                            cfg["sourceURL"] = .string("https://nettruyenar.com")
+                            up.config = .object(cfg)
+                            srcChanged = true
+                        } else if zipLow.contains("dualeotruyen") && srcLow.contains("dualeotruyenxm.com") {
+                            cfg["sourceURL"] = .string("https://dualeotruyenzp.com")
+                            up.config = .object(cfg)
+                            srcChanged = true
+                        }
+                    }
+                }
+
+                // 2) Split vertical shorts out of non-short bundles (`vax.meine.movie`, `vbook.bundle.*` movie/all)
+                let isShortBundle = (sid == Self.defaultVaxShortBundleID)
+                    || (src.upstreams.allSatisfy { ($0.config["defaultKind"]?.string ?? "") == "shorts" })
+                if !isShortBundle {
+                    let zipLow = VBookRepoParser.normalizeGitHubZipURL(up.config["pluginZipURL"]?.string ?? "").lowercased()
+                    let isMovedVBookShort = up.kind == .vbookJS && verticalShortZipTokens.contains(where: { zipLow.contains($0) })
+                    let isMovedVaxShort = (sid == Self.defaultVaxMovieBundleID)
+                        && up.kind == .vaxJS
+                        && vaxShortKeys.contains((up.config["key"]?.string ?? "").lowercased())
+                    if isMovedVBookShort || isMovedVaxShort {
+                        if var cfg = up.config.object {
+                            cfg["defaultKind"] = .string(MediaKind.shorts.rawValue)
+                            if up.kind == .vbookJS {
+                                cfg["pluginType"] = .string("short")
+                            } else {
+                                cfg["category"] = .string(VaxRepoCategory.short.rawValue)
+                                cfg["type"] = .string("SHORT")
+                            }
+                            up.config = .object(cfg)
+                        }
+                        var matchingItems = src.catalog.filter { Self.itemMatchesUpstream($0, upstreamID: up.id) }
+                        for i in matchingItems.indices { matchingItems[i].kind = .shorts }
+                        movedToShort.append((sid, up, matchingItems))
+                        src.catalog.removeAll { Self.itemMatchesUpstream($0, upstreamID: up.id) }
+                        srcChanged = true
+                        continue
+                    }
+                }
+
+                // 3) Split spoken-word audio plugins out of non-audio mixed/novel/video vBook bundles
+                let isDedicatedAudioSource = (sid == Self.defaultMeineAudioBundleID)
+                    || (src.defaultAudioMode?.lowercased() == "spokenword")
+                    || (!src.upstreams.isEmpty && src.upstreams.allSatisfy {
+                        ["audio", "audiobook", "podcast", "radio", "asmr"].contains(($0.config["pluginType"]?.string ?? "").lowercased())
+                    })
+                if !isDedicatedAudioSource && up.kind == .vbookJS {
+                    let zipLow = VBookRepoParser.normalizeGitHubZipURL(up.config["pluginZipURL"]?.string ?? "").lowercased()
+                    let pType = (up.config["pluginType"]?.string ?? "").lowercased()
+                    if spokenAudioZipTokens.contains(where: { zipLow.contains($0) })
+                        || ["audio", "audiobook", "podcast", "radio", "asmr"].contains(pType) {
+                        if var cfg = up.config.object {
+                            cfg["defaultKind"] = .string(MediaKind.music.rawValue)
+                            cfg["pluginType"] = .string("audio")
+                            cfg["defaultAudioMode"] = .string("spokenWord")
+                            up.config = .object(cfg)
+                        }
+                        var matchingItems = src.catalog.filter { Self.itemMatchesUpstream($0, upstreamID: up.id) }
+                        for i in matchingItems.indices { matchingItems[i].kind = .music }
+                        movedToAudio.append((sid, up, matchingItems))
+                        src.catalog.removeAll { Self.itemMatchesUpstream($0, upstreamID: up.id) }
+                        srcChanged = true
+                        continue
+                    }
+                } else if isDedicatedAudioSource && src.defaultAudioMode == nil {
+                    src.defaultAudioMode = "spokenWord"
+                    srcChanged = true
+                }
+
+                keptUps.append(up)
+            }
+
+            if srcChanged && !keptUps.isEmpty {
+                src.upstreams = keptUps
+                sources[sIdx] = src
+                dirtySourceIDs.insert(sid)
+            }
+        }
+
+        if !movedToShort.isEmpty {
+            let shortTargetID = Self.defaultVaxShortBundleID
+            let sIdx: Int = {
+                if let existing = sources.firstIndex(where: { $0.id == shortTargetID }) {
+                    return existing
+                }
+                let created = SourceManifest(
+                    id: shortTargetID,
+                    name: VaxRepoCategory.short.displayTitle,
+                    version: "5.40",
+                    design: SourceDesignTheme(
+                        eyebrow: VaxRepoCategory.short.eyebrow,
+                        tagline: "Phim ngắn & video dọc lướt liên tục",
+                        iconSymbol: VaxRepoCategory.short.symbol,
+                        accentHex: VaxRepoCategory.short.accentHex,
+                        fontStyle: "cleanSans",
+                        cardStyle: "posterBleed",
+                        defaultLayout: "grid3"
+                    ),
+                    upstreams: []
+                )
+                sources.append(created)
+                return sources.count - 1
+            }()
+            var shortSrc = sources[sIdx]
+            var existingUpIDs = Set(shortSrc.upstreams.map(\.id))
+            var existingZips = Set(shortSrc.upstreams.compactMap {
+                VBookRepoParser.normalizeGitHubZipURL($0.config["pluginZipURL"]?.string ?? "").lowercased()
+            }.filter { !$0.isEmpty })
+            for record in movedToShort {
+                let zipKey = VBookRepoParser.normalizeGitHubZipURL(record.upstream.config["pluginZipURL"]?.string ?? "").lowercased()
+                if !existingUpIDs.contains(record.upstream.id) && (zipKey.isEmpty || !existingZips.contains(zipKey)) {
+                    shortSrc.upstreams.append(record.upstream)
+                    existingUpIDs.insert(record.upstream.id)
+                    if !zipKey.isEmpty { existingZips.insert(zipKey) }
+                }
+                shortSrc.catalog.append(contentsOf: record.items)
+                migrateItemReferences(from: record.fromSID, to: shortTargetID, movedUpstreamIDs: [record.upstream.id], movedItems: record.items)
+            }
+            sources[sIdx] = shortSrc
+            dirtySourceIDs.insert(shortTargetID)
+        }
+
+        if !movedToAudio.isEmpty {
+            let audioTargetID = Self.defaultMeineAudioBundleID
+            let aIdx: Int = {
+                if let existing = sources.firstIndex(where: { $0.id == audioTargetID || $0.defaultAudioMode == "spokenWord" }) {
+                    return existing
+                }
+                let created = SourceManifest(
+                    id: audioTargetID,
+                    name: "Meine Truyện Audio & ASMR",
+                    version: "5.40",
+                    defaultAudioMode: "spokenWord",
+                    design: SourceDesignTheme(
+                        eyebrow: "MEINE · TRUYỆN AUDIO",
+                        tagline: "Truyện audio, sách nói, truyện ma & ASMR",
+                        iconSymbol: "headphones",
+                        accentHex: "#0D9488",
+                        fontStyle: "cleanSans",
+                        cardStyle: "glass",
+                        defaultLayout: "trackList"
+                    ),
+                    upstreams: []
+                )
+                sources.append(created)
+                return sources.count - 1
+            }()
+            var audioSrc = sources[aIdx]
+            audioSrc.defaultAudioMode = "spokenWord"
+            var existingUpIDs = Set(audioSrc.upstreams.map(\.id))
+            var existingZips = Set(audioSrc.upstreams.compactMap {
+                VBookRepoParser.normalizeGitHubZipURL($0.config["pluginZipURL"]?.string ?? "").lowercased()
+            }.filter { !$0.isEmpty })
+            for record in movedToAudio {
+                let zipKey = VBookRepoParser.normalizeGitHubZipURL(record.upstream.config["pluginZipURL"]?.string ?? "").lowercased()
+                if !existingUpIDs.contains(record.upstream.id) && (zipKey.isEmpty || !existingZips.contains(zipKey)) {
+                    audioSrc.upstreams.append(record.upstream)
+                    existingUpIDs.insert(record.upstream.id)
+                    if !zipKey.isEmpty { existingZips.insert(zipKey) }
+                }
+                audioSrc.catalog.append(contentsOf: record.items)
+                migrateItemReferences(from: record.fromSID, to: audioSrc.id, movedUpstreamIDs: [record.upstream.id], movedItems: record.items)
+            }
+            sources[aIdx] = audioSrc
+            dirtySourceIDs.insert(audioSrc.id)
+        }
+
+        if overridesDirty {
+            Self.savePersistedDomainOverrides(userOverrides)
+        }
+        if !dirtySourceIDs.isEmpty {
+            for sid in dirtySourceIDs {
+                invalidateSourceCaches(for: sid)
+                clearBrowseStates(for: sid)
+                await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
+                await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
+            }
+            rebuildSourceIndex()
+            persistSoon()
+        }
+        UserDefaults.standard.set(true, forKey: flagKey)
+    }
+
+    /// Silently reconciles already-installed Meine vBook bundles (`vbook.bundle.*` / `vbook.*` pointing to
+    /// `MayMayne/Meine-iOS/.../sources/meine/vbook*.json`) against the live curated repo index so dead or re-categorized
+    /// plugins are pruned automatically while preserving user cherry-picks and manual `"Đổi link"` (`userOverrideURL`) overrides.
     func reconcileInstalledMeineRepoBundles() async {
+        await performV540TaxonomyAndDomainMigrationIfNeeded()
+
         let masterRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook.json"
         let candidateSources = sources.filter { src in
             let sid = src.id.rawValue
@@ -7813,7 +8406,7 @@ final class AppModel {
             guard !vbookUps.isEmpty else { return false }
             if vbookUps.contains(where: { up in
                 let repo = (up.config["repoURL"]?.string ?? "").lowercased()
-                return repo.contains("maymayne/meine-ios") && repo.contains("/sources/meine/vbook")
+                return repo.contains("maymayne/meine-ios") && (repo.contains("/sources/meine/vbook") || repo.contains("/sources/meine/audio.json"))
             }) {
                 return true
             }
@@ -7826,7 +8419,7 @@ final class AppModel {
             for up in src.upstreams where up.kind == .vbookJS {
                 if let r = up.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                    r.lowercased().contains("maymayne/meine-ios"),
-                   r.lowercased().contains("/sources/meine/vbook") {
+                   (r.lowercased().contains("/sources/meine/vbook") || r.lowercased().contains("/sources/meine/audio.json")) {
                     neededRepos.insert(r)
                 }
             }
@@ -7861,8 +8454,13 @@ final class AppModel {
             var liveSrc = sources[sIdx]
             let sidRaw = liveSrc.id.rawValue
             let explicitRepo = liveSrc.upstreams.compactMap { $0.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { $0.lowercased().contains("maymayne/meine-ios") && $0.lowercased().contains("/sources/meine/vbook") }
+                .first { $0.lowercased().contains("maymayne/meine-ios") && ($0.lowercased().contains("/sources/meine/vbook") || $0.lowercased().contains("/sources/meine/audio.json")) }
+            if let explicitRepo, fetchedByRepo[explicitRepo] == nil {
+                // Transient fetch miss for this category repo — do not prune against a mismatched fallback map.
+                continue
+            }
             let lookupMap = explicitRepo.flatMap { fetchedByRepo[$0] } ?? masterMap
+            let isCategorySpecificRepo = explicitRepo != nil && explicitRepo?.lowercased() != masterRepoURL.lowercased()
 
             let vbookUps = liveSrc.upstreams.filter { $0.kind == .vbookJS }
             if explicitRepo == nil {
@@ -7890,8 +8488,11 @@ final class AppModel {
                     keptUpstreams.append(up)
                     continue
                 }
-                if let liveEntry = lookupMap[zipKey] ?? masterMap[zipKey] {
-                    // Refresh unmodified `sourceURL` & `repoURL` while strictly preserving user "Đổi link" overrides!
+                let matchedEntry: VBookRepoEntry? = isCategorySpecificRepo
+                    ? lookupMap[zipKey]
+                    : (lookupMap[zipKey] ?? masterMap[zipKey])
+                if let liveEntry = matchedEntry {
+                    // Refresh unmodified `sourceURL`, `pluginType`, `defaultKind`, & `repoURL` while strictly preserving user "Đổi link" overrides!
                     let hasUserOverride = !(up.config["userOverrideURL"]?.string ?? "").isEmpty
                         || userOverrides["\(sidRaw)::\(up.id)"] != nil
                     if var cfgObj = up.config.object {
@@ -7899,6 +8500,15 @@ final class AppModel {
                         let targetRepo = explicitRepo ?? masterRepoURL
                         if (cfgObj["repoURL"]?.string ?? "").isEmpty {
                             cfgObj["repoURL"] = .string(targetRepo)
+                            cfgChanged = true
+                        }
+                        let liveKindRaw = liveEntry.mediaKind.rawValue
+                        if cfgObj["defaultKind"]?.string != liveKindRaw {
+                            cfgObj["defaultKind"] = .string(liveKindRaw)
+                            cfgChanged = true
+                        }
+                        if cfgObj["pluginType"]?.string != liveEntry.type {
+                            cfgObj["pluginType"] = .string(liveEntry.type)
                             cfgChanged = true
                         }
                         if !hasUserOverride {
@@ -7914,9 +8524,13 @@ final class AppModel {
                             sourceChanged = true
                         }
                     }
+                    if up.isNSFW != liveEntry.isNSFW {
+                        up.isNSFW = liveEntry.isNSFW
+                        sourceChanged = true
+                    }
                     keptUpstreams.append(up)
                 } else {
-                    // Dead plugin removed from live Meine vBook index (e.g. `9y02`) -> prune!
+                    // Dead or re-categorized plugin removed from this live Meine vBook index -> prune!
                     removedUpIDs.insert(up.id)
                     sourceChanged = true
                 }

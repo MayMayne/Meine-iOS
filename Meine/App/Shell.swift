@@ -432,7 +432,9 @@ private struct TopBannersOverlay: View {
                     .transition(slide)
                 }
 
-                if let status = app.activeBackgroundStatus {
+                if let status = app.activeBackgroundStatus,
+                   !app.isInMediaPlayer,
+                   !app.cinemaSession.isFullscreenPresented {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)
                         Text(status)
@@ -744,9 +746,28 @@ private struct MiniBarProgressLine: View {
 private struct MiniBarLiveLyricSubtitle: View {
     @Environment(AppModel.self) private var app
     var fallbackText: String
+    var experience: AudioExperienceKind = .music
 
     var body: some View {
-        if app.audioEngine.playing && app.activeLyrics.isSynced {
+        if experience.isSpokenWord {
+            TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+                let subtitleText: String = {
+                    if app.audioEngine.isBuffering { return "Đang tải…" }
+                    if experience == .liveRadio || app.audioEngine.duration <= 0 {
+                        return experience == .liveRadio ? "\(fallbackText) · TRỰC TIẾP" : fallbackText
+                    }
+                    let rate = Double(max(0.5, app.audioEngine.effectiveVarispeedRate))
+                    let rem = max(0, (app.audioEngine.duration - app.audioEngine.effectiveAudioSeconds) / rate)
+                    let mins = Int((rem / 60.0).rounded(.up))
+                    let speedTag = abs(rate - 1.0) > 0.02 ? String(format: " · %.2gx", rate) : ""
+                    return "Còn \(max(1, mins)) phút\(speedTag) · \(fallbackText)"
+                }()
+                Text(subtitleText)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else if app.audioEngine.playing && app.activeLyrics.isSynced {
             TimelineView(.periodic(from: .now, by: 0.45)) { _ in
                 let idx = app.activeLyrics.activeLineIndex(at: app.audioEngine.effectiveAudioSeconds)
                 let liveLine = app.activeLyrics.line(at: idx)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -770,6 +791,7 @@ struct NowPlayingMiniBarSlot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func stopMusicPlayback() {
+        app.saveBackgroundAudioProgressIfNeeded(force: true)
         app.audioEngine.stop()
         app.activeLyrics.reset()
         app.activeAudioItem = nil
@@ -782,11 +804,14 @@ struct NowPlayingMiniBarSlot: View {
            let track = app.activeAudioItem,
            (app.audioEngine.playing || app.audioEngine.hasActiveSession) {
             let sid = app.activeAudioSourceID
+            let experience = app.resolvedAudioExperience(for: track, in: sid)
+            let isSpoken = experience.isSpokenWord
             let offlineCover = sid.flatMap { app.downloads.localCoverURL(sourceID: $0, itemID: track.id)?.absoluteString }
             let coverURL = offlineCover ?? track.coverURL
             let palette = ArtworkColorExtractor.deterministicPalette(for: track.title + track.id)
             let coverShape = app.theme.controlShape()
-            let fallbackSub = app.audioEngine.isBuffering ? "Đang tải…" : (track.artist ?? track.subtitle)
+            let cleanAuthor = CatalogWorkGrouper.stripInternalNoiseTokens(track.artist ?? track.subtitle)
+            let fallbackSub = app.audioEngine.isBuffering ? "Đang tải…" : (cleanAuthor.isEmpty ? experience.badgeTitle : cleanAuthor)
 
             VStack(spacing: 0) {
                 HStack(spacing: 11) {
@@ -814,11 +839,11 @@ struct NowPlayingMiniBarSlot: View {
                                         .frame(width: 42, height: 42)
                                         .clipShape(coverShape)
                                 } else if coverURL != nil {
-                                    CachedCoverImage(urlString: coverURL, fallbackSymbol: "music.note", maxPixelSize: 144)
+                                    CachedCoverImage(urlString: coverURL, fallbackSymbol: isSpoken ? "headphones" : "music.note", maxPixelSize: 144)
                                         .frame(width: 42, height: 42)
                                         .clipShape(coverShape)
                                 } else {
-                                    Image(systemName: app.audioEngine.playing ? "waveform" : "music.note")
+                                    Image(systemName: isSpoken ? "headphones" : (app.audioEngine.playing ? "waveform" : "music.note"))
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.white)
                                 }
@@ -842,14 +867,27 @@ struct NowPlayingMiniBarSlot: View {
                                     .font(.system(.footnote, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                MiniBarLiveLyricSubtitle(fallbackText: fallbackSub)
+                                MiniBarLiveLyricSubtitle(fallbackText: fallbackSub, experience: experience)
                             }
                             Spacer(minLength: 4)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                    .accessibilityLabel("Mở trình phát nhạc \(track.title)")
+                    .accessibilityLabel("Mở trình phát \(track.title)")
+
+                    if isSpoken && experience != .liveRadio {
+                        IconButton(
+                            systemName: "gobackward.15",
+                            tooltip: "Lùi 15 giây"
+                        ) {
+                            HapticTap.light()
+                            let target = max(0, app.audioEngine.effectiveAudioSeconds - 15.0)
+                            app.audioEngine.seek(to: target)
+                            app.saveBackgroundAudioProgressIfNeeded(force: true)
+                            app.publishBackgroundNowPlaying()
+                        }
+                    }
 
                     IconButton(
                         systemName: app.audioEngine.playing ? "pause.fill" : "play.fill",
@@ -857,6 +895,8 @@ struct NowPlayingMiniBarSlot: View {
                     ) {
                         if !app.audioEngine.playing {
                             AudioSessionCoordinator.shared.applySynchronously(.music, owner: .music)
+                        } else {
+                            app.saveBackgroundAudioProgressIfNeeded(force: true)
                         }
                         app.audioEngine.toggle()
                         app.publishBackgroundNowPlaying()
@@ -867,22 +907,41 @@ struct NowPlayingMiniBarSlot: View {
                 .padding(.top, 6)
                 .padding(.bottom, 5)
 
-                MiniBarProgressLine()
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 3)
+                if experience != .liveRadio {
+                    MiniBarProgressLine()
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 3)
+                }
             }
             .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
             .padding(.horizontal, 14)
             .contextMenu {
+                if isSpoken && experience != .liveRadio {
+                    Button {
+                        let target = max(0, app.audioEngine.effectiveAudioSeconds - 15.0)
+                        app.audioEngine.seek(to: target)
+                        app.saveBackgroundAudioProgressIfNeeded(force: true)
+                    } label: {
+                        Label("Lùi 15 giây", systemImage: "gobackward.15")
+                    }
+                    Button {
+                        let dur = app.audioEngine.duration
+                        let raw = app.audioEngine.effectiveAudioSeconds + 30.0
+                        app.audioEngine.seek(to: dur > 0 ? min(dur, raw) : raw)
+                        app.saveBackgroundAudioProgressIfNeeded(force: true)
+                    } label: {
+                        Label("Tiến 30 giây", systemImage: "goforward.30")
+                    }
+                }
                 Button {
                     app.playNextAudioTrack()
                 } label: {
-                    Label("Bài tiếp theo", systemImage: "forward.end.fill")
+                    Label(isSpoken ? "Tập tiếp theo" : "Bài tiếp theo", systemImage: "forward.end.fill")
                 }
                 Button(role: .destructive) {
                     stopMusicPlayback()
                 } label: {
-                    Label("Tắt nhạc", systemImage: "xmark.circle")
+                    Label(isSpoken ? "Đóng trình nghe" : "Tắt nhạc", systemImage: "xmark.circle")
                 }
             }
             .gesture(
@@ -1888,6 +1947,50 @@ struct HomeView: View {
                 .meineSurface(.card, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                 .padding(.bottom, 18)
             } else {
+                if let err = browseState.errorMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            Task {
+                                VaxJSRuntime.shared.clearScriptCache()
+                                VaxUpstreamEngine.clearDeadHosts()
+                                await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
+                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                            }
+                        } label: {
+                            Label("Thử lại", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(accent.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        if let siteWebURL {
+                            Button {
+                                activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
+                            } label: {
+                                Image(systemName: "globe")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .padding(7)
+                                    .background(app.theme.chipUnselectedFill, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: Color.orange.opacity(0.35))
+                    .padding(.bottom, 12)
+                }
                 let rawBrowseWorks = browseState.works
                 let browseWorks: [CatalogWork] = {
                     guard selectedCategory != "Tất cả" else { return rawBrowseWorks }
@@ -2491,25 +2594,18 @@ struct HomeView: View {
         visibleSiteLimit = 8
 
         app.sourceHydrationErrors.removeValue(forKey: source.id.rawValue)
-        let byUp = app.worksByUpstream(for: source).byUpstream
-        let anySelectedEmpty: Bool = cleanIDs.isEmpty
-            ? source.catalog.isEmpty
-            : cleanIDs.contains { (byUp[$0]?.isEmpty ?? true) }
 
         if supportsBrowse {
             app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: cleanIDs)
-            let existingState = app.browseState(for: source.id, upstreamIDs: cleanIDs)
             let genres = currentSelectedGenres(for: source, activeUpstreamIDs: cleanIDs)
-            if !genres.isEmpty || !existingState.items.isEmpty || !existingState.selectedGenres.isEmpty || anySelectedEmpty {
-                app.loadBrowseTab(
-                    sourceID: source.id,
-                    upstreamIDs: cleanIDs,
-                    genres: genres,
-                    genreMatchAll: genreMatchAll,
-                    clearGenres: genres.isEmpty,
-                    reset: true
-                )
-            }
+            app.loadBrowseTab(
+                sourceID: source.id,
+                upstreamIDs: cleanIDs,
+                genres: genres,
+                genreMatchAll: genreMatchAll,
+                clearGenres: genres.isEmpty,
+                reset: true
+            )
         }
     }
 
@@ -5053,7 +5149,8 @@ struct MediaCard: View {
 
     var body: some View {
         let displayTitle = workOverride?.title ?? item.title
-        let displaySubtitle = workOverride?.subtitle ?? (item.artist ?? item.subtitle)
+        let rawSubtitle = workOverride?.subtitle ?? (item.artist ?? item.subtitle)
+        let displaySubtitle = CatalogWorkGrouper.stripInternalNoiseTokens(rawSubtitle)
         let displayBadge = workOverride?.countBadge ?? item.badge
         let displayRating = workOverride?.rating ?? item.rating
         let coverURL = workOverride?.coverURL ?? item.coverURL
@@ -6272,8 +6369,8 @@ struct PlayerHost: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
-        .onAppear { app.isInMediaPlayer = true }
-        .onDisappear { app.isInMediaPlayer = false }
+        .onAppear { app.enterMediaPlayer() }
+        .onDisappear { app.leaveMediaPlayer() }
     }
 
     private var shorts: [CatalogItem] {
@@ -7103,8 +7200,8 @@ struct CollectionDetailView: View {
                     startID: firstShort.item.id,
                     initialLockedSeriesTitle: col.title
                 )
-                .onAppear { app.isInMediaPlayer = true }
-                .onDisappear { app.isInMediaPlayer = false }
+                .onAppear { app.enterMediaPlayer() }
+                .onDisappear { app.leaveMediaPlayer() }
             }
         }
     }
@@ -7460,7 +7557,10 @@ struct RecentsView: View {
         switch snap.payload {
         case .cinema(let current, let duration, let completed):
             return completed ? "Đã xem xong" : "\(TimeCodes.format(current)) / \(TimeCodes.format(duration))"
-        case .music(let seconds, _, _, _):
+        case .music(let seconds, _, _, _, let duration):
+            if let duration, duration > 0 {
+                return "Đang nghe · \(TimeCodes.format(seconds)) / \(TimeCodes.format(duration))"
+            }
             return "Đang nghe · \(TimeCodes.format(seconds))"
         case .mangaPaged(let page, let total):
             return "Trang \(page + 1)/\(total)"

@@ -1831,6 +1831,33 @@ struct CinemaPlayerView: View {
                     .font(.subheadline)
                     .tint(app.theme.filledAccentColor)
 
+                    if hardsubOCR.liveAITranslate {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(LiveSTTTranslationEngine.allCases) { eng in
+                                    let picked = hardsubOCR.translationEngine == eng
+                                    Button {
+                                        HapticTap.selection()
+                                        bindLiveSTTContext()
+                                        hardsubOCR.translationEngine = eng
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: eng.symbol)
+                                                .font(.caption2)
+                                            Text(eng.title)
+                                                .font(.caption2.weight(.semibold))
+                                        }
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
                     if hardsubOCR.isBatchExtracting {
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: hardsubOCR.batchProgress)
@@ -1932,19 +1959,19 @@ struct CinemaPlayerView: View {
                 }
 
             case .aiVoice:
-                // Live Audio-to-Subtitle Speech-to-Text Card (Internal AVPlayer Audio Tap + Mic VLC Fallback + Whisper)
+                // Live Audio-to-Subtitle Speech-to-Text Card (Zero-Mic Stream Lookahead + Internal Tap + Cloud/Local AI)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "ear.and.waveform")
                             .foregroundStyle(app.theme.filledAccentColor)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Nghe âm thanh → Phụ đề")
+                            Text("Nghe âm thanh → Phụ đề (AI)")
                                 .font(.subheadline.weight(.semibold))
                             if let st = liveSTT.statusMessage, !st.isEmpty {
                                 Text(st)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                    .lineLimit(2)
                             }
                         }
                         Spacer()
@@ -1952,19 +1979,7 @@ struct CinemaPlayerView: View {
                             get: { liveSTT.isRunning },
                             set: { enabled in
                                 if enabled {
-                                    let dsp = host.audioDSP
-                                    let preferMic = host.usingVLC
-                                    bindLiveSTTContext()
-                                    Task {
-                                        if !preferMic {
-                                            await host.attachAudioMixIfPossible(forceForLiveSTT: true)
-                                        }
-                                        if preferMic || !host.hasLiveAudioTap {
-                                            await liveSTT.startMicrophoneFallback(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
-                                        } else {
-                                            await liveSTT.startInternalAudioTap(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
-                                        }
-                                    }
+                                    launchZeroMicLiveSTT()
                                 } else {
                                     if !liveSTT.generatedCues.isEmpty && importedCues.isEmpty && cues.isEmpty {
                                         importedCues = liveSTT.generatedCues
@@ -1980,6 +1995,34 @@ struct CinemaPlayerView: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
+                            ForEach(LiveSTTRecognitionEngine.allCases) { recEng in
+                                let picked = liveSTT.recognitionEngine == recEng
+                                Button {
+                                    HapticTap.selection()
+                                    let wasRunning = liveSTT.isRunning
+                                    liveSTT.recognitionEngine = recEng
+                                    if wasRunning {
+                                        launchZeroMicLiveSTT()
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: recEng.symbol)
+                                            .font(.caption2)
+                                        Text(recEng.title)
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
                             ForEach(LiveSTTLanguage.allCases) { lang in
                                 let picked = liveSTT.language == lang
                                 Button {
@@ -1987,19 +2030,7 @@ struct CinemaPlayerView: View {
                                     let wasRunning = liveSTT.isRunning
                                     liveSTT.language = lang
                                     if wasRunning {
-                                        let dsp = host.audioDSP
-                                        let preferMic = host.usingVLC
-                                        bindLiveSTTContext()
-                                        Task {
-                                            if !preferMic {
-                                                await host.attachAudioMixIfPossible(forceForLiveSTT: true)
-                                            }
-                                            if preferMic || !host.hasLiveAudioTap {
-                                                await liveSTT.startMicrophoneFallback(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
-                                            } else {
-                                                await liveSTT.startInternalAudioTap(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
-                                            }
-                                        }
+                                        launchZeroMicLiveSTT()
                                     }
                                 } label: {
                                     Text(lang.title)
@@ -4184,6 +4215,7 @@ struct CinemaPlayerView: View {
     }
 
     private func startLiveHardsubOCR() {
+        bindLiveSTTContext()
         hardsubOCR.targetLanguage = subtitleTranslator.targetLanguage
         if cueVerticalOffsetPercent < 16 {
             // Automatically lift translated overlay slightly above burned-in hardsubs when at bottom default
@@ -4191,30 +4223,52 @@ struct CinemaPlayerView: View {
         }
         let mediaKey = "\(sourceID.rawValue)::\(activeItem.id)"
         hardsubOCR.startLive(
-            player: host.player,
+            playerProvider: { host.player },
             usingVLC: { host.usingVLC },
             vlcDrawable: { app.cinemaSession.vlcDrawableView },
             currentTime: { clock.seconds },
             isPlaying: { host.isPlaying },
+            playbackRate: { Double(playbackRate) },
+            isScrubbing: { clock.isSliderScrubbing },
+            lookaheadStreamProvider: {
+                let activeAssetURL = (host.player.currentItem?.asset as? AVURLAsset)?.url ?? playURL
+                let hdrs = (cachedResolvedPlayURL ?? playURL).map { CloudHTTPAuthRegistry.shared.headers(for: $0) } ?? [:]
+                return (url: activeAssetURL, headers: hdrs, allowLookahead: !isLiveChannel)
+            },
             aiConfigProvider: { await app.ensureFreshActiveAIConfig() },
             onCueDiscovered: { discoveredCue, translatedText in
+                let targetID: Int
                 if let idx = importedCues.firstIndex(where: { $0.id == discoveredCue.id }) {
                     importedCues[idx] = discoveredCue
+                    targetID = discoveredCue.id
+                } else if let dupIdx = importedCues.firstIndex(where: {
+                    abs($0.start - discoveredCue.start) < 1.1
+                        && HardsubOCRHelper.textSimilarity($0.text, discoveredCue.text) >= 0.80
+                }) {
+                    let existing = importedCues[dupIdx]
+                    importedCues[dupIdx] = SubtitleCue(
+                        id: existing.id,
+                        start: min(existing.start, discoveredCue.start),
+                        end: max(existing.end, discoveredCue.end),
+                        text: discoveredCue.text.count > existing.text.count ? discoveredCue.text : existing.text
+                    )
+                    targetID = existing.id
                 } else {
                     importedCues.append(discoveredCue)
                     importedCues.sort { $0.start < $1.start }
+                    targetID = discoveredCue.id
                 }
                 if let translatedText, !translatedText.isEmpty {
-                    subtitleTranslator.translatedByCueID[discoveredCue.id] = translatedText
+                    subtitleTranslator.translatedByCueID[targetID] = translatedText
                 }
-                SubtitleEditStore.save(
+                SubtitleEditStore.scheduleDebouncedSave(
                     mediaKey: mediaKey,
                     cues: importedCues,
                     translatedByCueID: subtitleTranslator.translatedByCueID
                 )
             }
         )
-        app.showHUD("Đang quét Hardsub trực tiếp bằng OCR…")
+        app.showHUD("Đang quét Hardsub 4.5Hz + AI…")
     }
 
     private func startBatchHardsubSRTExtraction() {
@@ -4677,11 +4731,35 @@ struct CinemaPlayerView: View {
     private func bindLiveSTTContext() {
         let title = activeItem.title
         let seriesKey = activeSeriesKey
-        liveSTT.setTranslationContextProvider { [app] in
+        let provider: @MainActor () -> LiveSTTTranslationContext = { [app] in
             LiveSTTTranslationContext(
                 movieTitle: title,
                 aiConfig: app.aiConfig,
                 storyContext: app.contexts[seriesKey]
+            )
+        }
+        liveSTT.setTranslationContextProvider(provider)
+        hardsubOCR.setTranslationContextProvider(provider)
+    }
+
+    private func launchZeroMicLiveSTT() {
+        let dsp = host.audioDSP
+        let usingVLC = host.usingVLC
+        let currentStream = (host.player.currentItem?.asset as? AVURLAsset)?.url ?? cachedResolvedPlayURL ?? playURL
+        bindLiveSTTContext()
+        Task {
+            if !usingVLC {
+                await host.attachAudioMixIfPossible(forceForLiveSTT: true)
+            }
+            await liveSTT.startLiveSubtitles(
+                streamURL: currentStream,
+                isUsingVLC: usingVLC,
+                dsp: dsp,
+                isPlaying: { host.isPlaying },
+                isBuffering: { host.isBuffering },
+                playbackRate: { Double(playbackRate) },
+                bufferedEnd: { clock.bufferedSeconds },
+                getCurrentTime: { host.currentSeconds() }
             )
         }
     }
@@ -5960,7 +6038,7 @@ struct CinemaPlayerView: View {
                 break
             }
             if (err.domain == AVFoundationErrorDomain && [-11828, -11829, -11821, -11833, -11834].contains(err.code))
-                || (err.domain == "CoreMediaErrorDomain" && [-12847, -12848, -12939].contains(err.code)) {
+                || (err.domain == "CoreMediaErrorDomain" && [-12642, -12847, -12848, -12884, -12889, -12939].contains(err.code)) {
                 sawCodecError = true
             }
             if let st = err.userInfo["httpStatus"] as? Int, bestStatus == nil {
@@ -6259,9 +6337,11 @@ struct CinemaPlayerView: View {
                 let ttsCfg: AIGatewayConfig? = app.ttsCapableAIProviders.isEmpty
                     ? nil
                     : app.activeTTSGatewayConfig(voiceOverride: voiceOverride)
-                if !activeCues.isEmpty && !hardsubOCR.isLiveRunning {
+                let adjustedNow = clock.seconds - cueTimeOffsetSeconds
+                let hasPrepopulatedCueNow = !activeCues.isEmpty && cue(at: adjustedNow) != nil
+                if !activeCues.isEmpty && (!hardsubOCR.isLiveRunning || hasPrepopulatedCueNow) {
                     subtitleTTS.update(
-                        currentTime: clock.seconds - cueTimeOffsetSeconds,
+                        currentTime: adjustedNow,
                         cues: activeCues,
                         translatedMap: subtitleTranslator.translatedByCueID,
                         displayMode: subtitleDisplayMode,
@@ -6428,10 +6508,10 @@ struct CinemaPlayerView: View {
                     }
                 }
 
-                // Direct AVPlayer -> VLCKit jump on explicit codec/container decode error (NEVER on network errors),
+                // Direct AVPlayer -> VLCKit jump on explicit codec/container/playlist error (NEVER on network errors),
                 // preserving already-downloaded NVMe segments for instant VLC startup!
                 if !isLiveChannel && avFailed && unwrapped.isCodecOrFormatError && effectiveEngineMode == .auto && liveFailoverAttempts == 0 {
-                    liveFailoverAttempts = 2
+                    liveFailoverAttempts = 1
                     let resumeSec = clock.seconds
                     if isCloudDriveURL {
                         CloudMediaChunkBuffer.shared.resetSessionPreservingDisk(for: rawOrigURL)
@@ -6723,7 +6803,7 @@ struct CinemaPlayerView: View {
                 let vodMirrors = effectiveMirrors
                 let hasRemainingVODMirrors = !isLiveChannel && activeMirrorIndex < vodMirrors.count
                 let canLiveReconnect = isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && liveFailoverAttempts < 4
-                let canVODAutoRecover = !isLiveChannel && (hasRemainingVODMirrors || (effectiveEngineMode == .auto && liveFailoverAttempts < 2)) && liveFailoverAttempts < max(2, min(vodMirrors.count + 2, 5))
+                let canVODAutoRecover = !isLiveChannel && (hasRemainingVODMirrors || (effectiveEngineMode == .auto && liveFailoverAttempts < 2))
                 if canLiveReconnect || canVODAutoRecover {
                     liveFailoverAttempts += 1
                     tickCounters.liveStallTicks = 0
@@ -6915,6 +6995,7 @@ struct CinemaPlayerView: View {
                             if !mirrorNeedsVLC {
                                 app.cinemaSession.configurePiPIfNeeded()
                             }
+                            liveFailoverAttempts = 0
                             app.showHUD("Đã chuyển server dự phòng (\(activeMirrorIndex)/\(vodMirrors.count))")
                             switchedMirror = true
                             break
@@ -7590,7 +7671,13 @@ private struct CinemaCaptionOverlay: View {
 
             VStack {
                 Spacer(minLength: safeTop)
-                if let hs = hardsubOCR.displayCaption, hardsubOCR.isLiveRunning {
+                if let cue,
+                   (!hardsubOCR.isLiveRunning || subtitleTranslator.translatedByCueID[cue.id] != nil || hardsubOCR.liveTranslatedText.isEmpty) {
+                    let rendered = subtitleTranslator.displayLines(for: cue, mode: subtitleDisplayMode)
+                    captionCard(primary: rendered.primary, secondary: rendered.secondary)
+                        .padding(.horizontal, max(insets.leading, insets.trailing) + 28)
+                        .padding(.bottom, resolvedBottomPad)
+                } else if let hs = hardsubOCR.displayCaption, hardsubOCR.isLiveRunning {
                     captionCard(primary: hs.primary, secondary: hs.secondary)
                         .padding(.horizontal, max(insets.leading, insets.trailing) + 24)
                         .padding(.bottom, resolvedBottomPad)
@@ -9321,11 +9408,7 @@ final class CinemaPlaybackHost {
         }
 
         let item = AVPlayerItem(asset: asset)
-        let videoOut = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        item.add(videoOut)
-        avVideoOutput = videoOut
+        avVideoOutput = nil
         if isLive {
             item.preferredForwardBufferDuration = liveReconnectAttempt == 0 ? 2.5 : 5.0
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
@@ -10070,14 +10153,30 @@ final class CinemaPlaybackHost {
         }
         #endif
 
-        if let item = player.currentItem, let output = avVideoOutput {
-            let itemTime = item.currentTime()
-            if itemTime.isValid, !itemTime.isIndefinite,
-               let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
-                let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-                let ctx = CIContext(options: [.useSoftwareRenderer: false])
-                if let cg = ctx.createCGImage(ciImage, from: ciImage.extent) {
-                    return UIImage(cgImage: cg)
+        if let item = player.currentItem {
+            let output: AVPlayerItemVideoOutput
+            if let existing = avVideoOutput, item.outputs.contains(where: { $0 === existing }) {
+                output = existing
+            } else {
+                let fresh = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                ])
+                item.add(fresh)
+                avVideoOutput = fresh
+                output = fresh
+            }
+            for attempt in 0..<4 {
+                let itemTime = item.currentTime()
+                if itemTime.isValid, !itemTime.isIndefinite,
+                   let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
+                    let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+                    let ctx = Self.scrubCIContext
+                    if let cg = ctx.createCGImage(ciImage, from: ciImage.extent) {
+                        return UIImage(cgImage: cg)
+                    }
+                }
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: 15_000_000)
                 }
             }
         }

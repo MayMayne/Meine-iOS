@@ -291,6 +291,124 @@ enum AmbientBeatLayer: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum SpokenWordDSPPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case voiceClarity
+    case warmNight
+    case radioBroadcast
+    case asmrWhisper
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Nguyên bản"
+        case .voiceClarity: return "Giọng đọc rõ nét"
+        case .warmNight: return "Đêm khuya ấm"
+        case .radioBroadcast: return "Phát thanh Studio"
+        case .asmrWhisper: return "ASMR · Thì thầm"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "Gốc"
+        case .voiceClarity: return "Rõ giọng"
+        case .warmNight: return "Đêm ấm"
+        case .radioBroadcast: return "Studio"
+        case .asmrWhisper: return "ASMR"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .off: return "Giữ nguyên âm sắc tự nhiên của bản thu"
+        case .voiceClarity: return "Lọc ù trầm 95Hz · nâng độ rõ lời nói 2.6kHz"
+        case .warmNight: return "Êm ấm dịu tai · giảm chói âm s/x 6.5kHz khi nghe tối"
+        case .radioBroadcast: return "Đầm dày chuẩn phòng thu FM · rõ chữ mọi mức âm lượng"
+        case .asmrWhisper: return "Mở rộng không gian binaural · giữ trọn chi tiết nhỏ"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .off: return "waveform"
+        case .voiceClarity: return "person.wave.2.fill"
+        case .warmNight: return "moon.stars.fill"
+        case .radioBroadcast: return "dot.radiowaves.left.and.right"
+        case .asmrWhisper: return "ear.fill"
+        }
+    }
+}
+
+struct SpokenAudioChapter: Identifiable, Equatable, Sendable {
+    var id: Int
+    var title: String
+    var startSeconds: Double
+    var endSeconds: Double
+}
+
+struct SpokenAudioBookmark: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var seconds: Double
+    var note: String
+    var createdAt: Date
+}
+
+enum SpokenAudioBookmarkStore {
+    private static let storageKeyPrefix = "meine.spoken.bookmarks.v1."
+
+    static func load(for mediaKey: String) -> [SpokenAudioBookmark] {
+        guard !mediaKey.isEmpty,
+              let data = UserDefaults.standard.data(forKey: storageKeyPrefix + mediaKey),
+              let list = try? JSONDecoder().decode([SpokenAudioBookmark].self, from: data) else {
+            return []
+        }
+        return list.sorted { $0.seconds < $1.seconds }
+    }
+
+    @discardableResult
+    static func add(seconds: Double, note: String, for mediaKey: String) -> [SpokenAudioBookmark] {
+        var list = load(for: mediaKey)
+        let safeSec = max(0, seconds)
+        if let dupIdx = list.firstIndex(where: { abs($0.seconds - safeSec) < 2.0 }) {
+            list[dupIdx].note = note
+            list[dupIdx].seconds = safeSec
+        } else {
+            list.append(SpokenAudioBookmark(
+                id: UUID().uuidString,
+                seconds: safeSec,
+                note: note,
+                createdAt: Date()
+            ))
+            if list.count > 24 {
+                list.sort { $0.createdAt < $1.createdAt }
+                list.removeFirst(list.count - 24)
+            }
+        }
+        list.sort { $0.seconds < $1.seconds }
+        save(list, for: mediaKey)
+        return list
+    }
+
+    @discardableResult
+    static func remove(id: String, for mediaKey: String) -> [SpokenAudioBookmark] {
+        var list = load(for: mediaKey)
+        list.removeAll { $0.id == id }
+        save(list, for: mediaKey)
+        return list
+    }
+
+    private static func save(_ list: [SpokenAudioBookmark], for mediaKey: String) {
+        guard !mediaKey.isEmpty else { return }
+        if list.isEmpty {
+            UserDefaults.standard.removeObject(forKey: storageKeyPrefix + mediaKey)
+        } else if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: storageKeyPrefix + mediaKey)
+        }
+    }
+}
+
 enum AudioPlayerTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     case appleMusic
     case vinyl
@@ -1259,6 +1377,9 @@ actor AudioStreamCache {
     /// Hard-skips HLS `.m3u8` playlists and unresolved `meine-music://` schemes.
     @discardableResult
     func cacheInBackground(item: CatalogItem, sourceIDKey: String? = nil, resolvedDirectURL: URL? = nil, qualityTag: String? = nil) async -> URL? {
+        // Never attempt full-file background download on unbounded live radio or multi-hour (>90 min) audiobooks!
+        if item.isLiveChannel { return nil }
+        if let dur = item.duration, dur > 5_400 { return nil }
         if let existing = cachedURL(for: item, qualityTag: qualityTag) { return existing }
         let primaryURL: URL
         if let resolvedDirectURL {
@@ -1300,6 +1421,7 @@ actor AudioStreamCache {
         let badgeHint = item.badge
 
         let downloadTask = Task<URL?, Never> {
+            let maxCacheableBytes: Int64 = 90_000_000 // 90 MB hard cap protects multi-hour .m4b/.mp3 audiobooks
             for rawCandidate in baseCandidates {
                 guard !Task.isCancelled else { return nil }
                 var candidate = rawCandidate
@@ -1327,13 +1449,32 @@ actor AudioStreamCache {
                     return resolvedExportDest
                 }
 
+                let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
+                let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : session
+
+                // Lightweight HEAD preflight rejects >90 MB audiobooks or infinite chunked radio streams before downloading!
+                var headReq = URLRequest(url: candidate)
+                headReq.httpMethod = "HEAD"
+                headReq.timeoutInterval = 8
+                headReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                CloudHTTPAuthRegistry.shared.apply(to: &headReq)
+                if let (_, headResp) = try? await activeSession.data(for: headReq),
+                   let headHTTP = headResp as? HTTPURLResponse,
+                   (200..<300).contains(headHTTP.statusCode) {
+                    let expected = headHTTP.expectedContentLength
+                    if expected > maxCacheableBytes {
+                        return nil
+                    }
+                    if let ct = headHTTP.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+                       (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
+                        return nil
+                    }
+                }
+
                 var req = URLRequest(url: candidate)
                 req.timeoutInterval = 120
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
-
-                let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
-                let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : session
 
                 do {
                     let (tmpURL, response) = try await activeSession.download(for: req)
@@ -1344,6 +1485,13 @@ actor AudioStreamCache {
                     guard !Task.isCancelled else { return nil }
                     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                         continue
+                    }
+                    if http.expectedContentLength > maxCacheableBytes {
+                        return nil
+                    }
+                    if let fSize = (try? tmpURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                       Int64(fSize) > maxCacheableBytes || fSize == 0 {
+                        return nil
                     }
                     if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
                        (ct.contains("text/html") || ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
@@ -1392,7 +1540,8 @@ actor AudioStreamCache {
 
     /// Prefetches the next track's lyrics and (for non-rate-limited or idle links) gently caches audio in the background.
     func prefetchNext(item: CatalogItem, sourceIDKey: String? = nil) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !item.isLiveChannel else { return }
+        if let dur = item.duration, dur > 5_400 { return }
         if let rawLyrics = item.lyricsURL, let lURL = MediaLocator.url(for: rawLyrics), !lURL.isFileURL {
             // Match `AudioPlayerView.fetchLyricData` canonical SHA-256 cache key!
             let key = "lyrics_\(StableHash.sha256Hex(of: lURL.absoluteString))"

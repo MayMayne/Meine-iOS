@@ -1,0 +1,87 @@
+{
+  "metadata": {
+    "author": "Meine · vBook Short",
+    "description": "Kho phim ngắn & video dọc vBook lướt liên tục (7 nguồn: 2048AI, 91Porna Shorts, TikTok, FreeReels, Hồng Quả...)"
+  },
+  "data": [
+    {
+      "name": "TikTok",
+      "author": "QuocBao",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/tiktok/plugin.zip",
+      "version": 3,
+      "source": "https://www.tiktok.com/",
+      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/tiktok/icon.png",
+      "description": "Xem TikTok bằng state app/web. Hỗ trợ xem link từ app.",
+      "type": "short",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "FreeReels",
+      "author": "QuocBao",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/freereels/plugin.zip",
+      "version": 3,
+      "source": "https://free-reels.com",
+      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/freereels/icon.png",
+      "description": "Xem video ngắn từ FreeReels.",
+      "type": "short",
+      "locale": "vi_VN"
+    },
+    {
+      "name": "HuangGuoAI",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/plugin.zip",
+      "version": 1,
+      "source": "https://huangguoai.com",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/icon.png",
+      "description": "Xem AI short drama HuangGuo.",
+      "type": "short",
+      "locale": "zh_CN"
+    },
+    {
+      "name": "FQ Video",
+      "author": "Đường đen",
+      "path": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/plugin.zip",
+      "version": 19,
+      "source": "https://fanqienovel.com",
+      "icon": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/icon.png",
+      "description": "Phim ngắn và hoạt hình Fanqie, API trực tiếp và phát native; không cần root.",
+      "type": "short",
+      "locale": "zh_CN"
+    },
+    {
+      "name": "Hồng quả",
+      "author": "Đường đen",
+      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/plugin.zip",
+      "version": 62,
+      "source": "https://hongguoduanju.com",
+      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/icon.png",
+      "description": "Phim ngắn và hoạt hình Hongguo",
+      "type": "short",
+      "locale": "zh-CN"
+    },
+    {
+      "name": "2048AI",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/2048ai/plugin.zip",
+      "version": 4,
+      "source": "https://2048ai.vip",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/2048ai/icon.png",
+      "description": "Xem short drama và video AI từ 2048AI.",
+      "type": "short",
+      "locale": "zh_CN",
+      "tag": "nsfw"
+    },
+    {
+      "name": "91Porna Shorts",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/91porna-shorts/plugin.zip",
+      "version": 1,
+      "source": "https://91porna.com",
+      "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/91porna-shorts/icon.png",
+      "description": "Xem video ngắn (91短视频) từ 91porna.",
+      "type": "short",
+      "locale": "zh_CN",
+      "tag": "nsfw"
+    }
+  ]
+}
