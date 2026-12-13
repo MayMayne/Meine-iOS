@@ -5031,6 +5031,7 @@ struct MangaBubbleOverlayView: View {
     var settings: MangaTranslationSettings = MangaTranslationSettings()
     var customFonts: [CustomFontRecord] = []
     var pageImage: UIImage? = nil
+    var decodedPage: DecodedMangaPage? = nil
     var pageKey: String = ""
     var onLongPressBubble: ((TranslatedBubble) -> Void)? = nil
 
@@ -5038,7 +5039,15 @@ struct MangaBubbleOverlayView: View {
 
     var body: some View {
         let padTenths = Int((settings.maskBorderPaddingPx * 10).rounded())
-        let patchTaskID = "\(pageKey)|\(bubbles.count)|\(bubbles.first?.id ?? "")|\(pageImage != nil)|\(settings.maskStyle.rawValue)|\(padTenths)"
+        let hasImageSource = (decodedPage != nil) || (pageImage != nil)
+        let patchTaskID = [
+            pageKey,
+            String(bubbles.count),
+            bubbles.first?.id ?? "",
+            String(hasImageSource),
+            settings.maskStyle.rawValue,
+            String(padTenths)
+        ].joined(separator: "|")
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
@@ -5071,6 +5080,7 @@ struct MangaBubbleOverlayView: View {
                 for: bubbles,
                 pageKey: pageKey,
                 image: pageImage,
+                decodedPage: decodedPage,
                 style: settings.maskStyle,
                 paddingPx: settings.maskBorderPaddingPx
             )
