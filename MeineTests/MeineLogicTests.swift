@@ -11699,13 +11699,13 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(OnDeviceLocalTextAIEngine.detectSourceLanguageCode(for: ["这是什么力量？"]), "zh-Hans")
 
         // 2) `00:00 / 00:00` Failed Episode Progress Guard (`IMG_5358.png` fix) & Existing Progress Protection
-        let ref = MediaRef(sourceID: SourceID(rawValue: "test.v543.progress"), itemID: ItemID(rawValue: "ep-fail-5"))
+        let ref = MediaRef(sourceID: SourceID(rawValue: "test.v543.progress"), itemID: ItemID(rawValue: "ep-fail-5"), kind: .cinema)
         app.removeProgress(for: ref)
 
         let zeroFailedSnap = ProgressSnapshot(
             ref: ref,
             updatedAt: Date(),
-            payload: .cinema(position: .seconds(0), duration: .seconds(0), completed: false)
+            payload: .cinema(current: .seconds(0), duration: .seconds(0), completed: false)
         )
         app.saveProgress(zeroFailedSnap)
         XCTAssertNil(app.progress(for: ref), "Failed 00:00 / 00:00 episode must never be added to Tiến trình")
@@ -11713,7 +11713,7 @@ final class MeineLogicTests: XCTestCase {
         let validWatchedSnap = ProgressSnapshot(
             ref: ref,
             updatedAt: Date(),
-            payload: .cinema(position: .seconds(1120), duration: .seconds(1440), completed: false)
+            payload: .cinema(current: .seconds(1120), duration: .seconds(1440), completed: false)
         )
         app.saveProgress(validWatchedSnap)
         XCTAssertNotNil(app.progress(for: ref))
