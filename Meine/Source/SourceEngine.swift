@@ -18354,42 +18354,31 @@ enum LiveMangaSourceEngine {
         var seenURLs = Set<String>()
         var visitedNodes = 0
 
+        func firstTrimmedString(_ keys: [String], in dict: [String: JSONValue], trimSet: CharacterSet = .whitespacesAndNewlines) -> String {
+            for key in keys {
+                if let val = dict[key]?.string {
+                    let trimmed = val.trimmingCharacters(in: trimSet)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+            return ""
+        }
+
+        let titleKeys = ["title", "mangaName", "manga_name", "comic_name", "name", "postTitle"]
+        let coverKeys = ["cover", "coverURL", "coverUrl", "cover_url", "coverImage", "thumbnail", "thumb", "thumb_url", "poster", "image", "avatar"]
+        let linkKeys = ["url", "href", "link", "path"]
+        let slugKeys = ["slug", "manga_slug", "comic_slug"]
+        let slugTrimSet = CharacterSet(charactersIn: "/ ")
+
         func walk(_ node: JSONValue, depth: Int) {
             guard depth <= 14, visitedNodes < 6_000, out.count < 60 else { return }
             visitedNodes += 1
 
             if let obj = node.object {
-                let rawTitle = (obj["title"]?.string
-                    ?? obj["mangaName"]?.string
-                    ?? obj["manga_name"]?.string
-                    ?? obj["comic_name"]?.string
-                    ?? obj["name"]?.string
-                    ?? obj["postTitle"]?.string
-                    ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let rawCover = (obj["cover"]?.string
-                    ?? obj["coverURL"]?.string
-                    ?? obj["coverUrl"]?.string
-                    ?? obj["cover_url"]?.string
-                    ?? obj["coverImage"]?.string
-                    ?? obj["thumbnail"]?.string
-                    ?? obj["thumb"]?.string
-                    ?? obj["thumb_url"]?.string
-                    ?? obj["poster"]?.string
-                    ?? obj["image"]?.string
-                    ?? obj["avatar"]?.string
-                    ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let directLink = (obj["url"]?.string
-                    ?? obj["href"]?.string
-                    ?? obj["link"]?.string
-                    ?? obj["path"]?.string
-                    ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let rawSlug = (obj["slug"]?.string
-                    ?? obj["manga_slug"]?.string
-                    ?? obj["comic_slug"]?.string
-                    ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                let rawTitle = firstTrimmedString(titleKeys, in: obj)
+                let rawCover = firstTrimmedString(coverKeys, in: obj)
+                let directLink = firstTrimmedString(linkKeys, in: obj)
+                let rawSlug = firstTrimmedString(slugKeys, in: obj, trimSet: slugTrimSet)
 
                 let hasChapterOnlyShape = (obj["chapterNumber"] != nil || obj["chapter_number"] != nil || obj["chapterId"] != nil)
                     && obj["mangaName"] == nil && obj["cover"] == nil && obj["thumbnail"] == nil && obj["thumb_url"] == nil
@@ -18469,6 +18458,7 @@ enum LiveMangaSourceEngine {
             "images", "image_urls", "imageurls", "pages", "chapter_images",
             "chapterimages", "chapter_image", "imgs", "pictures", "slides"
         ]
+        let elemImageFieldKeys = ["image_url", "imageUrl", "url", "src", "image", "image_file", "file"]
         var bestPages: [String] = []
         var visitedNodes = 0
 
@@ -18488,15 +18478,21 @@ enum LiveMangaSourceEngine {
             var list: [String] = []
             var seen = Set<String>()
             for elem in arr {
-                let raw = (elem.string
-                    ?? elem["image_url"]?.string
-                    ?? elem["imageUrl"]?.string
-                    ?? elem["url"]?.string
-                    ?? elem["src"]?.string
-                    ?? elem["image"]?.string
-                    ?? elem["image_file"]?.string
-                    ?? elem["file"]?.string
-                    ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let raw: String = {
+                    if let direct = elem.string {
+                        let t = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { return t }
+                    }
+                    if let obj = elem.object {
+                        for k in elemImageFieldKeys {
+                            if let s = obj[k]?.string {
+                                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !t.isEmpty { return t }
+                            }
+                        }
+                    }
+                    return ""
+                }()
                 guard !raw.isEmpty else { continue }
                 let combined: String = {
                     if raw.hasPrefix("http://") || raw.hasPrefix("https://") || raw.hasPrefix("//") || raw.hasPrefix("/") {
