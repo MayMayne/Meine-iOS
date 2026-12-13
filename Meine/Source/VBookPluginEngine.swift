@@ -292,7 +292,6 @@ enum VBookRepoParser {
             version: "\(entry.version)",
             updateURL: nil,
             passwordProtected: false,
-            defaultAudioMode: effectiveAudioMode,
             design: SourceDesignTheme(
                 eyebrow: effectiveAudioMode == "spokenWord" ? "MEINE · TRUYỆN AUDIO" : "VBOOK · \(entry.type.uppercased())",
                 tagline: entry.description.isEmpty ? (URL(string: entry.source)?.host ?? "vBook Extension") : entry.description,
@@ -314,7 +313,8 @@ enum VBookRepoParser {
             ],
             mirrors: [],
             home: nil,
-            catalog: []
+            catalog: [],
+            defaultAudioMode: effectiveAudioMode
         )
     }
 

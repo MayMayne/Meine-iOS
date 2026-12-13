@@ -4745,7 +4745,6 @@ struct VBookRepoBrowserSheet: View {
                 id: SourceID(rawValue: "vbook.bundle.\(slug)"),
                 name: (repo.author.isEmpty ? "Kho vBook" : repo.author) + " (\(picked.count) trang)",
                 version: "1.0",
-                defaultAudioMode: bundleAudioMode,
                 design: SourceDesignTheme(
                     eyebrow: bundleAudioMode == "spokenWord" ? "MEINE · TRUYỆN AUDIO" : "VBOOK ĐA NGUỒN",
                     tagline: "\(picked.count) tiện ích đã chọn",
@@ -4755,7 +4754,8 @@ struct VBookRepoBrowserSheet: View {
                     cardStyle: "glass",
                     defaultLayout: allAudio ? "trackList" : "auto"
                 ),
-                upstreams: upstreams
+                upstreams: upstreams,
+                defaultAudioMode: bundleAudioMode
             )
             onImportManifest(combined, true)
         } else {

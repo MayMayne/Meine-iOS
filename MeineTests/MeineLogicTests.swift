@@ -10553,7 +10553,7 @@ final class MeineLogicTests: XCTestCase {
               "key": "2048ai",
               "name": "2048AI Short",
               "version": "1.0.4",
-              "engine": "vbookJS",
+              "kind": "vbookJS",
               "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/2048ai.zip",
               "baseUrl": "https://2048ai.net",
               "isNSFW": true
@@ -10563,7 +10563,7 @@ final class MeineLogicTests: XCTestCase {
         """
         let parsedShortRepo = try XCTUnwrap(VaxRepoParser.parseRepoIndex(
             data: Data(hybridShortRepoJSON.utf8),
-            repoURL: VaxRepoCategory.short.defaultRepoURL
+            repoURL: "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/short.json"
         ))
         XCTAssertEqual(parsedShortRepo.category, .short)
         let entry = try XCTUnwrap(parsedShortRepo.plugins.first)
@@ -10759,9 +10759,8 @@ final class MeineLogicTests: XCTestCase {
 
     func testV540SpokenWordAudioClassificationResumePolicyBookmarksAndDSP() {
         // 1) Spoken-Word vs Music experience classification + 1-tap override
-        let musicSource = SourceManifest(name: "Meine Nhạc", version: "5.40", catalog: [])
-        var audioSource = SourceManifest(name: "Meine Audio · Truyện & Radio", version: "5.40", catalog: [])
-        audioSource.defaultAudioMode = "spokenWord"
+        let musicSource = SourceManifest(id: SourceID(rawValue: "test.v540.music"), name: "Meine Nhạc", version: "5.40", catalog: [])
+        let audioSource = SourceManifest(id: SourceID(rawValue: "test.v540.audio"), name: "Meine Audio · Truyện & Radio", version: "5.40", catalog: [], defaultAudioMode: "spokenWord")
 
         let popSong = CatalogItem(id: "s1", title: "Chúng Ta Của Hiện Tại", subtitle: "Sơn Tùng M-TP", kind: .music, symbol: "music.note", streamURL: "https://cdn.music.test/song.flac")
         let audioStory = CatalogItem(id: "a1", title: "Tập 12: Phàm Nhân Tu Tiên", subtitle: "Mê Truyện Audio", kind: .music, symbol: "waveform", streamURL: "https://cdn.audio.test/chap12.mp3")

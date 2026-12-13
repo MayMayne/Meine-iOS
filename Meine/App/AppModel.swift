@@ -8341,7 +8341,6 @@ final class AppModel {
                     id: audioTargetID,
                     name: "Meine Truyện Audio & ASMR",
                     version: "5.40",
-                    defaultAudioMode: "spokenWord",
                     design: SourceDesignTheme(
                         eyebrow: "MEINE · TRUYỆN AUDIO",
                         tagline: "Truyện audio, sách nói, truyện ma & ASMR",
@@ -8351,7 +8350,8 @@ final class AppModel {
                         cardStyle: "glass",
                         defaultLayout: "trackList"
                     ),
-                    upstreams: []
+                    upstreams: [],
+                    defaultAudioMode: "spokenWord"
                 )
                 sources.append(created)
                 return sources.count - 1
