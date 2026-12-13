@@ -11995,8 +11995,7 @@ final class AudioPlaybackEngine {
             let st = vp.state
             if st == .opening {
                 vlcHasSeenOpening = true
-            } else if st == .buffering {
-                if !isBuffering { isBuffering = true }
+                if !vlcHasEverPlayed && !isBuffering { isBuffering = true }
             }
             if st == .error {
                 isBuffering = false
