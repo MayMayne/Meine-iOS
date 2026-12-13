@@ -26,6 +26,13 @@ enum LocalAIRuntimeError: LocalizedError, Sendable {
     }
 }
 
+struct LocalTTSPCMClauseChunk: Sendable {
+    let pcmSamples: [Float]
+    let sampleRate: Int
+    let clauseIndex: Int
+    let totalClauses: Int
+}
+
 // MARK: - Bundle Lookup & Vietnamese Text -> Espeak IPA Phonemizer
 
 final class VietnameseIPAEngine: @unchecked Sendable {
@@ -148,8 +155,103 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         return "\(head) \(spellVietnameseNumber(rem))"
     }
 
+    private static let knownUppercaseAcronyms: [String: String] = [
+        "SS": "ét ét",
+        "SSS": "ét ét ét",
+        "SSSS": "ét ét ét ét",
+        "SSR": "ét ét rờ",
+        "SR": "ét rờ",
+        "UR": "u rờ",
+        "VIP": "vê i pê",
+        "SVIP": "ét vê i pê",
+        "VVIP": "vê vê i pê",
+        "HP": "hát pê",
+        "MP": "em pê",
+        "SP": "ét pê",
+        "AP": "a pê",
+        "LV": "lê vờ",
+        "LVL": "lê vờ",
+        "PK": "pê ca",
+        "PVP": "pê vê pê",
+        "PVE": "pê vê e",
+        "AI": "ây ai",
+        "UI": "u i",
+        "API": "ây pi ai",
+        "NPC": "en pê xê",
+        "EXP": "ích pê",
+        "XP": "ích pê",
+        "MVP": "em vê pê",
+        "CEO": "xi i ô",
+        "KO": "ca ô",
+        "OK": "ô kê",
+        "ID": "ai đi",
+        "IP": "ai pi",
+        "IQ": "ai quy",
+        "EQ": "i quy",
+        "AOE": "a ô e",
+        "DPS": "đê pê ét",
+        "CD": "xê đê",
+        "GM": "gi em",
+        "MC": "em xi",
+        "TV": "ti vi",
+        "PC": "pi xi",
+        "USB": "u ét bê",
+        "FPS": "ép pê ét",
+        "RPG": "a pê gi",
+        "MMO": "em em ô"
+    ]
+
+    private static let vietnameseLetterNames: [Character: String] = [
+        "A": "a", "B": "bê", "C": "xê", "D": "đê", "E": "e", "F": "ép",
+        "G": "giê", "H": "hát", "I": "i", "J": "gi", "K": "ca", "L": "lờ",
+        "M": "em", "N": "en", "O": "ô", "P": "pê", "Q": "quy", "R": "rờ",
+        "S": "ét", "T": "tê", "U": "u", "V": "vê", "W": "vê kép", "X": "ích",
+        "Y": "i", "Z": "dét"
+    ]
+
+    static func expandVietnameseAcronyms(_ raw: String) -> String {
+        guard let rx = try? NSRegularExpression(pattern: #"(?<![\p{L}\p{M}])([A-Z]{2,5})(?![\p{L}\p{M}])"#) else {
+            return raw
+        }
+        let hasLowercase = raw.contains(where: { $0.isLowercase })
+        let hasNonASCIILetter = raw.contains(where: { $0.isLetter && !$0.isASCII })
+        let isAllCapsVietnameseHeading = !hasLowercase && hasNonASCIILetter
+
+        var s = raw
+        let matches = rx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+        for m in matches {
+            guard let r0 = Range(m.range(at: 1), in: s) else { continue }
+            let tok = String(s[r0])
+            if tok == "AI" && isAllCapsVietnameseHeading {
+                continue
+            }
+            if let direct = knownUppercaseAcronyms[tok] {
+                s.replaceSubrange(r0, with: direct)
+                continue
+            }
+            // General 2–4 uppercase ASCII consonant clusters (vowelless acronyms like "SS", "VN", "TP", "BC")
+            if (2...4).contains(tok.count) && tok.allSatisfy({ !"AEIOUY".contains($0) }) {
+                if tok.allSatisfy({ "VXLCDM".contains($0) }) {
+                    let prefixEnd = r0.lowerBound
+                    let prefixStart = s.index(prefixEnd, offsetBy: -12, limitedBy: s.startIndex) ?? s.startIndex
+                    let preceding = s[prefixStart..<prefixEnd].lowercased()
+                    if preceding.hasSuffix("chương ") || preceding.hasSuffix("quyển ")
+                        || preceding.hasSuffix("tập ") || preceding.hasSuffix("phần ")
+                        || preceding.hasSuffix("hồi ") || preceding.hasSuffix("thế kỷ ") {
+                        continue
+                    }
+                }
+                let spelled = tok.compactMap { vietnameseLetterNames[$0] }.joined(separator: " ")
+                if !spelled.isEmpty {
+                    s.replaceSubrange(r0, with: spelled)
+                }
+            }
+        }
+        return s
+    }
+
     func normalizeVietnameseText(_ raw: String) -> String {
-        var s = raw.precomposedStringWithCanonicalMapping
+        var s = Self.expandVietnameseAcronyms(raw.precomposedStringWithCanonicalMapping)
             .replacingOccurrences(of: "\u{00A0}", with: " ")
             .replacingOccurrences(of: "…", with: ".")
             .replacingOccurrences(of: "...", with: ".")
@@ -212,10 +314,16 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func splitIntoSynthesisClauses(_ raw: String, maxChars: Int = 135) -> [(clause: String, pauseMs: Int)] {
+    func splitIntoSynthesisClauses(
+        _ raw: String,
+        maxChars: Int = 145,
+        firstClauseMaxChars: Int = 90
+    ) -> [(clause: String, pauseMs: Int)] {
         let cleaned = normalizeVietnameseText(raw)
         guard !cleaned.isEmpty else { return [] }
 
+        let safeMax = max(40, maxChars)
+        let safeFirstMax = max(36, min(safeMax, firstClauseMaxChars))
         var results: [(clause: String, pauseMs: Int)] = []
         var buffer = ""
 
@@ -223,15 +331,17 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             let t = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
             buffer = ""
             guard !t.isEmpty else { return }
-            if t.count <= maxChars {
+            let activeLimit = results.isEmpty ? safeFirstMax : safeMax
+            if t.count <= activeLimit {
                 results.append((t, pauseMs))
                 return
             }
-            // Word-wrap long clauses cleanly
+            // Word-wrap long clauses cleanly (respecting Clause 0 <= safeFirstMax and subsequent <= safeMax)
             let words = t.split(separator: " ")
             var sub = ""
             for w in words {
-                if !sub.isEmpty && sub.count + 1 + w.count > maxChars {
+                let currentLimit = results.isEmpty ? safeFirstMax : safeMax
+                if !sub.isEmpty && sub.count + 1 + w.count > currentLimit {
                     results.append((sub, 90))
                     sub = String(w)
                 } else {
@@ -243,13 +353,23 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             }
         }
 
-        for ch in cleaned {
+        let chars = Array(cleaned)
+        for i in chars.indices {
+            let ch = chars[i]
             buffer.append(ch)
+            let isFirstClause = results.isEmpty
+            let minCommaBreak = isFirstClause ? 28 : 48
             if ch == "." || ch == "!" || ch == "?" || ch == "\n" {
                 flushBuffer(pauseMs: 280)
             } else if ch == ";" || ch == ":" {
-                flushBuffer(pauseMs: 200)
-            } else if ch == "," && buffer.count >= 48 {
+                if !isFirstClause || buffer.count >= 28 {
+                    flushBuffer(pauseMs: 200)
+                }
+            } else if ch == "," && buffer.count >= minCommaBreak {
+                flushBuffer(pauseMs: 140)
+            } else if ch == "-" && isFirstClause && buffer.count >= 28
+                        && i > 0 && chars[i - 1] == " "
+                        && i + 1 < chars.count && chars[i + 1] == " " {
                 flushBuffer(pauseMs: 140)
             }
         }
@@ -457,6 +577,8 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
     private var activeTaskIDs: Set<ObjectIdentifier> = []
     private let ioQueue = DispatchQueue(label: "app.meine.localai.scheme", qos: .userInitiated, attributes: .concurrent)
 
+    private static let allowHeavyCoResidency: Bool = ProcessInfo.processInfo.physicalMemory >= 7_500_000_000
+
     static let runnerHTML: Data = Data("""
     <!doctype html>
     <html>
@@ -465,6 +587,9 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
     <script src="meine-localai://bundle/ort.wasm.min.js"></script>
     <script>
     (function() {
+      const ALLOW_HEAVY_CORESIDENCY = \(allowHeavyCoResidency ? "true" : "false");
+      window.__meineAllowHeavyCoResidency = ALLOW_HEAVY_CORESIDENCY;
+
       if (typeof ort !== 'undefined') {
         ort.env.wasm.wasmPaths = 'meine-localai://bundle/';
         ort.env.wasm.numThreads = 1;
@@ -498,35 +623,41 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
       async function switchHeavyKind(nextKind) {
         if (nextKind === 'ttsvn') {
-          // Lightweight ~18MB Piper VITS stays co-resident with senseVoiceSession (~230MB) for zero-thrash Live STT + Thuyết Minh!
+          // TTSVN (~63MB) always stays co-resident with SenseVoice (~239MB) on all devices; release VieNeu when switching TTS engines
           if (state.vieneu) {
             await releaseSession(state.vieneu.sText);
             await releaseSession(state.vieneu.sDur);
             await releaseSession(state.vieneu.sVe);
             await releaseSession(state.vieneu.sDec);
             state.vieneu = null;
-            if (state.activeHeavyKind === 'vieneu') state.activeHeavyKind = null;
           }
-          if (!state.activeHeavyKind) state.activeHeavyKind = 'ttsvn';
+          state.activeHeavyKind = 'ttsvn';
           return;
         }
-        if (state.activeHeavyKind && state.activeHeavyKind !== nextKind) {
-          if (nextKind === 'vieneu' && state.ttsvnSession) {
+        if (nextKind === 'vieneu') {
+          if (state.ttsvnSession) {
             await releaseSession(state.ttsvnSession);
             state.ttsvnSession = null;
             state.ttsvnVoiceID = null;
           }
-          if (state.vieneu && nextKind !== 'vieneu') {
+          // On >= 7.5 GB RAM devices, sensevoice + vieneu stay co-resident; on < 7.5 GB, evict sensevoice to prevent Jetsam
+          if (!ALLOW_HEAVY_CORESIDENCY && state.senseVoiceSession) {
+            await releaseSession(state.senseVoiceSession);
+            state.senseVoiceSession = null;
+          }
+          state.activeHeavyKind = 'vieneu';
+          return;
+        }
+        if (nextKind === 'sensevoice') {
+          if (!ALLOW_HEAVY_CORESIDENCY && state.vieneu) {
             await releaseSession(state.vieneu.sText);
             await releaseSession(state.vieneu.sDur);
             await releaseSession(state.vieneu.sVe);
             await releaseSession(state.vieneu.sDec);
             state.vieneu = null;
           }
-          if (state.senseVoiceSession && nextKind === 'vieneu') {
-            await releaseSession(state.senseVoiceSession);
-            state.senseVoiceSession = null;
-          }
+          state.activeHeavyKind = 'sensevoice';
+          return;
         }
         state.activeHeavyKind = nextKind;
       }
@@ -700,7 +831,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             if (i + 1 < xLen) x[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
           }
 
-          const steps = payload.steps || 8;
+          const steps = payload.steps || 6;
           const cfg = payload.cfg !== undefined ? payload.cfg : 2.8;
           for (let step = 0; step < steps; step++) {
             const t0 = step / steps;
@@ -1074,6 +1205,53 @@ private final class LocalONNXNavigationWaiter: NSObject, WKNavigationDelegate {
     }
 }
 
+private final class LocalAIRuntimeLeaseRegistry: @unchecked Sendable {
+    static let shared = LocalAIRuntimeLeaseRegistry()
+    private let lock = NSLock()
+    private var owners: Set<String> = []
+
+    func acquire(_ owner: String) {
+        let key = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        owners.insert(key)
+        lock.unlock()
+    }
+
+    func release(_ owner: String) -> Bool {
+        let key = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        if !key.isEmpty {
+            owners.remove(key)
+        }
+        let isEmpty = owners.isEmpty
+        lock.unlock()
+        return isEmpty
+    }
+
+    var hasActiveLeases: Bool {
+        lock.lock()
+        let active = !owners.isEmpty
+        lock.unlock()
+        return active
+    }
+}
+
+@MainActor
+private final class OneShotPingGate {
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func resolve(_ value: Bool) {
+        guard let cont = continuation else { return }
+        continuation = nil
+        cont.resume(returning: value)
+    }
+}
+
 @MainActor
 final class LocalONNXRuntimeBridge {
     static let shared = LocalONNXRuntimeBridge()
@@ -1083,7 +1261,8 @@ final class LocalONNXRuntimeBridge {
     private let navWaiter = LocalONNXNavigationWaiter()
     private var idleTeardownTask: Task<Void, Never>?
     private var isExecutingJob = false
-    private var waitingJobs: [(highPriority: Bool, cont: CheckedContinuation<Void, Never>)] = []
+    /// 3-tier priority queue: `2` = foreground Clause 0 / active live STT, `1` = foreground remaining clauses, `0` = background lookahead prefetch
+    private var waitingJobs: [(priority: Int, cont: CheckedContinuation<Void, Never>)] = []
     private nonisolated(unsafe) var memoryObserver: NSObjectProtocol?
 
     private init() {
@@ -1093,11 +1272,21 @@ final class LocalONNXRuntimeBridge {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                if self?.isExecutingJob == false {
+                if self?.isExecutingJob == false && !LocalAIRuntimeLeaseRegistry.shared.hasActiveLeases {
                     self?.teardownWebView()
                 }
             }
         }
+    }
+
+    func cancelIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+    }
+
+    func armIdleTeardownIfIdle() {
+        guard !isExecutingJob, !LocalAIRuntimeLeaseRegistry.shared.hasActiveLeases else { return }
+        armIdleTeardown()
     }
 
     func teardownWebView() {
@@ -1111,9 +1300,16 @@ final class LocalONNXRuntimeBridge {
 
     private func armIdleTeardown() {
         idleTeardownTask?.cancel()
+        guard !LocalAIRuntimeLeaseRegistry.shared.hasActiveLeases else {
+            idleTeardownTask = nil
+            return
+        }
         idleTeardownTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 45_000_000_000)
-            guard !Task.isCancelled, let self, !self.isExecutingJob else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isExecutingJob,
+                  !LocalAIRuntimeLeaseRegistry.shared.hasActiveLeases else { return }
             self.teardownWebView()
         }
     }
@@ -1143,14 +1339,57 @@ final class LocalONNXRuntimeBridge {
         return ready
     }
 
+    /// Fast non-queued JS thread liveness probe (`window.__meineOrtReady === true`) bounded by `timeoutMs`.
+    /// Never blocks behind `waitingJobs` and never deadlocks if iOS suspends WebContent in `.background`.
+    func pingResponsive(timeoutMs: Int = 280) async -> Bool {
+        guard VietnameseIPAEngine.shared.runtimeBundleURL != nil else { return false }
+        let clampedMs = max(50, timeoutMs)
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            let gate = OneShotPingGate(cont)
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(clampedMs) * 1_000_000)
+                gate.resolve(false)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    timeoutTask.cancel()
+                    gate.resolve(false)
+                    return
+                }
+                let wv: WKWebView
+                if let existing = self.webView, self.navWaiter.isLoaded {
+                    wv = existing
+                } else {
+                    guard let booted = try? await self.ensureWebViewReady() else {
+                        timeoutTask.cancel()
+                        gate.resolve(false)
+                        return
+                    }
+                    wv = booted
+                }
+                wv.evaluateJavaScript("window.__meineOrtReady === true") { value, error in
+                    timeoutTask.cancel()
+                    let ok = (error == nil) && ((value as? Bool) == true || (value as? NSNumber)?.boolValue == true)
+                    gate.resolve(ok)
+                }
+            }
+        }
+    }
+
     func executeMethod(_ method: String, payload: [String: Any], highPriority: Bool) async throws -> [String: Any] {
+        try await executeMethod(method, payload: payload, priority: highPriority ? 2 : 0)
+    }
+
+    func executeMethod(_ method: String, payload: [String: Any], priority: Int) async throws -> [String: Any] {
+        let clampedPriority = max(0, min(2, priority))
         idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         if isExecutingJob {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if highPriority, let firstLowIdx = waitingJobs.firstIndex(where: { !$0.highPriority }) {
-                    waitingJobs.insert((true, cont), at: firstLowIdx)
+                if let insertIdx = waitingJobs.firstIndex(where: { $0.priority < clampedPriority }) {
+                    waitingJobs.insert((clampedPriority, cont), at: insertIdx)
                 } else {
-                    waitingJobs.append((highPriority, cont))
+                    waitingJobs.append((clampedPriority, cont))
                 }
             }
         }
@@ -1165,6 +1404,7 @@ final class LocalONNXRuntimeBridge {
             }
         }
 
+        try Task.checkCancellation()
         let wv = try await ensureWebViewReady()
         let script = "return await window.MeineLocalAI[\(Self.jsQuoted(method))](payload);"
         do {
@@ -1214,6 +1454,11 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let phonemeIDMap: [String: [Int]]
     }
 
+    private enum ResolvedLocalTTSEngine: Sendable {
+        case vieNeu(voiceName: String)
+        case ttsvn(voiceID: String, config: TTSVNVoiceConfig)
+    }
+
     private init() {
         self.kaldiMelMatrix257x80 = Self.buildKaldiMelFilterbank(
             sampleRate: 16_000,
@@ -1224,20 +1469,315 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         )
     }
 
+    // MARK: 0. Session Leases & Background JS Liveness Probe
+
+    func acquireRuntimeLease(owner: String) {
+        LocalAIRuntimeLeaseRegistry.shared.acquire(owner)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                LocalONNXRuntimeBridge.shared.cancelIdleTeardown()
+            }
+        } else {
+            Task { @MainActor in
+                LocalONNXRuntimeBridge.shared.cancelIdleTeardown()
+            }
+        }
+    }
+
+    func releaseRuntimeLease(owner: String) {
+        let isEmpty = LocalAIRuntimeLeaseRegistry.shared.release(owner)
+        guard isEmpty else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                LocalONNXRuntimeBridge.shared.armIdleTeardownIfIdle()
+            }
+        } else {
+            Task { @MainActor in
+                LocalONNXRuntimeBridge.shared.armIdleTeardownIfIdle()
+            }
+        }
+    }
+
+    func isRuntimeResponsive(timeoutMs: Int = 280) async -> Bool {
+        await LocalONNXRuntimeBridge.shared.pingResponsive(timeoutMs: timeoutMs)
+    }
+
     // MARK: 1. On-Device Vietnamese TTS (`TTSVN` VITS 22.05kHz & `VieNeu-TTS v3 Nano` 24kHz)
+
+    func synthesizeTTS(
+        text: String,
+        modelID: String,
+        voicePresetID: String?,
+        speed: Double = 1.0,
+        highPriority: Bool = true
+    ) async throws -> Data {
+        let preferVieNeu = modelID.lowercased().contains("vieneu")
+        return try await synthesizeTTS(
+            text: text,
+            voiceID: voicePresetID,
+            preferVieNeu: preferVieNeu,
+            speed: speed,
+            pitch: 1.0,
+            highPriority: highPriority
+        )
+    }
 
     func synthesizeTTS(
         text: String,
         voiceID: String?,
         preferVieNeu: Bool,
         speed: Double = 1.0,
-        pitch: Double = 1.0
+        pitch: Double = 1.0,
+        highPriority: Bool = true
     ) async throws -> Data {
-        let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(text, maxChars: 135)
+        let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
+            text,
+            maxChars: 145,
+            firstClauseMaxChars: 90
+        )
         guard !clauses.isEmpty else {
             throw LocalAIRuntimeError.emptyInput
         }
 
+        let target = try await resolveLocalTTSEngine(voiceID: voiceID, preferVieNeu: preferVieNeu)
+        let clampedSpeed = max(0.5, min(2.0, speed))
+
+        switch target {
+        case .vieNeu(let voiceName):
+            var combinedPCM = Data()
+            let sampleRate = 24_000
+            for (idx, item) in clauses.enumerated() {
+                try Task.checkCancellation()
+                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+                guard ids.count > 2 else { continue }
+                let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runVieNeu",
+                    payload: [
+                        "voice": voiceName,
+                        "ids": ids,
+                        "speed": clampedSpeed,
+                        "steps": 6,
+                        "cfg": 2.8
+                    ],
+                    priority: jobPriority
+                )
+                if let b64 = resp["pcm16Base64"] as? String,
+                   let pcmChunk = Data(base64Encoded: b64) {
+                    combinedPCM.append(pcmChunk)
+                    if idx < clauses.count - 1 && item.pauseMs > 0 {
+                        let silenceSamples = (sampleRate * item.pauseMs) / 1_000
+                        combinedPCM.append(Data(count: silenceSamples * 2))
+                    }
+                }
+            }
+            guard !combinedPCM.isEmpty else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("VieNeu-TTS không tạo ra dữ liệu âm thanh.")
+            }
+            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
+
+        case .ttsvn(let resolvedTTSVNID, let voiceCfg):
+            var combinedPCM = Data()
+            for (idx, item) in clauses.enumerated() {
+                try Task.checkCancellation()
+                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                guard ids.count > 3 else { continue }
+                let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runTTSVN",
+                    payload: [
+                        "voiceID": resolvedTTSVNID,
+                        "ids": ids,
+                        "noiseScale": voiceCfg.noiseScale,
+                        "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                        "noiseW": voiceCfg.noiseW
+                    ],
+                    priority: jobPriority
+                )
+                if let b64 = resp["pcm16Base64"] as? String,
+                   let pcmChunk = Data(base64Encoded: b64) {
+                    combinedPCM.append(pcmChunk)
+                    if idx < clauses.count - 1 && item.pauseMs > 0 {
+                        let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
+                        combinedPCM.append(Data(count: silenceSamples * 2))
+                    }
+                }
+            }
+            guard !combinedPCM.isEmpty else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
+            }
+            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
+        }
+    }
+
+    /// Streams Clause 0 (`<= 90` chars) immediately in `~0.45–0.75s` at Priority 2 while Clauses `1..K` (`<= 145` chars) synthesize behind it.
+    func synthesizeTTSClauseStream(
+        text: String,
+        modelID: String,
+        voicePresetID: String?,
+        speed: Double = 1.0,
+        highPriority: Bool = true
+    ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
+        let preferVieNeu = modelID.lowercased().contains("vieneu")
+        return synthesizeTTSClauseStream(
+            text: text,
+            voiceID: voicePresetID,
+            preferVieNeu: preferVieNeu,
+            speed: speed,
+            pitch: 1.0,
+            highPriority: highPriority
+        )
+    }
+
+    func synthesizeTTSClauseStream(
+        text: String,
+        voiceID: String?,
+        preferVieNeu: Bool,
+        speed: Double = 1.0,
+        pitch: Double = 1.0,
+        highPriority: Bool = true
+    ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
+        _ = pitch
+        return AsyncThrowingStream { continuation in
+            let worker = Task {
+                do {
+                    let rawClauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
+                        text,
+                        maxChars: 145,
+                        firstClauseMaxChars: 90
+                    )
+                    guard !rawClauses.isEmpty else {
+                        throw LocalAIRuntimeError.emptyInput
+                    }
+
+                    let target = try await self.resolveLocalTTSEngine(
+                        voiceID: voiceID,
+                        preferVieNeu: preferVieNeu
+                    )
+                    let clampedSpeed = max(0.5, min(2.0, speed))
+
+                    switch target {
+                    case .vieNeu(let voiceName):
+                        let sampleRate = 24_000
+                        var prepared: [(ids: [Int], pauseMs: Int)] = []
+                        prepared.reserveCapacity(rawClauses.count)
+                        for item in rawClauses {
+                            let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                            let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+                            if ids.count > 2 {
+                                prepared.append((ids, item.pauseMs))
+                            }
+                        }
+                        guard !prepared.isEmpty else {
+                            throw LocalAIRuntimeError.emptyInput
+                        }
+                        let total = prepared.count
+                        for (idx, entry) in prepared.enumerated() {
+                            try Task.checkCancellation()
+                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                                "runVieNeu",
+                                payload: [
+                                    "voice": voiceName,
+                                    "ids": entry.ids,
+                                    "speed": clampedSpeed,
+                                    "steps": 6,
+                                    "cfg": 2.8
+                                ],
+                                priority: jobPriority
+                            )
+                            try Task.checkCancellation()
+                            guard let b64 = resp["pcm16Base64"] as? String,
+                                  let pcmData = Data(base64Encoded: b64),
+                                  pcmData.count >= 2 else {
+                                throw LocalAIRuntimeError.bridgeExecutionFailed("VieNeu-TTS không tạo ra dữ liệu âm thanh.")
+                            }
+                            let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
+                                ? (sampleRate * entry.pauseMs) / 1_000
+                                : 0
+                            let floatPCM = Self.pcm16DataToFloatSamples(
+                                pcmData,
+                                trailingSilenceSamples: trailingSilence
+                            )
+                            continuation.yield(LocalTTSPCMClauseChunk(
+                                pcmSamples: floatPCM,
+                                sampleRate: sampleRate,
+                                clauseIndex: idx,
+                                totalClauses: total
+                            ))
+                        }
+                        continuation.finish()
+
+                    case .ttsvn(let resolvedTTSVNID, let voiceCfg):
+                        let sampleRate = voiceCfg.sampleRate
+                        var prepared: [(ids: [Int], pauseMs: Int)] = []
+                        prepared.reserveCapacity(rawClauses.count)
+                        for item in rawClauses {
+                            let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                            let ids = VietnameseIPAEngine.shared.encodeForTTSVN(
+                                ipa: ipa,
+                                phonemeIDMap: voiceCfg.phonemeIDMap
+                            )
+                            if ids.count > 3 {
+                                prepared.append((ids, item.pauseMs))
+                            }
+                        }
+                        guard !prepared.isEmpty else {
+                            throw LocalAIRuntimeError.emptyInput
+                        }
+                        let total = prepared.count
+                        for (idx, entry) in prepared.enumerated() {
+                            try Task.checkCancellation()
+                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                                "runTTSVN",
+                                payload: [
+                                    "voiceID": resolvedTTSVNID,
+                                    "ids": entry.ids,
+                                    "noiseScale": voiceCfg.noiseScale,
+                                    "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                                    "noiseW": voiceCfg.noiseW
+                                ],
+                                priority: jobPriority
+                            )
+                            try Task.checkCancellation()
+                            guard let b64 = resp["pcm16Base64"] as? String,
+                                  let pcmData = Data(base64Encoded: b64),
+                                  pcmData.count >= 2 else {
+                                throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
+                            }
+                            let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
+                                ? (sampleRate * entry.pauseMs) / 1_000
+                                : 0
+                            let floatPCM = Self.pcm16DataToFloatSamples(
+                                pcmData,
+                                trailingSilenceSamples: trailingSilence
+                            )
+                            continuation.yield(LocalTTSPCMClauseChunk(
+                                pcmSamples: floatPCM,
+                                sampleRate: sampleRate,
+                                clauseIndex: idx,
+                                totalClauses: total
+                            ))
+                        }
+                        continuation.finish()
+                    }
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in
+                worker.cancel()
+            }
+        }
+    }
+
+    private func resolveLocalTTSEngine(
+        voiceID: String?,
+        preferVieNeu: Bool
+    ) async throws -> ResolvedLocalTTSEngine {
         let vieNeuInstalled = await MainActor.run {
             LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
         }
@@ -1264,40 +1804,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         if useVieNeu {
             let voiceName = LocalAIModelCatalog.canonicalVieNeuVoiceName(for: requestedRaw)
                 ?? LocalAIModelCatalog.vieNeuNanoVoices[0]
-            var combinedPCM = Data()
-            let sampleRate = 24_000
-            for (idx, item) in clauses.enumerated() {
-                try Task.checkCancellation()
-                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
-                let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
-                guard ids.count > 2 else { continue }
-                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
-                    "runVieNeu",
-                    payload: [
-                        "voice": voiceName,
-                        "ids": ids,
-                        "speed": max(0.5, min(2.0, speed)),
-                        "steps": 8,
-                        "cfg": 2.8
-                    ],
-                    highPriority: true
-                )
-                if let b64 = resp["pcm16Base64"] as? String,
-                   let pcmChunk = Data(base64Encoded: b64) {
-                    combinedPCM.append(pcmChunk)
-                    if idx < clauses.count - 1 && item.pauseMs > 0 {
-                        let silenceSamples = (sampleRate * item.pauseMs) / 1_000
-                        combinedPCM.append(Data(count: silenceSamples * 2))
-                    }
-                }
-            }
-            guard !combinedPCM.isEmpty else {
-                throw LocalAIRuntimeError.bridgeExecutionFailed("VieNeu-TTS không tạo ra dữ liệu âm thanh.")
-            }
-            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
+            return .vieNeu(voiceName: voiceName)
         }
 
-        // TTSVN Piper VITS path
         let resolvedTTSVNID: String = {
             if let canonical = LocalAIModelCatalog.canonicalTTSVNVoiceID(for: requestedRaw),
                installedTTSVN.contains(canonical) {
@@ -1314,39 +1823,29 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         guard !resolvedTTSVNID.isEmpty else {
             throw LocalAIRuntimeError.modelNotInstalled("TTSVN hoặc VieNeu-TTS v3 Nano")
         }
+        let cfg = try loadTTSVNConfig(voiceID: resolvedTTSVNID)
+        return .ttsvn(voiceID: resolvedTTSVNID, config: cfg)
+    }
 
-        let voiceCfg = try loadTTSVNConfig(voiceID: resolvedTTSVNID)
-        let clampedSpeed = max(0.5, min(2.0, speed))
-        var combinedPCM = Data()
-        for (idx, item) in clauses.enumerated() {
-            try Task.checkCancellation()
-            let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
-            let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
-            guard ids.count > 3 else { continue }
-            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
-                "runTTSVN",
-                payload: [
-                    "voiceID": resolvedTTSVNID,
-                    "ids": ids,
-                    "noiseScale": voiceCfg.noiseScale,
-                    "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                    "noiseW": voiceCfg.noiseW
-                ],
-                highPriority: true
-            )
-            if let b64 = resp["pcm16Base64"] as? String,
-               let pcmChunk = Data(base64Encoded: b64) {
-                combinedPCM.append(pcmChunk)
-                if idx < clauses.count - 1 && item.pauseMs > 0 {
-                    let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
-                    combinedPCM.append(Data(count: silenceSamples * 2))
-                }
+    private static func pcm16DataToFloatSamples(
+        _ pcmData: Data,
+        trailingSilenceSamples: Int = 0
+    ) -> [Float] {
+        let sampleCount = pcmData.count / 2
+        let safeSilence = max(0, trailingSilenceSamples)
+        var out = [Float](repeating: 0, count: sampleCount + safeSilence)
+        guard sampleCount > 0 else { return out }
+        pcmData.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<sampleCount {
+                let lo = UInt16(ptr[i * 2])
+                let hi = UInt16(ptr[i * 2 + 1])
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                out[i] = min(1.0, max(-1.0, Float(sample) * scale))
             }
         }
-        guard !combinedPCM.isEmpty else {
-            throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
-        }
-        return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
+        return out
     }
 
     private func loadTTSVNConfig(voiceID: String) throws -> TTSVNVoiceConfig {
@@ -1427,7 +1926,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
     // MARK: 2. Silero VAD (`silero-vad-onnx`)
 
-    func detectVoiceActivitySilero(samples16kMono: [Float]) async -> (hasSpeech: Bool, speechRatio: Float, maxProbability: Float)? {
+    func detectVoiceActivitySilero(
+        samples16kMono: [Float],
+        highPriority: Bool = false
+    ) async -> (hasSpeech: Bool, speechRatio: Float, maxProbability: Float)? {
         guard samples16kMono.count >= 512 else { return nil }
         let isInstalled = await MainActor.run {
             LocalAIModelManager.shared.installedPackIDs.contains("silero-vad-onnx")
@@ -1437,7 +1939,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         guard let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
             "runSileroVAD",
             payload: ["pcmFloatBase64": b64],
-            highPriority: false
+            priority: highPriority ? 1 : 0
         ) else {
             return nil
         }
@@ -1449,16 +1951,24 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
     // MARK: 3. SenseVoice STT (`sensevoice-stt-int8` — zh / en / ja / ko / yue)
 
-    func transcribeSenseVoice(samples16kMono: [Float], languageCode: String = "auto") async -> String? {
+    func transcribeSenseVoice(
+        samples16kMono: [Float],
+        languageCode: String = "auto",
+        alreadyVADChecked: Bool = false,
+        highPriority: Bool = true
+    ) async -> String? {
         guard samples16kMono.count >= 3_200 else { return nil }
         let isInstalled = await MainActor.run {
             LocalAIModelManager.shared.installedPackIDs.contains("sensevoice-stt-int8")
         }
         guard isInstalled else { return nil }
 
-        // Optional Silero VAD pre-gate saves ~60% CPU on silent/music-only movie intervals
-        if let vad = await detectVoiceActivitySilero(samples16kMono: samples16kMono), !vad.hasSpeech {
-            return nil
+        // Run Silero VAD at most once per window (skipped when caller's VAD Slicer already checked!)
+        if !alreadyVADChecked {
+            if let vad = await detectVoiceActivitySilero(samples16kMono: samples16kMono, highPriority: highPriority),
+               !vad.hasSpeech {
+                return nil
+            }
         }
 
         guard let tokens = loadSenseVoiceTokens(),
@@ -1469,6 +1979,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
         let langID: Int = {
             let low = languageCode.lowercased()
+            if low == "auto" || low.isEmpty { return 0 }
             if low.hasPrefix("zh") { return 3 }
             if low.hasPrefix("en") { return 4 }
             if low.hasPrefix("yue") { return 7 }
@@ -1485,7 +1996,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 "numFrames": numLFRFrames,
                 "langID": langID
             ],
-            highPriority: false
+            priority: highPriority ? 2 : 1
         ),
               let rawIDs = resp["tokenIDs"] as? [NSNumber] else {
             return nil

@@ -1109,6 +1109,52 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
         return false
     }
 
+    func recordRuntimeHostRedirect(fromHost rawOldHost: String, toOrigin rawNewOrigin: String) {
+        let oldHost = rawOldHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanOrigin = Self.sanitizeURL(rawNewOrigin)
+        guard !oldHost.isEmpty,
+              !cleanOrigin.isEmpty,
+              let newHost = URL(string: cleanOrigin)?.host?.lowercased(),
+              !newHost.isEmpty,
+              oldHost != newHost,
+              !oldHost.contains("github"),
+              !oldHost.contains("jsdelivr"),
+              !oldHost.contains("workers.dev") else {
+            return
+        }
+        var changed = false
+        lock.lock()
+        if originalHostToOverride[oldHost] != cleanOrigin {
+            originalHostToOverride[oldHost] = cleanOrigin
+            changed = true
+        }
+        let bareOld = oldHost.hasPrefix("www.") ? String(oldHost.dropFirst(4)) : oldHost
+        if bareOld != oldHost && originalHostToOverride[bareOld] != cleanOrigin {
+            originalHostToOverride[bareOld] = cleanOrigin
+            changed = true
+        }
+        for (k, existing) in overrideByKey {
+            if let eh = URL(string: existing)?.host?.lowercased(), (eh == oldHost || eh == bareOld) {
+                overrideByKey[k] = cleanOrigin
+                changed = true
+            }
+        }
+        for (sk, existing) in overrideByScriptURL {
+            if let eh = URL(string: existing)?.host?.lowercased(), (eh == oldHost || eh == bareOld) {
+                overrideByScriptURL[sk] = cleanOrigin
+                changed = true
+            }
+        }
+        lock.unlock()
+        SharedDeadHostCache.shared.clearHost(oldHost)
+        SharedDeadHostCache.shared.clearHost(cleanOrigin)
+        VaxUpstreamEngine.clearDeadHost(oldHost)
+        VaxUpstreamEngine.clearDeadHost(cleanOrigin)
+        if changed {
+            VaxJSRuntime.shared.evictAllPooledContexts()
+        }
+    }
+
     func rewriteURLString(_ rawURL: String) -> String {
         guard !rawURL.isEmpty,
               (rawURL.lowercased().hasPrefix("http://") || rawURL.lowercased().hasPrefix("https://")),
@@ -1127,6 +1173,11 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
             }
         }
         lock.unlock()
+        if targetOverride == nil,
+           let runtimeMatch = RuntimeDomainRedirectRegistry.shared.lookupRedirect(forHost: host) {
+            targetOverride = runtimeMatch.newOrigin
+            matchedOrigHost = runtimeMatch.matchedOldHost
+        }
         guard let targetOverride,
               let matchedOrigHost,
               let ovURL = URL(string: targetOverride),
@@ -1400,19 +1451,25 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
 
         let cacheKey = Self.cacheableCDNMetadataKey(for: resolvedStr)
+        let isDomainJSON = lowerResolved.contains("/jsonstore/domain.json") || lowerResolved.hasSuffix("/domain.json")
         let isCacheableMethod = spec.followRedirects && (spec.method == "GET" || (spec.method == "POST" && (spec.body?.isEmpty ?? true)))
         var ownedGroup: DispatchGroup? = nil
         if let cacheKey, isCacheableMethod {
             let metaFile = metadataDiskPath(for: cacheKey)
             let (cachedHit, existingGroup): ((body: String, headers: [String: String], ok: Bool, fetchedAt: Date)?, DispatchGroup?) = lock.withLock {
                 if let hit = smallHTTPGETCache[cacheKey] {
-                    let ttl: TimeInterval = hit.ok ? 1800 : 45
-                    if Date().timeIntervalSince(hit.fetchedAt) < ttl {
-                        return (hit, nil)
+                    if isDomainJSON && !hit.ok {
+                        smallHTTPGETCache.removeValue(forKey: cacheKey)
+                    } else {
+                        let ttl: TimeInterval = hit.ok ? 1800 : 45
+                        if Date().timeIntervalSince(hit.fetchedAt) < ttl {
+                            return (hit, nil)
+                        }
                     }
-                } else if FileManager.default.fileExists(atPath: metaFile.path),
-                          let diskBody = try? String(contentsOf: metaFile, encoding: .utf8),
-                          !diskBody.isEmpty {
+                }
+                if FileManager.default.fileExists(atPath: metaFile.path),
+                   let diskBody = try? String(contentsOf: metaFile, encoding: .utf8),
+                   !diskBody.isEmpty {
                     // 0ms disk Stale-While-Revalidate hit for `domain.json` / `config.json` on cold launch!
                     let mdate = (try? FileManager.default.attributesOfItem(atPath: metaFile.path)[.modificationDate] as? Date) ?? Date()
                     let warm = (body: diskBody, headers: ["content-type": "application/json"], ok: true, fetchedAt: mdate)
@@ -1443,7 +1500,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             if let existingGroup {
                 _ = existingGroup.wait(timeout: .now() + min(spec.timeout, 4.0))
                 let afterHit = lock.withLock { smallHTTPGETCache[cacheKey] }
-                if let afterHit {
+                if let afterHit, (afterHit.ok || !isDomainJSON) {
                     return afterHit.ok
                         ? VaxHTTPResData(isSuccessful: true, statusCode: 200, body: afterHit.body, headers: afterHit.headers, setCookies: [], finalURL: resolvedStr)
                         : .empty
@@ -1469,7 +1526,6 @@ final class VaxJSRuntime: @unchecked Sendable {
             candidateURLs.append("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/movie/\(suffix)")
         }
 
-        let isDomainJSON = lowerResolved.contains("/jsonstore/domain.json")
         let effectiveTimeout = isDomainJSON ? min(spec.timeout, 3.0) : min(spec.timeout, 7.5)
 
         for candidate in candidateURLs {
@@ -1525,6 +1581,8 @@ final class VaxJSRuntime: @unchecked Sendable {
             let task = session.dataTask(with: req) { data, resp, err in
                 if let err {
                     SharedDeadHostCache.shared.recordTransportError(err, for: url)
+                } else if let host = url.host {
+                    SharedDeadHostCache.shared.recordHealthyHost(host)
                 }
                 var statusCode = 0
                 var finalURL = candidate
@@ -1583,8 +1641,25 @@ final class VaxJSRuntime: @unchecked Sendable {
                 return snap
             } else if candidate == candidateURLs.last {
                 if let cacheKey, isCacheableMethod {
-                    lock.withLock {
-                        smallHTTPGETCache[cacheKey] = ("", [:], false, Date())
+                    if isDomainJSON {
+                        // NEVER cache failed (`ok == false`) responses for `domain.json`!
+                        let metaFile = metadataDiskPath(for: cacheKey)
+                        if FileManager.default.fileExists(atPath: metaFile.path),
+                           let staleBody = try? String(contentsOf: metaFile, encoding: .utf8),
+                           !staleBody.isEmpty {
+                            return VaxHTTPResData(
+                                isSuccessful: true,
+                                statusCode: 200,
+                                body: staleBody,
+                                headers: ["content-type": "application/json"],
+                                setCookies: [],
+                                finalURL: resolvedStr
+                            )
+                        }
+                    } else {
+                        lock.withLock {
+                            smallHTTPGETCache[cacheKey] = ("", [:], false, Date())
+                        }
                     }
                 }
                 return snap
@@ -4995,36 +5070,60 @@ enum VaxUpstreamEngine {
 
     private static let browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    /// 5-minute negative host cache so broken mirror domains (e.g. `sv1.p4k.dpdns.org`) are skipped in 0ms on subsequent episodes.
+    /// 35-second negative host cache (requiring 2 consecutive failures before insertion) so broken mirror domains are skipped cleanly without false-positive blacklisting.
     private final class DeadHostCache: @unchecked Sendable {
         static let shared = DeadHostCache()
         private let lock = NSLock()
         private var entries: [String: Date] = [:]
+        private var consecutiveFailures: [String: Int] = [:]
+        private let ttlSeconds: TimeInterval = 35
 
         func isDead(_ host: String) -> Bool {
-            let key = host.lowercased()
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { return false }
             lock.lock()
             defer { lock.unlock() }
             guard let ts = entries[key] else { return false }
-            if Date().timeIntervalSince(ts) > 300 {
+            if Date().timeIntervalSince(ts) > ttlSeconds {
                 entries.removeValue(forKey: key)
+                consecutiveFailures.removeValue(forKey: key)
                 return false
             }
             return true
         }
 
         func markDead(_ host: String) {
-            let key = host.lowercased()
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !key.isEmpty else { return }
             lock.lock()
-            entries[key] = Date()
-            if entries.count > 64 { entries.removeAll(keepingCapacity: true) }
+            let strikes = (consecutiveFailures[key] ?? 0) + 1
+            consecutiveFailures[key] = strikes
+            if strikes >= 2 {
+                entries[key] = Date()
+            }
+            if entries.count > 96 {
+                let now = Date()
+                entries = entries.filter { now.timeIntervalSince($0.value) <= ttlSeconds }
+            }
+            if consecutiveFailures.count > 160 {
+                consecutiveFailures.removeAll(keepingCapacity: true)
+            }
+            lock.unlock()
+        }
+
+        func clearHost(_ hostOrURL: String) {
+            let clean = (URL(string: hostOrURL)?.host ?? hostOrURL).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { return }
+            lock.lock()
+            entries.removeValue(forKey: clean)
+            consecutiveFailures.removeValue(forKey: clean)
             lock.unlock()
         }
 
         func clearAll() {
             lock.lock()
             entries.removeAll()
+            consecutiveFailures.removeAll()
             lock.unlock()
         }
     }
@@ -5065,6 +5164,10 @@ enum VaxUpstreamEngine {
         func clearAll() {
             lock.withLock { entries.removeAll() }
         }
+    }
+
+    static func clearDeadHost(_ hostOrURL: String) {
+        DeadHostCache.shared.clearHost(hostOrURL)
     }
 
     static func clearDeadHosts() {
@@ -7222,10 +7325,10 @@ enum VaxUpstreamEngine {
         return nil
     }
 
-    private static func resolveKnownEmbedHostIfMatched(
+    static func resolveKnownEmbedHostIfMatched(
         _ candidateURL: String,
         headers: [String: String],
-        subtitles: [VaxSubtitleTrack]
+        subtitles: [VaxSubtitleTrack] = []
     ) async -> VaxResolvedVideoStream? {
         if let slug = AbyssHydraxStreamEngine.extractSlug(from: candidateURL) {
             if let resolved = await AbyssHydraxStreamEngine.shared.resolveStream(for: candidateURL, preferredHeaders: headers) {

@@ -24,6 +24,9 @@ struct CinemaPlayerView: View {
     private var host: CinemaPlaybackHost { app.cinemaSession.host }
     @State private var engineMode: CinemaEngineMode = .auto
     @State private var sessionEngineOverride: CinemaEngineMode? = nil
+    @State private var attemptedVLCForCurrentStream: Bool = false
+    @State private var selectedDrawerEdition: String? = nil
+    @State private var episodeDrawerGridMode: Bool = false
     @State private var lastKnownDriveIdentity: (itemID: String, fileID: String, resourceKey: String?)? = nil
     @State private var playbackErrorMessage: String? = nil
     @State private var activeMirrorIndex: Int = 0
@@ -286,7 +289,10 @@ struct CinemaPlayerView: View {
                         CinemaWebPlayerView(
                             candidate: webPlayerCandidates[safeIdx],
                             reloadToken: webPlayerReloadToken,
-                            isLoading: $webPlayerLoading
+                            isLoading: $webPlayerLoading,
+                            onPromoteToNativeStream: { promotedURL, promotedHeaders in
+                                promoteWebPlayerStreamToNative(url: promotedURL, headers: promotedHeaders)
+                            }
                         )
                         .frame(width: fullSize.width, height: fullSize.height)
 
@@ -1190,10 +1196,31 @@ struct CinemaPlayerView: View {
                         .padding(.vertical, 3)
                         .background(Color.red.opacity(0.82), in: Capsule())
                     }
-                    Text(activeItem.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                    if liveChannelPool.count > 1 {
+                        Button {
+                            HapticTap.selection()
+                            presentModal(.channels)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(activeItem.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Mở danh sách tập hoặc kênh đang xem")
+                    } else {
+                        Text(activeItem.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 8)
                     if !isLiveChannel,
                        let driveFast = app.cinemaSession.driveFastPlaybackByItemID[activeItem.id],
@@ -2029,6 +2056,7 @@ struct CinemaPlayerView: View {
                                     HapticTap.selection()
                                     let wasRunning = liveSTT.isRunning
                                     liveSTT.language = lang
+                                    saveCinemaDefaults()
                                     if wasRunning {
                                         launchZeroMicLiveSTT()
                                     }
@@ -2051,6 +2079,7 @@ struct CinemaPlayerView: View {
                             set: { next in
                                 bindLiveSTTContext()
                                 liveSTT.autoTranslateToVietnamese = next
+                                saveCinemaDefaults()
                             }
                         ))
                         .font(.subheadline)
@@ -4777,6 +4806,8 @@ struct CinemaPlayerView: View {
         cueBoxOpacity = d.subtitleBoxOpacity
         cueVerticalOffsetPercent = d.subtitleVerticalOffsetPercent
         cueTimeOffsetSeconds = d.subtitleTimeOffsetSeconds
+        liveSTT.language = LiveSTTLanguage(rawValue: d.liveSTTLanguageRaw) ?? .auto
+        liveSTT.autoTranslateToVietnamese = d.liveSTTAutoTranslate
         subtitleTTS.isEnabled = d.subtitleDubbingEnabled
         subtitleTTS.useAI = d.subtitleDubbingUseAI
         subtitleTTS.baseRate = Double(d.subtitleDubbingRate)
@@ -4800,6 +4831,8 @@ struct CinemaPlayerView: View {
         d.subtitleBoxOpacity = cueBoxOpacity
         d.subtitleVerticalOffsetPercent = cueVerticalOffsetPercent
         d.subtitleTimeOffsetSeconds = cueTimeOffsetSeconds
+        d.liveSTTLanguageRaw = liveSTT.language.rawValue
+        d.liveSTTAutoTranslate = liveSTT.autoTranslateToVietnamese
         d.subtitleDubbingEnabled = subtitleTTS.isEnabled
         d.subtitleDubbingUseAI = subtitleTTS.useAI
         d.subtitleDubbingRate = Float(subtitleTTS.baseRate)
@@ -4835,10 +4868,28 @@ struct CinemaPlayerView: View {
 
     private var channelDrawerSheet: some View {
         let pool = liveChannelPool
+        let editions = isLiveChannel ? [] : AppModel.distinctEditions(in: pool)
+        let activeDrawerEdition: String? = {
+            guard editions.count > 1 else { return nil }
+            if let chosen = selectedDrawerEdition, editions.contains(chosen) { return chosen }
+            if let curEd = activeItem.edition?.trimmingCharacters(in: .whitespacesAndNewlines),
+               editions.contains(curEd) {
+                return curEd
+            }
+            return editions.first
+        }()
+        let editionPool: [CatalogItem] = {
+            guard let activeDrawerEdition else { return pool }
+            let subset = pool.filter {
+                $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == activeDrawerEdition
+            }
+            return subset.isEmpty ? pool : subset
+        }()
         let allGroups: [String] = {
+            guard isLiveChannel else { return [] }
             var set: [String] = ["Tất cả"]
             var seen = Set<String>(["Tất cả"])
-            for item in pool {
+            for item in editionPool {
                 let g = (item.genres.first ?? item.subtitle).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !g.isEmpty, seen.insert(g).inserted {
                     set.append(g)
@@ -4847,18 +4898,55 @@ struct CinemaPlayerView: View {
             return set
         }()
         let trimmedQuery = channelDrawerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = pool.filter { ch in
+        let filtered = editionPool.filter { ch in
             let g = (ch.genres.first ?? ch.subtitle).trimmingCharacters(in: .whitespacesAndNewlines)
-            let groupOK = (selectedChannelGroup == "Tất cả") || (g == selectedChannelGroup)
+            let groupOK = !isLiveChannel || (selectedChannelGroup == "Tất cả") || (g == selectedChannelGroup)
             let queryOK = trimmedQuery.isEmpty
                 || ch.title.lowercased().contains(trimmedQuery)
+                || (ch.episode.map { "\($0)" }?.contains(trimmedQuery) == true)
                 || g.lowercased().contains(trimmedQuery)
             return groupOK && queryOK
         }
+        let activeRowID: String? = {
+            if filtered.contains(where: { $0.id == activeItem.id }) {
+                return activeItem.id
+            }
+            if let curEp = activeItem.episode,
+               let sibling = filtered.first(where: { $0.episode == curEp }) {
+                return sibling.id
+            }
+            return nil
+        }()
+        let useGrid = !isLiveChannel && episodeDrawerGridMode && filtered.count >= 4
 
         return NavigationStack {
             VStack(spacing: 0) {
-                if allGroups.count > 2 {
+                if editions.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(editions, id: \.self) { ed in
+                                let picked = activeDrawerEdition == ed
+                                Button {
+                                    HapticTap.selection()
+                                    selectedDrawerEdition = ed
+                                } label: {
+                                    Text(ed)
+                                        .font(.caption.weight(picked ? .bold : .medium))
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 36)
+                                        .background(
+                                            picked ? app.theme.filledAccentColor : Color.primary.opacity(0.08),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                } else if allGroups.count > 2 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(allGroups, id: \.self) { grp in
@@ -4871,7 +4959,7 @@ struct CinemaPlayerView: View {
                                         .font(.caption.weight(picked ? .bold : .medium))
                                         .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
+                                        .frame(minHeight: 36)
                                         .background(
                                             picked ? app.theme.filledAccentColor : Color.primary.opacity(0.08),
                                             in: Capsule()
@@ -4885,54 +4973,115 @@ struct CinemaPlayerView: View {
                     }
                 }
 
-                List(filtered) { ch in
-                    let isCurrent = ch.id == activeItem.id
-                    Button {
-                        HapticTap.selection()
-                        activeModal = nil
-                        if !isCurrent {
-                            switchToEpisode(ch)
+                ScrollViewReader { proxy in
+                    if useGrid {
+                        ScrollView {
+                            LazyVGrid(
+                                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5),
+                                spacing: 8
+                            ) {
+                                ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, ch in
+                                    let isCurrent = ch.id == activeRowID
+                                    let epLabel = ch.episode.map { "\($0)" } ?? "\(idx + 1)"
+                                    Button {
+                                        HapticTap.selection()
+                                        activeModal = nil
+                                        if ch.id != activeItem.id {
+                                            switchToEpisode(ch)
+                                        }
+                                    } label: {
+                                        Text(epLabel)
+                                            .font(.subheadline.monospacedDigit().weight(isCurrent ? .bold : .semibold))
+                                            .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : .primary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.72)
+                                            .frame(maxWidth: .infinity, minHeight: 44)
+                                            .background(
+                                                isCurrent ? app.theme.filledAccentColor : Color.primary.opacity(0.08),
+                                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(ch.id)
+                                }
+                            }
+                            .padding(16)
                         }
-                    } label: {
-                        HStack(spacing: 12) {
-                            if let logo = ch.coverURL, !logo.isEmpty {
-                                CachedCoverImage(
-                                    urlString: logo,
-                                    fallbackSymbol: isLiveChannel ? "tv" : "film",
-                                    maxPixelSize: 160
-                                )
-                                .frame(width: 44, height: 32)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            } else {
-                                Image(systemName: isLiveChannel ? "tv.fill" : "play.rectangle.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .secondary)
-                                    .frame(width: 36, height: 32)
-                            }
+                        .meineCenterActiveItem(
+                            proxy: proxy,
+                            id: activeRowID,
+                            totalCount: filtered.count,
+                            trigger: "grid-\(activeDrawerEdition ?? "")-\(activeRowID ?? "")",
+                            reduceMotion: reduceMotion
+                        )
+                    } else {
+                        List(filtered) { ch in
+                            let isCurrent = ch.id == activeRowID
+                            Button {
+                                HapticTap.selection()
+                                activeModal = nil
+                                if ch.id != activeItem.id {
+                                    switchToEpisode(ch)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    if let logo = ch.coverURL, !logo.isEmpty {
+                                        CachedCoverImage(
+                                            urlString: logo,
+                                            fallbackSymbol: isLiveChannel ? "tv" : "film",
+                                            maxPixelSize: 160
+                                        )
+                                        .frame(width: 44, height: 32)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    } else if let epNum = ch.episode, !isLiveChannel {
+                                        Text("\(epNum)")
+                                            .font(.caption.monospacedDigit().weight(.bold))
+                                            .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                            .frame(width: 38, height: 32)
+                                            .background(
+                                                isCurrent ? app.theme.filledAccentColor : app.theme.filledAccentColor.opacity(0.14),
+                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            )
+                                    } else {
+                                        Image(systemName: isLiveChannel ? "tv.fill" : "play.rectangle.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .secondary)
+                                            .frame(width: 36, height: 32)
+                                    }
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(ch.title)
-                                    .font(.subheadline.weight(isCurrent ? .bold : .medium))
-                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
-                                    .lineLimit(1)
-                                Text(ch.genres.first ?? ch.subtitle)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ch.title)
+                                            .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                                            .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
+                                            .lineLimit(1)
+                                        Text(ch.edition ?? ch.genres.first ?? ch.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
 
-                            Spacer()
+                                    Spacer()
 
-                            if isCurrent {
-                                Text(isLiveChannel ? "ĐANG XEM" : "ĐANG PHÁT")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    if isCurrent {
+                                        Text(isLiveChannel ? "ĐANG XEM" : "ĐANG PHÁT")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                    }
+                                }
+                                .frame(minHeight: 44)
                             }
+                            .id(ch.id)
                         }
-                        .frame(minHeight: 44)
+                        .listStyle(.plain)
+                        .meineCenterActiveItem(
+                            proxy: proxy,
+                            id: activeRowID,
+                            totalCount: filtered.count,
+                            trigger: "list-\(activeDrawerEdition ?? "")-\(selectedChannelGroup)-\(activeRowID ?? "")",
+                            reduceMotion: reduceMotion
+                        )
                     }
                 }
-                .listStyle(.plain)
             }
             .searchable(text: $channelDrawerQuery, prompt: isLiveChannel ? "Tìm kênh IPTV…" : "Tìm tập…")
             .navigationTitle(isLiveChannel ? "Kênh IPTV (\(filtered.count))" : "Danh sách tập (\(filtered.count))")
@@ -4941,10 +5090,86 @@ struct CinemaPlayerView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { activeModal = nil }
                 }
+                if !isLiveChannel && editionPool.count >= 4 {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            HapticTap.selection()
+                            episodeDrawerGridMode.toggle()
+                        } label: {
+                            Image(systemName: episodeDrawerGridMode ? "list.bullet" : "square.grid.3x2")
+                        }
+                        .accessibilityLabel(episodeDrawerGridMode ? "Chuyển sang danh sách" : "Chuyển sang lưới tập")
+                    }
+                }
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .presentationCornerRadius(28)
+        .meineSheetPresentation()
+    }
+
+    private func promoteWebPlayerStreamToNative(url: URL, headers: [String: String]) {
+        guard usingWebPlayer else { return }
+        if !headers.isEmpty {
+            if let h = url.host {
+                CloudHTTPAuthRegistry.shared.register(
+                    host: h,
+                    headers: headers,
+                    allowHTTP: url.scheme?.lowercased() == "http",
+                    sourceID: sourceID.rawValue
+                )
+            }
+            CloudHTTPAuthRegistry.shared.register(
+                urlPrefix: url.absoluteString,
+                headers: headers,
+                sourceID: sourceID.rawValue
+            )
+        }
+        usingWebPlayer = false
+        webPlayerLoading = false
+        attemptedVLCForCurrentStream = false
+        sessionEngineOverride = nil
+        playbackErrorMessage = nil
+        cachedResolvedPlayURLItemID = activeItem.id
+        cachedResolvedPlayURL = url
+        cachedResolvedContentType = nil
+        let gen = bootGeneration
+        let targetID = activeItem.id
+        Task { @MainActor in
+            let isHLS = HLSAdCleaner.isHLSURL(url) || MeineHLSResourceLoader.isCustomHLSScheme(url)
+            let needsVLC = effectiveEngineMode == .ffmpegVLC
+                || (effectiveEngineMode == .auto && CinemaFormatSupport.requiresExtendedDecoder(url, badge: activeItem.badge))
+            let loadURL: URL
+            if needsVLC {
+                let prep = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+                loadURL = prep.url
+            } else if !isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: url, isLive: false, isHLS: false) {
+                loadURL = await prepareCinemaAVURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+            } else {
+                loadURL = url
+            }
+            host.load(
+                url: loadURL,
+                preferVLC: needsVLC,
+                isLive: false,
+                badge: activeItem.badge,
+                contentType: nil,
+                isDriveStream: false,
+                startTime: nil,
+                cleanHLSAds: app.cinemaHLSAdBlockEnabled
+            )
+            host.setVolume(Float(volume))
+            host.setRate(playbackRate)
+            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+            host.play()
+            if !needsVLC {
+                app.cinemaSession.configurePiPIfNeeded()
+            }
+            app.showHUD("Đã chuyển luồng phát gốc mượt mà")
+        }
     }
 
     private func boot(for target: CatalogItem, resumeAt: Double? = nil, forceReload: Bool = false, preserveDiskCache: Bool = false) {
@@ -4956,6 +5181,8 @@ struct CinemaPlayerView: View {
         autoDetectedSkipMarkers = nil
         let wasRecoveringFromError = playbackErrorMessage != nil
         playbackErrorMessage = nil
+        attemptedVLCForCurrentStream = false
+        selectedDrawerEdition = nil
         activeMirrorIndex = 0
         runtimeExtraMirrors = []
         usingWebPlayer = false
@@ -4967,6 +5194,8 @@ struct CinemaPlayerView: View {
         }
         let prevResolvedURL = (cachedResolvedPlayURLItemID == target.id) ? cachedResolvedPlayURL : nil
         if cachedResolvedPlayURLItemID != nil && cachedResolvedPlayURLItemID != target.id {
+            sessionEngineOverride = nil
+        } else if forceReload {
             sessionEngineOverride = nil
         }
         if lastKnownDriveIdentity?.itemID != target.id {
@@ -6037,8 +6266,8 @@ struct CinemaPlayerView: View {
                 bestMessage = err.localizedDescription
                 break
             }
-            if (err.domain == AVFoundationErrorDomain && [-11828, -11829, -11821, -11833, -11834].contains(err.code))
-                || (err.domain == "CoreMediaErrorDomain" && [-12642, -12847, -12848, -12884, -12889, -12939].contains(err.code)) {
+            if (err.domain == AVFoundationErrorDomain && [-11800, -11819, -11821, -11828, -11829, -11833, -11834, -11850].contains(err.code))
+                || (err.domain == "CoreMediaErrorDomain" && [-12642, -12645, -12660, -12847, -12848, -12884, -12889, -12939].contains(err.code)) {
                 sawCodecError = true
             }
             if let st = err.userInfo["httpStatus"] as? Int, bestStatus == nil {
@@ -6356,10 +6585,10 @@ struct CinemaPlayerView: View {
                         isPlaying: host.isPlaying,
                         aiConfig: ttsCfg
                     )
-                } else if liveSTT.isRunning, let cap = liveSTT.displayCaption {
+                } else if liveSTT.isRunning, let speakable = liveSTT.currentSpeakableCaption {
                     subtitleTTS.speakLiveCaption(
-                        key: "stt-\(cap.primary.hashValue)",
-                        text: cap.primary,
+                        key: "stt-\(speakable.id)",
+                        text: speakable.text,
                         estimatedDuration: 2.8,
                         isPlaying: host.isPlaying,
                         aiConfig: ttsCfg
@@ -6440,12 +6669,6 @@ struct CinemaPlayerView: View {
                 let isCloudDriveURL = !rawOrigURL.isFileURL && (
                     isGoogleDriveURL || CloudMediaTypeSniffer.isCloudHost(rawOrigURL) || rawItemDeferredURL != nil
                 )
-                let isExtendedContainer = CinemaFormatSupport.requiresExtendedDecoder(
-                    rawOrigURL,
-                    badge: activeItem.badge,
-                    contentType: cachedResolvedContentType
-                )
-
                 // 1-shot silent refresh for Google Drive fast-start `videoplayback` (heals Wi-Fi <-> 5G IP change & ~3h TTL expiry!)
                 if !isLiveChannel && isDriveFastVideoPlayback && liveFailoverAttempts == 0 {
                     liveFailoverAttempts += 1
@@ -6508,10 +6731,18 @@ struct CinemaPlayerView: View {
                     }
                 }
 
-                // Direct AVPlayer -> VLCKit jump on explicit codec/container/playlist error (NEVER on network errors),
-                // preserving already-downloaded NVMe segments for instant VLC startup!
-                if !isLiveChannel && avFailed && unwrapped.isCodecOrFormatError && effectiveEngineMode == .auto && liveFailoverAttempts == 0 {
-                    liveFailoverAttempts = 1
+                // Direct AVPlayer -> VLCKit jump on explicit codec/container/playlist error (NEVER on network/auth errors),
+                // preserving already-downloaded NVMe segments and seamlessly bypassing blocking error modals even under `.videoToolbox`!
+                if !isLiveChannel
+                    && avFailed
+                    && unwrapped.isCodecOrFormatError
+                    && !attemptedVLCForCurrentStream
+                    && !isTerminalHTTP
+                    && !isQuotaMsg
+                    && !AbyssHydraxStreamEngine.isAbyssScheme(rawOrigURL) {
+                    attemptedVLCForCurrentStream = true
+                    sessionEngineOverride = .ffmpegVLC
+                    liveFailoverAttempts = max(liveFailoverAttempts, 1)
                     let resumeSec = clock.seconds
                     if isCloudDriveURL {
                         CloudMediaChunkBuffer.shared.resetSessionPreservingDisk(for: rawOrigURL)
@@ -6536,7 +6767,7 @@ struct CinemaPlayerView: View {
                     host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                     if resumeSec > 1 { host.seek(to: resumeSec) }
                     host.play()
-                    app.showHUD("Định dạng cần trình phát mở rộng — đã chuyển VLC")
+                    app.showHUD("Đã tự động chuyển trình phát mở rộng (VLC)")
                     continue
                 }
 
@@ -6803,7 +7034,16 @@ struct CinemaPlayerView: View {
                 let vodMirrors = effectiveMirrors
                 let hasRemainingVODMirrors = !isLiveChannel && activeMirrorIndex < vodMirrors.count
                 let canLiveReconnect = isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && liveFailoverAttempts < 4
-                let canVODAutoRecover = !isLiveChannel && (hasRemainingVODMirrors || (effectiveEngineMode == .auto && liveFailoverAttempts < 2))
+                let canTryVLCFallback = avFailed
+                    && !attemptedVLCForCurrentStream
+                    && !isTerminalHTTP
+                    && !isQuotaMsg
+                    && !AbyssHydraxStreamEngine.isAbyssScheme(rawOrigURL)
+                let canVODAutoRecover = !isLiveChannel && (
+                    hasRemainingVODMirrors
+                    || canTryVLCFallback
+                    || (isCloudDriveURL && liveFailoverAttempts < 1)
+                )
                 if canLiveReconnect || canVODAutoRecover {
                     liveFailoverAttempts += 1
                     tickCounters.liveStallTicks = 0
@@ -6995,6 +7235,10 @@ struct CinemaPlayerView: View {
                             if !mirrorNeedsVLC {
                                 app.cinemaSession.configurePiPIfNeeded()
                             }
+                            attemptedVLCForCurrentStream = mirrorNeedsVLC
+                            if !mirrorNeedsVLC {
+                                sessionEngineOverride = nil
+                            }
                             liveFailoverAttempts = 0
                             app.showHUD("Đã chuyển server dự phòng (\(activeMirrorIndex)/\(vodMirrors.count))")
                             switchedMirror = true
@@ -7086,6 +7330,7 @@ struct CinemaPlayerView: View {
                         }
                         cachedResolvedPlayURLItemID = activeItem.id
                         cachedResolvedPlayURL = freshURL
+                        if needVLC { attemptedVLCForCurrentStream = true }
                         host.load(
                             url: readyURL,
                             preferVLC: needVLC,
@@ -7102,8 +7347,10 @@ struct CinemaPlayerView: View {
                         continue
                     }
 
-                    // Step 2 (or non-Drive Step 1): Single clean engine fallback without ever sending MKV to AVPlayer or meine-abyss:// to VLC!
-                    if avFailed && !AbyssHydraxStreamEngine.isAbyssScheme(rawOrigURL) {
+                    // Step 2 (or non-Drive Step 1): Strict one-way AVPlayer -> VLCKit failover (NEVER ping-ponging VLC back to AVPlayer!)
+                    if avFailed && !attemptedVLCForCurrentStream && !AbyssHydraxStreamEngine.isAbyssScheme(rawOrigURL) {
+                        attemptedVLCForCurrentStream = true
+                        sessionEngineOverride = .ffmpegVLC
                         let resumeSec = clock.seconds
                         let prep = await prepareVLCURL(from: rawOrigURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                         guard !Task.isCancelled && bootGeneration == failGen else { continue }
@@ -7124,55 +7371,17 @@ struct CinemaPlayerView: View {
                         )
                         host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                         host.play()
-                        app.showHUD("Đã chuyển trình phát mở rộng (VLC)")
-                    } else if !isExtendedContainer {
-                        let resumeSec = clock.seconds
-                        var avURL = rawOrigURL
-                        var avContentType = cachedResolvedContentType
-                        if DrivePublicResolver.isGoogleDriveDownloadURL(avURL) {
-                            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
-                                for: avURL,
-                                filenameHint: activeItem.title,
-                                badgeHint: activeItem.badge,
-                                playIntent: true,
-                                profile: .video
-                            )
-                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
-                            if let err = resolved.errorMessage {
-                                PlaybackBandwidthGate.setActive(false)
-                                playbackErrorMessage = err
-                                host.stopAll()
-                                continue
-                            }
-                            avURL = resolved.url
-                            avContentType = resolved.contentType ?? avContentType
-                        }
-                        let isHLS = HLSAdCleaner.isHLSURL(avURL)
-                        let loadURL: URL
-                        if !isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: avURL, isLive: false, isHLS: false) {
-                            loadURL = await prepareCinemaAVURL(from: avURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
-                        } else {
-                            loadURL = avURL
-                        }
-                        host.load(
-                            url: loadURL,
-                            preferVLC: false,
-                            isLive: false,
-                            badge: activeItem.badge,
-                            contentType: avContentType,
-                            isDriveStream: isCloudDriveURL
-                        )
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                        if resumeSec > 1 { host.seek(to: resumeSec) }
-                        host.play()
-                        app.showHUD("Đã chuyển trình phát mặc định (AVPlayer)")
+                        app.showHUD("Đã tự động chuyển trình phát mở rộng (VLC)")
                     } else {
                         if !isLiveChannel && !isGoogleDriveURL && tryTerminalWebOrSiblingFailover(resumeSec: clock.seconds) {
                             continue
                         }
                         PlaybackBandwidthGate.setActive(false)
-                        playbackErrorMessage = "Không thể phát tệp video định dạng mở rộng từ nguồn này. Hãy thử chuyển sang Luồng nhanh hoặc Mở trình phát Drive."
+                        if isCloudDriveURL {
+                            playbackErrorMessage = "Không thể phát tệp video từ nguồn đám mây này. Hãy thử chuyển sang Luồng nhanh hoặc Mở trình phát Drive."
+                        } else {
+                            playbackErrorMessage = "Không thể phát luồng video này. Hãy kiểm tra kết nối hoặc đổi server khác."
+                        }
                         host.stopAll()
                     }
                 } else {
@@ -7181,17 +7390,11 @@ struct CinemaPlayerView: View {
                     }
                     PlaybackBandwidthGate.setActive(false)
                     if let detail = avMsg, !detail.isEmpty {
-                        if isTerminalHTTP || isQuotaMsg {
-                            playbackErrorMessage = detail
-                        } else if avFailed {
-                            playbackErrorMessage = "Trình phát mặc định không mở được luồng (\(detail)). Thử chuyển sang trình phát Mở rộng (VLC)."
-                        } else {
-                            playbackErrorMessage = detail
-                        }
+                        playbackErrorMessage = detail
                     } else if vlcFailed {
                         playbackErrorMessage = "Không thể phát luồng video này. Hãy kiểm tra kết nối hoặc chạm Thử lại."
                     } else {
-                        playbackErrorMessage = "Không thể phát nguồn video hiện tại. Hãy thử lại hoặc đổi trình phát."
+                        playbackErrorMessage = "Không thể phát nguồn video hiện tại. Hãy thử lại hoặc đổi server khác."
                     }
                     host.stopAll()
                 }

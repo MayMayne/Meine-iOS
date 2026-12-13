@@ -85,6 +85,13 @@ final class SubtitleTTSDriver {
         return out
     }
 
+    /// Returns `true` only when stripped subtitle text contains actual verbal letters/digits and is not an untranslated error tag.
+    nonisolated static func hasSpeakableVerbalContent(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("[Chưa dịch]") else { return false }
+        return trimmed.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+    }
+
     /// Computes speech rate (clamped `0.5...2.0`) speeding up gently if a long cue would overrun its window.
     nonisolated static func adaptiveRate(baseRate: Double, text: String, durationSeconds: Double) -> Double {
         let clampedBase = min(2.0, max(0.5, baseRate))
@@ -121,7 +128,7 @@ final class SubtitleTTSDriver {
         guard let idx = activeCueIndex(at: currentTime, in: cues) else { return }
         let cue = cues[idx]
 
-        // Always prefetch up to 3 upcoming cues when using AI TTS
+        // Always prefetch up to 3 upcoming cues at low priority when using AI TTS
         if useAI, let cfg = aiConfig {
             prefetchUpcoming(from: idx + 1, cues: cues, translatedMap: translatedMap, displayMode: displayMode, config: cfg)
         }
@@ -131,7 +138,7 @@ final class SubtitleTTSDriver {
 
         let chosenRaw = chosenText(for: cue, translatedMap: translatedMap, displayMode: displayMode)
         let clean = Self.stripSubtitleMarkup(chosenRaw)
-        guard !clean.isEmpty else { return }
+        guard Self.hasSpeakableVerbalContent(clean) else { return }
 
         let remainingWindow = max(0.5, cue.end - currentTime)
         let rate = Self.adaptiveRate(baseRate: baseRate, text: clean, durationSeconds: remainingWindow)
@@ -175,7 +182,7 @@ final class SubtitleTTSDriver {
             return
         }
         let clean = Self.stripSubtitleMarkup(text)
-        guard !clean.isEmpty, key != lastSpokenLiveKey else { return }
+        guard Self.hasSpeakableVerbalContent(clean), key != lastSpokenLiveKey else { return }
         lastSpokenLiveKey = key
 
         let rate = Self.adaptiveRate(baseRate: baseRate, text: clean, durationSeconds: max(0.8, estimatedDuration))
@@ -281,41 +288,85 @@ final class SubtitleTTSDriver {
         config: AIGatewayConfig,
         generation: Int
     ) {
-        let key = cacheKey(cueID: cueID, config: config, rate: rate)
+        guard Self.hasSpeakableVerbalContent(text) else {
+            finishCurrentSpeechIfNeeded()
+            return
+        }
+        let key = cacheKey(cueID: cueID, config: config)
         if let cached = aiAudioCache[key] {
-            if playAudioBytes(cached, generation: generation) {
+            if playAudioBytes(cached, rate: rate, generation: generation) {
                 return
             }
         }
 
         aiSpeakTask = Task {
-            do {
-                let effectiveCfg = await self.resolveLocalGenderMatchedConfig(config)
-                let effectiveKey = self.cacheKey(cueID: cueID, config: effectiveCfg, rate: rate)
-                if let cachedGendered = self.aiAudioCache[effectiveKey],
-                   self.playAudioBytes(cachedGendered, generation: generation) {
-                    return
-                }
-                let data = try await AIGatewayClient.shared.synthesizeSpeech(
+            let effectiveCfg = await self.resolveLocalGenderMatchedConfig(config)
+            guard !Task.isCancelled, self.activeGeneration == generation else { return }
+            let effectiveKey = self.cacheKey(cueID: cueID, config: effectiveCfg)
+            if let cachedGendered = self.aiAudioCache[effectiveKey],
+               self.playAudioBytes(cachedGendered, rate: rate, generation: generation) {
+                return
+            }
+            // Cancel any queued low-priority prefetch for this exact key so our highPriority=true call runs ahead immediately
+            self.prefetchTasks.removeValue(forKey: effectiveKey)?.cancel()
+            if effectiveKey != key {
+                self.prefetchTasks.removeValue(forKey: key)?.cancel()
+            }
+
+            func synthesizeOnce() async throws -> Data {
+                try await AIGatewayClient.shared.synthesizeSpeech(
                     text: text,
-                    speed: rate,
+                    speed: 1.0,
                     pitch: 1.0,
-                    using: effectiveCfg
+                    using: effectiveCfg,
+                    highPriority: true
                 )
+            }
+
+            do {
+                let data: Data
+                do {
+                    data = try await synthesizeOnce()
+                } catch {
+                    if Task.isCancelled || self.activeGeneration != generation
+                        || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        return
+                    }
+                    let msg = error.localizedDescription
+                    if msg.contains("trống") {
+                        self.finishCurrentSpeechIfNeeded()
+                        return
+                    }
+                    // Retry once if Local ONNX WKWebView bridge was cold or restarting
+                    guard effectiveCfg.provider == .localOnDevice else {
+                        throw error
+                    }
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled, self.activeGeneration == generation else { return }
+                    data = try await synthesizeOnce()
+                }
+
                 guard !Task.isCancelled, self.activeGeneration == generation else { return }
                 self.storeCache(key: effectiveKey, data: data)
-                if !self.playAudioBytes(data, generation: generation) {
-                    self.speakOffline(text: text, rate: rate, generation: generation)
+                if !self.playAudioBytes(data, rate: rate, generation: generation) {
+                    self.finishCurrentSpeechIfNeeded()
                 }
             } catch {
-                guard !Task.isCancelled, self.activeGeneration == generation else { return }
-                self.lastError = error.localizedDescription
-                self.speakOffline(text: text, rate: rate, generation: generation)
+                if Task.isCancelled || self.activeGeneration != generation
+                    || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    return
+                }
+                let msg = error.localizedDescription
+                if !msg.contains("trống") {
+                    self.lastError = msg
+                }
+                // Never silently fall back to robotic AVSpeechSynthesizer when Local AI or explicit AI dubbing is active
+                self.finishCurrentSpeechIfNeeded()
             }
         }
     }
 
-    private func playAudioBytes(_ data: Data, generation: Int) -> Bool {
+    private func playAudioBytes(_ data: Data, rate: Double, generation: Int) -> Bool {
         guard activeGeneration == generation, !data.isEmpty else { return false }
         do {
             let player: AVAudioPlayer
@@ -324,9 +375,13 @@ final class SubtitleTTSDriver {
             } else {
                 player = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue)
             }
+            let clampedRate = Float(min(2.0, max(0.5, rate)))
             player.delegate = delegateProxy
+            player.enableRate = true
+            player.rate = clampedRate
             player.volume = 1.0
             player.prepareToPlay()
+            player.rate = clampedRate
             let pid = ObjectIdentifier(player)
             activeAudioPlayerID = pid
             activeUtteranceID = nil
@@ -410,26 +465,26 @@ final class SubtitleTTSDriver {
             let cue = cues[i]
             let raw = chosenText(for: cue, translatedMap: translatedMap, displayMode: displayMode)
             let clean = Self.stripSubtitleMarkup(raw)
-            guard !clean.isEmpty else { continue }
-            let rate = Self.adaptiveRate(baseRate: baseRate, text: clean, durationSeconds: max(0.5, cue.end - cue.start))
-            let key = cacheKey(cueID: cue.id, config: config, rate: rate)
+            guard Self.hasSpeakableVerbalContent(clean) else { continue }
+            let key = cacheKey(cueID: cue.id, config: config)
             if aiAudioCache[key] != nil || prefetchTasks[key] != nil { continue }
 
             prefetchTasks[key] = Task {
                 defer { self.prefetchTasks.removeValue(forKey: key) }
                 guard let data = try? await AIGatewayClient.shared.synthesizeSpeech(
                     text: clean,
-                    speed: rate,
+                    speed: 1.0,
                     pitch: 1.0,
-                    using: config
+                    using: config,
+                    highPriority: false
                 ), !Task.isCancelled else { return }
                 self.storeCache(key: key, data: data)
             }
         }
     }
 
-    private func cacheKey(cueID: Int, config: AIGatewayConfig, rate: Double) -> String {
-        "\(cueID)|\(config.provider.rawValue)|\(config.model)|\(config.ttsVoiceID)|\(String(format: "%.2f", rate))"
+    private func cacheKey(cueID: Int, config: AIGatewayConfig) -> String {
+        "\(cueID)|\(config.provider.rawValue)|\(config.model)|\(config.ttsVoiceID)"
     }
 
     private func storeCache(key: String, data: Data) {

@@ -1157,57 +1157,99 @@ enum CSSWebScraperEngine {
             nodes = autoDetectCardNodes(in: doc)
         }
 
-        var items: [CatalogItem] = []
-        var seenLinks = Set<String>()
+        struct CoalescedWebCard {
+            var canonicalHref: String
+            var rawTitle: String
+            var coverURL: String?
+            var synopsis: String?
+            var badge: String?
+            var cardGenres: [String]
+        }
 
-        for (idx, card) in nodes.enumerated() {
-            // Link resolution (also handles cards that are themselves `<a>`)
-            let linkNode: HTMLNode? = {
-                if linkSelector.isEmpty {
-                    return card.tagName == "a" ? card : card.selectFirst("a[href]")
-                }
-                if let nested = card.selectFirst(linkSelector) { return nested }
-                return card.tagName == "a" ? card : nil
-            }()
-            let rawHref = linkNode?.attr("href").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !rawHref.isEmpty,
-                  !rawHref.hasPrefix("#"),
-                  !rawHref.lowercased().hasPrefix("javascript:"),
-                  let resolvedHref = DynamicAPIMapper.resolveAssetURL(rawHref, baseURL: nil, fallbackOrigin: originURL) else {
+        var coalescedOrder: [String] = []
+        var coalescedByHref: [String: CoalescedWebCard] = [:]
+
+        for card in nodes {
+            if LiveMangaSourceEngine.isCommentOrUserChromeNode(card, stopAt: doc) {
                 continue
             }
-            guard seenLinks.insert(resolvedHref).inserted else { continue }
-
-            // Title resolution
-            let rawTitle: String = {
-                if !titleSelector.isEmpty, let tn = card.selectFirst(titleSelector) {
-                    let t = tn.text()
-                    if !t.isEmpty { return t }
-                    let aTitle = tn.attr("title")
-                    if !aTitle.isEmpty { return aTitle }
+            let candidateAnchors: [HTMLNode] = {
+                if !linkSelector.isEmpty {
+                    let matched = card.select(linkSelector)
+                    if !matched.isEmpty { return matched }
+                    return card.tagName == "a" ? [card] : []
                 }
-                if let h = card.selectFirst("h1, h2, h3, h4, .title, .name, .story-title, .film-name, .comic-title") {
-                    let t = h.text()
-                    if !t.isEmpty { return t }
-                }
-                if let lt = linkNode?.attr("title"), !lt.isEmpty { return lt }
-                if let lt = linkNode?.text(), lt.count >= 2 && lt.count <= 140 { return lt }
-                if let alt = card.selectFirst("img")?.attr("alt"), !alt.isEmpty { return alt }
-                return ""
-            }().trimmingCharacters(in: .whitespacesAndNewlines)
-
-            guard rawTitle.count >= 2 else { continue }
-
-            // Cover image resolution (handles lazy-loading attributes and self-matching `<img>` cards cleanly!)
-            let imgNode: HTMLNode? = {
-                if coverSelector.isEmpty {
-                    return card.tagName == "img" ? card : card.selectFirst("img")
-                }
-                if let nested = card.selectFirst(coverSelector) { return nested }
-                return card.tagName == "img" ? card : nil
+                if card.tagName == "a" { return [card] }
+                return card.select("a[href]")
             }()
-            let rawCover = resolveImageSrc(from: imgNode, preferredAttr: coverAttr)
-            let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: nil, fallbackOrigin: originURL)
+            guard !candidateAnchors.isEmpty else { continue }
+
+            var validAnchors: [(node: HTMLNode, canonicalURL: String)] = []
+            for a in candidateAnchors {
+                if LiveMangaSourceEngine.isCommentOrUserChromeNode(a, stopAt: card) { continue }
+                let rawHref = a.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawHref.isEmpty,
+                      !rawHref.hasPrefix("#"),
+                      !rawHref.lowercased().hasPrefix("javascript:"),
+                      !LiveMangaSourceEngine.isPreCanonicalRejectedWorkHref(rawHref),
+                      let resolvedRaw = DynamicAPIMapper.resolveAssetURL(rawHref, baseURL: nil, fallbackOrigin: originURL),
+                      !LiveMangaSourceEngine.isPreCanonicalRejectedWorkHref(resolvedRaw) else {
+                    continue
+                }
+                let canonical = LiveMangaSourceEngine.canonicalizeWorkURLString(resolvedRaw)
+                guard !canonical.isEmpty else { continue }
+                validAnchors.append((a, canonical))
+            }
+            guard let primaryURL = validAnchors.first?.canonicalURL else { continue }
+            let matchingAnchors = validAnchors.filter { $0.canonicalURL == primaryURL }.map(\.node)
+
+            // Title resolution (ignoring user/author/uploader/avatar/comment subtrees and deprioritizing chapter/CTA labels)
+            var bestCardTitle = ""
+            func considerTitle(_ candidate: String) {
+                bestCardTitle = LiveMangaSourceEngine.pickBetterWorkTitle(existing: bestCardTitle, candidate: candidate)
+            }
+
+            if !titleSelector.isEmpty {
+                for tn in card.select(titleSelector) where !LiveMangaSourceEngine.isInvalidTitleSubtreeNode(tn, stopAt: card) {
+                    considerTitle(tn.text())
+                    considerTitle(tn.attr("title"))
+                }
+            }
+            for h in card.select(".film-name a, .film-name, figcaption h3 a, h1, h2, h3, h4, .story-title, .comic-title, .title a, .title, [class*='title'] a") {
+                if LiveMangaSourceEngine.isInvalidTitleSubtreeNode(h, stopAt: card) { continue }
+                considerTitle(h.text())
+                considerTitle(h.attr("title"))
+            }
+            for a in matchingAnchors {
+                considerTitle(a.attr("title"))
+                considerTitle(a.attr("aria-label"))
+                let lt = a.text()
+                if lt.count >= 2 && lt.count <= 140 {
+                    considerTitle(lt)
+                }
+            }
+            if bestCardTitle.isEmpty, let alt = card.selectFirst("img")?.attr("alt"), !alt.isEmpty {
+                considerTitle(alt)
+            }
+
+            // Universal cover resolution (`<img>`, `<picture><source>`, `/_next/image?url=...`, and CSS `background-image: url(...)` / `data-bg`)
+            let resolvedCover: String? = {
+                if !coverSelector.isEmpty, let nested = card.selectFirst(coverSelector) {
+                    if let raw = resolveImageSrc(from: nested, preferredAttr: coverAttr),
+                       let abs = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) {
+                        return LiveMangaSourceEngine.unwrapNextImageURLIfNeeded(abs, relativeTo: originURL)
+                    }
+                    if let bg = LiveMangaSourceEngine.extractBackgroundImageURL(from: nested, relativeTo: originURL) {
+                        return bg
+                    }
+                }
+                if !coverAttr.isEmpty, let img = (card.tagName == "img" ? card : card.selectFirst("img")),
+                   let raw = resolveImageSrc(from: img, preferredAttr: coverAttr),
+                   let abs = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) {
+                    return LiveMangaSourceEngine.unwrapNextImageURLIfNeeded(abs, relativeTo: originURL)
+                }
+                return LiveMangaSourceEngine.extractCardCoverURL(from: card, relativeTo: originURL)
+            }()
 
             let synopsis = synopsisSelector.isEmpty ? nil : card.selectFirst(synopsisSelector)?.text()
             let badge = badgeSelector.isEmpty ? nil : card.selectFirst(badgeSelector)?.text()
@@ -1215,9 +1257,44 @@ enum CSSWebScraperEngine {
                 .map { $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { $0.count >= 2 && $0.count <= 26 }
             let cardGenres = rawGenres.isEmpty ? [] : MovieGenreNormalizer.enrichCinemaGenres(baseGenres: rawGenres, kind: defaultKind)
-            let isDirectStream = isDirectPlayableMediaURL(resolvedHref)
+
+            if var existing = coalescedByHref[primaryURL] {
+                existing.rawTitle = LiveMangaSourceEngine.pickBetterWorkTitle(existing: existing.rawTitle, candidate: bestCardTitle)
+                if existing.coverURL == nil, let resolvedCover {
+                    existing.coverURL = resolvedCover
+                }
+                if (existing.synopsis?.isEmpty ?? true), let synopsis, !synopsis.isEmpty {
+                    existing.synopsis = synopsis
+                }
+                if (existing.badge?.isEmpty ?? true), let badge, !badge.isEmpty {
+                    existing.badge = badge
+                }
+                if existing.cardGenres.isEmpty && !cardGenres.isEmpty {
+                    existing.cardGenres = cardGenres
+                }
+                coalescedByHref[primaryURL] = existing
+            } else {
+                coalescedOrder.append(primaryURL)
+                coalescedByHref[primaryURL] = CoalescedWebCard(
+                    canonicalHref: primaryURL,
+                    rawTitle: bestCardTitle,
+                    coverURL: resolvedCover,
+                    synopsis: synopsis,
+                    badge: badge,
+                    cardGenres: cardGenres
+                )
+            }
+            if coalescedOrder.count >= 140 { break }
+        }
+
+        var items: [CatalogItem] = []
+        for (idx, href) in coalescedOrder.enumerated() {
+            guard let entry = coalescedByHref[href] else { continue }
+            let rawTitle = entry.rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard rawTitle.count >= 2 else { continue }
+            let isDirectStream = isDirectPlayableMediaURL(entry.canonicalHref)
             let useDetail = detailMode && !isDirectStream
-            let hash = String(StableHash.sha256Hex(of: resolvedHref).prefix(10))
+            let hash = String(StableHash.sha256Hex(of: entry.canonicalHref).prefix(10))
 
             items.append(CatalogItem(
                 id: "\(upstreamID)-css-\(hash)-\(idx)",
@@ -1225,14 +1302,14 @@ enum CSSWebScraperEngine {
                 subtitle: originURL.host ?? "Trang Web",
                 kind: defaultKind,
                 symbol: defaultKind.symbol,
-                streamURL: useDetail ? nil : resolvedHref,
-                coverURL: resolvedCover,
-                synopsis: (synopsis?.isEmpty == false) ? synopsis : nil,
-                genres: cardGenres,
-                badge: (badge?.isEmpty == false) ? String(badge!.prefix(18)) : nil,
+                streamURL: useDetail ? nil : entry.canonicalHref,
+                coverURL: entry.coverURL,
+                synopsis: (entry.synopsis?.isEmpty == false) ? entry.synopsis : nil,
+                genres: entry.cardGenres,
+                badge: (entry.badge?.isEmpty == false) ? String(entry.badge!.prefix(18)) : nil,
                 seriesID: useDetail ? "\(upstreamID)-\(hash)" : nil,
                 seriesTitle: useDetail ? rawTitle : nil,
-                detailURL: useDetail ? resolvedHref : nil
+                detailURL: useDetail ? entry.canonicalHref : nil
             ))
             if items.count >= 120 { break }
         }
@@ -1258,18 +1335,28 @@ enum CSSWebScraperEngine {
                 if let s = v.stringified, !s.isEmpty { req.setValue(s, forHTTPHeaderField: k) }
             }
         }
-        if req.value(forHTTPHeaderField: "Referer") == nil,
-           let origin = originString(for: refererURL ?? url) {
-            req.setValue(origin + "/", forHTTPHeaderField: "Referer")
+        if req.value(forHTTPHeaderField: "Referer") == nil {
+            if let refererURL {
+                req.setValue(refererURL.absoluteString, forHTTPHeaderField: "Referer")
+            } else if let origin = originString(for: url) {
+                req.setValue(origin + "/", forHTTPHeaderField: "Referer")
+            }
         }
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         return req
     }
 
     private static func registerImageHeaders(for imageURLs: [String], originURL: URL, config: JSONValue) {
-        guard let origin = originString(for: originURL) else { return }
+        let fullReferer: String = {
+            var comps = URLComponents(url: originURL, resolvingAgainstBaseURL: false)
+            comps?.fragment = nil
+            if let full = comps?.url?.absoluteString, !full.isEmpty {
+                return full
+            }
+            return (originString(for: originURL) ?? originURL.absoluteString)
+        }()
         var hdrs: [String: String] = [
-            "Referer": origin + "/",
+            "Referer": fullReferer,
             "User-Agent": LiveMangaSourceEngine.browserUA
         ]
         if let hdrObj = config["headers"]?.object {
@@ -1283,6 +1370,7 @@ enum CSSWebScraperEngine {
         for raw in imageURLs {
             guard let imgURL = URL(string: raw),
                   let host = imgURL.host?.lowercased(),
+                  !CloudHTTPAuthRegistry.isPublicMultiTenantImageHost(host),
                   registeredHosts.insert(host).inserted else { continue }
             CloudHTTPAuthRegistry.shared.register(
                 host: host,
@@ -1299,7 +1387,8 @@ enum CSSWebScraperEngine {
         config: JSONValue,
         sourceName: String
     ) async -> CatalogWork? {
-        let req = configuredWebRequest(url: detailURL, config: config, refererURL: detailURL)
+        let effectiveTargetURL = RuntimeDomainRedirectRegistry.shared.rewriteURL(detailURL)
+        let req = configuredWebRequest(url: effectiveTargetURL, config: config, refererURL: effectiveTargetURL)
 
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
@@ -1307,7 +1396,8 @@ enum CSSWebScraperEngine {
             return nil
         }
 
-        let doc = HTMLParser.parse(html, baseURL: detailURL)
+        let resolvedDetailURL = resp.url ?? effectiveTargetURL
+        let doc = HTMLParser.parse(html, baseURL: resolvedDetailURL)
         var updated = work
         var didHydrateContent = false
 
@@ -1326,7 +1416,7 @@ enum CSSWebScraperEngine {
         }
 
         // Check direct embedded media streams first (cinema/music web pages)
-        let embeddedStreams = extractEmbeddedMediaStreams(html: html, doc: doc, originURL: detailURL)
+        let embeddedStreams = extractEmbeddedMediaStreams(html: html, doc: doc, originURL: resolvedDetailURL)
         if work.kind == .cinema || work.kind == .shortFilm || work.kind == .shorts || work.kind == .music {
             if let firstStream = embeddedStreams.first {
                 var ep = updated.primaryItem
@@ -1340,23 +1430,49 @@ enum CSSWebScraperEngine {
             }
         }
 
-        // Chapters / Episodes list
+        // Chapters / Episodes list (with H1.3 Universal Two-Pass Chapter Gate!)
         let chapSel = (config["chapterSelector"]?.string ?? config["detailChapterSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveChapSel = chapSel.isEmpty
-            ? ".chapter-list a[href], #list-chapter a[href], .list-chapter a[href], .episode-list a[href], .list-episode a[href], .wp-manga-chapter a[href], ul.version-chap a[href], #nt_listchapter a[href], .clstyle a[href], ul.chapters a[href], .episodes a[href]"
+            ? ".chapter-list a[href], #list-chapter a[href], .list-chapter a[href], .episode-list a[href], .list-episode a[href], .wp-manga-chapter a[href], ul.version-chap a[href], #nt_listchapter a[href], .clstyle a[href], ul.chapters a[href], .episodes a[href], ul.overflow-y-auto a[href], div.overflow-y-auto a[href]"
             : chapSel
 
         let chapLinks = doc.select(effectiveChapSel)
+        let isCinemaKind = (work.kind == .cinema || work.kind == .shortFilm || work.kind == .shorts)
+        let normDetail = LiveMangaSourceEngine.normalizedChapterComparisonURL(resolvedDetailURL.absoluteString)
         var episodes: [CatalogItem] = []
-        var seenChap = Set<String>()
-        for (idx, a) in chapLinks.enumerated() {
+        var seenPrimaryURLs = Set<String>()
+        var ctaCandidates: [(resolved: String, title: String)] = []
+
+        for a in chapLinks {
             let href = a.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = a.text().isEmpty ? a.attr("title") : a.text()
             guard !href.isEmpty,
                   !href.hasPrefix("#"),
                   !href.lowercased().hasPrefix("javascript:"),
-                  let resolved = DynamicAPIMapper.resolveAssetURL(href, baseURL: nil, fallbackOrigin: detailURL),
-                  seenChap.insert(resolved).inserted else { continue }
-            let chTitle = a.text().isEmpty ? "Chương \(idx + 1)" : a.text()
+                  let resolved = DynamicAPIMapper.resolveAssetURL(href, baseURL: nil, fallbackOrigin: resolvedDetailURL),
+                  let resolvedObj = URL(string: resolved) else { continue }
+
+            let verdict = LiveMangaSourceEngine.classifyChapterLink(
+                rawHref: href,
+                resolvedURL: resolvedObj,
+                rawTitle: rawText,
+                detailURL: resolvedDetailURL,
+                isAnime: isCinemaKind,
+                isFallbackAll: false
+            )
+            switch verdict {
+            case .reject:
+                continue
+            case .cta:
+                ctaCandidates.append((resolved: resolved, title: rawText))
+                continue
+            case .primary:
+                break
+            }
+            let normCand = LiveMangaSourceEngine.normalizedChapterComparisonURL(resolved)
+            guard seenPrimaryURLs.insert(normCand).inserted else { continue }
+            let idx = episodes.count
+            let chTitle = rawText.isEmpty ? "Chương \(idx + 1)" : rawText
             let hash = String(StableHash.sha256Hex(of: resolved).prefix(10))
             episodes.append(CatalogItem(
                 id: "\(work.id)-ch-\(hash)-\(idx)",
@@ -1376,6 +1492,31 @@ enum CSSWebScraperEngine {
                 detailURL: resolved
             ))
             if episodes.count >= 800 { break }
+        }
+
+        if episodes.isEmpty,
+           let promoted = ctaCandidates.first(where: { cand in
+               let norm = LiveMangaSourceEngine.normalizedChapterComparisonURL(cand.resolved)
+               return !norm.isEmpty && norm != normDetail
+           }) {
+            let hash = String(StableHash.sha256Hex(of: promoted.resolved).prefix(10))
+            episodes.append(CatalogItem(
+                id: "\(work.id)-ch-cta-\(hash)",
+                title: isCinemaKind ? "Full / Tập 1" : "Oneshot",
+                subtitle: sourceName,
+                kind: work.kind,
+                symbol: work.kind.symbol,
+                streamURL: isDirectPlayableMediaURL(promoted.resolved) ? promoted.resolved : nil,
+                coverURL: updated.coverURL,
+                backdropURL: updated.backdropURL,
+                synopsis: updated.synopsis,
+                genres: updated.genres,
+                seriesID: work.id,
+                seriesTitle: updated.title,
+                episode: 1,
+                episodeTotal: 1,
+                detailURL: promoted.resolved
+            ))
         }
 
         if !episodes.isEmpty {
@@ -1532,21 +1673,24 @@ enum CSSWebScraperEngine {
 
     private static func isPlaceholderImageToken(_ val: String) -> Bool {
         let lower = val.lowercased()
+        let pathOnly = lower.components(separatedBy: "?").first ?? lower
         return lower.hasPrefix("data:image/gif")
             || lower.hasPrefix("data:image/svg")
             || lower.contains("blank.gif")
             || lower.contains("loading.gif")
             || lower.contains("placeholder.")
-            || lower.hasSuffix("/loading.png")
-            || lower.hasSuffix("/blank.png")
+            || pathOnly.hasSuffix("/hidden.webp")
+            || pathOnly.hasSuffix("/loading.png")
+            || pathOnly.hasSuffix("/blank.png")
     }
 
     static func resolveImageSrc(from img: HTMLNode?, preferredAttr: String = "") -> String? {
         guard let img else { return nil }
         let candidates = (preferredAttr.isEmpty ? [] : [preferredAttr]) + [
-            "data-src", "data-original", "data-lazy-src", "data-lazy",
+            "data-original", "data-src", "data-lazy-src", "data-lazy-load",
+            "data-image", "v-lazy", "data-lazy",
             "data-srcset", "srcset", "data-cdn", "data-sv1", "data-sv2", "data-cfsrc",
-            "data-echo", "data-url", "data-bg", "src"
+            "data-echo", "data-url", "data-bg", "data-background-image", "src"
         ]
         for attr in candidates {
             let raw = img.attr(attr).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1565,23 +1709,25 @@ enum CSSWebScraperEngine {
     static func isProbableAdAssetURL(_ lowercasedURL: String) -> Bool {
         if lowercasedURL.contains("googlesyndication")
             || lowercasedURL.contains("doubleclick")
-            || lowercasedURL.contains("banner-ad")
             || lowercasedURL.contains("adserver")
-            || lowercasedURL.contains("popads")
-            || lowercasedURL.contains("/ads/")
-            || lowercasedURL.contains("/ad/")
-            || lowercasedURL.contains("/advert")
-            || lowercasedURL.contains("/sponsor/") {
+            || lowercasedURL.contains("popads") {
             return true
         }
-        // Only reject obvious site-chrome asset filenames/folders, never manga titles like `avatar-the-last-airbender`!
+        // Only reject obvious site-chrome asset filenames/static folders, NEVER manga title slugs like `/manga/avatar-the-last-airbender/01.jpg`!
         let pathOnly = lowercasedURL.split(separator: "?").first.map(String.init) ?? lowercasedURL
         let lastSeg = pathOnly.split(separator: "/").last.map(String.init) ?? pathOnly
-        let chromeFilePrefixes = ["logo.", "logo-", "logo_", "site-logo", "header-logo", "favicon", "avatar.", "default-avatar", "no-avatar", "icon.", "icon-", "icon_", "banner-ad", "ad-banner"]
-        if chromeFilePrefixes.contains(where: { lastSeg.hasPrefix($0) }) {
+        let chromeFilePrefixes = [
+            "logo.", "logo-", "logo_", "site-logo", "header-logo", "favicon",
+            "avatar.", "default-avatar", "no-avatar", "icon.", "icon-", "icon_",
+            "banner-ad", "ad-banner", "hidden.webp"
+        ]
+        if chromeFilePrefixes.contains(where: { lastSeg.hasPrefix($0) }) || lastSeg == "hidden.webp" {
             return true
         }
-        let chromeFolders = ["/avatars/", "/icons/", "/logos/", "/favicon/", "/site-assets/"]
+        let chromeFolders = [
+            "/wp-content/themes/", "/avatars/", "/icons/", "/logos/", "/favicon/",
+            "/site-assets/", "/ads/", "/ad/", "/advert/", "/sponsor/", "/banners/"
+        ]
         return chromeFolders.contains(where: { pathOnly.contains($0) })
     }
 
@@ -1642,6 +1788,7 @@ enum CSSWebScraperEngine {
             var hops = 0
             while let n = cur, hops < 8 {
                 let tag = n.tagName.lowercased()
+                if tag == "body" || tag == "html" { break }
                 if excludedContainers.contains(tag) { return true }
                 let idCls = "\(n.attr("id")) \(n.attr("class"))".lowercased()
                 if !idCls.trimmingCharacters(in: .whitespaces).isEmpty,
@@ -1665,13 +1812,14 @@ enum CSSWebScraperEngine {
         for img in imgNodes {
             if inExcludedSubtree(img) { continue }
             guard let raw = resolveImageSrc(from: img),
-                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) else { continue }
+                  let resolvedRaw = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) else { continue }
+            let resolved = LiveMangaSourceEngine.unwrapNextImageURLIfNeeded(resolvedRaw, relativeTo: originURL)
             let lower = resolved.lowercased()
             if isProbableAdAssetURL(lower)
                 || MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved)
-                || lower.contains("/avatar") || lower.contains("/comment") || lower.contains("/sticker")
-                || lower.contains("/emoji") || lower.contains("/meme") || lower.contains("/thumb/")
-                || lower.contains("gravatar.com") || lower.contains("fbcdn.net") || lower.contains("googleusercontent.com/a/") {
+                || lower.contains("gravatar.com")
+                || lower.contains("fbcdn.net/v/")
+                || lower.contains("googleusercontent.com/a/") {
                 continue
             }
             if let w = Int(img.attr("width").trimmingCharacters(in: .whitespacesAndNewlines)), w > 0 && w < 160 { continue }
@@ -1702,36 +1850,67 @@ enum CSSWebScraperEngine {
 
     private static func autoDetectCardNodes(in doc: HTMLNode) -> [HTMLNode] {
         let commonSelectors = [
-            ".story-item", ".book-item", ".comic-item", ".manga-item", ".film-item", ".movie-item",
-            ".item-film", ".list-truyen .row", ".page-item-detail", "article", ".card", "li.item", ".grid > div"
+            "ul.page-item li.item", ".thumb-item-flow", ".story-item", ".book-item", ".comic-item",
+            ".manga-item", ".v2-manga-card", ".manga-vertical", ".film-item", ".movie-item",
+            ".item-film", ".list-truyen .row", ".page-item-detail", "article", ".card",
+            "li.item", "a.group", ".grid > div"
         ]
+        var bestMatches: [HTMLNode] = []
         for sel in commonSelectors {
-            let matches = doc.select(sel).filter { $0.selectFirst("a[href]") != nil }
-            if matches.count >= 3 {
-                return matches
+            let matches = doc.select(sel).filter { node in
+                guard !LiveMangaSourceEngine.isCommentOrUserChromeNode(node, stopAt: doc) else { return false }
+                return node.tagName == "a" || node.selectFirst("a[href]") != nil
+            }
+            if matches.count > bestMatches.count && matches.count >= 3 {
+                bestMatches = matches
             }
         }
-        // Fallback: anchor tags that contain an image or heading
+        if !bestMatches.isEmpty {
+            return bestMatches
+        }
+        // Fallback: anchor tags that contain an image, CSS background cover, or heading
         let richLinks = doc.select("a[href]").filter { a in
-            a.selectFirst("img") != nil || a.selectFirst("h2, h3, h4") != nil
+            guard !LiveMangaSourceEngine.isCommentOrUserChromeNode(a, stopAt: doc) else { return false }
+            let rawHref = a.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !LiveMangaSourceEngine.isPreCanonicalRejectedWorkHref(rawHref) else { return false }
+            return a.selectFirst("img, h2, h3, h4, .film-name, .thumb-box, [style*='url('], [data-bg]") != nil
+                || !a.attr("style").isEmpty
+                || !a.attr("data-bg").isEmpty
         }
         if richLinks.count >= 3 { return richLinks }
-        return doc.select("a[href]").filter { $0.text().count >= 4 }
+        return doc.select("a[href]").filter { a in
+            !LiveMangaSourceEngine.isCommentOrUserChromeNode(a, stopAt: doc)
+                && !LiveMangaSourceEngine.isPreCanonicalRejectedWorkHref(a.attr("href"))
+                && a.text().count >= 4
+        }
     }
 
     private static func suggestSelectors(in doc: HTMLNode) -> (item: String?, title: String?, link: String?, cover: String?) {
         let candidates = [
-            ".story-item", ".book-item", ".comic-item", ".manga-item", ".film-item", ".movie-item",
-            ".page-item-detail", ".list-truyen .row", "article", ".card", "li.item"
+            "ul.page-item li.item", ".thumb-item-flow", ".story-item", ".book-item", ".comic-item",
+            ".manga-item", ".film-item", ".movie-item", ".page-item-detail", ".list-truyen .row",
+            "article", ".card", "li.item", "a.group"
         ]
+        var bestSel: String?
+        var bestMatches: [HTMLNode] = []
         for sel in candidates {
-            let matches = doc.select(sel).filter { $0.selectFirst("a[href]") != nil }
-            if matches.count >= 3 {
-                let sample = matches[0]
-                let titleSel = ["h3 a", "h2 a", ".title", "h3", "h2", "a"].first { sample.selectFirst($0) != nil }
-                let coverSel = sample.selectFirst("img") != nil ? "img" : nil
-                return (sel, titleSel, "a[href]", coverSel)
+            let matches = doc.select(sel).filter {
+                !LiveMangaSourceEngine.isCommentOrUserChromeNode($0, stopAt: doc)
+                    && ($0.tagName == "a" || $0.selectFirst("a[href]") != nil)
             }
+            if matches.count >= 3 && matches.count > bestMatches.count {
+                bestSel = sel
+                bestMatches = matches
+            }
+        }
+        if let sel = bestSel, let sample = bestMatches.first {
+            let titleSel = [".film-name", "h3 a", "h2 a", ".title", "h3", "h2", "a"].first { sample.selectFirst($0) != nil }
+            let coverSel: String? = {
+                if sample.selectFirst("img") != nil { return "img" }
+                if sample.selectFirst(".thumb-box") != nil { return ".thumb-box" }
+                return nil
+            }()
+            return (sel, titleSel, "a[href]", coverSel)
         }
         return (nil, nil, "a[href]", "img")
     }

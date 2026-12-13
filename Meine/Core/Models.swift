@@ -2059,6 +2059,8 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
     var subtitleDubbingDuckingVolume: Float = 0.25
     var subtitleDubbingVoiceID: String = ""
     var subtitleDubbingAIVoiceOverride: String = ""
+    var liveSTTLanguageRaw: String = "auto"
+    var liveSTTAutoTranslate: Bool = true
 
     init(
         engineMode: CinemaEngineMode = .auto,
@@ -2077,7 +2079,9 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         subtitleDubbingRate: Float = 1.05,
         subtitleDubbingDuckingVolume: Float = 0.25,
         subtitleDubbingVoiceID: String = "",
-        subtitleDubbingAIVoiceOverride: String = ""
+        subtitleDubbingAIVoiceOverride: String = "",
+        liveSTTLanguageRaw: String = "auto",
+        liveSTTAutoTranslate: Bool = true
     ) {
         self.engineMode = engineMode
         self.aspectMode = aspectMode
@@ -2096,6 +2100,8 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         self.subtitleDubbingDuckingVolume = min(max(subtitleDubbingDuckingVolume, 0.0), 1.0)
         self.subtitleDubbingVoiceID = subtitleDubbingVoiceID
         self.subtitleDubbingAIVoiceOverride = subtitleDubbingAIVoiceOverride
+        self.liveSTTLanguageRaw = liveSTTLanguageRaw.isEmpty ? "auto" : liveSTTLanguageRaw
+        self.liveSTTAutoTranslate = liveSTTAutoTranslate
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2104,6 +2110,7 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         case subtitleFontSize, subtitleBoxOpacity, subtitleVerticalOffsetPercent, subtitleTimeOffsetSeconds, subtitleDisplayModeRaw
         case subtitleDubbingEnabled, subtitleDubbingUseAI, subtitleDubbingRate
         case subtitleDubbingDuckingVolume, subtitleDubbingVoiceID, subtitleDubbingAIVoiceOverride
+        case liveSTTLanguageRaw, liveSTTAutoTranslate
     }
 
     init(from decoder: Decoder) throws {
@@ -2125,6 +2132,9 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         subtitleDubbingDuckingVolume = min(max(try c.decodeIfPresent(Float.self, forKey: .subtitleDubbingDuckingVolume) ?? 0.25, 0.0), 1.0)
         subtitleDubbingVoiceID = try c.decodeIfPresent(String.self, forKey: .subtitleDubbingVoiceID) ?? ""
         subtitleDubbingAIVoiceOverride = try c.decodeIfPresent(String.self, forKey: .subtitleDubbingAIVoiceOverride) ?? ""
+        let decodedLang = try c.decodeIfPresent(String.self, forKey: .liveSTTLanguageRaw) ?? "auto"
+        liveSTTLanguageRaw = decodedLang.isEmpty ? "auto" : decodedLang
+        liveSTTAutoTranslate = try c.decodeIfPresent(Bool.self, forKey: .liveSTTAutoTranslate) ?? true
     }
 }
 
@@ -2140,6 +2150,7 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
     var autoCrop: Bool = false
     var keepScreenAwake: Bool = true
     var autoScrollSpeed: Double = 55.0
+    var pagedAutoFlipSeconds: Double = 7.0
     /// Komikku-inspired configurable preload window (2...16 pages ahead, default 4 for instant first-page open).
     var preloadPagesAhead: Int = 4
 
@@ -2155,6 +2166,7 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
         autoCrop: Bool = false,
         keepScreenAwake: Bool = true,
         autoScrollSpeed: Double = 55.0,
+        pagedAutoFlipSeconds: Double = 7.0,
         preloadPagesAhead: Int = 4
     ) {
         self.readingMode = readingMode
@@ -2167,14 +2179,15 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
         self.enhanceUnsharp = enhanceUnsharp
         self.autoCrop = autoCrop
         self.keepScreenAwake = keepScreenAwake
-        self.autoScrollSpeed = min(max(autoScrollSpeed, 20.0), 180.0)
+        self.autoScrollSpeed = min(max(autoScrollSpeed, 16.0), 200.0)
+        self.pagedAutoFlipSeconds = min(max(pagedAutoFlipSeconds, 2.0), 25.0)
         self.preloadPagesAhead = min(max(preloadPagesAhead, 2), 16)
     }
 
     enum CodingKeys: String, CodingKey {
         case readingMode, tapZonePreset, backgroundRaw, orientationLock
         case webtoonGap, horizontalPadding, smartInvert, enhanceUnsharp
-        case autoCrop, keepScreenAwake, autoScrollSpeed, preloadPagesAhead
+        case autoCrop, keepScreenAwake, autoScrollSpeed, pagedAutoFlipSeconds, preloadPagesAhead
     }
 
     init(from decoder: Decoder) throws {
@@ -2189,7 +2202,8 @@ struct MangaReaderDefaults: Codable, Equatable, Sendable {
         enhanceUnsharp = try c.decodeIfPresent(Bool.self, forKey: .enhanceUnsharp) ?? false
         autoCrop = try c.decodeIfPresent(Bool.self, forKey: .autoCrop) ?? false
         keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
-        autoScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 55.0, 20.0), 180.0)
+        autoScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 55.0, 16.0), 200.0)
+        pagedAutoFlipSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .pagedAutoFlipSeconds) ?? 7.0, 2.0), 25.0)
         preloadPagesAhead = min(max(try c.decodeIfPresent(Int.self, forKey: .preloadPagesAhead) ?? 4, 2), 16)
     }
 }

@@ -195,8 +195,11 @@ struct MangaReaderView: View {
     @State private var autoscroll = false
     @State private var fastScrollActive = false
     @State private var scrollSpeed: Double = 56
+    @State private var pagedFlipSeconds: Double = 7.0
     @State private var stopMinutes: Int?
     @State private var remainingSeconds: Int = 0
+    @State private var showChapterPopover = false
+    @State private var chapterSearchQuery = ""
     @State private var didBootstrap = false
 
     private var activeChapter: LoadedMangaChapter? {
@@ -267,31 +270,90 @@ struct MangaReaderView: View {
                 stage(in: size, insets: insets)
                     .coordinateSpace(name: "mangaStage")
 
-                if fastScrollActive {
+                if (autoscroll || fastScrollActive) && !chromeVisible {
                     let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
                     let pillShape = app.theme.uiTemplate.pillShape()
                     VStack {
                         Spacer()
-                        Button {
-                            fastScrollActive = false
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "bolt.fill")
-                                    .foregroundStyle(activeCyan)
-                                Text("Đang cuộn nhanh · Chạm để dừng")
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                        HStack(spacing: 2) {
+                            if !fastScrollActive {
+                                Button {
+                                    HapticTap.selection()
+                                    if mode == .webtoon {
+                                        scrollSpeed = max(16, scrollSpeed - 12)
+                                    } else {
+                                        pagedFlipSeconds = min(25, pagedFlipSeconds + 1)
+                                    }
+                                } label: {
+                                    Image(systemName: "minus")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(mode == .webtoon ? "Giảm tốc độ cuộn" : "Tăng thời gian lật trang")
                             }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 44)
-                            .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
-                            .overlay(pillShape.strokeBorder(activeCyan.opacity(0.45), lineWidth: 0.85))
+
+                            Button {
+                                HapticTap.light()
+                                fastScrollActive = false
+                                autoscroll = false
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: fastScrollActive ? "bolt.fill" : "pause.fill")
+                                        .foregroundStyle(activeCyan)
+                                    if fastScrollActive {
+                                        Text("Cuộn nhanh · Dừng")
+                                            .foregroundStyle(.white)
+                                    } else if mode == .webtoon {
+                                        Text("\(Int(scrollSpeed)) pt/s")
+                                            .monospacedDigit()
+                                            .foregroundStyle(.white)
+                                    } else {
+                                        Text("\(Int(pagedFlipSeconds))s/trang")
+                                            .monospacedDigit()
+                                            .foregroundStyle(.white)
+                                    }
+                                    if stopMinutes != nil && remainingSeconds > 0 {
+                                        Text("· \(TimeCodes.format(Double(remainingSeconds)))")
+                                            .monospacedDigit()
+                                            .foregroundStyle(.white.opacity(0.78))
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, fastScrollActive ? 16 : 8)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Tạm dừng tự động cuộn")
+
+                            if !fastScrollActive {
+                                Button {
+                                    HapticTap.selection()
+                                    if mode == .webtoon {
+                                        scrollSpeed = min(200, scrollSpeed + 12)
+                                    } else {
+                                        pagedFlipSeconds = max(2, pagedFlipSeconds - 1)
+                                    }
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(mode == .webtoon ? "Tăng tốc độ cuộn" : "Giảm thời gian lật trang")
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, max(insets.bottom, 20) + 64)
+                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
+                        .overlay(pillShape.strokeBorder(activeCyan.opacity(0.45), lineWidth: 0.75))
+                        .padding(.bottom, max(insets.bottom, 12) + 8)
                     }
+                    .transition(.opacity)
                 }
 
                 // Floating Hold-to-Peek Original pill when Bubble Translation is active & HUD is hidden
@@ -389,7 +451,7 @@ struct MangaReaderView: View {
                     .transition(.opacity)
                 }
 
-                if let stopMinutes, autoscroll {
+                if let stopMinutes, autoscroll, chromeVisible {
                     timerBadge(minutes: stopMinutes, safeInsets: insets)
                 }
             }
@@ -424,7 +486,8 @@ struct MangaReaderView: View {
                     .meineSheetPresentation()
             case .scroll:
                 DrawerChrome { scrollDrawerContent }
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents([.height(310), .medium])
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
             case .translate:
@@ -464,7 +527,17 @@ struct MangaReaderView: View {
             case .chapters:
                 chapterListSheet
             case .webView(let url):
-                SourceWebViewSheet(url: url, title: activeItem.title) {
+                SourceWebViewSheet(
+                    url: url,
+                    title: activeItem.title,
+                    chapters: seriesChapters,
+                    activeChapterID: activeItem.id,
+                    onSelectChapter: { selectedChap in
+                        if let idx = seriesChapters.firstIndex(where: { $0.id == selectedChap.id }) {
+                            Task { await switchToChapter(idx, startAtLastPage: false) }
+                        }
+                    }
+                ) {
                     // After solving Cloudflare or refreshing cookies, reload current chapter cleanly
                     Task { await reloadActiveChapterAfterWebView() }
                 }
@@ -596,7 +669,9 @@ struct MangaReaderView: View {
         }
         .task { await bootstrap() }
         .task { await periodicAutosave() }
-        .task(id: autoscroll || fastScrollActive) { await runAutoScrollLoop() }
+        .task(id: "\(autoscroll)-\(fastScrollActive)-\(mode.rawValue)-\(Int(pagedFlipSeconds))") {
+            await runAutoScrollLoop()
+        }
         .task(id: autoscroll && stopMinutes != nil) { await runCountdownTimer() }
         .onChange(of: app.mangaTranslationSettings.enabled) { _, enabled in
             if enabled, lookaheadTranslate, let chap = activeChapter {
@@ -606,7 +681,6 @@ struct MangaReaderView: View {
         .onChange(of: mode) { _, newMode in
             HapticTap.selection()
             if newMode != .webtoon {
-                autoscroll = false
                 fastScrollActive = false
             }
             saveMangaReaderDefaults()
@@ -621,6 +695,7 @@ struct MangaReaderView: View {
         .onChange(of: enhanceUnsharp) { _, _ in saveMangaReaderDefaults() }
         .onChange(of: autoCrop) { _, _ in saveMangaReaderDefaults() }
         .onChange(of: scrollSpeed) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: pagedFlipSeconds) { _, _ in saveMangaReaderDefaults() }
         .onChange(of: keepScreenAwake) { _, awake in
             UIApplication.shared.isIdleTimerDisabled = awake
             saveMangaReaderDefaults()
@@ -742,7 +817,7 @@ struct MangaReaderView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(inkPrimary)
                         .padding(.horizontal, 18)
-                        .frame(minHeight: 42)
+                        .frame(minHeight: 44)
                         .background(inkPrimary.opacity(0.10), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -758,6 +833,9 @@ struct MangaReaderView: View {
 
     private func webtoonStage(size: CGSize, insets: EdgeInsets) -> some View {
         let contentWidth = max(120, size.width - CGFloat(horizontalPadding * 2))
+        let effectiveAutoSpeed = fastScrollActive ? max(scrollSpeed * 2.6, 180) : scrollSpeed
+        let lastLoadedIdx = loadedChapters.last?.chapterIndex ?? activeChapterIndex
+        let canStopAtBottom = (lastLoadedIdx + 1 >= seriesChapters.count) && !appendingNextChapter
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: webtoonGap) {
@@ -827,6 +905,19 @@ struct MangaReaderView: View {
                 }
                 .padding(.horizontal, horizontalPadding)
                 .frame(maxWidth: .infinity)
+                .background(
+                    MeineContinuousAutoScrollBridge(
+                        isActive: (autoscroll || fastScrollActive) && mode == .webtoon && !isLoadingChapter,
+                        pointsPerSecond: effectiveAutoSpeed,
+                        reduceMotion: reduceMotion,
+                        canStopAtEnd: canStopAtBottom
+                    ) {
+                        autoscroll = false
+                        fastScrollActive = false
+                        app.showHUD("Đã cuộn đến trang cuối")
+                    }
+                    .frame(width: 0, height: 0)
+                )
             }
             .scrollPosition($scrollPosition)
             .onScrollGeometryChange(for: Int.self) { geo in
@@ -834,8 +925,9 @@ struct MangaReaderView: View {
             } action: { _, bucket in
                 let clampedY = CGFloat(bucket) * 16.0
                 scrollBox.offset = clampedY
-                // Auto-hide HUD naturally after scrolling down > 48pt in Webtoon mode
-                if chromeVisible && !isScrubbing && Date() >= suppressWebtoonAppearUntil {
+                let autoRunning = autoscroll || fastScrollActive
+                let gracePassed = !autoRunning || Date() >= scrollBox.chromeGraceUntil
+                if chromeVisible && !isScrubbing && activeModal == nil && !showChapterPopover && Date() >= suppressWebtoonAppearUntil && gracePassed {
                     if clampedY - scrollBox.anchorAtChromeShow > 48 {
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                             chromeVisible = false
@@ -1162,6 +1254,7 @@ struct MangaReaderView: View {
             chromeVisible.toggle()
             if chromeVisible {
                 scrollBox.anchorAtChromeShow = scrollBox.offset
+                scrollBox.chromeGraceUntil = Date().addingTimeInterval(3.8)
             }
         }
     }
@@ -1189,6 +1282,9 @@ struct MangaReaderView: View {
         if candidate >= pageCount {
             if hasNextChapter {
                 Task { await switchToChapter(activeChapterIndex + 1, startAtLastPage: false) }
+            } else if autoscroll {
+                autoscroll = false
+                app.showHUD("Đã đọc đến trang cuối")
             }
             return
         }
@@ -1198,7 +1294,14 @@ struct MangaReaderView: View {
             }
             return
         }
-        pageIndex = min(max(candidate, 0), max(pageCount - 1, 0))
+        let clampedTarget = min(max(candidate, 0), max(pageCount - 1, 0))
+        if autoscroll && !reduceMotion {
+            withAnimation(.easeInOut(duration: 0.24)) {
+                pageIndex = clampedTarget
+            }
+        } else {
+            pageIndex = clampedTarget
+        }
     }
 
     // MARK: - Tachimanga High-Contrast Safe-Area Aware Floating Reader HUD
@@ -1224,8 +1327,6 @@ struct MangaReaderView: View {
 
     private func chrome(safeInsets: EdgeInsets) -> some View {
         let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
-        let hudSurface = Color(hex: "#0D1018").opacity(0.46)
-        let hudStroke = Color.white.opacity(0.24)
         let hasActiveFilter = smartInvert || enhanceUnsharp || autoCrop
         let statusBarScrim = resolvedColorScheme == .dark ? Color.black.opacity(0.50) : Color.white.opacity(0.56)
         let chapterWebURL = UpstreamRunner.webURL(forChapter: activeItem, in: activeSource)
@@ -1267,7 +1368,8 @@ struct MangaReaderView: View {
                     Button {
                         if seriesChapters.count > 1 {
                             HapticTap.light()
-                            activeModal = .chapters
+                            scrollBox.chromeGraceUntil = Date().addingTimeInterval(6.0)
+                            showChapterPopover = true
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
@@ -1278,7 +1380,7 @@ struct MangaReaderView: View {
                                     .lineLimit(1)
                                 if seriesChapters.count > 1 {
                                     Image(systemName: "chevron.down")
-                                        .font(.system(size: 10, weight: .bold))
+                                        .font(.caption2.weight(.bold))
                                         .foregroundStyle(activeCyan)
                                 }
                             }
@@ -1295,6 +1397,10 @@ struct MangaReaderView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Chương hiện tại: \(activeItem.title)")
+                    .popover(isPresented: $showChapterPopover, arrowEdge: .top) {
+                        mangaChapterPopover
+                            .presentationCompactAdaptation(.popover)
+                    }
 
                     IconButton(
                         systemName: "camera.viewfinder",
@@ -1512,15 +1618,133 @@ struct MangaReaderView: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: - Tachimanga Chapter List Drawer
+    // MARK: - Tachimanga Centered Liquid Glass Chapter Popover & Full Chapter Drawer
+
+    private var mangaChapterPopover: some View {
+        let indexed = Array(seriesChapters.enumerated())
+        let ordered = chapterListDescending ? Array(indexed.reversed()) : indexed
+        let currentID = activeItem.id
+        let popWidth = min(max(276, viewportWidth - 40), 320)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Text("Chương \(activeChapterIndex + 1) / \(seriesChapters.count)")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                Button {
+                    HapticTap.selection()
+                    chapterListDescending.toggle()
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(chapterListDescending ? "Sắp xếp từ chương 1" : "Sắp xếp từ mới nhất")
+
+                Button {
+                    HapticTap.light()
+                    showChapterPopover = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                        activeModal = .chapters
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Tìm kiếm chương")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 4)
+            .padding(.top, 4)
+
+            Divider().opacity(0.32)
+
+            ScrollViewReader { proxy in
+                List(ordered, id: \.element.id) { idx, chap in
+                    let isCurrent = idx == activeChapterIndex
+                    let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: chap))
+                    let isFinished: Bool = {
+                        guard let snap else { return false }
+                        if case .mangaPaged(let p, let t) = snap.payload { return t > 0 && p + 1 >= t }
+                        return snap.isFinished
+                    }()
+
+                    Button {
+                        HapticTap.selection()
+                        showChapterPopover = false
+                        Task { await switchToChapter(idx, startAtLastPage: false) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: isCurrent ? "checkmark" : "circle")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(
+                                    isCurrent
+                                        ? app.theme.filledAccentColor
+                                        : (isFinished ? Color.secondary.opacity(0.45) : Color.secondary)
+                                )
+                                .frame(width: 18)
+
+                            Text(chap.title)
+                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(
+                                    isCurrent
+                                        ? app.theme.filledAccentColor
+                                        : (isFinished ? Color.secondary : Color.primary)
+                                )
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+                        }
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 14, bottom: 2, trailing: 14))
+                    .listRowBackground(
+                        isCurrent
+                            ? app.theme.filledAccentColor.opacity(0.15)
+                            : Color.clear
+                    )
+                    .id(chap.id)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .meineCenterActiveItem(
+                    proxy: proxy,
+                    id: currentID,
+                    totalCount: ordered.count,
+                    trigger: "\(currentID)-\(chapterListDescending)",
+                    reduceMotion: reduceMotion
+                )
+            }
+        }
+        .frame(width: popWidth, height: min(428, CGFloat(max(ordered.count, 3)) * 50 + 56))
+        .background(.ultraThinMaterial)
+    }
 
     private var chapterListSheet: some View {
         let indexed = Array(seriesChapters.enumerated())
-        let displayed = chapterListDescending ? Array(indexed.reversed()) : indexed
+        let ordered = chapterListDescending ? Array(indexed.reversed()) : indexed
+        let trimmedQuery = chapterSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayed = trimmedQuery.isEmpty
+            ? ordered
+            : ordered.filter { idx, chap in
+                chap.title.localizedCaseInsensitiveContains(trimmedQuery)
+                    || "\(chap.episode ?? (idx + 1))".contains(trimmedQuery)
+            }
+        let currentID = activeItem.id
 
         return NavigationStack {
-            List {
-                ForEach(displayed, id: \.element.id) { idx, chap in
+            ScrollViewReader { proxy in
+                List(displayed, id: \.element.id) { idx, chap in
                     let isCurrent = idx == activeChapterIndex
                     let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: chap))
                     let progressLabel: String? = {
@@ -1550,11 +1774,11 @@ struct MangaReaderView: View {
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 )
 
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(chap.title)
                                     .font(.subheadline.weight(isCurrent ? .bold : .medium))
                                     .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
-                                    .lineLimit(2)
+                                    .lineLimit(1)
                                 HStack(spacing: 6) {
                                     if isCurrent {
                                         Text("Đang đọc")
@@ -1574,15 +1798,26 @@ struct MangaReaderView: View {
                             }
                             Spacer()
                             if isCurrent {
-                                Image(systemName: "book.fill")
+                                Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(app.theme.filledAccentColor)
                             }
                         }
-                        .frame(minHeight: 44)
+                        .frame(minHeight: 46)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .id(chap.id)
                 }
+                .listStyle(.insetGrouped)
+                .searchable(text: $chapterSearchQuery, prompt: "Tìm chương…")
+                .meineCenterActiveItem(
+                    proxy: proxy,
+                    id: trimmedQuery.isEmpty ? currentID : nil,
+                    totalCount: displayed.count,
+                    trigger: "\(currentID)-\(chapterListDescending)-\(trimmedQuery.isEmpty)",
+                    reduceMotion: reduceMotion
+                )
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("Danh sách chương (\(seriesChapters.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1602,6 +1837,7 @@ struct MangaReaderView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(28)
+        .meineSheetPresentation()
     }
 
     // MARK: - In-Context Drawers
@@ -2216,14 +2452,30 @@ struct MangaReaderView: View {
     private var scrollDrawerContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Tự cuộn & Hẹn giờ").font(.headline)
-            Toggle("Bật tự cuộn", isOn: $autoscroll).tint(app.theme.filledAccentColor)
+            Toggle(mode == .webtoon ? "Bật tự cuộn mượt" : "Bật tự lật trang", isOn: $autoscroll)
+                .tint(app.theme.filledAccentColor)
 
-            HStack {
-                Text("Tốc độ cuộn")
-                Spacer()
-                Text("\(Int(scrollSpeed)) pt/s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if mode == .webtoon {
+                HStack {
+                    Text("Tốc độ cuộn")
+                    Spacer()
+                    Text("\(Int(scrollSpeed)) pt/s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $scrollSpeed, in: 16...200, step: 4)
+                    .tint(app.theme.filledAccentColor)
+            } else {
+                HStack {
+                    Text("Tự lật trang mỗi")
+                    Spacer()
+                    Text("\(Int(pagedFlipSeconds)) giây")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $pagedFlipSeconds, in: 2...25, step: 1)
+                    .tint(app.theme.filledAccentColor)
             }
-            Slider(value: $scrollSpeed, in: 16...200, step: 4).tint(app.theme.filledAccentColor)
 
             Text("Hẹn giờ dừng").font(.subheadline.weight(.semibold))
             HStack(spacing: 8) {
@@ -2278,6 +2530,7 @@ struct MangaReaderView: View {
         autoCrop = d.autoCrop
         keepScreenAwake = d.keepScreenAwake
         scrollSpeed = d.autoScrollSpeed
+        pagedFlipSeconds = d.pagedAutoFlipSeconds
         UIApplication.shared.isIdleTimerDisabled = d.keepScreenAwake
     }
 
@@ -2295,6 +2548,7 @@ struct MangaReaderView: View {
         d.autoCrop = autoCrop
         d.keepScreenAwake = keepScreenAwake
         d.autoScrollSpeed = scrollSpeed
+        d.pagedAutoFlipSeconds = pagedFlipSeconds
         if app.mangaReaderDefaults != d {
             app.mangaReaderDefaults = d
             app.persistSoon()
@@ -2887,17 +3141,15 @@ struct MangaReaderView: View {
     }
 
     private func runAutoScrollLoop() async {
-        while (autoscroll || fastScrollActive) && !Task.isCancelled {
-            let speed = fastScrollActive ? max(scrollSpeed * 2.6, 180) : scrollSpeed
-            if mode == .webtoon {
-                scrollPosition.scrollTo(y: scrollBox.offset + CGFloat(speed / 30.0))
-                try? await Task.sleep(nanoseconds: 33_333_333)
-            } else {
-                let secPerPage = max(1.0, 90.0 / max(speed, 16))
-                try? await Task.sleep(nanoseconds: UInt64(secPerPage * 1_000_000_000))
-                if autoscroll || fastScrollActive {
-                    step(forward: true, width: viewportWidth)
-                }
+        // Webtoon mode is driven directly by VSync `MeineContinuousAutoScrollBridge` (CADisplayLink on UIScrollView)
+        // with zero 30Hz `@State` body invalidations and zero 16pt integer bucket deadlock.
+        guard mode != .webtoon else { return }
+        while (autoscroll || fastScrollActive) && mode != .webtoon && !Task.isCancelled {
+            let secPerPage = min(max(pagedFlipSeconds, 2.0), 25.0)
+            try? await Task.sleep(nanoseconds: UInt64(secPerPage * 1_000_000_000))
+            guard !Task.isCancelled, (autoscroll || fastScrollActive), mode != .webtoon else { return }
+            if activeModal == nil && !showChapterPopover && !isScrubbing {
+                step(forward: true, width: viewportWidth)
             }
         }
     }
@@ -3434,6 +3686,7 @@ private struct MangaSynthPage: View {
 private final class MangaScrollOffsetBox {
     var offset: CGFloat = 0
     var anchorAtChromeShow: CGFloat = 0
+    var chromeGraceUntil: Date = .distantPast
 }
 
 // MARK: - Comic Font Role Studio Sheet (17 Bundled + Unlimited User .ttf/.otf/.zip)

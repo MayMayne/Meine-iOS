@@ -944,15 +944,39 @@ final class HeadlessWebViewFetcher: NSObject {
             } catch(e) {}
             return false;
           };
+          const lazyAttrSrc = (el) => {
+            if (!el || !el.getAttribute) return null;
+            let raw = el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || el.getAttribute('data-lazy') || el.getAttribute('data-url') || el.getAttribute('data-cfsrc') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2') || '';
+            if (!raw) {
+              const ss = el.getAttribute('data-srcset') || '';
+              if (ss) raw = ss.split(',')[0].trim().split(/\\s+/)[0] || '';
+            }
+            if (raw && raw.startsWith('//')) raw = (location.protocol || 'https:') + raw;
+            raw = (raw || '').trim();
+            return (!raw || isGarbage(raw)) ? null : raw;
+          };
           const imageSrc = (el) => {
             if (isExcludedNode(el)) return null;
-            let raw = el.__v7Url || el.currentSrc || el.src || el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2') || '';
+            const lazy = lazyAttrSrc(el);
+            if (lazy) return lazy;
+            let raw = el.__v7Url || el.currentSrc || el.src || '';
             if (!raw && el.style && el.style.backgroundImage) {
               const m = el.style.backgroundImage.match(/url\\(["']?([^"')]+)["']?\\)/i);
               if (m && m[1]) raw = m[1];
             }
             if (raw && raw.startsWith('//')) raw = (location.protocol || 'https:') + raw;
             return isGarbage(raw) ? null : raw.trim();
+          };
+          const isTinyLoadedThumbnail = (el) => {
+            if (!el || typeof el.naturalWidth !== 'number') return false;
+            if (el.naturalWidth > 0) {
+              // Preserve horizontally sliced webtoon strips (e.g. 720x64) where width >= 220 even if height is small!
+              if (el.naturalWidth < 180 && (el.naturalHeight === 0 || el.naturalHeight < 180)) return true;
+              if (el.naturalWidth <= 96 && el.naturalHeight <= 96) return true;
+            } else if (el.width > 0 && el.width < 120 && el.height > 0 && el.height < 120) {
+              return true;
+            }
+            return false;
           };
           const slotUrl = (el) => {
             if (!el || !el.isConnected || isExcludedNode(el)) return null;
@@ -964,16 +988,12 @@ final class HeadlessWebViewFetcher: NSObject {
               const bound = bindings.get(el);
               if (!isGarbage(bound)) return bound;
             }
+            const lazyDirect = lazyAttrSrc(el);
+            if (lazyDirect) return lazyDirect;
             if (typeof el.naturalWidth === 'number') {
-              if (el.naturalWidth > 0 && (el.naturalWidth < 220 || (el.naturalHeight > 0 && el.naturalHeight < 220))) return null;
-              if (el.naturalWidth === 0 && el.width > 0 && el.width < 160) return null;
+              if (isTinyLoadedThumbnail(el)) return null;
               const direct = imageSrc(el);
               if (direct) return direct;
-            }
-            const lazyDirect = el.getAttribute && (el.getAttribute('data-src') || el.getAttribute('data-original') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2'));
-            if (lazyDirect) {
-              const norm = lazyDirect.startsWith('//') ? ((location.protocol || 'https:') + lazyDirect) : lazyDirect.trim();
-              if (!isGarbage(norm)) return norm;
             }
             if (!el.querySelector) return null;
             const inner = el.querySelector('img, canvas');
@@ -985,14 +1005,16 @@ final class HeadlessWebViewFetcher: NSObject {
               const b = bindings.get(inner);
               if (!isGarbage(b)) return b;
             }
+            const innerLazy = lazyAttrSrc(inner);
+            if (innerLazy) return innerLazy;
             if (typeof inner.naturalWidth === 'number') {
-              if (inner.naturalWidth > 0 && (inner.naturalWidth < 220 || (inner.naturalHeight > 0 && inner.naturalHeight < 220))) return null;
+              if (isTinyLoadedThumbnail(inner)) return null;
               return imageSrc(inner);
             }
             return null;
           };
           const findContainer = () => {
-            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, #chapter_content, .read-content, .view-content, .manga-reading-content, .chapter-images, .list-image-detail, .box_doc, .chapter-c, .box_view, .view_chap, .content_chap, .reader-content, .story-see-content, .viewer-cnt, .comic_wraCon');
+            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, #chapter_content, .read-content, .view-content, .manga-reading-content, .chapter-images, .list-image-detail, .box_doc, .chapter-c, .box_view, .view_chap, .content_chap, .reader-content, .story-see-content, .viewer-cnt, .comic_wraCon, div[class*="xem_anhtruyen"]');
             if (known && !isExcludedNode(known) && known.querySelectorAll('img, canvas, .lazy[data-src]').length >= 2) return known;
             let best = null;
             let bestCount = 3;
@@ -1102,16 +1124,38 @@ struct SourceWebViewPayload: Identifiable, Hashable {
 struct SourceWebViewSheet: View {
     let url: URL
     let title: String
+    var chapters: [CatalogItem] = []
+    var activeChapterID: String? = nil
+    var onSelectChapter: (@MainActor (CatalogItem) -> Void)? = nil
     var onCookiesSynced: (@MainActor () -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var controller = SourceWebViewController()
     @State private var syncedBanner = false
     @State private var didNotifyOnClose = false
+    @State private var showChapterPopover = false
+    @State private var chapterDescending = false
+    @State private var selectedChapterID: String?
 
     private var activeHosts: [String] {
         [controller.currentURL?.host, url.host].compactMap { $0 }
+    }
+
+    private var effectiveActiveChapterID: String? {
+        selectedChapterID ?? activeChapterID
+    }
+
+    private func persistRedirectedMirrorIfNeeded() async {
+        guard let finalURL = controller.currentURL,
+              let origHost = url.host?.lowercased(),
+              let finalHost = finalURL.host?.lowercased(),
+              origHost != finalHost,
+              !finalHost.contains("cloudflare"),
+              !finalHost.contains("google."),
+              !finalHost.contains("captcha") else { return }
+        await LiveMangaSourceEngine.recordRuntimeMirrorRedirect(from: url, to: finalURL)
     }
 
     var body: some View {
@@ -1136,8 +1180,60 @@ struct SourceWebViewSheet: View {
                     .background(.ultraThinMaterial)
                 }
 
-                SourceWKWebViewRepresentable(initialURL: url, controller: controller)
-                    .ignoresSafeArea(edges: .bottom)
+                ZStack(alignment: .bottom) {
+                    SourceWKWebViewRepresentable(initialURL: url, controller: controller)
+                        .ignoresSafeArea(edges: .bottom)
+
+                    if controller.isAutoScrolling {
+                        HStack(spacing: 4) {
+                            Button {
+                                HapticTap.selection()
+                                controller.adjustAutoScrollSpeed(by: -14)
+                            } label: {
+                                Image(systemName: "minus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Giảm tốc độ tự cuộn")
+
+                            Button {
+                                HapticTap.light()
+                                controller.setAutoScroll(false)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "pause.fill")
+                                        .font(.caption2.weight(.bold))
+                                    Text("\(Int(controller.autoScrollSpeed)) pt/s")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dừng tự cuộn")
+
+                            Button {
+                                HapticTap.selection()
+                                controller.adjustAutoScrollSpeed(by: 14)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Tăng tốc độ tự cuộn")
+                        }
+                        .foregroundStyle(.primary)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+                        .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
+                        .padding(.bottom, 12)
+                    }
+                }
             }
             .navigationTitle(controller.pageTitle.isEmpty ? title : controller.pageTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -1146,8 +1242,10 @@ struct SourceWebViewSheet: View {
                     Button("Xong") {
                         let hosts = activeHosts
                         didNotifyOnClose = true
+                        controller.setAutoScroll(false)
                         Task {
                             await WebViewCookieBridge.syncFromWebView(for: hosts)
+                            await persistRedirectedMirrorIfNeeded()
                             onCookiesSynced?()
                             dismiss()
                         }
@@ -1155,11 +1253,26 @@ struct SourceWebViewSheet: View {
                     .fontWeight(.semibold)
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if chapters.count > 1 {
+                        Button {
+                            HapticTap.light()
+                            showChapterPopover = true
+                        } label: {
+                            Image(systemName: "list.bullet")
+                        }
+                        .accessibilityLabel("Danh sách chương")
+                        .popover(isPresented: $showChapterPopover, arrowEdge: .top) {
+                            webViewChapterPopover
+                                .presentationCompactAdaptation(.popover)
+                        }
+                    }
+
                     Button {
                         let hosts = activeHosts
                         Task {
                             await WebViewCookieBridge.syncFromWebView(for: hosts)
+                            await persistRedirectedMirrorIfNeeded()
                             syncedBanner = true
                             onCookiesSynced?()
                             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1196,6 +1309,14 @@ struct SourceWebViewSheet: View {
                     Spacer()
 
                     Button {
+                        HapticTap.selection()
+                        controller.setAutoScroll(!controller.isAutoScrolling)
+                    } label: {
+                        Image(systemName: controller.isAutoScrolling ? "pause.circle.fill" : "timer")
+                    }
+                    .accessibilityLabel(controller.isAutoScrolling ? "Dừng tự cuộn" : "Tự động cuộn")
+
+                    Button {
                         if controller.isLoading {
                             controller.stopLoading()
                         } else {
@@ -1215,14 +1336,97 @@ struct SourceWebViewSheet: View {
             }
         }
         .onDisappear {
+            controller.setAutoScroll(false)
             guard !didNotifyOnClose else { return }
             let hosts = activeHosts
             let callback = onCookiesSynced
             Task { @MainActor in
                 await WebViewCookieBridge.syncFromWebView(for: hosts)
+                await persistRedirectedMirrorIfNeeded()
                 callback?()
             }
         }
+    }
+
+    private var webViewChapterPopover: some View {
+        let ordered = chapterDescending ? Array(chapters.reversed()) : chapters
+        let activeID = effectiveActiveChapterID
+        let activeOrdinal = chapters.firstIndex(where: { $0.id == activeID }).map { $0 + 1 }
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(activeOrdinal != nil ? "Chương \(activeOrdinal!)/\(chapters.count)" : "Chương (\(chapters.count))")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button {
+                    HapticTap.selection()
+                    chapterDescending.toggle()
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đổi thứ tự chương")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 6)
+            .padding(.top, 6)
+
+            Divider().opacity(0.35)
+
+            ScrollViewReader { proxy in
+                List(ordered, id: \.id) { chap in
+                    let isCurrent = chap.id == activeID
+                    Button {
+                        HapticTap.selection()
+                        selectedChapterID = chap.id
+                        showChapterPopover = false
+                        onSelectChapter?(chap)
+                        if let raw = chap.detailURL ?? chap.streamURL,
+                           let nextURL = URL(string: raw),
+                           let scheme = nextURL.scheme?.lowercased(),
+                           (scheme == "http" || scheme == "https") {
+                            controller.load(nextURL)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: isCurrent ? "checkmark" : "circle")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(isCurrent ? Color(hex: "#177A94") : .secondary)
+                                .frame(width: 18)
+                            Text(chap.title)
+                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? Color(hex: "#177A94") : .primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                        }
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 14, bottom: 2, trailing: 14))
+                    .listRowBackground(
+                        isCurrent
+                            ? Color(hex: "#177A94").opacity(0.14)
+                            : Color.clear
+                    )
+                    .id(chap.id)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .meineCenterActiveItem(
+                    proxy: proxy,
+                    id: activeID,
+                    totalCount: ordered.count,
+                    trigger: "\(activeID ?? "")-\(chapterDescending)",
+                    reduceMotion: reduceMotion
+                )
+            }
+        }
+        .frame(width: 304, height: min(420, CGFloat(max(ordered.count, 3)) * 50 + 58))
+        .background(.ultraThinMaterial)
     }
 }
 
@@ -1234,9 +1438,13 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
     @Published var estimatedProgress: Double = 0
     @Published var pageTitle: String = ""
     @Published var currentURL: URL?
+    @Published var isAutoScrolling = false
+    @Published var autoScrollSpeed: Double = 56
 
     weak var webView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
+    private var displayLink: CADisplayLink?
+    private var subpixelCarry: Double = 0
 
     func attach(_ webView: WKWebView) {
         self.webView = webView
@@ -1280,6 +1488,57 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
                 }
             }
         ]
+    }
+
+    func load(_ url: URL) {
+        webView?.load(URLRequest(url: url))
+    }
+
+    func setAutoScroll(_ enabled: Bool) {
+        isAutoScrolling = enabled
+        subpixelCarry = 0
+        if enabled {
+            if displayLink == nil {
+                let link = CADisplayLink(target: self, selector: #selector(handleAutoScrollTick(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            }
+        } else {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+    }
+
+    func adjustAutoScrollSpeed(by delta: Double) {
+        autoScrollSpeed = min(max(autoScrollSpeed + delta, 16), 200)
+    }
+
+    @objc private func handleAutoScrollTick(_ link: CADisplayLink) {
+        guard isAutoScrolling, let sv = webView?.scrollView else { return }
+        if sv.isTracking || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing {
+            subpixelCarry = 0
+            return
+        }
+        let rawDt = link.targetTimestamp - link.timestamp
+        let dt = min(max(rawDt > 0 ? rawDt : (1.0 / 60.0), 1.0 / 240.0), 0.05)
+        let maxOffsetY = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        guard sv.contentSize.height > sv.bounds.height + 2 else { return }
+        let currentY = Double(sv.contentOffset.y)
+        if currentY >= Double(maxOffsetY) - 0.75 {
+            setAutoScroll(false)
+            return
+        }
+        let zoomFactor = 1.0 / sqrt(max(1.0, Double(sv.zoomScale)))
+        let totalDelta = autoScrollSpeed * zoomFactor * dt + subpixelCarry
+        let scale = Double(sv.window?.screen.scale ?? 3.0)
+        let quantized = floor(totalDelta * scale) / scale
+        guard quantized > 0 else {
+            subpixelCarry = totalDelta
+            return
+        }
+        subpixelCarry = totalDelta - quantized
+        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: CGFloat(min(Double(maxOffsetY), currentY + quantized)))
     }
 
     func goBack() { webView?.goBack() }

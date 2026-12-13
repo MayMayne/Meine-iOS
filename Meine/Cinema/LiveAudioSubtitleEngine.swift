@@ -10,6 +10,7 @@ import UIKit
 // MARK: - Live Audio-to-Subtitle Engine (Zero-Mic Stream Lookahead + Internal Tap + Cloud/Local AI + Speech VAD)
 
 enum LiveSTTLanguage: String, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
     case japanese = "ja-JP"
     case english = "en-US"
     case korean = "ko-KR"
@@ -23,6 +24,7 @@ enum LiveSTTLanguage: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+        case .auto: return "Tự động"
         case .japanese: return "Nhật"
         case .english: return "Anh"
         case .korean: return "Hàn"
@@ -31,6 +33,27 @@ enum LiveSTTLanguage: String, CaseIterable, Identifiable, Sendable {
         case .french: return "Pháp"
         case .spanish: return "Tây Ban Nha"
         case .thai: return "Thái"
+        }
+    }
+
+    var localeIdentifier: String {
+        switch self {
+        case .auto: return "en-US"
+        default: return rawValue
+        }
+    }
+
+    var whisperCode: String {
+        switch self {
+        case .auto: return ""
+        default: return String(rawValue.split(separator: "-").first ?? Substring(rawValue))
+        }
+    }
+
+    var translationPromptName: String {
+        switch self {
+        case .auto: return "ngôn ngữ gốc (tự nhận diện)"
+        default: return title
         }
     }
 }
@@ -204,6 +227,308 @@ enum SpeechBandEnergyAnalyzer {
     nonisolated static func containsLikelySpeech(samples16k: [Float]) -> Bool {
         speechBandRMS(samples16k: samples16k) >= 0.0038
     }
+
+    /// Computes per-20ms (`320`-sample) speech-band (`300–3400 Hz`) RMS envelope for natural silence-valley slicing.
+    nonisolated static func frameEnvelope20ms(samples16k: [Float]) -> [Float] {
+        let frameSize = 320
+        let numFrames = samples16k.count / frameSize
+        guard numFrames > 0 else { return [] }
+
+        let w0 = 2.0 * Double.pi * 1100.0 / 16_000.0
+        let cosW0 = cos(w0)
+        let sinW0 = sin(w0)
+        let alpha = sinW0 / (2.0 * 0.65)
+        let a0 = 1.0 + alpha
+        let b0 = Float(alpha / a0)
+        let b2 = Float(-alpha / a0)
+        let a1 = Float((-2.0 * cosW0) / a0)
+        let a2 = Float((1.0 - alpha) / a0)
+
+        var x1: Float = 0
+        var x2: Float = 0
+        var y1: Float = 0
+        var y2: Float = 0
+        var env = [Float](repeating: 0, count: numFrames)
+
+        for f in 0..<numFrames {
+            let base = f * frameSize
+            var sumSq: Float = 0
+            for k in 0..<frameSize {
+                let raw = samples16k[base + k]
+                let s = raw.isFinite ? raw : 0
+                let y0 = b0 * s + b2 * x2 - a1 * y1 - a2 * y2
+                x2 = x1
+                x1 = s
+                y2 = y1
+                y1 = y0
+                sumSq += y0 * y0
+            }
+            env[f] = sqrt(sumSq / Float(frameSize))
+        }
+        return env
+    }
+}
+
+// MARK: - Stage 2 VAD Speech-Boundary Slicer (`220–350ms` Silence Valleys -> `1.2s–4.6s` Utterance Windows)
+
+struct SlicedLookaheadUtterance: Sendable {
+    let start: Double
+    let end: Double
+    let samples16k: [Float]
+    let hasLeadingOverlap: Bool
+}
+
+struct VADSpeechBoundarySlicer: Sendable {
+    private var carrySamples: [Float] = []
+    private var carryStart: Double = 0
+    private var isInitialized = false
+    private var carryHasOverlap = false
+
+    private static let sampleRate: Double = 16_000.0
+    private static let frameSamples: Int = 320      // 20ms
+    private static let minWindowFrames: Int = 60    // 1.20s
+    private static let maxWindowFrames: Int = 230   // 4.60s
+    private static let overlapSamples: Int = 4_800  // 300ms overlap on continuous monologue split
+
+    mutating func reset() {
+        carrySamples.removeAll(keepingCapacity: false)
+        carryStart = 0
+        isInitialized = false
+        carryHasOverlap = false
+    }
+
+    mutating func ingest(samples16k: [Float], chunkStart: Double) -> [SlicedLookaheadUtterance] {
+        guard !samples16k.isEmpty else { return [] }
+        var emitted: [SlicedLookaheadUtterance] = []
+
+        let expectedNextStart = carryStart + Double(carrySamples.count) / Self.sampleRate
+        if !isInitialized || abs(chunkStart - expectedNextStart) > 0.35 {
+            emitted.append(contentsOf: flushRemaining())
+            carrySamples = samples16k
+            carryStart = max(0, chunkStart)
+            isInitialized = true
+            carryHasOverlap = false
+        } else {
+            carrySamples.append(contentsOf: samples16k)
+        }
+
+        emitted.append(contentsOf: sliceAvailableWindows())
+        return emitted
+    }
+
+    mutating func flushRemaining() -> [SlicedLookaheadUtterance] {
+        defer {
+            carrySamples.removeAll(keepingCapacity: true)
+            isInitialized = false
+            carryHasOverlap = false
+        }
+        guard isInitialized, carrySamples.count >= 4_000 else { return [] }
+        guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: carrySamples) else { return [] }
+        let start = carryStart
+        let end = start + Double(carrySamples.count) / Self.sampleRate
+        return [SlicedLookaheadUtterance(
+            start: start,
+            end: end,
+            samples16k: carrySamples,
+            hasLeadingOverlap: carryHasOverlap
+        )]
+    }
+
+    private mutating func sliceAvailableWindows() -> [SlicedLookaheadUtterance] {
+        var out: [SlicedLookaheadUtterance] = []
+        while carrySamples.count >= 12_800 {
+            let env = SpeechBandEnergyAnalyzer.frameEnvelope20ms(samples16k: carrySamples)
+            guard env.count >= 24 else { break }
+
+            let sortedEnv = env.sorted()
+            let p20 = sortedEnv[min(sortedEnv.count - 1, max(0, sortedEnv.count / 5))]
+            let localFloor = min(0.024, max(0.0012, p20))
+            let speechThresh = max(0.0032, localFloor * 1.70)
+            let valleyThresh = max(0.0026, localFloor * 1.35)
+
+            guard let firstSpeechFrame = env.firstIndex(where: { $0 >= speechThresh }) else {
+                // Pure dead air / steady BGM: retain 120ms pre-roll tail only
+                let keepSamples = min(carrySamples.count, 1_920)
+                let dropSamples = carrySamples.count - keepSamples
+                if dropSamples > 0 {
+                    carrySamples.removeFirst(dropSamples)
+                    carryStart += Double(dropSamples) / Self.sampleRate
+                    carryHasOverlap = false
+                }
+                break
+            }
+
+            // Trim leading silence (>120ms = 6 frames) before speech onset when not holding a 300ms monologue overlap
+            if !carryHasOverlap && firstSpeechFrame > 6 {
+                let trimSamples = (firstSpeechFrame - 6) * Self.frameSamples
+                carrySamples.removeFirst(trimSamples)
+                carryStart += Double(trimSamples) / Self.sampleRate
+                continue
+            }
+
+            let totalFrames = carrySamples.count / Self.frameSamples
+
+            // 1) Short isolated shout/exclamation (0.25s..1.2s) followed by >= 440ms (22 frames) clear silence
+            if totalFrames >= 36 {
+                var lastEarlySpeech = -1
+                let earlyScanEnd = min(Self.minWindowFrames - 1, totalFrames - 1)
+                if earlyScanEnd >= 12 {
+                    for f in 0...earlyScanEnd where env[f] >= speechThresh {
+                        lastEarlySpeech = f
+                    }
+                }
+                if lastEarlySpeech >= 12 && lastEarlySpeech + 22 <= min(totalFrames, Self.minWindowFrames + 16) {
+                    var quietRun = true
+                    for q in (lastEarlySpeech + 1)..<(lastEarlySpeech + 22) {
+                        if env[q] > valleyThresh {
+                            quietRun = false
+                            break
+                        }
+                    }
+                    if quietRun {
+                        let cutFrame = min(totalFrames, lastEarlySpeech + 11)
+                        let cutSamples = max(4_000, cutFrame * Self.frameSamples)
+                        let winSamples = Array(carrySamples[0..<cutSamples])
+                        let winStart = carryStart
+                        let winEnd = winStart + Double(cutSamples) / Self.sampleRate
+                        out.append(SlicedLookaheadUtterance(
+                            start: winStart,
+                            end: winEnd,
+                            samples16k: winSamples,
+                            hasLeadingOverlap: carryHasOverlap
+                        ))
+                        carrySamples.removeFirst(cutSamples)
+                        carryStart = winEnd
+                        carryHasOverlap = false
+                        continue
+                    }
+                }
+            }
+
+            guard totalFrames >= Self.minWindowFrames else { break }
+
+            // 2) Natural silence valley (`220–350ms` = 11..17 frames <= valleyThresh) within `[1.2s .. 4.6s]`
+            let searchUpper = min(totalFrames, Self.maxWindowFrames)
+            var foundValleyRange: (start: Int, end: Int)? = nil
+            var runStart: Int? = nil
+            for f in (Self.minWindowFrames - 6)..<searchUpper {
+                if env[f] <= valleyThresh {
+                    if runStart == nil { runStart = f }
+                    if let rs = runStart, (f - rs + 1) >= 11 && f >= Self.minWindowFrames {
+                        // Extend up to 350ms (17 frames) to center cut inside the pause
+                        var rEnd = f + 1
+                        let maxExtend = min(searchUpper, rs + 17)
+                        while rEnd < maxExtend && env[rEnd] <= valleyThresh {
+                            rEnd += 1
+                        }
+                        foundValleyRange = (rs, rEnd)
+                        break
+                    }
+                } else {
+                    runStart = nil
+                }
+            }
+
+            if let valley = foundValleyRange {
+                let midFrame = max(Self.minWindowFrames, (valley.start + valley.end) / 2)
+                let cutSamples = min(carrySamples.count, midFrame * Self.frameSamples)
+                let winSamples = Array(carrySamples[0..<cutSamples])
+                let winStart = carryStart
+                let winEnd = winStart + Double(cutSamples) / Self.sampleRate
+                out.append(SlicedLookaheadUtterance(
+                    start: winStart,
+                    end: winEnd,
+                    samples16k: winSamples,
+                    hasLeadingOverlap: carryHasOverlap
+                ))
+                carrySamples.removeFirst(cutSamples)
+                carryStart = winEnd
+                carryHasOverlap = false
+                continue
+            }
+
+            // 3) Continuous monologue >= 4.6s without full pause: split at deepest 220ms energy dip in [3.2s .. 4.6s] with 300ms overlap
+            if totalFrames >= Self.maxWindowFrames {
+                let dipLen = 11 // 220ms
+                let minSearchStart = 160 // 3.20s
+                let minSearchEnd = Self.maxWindowFrames - dipLen
+                var bestStart = 205
+                var bestSum = Float.greatestFiniteMagnitude
+                if minSearchStart <= minSearchEnd {
+                    for s in minSearchStart...minSearchEnd {
+                        var sum: Float = 0
+                        for k in 0..<dipLen { sum += env[s + k] }
+                        if sum < bestSum {
+                            bestSum = sum
+                            bestStart = s
+                        }
+                    }
+                }
+                let cutFrame = bestStart + (dipLen / 2)
+                let cutSamples = min(carrySamples.count, cutFrame * Self.frameSamples)
+                let winSamples = Array(carrySamples[0..<cutSamples])
+                let winStart = carryStart
+                let winEnd = winStart + Double(cutSamples) / Self.sampleRate
+                out.append(SlicedLookaheadUtterance(
+                    start: winStart,
+                    end: winEnd,
+                    samples16k: winSamples,
+                    hasLeadingOverlap: carryHasOverlap
+                ))
+                let advanceSamples = max(16_000, cutSamples - Self.overlapSamples)
+                carrySamples.removeFirst(advanceSamples)
+                carryStart += Double(advanceSamples) / Self.sampleRate
+                carryHasOverlap = true
+                continue
+            }
+
+            break
+        }
+        return out
+    }
+}
+
+/// Bounded producer-consumer buffer decoupling Stage-1 Audio Prefetch/Decode + Stage-2 VAD Slicing from Stage-3 STT/Translation.
+private actor LookaheadUtteranceBuffer {
+    private var queue: [SlicedLookaheadUtterance] = []
+    private var totalBufferedSeconds: Double = 0
+    private let maxBufferedSeconds: Double = 26.0
+
+    func clear() {
+        queue.removeAll(keepingCapacity: true)
+        totalBufferedSeconds = 0
+    }
+
+    func pruneOutside(playhead: Double) {
+        queue.removeAll { $0.end < playhead - 1.2 || $0.start > playhead + 28.0 }
+        totalBufferedSeconds = queue.reduce(0) { $0 + max(0, $1.end - $1.start) }
+    }
+
+    func hasCapacity() -> Bool {
+        totalBufferedSeconds < maxBufferedSeconds && queue.count < 14
+    }
+
+    func enqueue(_ windows: [SlicedLookaheadUtterance]) {
+        guard !windows.isEmpty else { return }
+        for w in windows {
+            queue.append(w)
+            totalBufferedSeconds += max(0, w.end - w.start)
+        }
+        queue.sort { $0.start < $1.start }
+    }
+
+    func popNext(playhead: Double) -> SlicedLookaheadUtterance? {
+        while let first = queue.first {
+            queue.removeFirst()
+            totalBufferedSeconds = max(0, totalBufferedSeconds - max(0, first.end - first.start))
+            if first.end >= playhead - 1.2 {
+                return first
+            }
+        }
+        return nil
+    }
+
+    var isEmpty: Bool { queue.isEmpty }
 }
 
 // MARK: - Ahead-of-Playhead Stream Audio Extractor (HLS Post-Ad-Strip TS/fMP4/AAC + Local MP4)
@@ -222,7 +547,7 @@ actor StreamLookaheadAudioExtractor {
         cfg.timeoutIntervalForResource = 25
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.httpMaximumConnectionsPerHost = 3
         cfg.networkServiceType = .responsiveData
         self.session = URLSession(configuration: cfg)
     }
@@ -808,28 +1133,24 @@ actor StreamLookaheadAudioExtractor {
         return "aac"
     }
 
-    /// Decodes elementary ADTS `.aac`, `.mp3`, or `.ac3` bytes into `16 kHz` mono `Float32` via CoreAudio `ExtAudioFile`.
-    nonisolated static func decodeElementaryAudioTo16kMono(
-        data: Data,
-        fileExtension: String
-    ) -> [Float]? {
-        guard data.count >= 64 else { return nil }
-        let tmpURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("meine-stt-es-\(UUID().uuidString).\(fileExtension)")
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
-        do {
-            try data.write(to: tmpURL, options: .atomic)
-        } catch {
-            return nil
-        }
+    private final class InMemoryAudioBufferBox {
+        let data: Data
+        init(_ data: Data) { self.data = data }
+    }
 
-        var extRef: ExtAudioFileRef?
-        guard ExtAudioFileOpenURL(tmpURL as CFURL, &extRef) == noErr,
-              let extFile = extRef else {
-            return nil
+    private nonisolated static func fileTypeHint(forExtension ext: String) -> AudioFileTypeID {
+        switch ext.lowercased() {
+        case "aac": return kAudioFileAAC_ADTSType
+        case "mp3": return kAudioFileMP3Type
+        case "ac3", "ec3": return kAudioFileAC3Type
+        case "m4a": return kAudioFileM4AType
+        case "mp4", "m4s": return kAudioFileMPEG4Type
+        case "wav": return kAudioFileWAVEType
+        default: return 0
         }
-        defer { ExtAudioFileDispose(extFile) }
+    }
 
+    private nonisolated static func readExtAudioFileTo16kMono(_ extFile: ExtAudioFileRef) -> [Float]? {
         var clientFormat = AudioStreamBasicDescription(
             mSampleRate: 16_000,
             mFormatID: kAudioFormatLinearPCM,
@@ -874,10 +1195,112 @@ actor StreamLookaheadAudioExtractor {
         return samples.isEmpty ? nil : samples
     }
 
-    /// Decodes an fMP4 (`init.mp4 + segment.m4s`) buffer to `16 kHz` mono `Float32`.
+    /// Zero-disk-churn in-memory CoreAudio decoder via `AudioFileOpenWithCallbacks` + `ExtAudioFileWrapAudioFileID`.
+    private nonisolated static func decodeAudioInMemoryViaCallbacks(
+        data: Data,
+        fileExtension: String
+    ) -> [Float]? {
+        guard data.count >= 64 else { return nil }
+        let box = InMemoryAudioBufferBox(data)
+        return withExtendedLifetime(box) { () -> [Float]? in
+            let clientPtr = Unmanaged.passUnretained(box).toOpaque()
+            let readProc: AudioFile_ReadProc = { inClientData, inPosition, requestCount, buffer, actualCount in
+                let memBox = Unmanaged<InMemoryAudioBufferBox>.fromOpaque(inClientData).takeUnretainedValue()
+                let total = Int64(memBox.data.count)
+                if inPosition < 0 || inPosition >= total {
+                    actualCount.pointee = 0
+                    return noErr
+                }
+                let available = Int(min(Int64(requestCount), total - inPosition))
+                if available > 0 {
+                    memBox.data.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            memcpy(buffer, base.advanced(by: Int(inPosition)), available)
+                        }
+                    }
+                }
+                actualCount.pointee = UInt32(available)
+                return noErr
+            }
+            let getSizeProc: AudioFile_GetSizeProc = { inClientData in
+                let memBox = Unmanaged<InMemoryAudioBufferBox>.fromOpaque(inClientData).takeUnretainedValue()
+                return Int64(memBox.data.count)
+            }
+
+            let hint = fileTypeHint(forExtension: fileExtension)
+            var audioFileRef: AudioFileID?
+            var openStatus = AudioFileOpenWithCallbacks(
+                clientPtr,
+                readProc,
+                nil,
+                getSizeProc,
+                nil,
+                hint,
+                &audioFileRef
+            )
+            if openStatus != noErr && hint != 0 {
+                openStatus = AudioFileOpenWithCallbacks(
+                    clientPtr,
+                    readProc,
+                    nil,
+                    getSizeProc,
+                    nil,
+                    0,
+                    &audioFileRef
+                )
+            }
+            guard openStatus == noErr, let audioFile = audioFileRef else {
+                return nil
+            }
+            var extRef: ExtAudioFileRef?
+            guard ExtAudioFileWrapAudioFileID(audioFile, false, &extRef) == noErr,
+                  let extFile = extRef else {
+                AudioFileClose(audioFile)
+                return nil
+            }
+            let decoded = readExtAudioFileTo16kMono(extFile)
+            ExtAudioFileDispose(extFile)
+            AudioFileClose(audioFile)
+            return decoded
+        }
+    }
+
+    /// Decodes elementary ADTS `.aac`, `.mp3`, or `.ac3` bytes into `16 kHz` mono `Float32` in-memory via `AudioFileOpenWithCallbacks`,
+    /// falling back to a temp file only for containers `AudioFile` rejects.
+    nonisolated static func decodeElementaryAudioTo16kMono(
+        data: Data,
+        fileExtension: String
+    ) -> [Float]? {
+        guard data.count >= 64 else { return nil }
+        if let inMemory = decodeAudioInMemoryViaCallbacks(data: data, fileExtension: fileExtension) {
+            return inMemory
+        }
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meine-stt-es-\(UUID().uuidString).\(fileExtension)")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        do {
+            try data.write(to: tmpURL, options: .atomic)
+        } catch {
+            return nil
+        }
+
+        var extRef: ExtAudioFileRef?
+        guard ExtAudioFileOpenURL(tmpURL as CFURL, &extRef) == noErr,
+              let extFile = extRef else {
+            return nil
+        }
+        defer { ExtAudioFileDispose(extFile) }
+        return readExtAudioFileTo16kMono(extFile)
+    }
+
+    /// Decodes an fMP4 (`init.mp4 + segment.m4s`) buffer to `16 kHz` mono `Float32` (trying in-memory `AudioFileOpenWithCallbacks`
+    /// first, then falling back to `AVAssetReader` for fragmented `moof`/`tfdt` streams).
     /// CRITICAL: Leave `reader.timeRange` open because fMP4 `tfdt` base media decode time starts at `T > 0`!
     nonisolated static func decodeFMP4SegmentTo16kMono(combinedMP4Data: Data) async -> [Float]? {
         guard combinedMP4Data.count >= 128 else { return nil }
+        if let inMemory = decodeAudioInMemoryViaCallbacks(data: combinedMP4Data, fileExtension: "mp4") {
+            return inMemory
+        }
         let tmpURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("meine-stt-fmp4-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
@@ -957,10 +1380,37 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
     private var drainTimer: DispatchSourceTimer?
     private weak var boundRing: SpeechAudioRingBuffer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var utteranceWindowCallback: (@Sendable ([Float], Double) -> Void)?
+    private var utteranceWindowCallback: (@Sendable ([Float], Double, UInt64) -> Void)?
     private var utteranceBuffer: [Float] = []
+    private var preRollBuffer: [Float] = []
+    private var utteranceSpeechSamples: Int = 0
     private var utteranceSilenceMs: Double = 0
     private var utteranceAccumSeconds: Double = 0
+    private var nextUtteranceSeqID: UInt64 = 0
+
+    // Continuous 2nd-order 300–3400 Hz RBJ bandpass biquad state (f0 = 1100 Hz, Q = 0.65 @ 16 kHz) + adaptive noise floor
+    private var bqX1: Float = 0
+    private var bqX2: Float = 0
+    private var bqY1: Float = 0
+    private var bqY2: Float = 0
+    private var noiseFloor: Float = 0.0016
+
+    private static let bqB0: Float = {
+        let w0 = 2.0 * Double.pi * 1100.0 / 16_000.0
+        let alpha = sin(w0) / (2.0 * 0.65)
+        return Float(alpha / (1.0 + alpha))
+    }()
+    private static let bqB2: Float = -bqB0
+    private static let bqA1: Float = {
+        let w0 = 2.0 * Double.pi * 1100.0 / 16_000.0
+        let alpha = sin(w0) / (2.0 * 0.65)
+        return Float((-2.0 * cos(w0)) / (1.0 + alpha))
+    }()
+    private static let bqA2: Float = {
+        let w0 = 2.0 * Double.pi * 1100.0 / 16_000.0
+        let alpha = sin(w0) / (2.0 * 0.65)
+        return Float((1.0 - alpha) / (1.0 + alpha))
+    }()
 
     private let targetSampleRate: Double = 16_000
     private let targetFormat: AVAudioFormat? = AVAudioFormat(
@@ -982,12 +1432,15 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         lock.unlock()
     }
 
-    func setUtteranceCallback(_ cb: (@Sendable ([Float], Double) -> Void)?) {
+    func setUtteranceCallback(_ cb: (@Sendable ([Float], Double, UInt64) -> Void)?) {
         lock.lock()
         utteranceWindowCallback = cb
         utteranceBuffer.removeAll(keepingCapacity: true)
+        preRollBuffer.removeAll(keepingCapacity: true)
+        utteranceSpeechSamples = 0
         utteranceSilenceMs = 0
         utteranceAccumSeconds = 0
+        nextUtteranceSeqID = 0
         lock.unlock()
     }
 
@@ -1008,8 +1461,12 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         lock.lock()
         boundRing = ring
         utteranceBuffer.removeAll(keepingCapacity: true)
+        preRollBuffer.removeAll(keepingCapacity: true)
+        utteranceSpeechSamples = 0
         utteranceSilenceMs = 0
         utteranceAccumSeconds = 0
+        bqX1 = 0; bqX2 = 0; bqY1 = 0; bqY2 = 0
+        noiseFloor = 0.0016
         lock.unlock()
         isDrainingActive.store(true, ordering: .relaxed)
         vadHangoverRemainingMs = 1_200
@@ -1034,46 +1491,96 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         boundRing = nil
         utteranceWindowCallback = nil
         utteranceBuffer.removeAll(keepingCapacity: false)
+        preRollBuffer.removeAll(keepingCapacity: false)
+        utteranceSpeechSamples = 0
         lock.unlock()
         oldTimer?.cancel()
     }
 
-    private func feedUtteranceChunkerIfActive(samples: ArraySlice<Float>, rms: Float, chunkMs: Double) {
+    private func computeChunkSpeechBandRMS(count: Int) -> Float {
+        guard count > 0 else { return 0 }
+        let b0 = Self.bqB0
+        let b2 = Self.bqB2
+        let a1 = Self.bqA1
+        let a2 = Self.bqA2
+        var x1 = bqX1
+        var x2 = bqX2
+        var y1 = bqY1
+        var y2 = bqY2
+        var sumSq: Float = 0
+        for i in 0..<count {
+            let raw = downsampledScratch[i]
+            let s = raw.isFinite ? raw : 0
+            let y0 = b0 * s + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1
+            x1 = s
+            y2 = y1
+            y1 = y0
+            sumSq += y0 * y0
+        }
+        bqX1 = x1
+        bqX2 = x2
+        bqY1 = y1
+        bqY2 = y2
+        return sqrt(sumSq / Float(count))
+    }
+
+    private func feedUtteranceChunkerIfActive(
+        samples: ArraySlice<Float>,
+        isSpeech: Bool,
+        chunkMs: Double
+    ) {
         lock.lock()
         let cb = utteranceWindowCallback
         lock.unlock()
         guard let cb else { return }
 
-        var readyWindow: ([Float], Double)? = nil
+        var readyWindow: ([Float], Double, UInt64)? = nil
         lock.lock()
-        if rms > 0.0042 {
+        if isSpeech {
+            if utteranceBuffer.isEmpty && !preRollBuffer.isEmpty {
+                utteranceBuffer.append(contentsOf: preRollBuffer)
+                preRollBuffer.removeAll(keepingCapacity: true)
+            }
             utteranceBuffer.append(contentsOf: samples)
+            utteranceSpeechSamples += samples.count
             utteranceSilenceMs = 0
             utteranceAccumSeconds = Double(utteranceBuffer.count) / targetSampleRate
-            if utteranceBuffer.count >= 54_400 { // 3.4s max utterance chunk for low-latency Cloud/Local AI
+            if utteranceBuffer.count >= 57_600 { // 3.6s max utterance chunk for low-latency Cloud/Local AI
                 let dur = Double(utteranceBuffer.count) / targetSampleRate
-                readyWindow = (utteranceBuffer, dur)
-                utteranceBuffer = Array(utteranceBuffer.suffix(2_400))
+                nextUtteranceSeqID &+= 1
+                readyWindow = (utteranceBuffer, dur, nextUtteranceSeqID)
+                utteranceBuffer = Array(utteranceBuffer.suffix(3_200)) // 200ms overlap
+                utteranceSpeechSamples = utteranceBuffer.count
                 utteranceAccumSeconds = Double(utteranceBuffer.count) / targetSampleRate
             }
-        } else if !utteranceBuffer.isEmpty {
-            utteranceBuffer.append(contentsOf: samples)
-            utteranceSilenceMs += chunkMs
-            if utteranceSilenceMs >= 320 && utteranceBuffer.count >= 12_800 {
-                let dur = Double(utteranceBuffer.count) / targetSampleRate
-                readyWindow = (utteranceBuffer, dur)
-                utteranceBuffer.removeAll(keepingCapacity: true)
-                utteranceSilenceMs = 0
-                utteranceAccumSeconds = 0
-            } else if utteranceSilenceMs >= 900 {
-                utteranceBuffer.removeAll(keepingCapacity: true)
-                utteranceSilenceMs = 0
-                utteranceAccumSeconds = 0
+        } else {
+            preRollBuffer.append(contentsOf: samples)
+            if preRollBuffer.count > 1_920 { // Keep 120ms pre-onset lead-in for crisp short words ("Wait!", "George!", "No!")
+                preRollBuffer.removeFirst(preRollBuffer.count - 1_920)
+            }
+            if !utteranceBuffer.isEmpty {
+                if utteranceSilenceMs < 480 {
+                    utteranceBuffer.append(contentsOf: samples)
+                }
+                utteranceSilenceMs += chunkMs
+                if utteranceSilenceMs >= 380 {
+                    if utteranceBuffer.count >= 4_000 && utteranceSpeechSamples >= 2_200 {
+                        // Capture all >= 250ms utterances (4,000 samples @ 16kHz) cleanly!
+                        let dur = Double(utteranceBuffer.count) / targetSampleRate
+                        nextUtteranceSeqID &+= 1
+                        readyWindow = (utteranceBuffer, dur, nextUtteranceSeqID)
+                    }
+                    utteranceBuffer.removeAll(keepingCapacity: true)
+                    utteranceSpeechSamples = 0
+                    utteranceSilenceMs = 0
+                    utteranceAccumSeconds = 0
+                }
             }
         }
         lock.unlock()
-        if let (win, dur) = readyWindow {
-            cb(win, dur)
+        if let (win, dur, seq) = readyWindow {
+            cb(win, dur, seq)
         }
     }
 
@@ -1108,20 +1615,25 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         }
         guard outCount > 0 else { return }
 
-        var sumSq: Float = 0
-        for i in 0..<outCount {
-            let s = downsampledScratch[i]
-            sumSq += s * s
+        let speechBandRMS = computeChunkSpeechBandRMS(count: outCount)
+        let threshold = max(0.0028, noiseFloor * 1.75)
+        let isSpeech = speechBandRMS > threshold
+        if speechBandRMS <= noiseFloor {
+            noiseFloor = max(0.0008, noiseFloor * 0.88 + speechBandRMS * 0.12)
+        } else if !isSpeech {
+            noiseFloor = min(0.035, noiseFloor * 0.94 + speechBandRMS * 0.06)
+        } else {
+            noiseFloor = min(0.035, noiseFloor * 0.995 + min(speechBandRMS, noiseFloor * 2.2) * 0.005)
         }
-        let rms = sqrt(sumSq / Float(outCount))
+
         let chunkMs = (Double(outCount) / targetSampleRate) * 1000.0
         let slice = downsampledScratch[0..<outCount]
-        if rms > 0.0042 {
+        if isSpeech {
             SharedRecentVoiceBuffer.shared.record(slice: slice)
         }
-        feedUtteranceChunkerIfActive(samples: slice, rms: rms, chunkMs: chunkMs)
+        feedUtteranceChunkerIfActive(samples: slice, isSpeech: isSpeech, chunkMs: chunkMs)
 
-        if rms > 0.0042 {
+        if isSpeech {
             vadHangoverRemainingMs = 1_200
             lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
         } else if vadHangoverRemainingMs > 0 {
@@ -1154,12 +1666,36 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
 @MainActor
 @Observable
 final class LiveAudioSubtitleEngine {
+    private enum CueTranslationState: Equatable, Sendable {
+        case notNeeded
+        case pending
+        case inFlight
+        case tier1Ready
+        case finalReady
+        case failed
+    }
+
+    private struct DualTextLiveCue: Sendable {
+        let stableUID: String
+        var start: Double
+        var end: Double
+        var originalText: String
+        var translatedText: String?
+        var state: CueTranslationState
+    }
+
     var isRunning = false
     var isExtractingWhisper = false
     var mode: LiveSTTMode = .internalAudioTap
-    var language: LiveSTTLanguage = .japanese
+    var language: LiveSTTLanguage = .auto
     var recognitionEngine: LiveSTTRecognitionEngine = .autoBest
-    var autoTranslateToVietnamese = false
+    var autoTranslateToVietnamese: Bool = true {
+        didSet {
+            if autoTranslateToVietnamese != oldValue {
+                handleAutoTranslateToggled(from: oldValue, to: autoTranslateToVietnamese)
+            }
+        }
+    }
     var translationEngine: LiveSTTTranslationEngine = .aiHybrid
     var isUsingAIForCurrentCaption = false
     var statusMessage: String? = nil
@@ -1170,29 +1706,94 @@ final class LiveAudioSubtitleEngine {
     var displayCaption: (primary: String, secondary: String?)? {
         let orig = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !orig.isEmpty else { return nil }
-        if autoTranslateToVietnamese && language != .vietnamese {
+        if autoTranslateToVietnamese && language != .vietnamese && !Self.isLikelyVietnameseText(orig) {
             let vi = translatedLiveText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !vi.isEmpty {
+                if vi.hasPrefix("[Chưa dịch]") {
+                    return (primary: vi, secondary: nil)
+                }
                 return (primary: vi, secondary: orig)
+            }
+            if liveTranslationFailed {
+                return (primary: "[Chưa dịch] \(orig)", secondary: nil)
+            }
+            if liveTranslationInFlight && !liveTranslationFlashWaitExpired {
+                if let held = heldTranslatedCaption, !held.primary.isEmpty {
+                    return held
+                }
+                return nil
             }
         }
         return (primary: orig, secondary: nil)
     }
 
+    /// Stable speakable caption contract for `SubtitleTTSDriver` (Track C):
+    /// - `id` is a monotonic utterance/cue key that NEVER changes when Tier-2 LLM refines Tier-1 translation in place.
+    /// - Returns `nil` while foreign speech is still awaiting Vietnamese translation or if translation failed (`[Chưa dịch]`).
+    var currentSpeakableCaption: (id: String, text: String)? {
+        let orig = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !orig.isEmpty,
+              !activeSpeakableID.isEmpty,
+              isCurrentLiveCaptionCommitted else {
+            return nil
+        }
+        let candidate: String
+        if autoTranslateToVietnamese && language != .vietnamese && !Self.isLikelyVietnameseText(orig) {
+            let vi = translatedLiveText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !vi.isEmpty, !vi.hasPrefix("[Chưa dịch]") else {
+                return nil
+            }
+            candidate = vi
+        } else {
+            guard !orig.hasPrefix("[Chưa dịch]") else {
+                return nil
+            }
+            candidate = orig
+        }
+        guard candidate.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else {
+            return nil
+        }
+        return (id: activeSpeakableID, text: candidate)
+    }
+
     @ObservationIgnored private let feeder = SpeechRequestFeeder()
     @ObservationIgnored private let lookaheadExtractor = StreamLookaheadAudioExtractor()
+    @ObservationIgnored private let lookaheadBuffer = LookaheadUtteranceBuffer()
     @ObservationIgnored private var recognizer: SFSpeechRecognizer?
     @ObservationIgnored private var activeRequest: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var activeTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var rotationTask: Task<Void, Never>?
     @ObservationIgnored private var watchdogTask: Task<Void, Never>?
-    @ObservationIgnored private var lookaheadTask: Task<Void, Never>?
+    @ObservationIgnored private var lookaheadProducerTask: Task<Void, Never>?
+    @ObservationIgnored private var lookaheadConsumerTask: Task<Void, Never>?
+    @ObservationIgnored private var lookaheadBatchFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var backfillTranslateTask: Task<Void, Never>?
     @ObservationIgnored private var playheadSyncTask: Task<Void, Never>?
     @ObservationIgnored private var captionTTLTask: Task<Void, Never>?
     @ObservationIgnored private var fastTranslateTask: Task<Void, Never>?
     @ObservationIgnored private var aiTranslateTask: Task<Void, Never>?
+    @ObservationIgnored private var flashWaitGuardTask: Task<Void, Never>?
+    @ObservationIgnored private var applePauseCommitTask: Task<Void, Never>?
+
+    @ObservationIgnored private var dualCues: [DualTextLiveCue] = []
+    @ObservationIgnored private var nextDualCueCounter: UInt64 = 0
+    @ObservationIgnored private var pendingBatchCueUIDs: [String] = []
+    @ObservationIgnored private var inFlightTranslationUIDs: Set<String> = []
+    @ObservationIgnored private var lastLookaheadOriginalText: String = ""
+
+    @ObservationIgnored private var activeSpeakableID: String = ""
+    @ObservationIgnored private var nextTapSpeakableCounter: UInt64 = 0
+    @ObservationIgnored private var isCurrentLiveCaptionCommitted: Bool = false
+    @ObservationIgnored private var lastCommittedTapUtteranceSeqID: UInt64 = 0
+    @ObservationIgnored private var activeTapDualCueUID: String? = nil
+    @ObservationIgnored private var committedAppleUTF16Offset: Int = 0
+
+    @ObservationIgnored private var liveTranslationInFlight: Bool = false
+    @ObservationIgnored private var liveTranslationFlashWaitExpired: Bool = false
+    @ObservationIgnored private var liveTranslationFailed: Bool = false
+    @ObservationIgnored private var heldTranslatedCaption: (primary: String, secondary: String?)? = nil
+
     @ObservationIgnored private var processedLookaheadKeys: Set<String> = []
-    @ObservationIgnored private var lookaheadOriginalsByCueStart: [Int: String] = [:]
     @ObservationIgnored private var lastTranslatedSource: String = ""
     @ObservationIgnored private var sessionToken: UInt64 = 0
     @ObservationIgnored private var windowToken: UInt64 = 0
@@ -1224,12 +1825,19 @@ final class LiveAudioSubtitleEngine {
 
     func resetForNewMedia(dsp: CinemaAudioDSPProcessor?) {
         stop(dsp: dsp)
+        dualCues.removeAll()
         generatedCues = []
         recentTranslationHistory = []
         processedLookaheadKeys.removeAll()
-        lookaheadOriginalsByCueStart.removeAll()
+        pendingBatchCueUIDs.removeAll()
+        inFlightTranslationUIDs.removeAll()
+        lastLookaheadOriginalText = ""
+        heldTranslatedCaption = nil
         statusMessage = nil
-        Task { await lookaheadExtractor.reset() }
+        Task {
+            await lookaheadExtractor.reset()
+            await lookaheadBuffer.clear()
+        }
     }
 
     // MARK: - Pure Testable Helpers
@@ -1275,6 +1883,93 @@ final class LiveAudioSubtitleEngine {
         case 2: return 1.2
         default: return 3.0
         }
+    }
+
+    private nonisolated static let uniqueVietnameseCharacters = Set<Character>(
+        "ăắằẳẵặấầẩẫậđếềểễệốồổỗộơớờởỡợưứừửữựảẻỉỏủỷạẹịọụỵỹĂẮẰẲẴẶẤẦẨẪẬĐẾỀỂỄỆỐỒỔỖỘƠỚỜỞỠỢƯỨỪỬỮỰẢẺỈỎỦỶẠẸỊỌỤỴỸ"
+    )
+
+    private nonisolated static let coreVietnameseWords: Set<String> = [
+        "không", "những", "được", "người", "chúng", "nhưng", "trong", "mình",
+        "của", "với", "này", "đang", "phải", "thế", "chưa", "biết", "rồi"
+    ]
+
+    /// Fast `0ms` heuristic detecting whether transcribed speech is already in Vietnamese.
+    nonisolated static func isLikelyVietnameseText(_ raw: String) -> Bool {
+        let trimmed = raw.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            // Reject CJK, Kana, Hangul, Thai scripts immediately
+            if (0x3040...0x30FF).contains(v)
+                || (0x3400...0x9FFF).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+                || (0x0E00...0x0E7F).contains(v) {
+                return false
+            }
+        }
+        if trimmed.contains(where: { uniqueVietnameseCharacters.contains($0) }) {
+            return true
+        }
+        let words = trimmed.lowercased()
+            .components(separatedBy: CharacterSet.letters.inverted)
+            .filter { !$0.isEmpty }
+        var hits = 0
+        for w in words where coreVietnameseWords.contains(w) {
+            hits += 1
+            if hits >= 2 { return true }
+        }
+        return false
+    }
+
+    /// Deduplicates repeated boundary words/characters produced by 300ms monologue overlap slicing.
+    nonisolated static func deduplicateOverlapPrefix(previousText: String, newText: String) -> String {
+        let prev = previousText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prev.isEmpty, !next.isEmpty else { return next }
+
+        let prevWords = prev.split(whereSeparator: \.isWhitespace)
+        let nextWords = next.split(whereSeparator: \.isWhitespace)
+        if prevWords.count >= 2 && nextWords.count >= 2 {
+            func normWord(_ s: Substring) -> String {
+                s.trimmingCharacters(in: .punctuationCharacters).lowercased()
+            }
+            let maxOverlap = min(4, min(prevWords.count, nextWords.count - 1))
+            if maxOverlap >= 1 {
+                for k in stride(from: maxOverlap, through: 1, by: -1) {
+                    var match = true
+                    for i in 0..<k {
+                        let pw = normWord(prevWords[prevWords.count - k + i])
+                        let nw = normWord(nextWords[i])
+                        if pw.isEmpty || pw != nw {
+                            match = false
+                            break
+                        }
+                    }
+                    if match {
+                        // Require >= 4 chars on single-word overlap so common articles ("a", "I") aren't over-trimmed
+                        if k == 1 && normWord(nextWords[0]).count < 4 { continue }
+                        let trimmedWords = nextWords.dropFirst(k)
+                        let joined = trimmedWords.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !joined.isEmpty { return joined }
+                    }
+                }
+            }
+        } else {
+            // Unspaced CJK suffix-prefix overlap check (2..6 characters)
+            let pChars = Array(prev.trimmingCharacters(in: .punctuationCharacters))
+            let nChars = Array(next)
+            let maxK = min(6, min(pChars.count, nChars.count - 1))
+            if maxK >= 2 {
+                for k in stride(from: maxK, through: 2, by: -1) {
+                    if Array(pChars.suffix(k)) == Array(nChars.prefix(k)) {
+                        let rest = String(nChars.dropFirst(k)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rest.isEmpty { return rest }
+                    }
+                }
+            }
+        }
+        return next
     }
 
     nonisolated static func buildWAVData(monoSamples: [Float], sampleRate: Int = 16_000) -> Data {
@@ -1408,6 +2103,27 @@ final class LiveAudioSubtitleEngine {
         return nil
     }
 
+    private static func findActiveDualCueIndex(in sortedCues: [DualTextLiveCue], at currentTime: Double) -> Int? {
+        guard !sortedCues.isEmpty else { return nil }
+        var low = 0
+        var high = sortedCues.count - 1
+        var candidateIdx = -1
+        while low <= high {
+            let mid = (low + high) >> 1
+            if sortedCues[mid].start <= currentTime + 0.08 {
+                candidateIdx = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        guard candidateIdx >= 0 else { return nil }
+        if currentTime <= sortedCues[candidateIdx].end + 0.22 {
+            return candidateIdx
+        }
+        return nil
+    }
+
     nonisolated static func formatSRT(cues: [SubtitleCue]) -> String {
         func stamp(_ seconds: Double) -> String {
             let safe = max(0, seconds)
@@ -1432,14 +2148,238 @@ final class LiveAudioSubtitleEngine {
             return false
         }
         switch language {
-        case .japanese, .english, .korean, .chinese:
+        case .auto, .japanese, .english, .korean, .chinese:
             return true
         default:
             return false
         }
     }
 
-    // MARK: - Unified Zero-Mic Entrypoint (HLS Lookahead + Local MP4 Lookahead + Direct MP4 Internal Tap)
+    private static func isEffectiveHLSStream(_ url: URL?) -> Bool {
+        guard let url, !url.isFileURL else { return false }
+        return HLSAdCleaner.isHLSURL(url)
+            || MeineHLSResourceLoader.isCustomHLSScheme(url)
+            || MeineHLSResourceLoader.shared.segmentTable(forStreamURL: url) != nil
+    }
+
+    // MARK: - Dual `(originalText, translatedText)` Storage & Reactive Backfill
+
+    private func projectedCueText(for dual: DualTextLiveCue) -> String {
+        if autoTranslateToVietnamese && language != .vietnamese && !Self.isLikelyVietnameseText(dual.originalText) {
+            if let vi = dual.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines), !vi.isEmpty {
+                return vi
+            }
+            if dual.state == .failed {
+                return "[Chưa dịch] \(dual.originalText)"
+            }
+        }
+        return dual.originalText
+    }
+
+    private func rebuildGeneratedCuesFromDual() {
+        generatedCues = dualCues.enumerated().map { idx, dual in
+            SubtitleCue(
+                id: idx + 1,
+                start: dual.start,
+                end: dual.end,
+                text: projectedCueText(for: dual)
+            )
+        }
+    }
+
+    @discardableResult
+    private func upsertDualCue(
+        start: Double,
+        end: Double,
+        originalText: String,
+        translatedText: String?,
+        state: CueTranslationState
+    ) -> String {
+        let cleanOrig = originalText
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOrig.isEmpty else { return "" }
+        let cleanTrans = translatedText?
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let safeStart = max(0, start)
+        let safeEnd = max(safeStart + 0.8, end)
+        let dur = safeEnd - safeStart
+
+        // Binary search insertion position in `dualCues`
+        var low = 0
+        var high = dualCues.count
+        while low < high {
+            let mid = (low + high) >> 1
+            if dualCues[mid].start < safeStart {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        if low > 0 && dualCues[low - 1].originalText == cleanOrig && abs(safeStart - dualCues[low - 1].start) < max(1.2, dur) {
+            dualCues[low - 1].end = max(dualCues[low - 1].end, safeEnd)
+            if let cleanTrans, !cleanTrans.isEmpty {
+                dualCues[low - 1].translatedText = cleanTrans
+                dualCues[low - 1].state = state
+            }
+            rebuildGeneratedCuesFromDual()
+            return dualCues[low - 1].stableUID
+        }
+        if low < dualCues.count && dualCues[low].originalText == cleanOrig && abs(dualCues[low].start - safeStart) < 0.85 {
+            dualCues[low].end = max(dualCues[low].end, safeEnd)
+            if let cleanTrans, !cleanTrans.isEmpty {
+                dualCues[low].translatedText = cleanTrans
+                dualCues[low].state = state
+            }
+            rebuildGeneratedCuesFromDual()
+            return dualCues[low].stableUID
+        }
+
+        if low > 0 && dualCues[low - 1].end > safeStart {
+            dualCues[low - 1].end = max(dualCues[low - 1].start + 0.35, safeStart)
+        }
+        let clampedEnd = (low < dualCues.count && dualCues[low].start > safeStart)
+            ? max(safeStart + 0.45, min(safeEnd, dualCues[low].start))
+            : safeEnd
+
+        nextDualCueCounter &+= 1
+        let uid = "stt-cue-\(nextDualCueCounter)"
+        let entry = DualTextLiveCue(
+            stableUID: uid,
+            start: safeStart,
+            end: clampedEnd,
+            originalText: cleanOrig,
+            translatedText: (cleanTrans?.isEmpty == false) ? cleanTrans : nil,
+            state: state
+        )
+        dualCues.insert(entry, at: low)
+        rebuildGeneratedCuesFromDual()
+        return uid
+    }
+
+    private func updateDualCueTranslation(
+        stableUID: String,
+        translatedText: String?,
+        state: CueTranslationState,
+        isAI: Bool
+    ) {
+        guard let idx = dualCues.firstIndex(where: { $0.stableUID == stableUID }) else { return }
+        if let t = translatedText?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            dualCues[idx].translatedText = t
+        }
+        dualCues[idx].state = state
+        rebuildGeneratedCuesFromDual()
+
+        if mode == .streamLookahead, isRunning {
+            let now = timeProvider?() ?? dualCues[idx].start
+            syncPlayhead(at: now)
+        } else if mode == .internalAudioTap, activeTapDualCueUID == stableUID {
+            if let vi = dualCues[idx].translatedText, !vi.isEmpty {
+                translatedLiveText = vi
+                liveTranslationInFlight = false
+                liveTranslationFailed = false
+                isUsingAIForCurrentCaption = isAI
+                heldTranslatedCaption = (primary: vi, secondary: dualCues[idx].originalText)
+            } else if state == .failed {
+                liveTranslationInFlight = false
+                liveTranslationFailed = true
+                translatedLiveText = "[Chưa dịch] \(dualCues[idx].originalText)"
+            }
+        }
+    }
+
+    private func handleAutoTranslateToggled(from oldValue: Bool, to newValue: Bool) {
+        guard !oldValue && newValue else {
+            // Transitioned ON -> OFF: restore original language immediately
+            fastTranslateTask?.cancel()
+            aiTranslateTask?.cancel()
+            backfillTranslateTask?.cancel()
+            flashWaitGuardTask?.cancel()
+            liveTranslationInFlight = false
+            liveTranslationFailed = false
+            translatedLiveText = ""
+            isUsingAIForCurrentCaption = false
+            rebuildGeneratedCuesFromDual()
+            if mode == .streamLookahead, isRunning {
+                syncPlayhead(at: timeProvider?() ?? 0)
+            }
+            return
+        }
+
+        // Retroactive Toggle-ON Backfill (`false -> true`):
+        // 1) Immediately project any already-translated cues
+        rebuildGeneratedCuesFromDual()
+        let playhead = max(0, timeProvider?() ?? 0)
+        if mode == .streamLookahead, isRunning {
+            syncPlayhead(at: playhead)
+        }
+
+        // 2) Immediately trigger translation of current `liveText` if active & foreign
+        let currentOrig = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentOrig.isEmpty && language != .vietnamese && !Self.isLikelyVietnameseText(currentOrig)
+            && translatedLiveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if mode == .internalAudioTap {
+                scheduleLiveTranslation(
+                    for: currentOrig,
+                    isFinal: isCurrentLiveCaptionCommitted,
+                    associatedCueUID: activeTapDualCueUID
+                )
+            }
+        }
+
+        // 3) Batch-translate all untranslated cues in `dualCues` with `end >= playhead - 2.0s` in place!
+        guard language != .vietnamese else { return }
+        let targetUIDs = dualCues
+            .filter { cue in
+                cue.end >= playhead - 2.0
+                    && (cue.translatedText?.isEmpty != false)
+                    && !Self.isLikelyVietnameseText(cue.originalText)
+                    && !inFlightTranslationUIDs.contains(cue.stableUID)
+            }
+            .map(\.stableUID)
+
+        guard !targetUIDs.isEmpty else { return }
+        let token = sessionToken
+        backfillTranslateTask?.cancel()
+        backfillTranslateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.backfillUntranslatedCuesInPlace(cueUIDs: targetUIDs, token: token)
+        }
+    }
+
+    private func backfillUntranslatedCuesInPlace(cueUIDs: [String], token: UInt64) async {
+        let now = max(0, timeProvider?() ?? 0)
+        var urgentUIDs: [String] = []
+        var batchUIDs: [String] = []
+        for uid in cueUIDs {
+            guard let cue = dualCues.first(where: { $0.stableUID == uid }),
+                  cue.translatedText == nil else { continue }
+            if cue.start - now < 2.8 {
+                urgentUIDs.append(uid)
+            } else {
+                batchUIDs.append(uid)
+            }
+        }
+
+        for uid in urgentUIDs {
+            if Task.isCancelled || (isRunning && sessionToken != token) { return }
+            await translateUrgentCueTwoTier(cueUID: uid, token: token)
+        }
+
+        var idx = 0
+        while idx < batchUIDs.count {
+            if Task.isCancelled || (isRunning && sessionToken != token) { return }
+            let end = min(batchUIDs.count, idx + 4)
+            let chunk = Array(batchUIDs[idx..<end])
+            idx = end
+            await translateCueBatchInPlace(cueUIDs: chunk, token: token)
+        }
+    }
+
+    // MARK: - Unified Zero-Mic Entrypoint (HLS Lookahead + MIME-Sniffed HLS + Local MP4 + Direct MP4 Internal Tap)
 
     func startLiveSubtitles(
         streamURL: URL?,
@@ -1459,8 +2399,8 @@ final class LiveAudioSubtitleEngine {
         rateProvider = playbackRate
         bufferedEndProvider = bufferedEnd
 
-        let isHLS = streamURL.map { HLSAdCleaner.isHLSURL($0) } ?? false
         let isLocalFile = streamURL?.isFileURL ?? false
+        let isHLS = Self.isEffectiveHLSStream(streamURL)
 
         // VLC on raw MKV/AVI non-HLS streams: NEVER activate iOS Microphone (.playAndRecord), keeping full movie volume!
         if isUsingVLC && !isHLS && !isLocalFile {
@@ -1469,7 +2409,7 @@ final class LiveAudioSubtitleEngine {
             return
         }
 
-        // HLS (both AVPlayer & VLC!) or Local File: run Ahead-of-Playhead Stream Audio Extractor (`[t .. t + 14s * rate]`)
+        // HLS (both AVPlayer & VLC, including MIME-sniffed `#EXTM3U` streams!) or Local File: run 3-Stage Pipelined Stream Lookahead
         if let streamURL, (isHLS || isLocalFile) {
             await startStreamLookahead(streamURL: streamURL, isHLS: isHLS)
             return
@@ -1488,7 +2428,7 @@ final class LiveAudioSubtitleEngine {
         }
     }
 
-    // MARK: - Ahead-of-Playhead Stream Audio Extractor Mode (`HLS` & `Local MP4`)
+    // MARK: - Decoupled 3-Stage Producer–Slicer–Consumer Stream Lookahead (`HLS` & `Local MP4`)
 
     private func startStreamLookahead(streamURL: URL, isHLS: Bool) async {
         let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
@@ -1503,7 +2443,7 @@ final class LiveAudioSubtitleEngine {
                 statusMessage = "Chưa cấp quyền Nhận dạng giọng nói trong Cài đặt iOS"
                 return
             }
-            let loc = Locale(identifier: language.rawValue)
+            let loc = Locale(identifier: language.localeIdentifier)
             guard let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable else {
                 statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
                 return
@@ -1517,6 +2457,7 @@ final class LiveAudioSubtitleEngine {
         consecutiveErrorCount = 0
         sessionToken &+= 1
         let token = sessionToken
+        await lookaheadBuffer.clear()
 
         let engineLabel: String = {
             switch effRec {
@@ -1528,9 +2469,13 @@ final class LiveAudioSubtitleEngine {
         statusMessage = "Đang tách âm thanh luồng sớm · \(engineLabel) (\(language.title))…"
 
         startPlayheadSyncLoop(token: token)
-        lookaheadTask = Task { @MainActor [weak self] in
+        lookaheadProducerTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.runLookaheadExtractionLoop(token: token, streamURL: streamURL, isHLS: isHLS)
+            await self.runLookaheadProducerLoop(token: token, streamURL: streamURL, isHLS: isHLS)
+        }
+        lookaheadConsumerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runLookaheadConsumerLoop(token: token)
         }
     }
 
@@ -1541,134 +2486,194 @@ final class LiveAudioSubtitleEngine {
                 guard let self, self.sessionToken == token, self.isRunning else { break }
                 let now = self.timeProvider?() ?? 0
                 self.syncPlayhead(at: now)
-                try? await Task.sleep(for: .milliseconds(120))
+                try? await Task.sleep(for: .milliseconds(100))
             }
         }
     }
 
-    /// Synchronizes `liveText` / `translatedLiveText` strictly to the video playhead (`O(log N)`).
+    /// Synchronizes `liveText` / `translatedLiveText` / `activeSpeakableID` strictly to the video playhead (`O(log N)`).
     func syncPlayhead(at currentTime: Double) {
         guard mode == .streamLookahead, isRunning else { return }
-        if let active = Self.findActiveCue(in: generatedCues, at: currentTime) {
-            let bucketKey = Int((active.start * 10.0).rounded())
-            if autoTranslateToVietnamese && language != .vietnamese,
-               let orig = lookaheadOriginalsByCueStart[bucketKey], !orig.isEmpty, orig != active.text {
-                liveText = orig
-                translatedLiveText = active.text
+        if let idx = Self.findActiveDualCueIndex(in: dualCues, at: currentTime) {
+            let active = dualCues[idx]
+            activeSpeakableID = active.stableUID
+            isCurrentLiveCaptionCommitted = true
+            liveText = active.originalText
+
+            if autoTranslateToVietnamese && language != .vietnamese && !Self.isLikelyVietnameseText(active.originalText) {
+                if let vi = active.translatedText, !vi.isEmpty {
+                    translatedLiveText = vi
+                    liveTranslationInFlight = false
+                    liveTranslationFailed = false
+                    heldTranslatedCaption = (primary: vi, secondary: active.originalText)
+                } else if active.state == .failed {
+                    translatedLiveText = "[Chưa dịch] \(active.originalText)"
+                    liveTranslationInFlight = false
+                    liveTranslationFailed = true
+                } else {
+                    translatedLiveText = ""
+                    liveTranslationInFlight = true
+                    liveTranslationFailed = false
+                    // Urgent rescue: if playhead reached an untranslated cue that wasn't already translating, trigger Tier-1 immediately
+                    if !inFlightTranslationUIDs.contains(active.stableUID) {
+                        let uid = active.stableUID
+                        let token = sessionToken
+                        Task { @MainActor [weak self] in
+                            await self?.translateUrgentCueTwoTier(cueUID: uid, token: token)
+                        }
+                    }
+                }
             } else {
-                liveText = active.text
                 translatedLiveText = ""
+                liveTranslationInFlight = false
+                liveTranslationFailed = false
             }
         } else if !liveText.isEmpty {
             liveText = ""
             translatedLiveText = ""
+            activeSpeakableID = ""
+            isCurrentLiveCaptionCommitted = false
+            liveTranslationInFlight = false
+            liveTranslationFailed = false
         }
     }
 
-    private func runLookaheadExtractionLoop(token: UInt64, streamURL: URL, isHLS: Bool) async {
+    /// Stage 1 + Stage 2: Ahead-of-Playhead Audio Prefetcher (`[now - 0.5s .. now + 22s]`, up to 2 concurrent HLS segments)
+    /// feeding `VADSpeechBoundarySlicer` into `LookaheadUtteranceBuffer` without waiting for STT or translation.
+    private func runLookaheadProducerLoop(token: UInt64, streamURL: URL, isHLS: Bool) async {
+        var slicer = VADSpeechBoundarySlicer()
         var lastObservedTime: Double = -999
+
         while !Task.isCancelled && sessionToken == token && isRunning {
             let now = max(0, timeProvider?() ?? 0)
-            if abs(now - lastObservedTime) > 18.0 {
-                // User scrubbed to a new region: allow immediate re-focus around the new playhead
-                lastObservedTime = now
-            } else {
-                lastObservedTime = now
+            if abs(now - lastObservedTime) > 12.0 {
+                // User scrubbed to a new region: flush stale lookahead audio & refocus around new playhead immediately
+                slicer.reset()
+                await lookaheadBuffer.pruneOutside(playhead: now)
+                lastLookaheadOriginalText = ""
             }
+            lastObservedTime = now
+
+            guard await lookaheadBuffer.hasCapacity() else {
+                try? await Task.sleep(for: .milliseconds(120))
+                continue
+            }
+
             let rate = max(0.75, min(2.5, rateProvider?() ?? 1.0))
-            let horizonSeconds = 14.0 * rate
+            let horizonSeconds = max(22.0, 16.0 * rate)
 
             if isHLS {
                 guard let table = await lookaheadExtractor.resolveHLSTable(for: streamURL) else {
-                    try? await Task.sleep(for: .milliseconds(450))
+                    try? await Task.sleep(for: .milliseconds(380))
                     continue
                 }
                 let isBuffering = bufferingProvider?() ?? false
                 let bufferedEnd = bufferedEndProvider?() ?? (now + 12.0)
                 let effectiveHorizon: Double
                 if table.isSingleHighBitrateMuxed {
-                    // Protect single high-bitrate muxed streams from bandwidth contention during startup/buffering
-                    if isBuffering || (bufferedEnd - now < 5.0 && processedLookaheadKeys.contains("hls:\(Int(now / 4))")) {
-                        try? await Task.sleep(for: .milliseconds(400))
+                    if isBuffering && (bufferedEnd - now < 3.0) {
+                        try? await Task.sleep(for: .milliseconds(300))
                         continue
                     }
-                    effectiveHorizon = min(6.5, horizonSeconds)
+                    effectiveHorizon = min(max(12.0, 12.0 * min(rate, 1.5)), horizonSeconds)
                 } else {
                     effectiveHorizon = horizonSeconds
                 }
 
-                // Pick next unprocessed segment(s) in `[now - 0.5 .. now + effectiveHorizon]`
                 let candidates = table.segments.filter { seg in
-                    seg.cleanEnd >= now - 0.2 && seg.cleanStart <= now + effectiveHorizon
+                    seg.cleanEnd >= now - 0.5 && seg.cleanStart <= now + effectiveHorizon
                 }
-                var batch: [ResolvedHLSSegment] = []
-                var batchDur: Double = 0
+                var toDownload: [ResolvedHLSSegment] = []
                 for seg in candidates {
                     let key = "seg:\(seg.index):\(Int(seg.cleanStart * 10))"
-                    if processedLookaheadKeys.contains(key) {
-                        if !batch.isEmpty { break }
+                    if processedLookaheadKeys.contains(key) { continue }
+                    // Skip segments fully covered by existing cues (e.g. after backward scrub into already-transcribed region)
+                    let alreadyCovered = dualCues.contains { $0.start <= seg.cleanEnd && $0.end >= seg.cleanStart + 0.3 }
+                    if alreadyCovered {
+                        processedLookaheadKeys.insert(key)
                         continue
                     }
-                    batch.append(seg)
-                    batchDur += seg.duration
-                    // Batch up to ~6.5s of contiguous segments (or 1 segment on high-bitrate muxed) for rich AI sentence context
-                    if table.isSingleHighBitrateMuxed || batchDur >= 6.0 || batch.count >= 3 {
-                        break
-                    }
+                    toDownload.append(seg)
+                    if toDownload.count >= 2 { break }
                 }
 
-                guard let firstSeg = batch.first, let lastSeg = batch.last else {
-                    try? await Task.sleep(for: .milliseconds(320))
+                guard !toDownload.isEmpty else {
+                    let tail = slicer.flushRemaining()
+                    if !tail.isEmpty {
+                        await lookaheadBuffer.enqueue(tail)
+                    }
+                    try? await Task.sleep(for: .milliseconds(220))
                     continue
                 }
 
-                for seg in batch {
+                for seg in toDownload {
                     processedLookaheadKeys.insert("seg:\(seg.index):\(Int(seg.cleanStart * 10))")
                 }
 
-                var combinedPCM: [Float] = []
-                combinedPCM.reserveCapacity(Int(16_000 * max(4.0, batchDur + 0.5)))
-                var actualWindowStart: Double? = nil
-                var actualWindowEnd: Double = firstSeg.cleanStart
-
-                for seg in batch {
-                    if Task.isCancelled || sessionToken != token || !isRunning { return }
-                    if let segPCM = await lookaheadExtractor.extractHLSSegmentPCM16k(segment: seg, tableHeaders: table.headers),
-                       !segPCM.isEmpty {
-                        if actualWindowStart == nil {
-                            actualWindowStart = seg.cleanStart
+                let extractor = lookaheadExtractor
+                let headers = table.headers
+                let downloaded = await withTaskGroup(of: (Int, ResolvedHLSSegment, [Float]?).self) { group -> [(Int, ResolvedHLSSegment, [Float]?)] in
+                    for (orderIdx, seg) in toDownload.enumerated() {
+                        group.addTask {
+                            let pcm = await extractor.extractHLSSegmentPCM16k(segment: seg, tableHeaders: headers)
+                            return (orderIdx, seg, pcm)
                         }
-                        combinedPCM.append(contentsOf: segPCM)
-                        actualWindowEnd = seg.cleanEnd
-                    } else if actualWindowStart != nil {
-                        // Stop contiguous batch at failed segment so relative PCM offsets stay 100% phase-accurate
-                        break
+                    }
+                    var collected: [(Int, ResolvedHLSSegment, [Float]?)] = []
+                    collected.reserveCapacity(toDownload.count)
+                    for await item in group {
+                        collected.append(item)
+                    }
+                    collected.sort { $0.0 < $1.0 }
+                    return collected
+                }
+
+                guard !Task.isCancelled, sessionToken == token, isRunning else { return }
+                var slicedBatch: [SlicedLookaheadUtterance] = []
+                for (_, seg, pcmOpt) in downloaded {
+                    if let pcm = pcmOpt, !pcm.isEmpty {
+                        let windows = slicer.ingest(samples16k: pcm, chunkStart: seg.cleanStart)
+                        slicedBatch.append(contentsOf: windows)
+                    } else {
+                        let flushed = slicer.flushRemaining()
+                        slicedBatch.append(contentsOf: flushed)
                     }
                 }
-
-                if let winStart = actualWindowStart, !combinedPCM.isEmpty {
-                    await transcribeAndInsertLookaheadWindow(
-                        token: token,
-                        samples16k: combinedPCM,
-                        windowStart: winStart,
-                        windowEnd: max(winStart + 0.8, min(lastSeg.cleanEnd, actualWindowEnd))
-                    )
+                // If playhead is close (< 4.0s) and slicer is holding the first segment's speech without a full valley yet,
+                // flush when no immediately adjacent unprocessed segment follows so initial dialogue appears promptly.
+                if slicedBatch.isEmpty, let firstSeg = toDownload.first, firstSeg.cleanStart - now < 2.2 {
+                    let nextUnprocessedExists = candidates.contains { seg in
+                        seg.cleanStart >= (toDownload.last?.cleanEnd ?? 0) - 0.1
+                            && !processedLookaheadKeys.contains("seg:\(seg.index):\(Int(seg.cleanStart * 10))")
+                    }
+                    if !nextUnprocessedExists {
+                        slicedBatch.append(contentsOf: slicer.flushRemaining())
+                    }
+                }
+                if !slicedBatch.isEmpty {
+                    await lookaheadBuffer.enqueue(slicedBatch)
                 }
             } else {
-                // Local MP4 / MOV file: slice 6.0s windows ahead of playhead up to `now + horizonSeconds`
+                // Local MP4 / MOV file: slice 6.0s windows ahead of playhead in `[now - 0.5 .. now + 22s]`
                 let step: Double = 6.0
-                let baseSlot = Int(floor(now / step))
+                let baseSlot = max(0, Int(floor(max(0, now - 0.5) / step)))
                 let maxSlot = Int(floor((now + horizonSeconds) / step))
                 var nextSlot: Int? = nil
-                for slot in baseSlot...maxSlot {
-                    let key = "file:\(slot)"
-                    if !processedLookaheadKeys.contains(key) {
-                        nextSlot = slot
-                        break
+                if baseSlot <= maxSlot {
+                    for slot in baseSlot...maxSlot {
+                        let key = "file:\(slot)"
+                        if !processedLookaheadKeys.contains(key) {
+                            nextSlot = slot
+                            break
+                        }
                     }
                 }
                 guard let slot = nextSlot else {
-                    try? await Task.sleep(for: .milliseconds(320))
+                    let tail = slicer.flushRemaining()
+                    if !tail.isEmpty {
+                        await lookaheadBuffer.enqueue(tail)
+                    }
+                    try? await Task.sleep(for: .milliseconds(260))
                     continue
                 }
                 processedLookaheadKeys.insert("file:\(slot)")
@@ -1678,36 +2683,75 @@ final class LiveAudioSubtitleEngine {
                     startSeconds: winStart,
                     durationSeconds: step
                 ), !pcm.isEmpty {
-                    await transcribeAndInsertLookaheadWindow(
-                        token: token,
-                        samples16k: pcm,
-                        windowStart: winStart,
-                        windowEnd: winStart + Double(pcm.count) / 16_000.0
-                    )
+                    var windows = slicer.ingest(samples16k: pcm, chunkStart: winStart)
+                    if windows.isEmpty && winStart - now < 2.5 {
+                        windows.append(contentsOf: slicer.flushRemaining())
+                    }
+                    if !windows.isEmpty {
+                        await lookaheadBuffer.enqueue(windows)
+                    }
                 } else {
-                    try? await Task.sleep(for: .milliseconds(350))
+                    let tail = slicer.flushRemaining()
+                    if !tail.isEmpty {
+                        await lookaheadBuffer.enqueue(tail)
+                    }
+                    try? await Task.sleep(for: .milliseconds(300))
                 }
             }
         }
     }
 
-    private func transcribeAndInsertLookaheadWindow(
+    /// Stage 3 Consumer: Pops VAD-sliced utterance windows (`windowEnd >= now - 1.2s`), runs STT + Horizon-Gated Two-Tier Translation.
+    private func runLookaheadConsumerLoop(token: UInt64) async {
+        while !Task.isCancelled && sessionToken == token && isRunning {
+            let now = max(0, timeProvider?() ?? 0)
+            guard let window = await lookaheadBuffer.popNext(playhead: now) else {
+                if !pendingBatchCueUIDs.isEmpty {
+                    await flushPendingComfortableBatch(token: token)
+                }
+                try? await Task.sleep(for: .milliseconds(75))
+                continue
+            }
+
+            await processLookaheadUtteranceWindow(token: token, window: window)
+
+            let currentNow = max(0, timeProvider?() ?? 0)
+            let earliestPendingStart = pendingBatchCueUIDs.compactMap { uid in
+                dualCues.first(where: { $0.stableUID == uid })?.start
+            }.min() ?? .greatestFiniteMagnitude
+            let bufferEmpty = await lookaheadBuffer.isEmpty
+            if pendingBatchCueUIDs.count >= 4
+                || (pendingBatchCueUIDs.count >= 2 && bufferEmpty)
+                || (earliestPendingStart - currentNow < 3.4 && !pendingBatchCueUIDs.isEmpty) {
+                await flushPendingComfortableBatch(token: token)
+            }
+        }
+    }
+
+    private func processLookaheadUtteranceWindow(
         token: UInt64,
-        samples16k: [Float],
-        windowStart: Double,
-        windowEnd: Double
+        window: SlicedLookaheadUtterance
     ) async {
+        let samples16k = window.samples16k
+        let windowStart = window.start
+        let windowEnd = window.end
         guard sessionToken == token, isRunning, samples16k.count >= 2_400 else { return }
 
-        // Gate 1: Fast speech-band formant energy check (300–3400 Hz)
+        // Gate 1: Speech-band formant energy check (300–3400 Hz)
         guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: samples16k) else {
             return
         }
         SharedRecentVoiceBuffer.shared.record(slice: samples16k.suffix(min(28_800, samples16k.count)))
 
-        // Gate 2: On-device Silero VAD when installed (prevents uploading instrumental BGM to Cloud AI!)
-        if let vad = await LocalAIRuntimeEngine.shared.detectVoiceActivitySilero(samples16kMono: samples16k),
-           !vad.hasSpeech && vad.maxProbability < 0.32 {
+        let nowBeforeVAD = max(0, timeProvider?() ?? 0)
+        guard windowEnd >= nowBeforeVAD - 1.2 else { return }
+        let isUrgentWindow = (windowStart - nowBeforeVAD) < 3.2
+
+        // Gate 2: Single-pass Silero VAD (run AT MOST ONCE per window — never repeated inside SenseVoice!)
+        if let vad = await LocalAIRuntimeEngine.shared.detectVoiceActivitySilero(
+            samples16kMono: samples16k,
+            highPriority: isUrgentWindow
+        ), !vad.hasSpeech && vad.maxProbability < 0.30 {
             return
         }
 
@@ -1719,111 +2763,482 @@ final class LiveAudioSubtitleEngine {
         )
         let shouldTranslateVi = autoTranslateToVietnamese && language != .vietnamese
 
-        // 1) Cloud AI Multimodal / Whisper (`transcribeAudioClipSegments`)
+        // 1) Cloud AI Multimodal / Whisper
         if effRec == .cloudAI && ctx.hasConfiguredAI {
+            let lowerBase = ctx.aiConfig.baseURL.lowercased()
+            let isOneShotMultimodal = ctx.aiConfig.provider == .gemini
+                || ctx.aiConfig.provider == .antigravity
+                || lowerBase.contains("generativelanguage.googleapis.com")
+                || lowerBase.contains("cloudcode-pa.googleapis.com")
+                || lowerBase.contains("openrouter.ai")
+
             let wav = await Task.detached(priority: .userInitiated) {
                 Self.buildWAVData(monoSamples: samples16k, sampleRate: 16_000)
             }.value
+
             if let segs = try? await AIGatewayClient.shared.transcribeAudioClipSegments(
                 wavData: wav,
-                language: language.rawValue,
-                translateToVietnamese: shouldTranslateVi,
+                language: language.whisperCode,
+                translateToVietnamese: isOneShotMultimodal && shouldTranslateVi,
                 movieTitle: ctx.movieTitle,
                 context: ctx.storyContext,
                 using: ctx.aiConfig
             ) {
                 guard sessionToken == token, isRunning else { return }
-                isUsingAIForCurrentCaption = true
-                for seg in segs {
-                    let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(clean) else { continue }
+                for (segIdx, seg) in segs.enumerated() {
+                    let segText = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !segText.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(segText) else { continue }
+
+                    var rawOrig = (seg.originalText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                        ? seg.originalText!.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : segText
+                    if window.hasLeadingOverlap && segIdx == 0 {
+                        rawOrig = Self.deduplicateOverlapPrefix(previousText: lastLookaheadOriginalText, newText: rawOrig)
+                    }
+                    lastLookaheadOriginalText = rawOrig
+
                     let absStart = max(windowStart, windowStart + max(0, seg.start))
-                    let dur = max(1.1, min(windowEnd - absStart + 0.6, seg.end - seg.start))
-                    generatedCues = Self.mergeLiveCue(existing: generatedCues, text: clean, at: absStart, minDuration: dur)
+                    let rawEnd = absStart + max(1.1, min(windowEnd - absStart + 0.6, seg.end - seg.start))
+
+                    let alreadyTranslated = seg.isTranslatedToVietnamese
+                        && (seg.originalText != nil || Self.isLikelyVietnameseText(segText))
+                    if alreadyTranslated {
+                        isUsingAIForCurrentCaption = true
+                        _ = insertLookaheadCueWithClamp(
+                            token: token,
+                            start: absStart,
+                            end: rawEnd,
+                            originalText: rawOrig,
+                            preTranslatedVi: segText
+                        )
+                        if rawOrig != segText {
+                            recordTranslationHistory(source: rawOrig, translated: segText)
+                        }
+                    } else {
+                        await registerAndRouteLookaheadCueTranslation(
+                            token: token,
+                            start: absStart,
+                            end: rawEnd,
+                            originalText: rawOrig
+                        )
+                    }
                 }
                 syncPlayhead(at: timeProvider?() ?? windowStart)
                 return
             }
         }
 
-        // 2) Local SenseVoice ONNX
+        // 2) Local SenseVoice ONNX (`alreadyVADChecked: true` eliminates double Silero VAD!)
         if effRec == .localAI || canUseSenseVoiceForCurrentLanguage {
-            let subChunk = 4 * 16_000
-            var offset = 0
-            while offset < samples16k.count && sessionToken == token && isRunning {
-                let end = min(samples16k.count, offset + subChunk)
-                let slice = Array(samples16k[offset..<end])
-                offset = end
-                guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: slice) else { continue }
-                let absStart = windowStart + Double(end - slice.count) / 16_000.0
-                let dur = max(1.2, Double(slice.count) / 16_000.0)
-                if let rawText = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
-                    samples16kMono: slice,
-                    languageCode: language.rawValue
-                )?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !rawText.isEmpty,
-                   !AIGatewayClient.isLikelyHallucinatedTranscript(rawText) {
-                    let finalCueText = await translateLookaheadPhraseIfNeeded(rawText, ctx: ctx)
-                    guard sessionToken == token, isRunning else { return }
-                    let bucketKey = Int((absStart * 10.0).rounded())
-                    lookaheadOriginalsByCueStart[bucketKey] = rawText
-                    generatedCues = Self.mergeLiveCue(existing: generatedCues, text: finalCueText, at: absStart, minDuration: dur)
-                    syncPlayhead(at: timeProvider?() ?? windowStart)
+            if var rawText = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
+                samples16kMono: samples16k,
+                languageCode: language.rawValue,
+                alreadyVADChecked: true,
+                highPriority: isUrgentWindow
+            )?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawText.isEmpty,
+               !AIGatewayClient.isLikelyHallucinatedTranscript(rawText) {
+                guard sessionToken == token, isRunning else { return }
+                if window.hasLeadingOverlap {
+                    rawText = Self.deduplicateOverlapPrefix(previousText: lastLookaheadOriginalText, newText: rawText)
                 }
+                lastLookaheadOriginalText = rawText
+                let rawEnd = max(windowStart + 1.2, windowEnd)
+                await registerAndRouteLookaheadCueTranslation(
+                    token: token,
+                    start: windowStart,
+                    end: rawEnd,
+                    originalText: rawText
+                )
+                syncPlayhead(at: timeProvider?() ?? windowStart)
             }
             return
         }
 
-        // 3) Apple On-Device Speech Framework (`SFSpeechAudioBufferRecognitionRequest` on extracted PCM)
-        if let rec = recognizer ?? SFSpeechRecognizer(locale: Locale(identifier: language.rawValue)), rec.isAvailable {
+        // 3) Apple On-Device Speech Framework (`shouldReportPartialResults = true`, `>= 0.45s` segment pause splitting, partial rescue on timeout)
+        if let rec = recognizer ?? SFSpeechRecognizer(locale: Locale(identifier: language.localeIdentifier)), rec.isAvailable {
             let recognized = await Self.recognizePCMWindowWithAppleSpeech(recognizer: rec, samples16k: samples16k)
             guard sessionToken == token, isRunning else { return }
-            for item in recognized {
-                let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            for (itemIdx, item) in recognized.enumerated() {
+                var clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
-                let finalCueText = await translateLookaheadPhraseIfNeeded(clean, ctx: ctx)
-                guard sessionToken == token, isRunning else { return }
+                if window.hasLeadingOverlap && itemIdx == 0 {
+                    clean = Self.deduplicateOverlapPrefix(previousText: lastLookaheadOriginalText, newText: clean)
+                }
+                lastLookaheadOriginalText = clean
                 let absStart = windowStart + max(0, item.start)
-                let dur = max(1.2, item.duration)
-                let bucketKey = Int((absStart * 10.0).rounded())
-                lookaheadOriginalsByCueStart[bucketKey] = clean
-                generatedCues = Self.mergeLiveCue(existing: generatedCues, text: finalCueText, at: absStart, minDuration: dur)
+                let rawEnd = absStart + max(1.1, item.duration)
+                await registerAndRouteLookaheadCueTranslation(
+                    token: token,
+                    start: absStart,
+                    end: rawEnd,
+                    originalText: clean
+                )
             }
             syncPlayhead(at: timeProvider?() ?? windowStart)
         }
     }
 
-    private func translateLookaheadPhraseIfNeeded(_ phrase: String, ctx: LiveSTTTranslationContext) async -> String {
-        guard autoTranslateToVietnamese && language != .vietnamese else { return phrase }
+    private func insertLookaheadCueWithClamp(
+        token: UInt64,
+        start: Double,
+        end: Double,
+        originalText: String,
+        preTranslatedVi: String?
+    ) -> String {
+        let now = max(0, timeProvider?() ?? 0)
+        // Late-completion clamp: if STT finishes near/slightly after `cue.start`, ensure `cue.end >= max(now, cue.start) + 1.85`!
+        let clampedEnd: Double
+        if now >= start - 0.15 {
+            clampedEnd = max(end, max(now, start) + 1.85)
+        } else {
+            clampedEnd = max(start + 1.0, end)
+        }
+
+        let state: CueTranslationState
+        let trans: String?
+        if let preTranslatedVi, !preTranslatedVi.isEmpty {
+            trans = preTranslatedVi
+            state = .finalReady
+        } else if language == .vietnamese || Self.isLikelyVietnameseText(originalText) {
+            trans = originalText
+            state = .notNeeded
+        } else if autoTranslateToVietnamese {
+            trans = nil
+            state = .inFlight
+        } else {
+            trans = nil
+            state = .pending
+        }
+        _ = token
+        return upsertDualCue(
+            start: start,
+            end: clampedEnd,
+            originalText: originalText,
+            translatedText: trans,
+            state: state
+        )
+    }
+
+    /// Horizon-Gated Two-Tier Translation Router (`H2.2`):
+    /// - Already Vietnamese (`0ms`) -> immediate display without translation.
+    /// - `cue.start - playhead < 2.8s` -> fast Tier-1 Google Web (`<250ms` + immediate LLM fallback), then optional in-place Tier-2 LLM refinement on `.aiHybrid`.
+    /// - `cue.start - playhead >= 2.8s` -> batches `2–4` cues directly through configured translator.
+    private func registerAndRouteLookaheadCueTranslation(
+        token: UInt64,
+        start: Double,
+        end: Double,
+        originalText: String
+    ) async {
+        let uid = insertLookaheadCueWithClamp(
+            token: token,
+            start: start,
+            end: end,
+            originalText: originalText,
+            preTranslatedVi: nil
+        )
+        guard !uid.isEmpty else { return }
+        guard autoTranslateToVietnamese && language != .vietnamese && !Self.isLikelyVietnameseText(originalText) else {
+            return
+        }
+
+        let now = max(0, timeProvider?() ?? 0)
+        let leadSeconds = start - now
+        if leadSeconds < 2.8 {
+            Task { @MainActor [weak self] in
+                await self?.translateUrgentCueTwoTier(cueUID: uid, token: token)
+            }
+        } else {
+            pendingBatchCueUIDs.append(uid)
+            scheduleBatchCoalesceFlush(token: token)
+        }
+    }
+
+    private func scheduleBatchCoalesceFlush(token: UInt64) {
+        guard lookaheadBatchFlushTask == nil else { return }
+        lookaheadBatchFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard let self else { return }
+            self.lookaheadBatchFlushTask = nil
+            guard !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
+            if !self.pendingBatchCueUIDs.isEmpty {
+                await self.flushPendingComfortableBatch(token: token)
+            }
+        }
+    }
+
+    private func flushPendingComfortableBatch(token: UInt64) async {
+        lookaheadBatchFlushTask?.cancel()
+        lookaheadBatchFlushTask = nil
+        guard !pendingBatchCueUIDs.isEmpty else { return }
+        while !pendingBatchCueUIDs.isEmpty {
+            let takeCount = min(4, pendingBatchCueUIDs.count)
+            let batch = Array(pendingBatchCueUIDs.prefix(takeCount))
+            pendingBatchCueUIDs.removeFirst(takeCount)
+            await translateCueBatchInPlace(cueUIDs: batch, token: token)
+        }
+    }
+
+    /// Urgent (`< 2.8s` lead time) Two-Tier Translation:
+    /// Tier 1: Fast Google Web (`< 250ms`), falling back immediately to LLM `translateLiveSubtitle` if Google fails/429s.
+    /// Tier 2: Optional background LLM in-place refinement when `.aiHybrid` (or primary LLM when `.ai` if Google failed).
+    private func translateUrgentCueTwoTier(cueUID: String, token: UInt64) async {
+        guard !inFlightTranslationUIDs.contains(cueUID),
+              let cue = dualCues.first(where: { $0.stableUID == cueUID }) else { return }
+        let phrase = cue.originalText
+        guard !Self.isLikelyVietnameseText(phrase) else {
+            updateDualCueTranslation(stableUID: cueUID, translatedText: phrase, state: .notNeeded, isAI: false)
+            return
+        }
+
+        inFlightTranslationUIDs.insert(cueUID)
+        defer { inFlightTranslationUIDs.remove(cueUID) }
+
+        let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
         let effTrans = Self.resolveEffectiveTranslationEngine(
             preferred: translationEngine,
             hasConfiguredAI: ctx.hasConfiguredAI
         )
-        if (effTrans == .ai || effTrans == .aiHybrid) && ctx.hasConfiguredAI {
-            if let aiVi = try? await AIGatewayClient.shared.translateLiveSubtitle(
-                phrase: phrase,
-                sourceLanguage: language.title,
-                movieTitle: ctx.movieTitle,
-                context: ctx.storyContext,
-                recentHistory: recentTranslationHistory,
-                using: ctx.aiConfig
-            ) {
-                let clean = aiVi.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty {
-                    isUsingAIForCurrentCaption = true
-                    recordTranslationHistory(source: phrase, translated: clean)
-                    return clean
-                }
-            }
-        }
+        let promptLang = language.translationPromptName
+
+        // Tier 1: Fast Google Web (<250ms) so urgent subtitle lands before/on playhead
+        var tier1Succeeded = false
         if let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
            let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
            !first.isEmpty {
-            isUsingAIForCurrentCaption = false
-            recordTranslationHistory(source: phrase, translated: first)
-            return first
+            guard !Task.isCancelled else { return }
+            tier1Succeeded = true
+            let nextState: CueTranslationState = (effTrans == .aiHybrid && ctx.hasConfiguredAI) ? .tier1Ready : .finalReady
+            updateDualCueTranslation(stableUID: cueUID, translatedText: first, state: nextState, isAI: false)
+            if nextState == .finalReady {
+                recordTranslationHistory(source: phrase, translated: first)
+                return
+            }
         }
-        return phrase
+
+        // Tier 2 (or immediate fallback if Google Web failed/429'd!): LLM contextual translation
+        if ctx.hasConfiguredAI && (!tier1Succeeded || effTrans == .aiHybrid || effTrans == .ai) {
+            let historySnap = recentTranslationHistory
+            if let aiVi = try? await AIGatewayClient.shared.translateLiveSubtitle(
+                phrase: phrase,
+                sourceLanguage: promptLang,
+                movieTitle: ctx.movieTitle,
+                context: ctx.storyContext,
+                recentHistory: historySnap,
+                using: ctx.aiConfig
+            ) {
+                let clean = aiVi.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !Task.isCancelled {
+                    isUsingAIForCurrentCaption = true
+                    updateDualCueTranslation(stableUID: cueUID, translatedText: clean, state: .finalReady, isAI: true)
+                    recordTranslationHistory(source: phrase, translated: clean)
+                    return
+                }
+            }
+        }
+
+        _ = token
+        if !tier1Succeeded {
+            updateDualCueTranslation(stableUID: cueUID, translatedText: nil, state: .failed, isAI: false)
+        }
+    }
+
+    /// Comfortable Lookahead (`>= 2.8s` lead time) Batched Translation (2–4 cues per request).
+    private func translateCueBatchInPlace(cueUIDs: [String], token: UInt64) async {
+        let validPairs: [(uid: String, orig: String)] = cueUIDs.compactMap { uid in
+            guard !inFlightTranslationUIDs.contains(uid),
+                  let cue = dualCues.first(where: { $0.stableUID == uid }),
+                  cue.translatedText == nil else { return nil }
+            return (uid, cue.originalText)
+        }
+        guard !validPairs.isEmpty else { return }
+        if validPairs.count == 1 {
+            // Check if single remaining cue became urgent; otherwise still translate cleanly
+            let uid = validPairs[0].uid
+            if let cue = dualCues.first(where: { $0.stableUID == uid }),
+               cue.start - max(0, timeProvider?() ?? 0) < 2.8 {
+                await translateUrgentCueTwoTier(cueUID: uid, token: token)
+                return
+            }
+        }
+
+        for pair in validPairs { inFlightTranslationUIDs.insert(pair.uid) }
+        defer { for pair in validPairs { inFlightTranslationUIDs.remove(pair.uid) } }
+
+        let originals = validPairs.map(\.orig)
+        let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
+        let effTrans = Self.resolveEffectiveTranslationEngine(
+            preferred: translationEngine,
+            hasConfiguredAI: ctx.hasConfiguredAI
+        )
+
+        if (effTrans == .ai || effTrans == .aiHybrid) && ctx.hasConfiguredAI {
+            var storyCtx = ctx.storyContext ?? StoryAIContext(storyID: "cinema-live:\(ctx.movieTitle)")
+            if storyCtx.genrePrompt.isEmpty && !ctx.movieTitle.isEmpty {
+                storyCtx.genrePrompt = "Phụ đề phim điện ảnh / anime: \(ctx.movieTitle). Ngắn gọn, tự nhiên, đúng khẩu ngữ nhân vật."
+            }
+            let prevCtx: String? = recentTranslationHistory.isEmpty
+                ? nil
+                : recentTranslationHistory.suffix(4).map { "\($0.source) -> \($0.translated)" }.joined(separator: "\n")
+
+            if let aiBatch = try? await AIGatewayClient.shared.translate(
+                segments: originals,
+                context: storyCtx,
+                previousContext: prevCtx,
+                using: ctx.aiConfig,
+                targetLanguageName: "tiếng Việt"
+            ), aiBatch.count == validPairs.count {
+                guard !Task.isCancelled else { return }
+                var allNonEmpty = true
+                for (i, pair) in validPairs.enumerated() {
+                    let clean = aiBatch[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        isUsingAIForCurrentCaption = true
+                        updateDualCueTranslation(stableUID: pair.uid, translatedText: clean, state: .finalReady, isAI: true)
+                        recordTranslationHistory(source: pair.orig, translated: clean)
+                    } else {
+                        allNonEmpty = false
+                    }
+                }
+                if allNonEmpty { return }
+            }
+        }
+
+        // Google Web batch (primary for `.googleFast` or fallback when LLM batch fails)
+        let remainingPairs = validPairs.filter { pair in
+            dualCues.first(where: { $0.stableUID == pair.uid })?.translatedText == nil
+        }
+        guard !remainingPairs.isEmpty else { return }
+        let remOriginals = remainingPairs.map(\.orig)
+
+        if let googleBatch = try? await NonAITranslator.translateGoogleWeb(remOriginals, targetLang: "vi"),
+           googleBatch.count == remainingPairs.count {
+            guard !Task.isCancelled else { return }
+            for (i, pair) in remainingPairs.enumerated() {
+                let clean = googleBatch[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    updateDualCueTranslation(stableUID: pair.uid, translatedText: clean, state: .finalReady, isAI: false)
+                    recordTranslationHistory(source: pair.orig, translated: clean)
+                } else {
+                    updateDualCueTranslation(stableUID: pair.uid, translatedText: nil, state: .failed, isAI: false)
+                }
+            }
+            return
+        }
+
+        // Last-resort fallback if `.googleFast` failed/429'd and AI is configured
+        if effTrans == .googleFast && ctx.hasConfiguredAI {
+            for pair in remainingPairs {
+                if Task.isCancelled { return }
+                if let aiVi = try? await AIGatewayClient.shared.translateLiveSubtitle(
+                    phrase: pair.orig,
+                    sourceLanguage: language.translationPromptName,
+                    movieTitle: ctx.movieTitle,
+                    context: ctx.storyContext,
+                    recentHistory: recentTranslationHistory,
+                    using: ctx.aiConfig
+                ) {
+                    let clean = aiVi.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        updateDualCueTranslation(stableUID: pair.uid, translatedText: clean, state: .finalReady, isAI: true)
+                        recordTranslationHistory(source: pair.orig, translated: clean)
+                        continue
+                    }
+                }
+                updateDualCueTranslation(stableUID: pair.uid, translatedText: nil, state: .failed, isAI: false)
+            }
+            return
+        }
+
+        for pair in remainingPairs {
+            updateDualCueTranslation(stableUID: pair.uid, translatedText: nil, state: .failed, isAI: false)
+        }
+    }
+
+    // MARK: - Apple Speech Lookahead Recognition (`shouldReportPartialResults = true` + `>= 0.45s` Pause Splitting)
+
+    private struct AppleSpeechSegmentSnap: Sendable {
+        let substring: String
+        let timestamp: Double
+        let duration: Double
+        let utf16Location: Int
+        let utf16Length: Int
+    }
+
+    private final class LatestAppleSpeechSnapshotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var formatted: String = ""
+        private var segments: [AppleSpeechSegmentSnap] = []
+
+        func update(formatted: String, segments: [AppleSpeechSegmentSnap]) {
+            guard !formatted.isEmpty else { return }
+            lock.lock()
+            self.formatted = formatted
+            self.segments = segments
+            lock.unlock()
+        }
+
+        func load() -> (formatted: String, segments: [AppleSpeechSegmentSnap]) {
+            lock.lock()
+            let res = (formatted, segments)
+            lock.unlock()
+            return res
+        }
+    }
+
+    private nonisolated static func splitAppleSpeechTimedCues(
+        formatted: String,
+        segments: [AppleSpeechSegmentSnap],
+        fallbackDuration: Double,
+        pauseThreshold: Double = 0.45
+    ) -> [(start: Double, duration: Double, text: String)] {
+        let trimmedAll = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAll.isEmpty else { return [] }
+        guard !segments.isEmpty else {
+            return [(0, max(1.1, fallbackDuration), trimmedAll)]
+        }
+
+        let ns = formatted as NSString
+        let totalUTF16 = ns.length
+        var results: [(start: Double, duration: Double, text: String)] = []
+
+        var groupStartIdx = 0
+        func flushGroup(upToInclusive endIdx: Int) {
+            guard groupStartIdx <= endIdx, endIdx < segments.count else { return }
+            let firstSeg = segments[groupStartIdx]
+            let lastSeg = segments[endIdx]
+            let startSec = max(0, firstSeg.timestamp)
+            let lastEndSec = max(startSec + 0.5, lastSeg.timestamp + max(0.25, lastSeg.duration))
+
+            let textSlice: String
+            let rStart = firstSeg.utf16Location
+            let rEnd = lastSeg.utf16Location + lastSeg.utf16Length
+            if rStart >= 0 && rEnd > rStart && rEnd <= totalUTF16 {
+                textSlice = ns.substring(with: NSRange(location: rStart, length: rEnd - rStart))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                textSlice = segments[groupStartIdx...endIdx]
+                    .map(\.substring)
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !textSlice.isEmpty {
+                results.append((startSec, max(1.0, lastEndSec - startSec), textSlice))
+            }
+        }
+
+        for idx in 1..<segments.count {
+            let prev = segments[idx - 1]
+            let cur = segments[idx]
+            let prevEnd = prev.timestamp + max(0.08, prev.duration)
+            let gap = cur.timestamp - prevEnd
+            if gap >= pauseThreshold {
+                flushGroup(upToInclusive: idx - 1)
+                groupStartIdx = idx
+            }
+        }
+        flushGroup(upToInclusive: segments.count - 1)
+        return results.isEmpty ? [(0, max(1.1, fallbackDuration), trimmedAll)] : results
     }
 
     private nonisolated static func recognizePCMWindowWithAppleSpeech(
@@ -1843,7 +3258,7 @@ final class LiveAudioSubtitleEngine {
             }
         }
         let req = SFSpeechAudioBufferRecognitionRequest()
-        req.shouldReportPartialResults = false
+        req.shouldReportPartialResults = true
         req.taskHint = .dictation
         if recognizer.supportsOnDeviceRecognition {
             req.requiresOnDeviceRecognition = true
@@ -1854,28 +3269,62 @@ final class LiveAudioSubtitleEngine {
         req.append(pcm)
         req.endAudio()
 
+        let windowDur = Double(samples16k.count) / 16_000.0
+        let latestBox = LatestAppleSpeechSnapshotBox()
+
         return await withCheckedContinuation { cont in
             let resumed = Atomic<Bool>(false)
             let task = recognizer.recognitionTask(with: req) { result, error in
-                if let result, result.isFinal {
-                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let segs = result.bestTranscription.segments
-                    let firstStart = segs.first?.timestamp ?? 0
-                    let lastEnd = segs.last.map { $0.timestamp + max(0.4, $0.duration) } ?? (Double(samples16k.count) / 16_000.0)
-                    if resumed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged {
-                        cont.resume(returning: text.isEmpty ? [] : [(firstStart, max(1.2, lastEnd - firstStart), text)])
+                if let result {
+                    let text = result.bestTranscription.formattedString
+                    let snaps = result.bestTranscription.segments.map { seg in
+                        AppleSpeechSegmentSnap(
+                            substring: seg.substring,
+                            timestamp: seg.timestamp,
+                            duration: seg.duration,
+                            utf16Location: seg.substringRange.location,
+                            utf16Length: seg.substringRange.length
+                        )
                     }
-                } else if error != nil {
+                    latestBox.update(formatted: text, segments: snaps)
+                    if result.isFinal {
+                        if resumed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged {
+                            let cues = Self.splitAppleSpeechTimedCues(
+                                formatted: text,
+                                segments: snaps,
+                                fallbackDuration: windowDur,
+                                pauseThreshold: 0.45
+                            )
+                            cont.resume(returning: cues)
+                        }
+                        return
+                    }
+                }
+                if error != nil {
                     if resumed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged {
-                        cont.resume(returning: [])
+                        let partial = latestBox.load()
+                        let cues = Self.splitAppleSpeechTimedCues(
+                            formatted: partial.formatted,
+                            segments: partial.segments,
+                            fallbackDuration: windowDur,
+                            pauseThreshold: 0.45
+                        )
+                        cont.resume(returning: cues)
                     }
                 }
             }
             Task {
-                try? await Task.sleep(for: .seconds(6))
+                try? await Task.sleep(for: .milliseconds(4800))
                 if resumed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged {
                     task.cancel()
-                    cont.resume(returning: [])
+                    let partial = latestBox.load()
+                    let cues = Self.splitAppleSpeechTimedCues(
+                        formatted: partial.formatted,
+                        segments: partial.segments,
+                        fallbackDuration: windowDur,
+                        pauseThreshold: 0.45
+                    )
+                    cont.resume(returning: cues)
                 }
             }
         }
@@ -1889,8 +3338,8 @@ final class LiveAudioSubtitleEngine {
         isPlaying: (@MainActor () -> Bool)? = nil,
         getCurrentTime: @escaping @MainActor () -> Double
     ) async {
-        // Automatically promote HLS or Local MP4 to Ahead-of-Playhead Stream Extractor!
-        if let streamURL, (HLSAdCleaner.isHLSURL(streamURL) || streamURL.isFileURL) {
+        // Automatically promote HLS (including MIME-sniffed `#EXTM3U`!) or Local MP4 to Ahead-of-Playhead Stream Extractor!
+        if let streamURL, (Self.isEffectiveHLSStream(streamURL) || streamURL.isFileURL) {
             await startLiveSubtitles(
                 streamURL: streamURL,
                 isUsingVLC: false,
@@ -1948,7 +3397,7 @@ final class LiveAudioSubtitleEngine {
             statusMessage = "Chưa cấp quyền Nhận dạng giọng nói trong Cài đặt iOS"
             return
         }
-        let loc = Locale(identifier: language.rawValue)
+        let loc = Locale(identifier: language.localeIdentifier)
         guard let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable else {
             statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
             return
@@ -1973,30 +3422,44 @@ final class LiveAudioSubtitleEngine {
 
     private func attachSenseVoiceLiveStream(token: UInt64) {
         let langCode = language.rawValue
-        feeder.setUtteranceCallback { [weak self] window, _ in
+        feeder.setUtteranceCallback { [weak self] window, utteranceDur, seqID in
             guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: window) else { return }
             Task {
+                let capturedTime: Double = await MainActor.run { [weak self] in
+                    max(0, (self?.timeProvider?() ?? 0) - utteranceDur * 0.7)
+                }
                 guard let text = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
                     samples16kMono: window,
-                    languageCode: langCode
+                    languageCode: langCode,
+                    alreadyVADChecked: false,
+                    highPriority: true
                 ), !text.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(text) else {
                     return
                 }
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionToken == token, self.isRunning else { return }
-                    self.handleTranscriptUpdate(text, isFinal: true)
+                    self.handleOrderedInternalTapUtterance(
+                        seqID: seqID,
+                        capturedTime: capturedTime,
+                        duration: max(1.6, utteranceDur),
+                        originalText: text,
+                        preTranslatedVi: nil,
+                        isFromAI: false
+                    )
                 }
             }
         }
     }
 
     private func attachCloudAIInternalTapStream(token: UInt64) {
-        let langCode = language.rawValue
-        feeder.setUtteranceCallback { [weak self] window, utteranceDur in
+        let whisperLang = language.whisperCode
+        feeder.setUtteranceCallback { [weak self] window, utteranceDur, seqID in
             guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: window) else { return }
             Task {
-                if let vad = await LocalAIRuntimeEngine.shared.detectVoiceActivitySilero(samples16kMono: window),
-                   !vad.hasSpeech && vad.maxProbability < 0.32 {
+                if let vad = await LocalAIRuntimeEngine.shared.detectVoiceActivitySilero(
+                    samples16kMono: window,
+                    highPriority: true
+                ), !vad.hasSpeech && vad.maxProbability < 0.30 {
                     return
                 }
                 let (ctx, shouldTrans, nowTime): (LiveSTTTranslationContext, Bool, Double) = await MainActor.run { [weak self] in
@@ -2007,35 +3470,156 @@ final class LiveAudioSubtitleEngine {
                     return (c, tr, t)
                 }
                 guard ctx.hasConfiguredAI else { return }
+
+                let lowerBase = ctx.aiConfig.baseURL.lowercased()
+                let isOneShotMultimodal = ctx.aiConfig.provider == .gemini
+                    || ctx.aiConfig.provider == .antigravity
+                    || lowerBase.contains("generativelanguage.googleapis.com")
+                    || lowerBase.contains("cloudcode-pa.googleapis.com")
+                    || lowerBase.contains("openrouter.ai")
+
                 let wav = Self.buildWAVData(monoSamples: window, sampleRate: 16_000)
                 guard let segs = try? await AIGatewayClient.shared.transcribeAudioClipSegments(
                     wavData: wav,
-                    language: langCode,
-                    translateToVietnamese: shouldTrans,
+                    language: whisperLang,
+                    translateToVietnamese: isOneShotMultimodal && shouldTrans,
                     movieTitle: ctx.movieTitle,
                     context: ctx.storyContext,
                     using: ctx.aiConfig
                 ), !segs.isEmpty else {
                     return
                 }
-                let joined = segs
+
+                let validSegs = segs.filter {
+                    let t = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !t.isEmpty && !AIGatewayClient.isLikelyHallucinatedTranscript(t)
+                }
+                guard !validSegs.isEmpty else { return }
+
+                let joinedText = validSegs
                     .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty && !AIGatewayClient.isLikelyHallucinatedTranscript($0) }
                     .joined(separator: " ")
-                guard !joined.isEmpty else { return }
+                let joinedOrig = validSegs
+                    .map {
+                        let o = ($0.originalText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        return o.isEmpty ? $0.text.trimmingCharacters(in: .whitespacesAndNewlines) : o
+                    }
+                    .joined(separator: " ")
+                let didTranslateAll = validSegs.allSatisfy {
+                    $0.isTranslatedToVietnamese && ($0.originalText != nil || Self.isLikelyVietnameseText($0.text))
+                }
+
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionToken == token, self.isRunning else { return }
-                    self.isUsingAIForCurrentCaption = true
-                    self.liveText = joined
-                    self.translatedLiveText = ""
-                    self.scheduleCaptionTTL(token: token)
-                    self.generatedCues = Self.mergeLiveCue(
-                        existing: self.generatedCues,
-                        text: joined,
-                        at: nowTime,
-                        minDuration: max(1.8, utteranceDur)
+                    self.handleOrderedInternalTapUtterance(
+                        seqID: seqID,
+                        capturedTime: nowTime,
+                        duration: max(1.8, utteranceDur),
+                        originalText: joinedOrig,
+                        preTranslatedVi: didTranslateAll ? joinedText : nil,
+                        isFromAI: didTranslateAll
                     )
                 }
+            }
+        }
+    }
+
+    /// Ordered `utteranceSeqID` gate for internal-tap STT:
+    /// Always records the cue on the timeline, but never allows an older slow task (`seqID < lastCommittedTapUtteranceSeqID`)
+    /// to overwrite a newer utterance on the live caption HUD!
+    private func handleOrderedInternalTapUtterance(
+        seqID: UInt64,
+        capturedTime: Double,
+        duration: Double,
+        originalText: String,
+        preTranslatedVi: String?,
+        isFromAI: Bool
+    ) {
+        let trimmedOrig = originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOrig.isEmpty else { return }
+
+        let isAlreadyVi = language == .vietnamese || Self.isLikelyVietnameseText(trimmedOrig)
+        let effectivePreVi = isAlreadyVi ? trimmedOrig : preTranslatedVi
+        let initialState: CueTranslationState = {
+            if isAlreadyVi { return .notNeeded }
+            if let v = effectivePreVi, !v.isEmpty { return .finalReady }
+            return autoTranslateToVietnamese ? .inFlight : .pending
+        }()
+
+        let uid = upsertDualCue(
+            start: capturedTime,
+            end: capturedTime + max(1.6, duration),
+            originalText: trimmedOrig,
+            translatedText: effectivePreVi,
+            state: initialState
+        )
+        if let v = effectivePreVi, !v.isEmpty, !isAlreadyVi {
+            recordTranslationHistory(source: trimmedOrig, translated: v)
+        }
+
+        // If out-of-order older utterance arrived late, translate its timeline cue silently in background without clobbering newer HUD!
+        guard seqID >= lastCommittedTapUtteranceSeqID else {
+            if initialState == .inFlight, !uid.isEmpty {
+                let token = sessionToken
+                Task { @MainActor [weak self] in
+                    await self?.translateUrgentCueTwoTier(cueUID: uid, token: token)
+                }
+            }
+            return
+        }
+
+        lastCommittedTapUtteranceSeqID = seqID
+        nextTapSpeakableCounter &+= 1
+        activeSpeakableID = "tap-utt-\(nextTapSpeakableCounter)"
+        isCurrentLiveCaptionCommitted = true
+        activeTapDualCueUID = uid.isEmpty ? nil : uid
+
+        // Preserve previous translated caption for <450ms flash suppression before switching `liveText`
+        if !translatedLiveText.isEmpty && !translatedLiveText.hasPrefix("[Chưa dịch]") {
+            heldTranslatedCaption = (primary: translatedLiveText, secondary: liveText)
+        }
+
+        liveText = trimmedOrig
+        scheduleCaptionTTL(token: sessionToken)
+
+        if let v = effectivePreVi, !v.isEmpty {
+            if isAlreadyVi {
+                translatedLiveText = ""
+                isUsingAIForCurrentCaption = false
+            } else {
+                translatedLiveText = v
+                isUsingAIForCurrentCaption = isFromAI
+                heldTranslatedCaption = (primary: v, secondary: trimmedOrig)
+            }
+            liveTranslationInFlight = false
+            liveTranslationFailed = false
+            return
+        }
+
+        guard autoTranslateToVietnamese && language != .vietnamese else {
+            translatedLiveText = ""
+            liveTranslationInFlight = false
+            liveTranslationFailed = false
+            isUsingAIForCurrentCaption = false
+            return
+        }
+
+        translatedLiveText = ""
+        liveTranslationFailed = false
+        armLiveTranslationFlashGuard(token: sessionToken)
+        lastTranslatedSource = trimmedOrig
+        scheduleLiveTranslation(for: trimmedOrig, isFinal: true, associatedCueUID: uid.isEmpty ? nil : uid)
+    }
+
+    private func armLiveTranslationFlashGuard(token: UInt64) {
+        liveTranslationInFlight = true
+        liveTranslationFlashWaitExpired = false
+        flashWaitGuardTask?.cancel()
+        flashWaitGuardTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self, !Task.isCancelled, self.sessionToken == token else { return }
+            if self.liveTranslationInFlight {
+                self.liveTranslationFlashWaitExpired = true
             }
         }
     }
@@ -2060,25 +3644,43 @@ final class LiveAudioSubtitleEngine {
         }
 
         if useSenseVoice {
+            var slicer = VADSpeechBoundarySlicer()
+            var windows = slicer.ingest(samples16k: samples, chunkStart: 0)
+            windows.append(contentsOf: slicer.flushRemaining())
             var cues: [SubtitleCue] = []
-            let chunkSamples = 4 * 16_000
-            var offset = 0
             let langCode = language.rawValue
-            while offset < samples.count && !Task.isCancelled {
-                let end = min(samples.count, offset + chunkSamples)
-                let slice = Array(samples[offset..<end])
-                let startSec = Double(offset) / 16_000.0
-                let durSec = Double(end - offset) / 16_000.0
-                offset = end
-                guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: slice) else { continue }
-                if let text = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(samples16kMono: slice, languageCode: langCode),
-                   !text.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(text) {
-                    cues.append(SubtitleCue(id: cues.count + 1, start: startSec, end: startSec + max(1.0, durSec), text: text))
+            var prevOrig = ""
+            for win in windows where !Task.isCancelled {
+                guard SpeechBandEnergyAnalyzer.containsLikelySpeech(samples16k: win.samples16k) else { continue }
+                if var text = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
+                    samples16kMono: win.samples16k,
+                    languageCode: langCode
+                ), !text.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(text) {
+                    if win.hasLeadingOverlap {
+                        text = Self.deduplicateOverlapPrefix(previousText: prevOrig, newText: text)
+                    }
+                    prevOrig = text
+                    cues.append(SubtitleCue(
+                        id: cues.count + 1,
+                        start: win.start,
+                        end: max(win.start + 1.1, win.end),
+                        text: text
+                    ))
                 }
             }
             if cues.isEmpty {
                 statusMessage = "SenseVoice không phát hiện lời thoại trong đoạn đầu"
             } else {
+                dualCues = cues.enumerated().map { idx, c in
+                    DualTextLiveCue(
+                        stableUID: "offline-\(idx + 1)",
+                        start: c.start,
+                        end: c.end,
+                        originalText: c.text,
+                        translatedText: nil,
+                        state: .pending
+                    )
+                }
                 generatedCues = cues
                 statusMessage = "SenseVoice AI đã tạo \(cues.count) câu phụ đề offline"
             }
@@ -2093,7 +3695,7 @@ final class LiveAudioSubtitleEngine {
         do {
             let segs = try await AIGatewayClient.shared.transcribeAudioClipSegments(
                 wavData: wav,
-                language: language.rawValue,
+                language: language.whisperCode,
                 translateToVietnamese: shouldTranslate,
                 movieTitle: ctx.movieTitle,
                 context: ctx.storyContext,
@@ -2108,11 +3710,21 @@ final class LiveAudioSubtitleEngine {
                 )
             }
             if !cues.isEmpty {
+                dualCues = segs.enumerated().map { idx, seg in
+                    DualTextLiveCue(
+                        stableUID: "offline-\(idx + 1)",
+                        start: max(0, seg.start),
+                        end: max(seg.start + 1.0, seg.end),
+                        originalText: seg.originalText ?? seg.text,
+                        translatedText: seg.isTranslatedToVietnamese ? seg.text : nil,
+                        state: seg.isTranslatedToVietnamese ? .finalReady : .pending
+                    )
+                }
                 generatedCues = cues
                 statusMessage = "AI đã tạo \(cues.count) câu phụ đề"
                 return cues
             }
-            let srt = try await AIGatewayClient.shared.transcribeAudio(wavData: wav, language: language.rawValue, using: config)
+            let srt = try await AIGatewayClient.shared.transcribeAudio(wavData: wav, language: language.whisperCode, using: config)
             let parsed = SubtitleParser.parse(srt)
             if parsed.isEmpty {
                 statusMessage = "AI không nhận được lời thoại"
@@ -2133,8 +3745,14 @@ final class LiveAudioSubtitleEngine {
         dsp?.setSpeechCaptureEnabled(false)
         boundDSP?.setSpeechCaptureEnabled(false)
         feeder.stopDraining()
-        lookaheadTask?.cancel()
-        lookaheadTask = nil
+        lookaheadProducerTask?.cancel()
+        lookaheadProducerTask = nil
+        lookaheadConsumerTask?.cancel()
+        lookaheadConsumerTask = nil
+        lookaheadBatchFlushTask?.cancel()
+        lookaheadBatchFlushTask = nil
+        backfillTranslateTask?.cancel()
+        backfillTranslateTask = nil
         playheadSyncTask?.cancel()
         playheadSyncTask = nil
         rotationTask?.cancel()
@@ -2147,7 +3765,14 @@ final class LiveAudioSubtitleEngine {
         fastTranslateTask = nil
         aiTranslateTask?.cancel()
         aiTranslateTask = nil
+        flashWaitGuardTask?.cancel()
+        flashWaitGuardTask = nil
+        applePauseCommitTask?.cancel()
+        applePauseCommitTask = nil
         removeAudioSessionObservers()
+
+        pendingBatchCueUIDs.removeAll()
+        inFlightTranslationUIDs.removeAll()
 
         feeder.setRequest(nil)
         activeRequest?.endAudio()
@@ -2158,6 +3783,15 @@ final class LiveAudioSubtitleEngine {
         isRunning = false
         isUsingAIForCurrentCaption = false
         consecutiveErrorCount = 0
+        lastCommittedTapUtteranceSeqID = 0
+        activeTapDualCueUID = nil
+        activeSpeakableID = ""
+        isCurrentLiveCaptionCommitted = false
+        committedAppleUTF16Offset = 0
+        liveTranslationInFlight = false
+        liveTranslationFlashWaitExpired = false
+        liveTranslationFailed = false
+        heldTranslatedCaption = nil
         liveText = ""
         translatedLiveText = ""
         lastTranslatedSource = ""
@@ -2174,12 +3808,18 @@ final class LiveAudioSubtitleEngine {
             let playing = self.playingProvider?() ?? true
             guard playing else { return }
             if dsp.speechFramesCaptured == startFrames {
-                if let url = fallbackStreamURL, (HLSAdCleaner.isHLSURL(url) || url.isFileURL || MeineHLSResourceLoader.shared.segmentTable(forStreamURL: url) != nil) {
+                if let url = fallbackStreamURL, (Self.isEffectiveHLSStream(url) || url.isFileURL) {
                     let tp = self.timeProvider ?? { 0 }
                     let pp = self.playingProvider
+                    let bp = self.bufferingProvider
+                    let rp = self.rateProvider
+                    let bep = self.bufferedEndProvider
                     self.stop(dsp: dsp)
                     self.timeProvider = tp
                     self.playingProvider = pp
+                    self.bufferingProvider = bp
+                    self.rateProvider = rp
+                    self.bufferedEndProvider = bep
                     await self.startStreamLookahead(streamURL: url, isHLS: !url.isFileURL)
                 } else {
                     self.statusMessage = "Luồng này mã hóa âm thanh cứng (không dùng Micro để giữ âm lượng gốc) — gợi ý bật Dịch Hardsub OCR"
@@ -2225,7 +3865,7 @@ final class LiveAudioSubtitleEngine {
         notificationObservers.removeAll()
     }
 
-    // MARK: - Internal Tap Apple Speech Window Rotation
+    // MARK: - Internal Tap Apple Speech Window Rotation & Incremental `>= 0.65s` Pause Clause Commits
 
     private func beginRecognitionWindow(token: UInt64, gracefulClosePrevious: Bool) {
         guard token == sessionToken, isRunning, let recognizer else { return }
@@ -2233,6 +3873,9 @@ final class LiveAudioSubtitleEngine {
         windowToken &+= 1
         let wToken = windowToken
         windowStartedAt = Date()
+        committedAppleUTF16Offset = 0
+        applePauseCommitTask?.cancel()
+        applePauseCommitTask = nil
 
         let previousRequest = activeRequest
         let previousTask = activeTask
@@ -2262,8 +3905,18 @@ final class LiveAudioSubtitleEngine {
         activeTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
             let transcript = result?.bestTranscription.formattedString ?? ""
+            let segSnaps: [AppleSpeechSegmentSnap] = result?.bestTranscription.segments.map { seg in
+                AppleSpeechSegmentSnap(
+                    substring: seg.substring,
+                    timestamp: seg.timestamp,
+                    duration: seg.duration,
+                    utf16Location: seg.substringRange.location,
+                    utf16Length: seg.substringRange.length
+                )
+            } ?? []
             let isFinal = result?.isFinal ?? false
             let hasError = error != nil
+
             Task { @MainActor [weak self] in
                 guard let self,
                       self.sessionToken == token,
@@ -2272,7 +3925,13 @@ final class LiveAudioSubtitleEngine {
 
                 if !transcript.isEmpty {
                     self.consecutiveErrorCount = 0
-                    self.handleTranscriptUpdate(transcript, isFinal: isFinal)
+                    self.processAppleSpeechInternalTapPartial(
+                        fullTranscript: transcript,
+                        segments: segSnaps,
+                        isFinal: isFinal,
+                        token: token,
+                        windowToken: wToken
+                    )
                 }
 
                 if isFinal {
@@ -2295,6 +3954,80 @@ final class LiveAudioSubtitleEngine {
         }
     }
 
+    /// Incrementally commits completed clauses on `>= 0.65s` `SFTranscriptionSegment` pauses (and post-voice silence >= 650ms)
+    /// instead of accumulating 48 seconds of `suffix(96)` text.
+    private func processAppleSpeechInternalTapPartial(
+        fullTranscript: String,
+        segments: [AppleSpeechSegmentSnap],
+        isFinal: Bool,
+        token: UInt64,
+        windowToken wToken: UInt64
+    ) {
+        let ns = fullTranscript as NSString
+        let totalLen = ns.length
+        if committedAppleUTF16Offset > totalLen {
+            // Apple Speech revised an earlier token shorter than our offset: clamp safely to nearest segment start
+            committedAppleUTF16Offset = 0
+        }
+
+        // 1) Check for internal segment pauses >= 0.65s after `committedAppleUTF16Offset`
+        if segments.count >= 2 {
+            for i in 1..<segments.count {
+                let prev = segments[i - 1]
+                let cur = segments[i]
+                let prevEndUTF16 = prev.utf16Location + prev.utf16Length
+                guard prevEndUTF16 > committedAppleUTF16Offset, prevEndUTF16 <= totalLen else { continue }
+                let prevEndSec = prev.timestamp + max(0.08, prev.duration)
+                if cur.timestamp - prevEndSec >= 0.65 {
+                    let clause = ns.substring(
+                        with: NSRange(location: committedAppleUTF16Offset, length: prevEndUTF16 - committedAppleUTF16Offset)
+                    ).trimmingCharacters(in: .whitespacesAndNewlines)
+                    committedAppleUTF16Offset = min(totalLen, cur.utf16Location)
+                    if !clause.isEmpty {
+                        handleTranscriptUpdate(clause, isFinal: true)
+                    }
+                }
+            }
+        }
+
+        // 2) Remaining uncommitted active clause
+        guard committedAppleUTF16Offset < totalLen else {
+            applePauseCommitTask?.cancel()
+            applePauseCommitTask = nil
+            return
+        }
+        let activeClause = ns.substring(from: committedAppleUTF16Offset)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !activeClause.isEmpty else { return }
+
+        if isFinal {
+            applePauseCommitTask?.cancel()
+            applePauseCommitTask = nil
+            committedAppleUTF16Offset = totalLen
+            handleTranscriptUpdate(activeClause, isFinal: true)
+            return
+        }
+
+        handleTranscriptUpdate(activeClause, isFinal: false)
+
+        // 3) Schedule >= 650ms post-speech pause commit so trailing clause commits promptly when speaker pauses
+        let snapshotLen = totalLen
+        let snapshotClause = activeClause
+        applePauseCommitTask?.cancel()
+        applePauseCommitTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(660))
+            guard let self,
+                  !Task.isCancelled,
+                  self.sessionToken == token,
+                  self.windowToken == wToken,
+                  self.isRunning else { return }
+            if self.feeder.msSinceLastVoice >= 620 && self.committedAppleUTF16Offset < snapshotLen {
+                self.committedAppleUTF16Offset = snapshotLen
+                self.handleTranscriptUpdate(snapshotClause, isFinal: true)
+            }
+        }
+    }
+
     private func startSessionRotationLoop(token: UInt64) {
         rotationTask?.cancel()
         rotationTask = Task { @MainActor [weak self] in
@@ -2305,8 +4038,8 @@ final class LiveAudioSubtitleEngine {
                     self.feeder.setPlaybackActive(playing)
                 }
                 let age = Date().timeIntervalSince(self.windowStartedAt)
-                let naturalPause = age >= 32 && self.feeder.msSinceLastVoice >= 650
-                if naturalPause || age >= 48 {
+                let naturalPause = age >= 28 && self.feeder.msSinceLastVoice >= 650
+                if naturalPause || age >= 46 {
                     self.beginRecognitionWindow(token: token, gracefulClosePrevious: true)
                 }
             }
@@ -2320,6 +4053,11 @@ final class LiveAudioSubtitleEngine {
             guard let self, !Task.isCancelled, self.sessionToken == token else { return }
             self.liveText = ""
             self.translatedLiveText = ""
+            self.activeSpeakableID = ""
+            self.isCurrentLiveCaptionCommitted = false
+            self.liveTranslationInFlight = false
+            self.liveTranslationFailed = false
+            self.heldTranslatedCaption = nil
         }
     }
 
@@ -2327,8 +4065,8 @@ final class LiveAudioSubtitleEngine {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let displaySlice: String = {
-            if trimmed.count <= 96 { return trimmed }
-            let tail = trimmed.suffix(96)
+            if trimmed.count <= 140 { return trimmed }
+            let tail = trimmed.suffix(140)
             if let spaceIdx = tail.firstIndex(where: { $0 == " " || $0 == "、" || $0 == "。" || $0 == "," || $0 == "." }) {
                 let after = tail[tail.index(after: spaceIdx)...].trimmingCharacters(in: .whitespaces)
                 if !after.isEmpty { return after }
@@ -2336,28 +4074,68 @@ final class LiveAudioSubtitleEngine {
             return String(tail)
         }()
 
+        let isNewPhrase = (displaySlice != liveText)
+        if isNewPhrase && !translatedLiveText.isEmpty && !translatedLiveText.hasPrefix("[Chưa dịch]") {
+            heldTranslatedCaption = (primary: translatedLiveText, secondary: liveText)
+        }
+
         liveText = displaySlice
         scheduleCaptionTTL(token: sessionToken)
 
+        let isAlreadyVi = language == .vietnamese || Self.isLikelyVietnameseText(displaySlice)
+        var committedUID: String? = nil
+
         if isFinal {
-            let nowTime = timeProvider?() ?? 0
-            let cueText = (autoTranslateToVietnamese && language != .vietnamese && !translatedLiveText.isEmpty)
-                ? translatedLiveText
-                : displaySlice
-            generatedCues = Self.mergeLiveCue(existing: generatedCues, text: cueText, at: nowTime)
+            nextTapSpeakableCounter &+= 1
+            activeSpeakableID = "tap-utt-\(nextTapSpeakableCounter)"
+            isCurrentLiveCaptionCommitted = true
+
+            let nowTime = max(0, (timeProvider?() ?? 0) - 0.6)
+            let hasMatchingCurrentVi = (displaySlice == lastTranslatedSource)
+                && !translatedLiveText.isEmpty
+                && !translatedLiveText.hasPrefix("[Chưa dịch]")
+            let preVi: String? = isAlreadyVi ? displaySlice : (hasMatchingCurrentVi ? translatedLiveText : nil)
+            let state: CueTranslationState = isAlreadyVi
+                ? .notNeeded
+                : (preVi != nil ? .finalReady : (autoTranslateToVietnamese ? .inFlight : .pending))
+            let uid = upsertDualCue(
+                start: nowTime,
+                end: nowTime + 2.6,
+                originalText: displaySlice,
+                translatedText: preVi,
+                state: state
+            )
+            committedUID = uid.isEmpty ? nil : uid
+            activeTapDualCueUID = committedUID
+        } else {
+            isCurrentLiveCaptionCommitted = false
         }
 
-        guard autoTranslateToVietnamese && language != .vietnamese else {
+        guard autoTranslateToVietnamese && !isAlreadyVi else {
             translatedLiveText = ""
+            liveTranslationInFlight = false
+            liveTranslationFailed = false
             isUsingAIForCurrentCaption = false
             return
         }
-        guard displaySlice != lastTranslatedSource || isFinal else { return }
+
+        if displaySlice == lastTranslatedSource && !translatedLiveText.isEmpty && !isFinal {
+            return
+        }
+        if isNewPhrase {
+            translatedLiveText = ""
+            liveTranslationFailed = false
+            armLiveTranslationFlashGuard(token: sessionToken)
+        }
         lastTranslatedSource = displaySlice
-        scheduleLiveTranslation(for: displaySlice, isFinal: isFinal)
+        scheduleLiveTranslation(for: displaySlice, isFinal: isFinal, associatedCueUID: committedUID)
     }
 
-    private func scheduleLiveTranslation(for phrase: String, isFinal: Bool) {
+    private func scheduleLiveTranslation(
+        for phrase: String,
+        isFinal: Bool,
+        associatedCueUID: String?
+    ) {
         translationSeqID &+= 1
         let seqID = translationSeqID
         let token = sessionToken
@@ -2366,73 +4144,118 @@ final class LiveAudioSubtitleEngine {
             preferred: translationEngine,
             hasConfiguredAI: ctx.hasConfiguredAI
         )
-        let sourceLangTitle = language.title
+        let sourceLangPrompt = language.translationPromptName
         let historySnap = recentTranslationHistory
 
         fastTranslateTask?.cancel()
-        if effectiveEngine == .googleFast || effectiveEngine == .aiHybrid {
-            let debounceMs: Int = isFinal ? 30 : 140
-            fastTranslateTask = Task { @MainActor [weak self] in
-                if debounceMs > 0 {
-                    try? await Task.sleep(for: .milliseconds(debounceMs))
-                }
-                guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
-                if let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
-                   let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !first.isEmpty {
-                    guard !Task.isCancelled, self.sessionToken == token, seqID >= self.lastAppliedAISeqID else { return }
+        aiTranslateTask?.cancel()
+
+        // Always run fast Tier-1 Google Web (<250ms) first in `.internalAudioTap` so caption lands without raw-English flash,
+        // falling back immediately to LLM `translateLiveSubtitle` if Google Web fails/429s!
+        let tier1DebounceMs: Int = isFinal ? 0 : 110
+        fastTranslateTask = Task { @MainActor [weak self] in
+            if tier1DebounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(tier1DebounceMs))
+            }
+            guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
+
+            var tier1Succeeded = false
+            if let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
+               let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !first.isEmpty {
+                guard !Task.isCancelled, self.sessionToken == token else { return }
+                tier1Succeeded = true
+                if seqID >= self.lastAppliedAISeqID && self.liveText == phrase {
                     self.translatedLiveText = first
+                    self.liveTranslationInFlight = false
+                    self.liveTranslationFailed = false
                     self.isUsingAIForCurrentCaption = false
-                    if effectiveEngine == .googleFast && isFinal {
-                        self.recordTranslationHistory(source: phrase, translated: first)
-                    }
+                    self.heldTranslatedCaption = (primary: first, secondary: phrase)
+                }
+                if let uid = associatedCueUID {
+                    let state: CueTranslationState = (effectiveEngine == .googleFast || !ctx.hasConfiguredAI) ? .finalReady : .tier1Ready
+                    self.updateDualCueTranslation(stableUID: uid, translatedText: first, state: state, isAI: false)
+                }
+                if (effectiveEngine == .googleFast || !ctx.hasConfiguredAI) && isFinal {
+                    self.recordTranslationHistory(source: phrase, translated: first)
                 }
             }
-        }
 
-        aiTranslateTask?.cancel()
-        if effectiveEngine == .ai || effectiveEngine == .aiHybrid {
+            // Tier-2 LLM refinement (for `.aiHybrid` / `.ai`) OR immediate LLM fallback when Google Web failed/429'd!
+            let shouldRunLLM = ctx.hasConfiguredAI && (!tier1Succeeded || effectiveEngine == .ai || effectiveEngine == .aiHybrid)
+            if !shouldRunLLM {
+                if !tier1Succeeded {
+                    if self.liveText == phrase {
+                        self.liveTranslationInFlight = false
+                        self.liveTranslationFailed = true
+                        self.translatedLiveText = "[Chưa dịch] \(phrase)"
+                    }
+                    if let uid = associatedCueUID {
+                        self.updateDualCueTranslation(stableUID: uid, translatedText: nil, state: .failed, isAI: false)
+                    }
+                }
+                return
+            }
+
             let looksCompleteClause = isFinal
                 || phrase.hasSuffix(".") || phrase.hasSuffix("?") || phrase.hasSuffix("!")
                 || phrase.hasSuffix("。") || phrase.hasSuffix("？") || phrase.hasSuffix("！")
                 || phrase.count >= 28
-            let aiDebounceMs: Int = isFinal ? 40 : (looksCompleteClause ? 280 : 520)
+            let llmExtraDelayMs: Int = (!tier1Succeeded || isFinal) ? 0 : (looksCompleteClause ? 180 : 380)
+            if llmExtraDelayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(llmExtraDelayMs))
+            }
+            guard !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
 
-            aiTranslateTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(aiDebounceMs))
-                guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
-                do {
-                    let translated = try await AIGatewayClient.shared.translateLiveSubtitle(
-                        phrase: phrase,
-                        sourceLanguage: sourceLangTitle,
-                        movieTitle: ctx.movieTitle,
-                        context: ctx.storyContext,
-                        recentHistory: historySnap,
-                        using: ctx.aiConfig
-                    )
-                    let clean = translated.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !Task.isCancelled,
-                          self.sessionToken == token,
-                          !clean.isEmpty,
-                          seqID >= self.lastAppliedAISeqID else { return }
+            do {
+                let translated = try await AIGatewayClient.shared.translateLiveSubtitle(
+                    phrase: phrase,
+                    sourceLanguage: sourceLangPrompt,
+                    movieTitle: ctx.movieTitle,
+                    context: ctx.storyContext,
+                    recentHistory: historySnap,
+                    using: ctx.aiConfig
+                )
+                let clean = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !Task.isCancelled, self.sessionToken == token, !clean.isEmpty else {
+                    if !tier1Succeeded {
+                        if self.liveText == phrase {
+                            self.liveTranslationInFlight = false
+                            self.liveTranslationFailed = true
+                            self.translatedLiveText = "[Chưa dịch] \(phrase)"
+                        }
+                        if let uid = associatedCueUID {
+                            self.updateDualCueTranslation(stableUID: uid, translatedText: nil, state: .failed, isAI: false)
+                        }
+                    }
+                    return
+                }
+                if seqID >= self.lastAppliedAISeqID {
                     self.lastAppliedAISeqID = seqID
-                    self.translatedLiveText = clean
-                    self.isUsingAIForCurrentCaption = true
-                    if isFinal || looksCompleteClause {
-                        self.recordTranslationHistory(source: phrase, translated: clean)
+                    if self.liveText == phrase {
+                        self.translatedLiveText = clean
+                        self.liveTranslationInFlight = false
+                        self.liveTranslationFailed = false
+                        self.isUsingAIForCurrentCaption = true
+                        self.heldTranslatedCaption = (primary: clean, secondary: phrase)
                     }
-                    if isFinal {
-                        let nowTime = self.timeProvider?() ?? 0
-                        self.generatedCues = Self.mergeLiveCue(existing: self.generatedCues, text: clean, at: nowTime)
+                }
+                if isFinal || looksCompleteClause {
+                    self.recordTranslationHistory(source: phrase, translated: clean)
+                }
+                if let uid = associatedCueUID {
+                    self.updateDualCueTranslation(stableUID: uid, translatedText: clean, state: .finalReady, isAI: true)
+                }
+            } catch {
+                guard !Task.isCancelled, self.sessionToken == token else { return }
+                if !tier1Succeeded {
+                    if self.liveText == phrase {
+                        self.liveTranslationInFlight = false
+                        self.liveTranslationFailed = true
+                        self.translatedLiveText = "[Chưa dịch] \(phrase)"
                     }
-                } catch {
-                    if effectiveEngine == .ai,
-                       let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
-                       let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !first.isEmpty,
-                       !Task.isCancelled, self.sessionToken == token, seqID >= self.lastAppliedAISeqID {
-                        self.translatedLiveText = first
-                        self.isUsingAIForCurrentCaption = false
+                    if let uid = associatedCueUID {
+                        self.updateDualCueTranslation(stableUID: uid, translatedText: nil, state: .failed, isAI: false)
                     }
                 }
             }
@@ -2442,7 +4265,7 @@ final class LiveAudioSubtitleEngine {
     private func recordTranslationHistory(source: String, translated: String) {
         let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let t = translated.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty, !t.isEmpty else { return }
+        guard !s.isEmpty, !t.isEmpty, !t.hasPrefix("[Chưa dịch]") else { return }
         if recentTranslationHistory.last?.source == s {
             recentTranslationHistory[recentTranslationHistory.count - 1] = (s, t)
         } else {

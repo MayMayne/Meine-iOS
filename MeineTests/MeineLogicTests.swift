@@ -10199,10 +10199,12 @@ final class MeineLogicTests: XCTestCase {
         let rophimBase = try XCTUnwrap(URL(string: "https://www.rophim.red/"))
         XCTAssertFalse(CinemaWebPlayerView.shouldWrapInIframe(embedURL: rophimWatch, baseURL: rophimBase))
 
-        // Iframe tag appends autoplay=1 & unsafe-url referrer policy; wrapper HTML includes referrer meta
+        // Hydrax/streamfree.vip preserves clean unmutated URL (no ?autoplay=1), while generic embeds append autoplay=1
         let iframeTag = CinemaWebPlayerView.buildIframeTag(for: "https://streamfree.vip/v/abc123")
-        XCTAssertTrue(iframeTag.contains("autoplay=1"))
+        XCTAssertFalse(iframeTag.contains("autoplay=1"))
         XCTAssertTrue(iframeTag.contains(#"referrerpolicy="unsafe-url""#))
+        let genericIframe = CinemaWebPlayerView.buildIframeTag(for: "https://vidembed.example/embed/xyz")
+        XCTAssertTrue(genericIframe.contains("autoplay=1"))
         let html = CinemaWebPlayerView.buildWrapperHTML(innerHTML: iframeTag)
         XCTAssertTrue(html.contains(#"<meta name="referrer" content="unsafe-url">"#))
     }
@@ -11198,5 +11200,261 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .elrc, syncMode: .wordSynced), .enhancedWordCascade)
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .lrc, syncMode: .lineSynced), .editorialCinemaWave)
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .plain, syncMode: .unsynced), .standard)
+    }
+
+    // MARK: - Meine v5.42 Tests
+
+    @MainActor
+    func testV542RelaySegmentEncryptionMimeLiveSTTAndVietnameseAcronymTTS() throws {
+        // 1) Disguised `#Vietsub` HLS segment MIME normalization & AES-128 `&enc=1` alignment preservation (`IMG_5334.png`)
+        XCTAssertEqual(
+            LocalMediaHeaderProxy.normalizeSegmentMimeType(upstreamContentType: "image/jpeg", isFMP4: false),
+            "video/mp2t"
+        )
+        XCTAssertEqual(
+            LocalMediaHeaderProxy.normalizeSegmentMimeType(
+                upstreamContentType: "image/png",
+                isFMP4: false,
+                sniffedMimeType: "image/png"
+            ),
+            "video/mp2t"
+        )
+        XCTAssertEqual(
+            LocalMediaHeaderProxy.normalizeSegmentMimeType(upstreamContentType: "application/octet-stream", isFMP4: true),
+            "video/iso.segment"
+        )
+        XCTAssertEqual(
+            LocalMediaHeaderProxy.normalizeSegmentMimeType(upstreamContentType: "audio/aac; charset= binary", isFMP4: false),
+            "audio/aac"
+        )
+
+        let vietsubEncryptedM3U8 = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:6
+        #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.vietsub.example/keys/ep1.key"
+        #EXTINF:6.000,
+        https://cdn.vietsub.example/segs/seg_0001.jpg
+        #EXT-X-KEY:METHOD=NONE
+        #EXTINF:6.000,
+        https://cdn.vietsub.example/segs/seg_0002.png
+        #EXT-X-MAP:URI="init.mp4"
+        #EXTINF:6.000,
+        chunk_0003.m4s
+        #EXT-X-ENDLIST
+        """
+        let baseM3U8URL = try XCTUnwrap(URL(string: "https://cdn.vietsub.example/hls/index.m3u8"))
+        let relayedM3U8 = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+            vietsubEncryptedM3U8,
+            baseURL: baseM3U8URL,
+            port: 19080
+        )
+        let relayedLines = relayedM3U8.split(separator: "\n").map(String.init)
+        let keyLine = try XCTUnwrap(relayedLines.first(where: { $0.hasPrefix("#EXT-X-KEY:METHOD=AES-128") }))
+        XCTAssertTrue(keyLine.contains("/relay.key?u="), "AES-128 key must route via /relay.key")
+        XCTAssertFalse(keyLine.contains("&seg=1"), "AES-128 key URI must never carry &seg=1")
+
+        let seg1Line = try XCTUnwrap(relayedLines.first(where: { $0.contains("/relay.ts?u=") && $0.contains("&enc=1") }))
+        XCTAssertTrue(seg1Line.contains("&seg=1&enc=1"), "AES-128 segment must carry &seg=1&enc=1 so zero bytes are ever stripped")
+
+        let clearTsLines = relayedLines.filter { $0.contains("/relay.ts?u=") && !$0.contains("&enc=1") }
+        XCTAssertEqual(clearTsLines.count, 1, "METHOD=NONE segment must carry &seg=1 without &enc=1")
+        XCTAssertTrue(clearTsLines[0].contains("&seg=1"))
+
+        let mapLine = try XCTUnwrap(relayedLines.first(where: { $0.hasPrefix("#EXT-X-MAP:") }))
+        XCTAssertTrue(mapLine.contains("&seg=1&fmp4=1"))
+        let fmp4Line = try XCTUnwrap(relayedLines.first(where: { $0.contains("/relay.m4s?u=") }))
+        XCTAssertTrue(fmp4Line.contains("&seg=1&fmp4=1"))
+
+        // 2) Live Speech-to-Subtitle auto-language defaults & 300–3400 Hz speech-band SNR filter (`IMG_5345.png` / `IMG_5346.png`)
+        XCTAssertEqual(LiveSTTLanguage.allCases.first, .auto)
+        XCTAssertEqual(LiveSTTLanguage.auto.title, "Tự động")
+        XCTAssertEqual(LiveSTTLanguage.auto.whisperCode, "")
+        let cinemaDefaults = CinemaPlayerDefaults()
+        XCTAssertEqual(cinemaDefaults.liveSTTLanguageRaw, "auto")
+        XCTAssertTrue(cinemaDefaults.liveSTTAutoTranslate)
+        XCTAssertEqual(MangaReaderDefaults().pagedAutoFlipSeconds, 7.0, accuracy: 0.01)
+
+        let sttEngine = LiveAudioSubtitleEngine()
+        XCTAssertEqual(sttEngine.language, .auto)
+        XCTAssertTrue(sttEngine.autoTranslateToVietnamese)
+
+        let sampleCount = 4_000 // 250ms @ 16kHz (short utterance threshold!)
+        let voice1100Hz: [Float] = (0..<sampleCount).map { i in
+            0.35 * sin(Float(2.0 * Double.pi * 1100.0 * Double(i) / 16_000.0))
+        }
+        let rumble55Hz: [Float] = (0..<sampleCount).map { i in
+            0.35 * sin(Float(2.0 * Double.pi * 55.0 * Double(i) / 16_000.0))
+        }
+        let voiceRMS = SpeechBandEnergyAnalyzer.speechBandRMS(samples16k: voice1100Hz)
+        let rumbleRMS = SpeechBandEnergyAnalyzer.speechBandRMS(samples16k: rumble55Hz)
+        XCTAssertGreaterThan(voiceRMS, rumbleRMS * 4.0, "300–3400 Hz speech-band filter must pass speech formants while rejecting low-frequency explosion rumble")
+
+        // 3) Novel Local TTS Vietnamese acronym expansion, Clause-0 fast split & paged paragraph slices (`IMG_5352.png`)
+        let expandedAcronyms = VietnameseIPAEngine.expandVietnameseAcronyms("Đạt cấp SS và nhận thẻ VIP, hồi 100 HP ở Chương IV!")
+        XCTAssertTrue(expandedAcronyms.contains("ét ét"), "SS must expand to 'ét ét' instead of collapsing to a single 's' phoneme")
+        XCTAssertTrue(expandedAcronyms.contains("vê i pê"))
+        XCTAssertTrue(expandedAcronyms.contains("hát pê"))
+        XCTAssertTrue(expandedAcronyms.contains("Chương IV"), "Roman numeral chapter headings must remain intact")
+        let allCapsHeading = VietnameseIPAEngine.expandVietnameseAcronyms("CHƯƠNG MỘT: AI ĐÃ ĐẾN ĐÂY")
+        XCTAssertTrue(allCapsHeading.contains("AI"), "Vietnamese 'AI' ('who') in all-caps headings must not expand to English 'ây ai'")
+
+        let longParagraph = " Hắn bước lên đài cao nhìn xuống vạn dặm sơn hà phía trước, ánh mắt bình thản nhưng ẩn chứa kiếm ý sắc bén đến cực điểm. Gió thu thổi qua tà áo trắng như tuyết, từng chiếc lá vàng khẽ rơi xuống mặt hồ tĩnh lặng không một gợn sóng, khiến mọi cường giả xung quanh đều nín thở chờ đợi. "
+        let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(longParagraph, maxChars: 145, firstClauseMaxChars: 90)
+        XCTAssertGreaterThanOrEqual(clauses.count, 2)
+        XCTAssertLessThanOrEqual(clauses[0].clause.count, 90, "Clause 0 must stay <= 90 chars for <350ms first-audio latency")
+
+        let novelParas = [
+            "Đoạn mở đầu ngắn gọn.",
+            "Đoạn thứ hai nằm ngay giữa trang đọc phân trang để kiểm tra highlight TTS.",
+            "Đoạn thứ ba tiếp nối bên dưới."
+        ]
+        let pages = CharacterAnchorLock.paginate(
+            paragraphs: novelParas,
+            pageSize: CGSize(width: 340, height: 620),
+            fontSize: 18,
+            lineSpacing: 6
+        )
+        XCTAssertEqual(pages.count, 1)
+        XCTAssertEqual(pages[0].paragraphSlices.map(\.paragraphIndex), [0, 1, 2])
+        XCTAssertEqual(CharacterAnchorLock.pageIndex(forParagraph: 1, in: pages), 0)
+
+        // 4) CinemaWebPlayerView Hydrax iOS Mobile Safari UA enforcement (`IMG_5335.png` / `IMG_5337.png`)
+        let spoofedAndroidHeaders = [
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+        ]
+        let effectiveUA = CinemaWebPlayerView.effectiveMobileSafariUserAgent(from: spoofedAndroidHeaders)
+        XCTAssertEqual(effectiveUA, CinemaWebPlayerView.ios18MobileSafariUA)
+        XCTAssertFalse(effectiveUA.contains("Android"))
+    }
+
+    func testV542HentaiVNRealCatalogCoTruyenDayAESAndTwoPassChapterScraper() throws {
+        // 1) HentaiVNReal-style DOM (`IMG_5342.png` – `IMG_5344.jpeg`):
+        //    - Comment sidebar has `<a class="recent-comment-user" href="/truyen/...#showcmt" title="HoshiLoveY0u">` with 44x44 `<img>` avatars
+        //    - Actual manga cards `<li class="item">` have ZERO `<img>` tags (using `.thumb-box` inline CSS `background-image:url(...)`)
+        //      and split cover `<a href="/truyen/slug">Chap 1</a>` from sibling `<h3 class="film-name"><a href="/truyen/slug">Title</a></h3>`
+        var cardBlocks: [String] = []
+        for idx in 1...12 {
+            cardBlocks.append("""
+            <li class="item">
+              <div class="box-cover">
+                <a href="/truyen/tac-pham-so-\(idx)">
+                  <div class="thumb-box" style="background-image: linear-gradient(transparent, #000), url(&quot;https://img.hentaivnreal.com/covers/cover-\(idx).webp&quot;);"></div>
+                  <span class="ep-badge">Chap \(idx)</span>
+                </a>
+              </div>
+              <div class="box-detail">
+                <h3 class="film-name"><a href="/truyen/tac-pham-so-\(idx)">Tuyệt Phẩm Truyện Tranh Số \(idx)</a></h3>
+                <div class="uploader"><a class="name" href="/user/uploader-\(idx)">HoshiLoveY0u</a></div>
+              </div>
+            </li>
+            """)
+        }
+        let commentHandles = ["HoshiLoveY0u", "Sans123sos1", "hieuhoa", "Al2O3", "HoshiLoveY0u", "Sans123sos1"]
+        var commentBlocks: [String] = []
+        for (i, handle) in commentHandles.enumerated() {
+            commentBlocks.append("""
+            <div class="comment-item">
+              <a class="recent-comment-user" href="/truyen/tac-pham-so-\((i % 3) + 1)#showcmt" title="\(handle)">
+                <img src="https://hentaivnreal.com/uploads/avatars/u\(i + 1).jpg" width="44" height="44" alt="\(handle)">
+                <span class="name">\(handle)</span>
+              </a>
+            </div>
+            """)
+        }
+        let hvnHTML = """
+        <!doctype html>
+        <html><body>
+          <aside id="recent-comments">
+            \(commentBlocks.joined(separator: "\n"))
+          </aside>
+          <main class="main-list">
+            <ul class="list-film">
+              \(cardBlocks.joined(separator: "\n"))
+            </ul>
+          </main>
+        </body></html>
+        """
+        let hvnBaseURL = try XCTUnwrap(URL(string: "https://hentaivnreal.com/"))
+        let parsedWorks = LiveMangaSourceEngine.parseWPMangaHTML(
+            hvnHTML,
+            targetURL: hvnBaseURL,
+            rawBase: "https://hentaivnreal.com",
+            upstreamID: "keiyoushi-hvn",
+            sourceName: "HentaiVNReal"
+        )
+        XCTAssertEqual(parsedWorks.count, 12, "Must extract all 12 genuine manga works instead of collapsing to 4-6 commenter handles")
+        let bannedHandles = Set(["HoshiLoveY0u", "Sans123sos1", "hieuhoa", "Al2O3"])
+        for work in parsedWorks {
+            XCTAssertFalse(bannedHandles.contains(work.title), "Commenter/uploader handle '\(work.title)' must never become a work title")
+            XCTAssertTrue(work.title.hasPrefix("Tuyệt Phẩm Truyện Tranh Số "), "Split sibling <a class='film-name'> title must coalesce cleanly, got '\(work.title)'")
+            XCTAssertTrue(work.coverURL?.contains("https://img.hentaivnreal.com/covers/cover-") == true, "Inline CSS .thumb-box background-image cover must be extracted")
+        }
+
+        // 2) Universal Two-Pass Chapter Gate (`IMG_5338.png` / `IMG_5340.png`):
+        //    Rejects age-rating chips (`16+`, `18+`), `/tag/...`, self-detail URLs, and `收藏`,
+        //    while separating reading CTAs (`開始閱讀`, `Xem Online`) so `OneShot` sharing `/chap-1` is NEVER deduplicated away!
+        let detailURL = try XCTUnwrap(URL(string: "https://manhuasite.example/comic/dragon-king"))
+        let detailHTML = """
+        <html><body>
+          <div class="comic-header">
+            <a class="age-badge" href="/comic/dragon-king?age=16">16+</a>
+            <a class="tag-chip" href="/tag/18-plus">18+</a>
+            <a class="btn-fav" href="/comic/dragon-king#fav">收藏</a>
+            <a class="btn-start" href="/comic/dragon-king/chap-1">開始閱讀</a>
+            <a class="btn-online" href="/comic/dragon-king/chap-1">Xem Online</a>
+          </div>
+          <div class="chapter-list">
+            <a href="/comic/dragon-king/chap-1">OneShot</a>
+            <a href="/comic/dragon-king/chap-2">Chapter 2</a>
+          </div>
+        </body></html>
+        """
+        let stubItem = CatalogItem(
+            id: "dk-1",
+            title: "Dragon King",
+            subtitle: "Manhua",
+            kind: .manga,
+            symbol: MediaKind.manga.symbol,
+            detailURL: "wpmanga://manga|\(detailURL.absoluteString)"
+        )
+        let stubWork = CatalogWorkGrouper.buildWork(from: [stubItem], sourceID: SampleCatalog.sourceID)
+        let chapters = LiveMangaSourceEngine.parseWPMangaChapters(
+            from: detailHTML,
+            baseURL: detailURL,
+            work: stubWork
+        )
+        XCTAssertEqual(chapters.count, 2, "Must reject 16+, 18+, 收藏, and CTAs while keeping OneShot + Chapter 2")
+        let chapterTitles = chapters.map(\.title)
+        XCTAssertFalse(chapterTitles.contains(where: { $0.contains("16+") || $0.contains("18+") || $0.contains("開始閱讀") || $0.contains("收藏") }))
+        XCTAssertTrue(chapterTitles.contains(where: { $0.localizedCaseInsensitiveContains("OneShot") }))
+        XCTAssertTrue(chapterTitles.contains(where: { $0.localizedCaseInsensitiveContains("Chapter 2") || $0.contains("2") }))
+
+        // 3) Filename-Scoped Chapter Image Filter (`IMG_5338.png` / `IMG_5340.png` `Trang 0/0` fix):
+        //    Intermediate manga slug tokens (`avatar`, `banner`, `logo`) must NEVER poison valid chapter page images!
+        XCTAssertFalse(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL("https://cdn.manga.example/manga/avatar-the-last-airbender/chap-1/001.jpg"),
+            "Manga slug containing 'avatar' must not be rejected as a user avatar"
+        )
+        XCTAssertFalse(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL("https://cdn.manga.example/series/love-warning-banner-lord/ch02/002.webp"),
+            "Manga slug containing 'banner' must not be rejected when filename is 002.webp"
+        )
+        XCTAssertTrue(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL("https://cdn.manga.example/wp-content/themes/madara/images/logo.png")
+        )
+        XCTAssertTrue(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL("https://cdn.manga.example/uploads/quangcao-top.jpg")
+        )
+
+        // 4) CoTruyenDay AES-256-CBC `encrypted_images` decryptor (`IMG_5339.png`)
+        let decryptedCTD = LiveMangaSourceEngine.decryptCoTruyenDayImages(
+            ivBase64: "AQIDBAUGBwgJCgsMDQ4PEA==",
+            encryptedBase64: "0VIsiKERHIny6G50igEUgDJ2PUp8UOXFLD8RloEbxs253XgUOJiUosQJiGB55rNR0cxhNOyu3OsWAwZQN5XZsrMNtiw+6zEUbXHH92XfsTYLI3mXU0Z1nlM0vXZgEthkw3CE1ljgmVW33jhN16RXt5yFONceQMuZTanLitlhiTA="
+        )
+        XCTAssertEqual(decryptedCTD, [
+            "https://img.tamkiettruyen.work/manga/1024/ch1/001.jpg",
+            "https://img.tamkiettruyen.work/manga/1024/ch1/002.jpg"
+        ])
     }
 }

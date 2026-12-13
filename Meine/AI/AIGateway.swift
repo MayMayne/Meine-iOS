@@ -1547,9 +1547,22 @@ actor AIGatewayClient {
         }
     }
 
-    /// Synthesizes speech via Gemini native audio generation, OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, or LAN Localhost TTS (Piper/Kokoro/XTTS).
-    func synthesizeSpeech(text: String, speed: Double = 1.0, pitch: Double = 1.0, using overrideConfig: AIGatewayConfig? = nil) async throws -> Data {
-        try await synthesizeSpeechInternal(text: text, speed: speed, pitch: pitch, using: overrideConfig, allowAuthRefresh: true)
+    /// Synthesizes speech via Gemini native audio generation, OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, LAN Localhost TTS, or On-Device Local AI.
+    func synthesizeSpeech(
+        text: String,
+        speed: Double = 1.0,
+        pitch: Double = 1.0,
+        using overrideConfig: AIGatewayConfig? = nil,
+        highPriority: Bool = true
+    ) async throws -> Data {
+        try await synthesizeSpeechInternal(
+            text: text,
+            speed: speed,
+            pitch: pitch,
+            using: overrideConfig,
+            highPriority: highPriority,
+            allowAuthRefresh: true
+        )
     }
 
     private func synthesizeSpeechInternal(
@@ -1557,6 +1570,7 @@ actor AIGatewayClient {
         speed: Double,
         pitch: Double,
         using overrideConfig: AIGatewayConfig?,
+        highPriority: Bool,
         allowAuthRefresh: Bool
     ) async throws -> Data {
         let cfg = overrideConfig ?? config
@@ -1569,8 +1583,11 @@ actor AIGatewayClient {
                     voiceID: rawVoice.isEmpty ? nil : rawVoice,
                     preferVieNeu: preferVieNeu,
                     speed: speed,
-                    pitch: pitch
+                    pitch: pitch,
+                    highPriority: highPriority
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw AIGatewayError.transport(error.localizedDescription)
             }
@@ -1701,6 +1718,7 @@ actor AIGatewayClient {
                     speed: speed,
                     pitch: pitch,
                     using: nextCfg,
+                    highPriority: highPriority,
                     allowAuthRefresh: false
                 )
             }
@@ -1831,6 +1849,8 @@ actor AIGatewayClient {
         var end: Double
         var text: String
         var detectedLanguage: String?
+        var originalText: String? = nil
+        var isTranslatedToVietnamese: Bool = false
     }
 
     private nonisolated static let knownHallucinationSubstrings: [String] = [
@@ -1840,11 +1860,29 @@ actor AIGatewayClient {
         "请不吝点赞", "字幕由", "优优独播剧场"
     ]
 
+    private nonisolated static let knownAudioRefusalSubstrings: [String] = [
+        "cannot listen to audio", "can't listen to audio", "cannot process audio",
+        "can't process audio", "unable to process audio", "unable to transcribe audio",
+        "don't have the ability to listen", "do not have the ability to listen",
+        "as a text-based ai", "text-only model", "i cannot hear", "i can't hear",
+        "no audio file", "please provide the audio", "không thể nghe", "không hỗ trợ âm thanh",
+        "chỉ hỗ trợ văn bản"
+    ]
+
+    nonisolated static func isAudioCapabilityRefusal(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        return knownAudioRefusalSubstrings.contains(where: { low.contains($0) })
+    }
+
     nonisolated static func isLikelyHallucinatedTranscript(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         let low = trimmed.lowercased()
         if knownHallucinationSubstrings.contains(where: { low.contains($0) }) {
+            return true
+        }
+        if knownAudioRefusalSubstrings.contains(where: { low.contains($0) }) {
             return true
         }
         // Reject pure punctuation/music-note repetitions
@@ -1853,9 +1891,9 @@ actor AIGatewayClient {
     }
 
     /// Unified Cloud AI audio-clip transcription (& optional 1-shot Vietnamese translation) supporting:
-    /// 1) Gemini native multimodal `inlineData` (`audio/wav`) -> 1-shot Vietnamese or original cues with glossary context
+    /// 1) Gemini & Antigravity CloudCode native multimodal `inlineData` (`audio/wav`) -> 1-shot dual `(orig, text)` cues with glossary context
     /// 2) OpenAI / Groq / Whisper `/audio/transcriptions` `verbose_json` with `no_speech_prob <= 0.60` hallucination filtering
-    /// 3) OpenAI / OpenRouter / Antigravity `chat/completions` `input_audio` fallback when `/audio/transcriptions` is unsupported
+    /// 3) OpenAI / OpenRouter `chat/completions` `input_audio` fallback when `/audio/transcriptions` is unsupported
     func transcribeAudioClipSegments(
         wavData: Data,
         language: String? = nil,
@@ -1868,19 +1906,44 @@ actor AIGatewayClient {
         guard !wavData.isEmpty else { return [] }
         let trimmedBase = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let lowerBase = trimmedBase.lowercased()
+        let usesGeminiOrAntigravityEndpoint = cfg.provider == .gemini
+            || cfg.provider == .antigravity
+            || lowerBase.contains("generativelanguage.googleapis.com")
+            || lowerBase.contains("cloudcode-pa.googleapis.com")
+            || lowerBase.contains(":generatecontent")
+            || lowerBase.contains(":streamgeneratecontent")
 
-        if cfg.provider == .gemini || lowerBase.contains("generativelanguage.googleapis.com") {
-            return try await transcribeViaGeminiMultimodal(
-                wavData: wavData,
-                language: language,
-                translateToVietnamese: translateToVietnamese,
-                movieTitle: movieTitle,
-                context: context,
-                config: cfg
-            )
+        if usesGeminiOrAntigravityEndpoint {
+            do {
+                return try await transcribeViaGeminiMultimodal(
+                    wavData: wavData,
+                    language: language,
+                    translateToVietnamese: translateToVietnamese,
+                    movieTitle: movieTitle,
+                    context: context,
+                    config: cfg
+                )
+            } catch AIGatewayError.httpError(let code, _) where (code == 404 || code == 405)
+                && cfg.provider == .antigravity
+                && !lowerBase.contains("cloudcode-pa.googleapis.com")
+                && !lowerBase.contains("generativelanguage.googleapis.com") {
+                // Custom non-Google Antigravity proxy that only exposes OpenAI `/v1/chat/completions`
+                return try await transcribeViaOpenAIChatInputAudio(
+                    wavData: wavData,
+                    language: language,
+                    translateToVietnamese: translateToVietnamese,
+                    movieTitle: movieTitle,
+                    context: context,
+                    config: cfg
+                )
+            }
         }
 
-        if cfg.provider == .antigravity || lowerBase.contains("openrouter.ai") {
+        if cfg.provider == .claude {
+            throw AIGatewayError.httpError(415, "Anthropic Claude chưa hỗ trợ nhận dạng âm thanh trực tiếp.")
+        }
+
+        if lowerBase.contains("openrouter.ai") {
             return try await transcribeViaOpenAIChatInputAudio(
                 wavData: wavData,
                 language: language,
@@ -1909,10 +1972,19 @@ actor AIGatewayClient {
                     if let batch = try? await NonAITranslator.translateGoogleWeb(texts, targetLang: "vi"),
                        batch.count == translatedOut.count {
                         for i in translatedOut.indices where !batch[i].isEmpty {
+                            translatedOut[i].originalText = whisperSegs[i].text
                             translatedOut[i].text = batch[i]
+                            translatedOut[i].isTranslatedToVietnamese = true
                         }
                     }
                     return translatedOut
+                } else {
+                    return whisperSegs.map { seg in
+                        var copy = seg
+                        copy.originalText = seg.text
+                        copy.isTranslatedToVietnamese = true
+                        return copy
+                    }
                 }
             }
             return whisperSegs
@@ -1934,20 +2006,64 @@ actor AIGatewayClient {
         translateToVietnamese: Bool,
         movieTitle: String,
         context: StoryAIContext?,
-        config cfg: AIGatewayConfig
+        config cfg: AIGatewayConfig,
+        relaxedConfig: Bool = false,
+        allowAuthRefresh: Bool = true,
+        overrideModel: String? = nil
     ) async throws -> [TranscribedAudioSegment] {
-        let endpoint = try translateEndpoint(for: cfg)
+        let trimmedBase = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let lowerBase = trimmedBase.lowercased()
+        let isCloudCode = lowerBase.contains("cloudcode-pa.googleapis.com")
+
+        let effectiveModel: String = {
+            if let overrideModel, !overrideModel.isEmpty { return overrideModel }
+            let rawModel = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isCloudCode || cfg.provider == .antigravity || cfg.provider == .gemini {
+                if rawModel.isEmpty || (!rawModel.lowercased().contains("gemini")) {
+                    return "gemini-2.5-flash"
+                }
+                return Self.normalizedGeminiModelID(rawModel)
+            }
+            return Self.normalizedGeminiModelID(rawModel)
+        }()
+
+        let endpoint: URL = try {
+            if isCloudCode || cfg.provider == .gemini || lowerBase.contains(":generatecontent") || lowerBase.contains(":streamgeneratecontent") {
+                var effectiveCfg = cfg
+                effectiveCfg.model = effectiveModel
+                if !isCloudCode && cfg.provider != .gemini && !lowerBase.contains("generatecontent") {
+                    effectiveCfg.provider = .gemini
+                }
+                return try translateEndpoint(for: effectiveCfg)
+            }
+            // Custom Antigravity proxy URL: target Gemini `:generateContent` directly
+            guard var comps = URLComponents(string: trimmedBase), comps.scheme != nil else {
+                throw AIGatewayError.transport("URL AI không hợp lệ.")
+            }
+            var path = comps.path
+            if path.hasSuffix("/") { path.removeLast() }
+            if path.hasSuffix("/v1") { path = String(path.dropLast(3)) }
+            path += "/v1beta/models/\(effectiveModel):generateContent"
+            comps.path = path
+            guard let built = comps.url else { throw AIGatewayError.transport("URL AI không hợp lệ.") }
+            return built
+        }()
         hostsCalled.append(endpoint.host ?? endpoint.absoluteString)
 
         var promptLines: [String] = [
             translateToVietnamese
-                ? "Nghe đoạn âm thanh phim này và xuất phụ đề tiếng Việt chuẩn xác, tự nhiên theo định dạng JSON array: [{\"start\":0.0,\"end\":2.5,\"text\":\"...\"}]."
+                ? "Nghe đoạn âm thanh phim này và xuất phụ đề tiếng Việt chuẩn xác, tự nhiên theo định dạng JSON array: [{\"start\":0.0,\"end\":2.5,\"orig\":\"lời thoại gốc\",\"text\":\"phụ đề tiếng Việt\"}]."
                 : "Transcribe this movie audio clip accurately into a JSON array: [{\"start\":0.0,\"end\":2.5,\"text\":\"...\"}].",
             "Nếu đoạn âm thanh chỉ có nhạc nền, tiếng ồn hoặc im lặng (không có lời thoại rõ ràng), BẮT BUỘC trả về mảng rỗng: [].",
             "Không bịa lời, không chèn giải thích, chỉ trả về JSON array hợp lệ."
         ]
-        if let language, !language.isEmpty {
-            promptLines.append("Ngôn ngữ gốc gợi ý: \(language).")
+        if let language {
+            let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanLang.isEmpty && cleanLang.lowercased() != "auto" {
+                promptLines.append("Ngôn ngữ gốc gợi ý: \(cleanLang).")
+            } else {
+                promptLines.append("Tự động nhận diện ngôn ngữ gốc của lời thoại.")
+            }
         }
         if !movieTitle.isEmpty {
             promptLines.append("Tên phim: \(movieTitle).")
@@ -1958,7 +2074,16 @@ actor AIGatewayClient {
         }
 
         let b64 = wavData.base64EncodedString()
-        let payload: [String: Any] = [
+        var genConfig: [String: Any] = ["temperature": 0.1]
+        if !relaxedConfig && !isCloudCode {
+            genConfig["responseMimeType"] = "application/json"
+        }
+        if !relaxedConfig && (effectiveModel.lowercased().contains("gemini-2.5") || effectiveModel.lowercased().contains("gemini-3"))
+            && !effectiveModel.lowercased().contains("pro") {
+            genConfig["thinkingConfig"] = ["thinkingBudget": 0]
+        }
+
+        let innerGeminiPayload: [String: Any] = [
             "contents": [[
                 "role": "user",
                 "parts": [
@@ -1966,14 +2091,26 @@ actor AIGatewayClient {
                     ["text": promptLines.joined(separator: "\n")]
                 ]
             ]],
-            "generationConfig": [
-                "temperature": 0.1,
-                "responseMimeType": "application/json"
-            ]
+            "generationConfig": genConfig
         ]
 
+        let payload: [String: Any]
+        if isCloudCode {
+            payload = [
+                "project": (cfg.cloudProjectID?.isEmpty == false) ? cfg.cloudProjectID! : "default",
+                "model": effectiveModel,
+                "request": innerGeminiPayload,
+                "requestType": "agent",
+                "userAgent": "antigravity",
+                "requestId": "meine-stt-\(Int(Date().timeIntervalSince1970 * 1000))"
+            ]
+        } else {
+            payload = innerGeminiPayload
+        }
+
         var finalURL = endpoint
-        if !cfg.useBearerAuth && !cfg.apiKey.isEmpty,
+        let useBearer = isCloudCode || cfg.provider == .antigravity || cfg.useBearerAuth
+        if !useBearer && !cfg.apiKey.isEmpty,
            var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
             var q = comps.queryItems ?? []
             if !q.contains(where: { $0.name == "key" }) {
@@ -1987,14 +2124,59 @@ actor AIGatewayClient {
         req.httpMethod = "POST"
         req.timeoutInterval = 25
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if cfg.useBearerAuth && !cfg.apiKey.isEmpty {
+        if isCloudCode {
+            req.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+            req.setValue("google-cloud-sdk vscode_cloudshelleditor/0.1", forHTTPHeaderField: "X-Goog-Api-Client")
+        } else if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if useBearer && !cfg.apiKey.isEmpty {
             req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (_, data) = try await perform(request: req, url: finalURL, config: cfg)
-        guard let text = try extractText(data) else { return [] }
-        return Self.parseJSONOrSRTSegments(text)
+        do {
+            let (_, data) = try await perform(request: req, url: finalURL, config: cfg)
+            guard let text = try extractText(data) else { return [] }
+            if Self.isAudioCapabilityRefusal(text) {
+                throw AIGatewayError.httpError(415, "Model hiện tại chỉ hỗ trợ văn bản, không hỗ trợ âm thanh.")
+            }
+            return Self.parseJSONOrSRTSegments(text, isTranslatedToVietnamese: translateToVietnamese)
+        } catch AIGatewayError.unauthorized(let code) where useBearer && allowAuthRefresh {
+            if let handler = authRefreshHandler,
+               let refreshed = await handler(),
+               !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var nextCfg = cfg
+                nextCfg.apiKey = refreshed.apiKey
+                if !refreshed.baseURL.isEmpty { nextCfg.baseURL = refreshed.baseURL }
+                self.config = nextCfg
+                return try await transcribeViaGeminiMultimodal(
+                    wavData: wavData,
+                    language: language,
+                    translateToVietnamese: translateToVietnamese,
+                    movieTitle: movieTitle,
+                    context: context,
+                    config: nextCfg,
+                    relaxedConfig: relaxedConfig,
+                    allowAuthRefresh: false,
+                    overrideModel: overrideModel
+                )
+            }
+            throw AIGatewayError.unauthorized(http: code)
+        } catch AIGatewayError.httpError(let code, _) where (code == 400 || code == 422) && !relaxedConfig {
+            let fallbackModel = (effectiveModel != "gemini-2.5-flash") ? "gemini-2.5-flash" : overrideModel
+            return try await transcribeViaGeminiMultimodal(
+                wavData: wavData,
+                language: language,
+                translateToVietnamese: translateToVietnamese,
+                movieTitle: movieTitle,
+                context: context,
+                config: cfg,
+                relaxedConfig: true,
+                allowAuthRefresh: allowAuthRefresh,
+                overrideModel: fallbackModel
+            )
+        }
     }
 
     private func transcribeViaOpenAIChatInputAudio(
@@ -2006,24 +2188,34 @@ actor AIGatewayClient {
         config cfg: AIGatewayConfig
     ) async throws -> [TranscribedAudioSegment] {
         let endpoint = try translateEndpoint(for: cfg)
+        let hostLower = (endpoint.host ?? "").lowercased()
         hostsCalled.append(endpoint.host ?? endpoint.absoluteString)
         let b64 = wavData.base64EncodedString()
         let chosenModel: String = {
             let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            if m.lowercased().contains("audio") || m.lowercased().contains("gemini") || m.lowercased().contains("omni") {
+            let mLower = m.lowercased()
+            if mLower.contains("audio") || mLower.contains("gemini") || mLower.contains("omni") {
                 return m
             }
-            if (endpoint.host ?? "").lowercased().contains("openrouter.ai") {
+            if hostLower.contains("openrouter.ai") {
                 return "google/gemini-2.5-flash"
             }
-            return m.isEmpty ? "gpt-4o-mini-audio-preview" : m
+            if hostLower.contains("api.openai.com") || m.isEmpty {
+                return "gpt-4o-mini-audio-preview"
+            }
+            return m
         }()
 
         var instruction = translateToVietnamese
-            ? "Nghe đoạn thoại phim và trả về JSON array [{\"start\":0.0,\"end\":2.5,\"text\":\"phụ đề tiếng Việt\"}]. Nếu không có lời thoại rõ ràng, trả về []."
+            ? "Nghe đoạn thoại phim và trả về JSON array [{\"start\":0.0,\"end\":2.5,\"orig\":\"lời gốc\",\"text\":\"phụ đề tiếng Việt\"}]. Nếu không có lời thoại rõ ràng, trả về []."
             : "Transcribe spoken dialogue into JSON array [{\"start\":0.0,\"end\":2.5,\"text\":\"...\"}]. Return [] if no clear speech."
         if !movieTitle.isEmpty { instruction += " Phim: \(movieTitle)." }
-        if let language, !language.isEmpty { instruction += " Ngôn ngữ gốc: \(language)." }
+        if let language {
+            let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanLang.isEmpty && cleanLang.lowercased() != "auto" {
+                instruction += " Ngôn ngữ gốc: \(cleanLang)."
+            }
+        }
         if let ctx = context, !ctx.glossary.isEmpty {
             let pairs = ctx.glossary.prefix(10).map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
             instruction += " Từ điển: \(pairs)."
@@ -2048,14 +2240,23 @@ actor AIGatewayClient {
         if !cfg.apiKey.isEmpty {
             req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
         }
+        if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (_, data) = try await perform(request: req, url: endpoint, config: cfg)
         guard let text = try extractText(data) else { return [] }
-        return Self.parseJSONOrSRTSegments(text)
+        if Self.isAudioCapabilityRefusal(text) {
+            throw AIGatewayError.httpError(415, "Model hiện tại chỉ hỗ trợ văn bản, không hỗ trợ đầu vào âm thanh.")
+        }
+        return Self.parseJSONOrSRTSegments(text, isTranslatedToVietnamese: translateToVietnamese)
     }
 
-    private nonisolated static func parseJSONOrSRTSegments(_ raw: String) -> [TranscribedAudioSegment] {
+    private nonisolated static func parseJSONOrSRTSegments(
+        _ raw: String,
+        isTranslatedToVietnamese: Bool = false
+    ) -> [TranscribedAudioSegment] {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("```") {
             let lines = cleaned.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
@@ -2071,9 +2272,18 @@ actor AIGatewayClient {
                 for row in arr {
                     let txt = (row["text"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !isLikelyHallucinatedTranscript(txt) else { continue }
+                    let rawOrig = (row["orig"]?.string ?? row["original"]?.string ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     let s = max(0, row["start"]?.double ?? Double(row["start"]?.int ?? 0))
                     let e = max(s + 0.6, row["end"]?.double ?? Double(row["end"]?.int ?? 0))
-                    out.append(TranscribedAudioSegment(start: s, end: e, text: txt, detectedLanguage: nil))
+                    out.append(TranscribedAudioSegment(
+                        start: s,
+                        end: e,
+                        text: txt,
+                        detectedLanguage: nil,
+                        originalText: rawOrig.isEmpty ? nil : rawOrig,
+                        isTranslatedToVietnamese: isTranslatedToVietnamese
+                    ))
                 }
                 return out
             }
@@ -2083,11 +2293,25 @@ actor AIGatewayClient {
             let parsed = SubtitleParser.parse(cleaned)
             return parsed.compactMap { cue in
                 guard !isLikelyHallucinatedTranscript(cue.text) else { return nil }
-                return TranscribedAudioSegment(start: cue.start, end: max(cue.start + 0.6, cue.end), text: cue.text, detectedLanguage: nil)
+                return TranscribedAudioSegment(
+                    start: cue.start,
+                    end: max(cue.start + 0.6, cue.end),
+                    text: cue.text,
+                    detectedLanguage: nil,
+                    originalText: nil,
+                    isTranslatedToVietnamese: isTranslatedToVietnamese
+                )
             }
         }
         guard !isLikelyHallucinatedTranscript(cleaned), !cleaned.hasPrefix("{") else { return [] }
-        return [TranscribedAudioSegment(start: 0, end: 3.2, text: cleaned, detectedLanguage: nil)]
+        return [TranscribedAudioSegment(
+            start: 0,
+            end: 3.2,
+            text: cleaned,
+            detectedLanguage: nil,
+            originalText: nil,
+            isTranslatedToVietnamese: isTranslatedToVietnamese
+        )]
     }
 
     private func transcribeViaWhisperVerboseJSON(
@@ -2131,9 +2355,10 @@ actor AIGatewayClient {
         appendField("model", chosenModel)
         appendField("response_format", "verbose_json")
         appendField("temperature", "0")
-        if let language, !language.isEmpty {
-            let shortCode = String(language.split(separator: "-").first ?? Substring(language))
-            if shortCode.lowercased() != "auto" {
+        if let language {
+            let trimmedLang = language.trimmingCharacters(in: .whitespacesAndNewlines)
+            let shortCode = String(trimmedLang.split(separator: "-").first ?? Substring(trimmedLang))
+            if !shortCode.isEmpty && shortCode.lowercased() != "auto" {
                 appendField("language", shortCode)
             }
         }
@@ -2414,11 +2639,10 @@ actor AIGatewayClient {
                         ?? (errObj?["code"] as? String)
                         ?? "Phiên phản hồi thất bại."
                     throw AIGatewayError.transport(msg)
-                } else if let resp = obj["response"] as? [String: Any],
-                          let candidates = resp["candidates"] as? [[String: Any]],
+                } else if let candidates = (((obj["response"] as? [String: Any])?["candidates"] as? [[String: Any]]) ?? (obj["candidates"] as? [[String: Any]])),
                           let content = candidates.first?["content"] as? [String: Any],
                           let parts = content["parts"] as? [[String: Any]] {
-                    for part in parts {
+                    for part in parts where (part["thought"] as? Bool) != true {
                         if let t = part["text"] as? String { accumulated += t }
                     }
                 }
@@ -2451,7 +2675,11 @@ actor AIGatewayClient {
         guard let object = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
         if let content = object["choices"]?[0]?["message"]?["content"]?.string { return content }
         if let content = object["content"]?[0]?["text"]?.string { return content }
-        if let content = object["candidates"]?[0]?["content"]?["parts"]?[0]?["text"]?.string { return content }
+        if let parts = object["candidates"]?[0]?["content"]?["parts"]?.array {
+            let nonThought = parts.filter { $0["thought"]?.bool != true }.compactMap { $0["text"]?.string }.joined()
+            if !nonThought.isEmpty { return nonThought }
+            if let first = parts.first?["text"]?.string { return first }
+        }
         return nil
     }
 }

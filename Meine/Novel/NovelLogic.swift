@@ -338,11 +338,31 @@ enum TranslationContinue {
 
 // MARK: - TextKit 2 Character Anchor Lock & Pagination (Section 5.3)
 
+struct NovelPageParagraphSlice: Equatable, Sendable {
+    let paragraphIndex: Int
+    let text: String
+}
+
 struct TextKitPage: Equatable, Sendable {
     var text: String
     var startParagraphIndex: Int
     var startCharOffset: Int
+    var paragraphSlices: [NovelPageParagraphSlice]
+
+    init(
+        text: String,
+        startParagraphIndex: Int,
+        startCharOffset: Int,
+        paragraphSlices: [NovelPageParagraphSlice] = []
+    ) {
+        self.text = text
+        self.startParagraphIndex = startParagraphIndex
+        self.startCharOffset = startCharOffset
+        self.paragraphSlices = paragraphSlices
+    }
 }
+
+typealias TextKit2Paginator = CharacterAnchorLock
 
 enum CharacterAnchorLock {
     static func paragraphIndex(offset: Int, in paragraphs: [String]) -> Int {
@@ -387,6 +407,7 @@ enum CharacterAnchorLock {
 
         var pages: [TextKitPage] = []
         var bucket: [String] = []
+        var bucketSlices: [NovelPageParagraphSlice] = []
         var bucketStartParagraph = 0
         var bucketStartOffset = 0
         var bucketHeight: CGFloat = 0
@@ -405,9 +426,11 @@ enum CharacterAnchorLock {
                 pages.append(TextKitPage(
                     text: bucket.joined(separator: "\n\n"),
                     startParagraphIndex: bucketStartParagraph,
-                    startCharOffset: bucketStartOffset
+                    startCharOffset: bucketStartOffset,
+                    paragraphSlices: bucketSlices
                 ))
                 bucket = [paragraph]
+                bucketSlices = [NovelPageParagraphSlice(paragraphIndex: index, text: paragraph)]
                 bucketStartParagraph = index
                 bucketStartOffset = runningOffset
                 bucketHeight = measured
@@ -417,6 +440,7 @@ enum CharacterAnchorLock {
                     bucketStartOffset = runningOffset
                 }
                 bucket.append(paragraph)
+                bucketSlices.append(NovelPageParagraphSlice(paragraphIndex: index, text: paragraph))
                 bucketHeight += delta
             }
             runningOffset += paragraph.utf16.count + 2
@@ -426,7 +450,8 @@ enum CharacterAnchorLock {
             pages.append(TextKitPage(
                 text: bucket.joined(separator: "\n\n"),
                 startParagraphIndex: bucketStartParagraph,
-                startCharOffset: bucketStartOffset
+                startCharOffset: bucketStartOffset,
+                paragraphSlices: bucketSlices
             ))
         }
         return pages
@@ -434,6 +459,9 @@ enum CharacterAnchorLock {
 
     static func pageIndex(forParagraph paragraphIndex: Int, in pages: [TextKitPage]) -> Int {
         guard !pages.isEmpty else { return 0 }
+        for (idx, page) in pages.enumerated() where page.paragraphSlices.contains(where: { $0.paragraphIndex == paragraphIndex }) {
+            return idx
+        }
         var matched = 0
         for (idx, page) in pages.enumerated() {
             if page.startParagraphIndex <= paragraphIndex {

@@ -753,11 +753,35 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
     private var overridesByZipKey: [String: String] = [:]
     private var overridesByUpstreamID: [String: String] = [:]
     private var overridesByPluginID: [String: String] = [:]
+    private var runtimeHostRedirects: [String: String] = [:]
 
     private func canonicalZipKey(_ rawZip: String?) -> String? {
         guard let rawZip else { return nil }
         let norm = VBookRepoParser.normalizeGitHubZipURL(rawZip)
         return norm.isEmpty ? nil : norm
+    }
+
+    func recordRuntimeHostRedirect(fromHost rawOldHost: String, toOrigin rawNewOrigin: String) {
+        let oldHost = rawOldHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanOrigin = LoadedVBookPackage.sanitizeSourceURL(rawNewOrigin)
+        guard !oldHost.isEmpty,
+              !cleanOrigin.isEmpty,
+              let newHost = URL(string: cleanOrigin)?.host?.lowercased(),
+              !newHost.isEmpty,
+              oldHost != newHost,
+              !oldHost.contains("github"),
+              !oldHost.contains("jsdelivr") else {
+            return
+        }
+        let bareOld = oldHost.hasPrefix("www.") ? String(oldHost.dropFirst(4)) : oldHost
+        lock.lock()
+        runtimeHostRedirects[oldHost] = cleanOrigin
+        if bareOld != oldHost {
+            runtimeHostRedirects[bareOld] = cleanOrigin
+        }
+        lock.unlock()
+        SharedDeadHostCache.shared.clearHost(oldHost)
+        SharedDeadHostCache.shared.clearHost(cleanOrigin)
     }
 
     func setOverride(_ rawURL: String?, zipURL: String? = nil, upstreamID: String? = nil, pluginID: String? = nil) {
@@ -788,7 +812,7 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
                 return cfgSanitized
             } else {
                 setOverride(nil, zipURL: zipURL, upstreamID: upstreamID, pluginID: pkg.pluginID)
-                return pkgBase
+                return effectiveBaseHost(for: pkg, zipURL: zipURL, upstreamID: upstreamID)
             }
         }
         return effectiveBaseHost(for: pkg, zipURL: zipURL, upstreamID: upstreamID)
@@ -801,13 +825,30 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         explicitOverride: String? = nil
     ) -> String {
         let exp = LoadedVBookPackage.sanitizeSourceURL(explicitOverride)
-        if !exp.isEmpty { return exp }
+        if !exp.isEmpty {
+            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(exp)
+        }
         lock.lock()
-        defer { lock.unlock() }
-        if let uid = upstreamID, let hit = overridesByUpstreamID[uid], !hit.isEmpty { return hit }
-        if let zk = canonicalZipKey(zipURL), let hit = overridesByZipKey[zk], !hit.isEmpty { return hit }
-        if let hit = overridesByPluginID[pkg.pluginID], !hit.isEmpty { return hit }
-        return pkg.baseHost
+        if let uid = upstreamID, let hit = overridesByUpstreamID[uid], !hit.isEmpty {
+            lock.unlock()
+            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit)
+        }
+        if let zk = canonicalZipKey(zipURL), let hit = overridesByZipKey[zk], !hit.isEmpty {
+            lock.unlock()
+            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit)
+        }
+        if let hit = overridesByPluginID[pkg.pluginID], !hit.isEmpty {
+            lock.unlock()
+            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit)
+        }
+        let pkgHost = URL(string: pkg.baseHost)?.host?.lowercased() ?? ""
+        let barePkgHost = pkgHost.hasPrefix("www.") ? String(pkgHost.dropFirst(4)) : pkgHost
+        let runtimeHit = runtimeHostRedirects[pkgHost] ?? runtimeHostRedirects[barePkgHost]
+        lock.unlock()
+        if let runtimeHit, !runtimeHit.isEmpty {
+            return runtimeHit
+        }
+        return RuntimeDomainRedirectRegistry.shared.rewriteURLString(pkg.baseHost)
     }
 
     func clearAll() {
@@ -815,49 +856,52 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         overridesByZipKey.removeAll()
         overridesByUpstreamID.removeAll()
         overridesByPluginID.removeAll()
+        runtimeHostRedirects.removeAll()
         lock.unlock()
     }
 
     static func rewriteString(_ input: String, originalBaseHost: String, effectiveBaseHost: String) -> String {
+        guard !input.isEmpty else { return input }
         let orig = LoadedVBookPackage.sanitizeSourceURL(originalBaseHost)
         let eff = LoadedVBookPackage.sanitizeSourceURL(effectiveBaseHost)
-        guard !input.isEmpty, !orig.isEmpty, !eff.isEmpty,
-              orig.caseInsensitiveCompare(eff) != .orderedSame else {
-            return input
-        }
         var out = input
-        // 1) Replace full base URL (preserving or swapping path prefix if user supplied one)
-        if out.range(of: orig, options: .caseInsensitive) != nil {
-            out = out.replacingOccurrences(of: orig, with: eff, options: .caseInsensitive)
-        }
-        let origOrigin = LoadedVBookPackage.originOnly(orig)
-        let effOrigin = LoadedVBookPackage.originOnly(eff)
-        if origOrigin.caseInsensitiveCompare(effOrigin) != .orderedSame {
-            out = out.replacingOccurrences(of: origOrigin, with: effOrigin, options: .caseInsensitive)
-            if origOrigin.lowercased().hasPrefix("https://") {
-                let httpOrig = "http://" + String(origOrigin.dropFirst("https://".count))
-                out = out.replacingOccurrences(of: httpOrig, with: effOrigin, options: .caseInsensitive)
-            } else if origOrigin.lowercased().hasPrefix("http://") {
-                let httpsOrig = "https://" + String(origOrigin.dropFirst("http://".count))
-                out = out.replacingOccurrences(of: httpsOrig, with: effOrigin, options: .caseInsensitive)
+        if !orig.isEmpty, !eff.isEmpty, orig.caseInsensitiveCompare(eff) != .orderedSame {
+            // 1) Replace full base URL (preserving or swapping path prefix if user supplied one)
+            if out.range(of: orig, options: .caseInsensitive) != nil {
+                out = out.replacingOccurrences(of: orig, with: eff, options: .caseInsensitive)
+            }
+            let origOrigin = LoadedVBookPackage.originOnly(orig)
+            let effOrigin = LoadedVBookPackage.originOnly(eff)
+            if origOrigin.caseInsensitiveCompare(effOrigin) != .orderedSame {
+                out = out.replacingOccurrences(of: origOrigin, with: effOrigin, options: .caseInsensitive)
+                if origOrigin.lowercased().hasPrefix("https://") {
+                    let httpOrig = "http://" + String(origOrigin.dropFirst("https://".count))
+                    out = out.replacingOccurrences(of: httpOrig, with: effOrigin, options: .caseInsensitive)
+                } else if origOrigin.lowercased().hasPrefix("http://") {
+                    let httpsOrig = "https://" + String(origOrigin.dropFirst("http://".count))
+                    out = out.replacingOccurrences(of: httpsOrig, with: effOrigin, options: .caseInsensitive)
+                }
+            }
+            // 2) Subdomain-aware host replacement (e.g. `api.animevietsub.sale` -> `api.animevietsub.zone`)
+            if let origHost = URL(string: origOrigin)?.host?.lowercased(),
+               let effHost = URL(string: effOrigin)?.host?.lowercased(),
+               origHost != effHost,
+               !origHost.contains("github"),
+               !origHost.contains("jsdelivr") {
+                let dotOrig = "." + origHost
+                let dotEff = "." + effHost
+                if out.range(of: dotOrig, options: .caseInsensitive) != nil {
+                    out = out.replacingOccurrences(of: dotOrig, with: dotEff, options: .caseInsensitive)
+                }
+                let slashOrig = "//" + origHost
+                let slashEff = "//" + effHost
+                if out.range(of: slashOrig, options: .caseInsensitive) != nil {
+                    out = out.replacingOccurrences(of: slashOrig, with: slashEff, options: .caseInsensitive)
+                }
             }
         }
-        // 2) Subdomain-aware host replacement (e.g. `api.animevietsub.sale` -> `api.animevietsub.zone`)
-        if let origHost = URL(string: origOrigin)?.host?.lowercased(),
-           let effHost = URL(string: effOrigin)?.host?.lowercased(),
-           origHost != effHost,
-           !origHost.contains("github"),
-           !origHost.contains("jsdelivr") {
-            let dotOrig = "." + origHost
-            let dotEff = "." + effHost
-            if out.range(of: dotOrig, options: .caseInsensitive) != nil {
-                out = out.replacingOccurrences(of: dotOrig, with: dotEff, options: .caseInsensitive)
-            }
-            let slashOrig = "//" + origHost
-            let slashEff = "//" + effHost
-            if out.range(of: slashOrig, options: .caseInsensitive) != nil {
-                out = out.replacingOccurrences(of: slashOrig, with: slashEff, options: .caseInsensitive)
-            }
+        if out.hasPrefix("http://") || out.hasPrefix("https://") {
+            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(out)
         }
         return out
     }
@@ -985,12 +1029,13 @@ enum VBookJSRuntime {
             explicitOverride: overrideBaseHost
         )
         let expandedCode = preprocessLoads(rawCode, scripts: package.scripts)
-        let token = JSCancellationToken(timeoutSeconds: timeoutSeconds)
+        let token = JSCancellationToken(timeoutSeconds: timeoutSeconds, startImmediately: false)
         let slot = nextVMSlot()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 slot.queue.async {
+                    token.armOnExecutionStart()
                     if token.isCancelledOrExpired {
                         cont.resume(returning: VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Đã huỷ hoặc hết thời gian tải nguồn."))
                         return
@@ -2904,7 +2949,13 @@ enum VBookUpstreamEngine {
             pageResults.sort { $0.pageIdx < $1.pageIdx }
             allTocWavesSucceeded = pageResults.allSatisfy(\.ok)
 
+            let bookURLObj = URL(string: bookURL)
+            let normBookURL = LiveMangaSourceEngine.normalizedChapterComparisonURL(bookURL)
+            let isCinemaLike = (work.kind == .cinema || work.kind == .shortFilm || work.kind == .shorts)
+            var seenPrimaryURLs = Set<String>()
+            var ctaCandidates: [(title: String, resolvedURL: String)] = []
             var chIdx = 0
+
             for pageBlock in pageResults {
                 let tocPageURL = URL(string: pageBlock.targetTOC)
                 for row in pageBlock.rows {
@@ -2933,6 +2984,30 @@ enum VBookUpstreamEngine {
                         }
                         return DynamicAPIMapper.resolveAssetURL(rewrittenRowURL, baseURL: nil, fallbackOrigin: rowOrigin ?? tocPageURL) ?? rewrittenRowURL
                     }()
+                    let normResolved = LiveMangaSourceEngine.normalizedChapterComparisonURL(resolvedURL)
+                    if let resolvedObj = URL(string: resolvedURL) {
+                        // Allow single-movie `toc.js` that returns the watch/detail URL itself ONLY for cinema/shorts, never for comics/novels!
+                        let detailCompareURL = isCinemaLike ? nil : bookURLObj
+                        let verdict = LiveMangaSourceEngine.classifyChapterLink(
+                            rawHref: rawURL,
+                            resolvedURL: resolvedObj,
+                            rawTitle: chName,
+                            detailURL: detailCompareURL,
+                            isAnime: isCinemaLike,
+                            isFallbackAll: false
+                        )
+                        switch verdict {
+                        case .reject:
+                            continue
+                        case .cta:
+                            ctaCandidates.append((title: chName, resolvedURL: resolvedURL))
+                            continue
+                        case .primary:
+                            break
+                        }
+                    }
+                    guard seenPrimaryURLs.insert(normResolved).inserted else { continue }
+
                     let hash = String(StableHash.sha256Hex(of: resolvedURL).prefix(10))
                     let chapScheme = "vbook://chap|\(zipURL)|\(resolvedURL)"
                     chapters.append(CatalogItem(
@@ -2957,13 +3032,131 @@ enum VBookUpstreamEngine {
                 }
                 if chapters.count >= 3_500 { break }
             }
+
+            // Pass 2: Promote at most 1 distinct valid reader CTA as "Oneshot" ONLY if Pass 1 found 0 primary chapters
+            if chapters.isEmpty,
+               let promoted = ctaCandidates.first(where: { cand in
+                   let normCand = LiveMangaSourceEngine.normalizedChapterComparisonURL(cand.resolvedURL)
+                   return !normCand.isEmpty && (isCinemaLike || normCand != normBookURL)
+               }) {
+                let hash = String(StableHash.sha256Hex(of: promoted.resolvedURL).prefix(10))
+                chapters.append(CatalogItem(
+                    id: "\(work.id)-vb-cta-\(hash)",
+                    title: isCinemaLike ? "Full / Tập 1" : "Oneshot",
+                    subtitle: source.name,
+                    kind: work.kind,
+                    symbol: work.kind.symbol,
+                    streamURL: nil,
+                    coverURL: updated.coverURL,
+                    backdropURL: updated.backdropURL,
+                    synopsis: updated.synopsis,
+                    author: updated.author,
+                    genres: updated.genres,
+                    seriesID: work.id,
+                    seriesTitle: updated.title,
+                    episode: 1,
+                    detailURL: "vbook://chap|\(zipURL)|\(promoted.resolvedURL)"
+                ))
+            }
         }
 
-        // Single-track movie / one-shot synthesis ONLY when `chap` exists and either `toc` is undeclared
-        // or `toc.js` succeeded with 0 rows (never synthesize a fake episode when `toc.js` threw an error!).
+        let isComicWork = (work.kind == .manga || pkg.manifest.metadata.type?.lowercased() == "comic")
+
+        // For multi-chapter comics when `toc.js` returns `[]` (e.g. site changed TOC class names), NEVER synthesize a fake chapter
+        // pointing to `bookURL`! Instead fetch the detail HTML and extract real chapter links via `LiveMangaSourceEngine.parseWPMangaChapters`.
+        if chapters.isEmpty && isComicWork, let detailPageURL = URL(string: bookURL) {
+            let refererHeader = effectiveHost.isEmpty
+                ? bookURL
+                : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
+            var detailHTML = ""
+            var finalDetailURL = detailPageURL
+            var needWebView = false
+
+            var req = URLRequest(url: detailPageURL)
+            req.timeoutInterval = 10
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue(refererHeader, forHTTPHeaderField: "Referer")
+            MeineFastCDN.applyFastTransport(to: &req)
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               let http = resp as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode),
+                   let decoded = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8),
+                   !decoded.isEmpty {
+                    if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+                        needWebView = true
+                    } else {
+                        detailHTML = decoded
+                        finalDetailURL = http.url ?? detailPageURL
+                    }
+                } else if http.statusCode == 403 || http.statusCode == 503 || http.statusCode == 429 {
+                    needWebView = true
+                }
+            } else {
+                needWebView = true
+            }
+
+            if !detailHTML.isEmpty {
+                let parsed = LiveMangaSourceEngine.parseWPMangaChapters(
+                    from: detailHTML,
+                    baseURL: finalDetailURL,
+                    work: updated,
+                    isAnime: false,
+                    allowWholePageFallback: true
+                )
+                if !parsed.isEmpty {
+                    chapters = parsed.enumerated().compactMap { idx, item in
+                        guard let rawDet = item.detailURL else { return nil }
+                        let chapTarget = rawDet.hasPrefix("wpmanga://chapter|")
+                            ? String(rawDet.dropFirst("wpmanga://chapter|".count))
+                            : rawDet
+                        let hash = String(StableHash.sha256Hex(of: chapTarget).prefix(10))
+                        var mapped = item
+                        mapped.id = "\(work.id)-vb-html-\(hash)-\(idx)"
+                        mapped.subtitle = source.name
+                        mapped.detailURL = "vbook://chap|\(zipURL)|\(chapTarget)"
+                        return mapped
+                    }
+                }
+            }
+
+            if chapters.isEmpty && (needWebView || detailHTML.count < 24_000) {
+                if case .html(let rendered, let finalURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                    url: detailPageURL,
+                    referer: refererHeader,
+                    timeout: 9.5
+                ) {
+                    let parsed = LiveMangaSourceEngine.parseWPMangaChapters(
+                        from: rendered,
+                        baseURL: finalURL,
+                        work: updated,
+                        isAnime: false,
+                        allowWholePageFallback: true
+                    )
+                    if !parsed.isEmpty {
+                        chapters = parsed.enumerated().compactMap { idx, item in
+                            guard let rawDet = item.detailURL else { return nil }
+                            let chapTarget = rawDet.hasPrefix("wpmanga://chapter|")
+                                ? String(rawDet.dropFirst("wpmanga://chapter|".count))
+                                : rawDet
+                            let hash = String(StableHash.sha256Hex(of: chapTarget).prefix(10))
+                            var mapped = item
+                            mapped.id = "\(work.id)-vb-wv-\(hash)-\(idx)"
+                            mapped.subtitle = source.name
+                            mapped.detailURL = "vbook://chap|\(zipURL)|\(chapTarget)"
+                            return mapped
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-track movie / undeclared-TOC one-shot synthesis ONLY when `chap` exists and either:
+        // - non-comic media (`cinema` / `shorts` / `music` / single-page `novel`) where `toc` is nil or succeeded with 0 rows, OR
+        // - comic plugin that genuinely declares NO `toc` script at all (never synthesize a fake `bookURL` chapter when `toc.js` returned `[]`!).
         if chapters.isEmpty,
            pkg.manifest.script["chap"] != nil,
-           (pkg.manifest.script["toc"] == nil || allTocWavesSucceeded) {
+           (isComicWork ? (pkg.manifest.script["toc"] == nil) : (pkg.manifest.script["toc"] == nil || allTocWavesSucceeded)) {
             let hash = String(StableHash.sha256Hex(of: bookURL).prefix(10))
             let singleTitle = (work.kind == .cinema || work.kind == .shorts) ? "Full / Tập 1" : updated.title
             chapters.append(CatalogItem(
@@ -3021,7 +3214,7 @@ enum VBookUpstreamEngine {
            let m = rx.firstMatch(in: chapURL, range: NSRange(chapURL.startIndex..., in: chapURL)),
            let idRange = Range(m.range(at: 1), in: chapURL) {
             let chapID = String(chapURL[idRange])
-            let apiBase = (effectiveHost.isEmpty ? "https://cuutruyen.net" : effectiveHost).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2"
+            let apiBase = (effectiveHost.isEmpty ? "https://hetcuutruyen.net" : effectiveHost).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2"
             let ctItem = CatalogItem(
                 id: "vbook-ct-\(chapID)",
                 title: "Chapter \(chapID)",
@@ -3039,7 +3232,18 @@ enum VBookUpstreamEngine {
         }
 
         let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost)
-        let origin = URL(string: chapURL).flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: effectiveHost)
+        let pageURLObj = URL(string: chapURL)
+        let origin = pageURLObj.flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: effectiveHost)
+        let fullChapterReferer: String? = {
+            if chapURL.hasPrefix("http://") || chapURL.hasPrefix("https://") {
+                return chapURL
+            }
+            if !effectiveHost.isEmpty {
+                return effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/")
+            }
+            return nil
+        }()
+
         var out: [String] = []
         if res.ok {
             if let arr = res.dataJSON.array {
@@ -3051,7 +3255,7 @@ enum VBookUpstreamEngine {
                         ?? entry["data"]?.string
                         ?? entry["image"]?.string
                     guard let rawLink,
-                          let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: origin),
+                          let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: pageURLObj ?? origin),
                           !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) else { continue }
                     out.append(resolved)
                     if let hdrs = entry["headers"]?.object, !hdrs.isEmpty, let host = URL(string: resolved)?.host {
@@ -3064,23 +3268,22 @@ enum VBookUpstreamEngine {
                         }
                     }
                 }
-            } else if let htmlOrText = res.dataJSON.string, !htmlOrText.isEmpty, let pageOrigin = origin {
-                let doc = HTMLParser.parse(htmlOrText, baseURL: pageOrigin)
-                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "", rawHTML: htmlOrText)
+            } else if let htmlOrText = res.dataJSON.string, !htmlOrText.isEmpty, let targetPageURL = pageURLObj ?? origin {
+                let doc = HTMLParser.parse(htmlOrText, baseURL: targetPageURL)
+                out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: targetPageURL, selector: "", rawHTML: htmlOrText)
             }
         }
 
         let isDuaLeo = lowerChap.contains("dualeotruyen")
-        let refererHeader: String? = effectiveHost.isEmpty ? nil : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
 
         // Fallback & DuaLeo V12 upgrade: if chap.js returned <= 2 pages (e.g. site banners only) or failed, inspect chapter HTML directly
         var fetchedHTML: String? = nil
-        if (isDuaLeo && out.count < 3) || out.count <= 2, let pageURL = URL(string: chapURL), let pageOrigin = origin {
+        if (isDuaLeo && out.count < 3) || out.count <= 2, let pageURL = pageURLObj {
             var req = URLRequest(url: pageURL)
             req.timeoutInterval = 10
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            if let refererHeader {
-                req.setValue(refererHeader, forHTTPHeaderField: "Referer")
+            if let fullChapterReferer {
+                req.setValue(fullChapterReferer, forHTTPHeaderField: "Referer")
             }
             MeineFastCDN.applyFastTransport(to: &req)
             CloudHTTPAuthRegistry.shared.apply(to: &req)
@@ -3088,22 +3291,23 @@ enum VBookUpstreamEngine {
                let http = resp as? HTTPURLResponse {
                 let html = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) ?? ""
                 fetchedHTML = html
+                let resolvedPageURL = http.url ?? pageURL
                 if (200..<300).contains(http.statusCode), !html.isEmpty {
                     if isDuaLeo {
-                        let v12Pages = DuaLeoV10Decoder.extractPages(fromHTML: html, pageURL: pageURL)
+                        let v12Pages = DuaLeoV10Decoder.extractPages(fromHTML: html, pageURL: resolvedPageURL)
                         if v12Pages.count > out.count {
                             out = v12Pages
                         }
                     }
                     if out.count < 3 {
-                        let detailed = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: html, pageURL: pageOrigin)
+                        let detailed = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: html, pageURL: resolvedPageURL)
                         if detailed.pages.count > out.count {
                             out = detailed.pages
                         }
                     }
                     if out.isEmpty {
-                        let doc = HTMLParser.parse(html, baseURL: pageOrigin)
-                        let scraped = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "", rawHTML: html)
+                        let doc = HTMLParser.parse(html, baseURL: resolvedPageURL)
+                        let scraped = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: resolvedPageURL, selector: "", rawHTML: html)
                         if scraped.count > out.count {
                             out = scraped
                         }
@@ -3112,10 +3316,11 @@ enum VBookUpstreamEngine {
             }
         }
 
-        // Escalate to offscreen WKWebView when chapter relies on <canvas>, JS image injection, or WebKit cookie challenge
-        if out.count < 3, let pageURL = URL(string: chapURL) {
+        // Escalate to offscreen WKWebView whenever `out.isEmpty` or chapter relies on <canvas>, JS image injection, or WebKit cookie challenge
+        if out.count < 3, let pageURL = pageURLObj {
             let lowerHTML = (fetchedHTML ?? "").lowercased()
-            let needsWebView = fetchedHTML == nil
+            let needsWebView = out.isEmpty
+                || fetchedHTML == nil
                 || isDuaLeo
                 || lowerHTML.contains("<canvas")
                 || lowerHTML.contains("__v7")
@@ -3125,7 +3330,7 @@ enum VBookUpstreamEngine {
             if needsWebView {
                 let wvPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
                     url: pageURL,
-                    referer: refererHeader,
+                    referer: fullChapterReferer,
                     timeout: 14.0
                 ).filter { !MangaChapterPageResolver.isBannerOrPlaceholderImageURL($0) }
                 if wvPages.count > out.count {
@@ -3135,7 +3340,7 @@ enum VBookUpstreamEngine {
         }
 
         if !out.isEmpty {
-            registerImageHostHeaders(out, refererBase: effectiveHost)
+            registerImageHostHeaders(out, refererBase: fullChapterReferer ?? effectiveHost)
         }
         return out
     }
@@ -3554,6 +3759,138 @@ enum VBookUpstreamEngine {
         }
 
         guard !webCandidates.isEmpty else { return nil }
+
+        func extractCandidateInspectableURL(_ cand: VBookWebPlayerCandidate) -> String? {
+            if let u = cand.url?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                let cleaned = cleanTrackURL(u, effectiveHost: effectiveHost)
+                if cleaned.hasPrefix("http://") || cleaned.hasPrefix("https://") {
+                    return VBookDomainOverrideRegistry.rewriteString(cleaned, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                }
+            }
+            if let html = cand.html, !html.isEmpty {
+                let baseOrigin = cand.baseURL.flatMap(URL.init(string:)) ?? URL(string: effectiveHost)
+                let doc = HTMLParser.parse(html, baseURL: baseOrigin)
+                if let node = doc.selectFirst("iframe[src], iframe[data-src], video[src], video source[src]") {
+                    let rawSrc = [node.attr("src"), node.attr("data-src")]
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .first { !$0.isEmpty } ?? ""
+                    if !rawSrc.isEmpty {
+                        let cleaned = cleanTrackURL(rawSrc, effectiveHost: effectiveHost)
+                        if cleaned.hasPrefix("http://") || cleaned.hasPrefix("https://") {
+                            return VBookDomainOverrideRegistry.rewriteString(cleaned, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                        }
+                        if let baseOrigin, let resolved = DynamicAPIMapper.resolveAssetURL(cleaned, baseURL: nil, fallbackOrigin: baseOrigin) {
+                            return resolved
+                        }
+                    }
+                }
+            }
+            return nil
+        }
+
+        // H1.6 Pre-WebView Native Embed Unwrapper: BEFORE `isExplicitWebView` short-circuits to `prefersWebView: true`,
+        // unwrap Google Drive `/preview`, direct `.mp4`/`.m3u8` URLs, and known embed hosts (YouTube, Abyss/Hydrax, StreamC) to native AVPlayer/VLCKit!
+        for cand in webCandidates.prefix(4) {
+            guard let urlString = extractCandidateInspectableURL(cand) else { continue }
+            var baseHdrs = cand.headers
+            if baseHdrs["Referer"] == nil && baseHdrs["referer"] == nil {
+                if let b = cand.baseURL, !b.isEmpty {
+                    baseHdrs["Referer"] = b.hasSuffix("/") ? b : (b + "/")
+                } else if !effectiveHost.isEmpty {
+                    baseHdrs["Referer"] = effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/")
+                }
+            }
+
+            // 1) Google Drive `/file/d/<id>/preview`, `/view`, `docs.google.com/...` -> Native DrivePlaybackResolver / DrivePublicResolver
+            if let fileID = DrivePublicResolver.extractFileID(from: urlString), !fileID.isEmpty {
+                let rk = DrivePublicResolver.resourceKey(from: urlString)
+                var driveHdrs = baseHdrs
+                driveHdrs["Referer"] = "https://drive.google.com/"
+                if driveHdrs["User-Agent"] == nil && driveHdrs["user-agent"] == nil {
+                    driveHdrs["User-Agent"] = LiveMangaSourceEngine.browserUA
+                }
+                if let fast = await DrivePlaybackResolver.shared.resolveFastVideoStreams(fileID: fileID, resourceKey: rk),
+                   let best = fast.bestFastOption {
+                    if let reqCookie = best.requiredCookieHeader, !reqCookie.isEmpty {
+                        driveHdrs["Cookie"] = reqCookie
+                    }
+                    let primaryStr = best.url.absoluteString
+                    let extraMirrors = fast.options.map(\.url.absoluteString).filter { $0 != primaryStr }
+                    registerHeaders(driveHdrs, for: primaryStr)
+                    for m in extraMirrors {
+                        registerHeaders(driveHdrs, for: m)
+                    }
+                    return VBookResolvedTrack(
+                        streamURL: primaryStr,
+                        headers: driveHdrs,
+                        mirrors: extraMirrors,
+                        mirrorHeaders: mirrorHeaders,
+                        subtitles: subtitles,
+                        webCandidates: webCandidates,
+                        prefersWebView: false
+                    )
+                }
+                if let dlURL = DrivePublicResolver.directDownload(fileID: fileID, resourceKey: rk) ?? URL(string: urlString) {
+                    let direct = await DrivePublicResolver.resolveDirectPlayableURL(for: dlURL, playIntent: true)
+                    if direct.errorMessage == nil {
+                        let directStr = direct.url.absoluteString
+                        registerHeaders(driveHdrs, for: directStr)
+                        return VBookResolvedTrack(
+                            streamURL: directStr,
+                            headers: driveHdrs,
+                            mirrors: [],
+                            mirrorHeaders: mirrorHeaders,
+                            subtitles: subtitles,
+                            webCandidates: webCandidates,
+                            prefersWebView: false
+                        )
+                    }
+                }
+            }
+
+            // 2) Direct `.mp4` or `.m3u8` URL wrapped in `type: "webview"` or `<iframe src="...">`
+            if isDirectPlayableMediaURL(urlString), !LiveMangaSourceEngine.isBlockedSentinelStreamURL(urlString) {
+                var directHdrs = baseHdrs
+                if directHdrs["User-Agent"] == nil && directHdrs["user-agent"] == nil {
+                    directHdrs["User-Agent"] = LiveMangaSourceEngine.browserUA
+                }
+                registerHeaders(directHdrs, for: urlString)
+                return VBookResolvedTrack(
+                    streamURL: urlString,
+                    headers: directHdrs,
+                    mirrors: [],
+                    mirrorHeaders: mirrorHeaders,
+                    subtitles: subtitles,
+                    webCandidates: webCandidates,
+                    prefersWebView: false
+                )
+            }
+
+            // 3) Known native embed extractors (YouTube, Abyss/Hydrax, StreamVSMov, StreamC)
+            if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlString, headers: baseHdrs),
+               !known.streamURL.isEmpty,
+               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
+                var mergedHdrs = baseHdrs
+                for (k, v) in known.headers where !v.isEmpty {
+                    mergedHdrs[k] = v
+                }
+                for sub in known.subtitles where !sub.url.isEmpty {
+                    if !subtitles.contains(where: { $0.url == sub.url }) {
+                        subtitles.append((label: sub.label.isEmpty ? "Phụ đề" : sub.label, url: sub.url))
+                    }
+                }
+                registerHeaders(mergedHdrs, for: known.streamURL)
+                return VBookResolvedTrack(
+                    streamURL: known.streamURL,
+                    headers: mergedHdrs,
+                    mirrors: [],
+                    mirrorHeaders: mirrorHeaders,
+                    subtitles: subtitles,
+                    webCandidates: webCandidates,
+                    prefersWebView: false
+                )
+            }
+        }
 
         if webCandidates.contains(where: \.isExplicitWebView) {
             return VBookResolvedTrack(

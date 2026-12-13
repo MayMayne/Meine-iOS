@@ -3231,71 +3231,81 @@ struct AudioPlayerView: View {
     // MARK: - Queue Panel
 
     private var queuePanel: some View {
-        ScrollView {
-            LazyVStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("Hàng đợi (\(queueEntries.count))")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(stageSecondaryInk)
-                    Spacer()
-                    Button {
-                        HapticTap.light()
-                        activeModal = .addToPlaylist
-                    } label: {
-                        Label("Lưu Playlist", systemImage: "text.badge.plus")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(stageInk)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .background(stageInk.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.bottom, 4)
-
-                ForEach(Array(queueEntries.enumerated()), id: \.offset) { idx, entry in
-                    let track = entry.item
-                    let isPlayingTrack = idx == queueIndex
-                    Button {
-                        HapticTap.light()
-                        queueIndex = idx
-                        playCurrent(seek: 0)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: isPlayingTrack ? "waveform" : "music.note")
-                                .foregroundStyle(isPlayingTrack ? stageAccent : stageSecondaryInk)
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(track.title)
-                                    .font(.subheadline.weight(isPlayingTrack ? .semibold : .regular))
-                                    .foregroundStyle(stageInk)
-                                    .lineLimit(1)
-                                Text(track.artist ?? track.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(stageSecondaryInk)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            if let tag = lyricBadgeLabel(for: track) {
-                                Text(tag)
-                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                                    .foregroundStyle(stageAccent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(stageInk.opacity(0.08), in: Capsule())
-                            }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Hàng đợi (\(queueEntries.count))")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(stageSecondaryInk)
+                        Spacer()
+                        Button {
+                            HapticTap.light()
+                            activeModal = .addToPlaylist
+                        } label: {
+                            Label("Lưu Playlist", systemImage: "text.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(stageInk)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(stageInk.opacity(0.14), in: Capsule())
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 44)
-                        .background(
-                            isPlayingTrack ? stageInk.opacity(0.16) : stageInk.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.bottom, 4)
+
+                    ForEach(Array(queueEntries.enumerated()), id: \.offset) { idx, entry in
+                        let track = entry.item
+                        let isPlayingTrack = idx == queueIndex
+                        Button {
+                            HapticTap.light()
+                            queueIndex = idx
+                            playCurrent(seek: 0)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: isPlayingTrack ? "waveform" : "music.note")
+                                    .foregroundStyle(isPlayingTrack ? stageAccent : stageSecondaryInk)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(track.title)
+                                        .font(.subheadline.weight(isPlayingTrack ? .semibold : .regular))
+                                        .foregroundStyle(stageInk)
+                                        .lineLimit(1)
+                                    Text(track.artist ?? track.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(stageSecondaryInk)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if let tag = lyricBadgeLabel(for: track) {
+                                    Text(tag)
+                                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                        .foregroundStyle(stageAccent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(stageInk.opacity(0.08), in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
+                            .background(
+                                isPlayingTrack ? stageInk.opacity(0.16) : stageInk.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .id(idx)
+                    }
                 }
             }
+            .meineCenterActiveItem(
+                proxy: proxy,
+                id: queueEntries.indices.contains(queueIndex) ? queueIndex : nil,
+                totalCount: queueEntries.count,
+                trigger: queueIndex,
+                reduceMotion: reduceMotion
+            )
         }
     }
 
@@ -9272,7 +9282,24 @@ struct AudioPlayerView: View {
     }
 
     private var spokenChaptersBookmarksSheet: some View {
-        NavigationStack {
+        let activeRowID: String? = {
+            if spokenDrawerTab == 0 {
+                return queue.indices.contains(queueIndex) ? "ep-\(queueIndex)" : nil
+            } else if spokenDrawerTab == 1 {
+                return activeEmbeddedChapter.map { "chap-\($0.id)" }
+            } else {
+                let nowSec = engine.effectiveAudioSeconds
+                return spokenBookmarks
+                    .min(by: { abs($0.seconds - nowSec) < abs($1.seconds - nowSec) })
+                    .map { "bm-\($0.id.uuidString)" }
+            }
+        }()
+        let activeTabCount: Int = {
+            if spokenDrawerTab == 0 { return queue.count }
+            if spokenDrawerTab == 1 { return embeddedChapters.count }
+            return spokenBookmarks.count
+        }()
+        return NavigationStack {
             VStack(spacing: 0) {
                 Picker("Mục lục", selection: $spokenDrawerTab) {
                     Text("Danh sách tập (\(queue.count))").tag(0)
@@ -9285,106 +9312,121 @@ struct AudioPlayerView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
 
-                List {
-                    if spokenDrawerTab == 0 {
-                        ForEach(Array(queue.enumerated()), id: \.offset) { idx, ep in
-                            let isCur = idx == queueIndex
-                            Button {
-                                HapticTap.selection()
-                                queueIndex = idx
-                                playCurrent(seek: 0)
-                                activeModal = nil
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: isCur ? "waveform.circle.fill" : "play.circle")
-                                        .foregroundStyle(isCur ? app.theme.filledAccentColor : .secondary)
-                                    Text(ep.title)
-                                        .font(.subheadline.weight(isCur ? .bold : .regular))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                    Spacer()
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else if spokenDrawerTab == 1 {
-                        ForEach(embeddedChapters) { chap in
-                            let isCur = activeEmbeddedChapter?.id == chap.id
-                            Button {
-                                HapticTap.selection()
-                                seekTrack(to: chap.startSeconds)
-                                activeModal = nil
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(chap.title)
-                                            .font(.subheadline.weight(isCur ? .bold : .regular))
-                                            .foregroundStyle(isCur ? app.theme.filledAccentColor : .primary)
-                                        Text("\(TimeCodes.format(chap.startSeconds)) → \(TimeCodes.format(chap.endSeconds))")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if isCur {
-                                        Image(systemName: "speaker.wave.2.fill")
-                                            .foregroundStyle(app.theme.filledAccentColor)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else {
-                        if audioExperience != .liveRadio {
-                            Button {
-                                HapticTap.light()
-                                spokenBookmarks = SpokenAudioBookmarkStore.add(
-                                    seconds: engine.effectiveAudioSeconds,
-                                    note: activeEmbeddedChapter?.title ?? "Mốc tại \(TimeCodes.format(engine.effectiveAudioSeconds))",
-                                    for: spokenBookmarkMediaKey
-                                )
-                            } label: {
-                                Label("Lưu dấu trang tại \(TimeCodes.format(engine.effectiveAudioSeconds))", systemImage: "plus.circle.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                            }
-                        }
-
-                        if spokenBookmarks.isEmpty {
-                            Text("Chưa có dấu trang nào cho tập này.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(spokenBookmarks) { bm in
+                ScrollViewReader { proxy in
+                    List {
+                        if spokenDrawerTab == 0 {
+                            ForEach(Array(queue.enumerated()), id: \.offset) { idx, ep in
+                                let isCur = idx == queueIndex
                                 Button {
                                     HapticTap.selection()
-                                    seekTrack(to: bm.seconds)
+                                    queueIndex = idx
+                                    playCurrent(seek: 0)
+                                    activeModal = nil
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: isCur ? "waveform.circle.fill" : "play.circle")
+                                            .foregroundStyle(isCur ? app.theme.filledAccentColor : .secondary)
+                                        Text(ep.title)
+                                            .font(.subheadline.weight(isCur ? .bold : .regular))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                        Spacer()
+                                    }
+                                    .frame(minHeight: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .id("ep-\(idx)")
+                            }
+                        } else if spokenDrawerTab == 1 {
+                            ForEach(embeddedChapters) { chap in
+                                let isCur = activeEmbeddedChapter?.id == chap.id
+                                Button {
+                                    HapticTap.selection()
+                                    seekTrack(to: chap.startSeconds)
                                     activeModal = nil
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(bm.note)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                            Text(TimeCodes.format(bm.seconds))
+                                            Text(chap.title)
+                                                .font(.subheadline.weight(isCur ? .bold : .regular))
+                                                .foregroundStyle(isCur ? app.theme.filledAccentColor : .primary)
+                                            Text("\(TimeCodes.format(chap.startSeconds)) → \(TimeCodes.format(chap.endSeconds))")
                                                 .font(.caption.monospacedDigit())
-                                                .foregroundStyle(app.theme.filledAccentColor)
+                                                .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Image(systemName: "arrow.uturn.forward.circle")
-                                            .foregroundStyle(.secondary)
+                                        if isCur {
+                                            Image(systemName: "speaker.wave.2.fill")
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                        }
                                     }
+                                    .frame(minHeight: 44)
                                 }
                                 .buttonStyle(.plain)
-                                .swipeActions {
-                                    Button(role: .destructive) {
-                                        spokenBookmarks = SpokenAudioBookmarkStore.remove(id: bm.id, for: spokenBookmarkMediaKey)
+                                .id("chap-\(chap.id)")
+                            }
+                        } else {
+                            if audioExperience != .liveRadio {
+                                Button {
+                                    HapticTap.light()
+                                    spokenBookmarks = SpokenAudioBookmarkStore.add(
+                                        seconds: engine.effectiveAudioSeconds,
+                                        note: activeEmbeddedChapter?.title ?? "Mốc tại \(TimeCodes.format(engine.effectiveAudioSeconds))",
+                                        for: spokenBookmarkMediaKey
+                                    )
+                                } label: {
+                                    Label("Lưu dấu trang tại \(TimeCodes.format(engine.effectiveAudioSeconds))", systemImage: "plus.circle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                            }
+
+                            if spokenBookmarks.isEmpty {
+                                Text("Chưa có dấu trang nào cho tập này.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(spokenBookmarks) { bm in
+                                    Button {
+                                        HapticTap.selection()
+                                        seekTrack(to: bm.seconds)
+                                        activeModal = nil
                                     } label: {
-                                        Label("Xoá", systemImage: "trash")
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(bm.note)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                Text(TimeCodes.format(bm.seconds))
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(app.theme.filledAccentColor)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "arrow.uturn.forward.circle")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .frame(minHeight: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id("bm-\(bm.id.uuidString)")
+                                    .swipeActions {
+                                        Button(role: .destructive) {
+                                            spokenBookmarks = SpokenAudioBookmarkStore.remove(id: bm.id, for: spokenBookmarkMediaKey)
+                                        } label: {
+                                            Label("Xoá", systemImage: "trash")
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    .meineCenterActiveItem(
+                        proxy: proxy,
+                        id: activeRowID,
+                        totalCount: activeTabCount,
+                        trigger: "\(spokenDrawerTab)-\(activeRowID ?? "")",
+                        reduceMotion: reduceMotion
+                    )
                 }
             }
             .navigationTitle("Tập & Dấu trang")

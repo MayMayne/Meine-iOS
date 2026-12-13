@@ -1,7 +1,7 @@
 {
   "id": "keiyoushi.meine.manga",
   "name": "Keiyoushi (Truyện Tranh)",
-  "version": "5.40",
+  "version": "5.42",
   "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json",
   "passwordProtected": false,
   "design": {
@@ -65,6 +65,16 @@
       }
     },
     {
+      "id": "keiyoushi-cotruyenday-vi",
+      "kind": "wpManga",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://cotruyenday1.com",
+        "lang": "vi",
+        "sourceName": "CoTruyenDay (API/Web VI)"
+      }
+    },
+    {
       "id": "keiyoushi-mangadex-vi",
       "kind": "mangadex",
       "enabled": false,
@@ -77,14 +87,14 @@
     {
       "id": "keiyoushi-cuutruyen-vi",
       "kind": "cuutruyen",
-      "enabled": false,
+      "enabled": true,
       "config": {
-        "baseURL": "https://cuutruyen.net/api/v2",
+        "baseURL": "https://hetcuutruyen.net/api/v2",
         "mirrors": [
-          "https://hetcuutruyen.net/api/v2"
+          "https://cuutruyen.net/api/v2"
         ],
         "lang": "vi",
-        "sourceName": "Cứu Truyện (API VI · Tạm tắt)"
+        "sourceName": "Cứu Truyện (API VI)"
       }
     },
     {

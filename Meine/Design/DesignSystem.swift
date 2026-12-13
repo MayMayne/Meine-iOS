@@ -7968,3 +7968,389 @@ enum ToneSynth {
         try header.write(to: url, options: .atomic)
     }
 }
+
+// MARK: - v5.42 Virtualized Drawer Chrome, 120Hz CADisplayLink Auto-Scroll Bridge & Universal 3-Pass Center-Scroll
+
+/// Non-scrolling outer chrome for virtualized `List` / `ScrollViewReader` drawers.
+/// Preserves `DrawerChrome`'s 14pt drag-handle clearance and persistent AI/network error & HUD transparency
+/// without wrapping `content` in an outer `ScrollView` (preventing nested scroll virtualization bugs).
+struct DrawerListChrome<Header: View, Content: View>: View {
+    @Environment(AppModel.self) private var app
+    @ViewBuilder var header: () -> Header
+    @ViewBuilder var content: () -> Content
+
+    init(
+        @ViewBuilder header: @escaping () -> Header = { EmptyView() },
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.header = header
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: 14)
+
+            if let errorText = app.persistentErrorBanner {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(app.theme.warningColor)
+                    Text(errorText)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Button {
+                        app.persistentErrorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đóng")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(app.theme.warningColor.opacity(0.14), in: app.theme.controlShape())
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            } else if let hud = app.hudMessage {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    Text(hud)
+                        .font(.footnote.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            }
+
+            header()
+
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .preferredColorScheme(app.effectiveColorScheme)
+    }
+}
+
+/// Zero-SwiftUI-rerender `CADisplayLink` continuous vertical auto-scroll driver for `ScrollView` (`UIHostingScrollView`).
+/// Eliminates the `16.0pt` integer bucket quantization deadlock by accumulating sub-pixel VSync deltas directly on
+/// the backing `UIScrollView.contentOffset.y` at 60–120Hz ProMotion while yielding cleanly to finger drags, momentum, and zoom.
+struct MeineContinuousAutoScrollBridge: UIViewRepresentable {
+    var isActive: Bool
+    var pointsPerSecond: Double
+    var reduceMotion: Bool = false
+    var canStopAtEnd: Bool = true
+    var onReachedBottom: (@MainActor () -> Void)? = nil
+
+    func makeUIView(context: Context) -> MeineAutoScrollProbeView {
+        let view = MeineAutoScrollProbeView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.isAccessibilityElement = false
+        view.configure(
+            isActive: isActive,
+            pointsPerSecond: pointsPerSecond,
+            reduceMotion: reduceMotion,
+            canStopAtEnd: canStopAtEnd,
+            onReachedBottom: onReachedBottom
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: MeineAutoScrollProbeView, context: Context) {
+        uiView.configure(
+            isActive: isActive,
+            pointsPerSecond: pointsPerSecond,
+            reduceMotion: reduceMotion,
+            canStopAtEnd: canStopAtEnd,
+            onReachedBottom: onReachedBottom
+        )
+    }
+
+    static func dismantleUIView(_ uiView: MeineAutoScrollProbeView, coordinator: ()) {
+        uiView.teardown()
+    }
+}
+
+@MainActor
+final class MeineAutoScrollProbeView: UIView {
+    private var displayLink: CADisplayLink?
+    private weak var cachedScrollView: UIScrollView?
+    private var isActive: Bool = false
+    private var pointsPerSecond: Double = 55.0
+    private var reduceMotion: Bool = false
+    private var canStopAtEnd: Bool = true
+    private var onReachedBottom: (@MainActor () -> Void)?
+
+    private var subpixelCarry: Double = 0.0
+    private var reduceMotionAccumulator: Double = 0.0
+    private var endDwellSeconds: Double = 0.0
+    private var didFireReachedBottom: Bool = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            stopDisplayLink()
+        } else {
+            cachedScrollView = nil
+            updateDisplayLinkState()
+        }
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        cachedScrollView = nil
+    }
+
+    func configure(
+        isActive: Bool,
+        pointsPerSecond: Double,
+        reduceMotion: Bool,
+        canStopAtEnd: Bool,
+        onReachedBottom: (@MainActor () -> Void)?
+    ) {
+        let wasActive = self.isActive
+        self.isActive = isActive
+        self.pointsPerSecond = max(4.0, pointsPerSecond)
+        self.reduceMotion = reduceMotion
+        self.canStopAtEnd = canStopAtEnd
+        self.onReachedBottom = onReachedBottom
+        if isActive && !wasActive {
+            subpixelCarry = 0.0
+            reduceMotionAccumulator = 0.0
+            endDwellSeconds = 0.0
+            didFireReachedBottom = false
+        }
+        if !canStopAtEnd {
+            // Content is appending next chapter dynamically; reset bottom latch.
+            endDwellSeconds = 0.0
+            didFireReachedBottom = false
+        }
+        updateDisplayLinkState()
+    }
+
+    func teardown() {
+        isActive = false
+        stopDisplayLink()
+        cachedScrollView = nil
+        onReachedBottom = nil
+    }
+
+    private func updateDisplayLinkState() {
+        if isActive && window != nil {
+            if displayLink == nil {
+                let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+                if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                } else {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+                }
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            }
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    private func resolveVerticalScrollView() -> UIScrollView? {
+        if let sv = cachedScrollView, sv.window != nil {
+            return sv
+        }
+        var cursor: UIView? = superview
+        var fallbackCandidate: UIScrollView?
+        while let current = cursor {
+            if let sv = current as? UIScrollView, sv.isScrollEnabled {
+                let clearlyVertical = sv.alwaysBounceVertical
+                    || sv.contentSize.height > sv.bounds.height + 8
+                    || (!sv.alwaysBounceHorizontal && sv.bounds.height > 140)
+                if clearlyVertical {
+                    cachedScrollView = sv
+                    return sv
+                } else if fallbackCandidate == nil {
+                    fallbackCandidate = sv
+                }
+            }
+            cursor = current.superview
+        }
+        if let fallbackCandidate {
+            cachedScrollView = fallbackCandidate
+        }
+        return fallbackCandidate
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        guard isActive else { return }
+        guard let sv = resolveVerticalScrollView() else { return }
+
+        // Yield completely while the user is touching, dragging, coasting, or pinching/zooming.
+        if sv.isTracking || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing {
+            subpixelCarry = 0.0
+            reduceMotionAccumulator = 0.0
+            endDwellSeconds = 0.0
+            return
+        }
+
+        let rawDt = link.targetTimestamp - link.timestamp
+        let dt = min(max(rawDt > 0 ? rawDt : (1.0 / 60.0), 1.0 / 240.0), 0.05)
+
+        let minOffsetY = -sv.adjustedContentInset.top
+        let maxOffsetY = max(
+            minOffsetY,
+            sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom
+        )
+
+        // Wait if content has not yet laid out vertically.
+        guard sv.contentSize.height > sv.bounds.height + 2 else {
+            endDwellSeconds = 0.0
+            return
+        }
+
+        let zoomFactor = 1.0 / sqrt(max(1.0, Double(sv.zoomScale)))
+        let effectiveSpeed = pointsPerSecond * zoomFactor
+        let currentY = Double(sv.contentOffset.y)
+
+        if currentY >= Double(maxOffsetY) - 0.75 {
+            if canStopAtEnd {
+                endDwellSeconds += dt
+                if endDwellSeconds >= 0.55 && !didFireReachedBottom {
+                    didFireReachedBottom = true
+                    onReachedBottom?()
+                }
+            } else {
+                endDwellSeconds = 0.0
+            }
+            return
+        }
+        endDwellSeconds = 0.0
+        didFireReachedBottom = false
+
+        if reduceMotion {
+            let stepDistance = max(96.0, Double(sv.bounds.height) * 0.62)
+            let stepInterval = max(1.8, stepDistance / max(effectiveSpeed, 12.0))
+            reduceMotionAccumulator += dt
+            if reduceMotionAccumulator >= stepInterval {
+                reduceMotionAccumulator = 0.0
+                let nextY = min(Double(maxOffsetY), currentY + stepDistance)
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: CGFloat(nextY)), animated: false)
+            }
+            return
+        }
+
+        let totalDelta = effectiveSpeed * dt + subpixelCarry
+        let pixelScale = Double(window?.screen.scale ?? 3.0)
+        let quantizedDelta = floor(totalDelta * pixelScale) / pixelScale
+        guard quantizedDelta > 0 else {
+            subpixelCarry = totalDelta
+            return
+        }
+        subpixelCarry = totalDelta - quantizedDelta
+        let nextY = min(Double(maxOffsetY), currentY + quantizedDelta)
+        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: CGFloat(nextY))
+    }
+}
+
+/// Deterministic 3-pass active-item center-scroll helper for chapter, episode, subtitle cue, and playback queue menus.
+/// - Pass 1 (`await Task.yield()`): Non-animated `proxy.scrollTo(activeID, anchor: .center)` so the menu opens already centered with zero fly-by flash.
+/// - Pass 2 (`80ms`): Silent re-center after `.popover` / `.medium` sheet detent geometry settles (unless user already touched/scrolled).
+/// - Pass 3 (`220ms` when `totalCount > 160`): Final silent settlement for 200–1,500 item `UICollectionView` (`List`) / `LazyVStack` containers.
+/// - Live `trigger` updates (sort order flip, edition switch, tab switch, search clear): smooth animated re-center honoring `reduceMotion`.
+private struct MeineCenterActiveScrollModifier<IDValue: Hashable, TriggerValue: Equatable>: ViewModifier {
+    let proxy: ScrollViewProxy
+    let activeID: IDValue?
+    let totalCount: Int
+    let trigger: TriggerValue
+    let reduceMotion: Bool
+    let anchor: UnitPoint
+
+    @State private var hasCompletedInitialOpen = false
+    @State private var userInteracted = false
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollPhaseChange { _, newPhase in
+                if newPhase == .interacting || newPhase == .decelerating {
+                    userInteracted = true
+                }
+            }
+            .task(id: trigger) {
+                guard let targetID = activeID else { return }
+                let isInitial = !hasCompletedInitialOpen
+                if isInitial {
+                    hasCompletedInitialOpen = true
+                    userInteracted = false
+                    await Task.yield()
+                    guard !Task.isCancelled, !userInteracted else { return }
+                    scrollImmediately(to: targetID)
+
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    guard !Task.isCancelled, !userInteracted else { return }
+                    scrollImmediately(to: targetID)
+
+                    if totalCount > 160 {
+                        try? await Task.sleep(nanoseconds: 140_000_000)
+                        guard !Task.isCancelled, !userInteracted else { return }
+                        scrollImmediately(to: targetID)
+                    }
+                } else {
+                    userInteracted = false
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    if reduceMotion {
+                        scrollImmediately(to: targetID)
+                    } else {
+                        withAnimation(MeineMotion.quickState) {
+                            proxy.scrollTo(targetID, anchor: anchor)
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                    guard !Task.isCancelled, !userInteracted else { return }
+                    scrollImmediately(to: targetID)
+                }
+            }
+    }
+
+    private func scrollImmediately(to id: IDValue) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            proxy.scrollTo(id, anchor: anchor)
+        }
+    }
+}
+
+extension View {
+    func meineCenterActiveItem<IDValue: Hashable, TriggerValue: Equatable>(
+        proxy: ScrollViewProxy,
+        id activeID: IDValue?,
+        totalCount: Int = 0,
+        trigger: TriggerValue,
+        reduceMotion: Bool = false,
+        anchor: UnitPoint = .center
+    ) -> some View {
+        modifier(
+            MeineCenterActiveScrollModifier(
+                proxy: proxy,
+                activeID: activeID,
+                totalCount: totalCount,
+                trigger: trigger,
+                reduceMotion: reduceMotion,
+                anchor: anchor
+            )
+        )
+    }
+}

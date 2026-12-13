@@ -1661,6 +1661,7 @@ struct CinemaSubtitleEditorSheet: View {
     let onExportSRT: ([SubtitleCue], [Int: String]) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editableCues: [SubtitleCue] = []
     @State private var editableTranslations: [Int: String] = [:]
     @State private var searchQuery: String = ""
@@ -1675,6 +1676,22 @@ struct CinemaSubtitleEditorSheet: View {
             if let t = editableTranslations[cue.id]?.lowercased(), t.contains(q) { return true }
             return false
         }
+    }
+
+    private var nearestActiveCueID: Int? {
+        guard !filteredIndices.isEmpty else { return nil }
+        let t = currentPlaybackSeconds
+        if let hitIdx = filteredIndices.first(where: { editableCues[$0].start <= t && t <= editableCues[$0].end }) {
+            return editableCues[hitIdx].id
+        }
+        let nearestIdx = filteredIndices.min { a, b in
+            let ca = editableCues[a]
+            let cb = editableCues[b]
+            let da = min(abs(ca.start - t), abs(ca.end - t))
+            let db = min(abs(cb.start - t), abs(cb.end - t))
+            return da < db
+        }
+        return nearestIdx.map { editableCues[$0].id }
     }
 
     var body: some View {
@@ -1723,12 +1740,22 @@ struct CinemaSubtitleEditorSheet: View {
                         .buttonStyle(.borderedProminent)
                     }
                 } else {
-                    List {
-                        ForEach(filteredIndices, id: \.self) { idx in
-                            cueEditorRow(index: idx)
+                    ScrollViewReader { proxy in
+                        List {
+                            ForEach(filteredIndices, id: \.self) { idx in
+                                cueEditorRow(index: idx)
+                                    .id(editableCues[idx].id)
+                            }
                         }
+                        .listStyle(.insetGrouped)
+                        .meineCenterActiveItem(
+                            proxy: proxy,
+                            id: nearestActiveCueID,
+                            totalCount: filteredIndices.count,
+                            trigger: searchQuery.isEmpty ? nearestActiveCueID : nil,
+                            reduceMotion: reduceMotion
+                        )
                     }
-                    .listStyle(.insetGrouped)
                 }
             }
             .searchable(text: $searchQuery, prompt: "Tìm câu thoại gốc hoặc bản dịch…")

@@ -34,6 +34,9 @@ struct NovelReaderView: View {
     @State private var appendingNextChapter = false
     @State private var suppressTrackingUntil: Date = .distantPast
     @State private var pendingScrollAnchor: NovelParagraphAnchor?
+    @State private var pendingScrollIsTTSFollow = false
+    @State private var chapterSearchQuery = ""
+    @State private var startTTSGeneration: UInt64 = 0
     @State private var chromeVisible = true
     @State private var fontScale: Double = 19
     @State private var lineSpacing: Double = 9
@@ -236,10 +239,15 @@ struct NovelReaderView: View {
                         retryRemoteNovelLoad()
                     }
                 }
+            case .chapters:
+                chapterDrawer
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
             default:
                 DrawerChrome {
                     switch drawer {
-                    case .chapters: chapterDrawer
+                    case .chapters: EmptyView()
                     case .display: displayDrawer
                     case .translate: translateDrawer
                     case .tts: ttsDrawer
@@ -780,6 +788,18 @@ struct NovelReaderView: View {
                 .padding(.horizontal, 24)
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
+                .background(
+                    MeineContinuousAutoScrollBridge(
+                        isActive: autoScroll && !pageMode && !loadingRemoteNovel,
+                        pointsPerSecond: autoScrollSpeed,
+                        reduceMotion: reduceMotion,
+                        canStopAtEnd: ((activeIndices.last ?? chapterIndex) + 1 >= chapters.count) && !appendingNextChapter
+                    ) {
+                        autoScroll = false
+                        app.showHUD("Đã cuộn đến cuối chương")
+                    }
+                    .frame(width: 0, height: 0)
+                )
             }
             .scrollPosition($scrollPosition)
             .onScrollGeometryChange(for: Int.self) { geo in
@@ -789,9 +809,45 @@ struct NovelReaderView: View {
             }
             .onChange(of: pendingScrollAnchor, initial: true) { _, target in
                 guard let target else { return }
+                let isTTSFollow = pendingScrollIsTTSFollow
+                pendingScrollIsTTSFollow = false
                 suppressTrackingUntil = Date().addingTimeInterval(0.45)
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.22)) {
-                    proxy.scrollTo(target.domID, anchor: .top)
+
+                let targetID: String
+                let resolvedAnchor: UnitPoint
+                if isTTSFollow {
+                    targetID = target.domID
+                    let viewportH = max(480.0, Double(readerViewportSize.height))
+                    let colW = max(240.0, min(720.0, Double(readerViewportSize.width)))
+                    let chapParas = paragraphsForChapter(target.chapterIndex)
+                    let charCount = chapParas.indices.contains(target.paragraphIndex)
+                        ? chapParas[target.paragraphIndex].count
+                        : 80
+                    let charsPerLine = max(16.0, floor(colW / (fontScale * 0.52)))
+                    let estLines = ceil(Double(max(1, charCount)) / charsPerLine)
+                    let estHeight = estLines * (fontScale * 1.24 + lineSpacing) + 16.0
+                    let topInset = chromeVisible ? 116.0 : 28.0
+                    let bottomInset = chromeVisible ? 104.0 : 28.0
+                    let usableH = max(160.0, viewportH - topInset - bottomInset)
+                    let anchorY: Double
+                    if estHeight <= usableH * 0.62 {
+                        anchorY = 0.44
+                    } else if estHeight < viewportH - topInset - 16.0 {
+                        anchorY = min(0.44, max(0.14, topInset / max(1.0, viewportH - estHeight)))
+                    } else {
+                        anchorY = min(0.20, topInset / viewportH)
+                    }
+                    resolvedAnchor = UnitPoint(x: 0.5, y: anchorY)
+                } else if target.paragraphIndex == 0 {
+                    targetID = "chapter-header-\(target.chapterIndex)"
+                    resolvedAnchor = UnitPoint(x: 0.5, y: chromeVisible ? 0.14 : 0.04)
+                } else {
+                    targetID = target.domID
+                    resolvedAnchor = UnitPoint(x: 0.5, y: chromeVisible ? 0.16 : 0.06)
+                }
+
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.24)) {
+                    proxy.scrollTo(targetID, anchor: resolvedAnchor)
                 }
                 pendingScrollAnchor = nil
             }
@@ -925,6 +981,7 @@ struct NovelReaderView: View {
         if pageMode {
             rebuildTextKitPages(anchorParagraph: clampedP)
         } else {
+            pendingScrollIsTTSFollow = false
             pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: targetIndex, paragraphIndex: clampedP)
         }
         persist()
@@ -932,7 +989,14 @@ struct NovelReaderView: View {
 
     private var pageReader: some View {
         let pages = textKitPages.isEmpty
-            ? paragraphs.enumerated().map { TextKitPage(text: $0.element, startParagraphIndex: $0.offset, startCharOffset: 0) }
+            ? paragraphs.enumerated().map {
+                TextKitPage(
+                    text: $0.element,
+                    startParagraphIndex: $0.offset,
+                    startCharOffset: 0,
+                    paragraphSlices: [NovelPageParagraphSlice(paragraphIndex: $0.offset, text: $0.element)]
+                )
+            }
             : textKitPages
         return TabView(selection: Binding(
             get: { min(max(pageIndex, 0), max(pages.count - 1, 0)) },
@@ -947,19 +1011,49 @@ struct NovelReaderView: View {
             ForEach(Array(pages.enumerated()), id: \.offset) { idx, page in
                 let anchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: page.startParagraphIndex)
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
                         Color.clear.frame(height: 70)
                         if idx == 0, chapters.indices.contains(chapterIndex) {
                             Text(chapters[chapterIndex].title)
                                 .font(.title3.weight(.semibold))
                                 .foregroundStyle(effectiveInk)
                         }
-                        Text(page.text)
-                            .font(effectiveFont)
-                            .lineSpacing(lineSpacing)
-                            .foregroundStyle(effectiveInk)
-                            .opacity(paragraphOpacities[anchor] ?? 1.0)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if page.paragraphSlices.count > 1 || (ttsDriver.isSpeaking && !page.paragraphSlices.isEmpty) {
+                            ForEach(Array(page.paragraphSlices.enumerated()), id: \.offset) { _, slice in
+                                let sliceAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: slice.paragraphIndex)
+                                let isSpeakingNow = ttsDriver.isSpeaking
+                                    && ttsDriver.activeChapterIndex == chapterIndex
+                                    && ttsDriver.activeParagraph == slice.paragraphIndex
+                                Text(slice.text)
+                                    .font(effectiveFont)
+                                    .lineSpacing(lineSpacing)
+                                    .foregroundStyle(effectiveInk)
+                                    .opacity(paragraphOpacities[sliceAnchor] ?? 1.0)
+                                    .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                                    .padding(.vertical, isSpeakingNow ? 6 : 0)
+                                    .background(
+                                        isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    )
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            let isSpeakingNow = ttsDriver.isSpeaking
+                                && ttsDriver.activeChapterIndex == chapterIndex
+                                && ttsDriver.activeParagraph == page.startParagraphIndex
+                            Text(page.text)
+                                .font(effectiveFont)
+                                .lineSpacing(lineSpacing)
+                                .foregroundStyle(effectiveInk)
+                                .opacity(paragraphOpacities[anchor] ?? 1.0)
+                                .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                                .padding(.vertical, isSpeakingNow ? 6 : 0)
+                                .background(
+                                    isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                )
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         HStack {
                             Spacer()
                             Text("Trang \(idx + 1)/\(pages.count)")
@@ -983,7 +1077,7 @@ struct NovelReaderView: View {
         .tabViewStyle(.page(indexDisplayMode: .never))
     }
 
-    // MARK: - Drawer 1: Hierarchical Volume -> Chapter TOC (O(1) Translated Badge Lookup)
+    // MARK: - Drawer 1: Virtualized Centered Volume -> Chapter TOC (O(1) UICollectionView Jump)
 
     private var chapterDrawer: some View {
         let volumes = HeuristicChapterSplitter.groupVolumes(chapters)
@@ -991,60 +1085,137 @@ struct NovelReaderView: View {
             chapters.enumerated().map { ($0.element.id, $0.offset) },
             uniquingKeysWith: { first, _ in first }
         )
-        return LazyVStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text(item.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Spacer()
-                Text("\(chapters.count) chương")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+        let activeChapterID: String? = chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].id : nil
+        let trimmedQuery = chapterSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            ForEach(volumes) { volume in
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if volumes.count > 1 || volume.title != "Mục lục chính" {
-                        Text(volume.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                            .padding(.top, 4)
-                    }
-                    ForEach(volume.chapters) { chapter in
-                        let idx = indexByID[chapter.id] ?? 0
-                        let isCurrent = idx == chapterIndex
-                        let cached = app.translatedChapterIDs.contains(chapter.id)
-                        Button {
-                            HapticTap.light()
-                            activeDrawer = nil
-                            jumpToChapter(idx)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(chapter.title)
-                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
-                                    .multilineTextAlignment(.leading)
-                                Spacer()
-                                if cached {
-                                    Image(systemName: "checkmark.seal.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(app.theme.filledAccentColor)
-                                        .accessibilityLabel("Đã dịch offline")
-                                }
+        return DrawerListChrome {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(item.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(chapterIndex + 1) / \(chapters.count) chương")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+
+                if chapters.count > 12 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        TextField("Tìm chương…", text: $chapterSearchQuery)
+                            .textFieldStyle(.plain)
+                            .font(.subheadline)
+                        if !chapterSearchQuery.isEmpty {
+                            Button {
+                                chapterSearchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(minHeight: 44)
-                            .background(
-                                isCurrent ? app.theme.filledAccentColor.opacity(0.14) : app.theme.surfaceCardFill,
-                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                            )
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.leading, 14)
+                    .padding(.trailing, chapterSearchQuery.isEmpty ? 14 : 2)
+                    .frame(minHeight: 44)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                    )
+                    .padding(.horizontal, 20)
                 }
             }
+            .padding(.bottom, 8)
+        } content: {
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(volumes) { volume in
+                        let filteredChapters = trimmedQuery.isEmpty
+                            ? volume.chapters
+                            : volume.chapters.filter { ch in
+                                let idx = indexByID[ch.id] ?? 0
+                                return ch.title.localizedCaseInsensitiveContains(trimmedQuery)
+                                    || "\(idx + 1)".contains(trimmedQuery)
+                            }
+                        if !filteredChapters.isEmpty {
+                            if volumes.count > 1 || volume.title != "Mục lục chính" {
+                                Section {
+                                    ForEach(filteredChapters) { chapter in
+                                        novelChapterRow(chapter: chapter, idx: indexByID[chapter.id] ?? 0)
+                                    }
+                                } header: {
+                                    Text(volume.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .textCase(nil)
+                                }
+                            } else {
+                                ForEach(filteredChapters) { chapter in
+                                    novelChapterRow(chapter: chapter, idx: indexByID[chapter.id] ?? 0)
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .meineCenterActiveItem(
+                    proxy: proxy,
+                    id: trimmedQuery.isEmpty ? activeChapterID : nil,
+                    totalCount: chapters.count,
+                    trigger: "\(activeChapterID ?? "")-\(trimmedQuery.isEmpty)",
+                    reduceMotion: reduceMotion
+                )
+            }
         }
+    }
+
+    @ViewBuilder
+    private func novelChapterRow(chapter: TextChapter, idx: Int) -> some View {
+        let isCurrent = idx == chapterIndex
+        let cached = app.translatedChapterIDs.contains(chapter.id)
+        Button {
+            HapticTap.light()
+            activeDrawer = nil
+            jumpToChapter(idx)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isCurrent ? "checkmark" : "circle")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .secondary)
+                    .frame(width: 18)
+                Text(chapter.title)
+                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if cached {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.caption)
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .accessibilityLabel("Đã dịch offline")
+                }
+            }
+            .frame(height: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 2, trailing: 20))
+        .listRowBackground(
+            isCurrent
+                ? app.theme.filledAccentColor.opacity(0.14)
+                : Color.clear
+        )
+        .id(chapter.id)
     }
 
     // MARK: - Drawer 2: Display, 12-Color HSB Matrix, Custom Fonts & Auto-Scroll
@@ -2398,11 +2569,8 @@ struct NovelReaderView: View {
     }
 
     private func runAutoScroll() async {
-        while autoScroll && !Task.isCancelled && !pageMode {
-            let nextY = scrollBox.y + CGFloat(autoScrollSpeed / 30.0)
-            scrollPosition.scrollTo(y: nextY)
-            try? await Task.sleep(nanoseconds: 33_333_333)
-        }
+        // Continuous vertical scroll mode is driven directly by VSync `MeineContinuousAutoScrollBridge`
+        // on `UIScrollView` with zero 16pt quantization deadlock and zero 30Hz `@State` body re-renders.
     }
 
     private func persist() {
@@ -2750,6 +2918,9 @@ struct NovelReaderView: View {
         inflateLazyChapterIfNeeded(index: activeChap)
         let chapParas = paragraphsForChapter(activeChap)
         guard !chapParas.isEmpty else { return }
+        ttsDriver.stop()
+        startTTSGeneration &+= 1
+        let expectedGen = startTTSGeneration
         let policy: AudioSessionPolicy = ttsMixMusic ? .ttsDuckedMusic : .ttsSolo
         let keepAmbient = ambientEngine.isRunning || app.novelAmbientSound != .off
         let voiceOverride = app.novelAIVoiceOverride
@@ -2763,9 +2934,11 @@ struct NovelReaderView: View {
         let title = "\(item.title) · \(chapters[activeChap].title)"
         Task { @MainActor in
             await AudioSessionCoordinator.shared.request(policy)
+            guard self.startTTSGeneration == expectedGen else { return }
             let gatewayCfg = useAI
                 ? await app.ensureFreshActiveTTSConfig(voiceOverride: voiceOverride)
                 : app.activeTTSGatewayConfig(voiceOverride: voiceOverride)
+            guard self.startTTSGeneration == expectedGen else { return }
             ttsDriver.start(
                 title: title,
                 chapterIndex: activeChap,
@@ -2786,6 +2959,7 @@ struct NovelReaderView: View {
                     if pageMode, !textKitPages.isEmpty {
                         pageIndex = CharacterAnchorLock.pageIndex(forParagraph: idx, in: textKitPages)
                     } else {
+                        pendingScrollIsTTSFollow = true
                         pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: activeChap, paragraphIndex: idx)
                     }
                 },
@@ -3080,6 +3254,145 @@ enum RemoteNovelTextLoader {
     }
 }
 
+/// Heterogeneous gapless PCM clause streamer for Local On-Device TTS (`24,000 Hz` VieNeu & `22,050 Hz` TTSVN).
+/// Plays Clause 0 immediately in ~0.5s while Clauses 1..K enqueue behind it, reconnecting `AVAudioPlayerNode` safely
+/// whenever sample rate changes and using `.dataPlayedBack` + `playbackGeneration` so paragraph endings are never clipped.
+@MainActor
+private final class LocalClauseStreamPlayer {
+    private let engine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private var attached = false
+    private var connectedSampleRate: Double = 0
+    private var playbackGeneration: UInt64 = 0
+    private var scheduledBuffersInFlight: Int = 0
+    private var allClausesEnqueued: Bool = false
+    private var onFinishedPlayback: (() -> Void)?
+    private var configObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+
+    init() {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.connectedSampleRate = 0
+            }
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            MainActor.assumeIsolated {
+                if typeRaw == AVAudioSession.InterruptionType.ended.rawValue {
+                    try? self?.engine.start()
+                    if (self?.scheduledBuffersInFlight ?? 0) > 0 {
+                        self?.playerNode.play()
+                    }
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let obs = configObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    func beginUtterance(onFinished: @escaping () -> Void) -> UInt64 {
+        playbackGeneration &+= 1
+        scheduledBuffersInFlight = 0
+        allClausesEnqueued = false
+        onFinishedPlayback = onFinished
+        if attached && playerNode.isPlaying {
+            playerNode.stop()
+        }
+        return playbackGeneration
+    }
+
+    func enqueue(chunk: LocalTTSPCMClauseChunk, generation: UInt64) throws {
+        guard generation == playbackGeneration, !chunk.pcmSamples.isEmpty else { return }
+        let sr = Double(max(8_000, chunk.sampleRate))
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) else { return }
+
+        if !attached {
+            engine.attach(playerNode)
+            attached = true
+        }
+        if abs(connectedSampleRate - sr) > 0.5 {
+            if playerNode.isPlaying {
+                playerNode.stop()
+            }
+            playerNode.reset()
+            if engine.isRunning {
+                engine.pause()
+            }
+            engine.disconnectNodeOutput(playerNode)
+            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+            connectedSampleRate = sr
+        }
+        if !engine.isRunning {
+            engine.prepare()
+            try engine.start()
+        }
+
+        let frameCount = AVAudioFrameCount(chunk.pcmSamples.count)
+        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return }
+        pcmBuffer.frameLength = frameCount
+        if let dst = pcmBuffer.floatChannelData?[0] {
+            chunk.pcmSamples.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress {
+                    dst.update(from: base, count: src.count)
+                }
+            }
+        }
+
+        scheduledBuffersInFlight += 1
+        let capturedGen = generation
+        playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackGeneration == capturedGen else { return }
+                self.scheduledBuffersInFlight = max(0, self.scheduledBuffersInFlight - 1)
+                if self.allClausesEnqueued && self.scheduledBuffersInFlight == 0 {
+                    let cb = self.onFinishedPlayback
+                    self.onFinishedPlayback = nil
+                    cb?()
+                }
+            }
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
+    func markAllClausesEnqueued(generation: UInt64) {
+        guard generation == playbackGeneration else { return }
+        allClausesEnqueued = true
+        if scheduledBuffersInFlight == 0 {
+            let cb = onFinishedPlayback
+            onFinishedPlayback = nil
+            cb?()
+        }
+    }
+
+    func stop() {
+        playbackGeneration &+= 1
+        scheduledBuffersInFlight = 0
+        allClausesEnqueued = false
+        onFinishedPlayback = nil
+        if attached {
+            playerNode.stop()
+            playerNode.reset()
+        }
+        if engine.isRunning {
+            engine.pause()
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
@@ -3088,10 +3401,14 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     var activeParagraph = 0
 
     private let synthesizer = AVSpeechSynthesizer()
+    private let localStreamPlayer = LocalClauseStreamPlayer()
     private var audioPlayer: AVAudioPlayer?
     private var keepAlivePlayer: AVAudioPlayer?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var lookaheadTasks: [Int: Task<Data, Error>] = [:]
+    private var localPCMCache: [Int: [LocalTTSPCMClauseChunk]] = [:]
+    private var localLookaheadTask: Task<Void, Never>?
+    private var holdsLocalRuntimeLease = false
     private var paragraphs: [String] = []
     private var speed: Double = 1.0
     private var pitch: Double = 1.0
@@ -3106,25 +3423,25 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var gatewayTask: Task<Void, Never>?
     private var activeSegmentQueue: [TTSSegment] = []
 
-    /// Tiny 0.4s 8kHz 16-bit mono silent PCM WAV used to hold the iOS `.playback` audio session alive across inter-paragraph synthesis gaps.
+    /// Tiny 0.4s 8kHz 16-bit mono silent PCM WAV used to hold the iOS `.playback` audio session alive across Cloud HTTP inter-paragraph gaps.
     private static let silentKeepAliveWAVData: Data = {
         let sampleRate: UInt32 = 8000
         let numSamples: UInt32 = 3200
         let dataBytes: UInt32 = numSamples * 2
         let riffChunkSize: UInt32 = 36 + dataBytes
         var out = Data(capacity: Int(44 + dataBytes))
-        out.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        out.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
         withUnsafeBytes(of: riffChunkSize.littleEndian) { out.append(contentsOf: $0) }
-        out.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
-        out.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        out.append(contentsOf: [0x57, 0x41, 0x56, 0x45])
+        out.append(contentsOf: [0x66, 0x6D, 0x74, 0x20])
         withUnsafeBytes(of: UInt32(16).littleEndian) { out.append(contentsOf: $0) }
-        withUnsafeBytes(of: UInt16(1).littleEndian) { out.append(contentsOf: $0) }  // PCM
-        withUnsafeBytes(of: UInt16(1).littleEndian) { out.append(contentsOf: $0) }  // mono
+        withUnsafeBytes(of: UInt16(1).littleEndian) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: sampleRate.littleEndian) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: (sampleRate * 2).littleEndian) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: UInt16(2).littleEndian) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: UInt16(16).littleEndian) { out.append(contentsOf: $0) }
-        out.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        out.append(contentsOf: [0x64, 0x61, 0x74, 0x61])
         withUnsafeBytes(of: dataBytes.littleEndian) { out.append(contentsOf: $0) }
         out.append(Data(count: Int(dataBytes)))
         return out
@@ -3169,6 +3486,11 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         self.onChapterFinished = onChapterFinished
         self.onError = onError
 
+        if useGateway && gatewayConfig.provider == .localOnDevice {
+            holdsLocalRuntimeLease = true
+            LocalAIRuntimeEngine.shared.acquireRuntimeLease(owner: "novel.tts")
+        }
+
         let options: AVAudioSession.CategoryOptions
         if duckBackground {
             options = [.duckOthers, .mixWithOthers]
@@ -3189,25 +3511,35 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     func stop() {
         gatewayTask?.cancel()
         gatewayTask = nil
+        localLookaheadTask?.cancel()
+        localLookaheadTask = nil
+        localPCMCache.removeAll()
         for (_, t) in lookaheadTasks { t.cancel() }
         lookaheadTasks.removeAll()
+        localStreamPlayer.stop()
         synthesizer.stopSpeaking(at: .immediate)
         audioPlayer?.stop()
         audioPlayer = nil
         stopKeepAliveAndBackgroundTask()
         activeSegmentQueue.removeAll()
+        if holdsLocalRuntimeLease {
+            holdsLocalRuntimeLease = false
+            LocalAIRuntimeEngine.shared.releaseRuntimeLease(owner: "novel.tts")
+        }
         isSpeaking = false
     }
 
-    private func startKeepAliveAndBackgroundTask() {
-        if keepAlivePlayer == nil, let kp = try? AVAudioPlayer(data: Self.silentKeepAliveWAVData) {
-            kp.numberOfLoops = -1
-            kp.volume = 0.0001
-            kp.prepareToPlay()
-            kp.play()
-            keepAlivePlayer = kp
-        } else if keepAlivePlayer?.isPlaying == false {
-            keepAlivePlayer?.play()
+    private func startKeepAliveAndBackgroundTask(needsSilentWAV: Bool) {
+        if needsSilentWAV {
+            if keepAlivePlayer == nil, let kp = try? AVAudioPlayer(data: Self.silentKeepAliveWAVData) {
+                kp.numberOfLoops = -1
+                kp.volume = 0.0001
+                kp.prepareToPlay()
+                kp.play()
+                keepAlivePlayer = kp
+            } else if keepAlivePlayer?.isPlaying == false {
+                keepAlivePlayer?.play()
+            }
         }
         if bgTaskID == .invalid {
             bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "meine.novel.tts") { [weak self] in
@@ -3232,7 +3564,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         endBackgroundTaskOnly()
     }
 
-    private func synthesisTask(forParagraph index: Int) -> Task<Data, Error>? {
+    private func cloudSynthesisTask(forParagraph index: Int) -> Task<Data, Error>? {
         guard paragraphs.indices.contains(index) else { return nil }
         if let existing = lookaheadTasks[index] {
             return existing
@@ -3251,21 +3583,81 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         return task
     }
 
-    private func scheduleLookahead(after currentIdx: Int) {
+    private func scheduleCloudLookahead(after currentIdx: Int) {
         for k in Array(lookaheadTasks.keys) where k < currentIdx {
             lookaheadTasks.removeValue(forKey: k)?.cancel()
         }
-        // Pre-synthesize up to 2 paragraphs ahead (1 paragraph ahead on Local AI WASM to conserve RAM & keep serialization snappy)
-        let maxAhead = (gatewayConfig.provider == .localOnDevice) ? 1 : 2
-        for offset in 1...maxAhead {
+        for offset in 1...2 {
             let nextIdx = currentIdx + offset
             if paragraphs.indices.contains(nextIdx) {
-                _ = synthesisTask(forParagraph: nextIdx)
+                _ = cloudSynthesisTask(forParagraph: nextIdx)
+            }
+        }
+    }
+
+    /// Strict low-priority (`highPriority: false`) sequential lookahead for Local On-Device TTS.
+    /// ONLY runs AFTER the active foreground paragraph finishes all clauses — never stealing WASM CPU from the active paragraph!
+    /// Prefetches upcoming paragraphs until at least ~260 characters (up to 4 short paragraphs) are buffered ahead.
+    private func scheduleLocalLookahead(after currentIdx: Int) {
+        for k in Array(localPCMCache.keys) where k <= currentIdx {
+            localPCMCache.removeValue(forKey: k)
+        }
+        localLookaheadTask?.cancel()
+        let cfg = gatewayConfig
+        let preferVieNeu = cfg.model.lowercased().contains("vieneu") || cfg.baseURL.lowercased().contains("vieneu")
+        let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
+        let spd = speed
+        let ptc = pitch
+        let rules = phoneticRules
+        let allParas = paragraphs
+
+        var targetIndices: [Int] = []
+        var accumulatedChars = 0
+        var probe = currentIdx + 1
+        while probe < allParas.count && targetIndices.count < 4 && accumulatedChars < 280 {
+            let t = allParas[probe].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty {
+                targetIndices.append(probe)
+                accumulatedChars += t.count
+            }
+            probe += 1
+        }
+        guard !targetIndices.isEmpty else { return }
+
+        localLookaheadTask = Task { @MainActor [weak self] in
+            for idx in targetIndices {
+                guard !Task.isCancelled, let self, self.isSpeaking else { return }
+                if self.localPCMCache[idx] != nil { continue }
+                let trimmed = allParas[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: rules)
+                var collected: [LocalTTSPCMClauseChunk] = []
+                do {
+                    let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
+                        text: spoken,
+                        voiceID: voiceArg,
+                        preferVieNeu: preferVieNeu,
+                        speed: spd,
+                        pitch: ptc,
+                        highPriority: false
+                    )
+                    for try await chunk in stream {
+                        guard !Task.isCancelled, self.isSpeaking else { return }
+                        collected.append(chunk)
+                    }
+                    if !Task.isCancelled && self.isSpeaking && !collected.isEmpty && self.activeParagraph < idx {
+                        self.localPCMCache[idx] = collected
+                    }
+                } catch {
+                    return
+                }
             }
         }
     }
 
     private func speakWithSystemSynthesizer(_ raw: String) {
+        localStreamPlayer.stop()
         stopKeepAliveAndBackgroundTask()
         if dialogueModulation {
             activeSegmentQueue = SSMLDialogueParser.parse(raw, phoneticRules: phoneticRules)
@@ -3281,46 +3673,122 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             stop()
             return
         }
+        gatewayTask?.cancel()
+        gatewayTask = nil
+        synthesizer.stopSpeaking(at: .immediate)
+        audioPlayer?.stop()
+        audioPlayer = nil
+
         onParagraphChanged?(activeParagraph)
         let currentIdx = activeParagraph
         let raw = paragraphs[currentIdx]
-        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
             advanceParagraph()
             return
         }
 
         if useGateway {
             let cfg = gatewayConfig
-            startKeepAliveAndBackgroundTask()
-            guard let synthTask = synthesisTask(forParagraph: currentIdx) else {
+
+            // PATH A: Local On-Device Neural TTS (Clause-0 Immediate Streaming + Zero Robotic Fallback Mixing)
+            if cfg.provider == .localOnDevice {
+                startKeepAliveAndBackgroundTask(needsSilentWAV: false)
+                let gen = localStreamPlayer.beginUtterance { [weak self] in
+                    guard let self, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                    self.advanceParagraph()
+                }
+
+                // 1) Instant 0ms Prefetch Cache Hit!
+                if let prefetched = localPCMCache.removeValue(forKey: currentIdx), !prefetched.isEmpty {
+                    do {
+                        for chunk in prefetched {
+                            try localStreamPlayer.enqueue(chunk: chunk, generation: gen)
+                        }
+                        localStreamPlayer.markAllClausesEnqueued(generation: gen)
+                        endBackgroundTaskOnly()
+                        scheduleLocalLookahead(after: currentIdx)
+                        return
+                    } catch {
+                        // Fall through to live streaming if audio engine needed fresh start
+                    }
+                }
+
+                // 2) Live Foreground Clause-0 Streaming: cancel background lookahead so 100% of WASM goes to currentIdx!
+                localLookaheadTask?.cancel()
+                localLookaheadTask = nil
+
+                let preferVieNeu = cfg.model.lowercased().contains("vieneu") || cfg.baseURL.lowercased().contains("vieneu")
+                let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
+                let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
+                let spd = speed
+                let ptc = pitch
+
+                gatewayTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    // ONLY check WebContent suspension when genuinely in `.background` (never `.inactive`!) via a 280ms JS ping.
+                    if UIApplication.shared.applicationState == .background {
+                        let alive = await LocalAIRuntimeEngine.shared.isRuntimeResponsive(timeoutMs: 320)
+                        guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                        if !alive {
+                            // iOS suspended background WebContent process while screen-locked; switch cleanly for remaining locked session.
+                            self.speakWithSystemSynthesizer(raw)
+                            return
+                        }
+                    }
+
+                    do {
+                        var enqueuedCount = 0
+                        let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
+                            text: spoken,
+                            voiceID: voiceArg,
+                            preferVieNeu: preferVieNeu,
+                            speed: spd,
+                            pitch: ptc,
+                            highPriority: true
+                        )
+                        for try await chunk in stream {
+                            guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                            try self.localStreamPlayer.enqueue(chunk: chunk, generation: gen)
+                            enqueuedCount += 1
+                        }
+                        guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                        if enqueuedCount == 0 {
+                            self.advanceParagraph()
+                            return
+                        }
+                        self.localStreamPlayer.markAllClausesEnqueued(generation: gen)
+                        self.endBackgroundTaskOnly()
+                        // Now that currentIdx finished ALL clauses (and is playing Clauses 1..K), prefetch upcoming paragraphs!
+                        self.scheduleLocalLookahead(after: currentIdx)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                        if UIApplication.shared.applicationState == .background {
+                            self.speakWithSystemSynthesizer(raw)
+                        } else {
+                            self.onError?("AI giọng đọc cục bộ gặp lỗi: \(error.localizedDescription)")
+                            self.stop()
+                        }
+                    }
+                }
+                return
+            }
+
+            // PATH B: Cloud AI TTS Gateway (Dual-Paragraph Prefetch + Pre-Prepared AVAudioPlayer)
+            startKeepAliveAndBackgroundTask(needsSilentWAV: true)
+            guard let synthTask = cloudSynthesisTask(forParagraph: currentIdx) else {
                 advanceParagraph()
                 return
             }
-            scheduleLookahead(after: currentIdx)
-            let isLockedLocalAI = (cfg.provider == .localOnDevice) && (UIApplication.shared.applicationState != .active)
+            scheduleCloudLookahead(after: currentIdx)
 
-            gatewayTask = Task {
+            gatewayTask = Task { @MainActor [weak self] in
+                guard let self else { return }
                 do {
-                    let data: Data
-                    if isLockedLocalAI {
-                        // 5s screen-lock watchdog: if iOS suspends WebContent WASM while locked, fail over seamlessly to native vi-VN voice!
-                        data = try await withThrowingTaskGroup(of: Data.self) { group in
-                            group.addTask {
-                                try await synthTask.value
-                            }
-                            group.addTask {
-                                try await Task.sleep(nanoseconds: 5_000_000_000)
-                                throw CancellationError()
-                            }
-                            guard let first = try await group.next() else {
-                                throw CancellationError()
-                            }
-                            group.cancelAll()
-                            return first
-                        }
-                    } else {
-                        data = try await synthTask.value
-                    }
+                    let data = try await synthTask.value
                     guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
                     self.lookaheadTasks.removeValue(forKey: currentIdx)
                     let player = try AVAudioPlayer(data: data)
@@ -3331,27 +3799,15 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     self.endBackgroundTaskOnly()
                     player.play()
                 } catch is CancellationError {
-                    guard self.isSpeaking, self.activeParagraph == currentIdx else { return }
-                    if isLockedLocalAI {
-                        self.lookaheadTasks.removeValue(forKey: currentIdx)?.cancel()
-                        self.speakWithSystemSynthesizer(raw)
-                    }
+                    return
                 } catch let err as AIGatewayError {
-                    guard !Task.isCancelled, self.isSpeaking else { return }
-                    if isLockedLocalAI {
-                        self.speakWithSystemSynthesizer(raw)
-                    } else {
-                        self.onError?(err.hudText)
-                        self.stop()
-                    }
+                    guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                    self.onError?(err.hudText)
+                    self.stop()
                 } catch {
-                    guard !Task.isCancelled, self.isSpeaking else { return }
-                    if isLockedLocalAI {
-                        self.speakWithSystemSynthesizer(raw)
-                    } else {
-                        self.onError?("Lỗi phát âm thanh TTS.")
-                        self.stop()
-                    }
+                    guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                    self.onError?("Lỗi phát âm thanh TTS: \(error.localizedDescription)")
+                    self.stop()
                 }
             }
             return
