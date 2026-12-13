@@ -3175,8 +3175,12 @@ final class MeineLogicTests: XCTestCase {
         app.aiProviders = [openAI, gemini, eleven]
         XCTAssertTrue(app.textCapableAIProviders.contains(where: { $0.id == openAI.id }))
         XCTAssertTrue(app.textCapableAIProviders.contains(where: { $0.id == gemini.id }))
+        XCTAssertTrue(app.textCapableAIProviders.contains(where: { $0.id == AppModel.builtInLocalTextProviderID }))
         XCTAssertFalse(app.textCapableAIProviders.contains(where: { $0.id == eleven.id }))
-        XCTAssertEqual(app.ttsCapableAIProviders.count, 3)
+        XCTAssertEqual(
+            Set(app.ttsCapableAIProviders.map(\.id)),
+            Set([openAI.id, gemini.id, eleven.id, AppModel.builtInLocalTTSProviderID])
+        )
 
         // 3) Gemini native TTS raw PCM -> valid 44-byte RIFF/WAVE header wrapping
         let rawPCM = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])

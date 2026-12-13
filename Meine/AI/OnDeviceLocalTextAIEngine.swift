@@ -383,7 +383,7 @@ actor OnDeviceLocalTextAIEngine {
         let availability = LanguageAvailability()
         let srcLang = Locale.Language(identifier: sourceCode)
         let dstLang = Locale.Language(identifier: targetCode)
-        let status = await availability.status(for: srcLang, to: dstLang)
+        let status = await availability.status(from: srcLang, to: dstLang)
 
         let allowInteractive: Bool
         switch status {
@@ -424,8 +424,6 @@ actor OnDeviceLocalTextAIEngine {
             }
 
             Task { @MainActor in
-                let wrapped: CheckedContinuation<Result<[String], Error>, Never>
-                _ = safeContTask
                 // Bridge through intermediate continuation guarded against timeout double-resume
                 let res: Result<[String], Error> = await withCheckedContinuation { inner in
                     let job = LocalTranslationJob(
@@ -446,8 +444,6 @@ actor OnDeviceLocalTextAIEngine {
                 if canResume {
                     continuation.resume(returning: res)
                 }
-                _ = Optional<CheckedContinuation<Result<[String], Error>, Never>>.none as Any
-                _ = wrappedTypeAnchor
             }
         }
 
@@ -462,8 +458,6 @@ actor OnDeviceLocalTextAIEngine {
         return nil
         #endif
     }
-
-    private nonisolated static let wrappedTypeAnchor: Int = 0
 
     private nonisolated static func postPolishGlossary(_ text: String, entries: [GlossaryEntry]) -> String {
         var out = text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -6628,7 +6628,7 @@ final class AppModel {
         let incNSFW = effectiveShowNSFW(for: sourceID)
 
         Task {
-            await BrowsePageCache.shared.invalidate(sourceID: base)
+            await BrowsePageCache.shared.clear(sourceID: base)
         }
 
         let existingKeys = browseStates.keys.filter { $0 == base || $0.hasPrefix(prefix) }
