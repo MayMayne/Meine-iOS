@@ -814,9 +814,37 @@ struct ShortsFeedView: View {
         }
     }
 
+    private static func pickPreferredSubtitleTrack(from tracks: [VaxSubtitleTrack]) -> VaxSubtitleTrack? {
+        guard !tracks.isEmpty else { return nil }
+        if let vi = tracks.first(where: { t in
+            let l = t.lang.lowercased()
+            let lbl = t.label.lowercased()
+            return l == "vi" || l == "vie" || l.hasPrefix("vi-") || l.contains("viet")
+                || lbl.contains("việt") || lbl.contains("viet") || lbl.contains("vietsub")
+        }) {
+            return vi
+        }
+        if let en = tracks.first(where: { t in
+            let l = t.lang.lowercased()
+            let lbl = t.label.lowercased()
+            return l == "en" || l == "eng" || l.hasPrefix("en-") || l.contains("english")
+                || lbl.contains("english") || lbl.contains("tiếng anh") || lbl.contains("engsub")
+        }) {
+            return en
+        }
+        return tracks.first
+    }
+
     private func applySubtitlesForActiveEntry(_ entry: ShortFeedEntry, tracks: [VaxSubtitleTrack]) {
         subtitleFetchTask?.cancel()
-        subtitleTracksByEntry[entry.id] = tracks
+        var deduped: [VaxSubtitleTrack] = []
+        var seenURLs = Set<String>()
+        for t in tracks where !t.url.isEmpty {
+            if seenURLs.insert(t.url).inserted {
+                deduped.append(t)
+            }
+        }
+        subtitleTracksByEntry[entry.id] = deduped
         selectedSubtitleTrackURL = nil
 
         // Check edited subtitle store first
@@ -840,13 +868,41 @@ struct ShortsFeedView: View {
             }
         }
 
-        // Prefer Vietnamese track from resolved Vax subtitles, else first track
-        if let preferred = tracks.first(where: { $0.lang.lowercased().contains("vi") || $0.label.lowercased().contains("việt") }) ?? tracks.first {
+        // Prefer Vietnamese -> English -> first track while keeping all tracks selectable in Subtitle sheet
+        if let preferred = Self.pickPreferredSubtitleTrack(from: deduped) {
             loadSubtitleTrack(preferred)
         } else {
             cues = []
             syncSubtitleTranslator()
         }
+    }
+
+    private func inferSourceRefererForSubtitle(url: URL) -> String? {
+        if let entry = currentEntry {
+            if let streamStr = entry.item.streamURL, let streamURL = URL(string: streamStr) {
+                let hdrs = CloudHTTPAuthRegistry.shared.headers(for: streamURL)
+                if let ref = hdrs.first(where: { $0.key.caseInsensitiveCompare("Referer") == .orderedSame })?.value,
+                   !ref.isEmpty {
+                    return ref
+                }
+            }
+            let detail = entry.item.detailURL
+            if detail.hasPrefix("http://") || detail.hasPrefix("https://"),
+               let dURL = URL(string: detail),
+               let scheme = dURL.scheme,
+               let host = dURL.host {
+                return "\(scheme)://\(host)/"
+            }
+        }
+        let subHdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
+        if let ref = subHdrs.first(where: { $0.key.caseInsensitiveCompare("Referer") == .orderedSame })?.value,
+           !ref.isEmpty {
+            return ref
+        }
+        if let scheme = url.scheme, let host = url.host {
+            return "\(scheme)://\(host)/"
+        }
+        return nil
     }
 
     private func loadSubtitleTrack(_ track: VaxSubtitleTrack) {
@@ -859,14 +915,38 @@ struct ShortsFeedView: View {
         }
         guard let url = URL(string: track.url) else { return }
         let targetEntryID = activeEntryID
+        let fallbackReferer = inferSourceRefererForSubtitle(url: url)
         subtitleFetchTask = Task { @MainActor in
             var req = URLRequest(url: url)
             req.timeoutInterval = 15
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            guard let (data, _) = try? await MeineNetwork.apiSession.data(for: req),
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            }
+            if req.value(forHTTPHeaderField: "Referer") == nil, let fallbackReferer {
+                req.setValue(fallbackReferer, forHTTPHeaderField: "Referer")
+            }
+            var fetchedData: Data? = nil
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                if code == 403, req.value(forHTTPHeaderField: "Referer") != nil {
+                    var retryReq = req
+                    retryReq.setValue(nil, forHTTPHeaderField: "Referer")
+                    retryReq.setValue(nil, forHTTPHeaderField: "Origin")
+                    if let (retryData, retryResp) = try? await MeineNetwork.apiSession.data(for: retryReq),
+                       (200..<300).contains((retryResp as? HTTPURLResponse)?.statusCode ?? 0) {
+                        fetchedData = retryData
+                    }
+                } else if (200..<300).contains(code) {
+                    fetchedData = data
+                }
+            }
+            guard let rawData = fetchedData,
+                  !rawData.isEmpty,
                   !Task.isCancelled,
                   activeEntryID == targetEntryID else { return }
-            let raw = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            let decompressed = CinemaSubtitleDecompressor.decompressIfNeeded(rawData)
+            let raw = TextEncodingDecoder.decode(decompressed) ?? String(decoding: decompressed, as: UTF8.self)
             let parsed = SubtitleParser.parse(raw)
             if !parsed.isEmpty {
                 cues = parsed
@@ -1901,8 +1981,23 @@ struct ShortsFeedView: View {
                     sourceID: entry.sourceID.rawValue
                 )
             }
-            let subs = resolvedVBook.subtitles.map { track in
-                VaxSubtitleTrack(url: track.url, lang: "vi", label: track.label, inlineContent: nil)
+            let subs = resolvedVBook.subtitles.map { track -> VaxSubtitleTrack in
+                let probe = "\(track.label) \(track.url)".lowercased()
+                let inferredLang: String
+                if probe.contains("việt") || probe.contains("viet") || probe.contains(".vi.") || probe.contains("_vi.") || probe.contains("lang=vi") {
+                    inferredLang = "vi"
+                } else if probe.contains("english") || probe.contains("tiếng anh") || probe.contains("engsub") || probe.contains(".en.") || probe.contains("_en.") || probe.contains("lang=en") {
+                    inferredLang = "en"
+                } else if probe.contains("zh") || probe.contains("trung") || probe.contains("chinese") {
+                    inferredLang = "zh"
+                } else if probe.contains("ja") || probe.contains("nhật") || probe.contains("japanese") {
+                    inferredLang = "ja"
+                } else if probe.contains("ko") || probe.contains("hàn") || probe.contains("korean") {
+                    inferredLang = "ko"
+                } else {
+                    inferredLang = "und"
+                }
+                return VaxSubtitleTrack(url: track.url, lang: inferredLang, label: track.label, inlineContent: nil)
             }
             let mergedMirrors = workingItem.mirrors + resolvedVBook.mirrors.filter { $0 != rawStream && !workingItem.mirrors.contains($0) }
             return (upstreamURL, upstreamURL, nil, subs, nil, mergedMirrors)
@@ -3240,8 +3335,49 @@ private struct ShortsSubtitleSettingsSheet: View {
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
+    private func installedLocalAIVoicePresets(for activeTTS: AIProviderInstance) -> [AIVoicePreset] {
+        let localMgr = LocalAIModelManager.shared
+        var ttsvnInstalled: [AIVoicePreset] = []
+        for v in LocalAIModelCatalog.ttsvnVoices {
+            if localMgr.installedTTSVNVoiceIDs.contains(v.id) || LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
+                ttsvnInstalled.append(AIVoicePreset(id: v.id, name: v.displayName, subtitle: "TTSVN · Offline"))
+            }
+        }
+        var vieNeuInstalled: [AIVoicePreset] = []
+        if localMgr.installedPackIDs.contains("vieneu-tts-v3-nano") {
+            for name in LocalAIModelCatalog.vieNeuNanoVoices {
+                vieNeuInstalled.append(AIVoicePreset(id: name, name: "\(name) (VieNeu v3)", subtitle: "VieNeu v3 Nano · Offline"))
+            }
+        }
+        let prefersVieNeu = activeTTS.id == "localai.vieneu"
+            || activeTTS.selectedSpeechModel.lowercased().contains("vieneu")
+        return prefersVieNeu ? (vieNeuInstalled + ttsvnInstalled) : (ttsvnInstalled + vieNeuInstalled)
+    }
+
+    private func sanitizeLocalAIVoiceOverrideIfNeeded(for instance: AIProviderInstance) {
+        guard instance.vendor == .localOnDevice else { return }
+        let installed = installedLocalAIVoicePresets(for: instance)
+        let cur = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        if installed.isEmpty {
+            let isKnownLocal = LocalAIModelCatalog.ttsvnVoices.contains { $0.id.caseInsensitiveCompare(cur) == .orderedSame }
+                || LocalAIModelCatalog.vieNeuNanoVoices.contains { $0.caseInsensitiveCompare(cur) == .orderedSame }
+            if !cur.isEmpty && !isKnownLocal {
+                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
+                app.persistSoon()
+            }
+            return
+        }
+        if cur.isEmpty || !installed.contains(where: { $0.id.caseInsensitiveCompare(cur) == .orderedSame }) {
+            let validID = installed[0].id
+            app.cinemaDefaults.subtitleDubbingAIVoiceOverride = validID
+            LocalAIModelManager.shared.preferredLocalTTSVoice = validID
+            app.persistSoon()
+        }
+    }
+
     private func ttsDubbingSection(accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let localMgr = LocalAIModelManager.shared
+        return VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: Binding(
                 get: { subtitleTTS.isEnabled },
                 set: { onToggleTTS($0) }
@@ -3258,6 +3394,9 @@ private struct ShortsSubtitleSettingsSheet: View {
                     set: {
                         subtitleTTS.useAI = $0
                         app.cinemaDefaults.subtitleDubbingUseAI = $0
+                        if $0, let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
+                            sanitizeLocalAIVoiceOverrideIfNeeded(for: activeTTS)
+                        }
                         app.persistSoon()
                     }
                 ))
@@ -3277,33 +3416,105 @@ private struct ShortsSubtitleSettingsSheet: View {
                                         isSelected: on
                                     ) {
                                         app.selectActiveTTSProvider(prov.id)
+                                        if prov.vendor == .localOnDevice {
+                                            localMgr.refreshInstalledState()
+                                            sanitizeLocalAIVoiceOverrideIfNeeded(for: prov)
+                                        }
                                         subtitleTTS.handleSeek()
                                     }
                                 }
                             }
                         }
                         if let activeTTS = app.activeTTSProviderInstance {
-                            let presets = AIVoicePreset.presets(forInstance: activeTTS)
-                            let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
-                            if !presets.isEmpty {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(presets) { p in
-                                            let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
-                                            MeineChoiceChip(title: p.name, isSelected: sel) {
-                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
-                                                if activeTTS.vendor == .localOnDevice {
-                                                    LocalAIModelManager.shared.preferredLocalTTSVoice = p.id
+                            if activeTTS.vendor == .localOnDevice {
+                                let installedPresets = installedLocalAIVoicePresets(for: activeTTS)
+                                if !installedPresets.isEmpty {
+                                    let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let effectiveVoice: String = {
+                                        if !curOverride.isEmpty,
+                                           installedPresets.contains(where: { $0.id.caseInsensitiveCompare(curOverride) == .orderedSame }) {
+                                            return curOverride
+                                        }
+                                        return installedPresets[0].id
+                                    }()
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(installedPresets) { p in
+                                                let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                                                MeineChoiceChip(title: p.name, isSelected: sel) {
+                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                    localMgr.preferredLocalTTSVoice = p.id
+                                                    let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
+                                                        $0.caseInsensitiveCompare(p.id) == .orderedSame
+                                                    }
+                                                    let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
+                                                    if activeTTS.id != targetProvID,
+                                                       ttsProviders.contains(where: { $0.id == targetProvID }) {
+                                                        app.selectActiveTTSProvider(targetProvID)
+                                                    }
+                                                    subtitleTTS.handleSeek()
+                                                    app.persistSoon()
                                                 }
-                                                subtitleTTS.handleSeek()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let dlProgress = localMgr.activeVoiceDownloads["viet_thao"]
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        if let prog = dlProgress {
+                                            HStack(spacing: 8) {
+                                                ProgressView(value: min(max(prog, 0.0), 1.0))
+                                                    .tint(accent)
+                                                Text("\(Int((min(max(prog, 0.0), 1.0) * 100).rounded()))%")
+                                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                            }
+                                        } else {
+                                            Button {
+                                                HapticTap.medium()
+                                                localMgr.preferredLocalTTSVoice = "viet_thao"
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = "viet_thao"
+                                                localMgr.downloadTTSVNVoice(id: "viet_thao")
                                                 app.persistSoon()
+                                            } label: {
+                                                Label("Tải giọng Việt AI Cục bộ (~64 MB)", systemImage: "arrow.down.circle.fill")
+                                                    .font(.caption.weight(.semibold))
+                                            }
+                                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                                        }
+                                        if let err = localMgr.lastErrorByVoice["viet_thao"], !err.isEmpty {
+                                            Text(err)
+                                                .font(.caption2)
+                                                .foregroundStyle(.red.opacity(0.9))
+                                        }
+                                    }
+                                }
+                            } else {
+                                let presets = AIVoicePreset.presets(forInstance: activeTTS)
+                                let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
+                                if !presets.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(presets) { p in
+                                                let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                                                MeineChoiceChip(title: p.name, isSelected: sel) {
+                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                    subtitleTTS.handleSeek()
+                                                    app.persistSoon()
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+                .onAppear {
+                    if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
+                        localMgr.refreshInstalledState()
+                        sanitizeLocalAIVoiceOverrideIfNeeded(for: activeTTS)
                     }
                 }
 

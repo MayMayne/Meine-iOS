@@ -10,13 +10,13 @@ enum MeineAppVersionInfo {
     static var shortVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nonEmpty ?? "5.42"
+            .nonEmpty ?? "5.43"
     }
 
     static var buildNumber: String {
         (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nonEmpty ?? "542"
+            .nonEmpty ?? "543"
     }
 
     static var displayString: String {

@@ -756,6 +756,10 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var episodeTotal: Int?
     var detailURL: String?
     var httpHeaders: [String: String]?
+    var introStart: Double?
+    var introEnd: Double?
+    var outroStart: Double?
+    var outroEnd: Double?
 
     init(
         id: String,
@@ -795,7 +799,11 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         episode: Int? = nil,
         episodeTotal: Int? = nil,
         detailURL: String? = nil,
-        httpHeaders: [String: String]? = nil
+        httpHeaders: [String: String]? = nil,
+        introStart: Double? = nil,
+        introEnd: Double? = nil,
+        outroStart: Double? = nil,
+        outroEnd: Double? = nil
     ) {
         self.id = id
         self.title = title
@@ -835,6 +843,10 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.episodeTotal = episodeTotal
         self.detailURL = detailURL
         self.httpHeaders = (httpHeaders?.isEmpty == false) ? httpHeaders : nil
+        self.introStart = introStart
+        self.introEnd = introEnd
+        self.outroStart = outroStart
+        self.outroEnd = outroEnd
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -844,7 +856,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         case cast, actors, genres, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
         case duration, artist, album, seriesID, seriesTitle, edition, season, episode, episodeTotal, detailURL
-        case httpHeaders
+        case httpHeaders, introStart, introEnd, outroStart, outroEnd
     }
 
     private static let fallbackSlugRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"[^a-z0-9]+"#)
@@ -935,6 +947,10 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         detailURL = decodeFlexibleString([.detailURL])
         let decodedHeaders = c.contains(.httpHeaders) ? (try? c.decodeIfPresent([String: String].self, forKey: .httpHeaders)) : nil
         httpHeaders = (decodedHeaders?.isEmpty == false) ? decodedHeaders : nil
+        introStart = decodeFlexibleDouble(.introStart)
+        introEnd = decodeFlexibleDouble(.introEnd)
+        outroStart = decodeFlexibleDouble(.outroStart)
+        outroEnd = decodeFlexibleDouble(.outroEnd)
 
         if c.contains(.kind), let explicitKind = try? c.decodeIfPresent(MediaKind.self, forKey: .kind) {
             kind = explicitKind
@@ -1011,6 +1027,10 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         if let httpHeaders, !httpHeaders.isEmpty {
             try c.encode(httpHeaders, forKey: .httpHeaders)
         }
+        try c.encodeIfPresent(introStart, forKey: .introStart)
+        try c.encodeIfPresent(introEnd, forKey: .introEnd)
+        try c.encodeIfPresent(outroStart, forKey: .outroStart)
+        try c.encodeIfPresent(outroEnd, forKey: .outroEnd)
     }
 
     var isLiveChannel: Bool {
@@ -1178,6 +1198,8 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
     var outroOffsetFromEnd: Double?
     /// Optional fixed absolute Outro timestamp used only when episode duration is unknown at entry time.
     var outroStart: Double?
+    /// Optional Outro ending timestamp so episodes with post-credits scenes seek to `outroEnd` instead of jumping away.
+    var outroEnd: Double?
     var autoSkipIntro: Bool
     var autoNextOnOutro: Bool
 
@@ -1187,6 +1209,7 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
         introEnd: Double? = nil,
         outroOffsetFromEnd: Double? = nil,
         outroStart: Double? = nil,
+        outroEnd: Double? = nil,
         autoSkipIntro: Bool = true,
         autoNextOnOutro: Bool = true
     ) {
@@ -1195,6 +1218,7 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
         self.introEnd = introEnd
         self.outroOffsetFromEnd = outroOffsetFromEnd
         self.outroStart = outroStart
+        self.outroEnd = outroEnd
         self.autoSkipIntro = autoSkipIntro
         self.autoNextOnOutro = autoNextOnOutro
     }

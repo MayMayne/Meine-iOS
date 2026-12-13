@@ -242,7 +242,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .localTTS:
             return ["kokoro-v1", "vi_VN-vais1000-medium"]
         case .localOnDevice:
-            return ["ttsvn-vits", "vieneu-v3-nano"]
+            return ["apple-nmt-local", "ttsvn-vits", "vieneu-v3-nano"]
         }
     }
 
@@ -3163,7 +3163,7 @@ struct AddAIProviderSheet: View {
     }
 
     private var voiceAndLocalVendors: [AIProviderVendor] {
-        [.elevenLabs, .azureSpeech, .ollamaLocal, .localTTS, .customOpenAI]
+        [.localOnDevice, .elevenLabs, .azureSpeech, .ollamaLocal, .localTTS, .customOpenAI]
     }
 
     var body: some View {

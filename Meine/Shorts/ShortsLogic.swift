@@ -134,6 +134,9 @@ final class ShortsPlayerPool {
     @ObservationIgnored private var standbyEntryID: String?
     @ObservationIgnored private var activeLoadedIsHLS: Bool = false
     @ObservationIgnored private var standbyLoadedIsHLS: Bool = false
+    @ObservationIgnored private var activeAudioTapLockedOut: Bool = false
+    @ObservationIgnored private var standbyAudioTapLockedOut: Bool = false
+    @ObservationIgnored private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
     @ObservationIgnored private var currentVolume: Float = 1.0
     @ObservationIgnored private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
     @ObservationIgnored private var activeItemStatusObs: NSKeyValueObservation?
@@ -581,6 +584,7 @@ final class ShortsPlayerPool {
         standbyLoader = nil
         standbyEntryID = nil
         standbyLoadedIsHLS = false
+        standbyAudioTapLockedOut = false
     }
 
     /// Prewarms the next vertical short into the offscreen `standbyPlayer` (muted, paused)
@@ -622,6 +626,10 @@ final class ShortsPlayerPool {
             self.standbyLoader = built.loader
             self.standbyEntryID = entryID
             self.standbyLoadedIsHLS = built.isHLS
+            self.standbyAudioTapLockedOut = built.audioTapLockedOut
+            if built.audioTapLockedOut {
+                self.lockOutAudioTapPermanently(for: built.item)
+            }
             self.standbyPlayer.isMuted = true
             self.standbyPlayer.volume = self.currentVolume
             self.standbyPlayer.automaticallyWaitsToMinimizeStalling = built.waitsToMinimizeStalling
@@ -747,6 +755,7 @@ final class ShortsPlayerPool {
             activeLoader = nil
             activeEntryID = nil
             activeLoadedIsHLS = false
+            activeAudioTapLockedOut = false
             setInlineAutoPiPEnabled(false)
             return
         }
@@ -761,6 +770,7 @@ final class ShortsPlayerPool {
             let newActive = standbyPlayer
             let newActiveLoader = standbyLoader
             let newIsHLS = standbyLoadedIsHLS
+            let newTapLockedOut = standbyAudioTapLockedOut
 
             oldActive.pause()
             oldActive.isMuted = true
@@ -773,6 +783,8 @@ final class ShortsPlayerPool {
             standbyEntryID = nil
             activeLoadedIsHLS = newIsHLS
             standbyLoadedIsHLS = false
+            activeAudioTapLockedOut = newTapLockedOut
+            standbyAudioTapLockedOut = false
 
             activePlayer.isMuted = false
             activePlayer.volume = currentVolume
@@ -836,6 +848,10 @@ final class ShortsPlayerPool {
             self.activeLoader = built.loader
             self.activeEntryID = entryID
             self.activeLoadedIsHLS = built.isHLS
+            self.activeAudioTapLockedOut = built.audioTapLockedOut
+            if built.audioTapLockedOut {
+                self.lockOutAudioTapPermanently(for: built.item)
+            }
             self.activePlayer.isMuted = false
             self.activePlayer.volume = self.currentVolume
             self.activePlayer.automaticallyWaitsToMinimizeStalling = built.waitsToMinimizeStalling
@@ -847,11 +863,51 @@ final class ShortsPlayerPool {
         }
     }
 
+    private func lockOutAudioTapPermanently(for item: AVPlayerItem) {
+        if lockedOutAudioTapItemIDs.count > 48 {
+            lockedOutAudioTapItemIDs.removeAll(keepingCapacity: true)
+        }
+        lockedOutAudioTapItemIDs.insert(ObjectIdentifier(item))
+    }
+
+    static func shouldLockOutAudioTap(
+        url: URL,
+        upstreamURL: URL? = nil,
+        assetURL: URL? = nil,
+        mimeType: String? = nil
+    ) -> Bool {
+        if let mime = mimeType?.lowercased(), (mime.contains("m3u8") || mime.contains("mpegurl")) {
+            return true
+        }
+        let candidates: [URL] = [url, upstreamURL, assetURL].compactMap { $0 }
+        for u in candidates {
+            let scheme = (u.scheme ?? "").lowercased()
+            if scheme.hasPrefix("meine-hls") || scheme == "meine-abyss" || scheme == "meine-cloud" {
+                return true
+            }
+            if HLSAdCleaner.isHLSURL(u) {
+                return true
+            }
+            if let q = u.query?.lowercased(), q.contains("m3u8") {
+                return true
+            }
+            let host = (u.host ?? "").lowercased()
+            if host == "127.0.0.1" || host == "localhost" {
+                let p = u.path.lowercased()
+                if p.contains("/hls/") || p.contains("proxy.m3u8") || p.contains("inline.m3u8") || p.contains("relay.m3u8") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private struct BuiltShortItem {
         var asset: AVURLAsset
         var item: AVPlayerItem
         var loader: ShortsCachingResourceLoader?
         var isHLS: Bool
+        var audioTapLockedOut: Bool
         var waitsToMinimizeStalling: Bool
     }
 
@@ -871,12 +927,15 @@ final class ShortsPlayerPool {
                 item: item,
                 loader: nil,
                 isHLS: false,
+                audioTapLockedOut: true,
                 waitsToMinimizeStalling: true
             )
         }
         let isCustomHLS = MeineHLSResourceLoader.isCustomHLSScheme(url)
-        let isHLSByMime = (mimeType?.lowercased().contains("mpegurl") ?? false)
+        let lowerMime = mimeType?.lowercased() ?? ""
+        let isHLSByMime = lowerMime.contains("mpegurl") || lowerMime.contains("m3u8")
         let isHLS = isCustomHLS || isHLSByMime || HLSAdCleaner.isHLSURL(url) || HLSAdCleaner.isHLSURL(headerTarget)
+        let baseTapLockout = isHLS || Self.shouldLockOutAudioTap(url: url, upstreamURL: headerTarget, mimeType: mimeType)
         let isLocalNet = CloudMediaTypeSniffer.isLocalNetworkHost(headerTarget)
         let lowerScheme = url.scheme?.lowercased() ?? ""
         let isVaxScheme = lowerScheme == "vax" || lowerScheme == "meine"
@@ -885,7 +944,7 @@ final class ShortsPlayerPool {
         if isHLS, !url.isFileURL, !isLocalNet, !isVaxScheme {
             let hlsInputURL = (lowerScheme == "meine-hls-inline") ? url : headerTarget
             let hlsHeaders = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
-            if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(for: hlsInputURL, headers: hlsHeaders, cleanAds: true) {
+            if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(for: hlsInputURL, headers: hlsHeaders, cleanAds: true, assumeHLS: true) {
                 let item = AVPlayerItem(asset: hlsAsset)
                 item.preferredForwardBufferDuration = 6
                 return BuiltShortItem(
@@ -893,6 +952,7 @@ final class ShortsPlayerPool {
                     item: item,
                     loader: nil,
                     isHLS: true,
+                    audioTapLockedOut: true,
                     waitsToMinimizeStalling: true
                 )
             }
@@ -901,6 +961,7 @@ final class ShortsPlayerPool {
         // Tier 2: Non-HLS remote MP4 with preloaded 2MB prefix read asynchronously off the main thread
         if !url.isFileURL,
            !isHLS,
+           !baseTapLockout,
            !isLocalNet,
            !isVaxScheme,
            !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
@@ -923,6 +984,7 @@ final class ShortsPlayerPool {
                 item: item,
                 loader: loader,
                 isHLS: false,
+                audioTapLockedOut: false,
                 waitsToMinimizeStalling: false
             )
         }
@@ -946,11 +1008,13 @@ final class ShortsPlayerPool {
                     let asset = AVURLAsset(url: relayed)
                     let item = AVPlayerItem(asset: asset)
                     item.preferredForwardBufferDuration = 4
+                    let lockTap = baseTapLockout || Self.shouldLockOutAudioTap(url: relayed, upstreamURL: headerTarget, assetURL: relayed, mimeType: mimeType)
                     return BuiltShortItem(
                         asset: asset,
                         item: item,
                         loader: nil,
                         isHLS: false,
+                        audioTapLockedOut: lockTap,
                         waitsToMinimizeStalling: true
                     )
                 }
@@ -962,11 +1026,13 @@ final class ShortsPlayerPool {
         let asset = AVURLAsset(url: url, options: assetOptions.isEmpty ? nil : assetOptions)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = isHLS ? 6 : 4
+        let lockTap = baseTapLockout || Self.shouldLockOutAudioTap(url: url, upstreamURL: headerTarget, assetURL: asset.url, mimeType: mimeType)
         return BuiltShortItem(
             asset: asset,
             item: item,
             loader: nil,
             isHLS: isHLS,
+            audioTapLockedOut: lockTap,
             waitsToMinimizeStalling: isHLS || !url.isFileURL
         )
     }
@@ -992,12 +1058,41 @@ final class ShortsPlayerPool {
     // MARK: - Live STT Audio DSP Attachment & Volume Ducking
 
     /// Attaches `CinemaAudioDSPProcessor` onto the active progressive `AVPlayerItem` for zero-mic Live STT.
-    /// Returns `false` on HLS items (CoreMedia blocks `MTAudioProcessingTap` on HLS) so Live STT can decide fallback cleanly.
+    /// Permanently locks out `MTAudioProcessingTap` for the lifetime of any HLS, `meine-hls*`, `meine-abyss`, `meine-cloud`,
+    /// `/hls/` localhost proxy, `m3u8` query/MIME, or multi-variant `AVAsset` so CoreMedia never drops audio!
     func attachAudioDSPForLiveSTT() async -> Bool {
-        guard !activeLoadedIsHLS, let currentItem = activePlayer.currentItem else { return false }
+        guard !activeLoadedIsHLS, !activeAudioTapLockedOut, let currentItem = activePlayer.currentItem else { return false }
+        let itemID = ObjectIdentifier(currentItem)
+        guard !lockedOutAudioTapItemIDs.contains(itemID) else { return false }
+        if let urlAsset = currentItem.asset as? AVURLAsset,
+           Self.shouldLockOutAudioTap(url: urlAsset.url, assetURL: urlAsset.url) {
+            lockOutAudioTapPermanently(for: currentItem)
+            activeAudioTapLockedOut = true
+            if currentItem.audioMix != nil { currentItem.audioMix = nil }
+            return false
+        }
         if currentItem.audioMix != nil { return true }
+        let variants = (try? await currentItem.asset.load(.variants)) ?? []
+        if !variants.isEmpty {
+            lockOutAudioTapPermanently(for: currentItem)
+            activeAudioTapLockedOut = true
+            if currentItem.audioMix != nil { currentItem.audioMix = nil }
+            return false
+        }
+        guard activePlayer.currentItem === currentItem,
+              !activeLoadedIsHLS,
+              !activeAudioTapLockedOut,
+              !lockedOutAudioTapItemIDs.contains(itemID) else {
+            return false
+        }
         let tracks = try? await currentItem.asset.loadTracks(withMediaType: .audio)
-        guard let track = tracks?.first, activePlayer.currentItem === currentItem else { return false }
+        guard let track = tracks?.first,
+              activePlayer.currentItem === currentItem,
+              !activeLoadedIsHLS,
+              !activeAudioTapLockedOut,
+              !lockedOutAudioTapItemIDs.contains(itemID) else {
+            return false
+        }
         if let mix = audioDSP.makeAudioMix(for: track) {
             currentItem.audioMix = mix
             return true

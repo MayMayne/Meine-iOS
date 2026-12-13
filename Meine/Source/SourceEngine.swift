@@ -4,15 +4,104 @@ import Network
 import CryptoKit
 import os
 
+// MARK: - Fast JSONValue -> Foundation & Skip-Marker Bridge
+
+extension JSONValue {
+    var foundationObject: Any? {
+        switch self {
+        case .null:
+            return nil
+        case .bool(let b):
+            return b
+        case .number(let n):
+            return n
+        case .string(let s):
+            return s
+        case .array(let arr):
+            return arr.compactMap(\.foundationObject)
+        case .object(let dict):
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                if let fv = v.foundationObject {
+                    out[k] = fv
+                }
+            }
+            return out
+        }
+    }
+
+    var foundationDictionary: [String: Any]? {
+        guard case .object(let dict) = self else { return nil }
+        var out: [String: Any] = [:]
+        out.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            if let fv = v.foundationObject {
+                out[k] = fv
+            }
+        }
+        return out
+    }
+}
+
+extension SourceSkipMarkerParser {
+    private static let candidateTopKeys: [String] = [
+        "introEnd", "intro_end", "opEnd", "op_end",
+        "outroStart", "outro_start", "edStart", "ed_start",
+        "intro", "opening", "op", "outro", "ending", "ed", "credits",
+        "skipTimes", "skip_times", "timeSkip", "time_skip", "skip", "skips",
+        "timestamps", "segments", "chapters"
+    ]
+
+    static func parse(fromJSONValue val: JSONValue?, durationHint: Double? = nil) -> SourceSkipMarkerSpan? {
+        guard case .object(let obj) = val, !obj.isEmpty else { return nil }
+        var hasRelevantKey = false
+        for key in candidateTopKeys {
+            if obj[key] != nil {
+                hasRelevantKey = true
+                break
+            }
+        }
+        guard hasRelevantKey, let dict = val?.foundationDictionary else { return nil }
+        return parse(fromDict: dict, durationHint: durationHint)
+    }
+}
+
 // MARK: - Runtime Domain Redirect Registry (`H1.4` Persistent Mirror Redirect Memory)
 
 /// Thread-safe persistent registry (`oldHost -> newOrigin`) recording runtime domain migrations
-/// (from both `"Mở Web"` interactive redirects and permanent HTTP `301`/`308` root-domain redirects),
+/// (from seeded known migrations, `"Mở Web"` interactive redirects, and permanent HTTP `301`/`308` root-domain redirects),
 /// synchronizing live across `LiveMangaSourceEngine`, `VBookDomainOverrideRegistry`, `VaxDomainOverrideRegistry`, and `SharedDeadHostCache`.
 final class RuntimeDomainRedirectRegistry: @unchecked Sendable {
     static let shared = RuntimeDomainRedirectRegistry()
 
     private static let defaultsKey = "meine.v542.runtimeDomainRedirects"
+    private static let upstreamOverridesDefaultsKey = "meine.upstreamDomainOverrides.v1"
+
+    /// Built-in 0ms domain migrations so persisted Vault, Progress, and cached source descriptors self-heal on boot.
+    /// Note: never touches distinct sites such as `rophim.red`, `metruyenchu.co`, or `metruyencv.com`.
+    static let knownDomainMigrations: [String: String] = [
+        "rophimz.to": "https://rophimz.id",
+        "www.rophimz.to": "https://rophimz.id",
+        "tvtruyen1.com": "https://www.tvtruyen2.com",
+        "www.tvtruyen1.com": "https://www.tvtruyen2.com",
+        "sstruyen.pics": "https://sstruyen.top",
+        "www.sstruyen.pics": "https://sstruyen.top",
+        "sstruyen.net": "https://sstruyen.top",
+        "www.sstruyen.net": "https://sstruyen.top",
+        "metruyenchuvn.org": "https://metruyenchu.com.vn",
+        "www.metruyenchuvn.org": "https://metruyenchu.com.vn",
+        "vlxx.limo": "https://vlxx.rich",
+        "www.vlxx.limo": "https://vlxx.rich",
+        "javhdz.shop": "https://javhdz.to",
+        "www.javhdz.shop": "https://javhdz.to"
+    ]
+
+    /// Exact bare-host canonicalizations that MUST NOT match subdomains (e.g. `zhuanlan.zhihu.com` stays untouched).
+    static let exactHostMigrations: [String: String] = [
+        "zhihu.com": "https://www.zhihu.com"
+    ]
+
     private static let excludedTargetHostTokens: [String] = [
         "cloudflare.com", "challenges.cloudflare", "google.com", "googleapis.com",
         "googleusercontent.com", "gstatic.com", "facebook.com", "fb.com",
@@ -26,18 +115,68 @@ final class RuntimeDomainRedirectRegistry: @unchecked Sendable {
     private var hostToNewOrigin: [String: String]
 
     private init() {
+        var seeded = Self.knownDomainMigrations
         if let saved = UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: String] {
-            var cleaned: [String: String] = [:]
             for (k, v) in saved {
                 let hk = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let ov = Self.normalizedOriginString(from: v)
-                if !hk.isEmpty, !ov.isEmpty {
-                    cleaned[hk] = ov
+                guard !hk.isEmpty, !ov.isEmpty else { continue }
+                if Self.knownDomainMigrations[hk] != nil || Self.exactHostMigrations[hk] != nil {
+                    continue
                 }
+                if let targetHost = URL(string: ov)?.host?.lowercased(),
+                   Self.isKnownDeadMigrationHost(targetHost) {
+                    continue
+                }
+                seeded[hk] = ov
             }
-            self.hostToNewOrigin = cleaned
-        } else {
-            self.hostToNewOrigin = [:]
+        }
+        self.hostToNewOrigin = seeded
+        Self.cleanStalePersistedUpstreamOverrides()
+    }
+
+    static func isKnownDeadMigrationHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return false }
+        if exactHostMigrations[host] != nil {
+            return true
+        }
+        if knownDomainMigrations[host] != nil {
+            return true
+        }
+        let bare = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        if knownDomainMigrations[bare] != nil {
+            return true
+        }
+        return false
+    }
+
+    static func cleanStalePersistedUpstreamOverrides() {
+        guard let saved = UserDefaults.standard.dictionary(forKey: upstreamOverridesDefaultsKey) as? [String: String],
+              !saved.isEmpty else {
+            return
+        }
+        var cleaned: [String: String] = [:]
+        var didRemoveStale = false
+        for (key, rawVal) in saved {
+            let trimmed = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedHost: String? = {
+                if let h = URL(string: trimmed)?.host?.lowercased(), !h.isEmpty {
+                    return h
+                }
+                if !trimmed.contains("://"), let h = URL(string: "https://\(trimmed)")?.host?.lowercased(), !h.isEmpty {
+                    return h
+                }
+                return nil
+            }()
+            if let host = parsedHost, isKnownDeadMigrationHost(host) {
+                didRemoveStale = true
+                continue
+            }
+            cleaned[key] = rawVal
+        }
+        if didRemoveStale {
+            UserDefaults.standard.set(cleaned, forKey: upstreamOverridesDefaultsKey)
         }
     }
 
@@ -132,6 +271,9 @@ final class RuntimeDomainRedirectRegistry: @unchecked Sendable {
     func lookupRedirect(forHost rawHost: String) -> (matchedOldHost: String, newOrigin: String)? {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !host.isEmpty else { return nil }
+        if let exactOnly = Self.exactHostMigrations[host] {
+            return (host, exactOnly)
+        }
         lock.lock()
         defer { lock.unlock() }
         if let direct = hostToNewOrigin[host] {
@@ -155,11 +297,12 @@ final class RuntimeDomainRedirectRegistry: @unchecked Sendable {
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url
         }
-        if host == hit.matchedOldHost {
+        if host == hit.matchedOldHost || host == "www." + hit.matchedOldHost {
             comps.host = ovHost
         } else if host.hasSuffix("." + hit.matchedOldHost) {
             let subPrefix = host.dropLast(hit.matchedOldHost.count)
-            comps.host = String(subPrefix) + ovHost
+            let baseOvHost = ovHost.hasPrefix("www.") ? String(ovHost.dropFirst(4)) : ovHost
+            comps.host = String(subPrefix) + baseOvHost
         } else {
             comps.host = ovHost
         }
@@ -188,7 +331,7 @@ final class RuntimeDomainRedirectRegistry: @unchecked Sendable {
 
     func clearAll() {
         lock.lock()
-        hostToNewOrigin.removeAll()
+        hostToNewOrigin = Self.knownDomainMigrations
         lock.unlock()
         UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
     }
@@ -2642,7 +2785,8 @@ enum CatalogWorkGrouper {
         let title = explicitSeriesTitle ?? (sorted.count > 1 ? normalizeSeriesTitle(first.title) : first.title)
 
         let coverURL = sorted.compactMap(\.coverURL).first(where: { !$0.isEmpty })
-        let backdropURL = sorted.compactMap(\.backdropURL).first(where: { !$0.isEmpty }) ?? coverURL
+        let rawBackdrop = sorted.compactMap(\.backdropURL).first(where: { !$0.isEmpty })
+        let backdropURL = EditorialMetadataSanitizer.distinctBackdropURL(rawBackdrop, coverURL: coverURL)
         let synopsis = sorted.compactMap(\.synopsis).first(where: { !$0.isEmpty })
         let year = sorted.compactMap(\.year).first(where: { !$0.isEmpty })
         let status = sorted.compactMap(\.status).first(where: { !$0.isEmpty })
@@ -10540,12 +10684,15 @@ enum DynamicAPIMapper {
         let detailURLPath = JSONPathResolver.CompiledPath(m["detailURL"] ?? "detailURL|detail_url")
         let bodyPath = JSONPathResolver.CompiledPath(m["body"] ?? "body|text")
 
+        let canonicalPrefix = sourceIDPrefix.hasSuffix("-s") ? String(sourceIDPrefix.dropLast(2)) : sourceIDPrefix
         var results: [CatalogItem] = []
         results.reserveCapacity(rawItems.count)
         var seen = Set<String>()
 
         for (idx, row) in rawItems.enumerated() {
-            guard let rawTitle = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: titlePath)), !rawTitle.isEmpty else {
+            let extractedTitle = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: titlePath))
+            guard let rawTitle = EditorialMetadataSanitizer.cleanText(extractedTitle) ?? extractedTitle,
+                  !rawTitle.isEmpty else {
                 continue
             }
             let rawID = JSONPathResolver.extractString(from: row, compiled: idPath) ?? "\(idx)"
@@ -10556,7 +10703,7 @@ enum DynamicAPIMapper {
             let kindStr = JSONPathResolver.extractString(from: row, compiled: kindPath)
             let kind = kindStr.flatMap(MediaKind.parseFlexible) ?? config.defaultKind
 
-            let subtitle = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: subtitlePath)) ?? ""
+            let rawSubtitle = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: subtitlePath))
             var streamURL: String? = {
                 if let tpl = config.streamBaseURL, tpl.contains("{id}") || tpl.contains("{slug}") {
                     return expandURLTemplate(tpl, id: rawID, slug: rawSlug)?.absoluteString
@@ -10574,18 +10721,19 @@ enum DynamicAPIMapper {
                 rawCover = c.replacingOccurrences(of: "100x100bb", with: "600x600bb")
             }
             let coverURL = resolveAssetURL(rawCover, baseURL: dynamicCoverBase, fallbackOrigin: originURL)
-            let backdropURL = resolveAssetURL(JSONPathResolver.extractString(from: row, compiled: backdropPath), baseURL: dynamicCoverBase, fallbackOrigin: originURL)
+            let rawBackdropURL = resolveAssetURL(JSONPathResolver.extractString(from: row, compiled: backdropPath), baseURL: dynamicCoverBase, fallbackOrigin: originURL)
+            let backdropURL = EditorialMetadataSanitizer.distinctBackdropURL(rawBackdropURL, coverURL: coverURL)
 
-            let artist = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: artistPath))
-            let album = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: albumPath))
-            let badge = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: badgePath))
-            let rating = JSONPathResolver.extractDouble(from: row, compiled: ratingPath)
+            let artist = EditorialMetadataSanitizer.cleanText(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: artistPath)))
+            let album = EditorialMetadataSanitizer.cleanText(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: albumPath)))
+            let badge = EditorialMetadataSanitizer.compactStatusBadge(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: badgePath)))
+            let rating = EditorialMetadataSanitizer.normalizeRating(JSONPathResolver.extractDouble(from: row, compiled: ratingPath))
             let duration = parseDurationSeconds(JSONPathResolver.extract(from: row, compiled: durationPath))
 
             let rawTags = JSONPathResolver.extractStringArray(from: row, compiled: tagsPath)
             let tags = Array(rawTags.prefix(10))
             let rawGenres = JSONPathResolver.extractStringArray(from: row, compiled: genresPath)
-            let genres: [String]
+            let preSanitizedGenres: [String]
             if kind == .cinema || kind == .shortFilm {
                 let countryStr = JSONPathResolver.extractStringArray(from: row, compiled: countryPath).first
                 let rawType = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: typeFacetPath))
@@ -10597,7 +10745,7 @@ enum DynamicAPIMapper {
                     if rt.contains("tvshow") || rt.contains("show") { return "TV Shows" }
                     return MovieGenreNormalizer.isNoiseTag(rawType ?? "") ? nil : rawType
                 }()
-                genres = MovieGenreNormalizer.enrichCinemaGenres(
+                preSanitizedGenres = MovieGenreNormalizer.enrichCinemaGenres(
                     baseGenres: rawGenres,
                     rawTags: rawTags,
                     country: countryStr,
@@ -10606,14 +10754,42 @@ enum DynamicAPIMapper {
                     kind: kind
                 )
             } else {
-                genres = Array(rawGenres.flatMap { MovieGenreNormalizer.splitTokens($0) }.prefix(8))
+                preSanitizedGenres = rawGenres.flatMap { MovieGenreNormalizer.splitTokens($0) }
             }
-            let cast = Array(JSONPathResolver.extractStringArray(from: row, compiled: castPath).prefix(12))
-            let synopsis = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: synopsisPath))
-            let year = JSONPathResolver.extractString(from: row, compiled: yearPath)
-            let status = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: statusPath))
-            let director = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: directorPath))
-            let author = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: authorPath))
+            let genres = Array(EditorialMetadataSanitizer.cleanGenres(preSanitizedGenres).prefix(8))
+            let cast = Array(EditorialMetadataSanitizer.cleanPersonList(JSONPathResolver.extractStringArray(from: row, compiled: castPath)).prefix(12))
+            let synopsis = EditorialMetadataSanitizer.cleanText(
+                cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: synopsisPath)),
+                preserveNewlines: true
+            )
+            let year = EditorialMetadataSanitizer.normalizeYear(JSONPathResolver.extractString(from: row, compiled: yearPath))
+            let status = EditorialMetadataSanitizer.compactStatusBadge(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: statusPath)))
+            let cleanDirectors = EditorialMetadataSanitizer.cleanPersonList(JSONPathResolver.extractStringArray(from: row, compiled: directorPath))
+            let director = cleanDirectors.isEmpty
+                ? EditorialMetadataSanitizer.cleanText(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: directorPath)))
+                : cleanDirectors.joined(separator: ", ")
+            let cleanAuthors = EditorialMetadataSanitizer.cleanPersonList(JSONPathResolver.extractStringArray(from: row, compiled: authorPath))
+            let author = cleanAuthors.isEmpty
+                ? EditorialMetadataSanitizer.cleanText(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: authorPath)))
+                : cleanAuthors.joined(separator: ", ")
+
+            let polishedSub = EditorialMetadataSanitizer.polishedSubtitle(
+                rawSubtitle: rawSubtitle,
+                title: rawTitle,
+                synopsis: synopsis,
+                director: director,
+                author: author,
+                status: status,
+                year: year,
+                genres: genres
+            )
+            let finalSubtitle: String = {
+                if !polishedSub.isEmpty { return polishedSub }
+                if let artist, !artist.isEmpty { return artist }
+                if let host = originURL?.host, !host.isEmpty { return host }
+                return "API"
+            }()
+
             let lyricsURL: String? = {
                 if let rawLyrics = JSONPathResolver.extractString(from: row, compiled: lyricsPath)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !rawLyrics.isEmpty {
@@ -10646,8 +10822,19 @@ enum DynamicAPIMapper {
                 return nil
             }()
             let subtitleURL = resolveAssetURL(JSONPathResolver.extractString(from: row, compiled: subtitleURLPath), baseURL: config.streamBaseURL, fallbackOrigin: originURL)
-            let seriesID = JSONPathResolver.extractString(from: row, compiled: seriesPath)
-            let seriesTitle = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: seriesTitlePath))
+            let rawSeries = JSONPathResolver.extractString(from: row, compiled: seriesPath)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let seriesID: String? = {
+                guard let rawSeries, !rawSeries.isEmpty else { return nil }
+                if !canonicalPrefix.isEmpty && canonicalPrefix != "preview" {
+                    let expectedPrefix = "\(canonicalPrefix)::"
+                    if rawSeries.hasPrefix(expectedPrefix) {
+                        return rawSeries
+                    }
+                    return "\(canonicalPrefix)::\(rawSeries)"
+                }
+                return rawSeries
+            }()
+            let seriesTitle = EditorialMetadataSanitizer.cleanText(cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: seriesTitlePath)))
             let season = JSONPathResolver.extractInt(from: row, compiled: seasonPath)
             let episode = JSONPathResolver.extractInt(from: row, compiled: episodePath)
             let episodeTotal = JSONPathResolver.extractInt(from: row, compiled: episodeTotalPath)
@@ -10665,11 +10852,13 @@ enum DynamicAPIMapper {
             }()
             let pages = JSONPathResolver.extractStringArray(from: row, compiled: pageURLsPath)
                 .compactMap { resolveAssetURL($0, baseURL: dynamicCoverBase, fallbackOrigin: originURL) }
+                .map { kind == .manga ? MangaImageURLUpgrader.upgrade($0).primaryURL : $0 }
+            let skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: row, durationHint: duration)
 
             results.append(CatalogItem(
                 id: itemID,
                 title: rawTitle,
-                subtitle: subtitle.isEmpty ? (artist ?? originURL?.host ?? "API") : subtitle,
+                subtitle: finalSubtitle,
                 kind: kind,
                 symbol: kind.symbol,
                 streamURL: streamURL,
@@ -10697,7 +10886,11 @@ enum DynamicAPIMapper {
                 season: season,
                 episode: episode,
                 episodeTotal: episodeTotal,
-                detailURL: resolvedDetail
+                detailURL: resolvedDetail,
+                introStart: skipMarkers?.introStart,
+                introEnd: skipMarkers?.introEnd,
+                outroStart: skipMarkers?.outroStart,
+                outroEnd: skipMarkers?.outroEnd
             ))
         }
         return results
@@ -11586,7 +11779,10 @@ enum UpstreamRunner {
                 if let match = source.upstreams.first(where: { $0.id == uid }) { return match }
             }
             if let prefixMatch = source.upstreams.first(where: {
-                work.primaryItem.id.hasPrefix("\($0.id)-") || work.primaryItem.id.hasPrefix("\($0.id):")
+                work.primaryItem.id.hasPrefix("\($0.id)::")
+                    || work.primaryItem.id.hasPrefix("\($0.id)-")
+                    || work.primaryItem.id.hasPrefix("\($0.id):")
+                    || work.id.hasPrefix("\($0.id)::")
             }) {
                 return prefixMatch
             }
@@ -11638,6 +11834,7 @@ enum UpstreamRunner {
 
         func stripUpstreamPrefix(_ raw: String, upstreamID: String?) -> String {
             guard let upstreamID, !upstreamID.isEmpty else { return raw }
+            if raw.hasPrefix("\(upstreamID)::") { return String(raw.dropFirst(upstreamID.count + 2)) }
             if raw.hasPrefix("\(upstreamID)-") { return String(raw.dropFirst(upstreamID.count + 1)) }
             if raw.hasPrefix("\(upstreamID):") { return String(raw.dropFirst(upstreamID.count + 1)) }
             return raw
@@ -15715,15 +15912,17 @@ final class JSCancellationToken: @unchecked Sendable {
     }
 }
 
-/// Lock-backed negative cache for transport-dead hosts (DNS NXDOMAIN, TCP reset/refused, TLS fatal, hard connect timeout).
-/// Requires 2 consecutive failures before blacklisting for `TTL = 35s`. Never poisons on HTTP 403/503 (Cloudflare), 404, 429, or when device is offline.
+/// Lock-backed negative cache for transport-dead hosts (DNS NXDOMAIN, TCP reset/refused, TLS fatal).
+/// Requires 4 consecutive infrastructure failures before blacklisting for `maxTTL = 15.0s`.
+/// Never records strikes for `NSURLErrorTimedOut` (`-1001`), HTTP 403/503 (Cloudflare), 404, 429, or when device is offline.
 final class SharedDeadHostCache: @unchecked Sendable {
     static let shared = SharedDeadHostCache()
 
     private let lock = NSLock()
     private var deadUntilByHost: [String: Date] = [:]
     private var consecutiveFailuresByHost: [String: Int] = [:]
-    private let deadTTLSeconds: TimeInterval = 35
+    private let maxTTL: TimeInterval = 15.0
+    private let requiredConsecutiveFailures: Int = 4
 
     private static let permanentDeadTransportCodes: Set<Int> = [
         NSURLErrorCannotFindHost,
@@ -15732,7 +15931,8 @@ final class SharedDeadHostCache: @unchecked Sendable {
         NSURLErrorSecureConnectionFailed,
         NSURLErrorServerCertificateUntrusted,
         NSURLErrorServerCertificateHasBadDate,
-        NSURLErrorServerCertificateNotYetValid
+        NSURLErrorServerCertificateNotYetValid,
+        NSURLErrorServerCertificateHasUnknownRoot
     ]
 
     func isDeadHost(_ host: String?) -> Bool {
@@ -15760,34 +15960,40 @@ final class SharedDeadHostCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordTransportError(_ error: Error, for url: URL?) {
-        guard let host = url?.host?.lowercased(), !host.isEmpty else { return }
-        let nsErr = error as NSError
-        guard nsErr.domain == NSURLErrorDomain else { return }
-        // Ignore user/task cancellation or device offline state!
-        if nsErr.code == NSURLErrorCancelled
-            || nsErr.code == NSURLErrorNotConnectedToInternet
-            || nsErr.code == NSURLErrorNetworkConnectionLost
-            || nsErr.code == NSURLErrorDataNotAllowed {
+    func recordInfrastructureFailure(forHost rawHost: String?) {
+        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else {
             return
         }
-        let isEligibleTransportFailure = Self.permanentDeadTransportCodes.contains(nsErr.code)
-            || nsErr.code == NSURLErrorTimedOut
-        guard isEligibleTransportFailure else { return }
         lock.lock()
         let strikes = (consecutiveFailuresByHost[host] ?? 0) + 1
         consecutiveFailuresByHost[host] = strikes
-        if strikes >= 2 {
+        if strikes >= requiredConsecutiveFailures {
             if deadUntilByHost.count > 256 {
                 let now = Date()
                 deadUntilByHost = deadUntilByHost.filter { $0.value > now }
             }
-            deadUntilByHost[host] = Date().addingTimeInterval(deadTTLSeconds)
+            deadUntilByHost[host] = Date().addingTimeInterval(maxTTL)
         }
         if consecutiveFailuresByHost.count > 320 {
             consecutiveFailuresByHost.removeAll(keepingCapacity: true)
         }
         lock.unlock()
+    }
+
+    func recordTransportError(_ error: Error, for url: URL?) {
+        guard let host = url?.host?.lowercased(), !host.isEmpty else { return }
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain else { return }
+        // NEVER record strikes for request timeouts (-1001), task cancellation, or device offline state!
+        if nsErr.code == NSURLErrorTimedOut
+            || nsErr.code == NSURLErrorCancelled
+            || nsErr.code == NSURLErrorNotConnectedToInternet
+            || nsErr.code == NSURLErrorNetworkConnectionLost
+            || nsErr.code == NSURLErrorDataNotAllowed {
+            return
+        }
+        guard Self.permanentDeadTransportCodes.contains(nsErr.code) else { return }
+        recordInfrastructureFailure(forHost: host)
     }
 
     func clearHost(_ hostOrURL: String) {
@@ -18686,11 +18892,16 @@ enum LiveMangaSourceEngine {
         return false
     }
 
-    private static func parseHighestResSrcsetCandidates(from node: HTMLNode) -> [String] {
+    private static func parseHighestResSrcsetCandidates(from node: HTMLNode, baseURL: URL? = nil) -> [String] {
+        var out: [String] = []
         var srcsetChoices: [(score: Double, url: String)] = []
         for ssAttr in ["data-srcset", "srcset"] {
             let srcset = node.attr(ssAttr).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !srcset.isEmpty else { continue }
+            if let best = MangaImageURLUpgrader.selectHighestResolutionFromSrcset(srcset, baseURL: baseURL),
+               !out.contains(best) {
+                out.append(best)
+            }
             for part in srcset.split(separator: ",") {
                 let tokens = part.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { $0.isWhitespace })
                 guard let urlToken = tokens.first.map(String.init), !urlToken.isEmpty else { continue }
@@ -18700,15 +18911,19 @@ enum LiveMangaSourceEngine {
                     if desc.hasSuffix("w"), let w = Double(desc.dropLast()) {
                         score = w
                     } else if desc.hasSuffix("x"), let dpr = Double(desc.dropLast()) {
-                        score = dpr * 500.0
+                        score = dpr * 1000.0
                     }
                 }
                 srcsetChoices.append((score: score, url: urlToken))
             }
         }
-        guard !srcsetChoices.isEmpty else { return [] }
-        srcsetChoices.sort { $0.score > $1.score }
-        return srcsetChoices.map(\.url)
+        if !srcsetChoices.isEmpty {
+            srcsetChoices.sort { $0.score > $1.score }
+            for choice in srcsetChoices where !out.contains(choice.url) {
+                out.append(choice.url)
+            }
+        }
+        return out
     }
 
     private static func resolveAndValidateExtractedImage(_ rawCandidate: String, relativeTo baseURL: URL) -> String? {
@@ -18730,7 +18945,7 @@ enum LiveMangaSourceEngine {
         return unwrapped
     }
 
-    /// Strict lazy-load image extractor (`data-original` > `data-src` > `data-lazy-src` > `data-lazy-load` > `data-image` > `v-lazy` > `srcset` > `src`)
+    /// Strict lazy-load image extractor (`data-original` / `data-full-url` / `data-large-file` > lazy attrs > `srcset` > `src`)
     /// that unwraps `/_next/image?url=...` and rejects inline SVG/GIF placeholders, `/hidden.webp`, avatars, emojis, icons, and tiny `<= 64px` avatars.
     static func extractBestImageURL(from imgNode: HTMLNode, relativeTo baseURL: URL) -> String? {
         guard !hasTinyAvatarDimensions(imgNode) else { return nil }
@@ -18738,20 +18953,33 @@ enum LiveMangaSourceEngine {
         if ownClsID.contains("avatar") || ownClsID.contains("emoji") {
             return nil
         }
-        let orderedAttrs = [
-            "data-original", "data-src", "data-lazy-src", "data-lazy-load",
+        let highResDirectAttrs = [
+            "data-original", "data-full-url", "data-large-file", "data-orig-file"
+        ]
+        let lazyAttrs = [
+            "data-src", "data-lazy-src", "data-lazy-load",
             "data-image", "v-lazy", "data-cdn", "data-sv1", "data-sv2",
-            "data-cfsrc", "data-lazy", "data-url", "src"
+            "data-cfsrc", "data-lazy", "data-url"
         ]
         var candidates: [String] = []
-        for attrName in orderedAttrs {
+        for attrName in highResDirectAttrs {
             let v = imgNode.attr(attrName).trimmingCharacters(in: .whitespacesAndNewlines)
             if !v.isEmpty { candidates.append(v) }
         }
-        let srcsetURLs = parseHighestResSrcsetCandidates(from: imgNode)
+        for attrName in lazyAttrs {
+            let v = imgNode.attr(attrName).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty { candidates.append(v) }
+        }
+        let srcsetURLs = parseHighestResSrcsetCandidates(from: imgNode, baseURL: baseURL)
         if !srcsetURLs.isEmpty {
-            let insertIdx = min(1, max(0, candidates.count - (imgNode.attr("src").isEmpty ? 0 : 1)))
+            let insertIdx = min(highResDirectAttrs.reduce(0) { acc, attr in
+                acc + (imgNode.attr(attr).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1)
+            }, candidates.count)
             candidates.insert(contentsOf: srcsetURLs, at: insertIdx)
+        }
+        let rawSrc = imgNode.attr("src").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawSrc.isEmpty {
+            candidates.append(rawSrc)
         }
         for raw in candidates {
             if let valid = resolveAndValidateExtractedImage(raw, relativeTo: baseURL) {
@@ -21386,7 +21614,7 @@ enum MangaChapterPageResolver {
                 detail: detail,
                 scraperConfig: scraperConfig,
                 mangaDexBaseURL: mangaDexBaseURL,
-                preferFullQuality: forceRefresh
+                preferFullQuality: true
             )
         }
     }
@@ -21395,7 +21623,7 @@ enum MangaChapterPageResolver {
         detail: String,
         scraperConfig: JSONValue? = nil,
         mangaDexBaseURL: String? = nil,
-        preferFullQuality: Bool = false
+        preferFullQuality: Bool = true
     ) async -> [String] {
         // 0) vBook JS Extension chapter (`vbook://chap|<zipURL>|<chapURL>`)
         if detail.hasPrefix("vbook://chap|") {
@@ -21657,7 +21885,9 @@ enum MangaChapterPageResolver {
                         if let cdnBase, let chPath, !chPath.isEmpty { return "\(cdnBase)/\(chPath)" }
                         return cdnBase
                     }()
-                    let resolved = list.compactMap { DynamicAPIMapper.resolveAssetURL($0, baseURL: base, fallbackOrigin: url) }
+                    let resolved = list
+                        .compactMap { DynamicAPIMapper.resolveAssetURL($0, baseURL: base, fallbackOrigin: url) }
+                        .map { MangaImageURLUpgrader.upgrade($0).primaryURL }
                     if !resolved.isEmpty {
                         registerImageHosts(resolved, referer: referer)
                         return resolved
@@ -21886,10 +22116,12 @@ enum MangaChapterPageResolver {
                     var pages: [String] = []
                     for src in sources {
                         for img in src["images"]?.array?.compactMap(\.string) ?? [] {
-                            if let resolved = DynamicAPIMapper.resolveAssetURL(img, baseURL: nil, fallbackOrigin: pageURL),
-                               let abs = URL(string: resolved) {
-                                registerHostOnce(abs)
-                                pages.append(resolved)
+                            if let resolvedRaw = DynamicAPIMapper.resolveAssetURL(img, baseURL: nil, fallbackOrigin: pageURL) {
+                                let resolved = MangaImageURLUpgrader.upgrade(resolvedRaw).primaryURL
+                                if let abs = URL(string: resolved) {
+                                    registerHostOnce(abs)
+                                    pages.append(resolved)
+                                }
                             }
                         }
                         if !pages.isEmpty { return (pages, true) }
@@ -21917,8 +22149,9 @@ enum MangaChapterPageResolver {
                     var seen = Set<String>()
                     for um in urlRx.matches(in: rawBlock, range: NSRange(location: 0, length: bNS.length)) where um.numberOfRanges >= 2 {
                         let rawURL = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: um.range(at: 1)))
-                        guard let resolved = DynamicAPIMapper.resolveAssetURL(rawURL, baseURL: nil, fallbackOrigin: pageURL),
-                              !CSSWebScraperEngine.isProbableAdAssetURL(resolved.lowercased()),
+                        guard let resolvedRaw = DynamicAPIMapper.resolveAssetURL(rawURL, baseURL: nil, fallbackOrigin: pageURL) else { continue }
+                        let resolved = MangaImageURLUpgrader.upgrade(resolvedRaw).primaryURL
+                        guard !CSSWebScraperEngine.isProbableAdAssetURL(resolved.lowercased()),
                               !isBannerOrPlaceholderImageURL(resolved),
                               let abs = URL(string: resolved),
                               seen.insert(resolved).inserted else { continue }
@@ -22061,8 +22294,9 @@ enum MangaChapterPageResolver {
                 if isHiddenDecoyNode(img) || isInsideExcludedNonReaderSubtree(img) { continue }
                 let resolvedOpt = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL)
                     ?? LiveMangaSourceEngine.extractBackgroundImageURL(from: img, relativeTo: pageURL)
-                guard let resolved = resolvedOpt,
-                      let abs = URL(string: resolved) else { continue }
+                guard let resolvedRaw = resolvedOpt else { continue }
+                let upgraded = MangaImageURLUpgrader.upgrade(resolvedRaw).primaryURL
+                guard let abs = URL(string: upgraded) else { continue }
                 // H1.3: NEVER reject chapter images by `alt` attribute inside a reader container!
                 if isSuspiciousNonPageImg(img, rawURL: abs.absoluteString, checkAlt: false) { continue }
                 registerHostOnce(abs)
@@ -22079,8 +22313,9 @@ enum MangaChapterPageResolver {
         var seen = Set<String>()
         for img in doc.select("img") {
             if isHiddenDecoyNode(img) || isInsideExcludedNonReaderSubtree(img) { continue }
-            guard let resolved = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL),
-                  let abs = URL(string: resolved) else { continue }
+            guard let resolvedRaw = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL) else { continue }
+            let upgraded = MangaImageURLUpgrader.upgrade(resolvedRaw).primaryURL
+            guard let abs = URL(string: upgraded) else { continue }
             let lower = abs.absoluteString.lowercased()
             if CSSWebScraperEngine.isProbableAdAssetURL(lower)
                 || isSuspiciousNonPageImg(img, rawURL: abs.absoluteString, checkAlt: false)
@@ -22106,6 +22341,7 @@ enum MangaChapterPageResolver {
         // Strategy E (`H1.2.5`): SPA JSON Hydration (`__NEXT_DATA__` / `window.__NUXT__`) when static DOM yields `< 2` pages
         if pages.count < 2 && (html.contains("__NEXT_DATA__") || html.contains("__NUXT") || html.contains("__INITIAL_STATE__")) {
             let spaPages = LiveMangaSourceEngine.extractSPAHydrationChapterImages(from: html, pageURL: pageURL)
+                .map { MangaImageURLUpgrader.upgrade($0).primaryURL }
             if spaPages.count >= 2 && spaPages.count > pages.count {
                 for raw in spaPages {
                     if let abs = URL(string: raw) { registerHostOnce(abs) }
@@ -22437,7 +22673,33 @@ enum StremioAddonEngine {
         // 2) Resolve direct HTTP/HLS streams AND bridge `infoHash` P2P torrent streams directly through TorrServer!
         var resolvedPlayable: [CatalogItem] = []
         if resolvedSeriesEpisodes.isEmpty, let streams = streamJSON?["streams"]?.array {
+            let isMovieMeta = type.lowercased() == "movie"
+            var usedEditions = Set<String>()
+            func uniqueEditionLabel(_ raw: String, index: Int) -> String {
+                let firstLine = raw
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? "Nguồn \(index + 1)"
+                let compact = firstLine.count > 44 ? (String(firstLine.prefix(42)).trimmingCharacters(in: .whitespaces) + "…") : firstLine
+                if usedEditions.insert(compact.lowercased()).inserted {
+                    return compact
+                }
+                let numbered = "\(compact) #\(index + 1)"
+                usedEditions.insert(numbered.lowercased())
+                return numbered
+            }
+
+            let hasExplicitStreamEpisodes = !isMovieMeta && streams.contains { s in
+                s["episode"]?.int != nil || s["season"]?.int != nil
+            }
+            let fallbackMovieEp = isStreamOnly ? (work.primaryItem.episode ?? 1) : 1
+            let fallbackMovieSeason = isStreamOnly ? work.primaryItem.season : nil
+
             resolvedPlayable = streams.enumerated().compactMap { idx, s in
+                let streamSeason = hasExplicitStreamEpisodes ? s["season"]?.int : fallbackMovieSeason
+                let streamEpisode = hasExplicitStreamEpisodes ? (s["episode"]?.int ?? 1) : fallbackMovieEp
+                let totalCount = hasExplicitStreamEpisodes ? streams.count : 1
+
                 if let direct = s["url"]?.string, !direct.isEmpty {
                     if let proxyHeaders = s["behaviorHints"]?["proxyHeaders"]?["request"]?.object,
                        let u = URL(string: direct), let host = u.host {
@@ -22449,11 +22711,14 @@ enum StremioAddonEngine {
                             CloudHTTPAuthRegistry.shared.register(host: host, headers: map, allowHTTP: u.scheme?.lowercased() == "http", sourceID: source.id.rawValue)
                         }
                     }
-                    let label = s["title"]?.string ?? s["name"]?.string ?? "Nguồn \(idx + 1)"
+                    let nameStr = s["name"]?.string
+                    let titleStr = s["title"]?.string
+                    let label = titleStr ?? nameStr ?? "Nguồn \(idx + 1)"
+                    let editionLabel = uniqueEditionLabel(nameStr ?? label, index: idx)
                     return CatalogItem(
                         id: "\(work.id)-stream-\(idx)",
                         title: label,
-                        subtitle: s["name"]?.string ?? "Stremio",
+                        subtitle: nameStr ?? "Stremio",
                         kind: .cinema,
                         symbol: MediaKind.cinema.symbol,
                         streamURL: direct,
@@ -22463,15 +22728,20 @@ enum StremioAddonEngine {
                         subtitleURL: firstSubtitle,
                         seriesID: updated.id,
                         seriesTitle: updated.title,
-                        episode: idx + 1,
-                        episodeTotal: streams.count
+                        edition: hasExplicitStreamEpisodes ? nil : editionLabel,
+                        season: streamSeason,
+                        episode: streamEpisode,
+                        episodeTotal: totalCount
                     )
                 } else if let hash = s["infoHash"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
                     let fileIdx = s["fileIdx"]?.int
                     let trackers = s["sources"]?.array?.compactMap(\.string) ?? []
                     let fileName = s["behaviorHints"]?["filename"]?.string
                     let rawLabel = s["title"]?.string ?? s["description"]?.string
-                    let label = rawLabel ?? fileName ?? s["name"]?.string ?? "Torrent \(idx + 1)"
+                    let fallbackName = fileName ?? s["name"]?.string
+                    let label = rawLabel ?? fallbackName ?? "Torrent \(idx + 1)"
+                    let editionBase = s["name"]?.string ?? label
+                    let editionLabel = uniqueEditionLabel(editionBase, index: idx)
                     let synthetic = TorrServerEngine.buildSyntheticEpisodeURL(
                         infoHash: hash,
                         fileIdx: fileIdx,
@@ -22492,8 +22762,10 @@ enum StremioAddonEngine {
                         subtitleURL: firstSubtitle,
                         seriesID: updated.id,
                         seriesTitle: updated.title,
-                        episode: idx + 1,
-                        episodeTotal: streams.count
+                        edition: hasExplicitStreamEpisodes ? nil : editionLabel,
+                        season: streamSeason,
+                        episode: streamEpisode,
+                        episodeTotal: totalCount
                     )
                 }
                 return nil

@@ -1686,16 +1686,26 @@ enum CSSWebScraperEngine {
 
     static func resolveImageSrc(from img: HTMLNode?, preferredAttr: String = "") -> String? {
         guard let img else { return nil }
-        let candidates = (preferredAttr.isEmpty ? [] : [preferredAttr]) + [
-            "data-original", "data-src", "data-lazy-src", "data-lazy-load",
+        var candidates: [String] = []
+        if !preferredAttr.isEmpty {
+            candidates.append(preferredAttr)
+        }
+        candidates.append(contentsOf: [
+            "data-original", "data-full-url", "data-large-file", "data-orig-file",
+            "data-srcset", "srcset",
+            "data-src", "data-lazy-src", "data-lazy-load",
             "data-image", "v-lazy", "data-lazy",
-            "data-srcset", "srcset", "data-cdn", "data-sv1", "data-sv2", "data-cfsrc",
+            "data-cdn", "data-sv1", "data-sv2", "data-cfsrc",
             "data-echo", "data-url", "data-bg", "data-background-image", "src"
-        ]
+        ])
         for attr in candidates {
             let raw = img.attr(attr).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { continue }
             if attr == "srcset" || attr == "data-srcset" {
+                if let upgradedSrcset = MangaImageURLUpgrader.selectHighestResolutionFromSrcset(raw),
+                   !isPlaceholderImageToken(upgradedSrcset) {
+                    return upgradedSrcset
+                }
                 if let best = bestURLFromSrcset(raw) { return best }
                 continue
             }
@@ -1813,7 +1823,8 @@ enum CSSWebScraperEngine {
             if inExcludedSubtree(img) { continue }
             guard let raw = resolveImageSrc(from: img),
                   let resolvedRaw = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) else { continue }
-            let resolved = LiveMangaSourceEngine.unwrapNextImageURLIfNeeded(resolvedRaw, relativeTo: originURL)
+            let unwrapped = LiveMangaSourceEngine.unwrapNextImageURLIfNeeded(resolvedRaw, relativeTo: originURL)
+            let resolved = MangaImageURLUpgrader.upgrade(unwrapped).primaryURL
             let lower = resolved.lowercased()
             if isProbableAdAssetURL(lower)
                 || MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved)

@@ -7,6 +7,48 @@ import Vision
 
 // MARK: - V2 Pipeline Types & Compact Multi-Page Prompt Translator
 
+enum MangaOCREngineMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case autoHybrid = "autoHybrid"
+    case ppocrLocal = "ppocrLocal"
+    case appleVision = "appleVision"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .autoHybrid: return "Tự động (Vision + PP-OCRv6)"
+        case .ppocrLocal: return "PP-OCRv6 Cục bộ"
+        case .appleVision: return "Apple Vision"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .autoHybrid: return "Vision + PP-OCRv6"
+        case .ppocrLocal: return "PP-OCRv6"
+        case .appleVision: return "Apple Vision"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .autoHybrid: return "sparkles.rectangle.stack"
+        case .ppocrLocal: return "cpu.fill"
+        case .appleVision: return "eye.fill"
+        }
+    }
+
+    static let userDefaultsKey = "meine.manga.ocrEngineMode"
+
+    nonisolated static var current: MangaOCREngineMode {
+        guard let raw = UserDefaults.standard.string(forKey: userDefaultsKey),
+              let parsed = MangaOCREngineMode(rawValue: raw) else {
+            return .autoHybrid
+        }
+        return parsed
+    }
+}
+
 enum MangaTranslatorV2 {
     static let vietnameseSampleCharacters: [UniChar] = Array(
         "áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđĐ".utf16
@@ -949,11 +991,313 @@ enum MangaDialogueDetectorV2 {
     }
 
     static func detectAndRecognize(
+        decodedPage: DecodedMangaPage,
+        speed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage,
+        isRTLPage: Bool,
+        colabServerURL: String = "",
+        ocrEngineMode: MangaOCREngineMode = MangaOCREngineMode.current
+    ) async -> [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] {
+        let fullW = decodedPage.pixelWidth
+        let fullH = decodedPage.pixelHeight
+        guard fullW > 16, fullH > 16, !decodedPage.tiles.isEmpty else { return [] }
+
+        if fullH <= 6144 && decodedPage.tiles.count == 1, let singleCG = decodedPage.tiles.first?.cgImage {
+            return await detectAndRecognizeSingleWindow(
+                cgImage: singleCG,
+                speed: speed,
+                sourceLanguage: sourceLanguage,
+                isRTLPage: isRTLPage,
+                colabServerURL: colabServerURL,
+                ocrEngineMode: ocrEngineMode
+            )
+        }
+
+        return await detectAndRecognizeSlidingWindows(
+            pagePixelWidth: fullW,
+            pagePixelHeight: fullH,
+            cropWindow: { normRect in decodedPage.cropCGImage(normalizedRect: normRect) },
+            speed: speed,
+            sourceLanguage: sourceLanguage,
+            isRTLPage: isRTLPage,
+            colabServerURL: colabServerURL,
+            ocrEngineMode: ocrEngineMode
+        )
+    }
+
+    static func detectAndRecognize(
         cgImage: CGImage,
         speed: MangaOCRSpeed,
         sourceLanguage: MangaSourceLanguage,
         isRTLPage: Bool,
-        colabServerURL: String = ""
+        colabServerURL: String = "",
+        ocrEngineMode: MangaOCREngineMode = MangaOCREngineMode.current
+    ) async -> [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] {
+        let fullW = cgImage.width
+        let fullH = cgImage.height
+        guard fullW > 16, fullH > 16 else { return [] }
+
+        if fullH > 6144 {
+            return await detectAndRecognizeSlidingWindows(
+                pagePixelWidth: fullW,
+                pagePixelHeight: fullH,
+                cropWindow: { normRect in
+                    autoreleasepool {
+                        let y0 = max(0, min(fullH - 1, Int(floor(normRect.minY * CGFloat(fullH)))))
+                        let y1 = max(y0 + 1, min(fullH, Int(ceil(normRect.maxY * CGFloat(fullH)))))
+                        let bandH = y1 - y0
+                        guard let sub = cgImage.cropping(to: CGRect(x: 0, y: y0, width: fullW, height: bandH)) else {
+                            return nil
+                        }
+                        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                        guard let ctx = CGContext(
+                            data: nil,
+                            width: fullW,
+                            height: bandH,
+                            bitsPerComponent: 8,
+                            bytesPerRow: 0,
+                            space: cs,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                        ) else {
+                            return sub
+                        }
+                        ctx.interpolationQuality = .high
+                        ctx.draw(sub, in: CGRect(x: 0, y: 0, width: fullW, height: bandH))
+                        return ctx.makeImage() ?? sub
+                    }
+                },
+                speed: speed,
+                sourceLanguage: sourceLanguage,
+                isRTLPage: isRTLPage,
+                colabServerURL: colabServerURL,
+                ocrEngineMode: ocrEngineMode
+            )
+        }
+
+        return await detectAndRecognizeSingleWindow(
+            cgImage: cgImage,
+            speed: speed,
+            sourceLanguage: sourceLanguage,
+            isRTLPage: isRTLPage,
+            colabServerURL: colabServerURL,
+            ocrEngineMode: ocrEngineMode
+        )
+    }
+
+    /// Processes tall Webtoon strips (`pagePixelHeight > 6144`) in `4096 px` vertical windows with `256 px` overlap,
+    /// eliminating `236 MB/strip` full-page `ocrImage` + `MangaPageAnalysisBuffer` allocations and deduplicating seam boxes at IoU `> 0.45`.
+    private static func detectAndRecognizeSlidingWindows(
+        pagePixelWidth fullW: Int,
+        pagePixelHeight fullH: Int,
+        cropWindow: (CGRect) -> CGImage?,
+        speed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage,
+        isRTLPage: Bool,
+        colabServerURL: String,
+        ocrEngineMode: MangaOCREngineMode
+    ) async -> [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] {
+        let windowMaxH = 4096
+        let overlapPx = 256
+        let stridePx = windowMaxH - overlapPx
+
+        struct WindowCandidate {
+            var cluster: MangaClusteredBubble
+            var appearance: MangaBubbleAppearance
+            var touchesCutSeam: Bool
+        }
+
+        var windows: [(y0: Int, h: Int)] = []
+        var curY = 0
+        while curY < fullH {
+            if fullH - curY <= windowMaxH + 320 {
+                let startY = max(0, min(curY, fullH - min(fullH, windowMaxH)))
+                windows.append((y0: startY, h: fullH - startY))
+                break
+            }
+            let h = min(windowMaxH, fullH - curY)
+            windows.append((y0: curY, h: h))
+            curY += stridePx
+        }
+
+        func mapRect(_ r: CGRect, y0Norm: CGFloat, hNorm: CGFloat) -> CGRect {
+            CGRect(
+                x: r.origin.x,
+                y: max(0, min(1, y0Norm + r.origin.y * hNorm)),
+                width: r.size.width,
+                height: max(0, min(1, r.size.height * hNorm))
+            )
+        }
+
+        var collected: [WindowCandidate] = []
+        for (wIdx, win) in windows.enumerated() {
+            if Task.isCancelled { break }
+            let y0Norm = CGFloat(win.y0) / CGFloat(fullH)
+            let hNorm = CGFloat(win.h) / CGFloat(fullH)
+            let normWindowRect = CGRect(x: 0, y: y0Norm, width: 1.0, height: hNorm)
+
+            let windowCG: CGImage? = autoreleasepool {
+                cropWindow(normWindowRect)
+            }
+            guard let windowCG else { continue }
+
+            let winDetected = await detectAndRecognizeSingleWindow(
+                cgImage: windowCG,
+                speed: speed,
+                sourceLanguage: sourceLanguage,
+                isRTLPage: isRTLPage,
+                colabServerURL: colabServerURL,
+                ocrEngineMode: ocrEngineMode
+            )
+
+            let hasTopCut = wIdx > 0
+            let hasBottomCut = wIdx < (windows.count - 1)
+            for item in winDetected {
+                let localRect = item.cluster.rect
+                let touchesTop = hasTopCut && localRect.minY < 0.004
+                let touchesBot = hasBottomCut && localRect.maxY > 0.996
+                let touchesCut = touchesTop || touchesBot
+
+                var mappedCluster = item.cluster
+                mappedCluster.rect = mapRect(item.cluster.rect, y0Norm: y0Norm, hNorm: hNorm)
+                mappedCluster.lineRects = item.cluster.lineRects.map { mapRect($0, y0Norm: y0Norm, hNorm: hNorm) }
+                if let opt = item.cluster.opticalCenter {
+                    mappedCluster.opticalCenter = CGPoint(x: opt.x, y: y0Norm + opt.y * hNorm)
+                }
+                if let interior = item.cluster.interiorBounds {
+                    mappedCluster.interiorBounds = mapRect(interior, y0Norm: y0Norm, hNorm: hNorm)
+                }
+
+                var mappedApp = item.appearance
+                mappedApp.maskRect = mapRect(item.appearance.maskRect, y0Norm: y0Norm, hNorm: hNorm)
+                mappedApp.ocrRect = mapRect(item.appearance.ocrRect, y0Norm: y0Norm, hNorm: hNorm)
+                mappedApp.textRect = mapRect(item.appearance.textRect, y0Norm: y0Norm, hNorm: hNorm)
+                if let optY = item.appearance.opticalCenterY {
+                    mappedApp.opticalCenterY = Double(y0Norm) + optY * Double(hNorm)
+                }
+
+                collected.append(WindowCandidate(cluster: mappedCluster, appearance: mappedApp, touchesCutSeam: touchesCut))
+            }
+        }
+
+        // Deduplicate seam boxes via IoU > 0.45 (or strong partial-seam containment > 0.72), keeping untruncated/richer text
+        var deduplicated: [WindowCandidate] = []
+        deduplicated.reserveCapacity(collected.count)
+        for cand in collected {
+            let candRect = cand.cluster.rect
+            let candArea = max(1e-8, candRect.width * candRect.height)
+            var matchedIndex: Int? = nil
+            for (idx, existing) in deduplicated.enumerated() {
+                let exRect = existing.cluster.rect
+                let inter = exRect.intersection(candRect)
+                guard !inter.isNull, inter.width > 0, inter.height > 0 else { continue }
+                let interArea = inter.width * inter.height
+                let exArea = max(1e-8, exRect.width * exRect.height)
+                let unionArea = max(1e-8, candArea + exArea - interArea)
+                let iou = interArea / unionArea
+                let minAreaOverlap = interArea / min(candArea, exArea)
+                if iou > 0.45 || minAreaOverlap > 0.72 {
+                    matchedIndex = idx
+                    break
+                }
+            }
+            if let mIdx = matchedIndex {
+                let prev = deduplicated[mIdx]
+                let candBetter: Bool = {
+                    if prev.touchesCutSeam && !cand.touchesCutSeam { return true }
+                    if !prev.touchesCutSeam && cand.touchesCutSeam { return false }
+                    return cand.cluster.text.count > prev.cluster.text.count
+                }()
+                if candBetter {
+                    deduplicated[mIdx] = cand
+                }
+            } else {
+                deduplicated.append(cand)
+            }
+        }
+
+        deduplicated.sort { a, b in
+            if abs(a.cluster.rect.minY - b.cluster.rect.minY) > 0.004 {
+                return a.cluster.rect.minY < b.cluster.rect.minY
+            }
+            return isRTLPage ? (a.cluster.rect.midX > b.cluster.rect.midX) : (a.cluster.rect.midX < b.cluster.rect.midX)
+        }
+        return deduplicated.map { ($0.cluster, $0.appearance) }
+    }
+
+    private static func rotateCGImage90CCWForVerticalOCR(_ src: CGImage) -> CGImage? {
+        let outW = src.height
+        let outH = src.width
+        guard outW >= 8, outH >= 8 else { return nil }
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.translateBy(x: CGFloat(outW), y: 0)
+        ctx.rotate(by: .pi / 2)
+        ctx.draw(src, in: CGRect(x: 0, y: 0, width: src.width, height: src.height))
+        return ctx.makeImage()
+    }
+
+    /// Runs 2-stage on-device `PP-OCRv6` (`detectAndRecognizePPOCRBlocks`) across one or more square-ish sub-bands
+    /// of a `<= 4096 px` window so DBNet `maxSide` preserves sharp character detail.
+    private static func runWindowPPOCRDetection(cgImage: CGImage, maxSide: Int = 736) async -> [MangaBubbleOCRBlock] {
+        let imgW = cgImage.width
+        let imgH = cgImage.height
+        guard imgW >= 16, imgH >= 16 else { return [] }
+
+        if Double(imgH) <= Double(imgW) * 1.75 {
+            let detected = await LocalAIRuntimeEngine.shared.detectAndRecognizePPOCRBlocks(cgImage: cgImage, maxSide: maxSide)
+            return detected.map {
+                MangaBubbleOCRBlock(rect: $0.normalizedRect, text: $0.text, confidence: $0.confidence)
+            }
+        }
+
+        let bandH = max(imgW, min(1600, Int((Double(imgW) * 1.35).rounded())))
+        let overlap = min(200, max(96, bandH / 6))
+        let step = max(256, bandH - overlap)
+        var merged: [MangaBubbleOCRBlock] = []
+        var y0 = 0
+        while y0 < imgH {
+            if Task.isCancelled { break }
+            let curH = min(bandH, imgH - y0)
+            if let bandCG = cgImage.cropping(to: CGRect(x: 0, y: y0, width: imgW, height: curH)) {
+                let raw = await LocalAIRuntimeEngine.shared.detectAndRecognizePPOCRBlocks(cgImage: bandCG, maxSide: maxSide)
+                let yOff = CGFloat(y0) / CGFloat(imgH)
+                let hScale = CGFloat(curH) / CGFloat(imgH)
+                let mapped = raw.map { blk in
+                    MangaBubbleOCRBlock(
+                        rect: CGRect(
+                            x: blk.normalizedRect.minX,
+                            y: max(0, min(1, yOff + blk.normalizedRect.minY * hScale)),
+                            width: blk.normalizedRect.width,
+                            height: max(0, min(1, blk.normalizedRect.height * hScale))
+                        ),
+                        text: blk.text,
+                        confidence: blk.confidence
+                    )
+                }
+                merged = mergeOCRBlocks(primary: merged, supplemental: mapped)
+            }
+            if y0 + curH >= imgH { break }
+            y0 += step
+        }
+        return merged
+    }
+
+    private static func detectAndRecognizeSingleWindow(
+        cgImage: CGImage,
+        speed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage,
+        isRTLPage: Bool,
+        colabServerURL: String,
+        ocrEngineMode: MangaOCREngineMode
     ) async -> [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] {
         let imgW = Double(cgImage.width)
         let imgH = Double(cgImage.height)
@@ -970,71 +1314,98 @@ enum MangaDialogueDetectorV2 {
             )
         }
 
-        // Stage 1: Full-page / Tiled Vision OCR with explicit vertical-CJK rescue pass!
-        let stage1Result: (blocks: [MangaBubbleOCRBlock], ocrImage: CGImage) = autoreleasepool {
-            if let remote = pass1Blocks, !remote.isEmpty {
-                return (remote, cgImage)
-            }
-            let targetW = aspect > 2.2 ? 1120 : 1440
-            let scaled = downsampleCG(cgImage, maxWidth: min(targetW, cgImage.width))
-            var blocks: [MangaBubbleOCRBlock]
-            if aspect > 2.2 {
-                blocks = runTiledVision(cgImage: scaled, speed: speed, sourceLanguage: sourceLanguage)
-            } else {
-                blocks = runSingleVision(cgImage: scaled, speed: speed, sourceLanguage: sourceLanguage)
-            }
-
-            // If `.auto` didn't detect strong Hangul/Latin, run explicit `["ja-JP", "zh-Hant", "zh-Hans"]` Vision pass
-            // (`automaticallyDetectsLanguage = false`, `usesLanguageCorrection = true`) to unlock vertical Japanese `tategaki`!
-            if sourceLanguage == .auto {
-                let counts = scriptCharCounts(in: blocks)
-                let looksPureLatin = counts.latin >= 6 && counts.kana == 0 && counts.han == 0
-                if counts.hangul < 10 && counts.latin < 15 && !looksPureLatin {
-                    let cjkBlocks = aspect > 2.2
-                        ? runTiledVision(cgImage: scaled, speed: .accurate, sourceLanguage: .ja)
-                        : runSingleVision(cgImage: scaled, speed: .accurate, sourceLanguage: .ja)
-                    blocks = mergeOCRBlocks(primary: blocks, supplemental: cjkBlocks)
-                }
-            }
-            return (blocks, scaled)
+        let ppInstalled: Bool = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
         }
-
-        var rawBlocks = stage1Result.blocks
-        let ocrImage = stage1Result.ocrImage
+        let targetW = aspect > 2.2 ? 1120 : 1440
+        let ocrImage: CGImage = autoreleasepool {
+            if let remote = pass1Blocks, !remote.isEmpty {
+                return cgImage
+            }
+            return downsampleCG(cgImage, maxWidth: min(targetW, cgImage.width))
+        }
         let ocrSize = CGSize(width: ocrImage.width, height: ocrImage.height)
 
-        // Optional On-Device PP-OCRv6 refinement for low-confidence horizontal CJK lines (Manhua/Manhwa/Webtoon)
-        if sourceLanguage != .en && sourceLanguage != .ru && !rawBlocks.isEmpty {
-            let ppInstalled = await MainActor.run {
-                LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
+        var rawBlocks: [MangaBubbleOCRBlock] = []
+        if let remote = pass1Blocks, !remote.isEmpty {
+            rawBlocks = remote
+        } else if ocrEngineMode == .ppocrLocal && ppInstalled {
+            // Primary On-Device PP-OCRv6 detection + recognition
+            rawBlocks = await runWindowPPOCRDetection(cgImage: ocrImage, maxSide: 832)
+            if rawBlocks.isEmpty {
+                // Fallback to Apple Vision if a pure-Latin/stylized page returned 0 boxes in DBNet
+                rawBlocks = autoreleasepool {
+                    aspect > 2.2
+                        ? runTiledVision(cgImage: ocrImage, speed: speed, sourceLanguage: sourceLanguage)
+                        : runSingleVision(cgImage: ocrImage, speed: speed, sourceLanguage: sourceLanguage)
+                }
             }
-            if ppInstalled {
-                var refinedCount = 0
-                for idx in rawBlocks.indices where refinedCount < 4 {
-                    let blk = rawBlocks[idx]
-                    guard blk.confidence < 0.55,
-                          blk.rect.width > blk.rect.height * 1.25 else { continue }
-                    let pxRect = CGRect(
-                        x: floor(blk.rect.minX * ocrSize.width),
-                        y: floor(blk.rect.minY * ocrSize.height),
-                        width: ceil(blk.rect.width * ocrSize.width),
-                        height: ceil(blk.rect.height * ocrSize.height)
-                    ).insetBy(dx: -4, dy: -3).intersection(CGRect(origin: .zero, size: ocrSize))
-                    guard pxRect.width >= 32, pxRect.height >= 12,
-                          let crop = ocrImage.cropping(to: pxRect) else { continue }
-                    refinedCount += 1
-                    if let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: crop),
-                       pp.confidence > blk.confidence + 0.10,
-                       !pp.text.isEmpty {
-                        rawBlocks[idx] = MangaBubbleOCRBlock(rect: blk.rect, text: pp.text, confidence: pp.confidence)
+        } else {
+            // Stage 1: Full-window / Tiled Apple Vision OCR with explicit vertical-CJK rescue pass
+            rawBlocks = autoreleasepool {
+                var blocks: [MangaBubbleOCRBlock]
+                if aspect > 2.2 {
+                    blocks = runTiledVision(cgImage: ocrImage, speed: speed, sourceLanguage: sourceLanguage)
+                } else {
+                    blocks = runSingleVision(cgImage: ocrImage, speed: speed, sourceLanguage: sourceLanguage)
+                }
+
+                if sourceLanguage == .auto {
+                    let counts = scriptCharCounts(in: blocks)
+                    let looksPureLatin = counts.latin >= 6 && counts.kana == 0 && counts.han == 0
+                    if counts.hangul < 10 && counts.latin < 15 && !looksPureLatin {
+                        let cjkBlocks = aspect > 2.2
+                            ? runTiledVision(cgImage: ocrImage, speed: .accurate, sourceLanguage: .ja)
+                            : runSingleVision(cgImage: ocrImage, speed: .accurate, sourceLanguage: .ja)
+                        blocks = mergeOCRBlocks(primary: blocks, supplemental: cjkBlocks)
                     }
+                }
+                return blocks
+            }
+        }
+
+        // Hybrid On-Device PP-OCRv6 refinement & supplemental detection (supports BOTH horizontal & 90°-rotated vertical crops!)
+        if ocrEngineMode == .autoHybrid && ppInstalled && pass1Blocks == nil && sourceLanguage != .en && sourceLanguage != .ru {
+            for idx in rawBlocks.indices {
+                if Task.isCancelled { break }
+                let blk = rawBlocks[idx]
+                guard blk.confidence < 0.62 else { continue }
+                let pxRect = CGRect(
+                    x: floor(blk.rect.minX * ocrSize.width),
+                    y: floor(blk.rect.minY * ocrSize.height),
+                    width: ceil(blk.rect.width * ocrSize.width),
+                    height: ceil(blk.rect.height * ocrSize.height)
+                ).insetBy(dx: -4, dy: -3).intersection(CGRect(origin: .zero, size: ocrSize))
+                guard pxRect.width >= 12, pxRect.height >= 12,
+                      let crop = ocrImage.cropping(to: pxRect) else { continue }
+
+                let recInput: CGImage = {
+                    if Double(crop.height) > Double(crop.width) * 1.5,
+                       let rotated = rotateCGImage90CCWForVerticalOCR(crop) {
+                        return rotated
+                    }
+                    return crop
+                }()
+                if let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: recInput),
+                   pp.confidence > blk.confidence + 0.08,
+                   !pp.text.isEmpty {
+                    rawBlocks[idx] = MangaBubbleOCRBlock(rect: blk.rect, text: pp.text, confidence: pp.confidence)
+                }
+            }
+
+            // Supplement Vision when CJK Webtoon/Manhua text was missed or sparse
+            if rawBlocks.count <= 2 {
+                let ppDetected = await runWindowPPOCRDetection(cgImage: ocrImage, maxSide: 736)
+                    .filter { $0.confidence >= 0.50 }
+                if !ppDetected.isEmpty {
+                    rawBlocks = mergeOCRBlocks(primary: rawBlocks, supplemental: ppDetected)
                 }
             }
         }
 
         let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 768)
 
-        // Stage 2 & Stage 3: Balloon-First Vertical CJK Rescue (recovers 100% of vertical speech bubbles missed by full-page Vision!)
+        // Stage 2 & Stage 3: Balloon-First Vertical CJK Rescue (recovers 100% of vertical speech bubbles missed by full-window OCR!)
         let preCounts = scriptCharCounts(in: rawBlocks)
         let shouldRunBalloonRescue: Bool = {
             if pass1Blocks != nil { return false }
@@ -1048,7 +1419,7 @@ enum MangaDialogueDetectorV2 {
             let rescueLang: MangaSourceLanguage = (sourceLanguage == .zh) ? .zh : .ja
             let missedBalloons = locateMissedSpeechBalloons(in: buf512, existingBlocks: rawBlocks, maxCandidates: 10)
             if !missedBalloons.isEmpty {
-                let recovered: [MangaBubbleOCRBlock] = autoreleasepool {
+                var recovered: [MangaBubbleOCRBlock] = autoreleasepool {
                     var found: [MangaBubbleOCRBlock] = []
                     for balloon in missedBalloons {
                         let cropBlocks = recognizeMissedBalloon(
@@ -1059,6 +1430,26 @@ enum MangaDialogueDetectorV2 {
                         found.append(contentsOf: cropBlocks)
                     }
                     return found
+                }
+                if recovered.isEmpty && ppInstalled && ocrEngineMode != .appleVision {
+                    for balloon in missedBalloons {
+                        let px = CGRect(
+                            x: floor(balloon.normRect.minX * CGFloat(cgImage.width)),
+                            y: floor(balloon.normRect.minY * CGFloat(cgImage.height)),
+                            width: ceil(balloon.normRect.width * CGFloat(cgImage.width)),
+                            height: ceil(balloon.normRect.height * CGFloat(cgImage.height))
+                        ).intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+                        guard px.width >= 14, px.height >= 14,
+                              let bCrop = cgImage.cropping(to: px) else { continue }
+                        let recCG: CGImage = (Double(bCrop.height) > Double(bCrop.width) * 1.5)
+                            ? (rotateCGImage90CCWForVerticalOCR(bCrop) ?? bCrop)
+                            : bCrop
+                        if let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: recCG),
+                           pp.confidence >= 0.52,
+                           !pp.text.isEmpty {
+                            recovered.append(MangaBubbleOCRBlock(rect: balloon.normRect, text: pp.text, confidence: pp.confidence))
+                        }
+                    }
                 }
                 if !recovered.isEmpty {
                     rawBlocks = mergeOCRBlocks(primary: rawBlocks, supplemental: recovered)
@@ -1097,7 +1488,9 @@ enum MangaDialogueDetectorV2 {
             }
 
             // Pass 2: Native-Resolution Padded Crop Re-OCR for tiny/dense dialogue bubbles (preserving RTL vertical order & stripping furigana!)
-            let needsNativeReOCR = (cluster.rect.width < 0.14 || cluster.text.count <= 4) && cgImage.width > 900
+            let needsNativeReOCR = ocrEngineMode != .ppocrLocal
+                && (cluster.rect.width < 0.14 || cluster.text.count <= 4)
+                && cgImage.width > 900
             if needsNativeReOCR {
                 if let refinedText = reOCRNativeCrop(
                     nativeCG: cgImage,
@@ -1106,7 +1499,6 @@ enum MangaDialogueDetectorV2 {
                     speed: speed,
                     sourceLanguage: pageScript
                 ), !refinedText.isEmpty, refinedText.count >= cluster.text.count {
-                    // Reject neighbor-bubble bleed where re-OCR suddenly swallows huge unrelated text
                     let maxAllowedGrowth = cluster.text.count >= 4 ? max(cluster.text.count * 2 + 6, 20) : 48
                     if refinedText.count <= maxAllowedGrowth {
                         cluster.text = refinedText
@@ -1786,9 +2178,51 @@ enum MangaCleanerV2 {
         bg2B: Double?,
         fgDark: Bool
     ) -> (image: UIImage, patchRect: CGRect)? {
+        let w = cgImage.width
+        let h = cgImage.height
+        return generatePatch(
+            pagePixelWidth: w,
+            pagePixelHeight: h,
+            cropNormalized: { normRect in
+                let rx = max(0, min(w - 1, Int(round(Double(normRect.minX) * Double(w)))))
+                let ry = max(0, min(h - 1, Int(round(Double(normRect.minY) * Double(h)))))
+                let rw = max(1, min(w - rx, Int(round(Double(normRect.width) * Double(w)))))
+                let rh = max(1, min(h - ry, Int(round(Double(normRect.height) * Double(h)))))
+                return cgImage.cropping(to: CGRect(x: rx, y: ry, width: rw, height: rh))
+            },
+            ocrRect: ocrRect,
+            lineRects: lineRects,
+            style: style,
+            paddingPx: paddingPx,
+            isEnclosedBalloon: isEnclosedBalloon,
+            bgR: bgR,
+            bgG: bgG,
+            bgB: bgB,
+            bg2R: bg2R,
+            bg2G: bg2G,
+            bg2B: bg2B,
+            fgDark: fgDark
+        )
+    }
+
+    static func generatePatch(
+        pagePixelWidth imgW: Int,
+        pagePixelHeight imgH: Int,
+        cropNormalized: (CGRect) -> CGImage?,
+        ocrRect: CGRect,
+        lineRects: [CGRect],
+        style: MangaMaskStyle,
+        paddingPx: Double,
+        isEnclosedBalloon: Bool,
+        bgR: Double,
+        bgG: Double,
+        bgB: Double,
+        bg2R: Double?,
+        bg2G: Double?,
+        bg2B: Double?,
+        fgDark: Bool
+    ) -> (image: UIImage, patchRect: CGRect)? {
         autoreleasepool {
-            let imgW = cgImage.width
-            let imgH = cgImage.height
             guard imgW > 16, imgH > 16 else { return nil }
 
             let activeLines = lineRects.isEmpty ? [ocrRect] : lineRects
@@ -1807,10 +2241,7 @@ enum MangaCleanerV2 {
             let y1 = min(imgH - 1, Int(ceil(Double(unionNorm.maxY) * Double(imgH) + padH)))
             let rawW = x1 - x0 + 1
             let rawH = y1 - y0 + 1
-            guard rawW >= 8, rawH >= 8,
-                  let cropped = cgImage.cropping(to: CGRect(x: x0, y: y0, width: rawW, height: rawH)) else {
-                return nil
-            }
+            guard rawW >= 8, rawH >= 8 else { return nil }
 
             let patchNormRect = CGRect(
                 x: Double(x0) / Double(imgW),
@@ -1818,6 +2249,9 @@ enum MangaCleanerV2 {
                 width: Double(rawW) / Double(imgW),
                 height: Double(rawH) / Double(imgH)
             )
+            guard let cropped = cropNormalized(patchNormRect) else {
+                return nil
+            }
 
             // Cap working patch resolution to 512px max side -> 8x lower peak RAM & crisp fast BFS inpainting
             let maxSide = 512.0

@@ -51,6 +51,7 @@ struct MeineApp: App {
     var body: some Scene {
         WindowGroup {
             RootTabView()
+                .background { AppleTranslationHostView() }
                 .environment(app)
                 .preferredColorScheme(app.effectiveColorScheme)
                 .tint(app.theme.filledAccentColor)
@@ -4297,7 +4298,10 @@ private struct SourceHydratingBanner: View {
     var onOpenWebView: (() -> Void)? = nil
 
     var body: some View {
-        let isHydrating = isBrowseLoading || app.hydratingSourceIDs.contains(sourceID) || app.loadingSplitCatalogIDs.contains(sourceID)
+        let isHydrating = isBrowseLoading
+            || app.hydratingSourceIDs.contains(sourceID)
+            || app.updatingSourceIDs.contains(sourceID)
+            || app.loadingSplitCatalogIDs.contains(sourceID)
         let sid = SourceID(rawValue: sourceID)
         let sourceObj = app.source(byID: sid)
         let hydrationError = app.sourceHydrationErrors[sourceID]
@@ -4417,7 +4421,7 @@ private struct CardTopRightBadge: View {
                 .padding(4)
                 .background(.black.opacity(0.46), in: app.theme.pillShape())
                 .overlay(app.theme.pillShape().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.65))
-        } else if let rating = displayRating {
+        } else if let rating = displayRating, rating > 0, rating <= 10 {
             HStack(spacing: 2) {
                 Image(systemName: "star.fill").font(.caption2)
                 Text(String(format: "%.1f", rating)).font(.caption2.weight(.bold).monospacedDigit())
@@ -5121,7 +5125,7 @@ struct XyrisCardDeck: View {
                                     .font(.caption2.weight(.semibold))
                                     .lineLimit(1)
                                 Spacer()
-                                if let r = work?.rating ?? item.rating {
+                                if let r = work?.rating ?? item.rating, r > 0, r <= 10 {
                                     Text(String(format: "★ %.1f", r))
                                         .font(.caption2.monospacedDigit().weight(.semibold))
                                 } else if let b = work?.countBadge ?? item.badge {

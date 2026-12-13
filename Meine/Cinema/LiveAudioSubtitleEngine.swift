@@ -129,14 +129,24 @@ struct LiveSTTTranslationContext: Sendable {
     var storyContext: StoryAIContext? = nil
 
     var hasConfiguredAI: Bool {
+        if aiConfig.provider == .localOnDevice {
+            return true
+        }
+        if aiConfig.provider.isTTSOnly {
+            return false
+        }
         let base = aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = aiConfig.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !model.isEmpty else { return false }
+        if AIModelCapability.classify(modelID: model, providerKind: aiConfig.provider) == .speech {
+            return false
+        }
         let isLocal = aiConfig.provider.isLocal
             || base.lowercased().contains("localhost")
             || base.lowercased().contains("127.0.0.1")
             || base.lowercased().contains(".local")
-        return !base.isEmpty && !model.isEmpty && (!key.isEmpty || isLocal || aiConfig.provider == .antigravity)
+        return !key.isEmpty || isLocal || aiConfig.provider == .antigravity
     }
 }
 
@@ -3671,20 +3681,62 @@ final class LiveAudioSubtitleEngine {
             if cues.isEmpty {
                 statusMessage = "SenseVoice không phát hiện lời thoại trong đoạn đầu"
             } else {
-                dualCues = cues.enumerated().map { idx, c in
-                    DualTextLiveCue(
-                        stableUID: "offline-\(idx + 1)",
-                        start: c.start,
-                        end: c.end,
-                        originalText: c.text,
-                        translatedText: nil,
-                        state: .pending
+                let ctx = translationContextProvider?() ?? LiveSTTTranslationContext(aiConfig: config)
+                let shouldTranslate = autoTranslateToVietnamese && language != .vietnamese
+                var translatedTexts: [String]? = nil
+                if shouldTranslate {
+                    let rawTexts = cues.map(\.text)
+                    if ctx.hasConfiguredAI {
+                        translatedTexts = try? await AIGatewayClient.shared.translate(
+                            segments: rawTexts,
+                            context: ctx.storyContext ?? .empty(storyID: ctx.movieTitle),
+                            using: ctx.aiConfig
+                        )
+                    }
+                    if translatedTexts == nil {
+                        translatedTexts = try? await OnDeviceLocalTextAIEngine.shared.translateBatch(
+                            segments: rawTexts,
+                            targetLanguageName: "tiếng Việt",
+                            sourceLanguageHint: langCode,
+                            context: ctx.storyContext
+                        )
+                    }
+                }
+
+                var finalCues: [SubtitleCue] = []
+                var finalDuals: [DualTextLiveCue] = []
+                finalCues.reserveCapacity(cues.count)
+                finalDuals.reserveCapacity(cues.count)
+                for (idx, c) in cues.enumerated() {
+                    let tr: String? = {
+                        guard let arr = translatedTexts, arr.indices.contains(idx) else { return nil }
+                        let t = arr[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                        return t.isEmpty ? nil : t
+                    }()
+                    finalCues.append(
+                        SubtitleCue(
+                            id: c.id,
+                            start: c.start,
+                            end: c.end,
+                            text: tr ?? c.text
+                        )
+                    )
+                    finalDuals.append(
+                        DualTextLiveCue(
+                            stableUID: "offline-\(idx + 1)",
+                            start: c.start,
+                            end: c.end,
+                            originalText: c.text,
+                            translatedText: tr,
+                            state: tr != nil ? .translated : .pending
+                        )
                     )
                 }
-                generatedCues = cues
-                statusMessage = "SenseVoice AI đã tạo \(cues.count) câu phụ đề offline"
+                dualCues = finalDuals
+                generatedCues = finalCues
+                statusMessage = "SenseVoice AI đã tạo \(finalCues.count) câu phụ đề offline"
             }
-            return cues
+            return generatedCues
         }
 
         let ctx = translationContextProvider?() ?? LiveSTTTranslationContext(aiConfig: config)

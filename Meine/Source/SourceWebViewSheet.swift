@@ -602,7 +602,7 @@ final class HeadlessWebViewFetcher: NSObject {
             cfg.userContentController.addUserScript(WKUserScript(source: netSniffJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 900), configuration: cfg)
         wv.customUserAgent = LiveMangaSourceEngine.browserUA
         wv.navigationDelegate = slot
         slot.webView = wv
@@ -944,28 +944,69 @@ final class HeadlessWebViewFetcher: NSObject {
             } catch(e) {}
             return false;
           };
+          const bestFromSrcset = (ss) => {
+            if (!ss || typeof ss !== 'string') return '';
+            let bestU = '';
+            let bestScore = -1;
+            const entries = ss.split(',');
+            for (let i = 0; i < entries.length; i++) {
+              const part = (entries[i] || '').trim();
+              if (!part) continue;
+              const toks = part.split(/\\s+/).filter(Boolean);
+              if (!toks.length) continue;
+              const u = toks[0];
+              if (!u || u.startsWith('data:')) continue;
+              let score = 1 + i * 0.01;
+              if (toks.length >= 2) {
+                const d = toks[1].toLowerCase();
+                if (d.endsWith('w')) {
+                  const w = parseFloat(d.slice(0, -1));
+                  if (!isNaN(w) && w > 0) score = w;
+                } else if (d.endsWith('x')) {
+                  const x = parseFloat(d.slice(0, -1));
+                  if (!isNaN(x) && x > 0) score = x * 1000;
+                }
+              }
+              if (score >= bestScore) {
+                bestScore = score;
+                bestU = u;
+              }
+            }
+            return bestU;
+          };
+          const resolveAbs = (u) => {
+            let s = (u || '').trim();
+            if (!s) return '';
+            if (s.startsWith('//')) s = (location.protocol || 'https:') + s;
+            try { return new URL(s, location.href).href; } catch(e) { return s; }
+          };
           const lazyAttrSrc = (el) => {
             if (!el || !el.getAttribute) return null;
-            let raw = el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || el.getAttribute('data-lazy') || el.getAttribute('data-url') || el.getAttribute('data-cfsrc') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2') || '';
+            let raw = el.getAttribute('data-original') || el.getAttribute('data-full-url') || el.getAttribute('data-large-file') || el.getAttribute('data-orig-file') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || el.getAttribute('data-lazy') || el.getAttribute('data-url') || el.getAttribute('data-cfsrc') || el.getAttribute('data-cdn') || el.getAttribute('data-sv1') || el.getAttribute('data-sv2') || '';
             if (!raw) {
-              const ss = el.getAttribute('data-srcset') || '';
-              if (ss) raw = ss.split(',')[0].trim().split(/\\s+/)[0] || '';
+              raw = bestFromSrcset(el.getAttribute('data-srcset') || '') || bestFromSrcset(el.getAttribute('srcset') || '');
             }
-            if (raw && raw.startsWith('//')) raw = (location.protocol || 'https:') + raw;
-            raw = (raw || '').trim();
+            if (!raw && el.parentElement && el.parentElement.tagName === 'PICTURE') {
+              const sources = el.parentElement.querySelectorAll('source');
+              for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+                const sCand = bestFromSrcset(sources[sIdx].getAttribute('data-srcset') || sources[sIdx].getAttribute('srcset') || '');
+                if (sCand && !isGarbage(sCand)) { raw = sCand; break; }
+              }
+            }
+            raw = resolveAbs(raw);
             return (!raw || isGarbage(raw)) ? null : raw;
           };
           const imageSrc = (el) => {
             if (isExcludedNode(el)) return null;
             const lazy = lazyAttrSrc(el);
             if (lazy) return lazy;
-            let raw = el.__v7Url || el.currentSrc || el.src || '';
+            let raw = el.__v7Url || bestFromSrcset(el.srcset || '') || el.currentSrc || el.src || '';
             if (!raw && el.style && el.style.backgroundImage) {
               const m = el.style.backgroundImage.match(/url\\(["']?([^"')]+)["']?\\)/i);
               if (m && m[1]) raw = m[1];
             }
-            if (raw && raw.startsWith('//')) raw = (location.protocol || 'https:') + raw;
-            return isGarbage(raw) ? null : raw.trim();
+            raw = resolveAbs(raw);
+            return (!raw || isGarbage(raw)) ? null : raw;
           };
           const isTinyLoadedThumbnail = (el) => {
             if (!el || typeof el.naturalWidth !== 'number') return false;
@@ -1109,7 +1150,8 @@ final class HeadlessWebViewFetcher: NSObject {
         if let host = (wv.url ?? url).host {
             await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 })
         }
-        return collected
+        let effectiveRef = referer ?? url.absoluteString
+        return collected.map { MangaImageURLUpgrader.upgrade($0, referer: effectiveRef).primaryURL }
     }
 }
 

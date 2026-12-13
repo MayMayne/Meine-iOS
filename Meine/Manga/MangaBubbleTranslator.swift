@@ -1719,6 +1719,7 @@ final class MangaCleanedPatchStore: @unchecked Sendable {
         for bubbles: [TranslatedBubble],
         pageKey: String,
         image: UIImage?,
+        decodedPage: DecodedMangaPage? = nil,
         style: MangaMaskStyle = .tightTextFit,
         paddingPx: Double = 1.5
     ) async -> [String: MangaCleanedPatch] {
@@ -1732,16 +1733,24 @@ final class MangaCleanedPatchStore: @unchecked Sendable {
                 missing.append(b)
             }
         }
-        guard !missing.isEmpty, let image else { return result }
+        guard !missing.isEmpty else { return result }
+        guard decodedPage != nil || image != nil else { return result }
 
         let generated: [(id: String, patch: MangaCleanedPatch)] = await Task.detached(priority: .userInitiated) {
-            guard let cg = Self.uprightCGImage(from: image) else { return [] }
+            let resolvedPage: DecodedMangaPage? = {
+                if let decodedPage { return decodedPage }
+                if let image { return DecodedMangaPage(singleUIImage: image) }
+                return nil
+            }()
+            guard let resolvedPage else { return [] }
             var out: [(String, MangaCleanedPatch)] = []
             out.reserveCapacity(missing.count)
             for b in missing {
                 let enclosed = b.isEnclosedBalloon ?? (b.shape != .floating)
                 if let patch = MangaCleanerV2.generatePatch(
-                    cgImage: cg,
+                    pagePixelWidth: resolvedPage.pixelWidth,
+                    pagePixelHeight: resolvedPage.pixelHeight,
+                    cropNormalized: { resolvedPage.cropCGImage(normalizedRect: $0) },
                     ocrRect: b.ocrRect,
                     lineRects: b.lineRects,
                     style: style,
@@ -2683,6 +2692,55 @@ enum MangaBubbleStyleClassifier {
         )
     }
 
+    /// Assigns `MangaFontRole` and `MangaTextEmphasis` locally from bubble geometry & punctuation when using On-Device Local AI NMT
+    /// (`shape == .spiky -> .shout`, `.cloud -> .thought`, `.rectBox -> .narration`, `!`/`?!` + large scale -> `.bold`, else `.dialogue`).
+    static func classifyLocalNMT(
+        originalText: String,
+        translatedText: String,
+        shape: MangaBubbleShape,
+        bgLuminance: Double,
+        bgConfidence: Double,
+        relativeScale: Double
+    ) -> ClassifiedStyle {
+        var base = classify(
+            originalText: originalText,
+            translatedText: translatedText,
+            shape: shape,
+            bgLuminance: bgLuminance,
+            bgConfidence: bgConfidence,
+            relativeScale: relativeScale
+        )
+        if base.skipOverlay || base.role == .sfx || base.role == .system {
+            return base
+        }
+        let orig = originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trans = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExclaim = trans.contains("!") || trans.contains("?!") || trans.contains("!?")
+            || orig.contains("!") || orig.contains("！")
+
+        switch shape {
+        case .spiky:
+            base.role = .shout
+            base.emphasis = .bold
+        case .cloud:
+            base.role = .thought
+        case .rectBox:
+            base.role = .narration
+        case .oval, .roundedRect, .floating:
+            if hasExclaim && relativeScale >= 1.15 {
+                if trans.contains("!!") || relativeScale >= 1.45 {
+                    base.role = .shout
+                } else if base.role != .horror && base.role != .cute {
+                    base.role = .dialogue
+                }
+                base.emphasis = .bold
+            } else if base.role != .horror && base.role != .cute && base.role != .thought {
+                base.role = .dialogue
+            }
+        }
+        return base
+    }
+
     /// Guardrails an AI-chosen comic role against unmistakable visual/textual signals so smaller LLMs never lazily
     /// label RPG system windows, floating katakana SFX, spiky screams, square narration boxes, or dark horror bubbles as plain `.dialogue`.
     static func reconcileAIRole(
@@ -3444,7 +3502,8 @@ actor MangaBubbleTranslationEngine {
     }
 
     func translatePage(
-        image: UIImage,
+        image: UIImage? = nil,
+        decodedPage: DecodedMangaPage? = nil,
         pageKey: String,
         seriesTitle: String,
         targetLanguage: MangaTargetLanguage,
@@ -3491,20 +3550,27 @@ actor MangaBubbleTranslationEngine {
         let seriesKey = storyContext?.storyID ?? seriesTitle
         let prevPairs = recentSeriesPairs[seriesKey] ?? []
         let effectiveLang = (sourceLanguage == .auto) ? (detectedSeriesScript[seriesTitle] ?? .auto) : sourceLanguage
+        let activeOCREngineMode = MangaOCREngineMode.current
         let task = Task<([TranslatedBubble], MangaSourceLanguage?), Error> {
-            // Stage 1: V2 Dialogue-Only Detector (Colab/LAN bridge or Vision 1440px + 10%-padded native-res crop re-OCR + SFX skip)
+            // Stage 1: V2 Dialogue-Only Detector (Sliding-window 4096px on tall strips + Vision/PP-OCRv6 + SFX skip)
             await self.acquireOCRSlot()
             let ocrResult: (detected: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance, patchRect: CGRect?)], detectedScript: MangaSourceLanguage?)
             do {
                 try Task.checkCancellation()
                 ocrResult = try await Task.detached(priority: .userInitiated) {
-                    guard let cgImage = Self.uprightCGImage(from: image) else { return ([], nil) }
+                    let resolvedPage: DecodedMangaPage? = {
+                        if let decodedPage { return decodedPage }
+                        if let image { return DecodedMangaPage(singleUIImage: image) }
+                        return nil
+                    }()
+                    guard let resolvedPage else { return ([], nil) }
                     let rawDetected = await MangaDialogueDetectorV2.detectAndRecognize(
-                        cgImage: cgImage,
+                        decodedPage: resolvedPage,
                         speed: ocrSpeed,
                         sourceLanguage: effectiveLang,
                         isRTLPage: isRTLPage,
-                        colabServerURL: colabOCRServerURL
+                        colabServerURL: colabOCRServerURL,
+                        ocrEngineMode: activeOCREngineMode
                     )
                     guard !rawDetected.isEmpty else { return ([], nil) }
                     let scriptBlocks = rawDetected.map { MangaBubbleOCRBlock(rect: $0.cluster.rect, text: $0.cluster.text) }
@@ -3515,7 +3581,9 @@ actor MangaBubbleTranslationEngine {
                         let enclosed = item.appearance.isEnclosedBalloon ?? (item.appearance.shape != .floating)
                         var pRect: CGRect? = nil
                         if let patch = MangaCleanerV2.generatePatch(
-                            cgImage: cgImage,
+                            pagePixelWidth: resolvedPage.pixelWidth,
+                            pagePixelHeight: resolvedPage.pixelHeight,
+                            cropNormalized: { resolvedPage.cropCGImage(normalizedRect: $0) },
                             ocrRect: item.appearance.ocrRect,
                             lineRects: item.cluster.lineRects,
                             style: maskStyle,
@@ -3553,7 +3621,7 @@ actor MangaBubbleTranslationEngine {
             guard !detected.isEmpty else { return ([], ocrResult.detectedScript) }
             try Task.checkCancellation()
 
-            // Stage 2: Compact Numbered Multi-Bubble Translation + Story Phrase Cache
+            // Stage 2: Compact Numbered Multi-Bubble Translation (or Direct Clean Segments for Local AI NMT) + Story Phrase Cache
             await self.acquireAISlot()
             defer { Task { await self.releaseAISlot() } }
             try Task.checkCancellation()
@@ -3611,6 +3679,7 @@ actor MangaBubbleTranslationEngine {
             let phraseScope = "\(backend.rawValue)|\(ctxDigest)"
             switch backend {
             case .aiGateway:
+                let isLocalNMT = (aiConfig?.provider == .localOnDevice)
                 let rawTexts = detected.map(\.cluster.text)
                 let storyHits = await StoryMangaPhraseCache.shared.lookup(
                     storyKey: "\(seriesKey)|\(ctxDigest)",
@@ -3663,7 +3732,7 @@ actor MangaBubbleTranslationEngine {
                 let missingIndices = uncachedIndices.filter { idx in
                     (translatedByOrigIdx[idx] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 }
-                if !missingIndices.isEmpty {
+                if !missingIndices.isEmpty && !isLocalNMT {
                     let missingTexts = missingIndices.map { detected[$0].cluster.text }
                     if let gTranslations = try? await NonAITranslator.translateGoogleWeb(
                         missingTexts,
@@ -3686,19 +3755,33 @@ actor MangaBubbleTranslationEngine {
 
                 for (idx, item) in detected.enumerated() {
                     let bgLum = RelativeLuminance.value(r: item.appearance.bgR, g: item.appearance.bgG, b: item.appearance.bgB)
-                    let rawChoice = cachedStrings[idx] ?? translatedByOrigIdx[idx] ?? item.cluster.text
+                    var rawChoice = item.cluster.text
+                    if let c = cachedStrings[idx] {
+                        rawChoice = c
+                    } else if let t = translatedByOrigIdx[idx] {
+                        rawChoice = t
+                    }
                     let fixedTrans = MangaBubbleStyleClassifier.applyCharacterFixRules(
                         rawChoice,
                         context: storyContext
                     )
-                    let styled = MangaBubbleStyleClassifier.classify(
-                        originalText: item.cluster.text,
-                        translatedText: fixedTrans,
-                        shape: item.appearance.shape,
-                        bgLuminance: bgLum,
-                        bgConfidence: item.appearance.confidence,
-                        relativeScale: item.cluster.relativeScale
-                    )
+                    let styled: MangaBubbleStyleClassifier.ClassifiedStyle = isLocalNMT
+                        ? MangaBubbleStyleClassifier.classifyLocalNMT(
+                            originalText: item.cluster.text,
+                            translatedText: fixedTrans,
+                            shape: item.appearance.shape,
+                            bgLuminance: bgLum,
+                            bgConfidence: item.appearance.confidence,
+                            relativeScale: item.cluster.relativeScale
+                        )
+                        : MangaBubbleStyleClassifier.classify(
+                            originalText: item.cluster.text,
+                            translatedText: fixedTrans,
+                            shape: item.appearance.shape,
+                            bgLuminance: bgLum,
+                            bgConfidence: item.appearance.confidence,
+                            relativeScale: item.cluster.relativeScale
+                        )
                     if styled.skipOverlay { continue }
                     let chosenRole = aiRoleByOrigIdx[idx] ?? styled.role
                     let finalRole: MangaFontRole = (chosenRole == .sfx) ? .dialogue : chosenRole
@@ -3709,7 +3792,7 @@ actor MangaBubbleTranslationEngine {
                         return nil
                     }()
                     let finalEmphasis: MangaTextEmphasis = {
-                        if finalRole == .shout { return .bold }
+                        if finalRole == .shout && styled.emphasis == .normal { return .bold }
                         if aiRoleByOrigIdx[idx] == .dialogue { return .normal }
                         return styled.emphasis
                     }()
@@ -3880,6 +3963,28 @@ actor MangaBubbleTranslationEngine {
         aiConfig: AIGatewayConfig?
     ) async throws -> [Int: MangaTranslatorV2.TaggedLineResult] {
         guard !texts.isEmpty else { return [:] }
+
+        // Semantic Local AI NMT Routing: NEVER wrap bubble texts in `[1|dialogue]` / `(oval, light_bg)` LLM prompts!
+        // Send clean bubble segments directly to `AIGatewayClient.shared.translate` and assign `MangaFontRole` + `emphasis` locally.
+        if let cfg = aiConfig, cfg.provider == .localOnDevice {
+            let cleanBubbleTexts = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let effectiveContext = storyContext ?? StoryAIContext(storyID: seriesTitle)
+            let translatedSegments = try await AIGatewayClient.shared.translate(
+                segments: cleanBubbleTexts,
+                context: effectiveContext,
+                using: cfg,
+                targetLanguageName: targetLangName
+            )
+            var localOut: [Int: MangaTranslatorV2.TaggedLineResult] = [:]
+            for (idx, seg) in translatedSegments.enumerated() {
+                let cleaned = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    localOut[idx + 1] = MangaTranslatorV2.TaggedLineResult(text: cleaned, role: nil, customFontID: nil)
+                }
+            }
+            return localOut
+        }
+
         var rulesText = ""
         if let ctx = storyContext {
             var pieces: [String] = []
@@ -3951,6 +4056,7 @@ actor MangaBubbleTranslationEngine {
 
         switch backend {
         case .aiGateway:
+            let isLocalNMT = (aiConfig?.provider == .localOnDevice)
             let texts = slice.map(\.cluster.text)
             let parsed: [Int: MangaTranslatorV2.TaggedLineResult]
             do {
@@ -3974,7 +4080,7 @@ actor MangaBubbleTranslationEngine {
 
             let missingIndices = slice.indices.filter { parsed[$0 + 1] == nil }
             var googleByIdx: [Int: String] = [:]
-            if !missingIndices.isEmpty {
+            if !missingIndices.isEmpty && !isLocalNMT {
                 let missingTexts = missingIndices.map { slice[$0].cluster.text }
                 if let gTrans = try? await NonAITranslator.translateGoogleWeb(missingTexts, targetLang: targetLangCode) {
                     for (pos, idx) in missingIndices.enumerated() where pos < gTrans.count {
@@ -3992,19 +4098,34 @@ actor MangaBubbleTranslationEngine {
             for (idx, wb) in slice.enumerated() {
                 let bgLum = RelativeLuminance.value(r: wb.appearance.bgR, g: wb.appearance.bgG, b: wb.appearance.bgB)
                 let tagged = parsed[idx + 1]
-                let rawTrans = (tagged?.text ?? googleByIdx[idx] ?? wb.cluster.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                var rawCandidate = wb.cluster.text
+                if let t = tagged?.text {
+                    rawCandidate = t
+                } else if let g = googleByIdx[idx] {
+                    rawCandidate = g
+                }
+                let rawTrans = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
                 let fixedTrans = MangaBubbleStyleClassifier.applyCharacterFixRules(
                     rawTrans.isEmpty ? wb.cluster.text : rawTrans,
                     context: storyContext
                 )
-                let styled = MangaBubbleStyleClassifier.classify(
-                    originalText: wb.cluster.text,
-                    translatedText: fixedTrans,
-                    shape: wb.appearance.shape,
-                    bgLuminance: bgLum,
-                    bgConfidence: wb.appearance.confidence,
-                    relativeScale: wb.cluster.relativeScale
-                )
+                let styled: MangaBubbleStyleClassifier.ClassifiedStyle = isLocalNMT
+                    ? MangaBubbleStyleClassifier.classifyLocalNMT(
+                        originalText: wb.cluster.text,
+                        translatedText: fixedTrans,
+                        shape: wb.appearance.shape,
+                        bgLuminance: bgLum,
+                        bgConfidence: wb.appearance.confidence,
+                        relativeScale: wb.cluster.relativeScale
+                    )
+                    : MangaBubbleStyleClassifier.classify(
+                        originalText: wb.cluster.text,
+                        translatedText: fixedTrans,
+                        shape: wb.appearance.shape,
+                        bgLuminance: bgLum,
+                        bgConfidence: wb.appearance.confidence,
+                        relativeScale: wb.cluster.relativeScale
+                    )
                 let chosenRole = tagged?.role ?? styled.role
                 let role: MangaFontRole = (chosenRole == .sfx) ? .dialogue : chosenRole
                 let resolvedFontID: String? = {
@@ -4013,7 +4134,7 @@ actor MangaBubbleTranslationEngine {
                     }
                     return nil
                 }()
-                let finalEmphasis: MangaTextEmphasis = (role == .shout) ? .bold : styled.emphasis
+                let finalEmphasis: MangaTextEmphasis = (role == .shout && styled.emphasis == .normal) ? .bold : styled.emphasis
                 if !rawTrans.isEmpty && rawTrans != wb.cluster.text && wb.cluster.text.count <= 96 {
                     storyPairs.append((wb.cluster.text, fixedTrans))
                     phrasesToStore.append((
@@ -4037,7 +4158,7 @@ actor MangaBubbleTranslationEngine {
                         emphasis: finalEmphasis,
                         alignment: styled.alignment,
                         outline: styled.outline,
-                        skipOverlay: false
+                        skipOverlay: styled.skipOverlay
                     )
                 ))
             }
@@ -4134,6 +4255,48 @@ actor MangaBubbleTranslationEngine {
         maskBorderPaddingPx: Double = 1.5,
         onProgress: @escaping @Sendable (MangaTurboBatchProgress) -> Void
     ) async -> MangaTurboBatchProgress {
+        let converted: [(index: Int, pageKey: String, page: DecodedMangaPage)] = pages.compactMap { item in
+            guard let dp = DecodedMangaPage(singleUIImage: item.image) else { return nil }
+            return (index: item.index, pageKey: item.pageKey, page: dp)
+        }
+        return await translateDecodedPagesTurboBatch(
+            pages: converted,
+            startIndex: startIndex,
+            seriesTitle: seriesTitle,
+            targetLanguage: targetLanguage,
+            backend: backend,
+            ocrSpeed: ocrSpeed,
+            sourceLanguage: sourceLanguage,
+            autoCrop: autoCrop,
+            isRTLPage: isRTLPage,
+            storyContext: storyContext,
+            customFontHints: customFontHints,
+            aiConfig: aiConfig,
+            colabOCRServerURL: colabOCRServerURL,
+            maskStyle: maskStyle,
+            maskBorderPaddingPx: maskBorderPaddingPx,
+            onProgress: onProgress
+        )
+    }
+
+    func translateDecodedPagesTurboBatch(
+        pages: [(index: Int, pageKey: String, page: DecodedMangaPage)],
+        startIndex: Int,
+        seriesTitle: String,
+        targetLanguage: MangaTargetLanguage,
+        backend: MangaTranslateBackend,
+        ocrSpeed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage = .auto,
+        autoCrop: Bool = false,
+        isRTLPage: Bool = false,
+        storyContext: StoryAIContext? = nil,
+        customFontHints: [(id: String, role: String, name: String)] = [],
+        aiConfig: AIGatewayConfig?,
+        colabOCRServerURL: String = "",
+        maskStyle: MangaMaskStyle = .tightTextFit,
+        maskBorderPaddingPx: Double = 1.5,
+        onProgress: @escaping @Sendable (MangaTurboBatchProgress) -> Void
+    ) async -> MangaTurboBatchProgress {
         let startTime = Date()
         let totalPages = pages.count
         guard totalPages > 0 else {
@@ -4158,7 +4321,7 @@ actor MangaBubbleTranslationEngine {
             let pageIndex: Int
             let pageKey: String
             let cacheKey: String
-            let cgImage: CGImage
+            let decodedPage: DecodedMangaPage
         }
         var ocrQueue: [UncachedOCRInput] = []
         ocrQueue.reserveCapacity(ordered.count)
@@ -4188,8 +4351,8 @@ actor MangaBubbleTranslationEngine {
             ) != nil {
                 completedPages += 1
                 cacheHits += 1
-            } else if let cg = Self.uprightCGImage(from: item.image) {
-                ocrQueue.append(UncachedOCRInput(pageIndex: item.index, pageKey: item.pageKey, cacheKey: key, cgImage: cg))
+            } else if !item.page.tiles.isEmpty {
+                ocrQueue.append(UncachedOCRInput(pageIndex: item.index, pageKey: item.pageKey, cacheKey: key, decodedPage: item.page))
             } else {
                 completedPages += 1
             }
@@ -4221,6 +4384,7 @@ actor MangaBubbleTranslationEngine {
         let effectiveOCRSlots = max(1, min(2, maxOCRJobs))
         var nextOCRIdx = 0
         let effectiveLang = (sourceLanguage == .auto) ? (detectedSeriesScript[seriesTitle] ?? .auto) : sourceLanguage
+        let activeOCREngineMode = MangaOCREngineMode.current
 
         await withTaskGroup(of: (Int, String, String, [TurboDetectedBubble], MangaSourceLanguage?)?.self) { group in
             func enqueueOCR(_ job: UncachedOCRInput) {
@@ -4230,11 +4394,12 @@ actor MangaBubbleTranslationEngine {
                     defer { Task { await self.releaseOCRSlot() } }
                     guard !Task.isCancelled else { return nil }
                     let rawDetected = await MangaDialogueDetectorV2.detectAndRecognize(
-                        cgImage: job.cgImage,
+                        decodedPage: job.decodedPage,
                         speed: ocrSpeed,
                         sourceLanguage: effectiveLang,
                         isRTLPage: isRTLPage,
-                        colabServerURL: colabOCRServerURL
+                        colabServerURL: colabOCRServerURL,
+                        ocrEngineMode: activeOCREngineMode
                     )
                     guard !rawDetected.isEmpty else {
                         return (job.pageIndex, job.pageKey, job.cacheKey, [], nil)
@@ -4243,11 +4408,14 @@ actor MangaBubbleTranslationEngine {
                     let detectedScript = (sourceLanguage == .auto) ? Self.detectDominantScript(from: scriptBlocks) : nil
                     var mapped: [TurboDetectedBubble] = []
                     mapped.reserveCapacity(rawDetected.count)
+                    let dp = job.decodedPage
                     for (bIdx, item) in rawDetected.enumerated() {
                         let enclosed = item.appearance.isEnclosedBalloon ?? (item.appearance.shape != .floating)
                         var pRect: CGRect? = nil
                         if let patch = MangaCleanerV2.generatePatch(
-                            cgImage: job.cgImage,
+                            pagePixelWidth: dp.pixelWidth,
+                            pagePixelHeight: dp.pixelHeight,
+                            cropNormalized: { dp.cropCGImage(normalizedRect: $0) },
                             ocrRect: item.appearance.ocrRect,
                             lineRects: item.cluster.lineRects,
                             style: maskStyle,
@@ -4596,7 +4764,8 @@ actor MangaBubbleTranslationEngine {
         modelID: String,
         contextDigest: String = "none"
     ) -> String {
-        StableHash.sha256Hex(of: "mb12|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        let ocrMode = MangaOCREngineMode.current.rawValue
+        return StableHash.sha256Hex(of: "mb13|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(ocrMode)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
     /// Detects the dominant manga script (Japanese/Korean/Chinese/Latin/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.

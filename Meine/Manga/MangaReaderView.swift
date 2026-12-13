@@ -135,7 +135,7 @@ struct MangaReaderView: View {
     @State private var webtoonGap: Double = 0
     @State private var horizontalPadding: Double = 0
     @State private var chromeVisible = true
-    @State private var viewportWidth: CGFloat = 390
+    @State private var viewportWidth: CGFloat = max(UIScreen.main.bounds.width, 430)
 
     // Unified Modal Router (Zero sibling sheet collisions)
     @State private var activeModal: MangaModal?
@@ -148,6 +148,8 @@ struct MangaReaderView: View {
     @State private var orientation: MangaOrientationLock = .sensor
 
     // Lightweight On-Device OCR + Color-Matched Bubble Mask AI Translator (synced to app.mangaTranslationSettings)
+    @AppStorage("meine.manga.preferLocalOnDeviceAI") private var preferLocalOnDeviceAI = false
+    @AppStorage(MangaOCREngineMode.userDefaultsKey) private var mangaOCREngineRaw: String = MangaOCREngineMode.autoHybrid.rawValue
     @State private var peekOriginal = false
     @State private var translateErrorBanner: String?
     @State private var lookaheadTask: Task<Void, Never>?
@@ -667,7 +669,12 @@ struct MangaReaderView: View {
             }
             .meineSheetPresentation()
         }
-        .task { await bootstrap() }
+        .task {
+            if viewportWidth <= 390 {
+                viewportWidth = max(UIScreen.main.bounds.width, 430)
+            }
+            await bootstrap()
+        }
         .task { await periodicAutosave() }
         .task(id: "\(autoscroll)-\(fastScrollActive)-\(mode.rawValue)-\(Int(pagedFlipSeconds))") {
             await runAutoScrollLoop()
@@ -1185,12 +1192,12 @@ struct MangaReaderView: View {
                     translateRevision: turboUI.revision,
                     storyContext: ctx,
                     contextDigest: ctxDigest,
-                    aiConfig: app.aiConfig,
+                    aiConfig: effectiveMangaAIConfig,
                     onTranslateError: { msg in
                         translateErrorBanner = msg
                     },
                     refreshAIConfig: {
-                        await app.ensureFreshActiveAIConfig()
+                        resolveEffectiveMangaAIConfig(base: await app.ensureFreshActiveAIConfig())
                     },
                     onLongPressBubble: { bubble in
                         inspectedBubble = bubble
@@ -1416,7 +1423,8 @@ struct MangaReaderView: View {
                         }
                         let targetIdx = min(max(pageTracker.pageIndex, 0), max(chap.pageCount - 1, 0))
                         Task {
-                            if let img = await chap.cache.image(at: targetIdx, autoCrop: false) {
+                            if let page = await chap.cache.decodedPage(at: targetIdx, autoCrop: false),
+                               let img = page.makeSearchThumbnail(maxPixelEdge: 1600) {
                                 activeModal = .reverseImageSearch(img)
                             } else {
                                 app.showHUD("Chưa tải xong ảnh trang \(targetIdx + 1)")
@@ -2033,27 +2041,142 @@ struct MangaReaderView: View {
                     .buttonStyle(.plain)
                 }
                 if translateBackend == .aiGateway {
-                    if !app.textCapableAIProviders.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(app.textCapableAIProviders) { prov in
-                                    let on = app.activeAIProviderID == prov.id
-                                    MeineChoiceChip(
-                                        title: prov.label,
-                                        systemImage: prov.vendor.symbol,
-                                        isSelected: on
-                                    ) {
-                                        app.selectActiveAIProvider(prov.id)
+                    let hasLocalProviderInList = app.textCapableAIProviders.contains { $0.vendor == .localOnDevice }
+                    let localActive = preferLocalOnDeviceAI || app.aiConfig.provider == .localOnDevice
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(app.textCapableAIProviders) { prov in
+                                let isProvLocal = prov.vendor == .localOnDevice
+                                let on = isProvLocal
+                                    ? localActive
+                                    : (!preferLocalOnDeviceAI && app.activeAIProviderID == prov.id)
+                                let chipTitle = isProvLocal ? "AI Cục bộ (Dịch Offline)" : prov.label
+                                MeineChoiceChip(
+                                    title: chipTitle,
+                                    systemImage: prov.vendor.symbol,
+                                    isSelected: on
+                                ) {
+                                    HapticTap.selection()
+                                    preferLocalOnDeviceAI = isProvLocal
+                                    app.selectActiveAIProvider(prov.id)
+                                    app.syncActiveAIProviderToGateway()
+                                    translateErrorBanner = nil
+                                    turboUI.revision &+= 1
+                                }
+                            }
+                            if !hasLocalProviderInList {
+                                MeineChoiceChip(
+                                    title: "AI Cục bộ (Dịch Offline)",
+                                    systemImage: "cpu.fill",
+                                    isSelected: localActive
+                                ) {
+                                    HapticTap.selection()
+                                    preferLocalOnDeviceAI = true
+                                    if let localInst = app.aiProviders.first(where: { $0.vendor == .localOnDevice }) {
+                                        app.selectActiveAIProvider(localInst.id)
                                         app.syncActiveAIProviderToGateway()
                                     }
+                                    translateErrorBanner = nil
+                                    turboUI.revision &+= 1
                                 }
                             }
                         }
-                        .padding(.top, 2)
-                    } else if app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
-                        Text("Mẹo: Chưa cấu hình AI Gateway? Chọn \"Google Dịch miễn phí\" hoặc thiết lập AI trong Cài đặt › AI & Giọng nói.")
+                    }
+                    .padding(.top, 2)
+
+                    if app.textCapableAIProviders.isEmpty && !localActive && app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
+                        Text("Mẹo: Chưa có API key đám mây? Chạm \"AI Cục bộ (Dịch Offline)\" hoặc \"Google Dịch miễn phí\" để dịch ngay.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                let localMgr = LocalAIModelManager.shared
+                let ppInstalled = localMgr.installedPackIDs.contains("pp-ocrv6-onnx")
+                let selectedOCRMode = MangaOCREngineMode(rawValue: mangaOCREngineRaw) ?? .autoHybrid
+                HStack(spacing: 8) {
+                    Text("Bộ nhận diện chữ (OCR)")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Image(systemName: ppInstalled ? "checkmark.seal.fill" : "cpu")
+                            .font(.caption2)
+                        Text(ppInstalled ? "PP-OCRv6 Sẵn sàng" : selectedOCRMode.shortBadge)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(ppInstalled ? app.theme.successColor : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (ppInstalled ? app.theme.successColor : Color.secondary).opacity(0.14),
+                        in: Capsule()
+                    )
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(MangaOCREngineMode.allCases) { eng in
+                            let selected = selectedOCRMode == eng
+                            Button {
+                                HapticTap.selection()
+                                mangaOCREngineRaw = eng.rawValue
+                                translateErrorBanner = nil
+                                turboUI.revision &+= 1
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: eng.symbol)
+                                        .font(.caption2)
+                                    Text(eng.title)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                .padding(.horizontal, 13)
+                                .frame(minHeight: 38)
+                                .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: app.theme.pillShape())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if !ppInstalled {
+                    if let dlProg = localMgr.activeDownloads["pp-ocrv6-onnx"] {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: dlProg)
+                                .tint(app.theme.filledAccentColor)
+                            Text(localMgr.activeStatusText["pp-ocrv6-onnx"] ?? "Đang tải PP-OCRv6 Compact…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 2)
+                    } else {
+                        Button {
+                            HapticTap.medium()
+                            if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "pp-ocrv6-onnx" }) {
+                                localMgr.downloadPack(pack)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                Text("Tải gói PP-OCRv6 Cục bộ (14.5 MB ONNX)")
+                                    .font(.caption.weight(.semibold))
+                                Spacer()
+                            }
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(app.theme.filledAccentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        if let err = localMgr.lastErrorByPack["pp-ocrv6-onnx"], !err.isEmpty {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
             }
@@ -2237,7 +2360,7 @@ struct MangaReaderView: View {
                             ocrSpeed: ocrSpeed,
                             sourceLanguage: app.mangaTranslationSettings.sourceLanguage,
                             autoCrop: autoCrop,
-                            modelID: translateBackend == .aiGateway ? app.aiConfig.model : "",
+                            modelID: translateBackend == .aiGateway ? effectiveMangaAIConfig.model : "",
                             storyContext: activeMangaContext
                         )
                         translateErrorBanner = nil
@@ -2621,7 +2744,7 @@ struct MangaReaderView: View {
             initialVisiblePageReady = true
             return
         }
-        if chapter.cache.syncCachedImage(at: targetPage, autoCrop: autoCrop) != nil {
+        if chapter.cache.syncCachedPage(at: targetPage, autoCrop: autoCrop) != nil {
             initialVisiblePageReady = true
             Task { await chapter.cache.updateWindow(around: targetPage, autoCrop: autoCrop) }
             return
@@ -2631,7 +2754,7 @@ struct MangaReaderView: View {
         initialVisiblePageGateTask = Task { @MainActor in
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
-                    _ = await chapter.cache.image(at: targetPage, autoCrop: crop)
+                    _ = await chapter.cache.decodedPage(at: targetPage, autoCrop: crop)
                 }
                 group.addTask {
                     try? await Task.sleep(for: .milliseconds(2500))
@@ -2770,7 +2893,8 @@ struct MangaReaderView: View {
             }
         }
         let cache = MangaRingBufferCache()
-        let pixelW = Int(max(viewportWidth, 390) * max(displayScale, 2.0))
+        let fallbackViewport = max(UIScreen.main.bounds.width, 430)
+        let pixelW = Int(max(viewportWidth, fallbackViewport) * max(displayScale, 2.0))
         let count = await cache.configure(
             archivePath: target.localArchivePath,
             pageURLs: target.pageURLs,
@@ -2803,6 +2927,26 @@ struct MangaReaderView: View {
         await reloadActiveChapter(forceRefresh: true)
     }
 
+    private func resolveEffectiveMangaAIConfig(base: AIGatewayConfig) -> AIGatewayConfig {
+        if preferLocalOnDeviceAI || base.provider == .localOnDevice {
+            return AIGatewayConfig(
+                provider: .localOnDevice,
+                baseURL: ProviderKind.localOnDevice.defaultBaseURL,
+                model: ProviderKind.localOnDevice.defaultModel,
+                apiKey: "",
+                deepLApiKey: base.deepLApiKey,
+                ttsVoiceID: base.ttsVoiceID,
+                useBearerAuth: false,
+                appendV1Suffix: false
+            )
+        }
+        return base
+    }
+
+    private var effectiveMangaAIConfig: AIGatewayConfig {
+        resolveEffectiveMangaAIConfig(base: app.aiConfig)
+    }
+
     private func triggerLookaheadTranslation(in chapter: LoadedMangaChapter, nextPageIndex: Int) {
         guard nextPageIndex >= 0, nextPageIndex < chapter.pageCount else { return }
         lookaheadTask?.cancel()
@@ -2814,6 +2958,7 @@ struct MangaReaderView: View {
         let srcLang = app.mangaTranslationSettings.sourceLanguage
         let isRTL = mode == .singleHorizontalRTL
         let appModel = app
+        let forceLocalAI = preferLocalOnDeviceAI
         let crop = autoCrop
         let ctx = activeMangaContext
         let colabURL = app.mangaTranslationSettings.colabOCRServerURL
@@ -2826,21 +2971,33 @@ struct MangaReaderView: View {
             .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
 
         lookaheadTask = Task(priority: .userInitiated) {
-            let freshAICfg = await appModel.ensureFreshActiveAIConfig()
+            let rawAICfg = await appModel.ensureFreshActiveAIConfig()
+            let freshAICfg: AIGatewayConfig = forceLocalAI
+                ? AIGatewayConfig(
+                    provider: .localOnDevice,
+                    baseURL: ProviderKind.localOnDevice.defaultBaseURL,
+                    model: ProviderKind.localOnDevice.defaultModel,
+                    apiKey: "",
+                    deepLApiKey: rawAICfg.deepLApiKey,
+                    ttsVoiceID: rawAICfg.ttsVoiceID,
+                    useBearerAuth: false,
+                    appendV1Suffix: false
+                )
+                : rawAICfg
             guard !Task.isCancelled else { return }
             await Task.detached(priority: .userInitiated) {
                 let targets = (0..<3).map { nextPageIndex + $0 }.filter { $0 >= 0 && $0 < pageCount }
                 guard !targets.isEmpty else { return }
-                var batchPages: [(index: Int, pageKey: String, image: UIImage)] = []
+                var batchPages: [(index: Int, pageKey: String, page: DecodedMangaPage)] = []
                 batchPages.reserveCapacity(targets.count)
-                await withTaskGroup(of: (Int, String, UIImage)?.self) { group in
+                await withTaskGroup(of: (Int, String, DecodedMangaPage)?.self) { group in
                     for targetIdx in targets {
                         group.addTask {
                             guard !Task.isCancelled else { return nil }
-                            guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { return nil }
+                            guard let nextPage = await cache.decodedPage(at: targetIdx, autoCrop: crop) else { return nil }
                             guard !Task.isCancelled else { return nil }
                             let key = await cache.pageCacheKey(at: targetIdx)
-                            return (targetIdx, key, nextImg)
+                            return (targetIdx, key, nextPage)
                         }
                     }
                     for await entry in group {
@@ -2849,7 +3006,7 @@ struct MangaReaderView: View {
                 }
                 batchPages.sort { $0.index < $1.index }
                 guard !Task.isCancelled, !batchPages.isEmpty else { return }
-                _ = await MangaBubbleTranslationEngine.shared.translatePagesTurboBatch(
+                _ = await MangaBubbleTranslationEngine.shared.translateDecodedPagesTurboBatch(
                     pages: batchPages,
                     startIndex: nextPageIndex,
                     seriesTitle: title,
@@ -2886,6 +3043,7 @@ struct MangaReaderView: View {
         let srcLang = app.mangaTranslationSettings.sourceLanguage
         let isRTL = mode == .singleHorizontalRTL
         let appModel = app
+        let forceLocalAI = preferLocalOnDeviceAI
         let crop = autoCrop
         let ctx = activeMangaContext
         let colabURL = app.mangaTranslationSettings.colabOCRServerURL
@@ -2926,18 +3084,18 @@ struct MangaReaderView: View {
                 let waveIndices = Array(orderedIndices[cursor..<min(orderedIndices.count, cursor + waveSize)])
                 cursor += waveIndices.count
 
-                // Fetch wave bitmaps concurrently (bounded 6 at a time) instead of blocking serially!
-                var loadedMap: [Int: (pageKey: String, image: UIImage)] = [:]
-                await withTaskGroup(of: (Int, String, UIImage)?.self) { group in
+                // Fetch wave tiled pages concurrently (bounded 4 at a time to stay well within Jetsam limits!)
+                var loadedMap: [Int: (pageKey: String, page: DecodedMangaPage)] = [:]
+                await withTaskGroup(of: (Int, String, DecodedMangaPage)?.self) { group in
                     var nextPos = 0
-                    let initial = min(6, waveIndices.count)
+                    let initial = min(4, waveIndices.count)
                     for _ in 0..<initial {
                         let idx = waveIndices[nextPos]
                         nextPos += 1
                         group.addTask {
-                            guard !Task.isCancelled, let img = await cache.image(at: idx, autoCrop: crop) else { return nil }
+                            guard !Task.isCancelled, let page = await cache.decodedPage(at: idx, autoCrop: crop) else { return nil }
                             let pKey = await cache.pageCacheKey(at: idx)
-                            return (idx, pKey, img)
+                            return (idx, pKey, page)
                         }
                     }
                     while let item = await group.next() {
@@ -2946,31 +3104,43 @@ struct MangaReaderView: View {
                             let idx = waveIndices[nextPos]
                             nextPos += 1
                             group.addTask {
-                                guard !Task.isCancelled, let img = await cache.image(at: idx, autoCrop: crop) else { return nil }
+                                guard !Task.isCancelled, let page = await cache.decodedPage(at: idx, autoCrop: crop) else { return nil }
                                 let pKey = await cache.pageCacheKey(at: idx)
-                                return (idx, pKey, img)
+                                return (idx, pKey, page)
                             }
                         }
                     }
                 }
                 if Task.isCancelled { break }
 
-                var wavePages: [(index: Int, pageKey: String, image: UIImage)] = []
+                var wavePages: [(index: Int, pageKey: String, page: DecodedMangaPage)] = []
                 wavePages.reserveCapacity(waveIndices.count)
                 for idx in waveIndices {
                     if let hit = loadedMap[idx] {
-                        wavePages.append((index: idx, pageKey: hit.pageKey, image: hit.image))
+                        wavePages.append((index: idx, pageKey: hit.pageKey, page: hit.page))
                     } else {
                         completedSoFar += 1
                     }
                 }
 
                 if !wavePages.isEmpty {
-                    let freshAICfg = await appModel.ensureFreshActiveAIConfig()
+                    let rawAICfg = await appModel.ensureFreshActiveAIConfig()
+                    let freshAICfg: AIGatewayConfig = forceLocalAI
+                        ? AIGatewayConfig(
+                            provider: .localOnDevice,
+                            baseURL: ProviderKind.localOnDevice.defaultBaseURL,
+                            model: ProviderKind.localOnDevice.defaultModel,
+                            apiKey: "",
+                            deepLApiKey: rawAICfg.deepLApiKey,
+                            ttsVoiceID: rawAICfg.ttsVoiceID,
+                            useBearerAuth: false,
+                            appendV1Suffix: false
+                        )
+                        : rawAICfg
                     let baseCompleted = completedSoFar
                     let baseHits = cacheHitsSoFar
                     let priorError = lastErrorMsg
-                    let waveResult = await MangaBubbleTranslationEngine.shared.translatePagesTurboBatch(
+                    let waveResult = await MangaBubbleTranslationEngine.shared.translateDecodedPagesTurboBatch(
                         pages: wavePages,
                         startIndex: startIdx,
                         seriesTitle: title,
@@ -3384,7 +3554,8 @@ private struct MangaCachedPageView: View {
     var refreshAIConfig: (@MainActor @Sendable () async -> AIGatewayConfig)? = nil
     var onLongPressBubble: ((TranslatedBubble) -> Void)? = nil
 
-    @State private var uiImage: UIImage?
+    @AppStorage(MangaOCREngineMode.userDefaultsKey) private var ocrEngineModeRaw: String = MangaOCREngineMode.autoHybrid.rawValue
+    @State private var decodedPage: DecodedMangaPage?
     @State private var aspectHint: CGFloat = 1.42
     @State private var failed = false
     @State private var retryNonce = 0
@@ -3393,37 +3564,57 @@ private struct MangaCachedPageView: View {
     @State private var cachedPageKey: String = ""
 
     var body: some View {
-        let displayedImage = uiImage ?? (retryNonce == 0 ? cache.syncCachedImage(at: index, autoCrop: autoCrop) : nil)
+        let displayedPage = decodedPage ?? (retryNonce == 0 ? cache.syncCachedPage(at: index, autoCrop: autoCrop) : nil)
         let effectiveAspect = cache.syncCachedAspectRatio(at: index) ?? aspectHint
         let modelID = (translateEnabled && translateBackend == .aiGateway) ? aiConfig.model : ""
         let translateTaskID: String = {
             guard translateEnabled else { return "off" }
-            return "\(chapterID)-\(index)-\(autoCrop)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(contextDigest)-\(translateRevision)-\(displayedImage != nil)"
+            return "\(chapterID)-\(index)-\(autoCrop)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(ocrEngineModeRaw)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(contextDigest)-\(translateRevision)-\(displayedPage != nil)"
         }()
 
         Group {
-            if let displayedImage {
-                let aspect = displayedImage.size.width > 0 ? (displayedImage.size.height / displayedImage.size.width) : effectiveAspect
-                let frameH = height ?? (width * aspect)
+            if let displayedPage {
+                let pxW = CGFloat(max(1, displayedPage.pixelWidth))
+                let pxH = CGFloat(max(1, displayedPage.pixelHeight))
+                let ptPerPx: CGFloat = {
+                    if let maxH = height, maxH > 1 {
+                        return min(width / pxW, maxH / pxH)
+                    }
+                    return width / pxW
+                }()
+                let renderW = (height != nil) ? (pxW * ptPerPx) : width
+                let renderH = pxH * ptPerPx
+                let outerH = height ?? renderH
+
                 ZStack {
-                    Image(uiImage: displayedImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
-                        .overlay {
-                            if translateEnabled && !bubbles.isEmpty {
-                                MangaBubbleOverlayView(
-                                    bubbles: bubbles,
-                                    peekOriginal: peekOriginal,
-                                    smartInvert: smartInvert,
-                                    settings: translationSettings,
-                                    customFonts: customFonts,
-                                    pageImage: displayedImage,
-                                    pageKey: cachedPageKey,
-                                    onLongPressBubble: onLongPressBubble
-                                )
-                            }
+                    VStack(spacing: 0) {
+                        ForEach(Array(displayedPage.tiles.enumerated()), id: \.offset) { tileIdx, tileImg in
+                            let tilePixelH = displayedPage.tilePixelHeights.indices.contains(tileIdx)
+                                ? displayedPage.tilePixelHeights[tileIdx]
+                                : Int((tileImg.size.height * tileImg.scale).rounded())
+                            Image(uiImage: tileImg)
+                                .resizable()
+                                .interpolation(.high)
+                                .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
+                                .frame(width: renderW, height: CGFloat(max(1, tilePixelH)) * ptPerPx)
                         }
+                    }
+                    .frame(width: renderW, height: renderH)
+                    .overlay {
+                        if translateEnabled && !bubbles.isEmpty {
+                            MangaBubbleOverlayView(
+                                bubbles: bubbles,
+                                peekOriginal: peekOriginal,
+                                smartInvert: smartInvert,
+                                settings: translationSettings,
+                                customFonts: customFonts,
+                                pageImage: displayedPage.singleImage,
+                                decodedPage: displayedPage,
+                                pageKey: cachedPageKey,
+                                onLongPressBubble: onLongPressBubble
+                            )
+                        }
+                    }
 
                     if translateEnabled && isTranslating {
                         VStack {
@@ -3447,7 +3638,7 @@ private struct MangaCachedPageView: View {
                         .allowsHitTesting(false)
                     }
                 }
-                .frame(width: width, height: frameH)
+                .frame(width: width, height: outerH)
             } else if failed {
                 VStack(spacing: 10) {
                     Image(systemName: "photo.badge.exclamationmark")
@@ -3478,32 +3669,32 @@ private struct MangaCachedPageView: View {
             bubbles = []
         }
         .onDisappear {
-            // Release SwiftUI-retained UIImage bitmap off-screen while preserving exact aspectHint so scroll offset stays rock-solid.
-            uiImage = nil
+            // Release SwiftUI-retained tile bitmaps off-screen while preserving exact aspectHint so scroll offset stays rock-solid.
+            decodedPage = nil
         }
         .task(id: "\(chapterID)-\(index)-\(autoCrop)-\(retryNonce)") {
             failed = false
-            if retryNonce == 0, let syncHit = cache.syncCachedImage(at: index, autoCrop: autoCrop) {
-                uiImage = syncHit
-                if syncHit.size.width > 0 {
-                    aspectHint = syncHit.size.height / syncHit.size.width
+            if retryNonce == 0, let syncHit = cache.syncCachedPage(at: index, autoCrop: autoCrop) {
+                decodedPage = syncHit
+                if syncHit.pixelWidth > 0 {
+                    aspectHint = syncHit.aspectRatio
                 }
                 return
             }
             if let cachedAspect = await cache.cachedAspectRatio(at: index), cachedAspect > 0.2 {
                 aspectHint = cachedAspect
             }
-            let img = await cache.image(at: index, autoCrop: autoCrop, forceReload: retryNonce > 0)
+            let page = await cache.decodedPage(at: index, autoCrop: autoCrop, forceReload: retryNonce > 0)
             guard !Task.isCancelled else { return }
-            uiImage = img
-            if let img, img.size.width > 0 {
-                aspectHint = img.size.height / img.size.width
+            decodedPage = page
+            if let page, page.pixelWidth > 0 {
+                aspectHint = page.aspectRatio
             } else {
                 failed = true
             }
         }
         .task(id: translateTaskID) {
-            guard translateEnabled, let img = displayedImage else {
+            guard translateEnabled, let page = displayedPage else {
                 if !translateEnabled { bubbles = [] }
                 isTranslating = false
                 return
@@ -3539,7 +3730,8 @@ private struct MangaCachedPageView: View {
             }
             do {
                 let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
-                    image: img,
+                    image: page.singleImage,
+                    decodedPage: page,
                     pageKey: pageKey,
                     seriesTitle: seriesTitle,
                     targetLanguage: targetLanguage,

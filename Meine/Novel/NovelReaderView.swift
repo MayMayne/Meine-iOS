@@ -1756,7 +1756,7 @@ struct NovelReaderView: View {
                         }
 
                         if let activeProv = app.activeTTSProviderInstance {
-                            if activeProv.speechModels.count > 1 {
+                            if activeProv.speechModels.count > 1 && !AppModel.isSyntheticBuiltInLocalProviderID(activeProv.id) {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
                                         ForEach(activeProv.speechModels, id: \.self) { modelID in
@@ -1769,6 +1769,42 @@ struct NovelReaderView: View {
                                             }
                                         }
                                     }
+                                }
+                            }
+
+                            if activeProv.vendor == .localOnDevice {
+                                let localMgr = LocalAIModelManager.shared
+                                let hasAnyLocalVoice = localMgr.hasAnyInstalledTTSVNVoice || localMgr.installedPackIDs.contains("vieneu-tts-v3-nano")
+                                if !hasAnyLocalVoice {
+                                    let dlProg = localMgr.activeVoiceDownloads["viet_thao"]
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(dlProg != nil ? "Đang tải giọng Việt Thảo (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải giọng đọc AI Cục bộ")
+                                                .font(.caption.weight(.semibold))
+                                            Text("Tải 1 lần (~64 MB) để nghe thuyết minh hoàn toàn offline")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if dlProg == nil {
+                                            Button("Tải ngay") {
+                                                HapticTap.light()
+                                                localMgr.downloadTTSVNVoice(id: "viet_thao")
+                                            }
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(app.theme.filledAccentInkColor)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(app.theme.filledAccentColor, in: Capsule())
+                                        } else {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                                 }
                             }
 
@@ -1788,8 +1824,20 @@ struct NovelReaderView: View {
                                 HStack(spacing: 8) {
                                     ForEach(presets) { preset in
                                         let selected = effectiveVoice.caseInsensitiveCompare(preset.id) == .orderedSame
+                                        let voiceDownloading = activeProv.vendor == .localOnDevice
+                                            ? LocalAIModelManager.shared.activeVoiceDownloads[preset.id]
+                                            : nil
                                         Button {
                                             HapticTap.selection()
+                                            if activeProv.vendor == .localOnDevice,
+                                               LocalAIModelCatalog.canonicalTTSVNVoiceID(for: preset.id) != nil,
+                                               !LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(preset.id) {
+                                                app.novelAIVoiceOverride = preset.id
+                                                LocalAIModelManager.shared.preferredLocalTTSVoice = preset.id
+                                                LocalAIModelManager.shared.downloadTTSVNVoice(id: preset.id)
+                                                app.showHUD("Đang tải giọng \(preset.name) (~64 MB)…")
+                                                return
+                                            }
                                             app.novelAIVoiceOverride = preset.id
                                             if activeProv.vendor == .localOnDevice {
                                                 LocalAIModelManager.shared.preferredLocalTTSVoice = preset.id
@@ -1800,7 +1848,7 @@ struct NovelReaderView: View {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(preset.name)
                                                     .font(.caption.weight(.semibold))
-                                                Text(preset.subtitle)
+                                                Text(voiceDownloading != nil ? "Đang tải \(Int((voiceDownloading ?? 0) * 100))%…" : preset.subtitle)
                                                     .font(.caption2)
                                                     .opacity(selected ? 0.9 : 0.70)
                                             }
@@ -2645,15 +2693,23 @@ struct NovelReaderView: View {
         Task {
             defer { isSummarizingChapter = false }
             let cfg = await app.ensureFreshActiveAIConfig()
-            let sys = "Bạn là biên tập viên truyện giàu kinh nghiệm. Hãy tóm tắt súc tích bằng tiếng Việt (3–6 gạch đầu dòng): sự kiện chính, nhân vật xuất hiện và quan hệ/xưng hô đáng chú ý để dùng làm bối cảnh dịch chương tiếp theo."
-            let usr = "Truyện: \(bookTitle)\nChương: \(chapTitle)\n\nNội dung:\n\(excerpt)"
             do {
-                let answer = try await AIGatewayClient.shared.completePrompt(
-                    system: sys,
-                    user: usr,
-                    using: cfg,
-                    timeoutSeconds: 35
-                )
+                let answer: String
+                if cfg.provider == .localOnDevice {
+                    answer = try await OnDeviceLocalTextAIEngine.shared.summarizeChapter(
+                        text: excerpt,
+                        chapterTitle: chapTitle
+                    )
+                } else {
+                    let sys = "Bạn là biên tập viên truyện giàu kinh nghiệm. Hãy tóm tắt súc tích bằng tiếng Việt (3–6 gạch đầu dòng): sự kiện chính, nhân vật xuất hiện và quan hệ/xưng hô đáng chú ý để dùng làm bối cảnh dịch chương tiếp theo."
+                    let usr = "Truyện: \(bookTitle)\nChương: \(chapTitle)\n\nNội dung:\n\(excerpt)"
+                    answer = try await AIGatewayClient.shared.completePrompt(
+                        system: sys,
+                        user: usr,
+                        using: cfg,
+                        timeoutSeconds: 35
+                    )
+                }
                 let cleaned = answer.trimmingCharacters(in: .whitespacesAndNewlines)
                 chapterSummaryText = cleaned.isEmpty ? "AI không trả về nội dung tóm tắt." : cleaned
             } catch {

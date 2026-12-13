@@ -703,16 +703,24 @@ struct SourceEditorialComposerView: View {
 
         VStack(alignment: .leading, spacing: 24) {
             if activePlan.isFocusedMode {
-                if showContinueRail, enabledOrder.contains(where: { $0.kind == .continueRail }), let renderContinue = onRenderContinueRail {
-                    renderContinue()
+                if showContinueRail, enabledOrder.contains(where: { $0.kind == .continueRail }) {
+                    if let renderContinue = onRenderContinueRail {
+                        renderContinue()
+                    } else if !continueEntries.isEmpty {
+                        continueWatchingRail(continueEntries)
+                    }
                 }
                 mainCollectionSection(activePlan)
             } else {
                 ForEach(enabledOrder) { sec in
                     switch sec.kind {
                     case .continueRail:
-                        if showContinueRail, let renderContinue = onRenderContinueRail {
-                            renderContinue()
+                        if showContinueRail {
+                            if let renderContinue = onRenderContinueRail {
+                                renderContinue()
+                            } else if !continueEntries.isEmpty {
+                                continueWatchingRail(continueEntries)
+                            }
                         }
                     case .mainCollection:
                         mainCollectionSection(activePlan)
@@ -786,6 +794,71 @@ struct SourceEditorialComposerView: View {
             }
         }
         .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func continueWatchingRail(_ entries: [(source: SourceManifest, item: CatalogItem, snapshot: ProgressSnapshot)]) -> some View {
+        let cardW: CGFloat = viewportWidth >= 700 ? 228 : 192
+        let cardH: CGFloat = round(cardW * 9.0 / 16.0)
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader("Tiếp tục")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(entries, id: \.snapshot.ref) { entry in
+                        let entryWork = CatalogWorkGrouper.buildWork(from: [entry.item], sourceID: entry.source.id)
+                        let fraction = min(1.0, max(0.0, entry.snapshot.completionFraction ?? 0.0))
+                        Button {
+                            HapticTap.light()
+                            onOpenRoute(Route.entry(for: entryWork))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .bottomLeading) {
+                                    WidescreenSmartBackdrop(
+                                        backdropURL: entry.item.backdropURL,
+                                        coverURL: entry.item.coverURL,
+                                        fallbackSymbol: entry.item.symbol,
+                                        width: cardW,
+                                        height: cardH,
+                                        maxPixelSize: 420,
+                                        requireDistinctBackdrop: true
+                                    )
+
+                                    if fraction > 0.01 {
+                                        GeometryReader { geo in
+                                            VStack {
+                                                Spacer()
+                                                ZStack(alignment: .leading) {
+                                                    Rectangle()
+                                                        .fill(.white.opacity(0.24))
+                                                    Rectangle()
+                                                        .fill(accent)
+                                                        .frame(width: geo.size.width * fraction)
+                                                }
+                                                .frame(height: 3)
+                                            }
+                                        }
+                                        .allowsHitTesting(false)
+                                    }
+                                }
+                                .frame(width: cardW, height: cardH)
+                                .meineMediaFrame(cornerRadius: 14)
+
+                                Text(entry.item.seriesTitle ?? entry.item.title)
+                                    .font(cardTitleFont(.caption))
+                                    .foregroundStyle(app.theme.inkColor)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: cardW, alignment: .leading)
+                            .clipped()
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
     }
 
     @ViewBuilder
@@ -939,6 +1012,7 @@ struct SourceEditorialComposerView: View {
                         .padding(.horizontal, 18)
                         .frame(minHeight: 44)
                         .background(accent, in: Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
@@ -952,6 +1026,7 @@ struct SourceEditorialComposerView: View {
                             .frame(width: 44, height: 44)
                             .background(.white.opacity(0.16), in: Circle())
                             .overlay(Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.75))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(inVault ? "Bỏ lưu thư viện" : "Lưu vào thư viện")
@@ -984,6 +1059,7 @@ struct SourceEditorialComposerView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(Array(slice.works.enumerated()), id: \.element.id) { idx, work in
+                        let rankCardWidth: CGFloat = idx >= 9 ? 150 : 136
                         Button {
                             HapticTap.light()
                             onOpenRoute(Route.entry(for: work))
@@ -1005,6 +1081,7 @@ struct SourceEditorialComposerView: View {
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.75)
                                         .frame(minWidth: idx >= 9 ? 48 : 34, alignment: .trailing)
+                                        .allowsHitTesting(false)
                                         .zIndex(0)
 
                                     ZStack(alignment: .topTrailing) {
@@ -1034,8 +1111,11 @@ struct SourceEditorialComposerView: View {
                                     .foregroundStyle(app.theme.inkColor)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
-                                    .frame(width: 136, alignment: .leading)
+                                    .frame(width: rankCardWidth, alignment: .leading)
                             }
+                            .frame(width: rankCardWidth, alignment: .leading)
+                            .clipped()
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(TactileCardButtonStyle())
                         .contextMenu { workContextMenu(work) }
@@ -1062,18 +1142,22 @@ struct SourceEditorialComposerView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 7) {
                                 ZStack(alignment: .bottomLeading) {
-                                    CachedCoverImage(
-                                        urlString: work.backdropURL ?? work.coverURL ?? work.primaryItem.coverURL,
+                                    WidescreenSmartBackdrop(
+                                        backdropURL: work.backdropURL,
+                                        coverURL: work.coverURL ?? work.primaryItem.coverURL,
                                         fallbackSymbol: work.primaryItem.symbol,
-                                        maxPixelSize: 440
+                                        width: cardW,
+                                        height: cardH,
+                                        maxPixelSize: 440,
+                                        requireDistinctBackdrop: true
                                     )
-                                    .frame(width: cardW, height: cardH)
 
                                     LinearGradient(
                                         colors: [.clear, .black.opacity(0.68)],
                                         startPoint: .center,
                                         endPoint: .bottom
                                     )
+                                    .allowsHitTesting(false)
 
                                     if let badge = work.countBadge?.nonEmpty {
                                         Text(badge)
@@ -1102,6 +1186,8 @@ struct SourceEditorialComposerView: View {
                                 }
                             }
                             .frame(width: cardW, alignment: .leading)
+                            .clipped()
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(TactileCardButtonStyle())
                         .contextMenu { workContextMenu(work) }
@@ -1173,6 +1259,7 @@ struct SourceEditorialComposerView: View {
                                 Spacer(minLength: 0)
                             }
                             .frame(width: cardW, height: 76, alignment: .leading)
+                            .clipped()
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
@@ -1233,6 +1320,7 @@ struct SourceEditorialComposerView: View {
                     startPoint: .center,
                     endPoint: .bottom
                 )
+                .allowsHitTesting(false)
 
                 VStack(alignment: .leading, spacing: 4) {
                     if let badge = work.countBadge?.nonEmpty {
@@ -1253,6 +1341,7 @@ struct SourceEditorialComposerView: View {
             }
             .frame(height: height)
             .meineMediaFrame(cornerRadius: isLead ? 22 : 16)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactileCardButtonStyle())
         .contextMenu { workContextMenu(work) }
@@ -1310,6 +1399,7 @@ struct SourceEditorialComposerView: View {
                                 Spacer(minLength: 0)
                             }
                             .frame(width: cardW, height: 78, alignment: .leading)
+                            .clipped()
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
@@ -1378,6 +1468,7 @@ struct SourceEditorialComposerView: View {
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
                             .background(accent, in: Capsule())
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                     }
@@ -1432,6 +1523,7 @@ struct SourceEditorialComposerView: View {
                 endPoint: .trailing
             )
             .frame(width: 6, height: height)
+            .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
         .meineMediaFrame(cornerRadius: 10)
@@ -1477,6 +1569,7 @@ struct SourceEditorialComposerView: View {
                                 Spacer(minLength: 0)
                             }
                             .frame(width: cardW, height: 76, alignment: .leading)
+                            .clipped()
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
@@ -1538,6 +1631,7 @@ struct SourceEditorialComposerView: View {
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
                             .background(accent, in: Capsule())
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                     }
@@ -1662,6 +1756,7 @@ struct SourceEditorialComposerView: View {
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
                             .background(accent, in: Capsule())
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
@@ -1682,6 +1777,7 @@ struct SourceEditorialComposerView: View {
                                 .frame(minHeight: 44)
                                 .background(app.theme.chipUnselectedFill, in: Capsule())
                                 .overlay(Capsule().strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75))
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -1691,6 +1787,7 @@ struct SourceEditorialComposerView: View {
             }
             .padding(14)
             .meineSurface(.scrollCard, cornerRadius: 22, border: app.theme.hairlineBorderColor)
+            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .contextMenu { workContextMenu(topWork) }
         }
     }
@@ -1758,6 +1855,7 @@ struct SourceEditorialComposerView: View {
                                     .frame(width: 36, height: 44)
                             }
                             .frame(width: colW, height: 62, alignment: .leading)
+                            .clipped()
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
@@ -1831,6 +1929,9 @@ struct SourceEditorialComposerView: View {
                                 .lineLimit(1)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                 .contextMenu { workContextMenu(work) }
@@ -1922,6 +2023,9 @@ struct SourceEditorialComposerView: View {
                     .lineLimit(1)
                     .frame(maxWidth: width ?? .infinity, alignment: .leading)
             }
+            .frame(width: width, alignment: .leading)
+            .clipped()
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactileCardButtonStyle())
         .contextMenu {
@@ -1973,6 +2077,7 @@ struct SourceEditorialComposerView: View {
                     startPoint: .center,
                     endPoint: .bottom
                 )
+                .allowsHitTesting(false)
 
                 VStack(alignment: .leading, spacing: 3) {
                     if let badge = work.countBadge?.nonEmpty {
@@ -1993,6 +2098,7 @@ struct SourceEditorialComposerView: View {
             }
             .frame(width: fixedWidth, height: fixedHeight)
             .meineMediaFrame(cornerRadius: 16)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactileCardButtonStyle())
         .contextMenu { workContextMenu(work) }
@@ -2093,6 +2199,8 @@ struct SourceEditorialComposerView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle())
                 .contextMenu { workContextMenu(work) }
@@ -2222,6 +2330,8 @@ struct SourceEditorialComposerView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle())
                 .contextMenu { workContextMenu(work) }
@@ -2260,6 +2370,8 @@ struct SourceEditorialComposerView: View {
                                         .multilineTextAlignment(.leading)
                                 }
                                 .frame(width: 144, alignment: .leading)
+                                .clipped()
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(TactileCardButtonStyle())
                             .contextMenu { workContextMenu(col) }
@@ -2295,6 +2407,7 @@ struct SourceEditorialComposerView: View {
                         sourceNameBadge: nil,
                         workOverride: work
                     )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                 .contextMenu { workContextMenu(work) }
@@ -2319,10 +2432,14 @@ struct SourceEditorialComposerView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         ZStack(alignment: .bottomTrailing) {
-                            CachedCoverImage(
-                                urlString: work.backdropURL ?? work.coverURL ?? work.primaryItem.coverURL,
+                            WidescreenSmartBackdrop(
+                                backdropURL: work.backdropURL,
+                                coverURL: work.coverURL ?? work.primaryItem.coverURL,
                                 fallbackSymbol: "play.rectangle.fill",
-                                maxPixelSize: 420
+                                width: cellW,
+                                height: cellH,
+                                maxPixelSize: 420,
+                                requireDistinctBackdrop: false
                             )
                             .frame(maxWidth: .infinity, minHeight: cellH, maxHeight: cellH)
                             .clipped()
@@ -2366,6 +2483,8 @@ struct SourceEditorialComposerView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle())
                 .contextMenu { workContextMenu(work) }

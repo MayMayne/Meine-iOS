@@ -1883,30 +1883,163 @@ enum LocalFolderScanner {
     }
 }
 
-/// Decodes UTF-8 (with or without BOM), UTF-16 LE/BE, UTF-32, Windows-1252, and ISO-Latin-1 text files cleanly.
+/// Decodes UTF-32, UTF-16, UTF-8, Vietnamese Windows-1258 (NFC), CJK (GB18030/Shift-JIS/EUC-KR), Windows-1252, and ISO-Latin-1 cleanly.
 enum TextEncodingDecoder {
+    private static let windows1258Encoding: String.Encoding = {
+        let cfEnc = CFStringEncoding(CFStringEncodings.windowsVietnamese.rawValue)
+        return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+    }()
+
+    private static let gb18030Encoding: String.Encoding = {
+        let cfEnc = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+    }()
+
+    private static let shiftJISEncoding: String.Encoding = {
+        let cfEnc = CFStringEncoding(CFStringEncodings.shiftJIS.rawValue)
+        return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+    }()
+
+    private static let eucKREncoding: String.Encoding = {
+        let cfEnc = CFStringEncoding(CFStringEncodings.EUC_KR.rawValue)
+        return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+    }()
+
+    private static func isCP1258VowelByte(_ b: UInt8) -> Bool {
+        switch b {
+        case 0x41, 0x45, 0x49, 0x4F, 0x55, 0x59, // A, E, I, O, U, Y
+             0x61, 0x65, 0x69, 0x6F, 0x75, 0x79, // a, e, i, o, u, y
+             0xC2, 0xE2, // Â, â
+             0xC3, 0xE3, // Ă, ă
+             0xCA, 0xEA, // Ê, ê
+             0xD4, 0xF4, // Ô, ô
+             0xD5, 0xF5, // Ơ, ơ
+             0xDD, 0xFD: // Ư, ư
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isCP1258CombiningToneByte(_ b: UInt8) -> Bool {
+        switch b {
+        case 0xCC, 0xEC, 0xD2, 0xDE, 0xF2:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func scoreWindows1258(_ data: Data) -> Int {
+        let limit = min(data.count, 4096)
+        guard limit > 0 else { return 0 }
+        return data.withUnsafeBytes { rawBuf -> Int in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            var score = 0
+            for i in 0..<limit {
+                let b = ptr[i]
+                if i + 1 < limit && isCP1258VowelByte(b) && isCP1258CombiningToneByte(ptr[i + 1]) {
+                    score += 1
+                }
+                switch b {
+                case 0xD0, 0xF0, 0xA5, 0xB4, 0xAD, 0xFD:
+                    score += 1
+                default:
+                    break
+                }
+            }
+            return score
+        }
+    }
+
     static func decode(_ data: Data) -> String? {
         guard !data.isEmpty else { return "" }
-        let bytes = [UInt8](data.prefix(4))
-        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-            return String(data: data.dropFirst(3), encoding: .utf8)
+        let head = [UInt8](data.prefix(4))
+
+        // 1. Check 4-byte UTF-32 BOMs BEFORE 2-byte UTF-16 BOMs (FF FE 00 00 starts with FF FE!)
+        if head.count >= 4 && head[0] == 0xFF && head[1] == 0xFE && head[2] == 0x00 && head[3] == 0x00 {
+            if let s = String(data: data.dropFirst(4), encoding: .utf32LittleEndian) {
+                return s.precomposedStringWithCanonicalMapping
+            }
         }
-        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            return String(data: data, encoding: .utf16LittleEndian)
+        if head.count >= 4 && head[0] == 0x00 && head[1] == 0x00 && head[2] == 0xFE && head[3] == 0xFF {
+            if let s = String(data: data.dropFirst(4), encoding: .utf32BigEndian) {
+                return s.precomposedStringWithCanonicalMapping
+            }
         }
-        if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-            return String(data: data, encoding: .utf16BigEndian)
+
+        // 2. Check 2-byte UTF-16 BOMs and 3-byte UTF-8 BOM
+        if head.count >= 2 && head[0] == 0xFF && head[1] == 0xFE {
+            if let s = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) {
+                return s.precomposedStringWithCanonicalMapping
+            }
         }
+        if head.count >= 2 && head[0] == 0xFE && head[1] == 0xFF {
+            if let s = String(data: data.dropFirst(2), encoding: .utf16BigEndian) {
+                return s.precomposedStringWithCanonicalMapping
+            }
+        }
+        if head.count >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF {
+            if let s = String(data: data.dropFirst(3), encoding: .utf8) {
+                return s.precomposedStringWithCanonicalMapping
+            }
+        }
+
+        // 3. Valid UTF-8 (normalized to Unicode NFC so decomposed combining tones render cleanly)
         if let utf8 = String(data: data, encoding: .utf8) {
-            return utf8
+            return utf8.precomposedStringWithCanonicalMapping
         }
-        if let utf16 = String(data: data, encoding: .utf16) {
-            return utf16
+
+        // 4. Strict BOM-less UTF-16LE/BE detection via alternating even/odd NUL-byte parity in first 2 KB
+        let sampleLen = min(data.count, 2048)
+        let pairCount = sampleLen / 2
+        if pairCount >= 4 {
+            let (evenZeros, oddZeros): (Int, Int) = data.withUnsafeBytes { rawBuf in
+                guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return (0, 0) }
+                var ez = 0
+                var oz = 0
+                for p in 0..<pairCount {
+                    if ptr[p * 2] == 0x00 { ez += 1 }
+                    if ptr[p * 2 + 1] == 0x00 { oz += 1 }
+                }
+                return (ez, oz)
+            }
+            let denom = Double(pairCount)
+            let evenRatio = Double(evenZeros) / denom
+            let oddRatio = Double(oddZeros) / denom
+            let alignedData = (data.count % 2 == 0) ? data : data.dropLast()
+            if oddRatio > 0.35 && evenRatio < 0.05 {
+                if let s = String(data: alignedData, encoding: .utf16LittleEndian) {
+                    return s.precomposedStringWithCanonicalMapping
+                }
+            } else if evenRatio > 0.35 && oddRatio < 0.05 {
+                if let s = String(data: alignedData, encoding: .utf16BigEndian) {
+                    return s.precomposedStringWithCanonicalMapping
+                }
+            }
+        }
+
+        // 5. O(1) Vietnamese Windows-1258 scoring (vowel + combining tone pairs + Đ/đ/ư markers in first 4 KB)
+        if scoreWindows1258(data) >= 2,
+           let vn = String(data: data, encoding: windows1258Encoding) {
+            return vn.precomposedStringWithCanonicalMapping
+        }
+
+        // 6. Multibyte CJK encodings (GB18030, Shift-JIS, EUC-KR)
+        for cjkEnc in [gb18030Encoding, shiftJISEncoding, eucKREncoding] {
+            if let s = String(data: data, encoding: cjkEnc) {
+                return s.precomposedStringWithCanonicalMapping
+            }
+        }
+
+        // 7. Single-byte Latin / Vietnamese fallbacks (Windows-1258 NFC -> Windows-1252 -> ISO-8859-1)
+        if let vnFallback = String(data: data, encoding: windows1258Encoding) {
+            return vnFallback.precomposedStringWithCanonicalMapping
         }
         if let win = String(data: data, encoding: .windowsCP1252) {
-            return win
+            return win.precomposedStringWithCanonicalMapping
         }
-        return String(data: data, encoding: .isoLatin1)
+        return String(data: data, encoding: .isoLatin1)?.precomposedStringWithCanonicalMapping
     }
 }
 

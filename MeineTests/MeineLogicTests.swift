@@ -11457,4 +11457,271 @@ final class MeineLogicTests: XCTestCase {
             "https://img.tamkiettruyen.work/manga/1024/ch1/002.jpg"
         ])
     }
+
+    // MARK: - Meine v5.43 Comprehensive Regression & Feature Tests
+
+    func testV543WebtoonLosslessFullWidthTilingAndURLUpgrader() throws {
+        // 1) Tall `800 × 12,000 px` Webtoon strip (`IMG_5364.png` fix):
+        //    Must keep 100% full `800 px` width (NEVER crushed by an `8192 px` longest-edge clamp!)
+        //    and slice cleanly into 3 independent `<= 4096 px` tiles (`[4096, 4096, 3808]`).
+        let stripW = 800
+        let stripH = 12_000
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let stripImage = UIGraphicsImageRenderer(size: CGSize(width: stripW, height: stripH), format: fmt).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: stripW, height: stripH))
+            // Paint a distinct band right across the y = 4096 tile seam to verify cross-seam cropping!
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 100, y: 4050, width: 600, height: 100))
+        }
+        let pngData = try XCTUnwrap(stripImage.pngData())
+
+        let decoded = try XCTUnwrap(
+            MangaRingBufferCache.decodeTiledWidthAware(
+                data: pngData,
+                minRetinaPixelWidth: 1290,
+                cuuTruyenDRM: nil
+            )
+        )
+        XCTAssertEqual(decoded.pixelWidth, 800, "Webtoon width must stay 100% native 800px instead of shrinking under an 8192px longest-edge cap")
+        XCTAssertEqual(decoded.pixelHeight, 12_000)
+        XCTAssertTrue(decoded.isTiled)
+        XCTAssertNil(decoded.singleImage, "Tiled mega-strip must not retain a full-strip monolithic UIImage")
+        XCTAssertEqual(decoded.tiles.count, 3)
+        XCTAssertEqual(decoded.tilePixelHeights, [4096, 4096, 3808])
+
+        // Cross-seam normalized crop spanning Tile 0 (`y=4040..4096`) and Tile 1 (`y=4096..4160`)
+        let seamRect = CGRect(
+            x: 100.0 / 800.0,
+            y: 4040.0 / 12_000.0,
+            width: 600.0 / 800.0,
+            height: 120.0 / 12_000.0
+        )
+        let seamCrop = try XCTUnwrap(decoded.cropCGImage(normalizedRect: seamRect))
+        XCTAssertEqual(seamCrop.width, 600)
+        XCTAssertEqual(seamCrop.height, 120)
+        XCTAssertNotNil(decoded.makeSearchThumbnail(maxPixelEdge: 800))
+
+        // 2) Full-Resolution Manga Image URL Upgrader + Fallback preservation
+        let nextJS = MangaImageURLUpgrader.upgrade("https://comic.example/_next/image?url=%2Fpages%2F01.webp&w=384&q=75")
+        XCTAssertTrue(nextJS.primaryURL.contains("w=1920"))
+        XCTAssertTrue(nextJS.primaryURL.contains("q=100"))
+        XCTAssertEqual(nextJS.fallbackOriginalURL, "https://comic.example/_next/image?url=%2Fpages%2F01.webp&w=384&q=75")
+
+        let blogger = MangaImageURLUpgrader.upgrade("https://blogger.googleusercontent.com/img/b/R29vZ2xl/s640/page01.jpg")
+        XCTAssertEqual(blogger.primaryURL, "https://blogger.googleusercontent.com/img/b/R29vZ2xl/s0/page01.jpg")
+        XCTAssertNotNil(blogger.fallbackOriginalURL)
+
+        let photon = MangaImageURLUpgrader.upgrade("https://i0.wp.com/mangasite.org/wp-content/uploads/01.jpg?resize=300,450&w=375&quality=60")
+        XCTAssertEqual(photon.primaryURL, "https://i0.wp.com/mangasite.org/wp-content/uploads/01.jpg")
+        XCTAssertNotNil(photon.fallbackOriginalURL)
+
+        let srcsetBest = MangaImageURLUpgrader.selectHighestResolutionFromSrcset(
+            "https://cdn.site/p1-300.webp 300w, https://cdn.site/p1-1400.webp 1400w, https://cdn.site/p1-768.webp 768w"
+        )
+        XCTAssertEqual(srcsetBest, "https://cdn.site/p1-1400.webp")
+    }
+
+    func testV543SubtitleDecodingParserAndPackedAudioHLSSniffer() throws {
+        // 1) BOM-less even-length Latin/ASCII & Windows-1258 `.srt` must NEVER decode as random UTF-16 CJK mojibake!
+        let evenLatinSRT = "1\n00:00:01,000 --> 00:00:03,000\nHello World!\n\n"
+        let evenData = Data(evenLatinSRT.utf8)
+        XCTAssertEqual(evenData.count % 2, 0)
+        let decodedLatin = try XCTUnwrap(TextEncodingDecoder.decode(evenData))
+        XCTAssertTrue(decodedLatin.contains("Hello World!"))
+
+        // Windows-1258 Vietnamese combining tone bytes (`V` `i` `ê` + `0xF2` nặng + `t` ` ` `N` `a` `m`, `Đ` `0xD0`) -> NFC `"Việt Nam - Đạo diễn"`
+        let cp1258Bytes: [UInt8] = [
+            0x56, 0x69, 0xEA, 0xF2, 0x74, 0x20, 0x4E, 0x61, 0x6D, 0x20,
+            0x2D, 0x20, 0xD0, 0x61, 0xF2, 0x6F, 0x20, 0x64, 0x69, 0xEA, 0xDE, 0x6E
+        ]
+        let decodedVN = try XCTUnwrap(TextEncodingDecoder.decode(Data(cp1258Bytes)))
+        XCTAssertEqual(decodedVN, "Việt Nam - Đạo diễn")
+        XCTAssertEqual(decodedVN, decodedVN.precomposedStringWithCanonicalMapping, "Must normalize Windows-1258 combining tones to Unicode NFC")
+
+        // 2) `SubtitleParser`: JSON subtitles, whitespace-blank-line / missing-blank-line SRT, and ASS multi-tag `\p1` vector stripping
+        let bilibiliJSON = #"{"body":[{"from":1.2,"to":3.8,"content":"Xin chào thế giới"},{"from":4.0,"to":6.5,"content":"Tập 1 bắt đầu"}]}"#
+        let jsonCues = SubtitleParser.parse(bilibiliJSON)
+        XCTAssertEqual(jsonCues.count, 2)
+        XCTAssertEqual(jsonCues.first?.text, "Xin chào thế giới")
+
+        let messySRT = """
+        1
+        00:00:01,000 --> 00:00:02,500
+        Câu thoại số 1 &amp; chuẩn
+           
+        2
+        00:00:03,000 --> 00:00:04,500
+        Câu thoại số 2 không dòng trống
+        3
+        00:00:05,000 --> 00:00:06,500
+        Câu thoại số 3
+        """
+        let srtCues = SubtitleParser.parse(messySRT)
+        XCTAssertEqual(srtCues.count, 3)
+        XCTAssertEqual(srtCues[0].text, "Câu thoại số 1 & chuẩn")
+        XCTAssertEqual(srtCues[1].text, "Câu thoại số 2 không dòng trống")
+        XCTAssertEqual(srtCues[2].text, "Câu thoại số 3")
+
+        let assWithVectorSign = """
+        [Events]
+        Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Comment: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hidden note
+        Dialogue: 0,0:00:01.00,0:00:03.00,Sign,,0,0,0,,{\\an7\\pos(320,140)\\1c&HFFFFFF&\\p1}m 0 0 l 120 0 120 40 0 40
+        Dialogue: 0,0:00:04.00,0:00:06.50,Default,,0,0,0,,{\\i1}Lời thoại\\hthật{\\i0}
+        """
+        let assCues = SubtitleParser.parse(assWithVectorSign)
+        XCTAssertEqual(assCues.count, 1, "Pure vector drawing sign and Comment line must be filtered out")
+        XCTAssertEqual(assCues.first?.text, "Lời thoại thật")
+
+        // 3) `LocalMediaHeaderProxy.sniffMediaSegmentContentType` across ID3v2-prefixed Packed Audio HLS & WebVTT
+        var id3ADTS = Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A]) // 10-byte header + 10-byte body
+        id3ADTS.append(Data(repeating: 0x00, count: 10))
+        id3ADTS.append(Data([0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC])) // ADTS AAC sync
+        XCTAssertEqual(LocalMediaHeaderProxy.sniffMediaSegmentContentType(id3ADTS, fallbackURL: nil), "audio/aac")
+
+        var id3EAC3 = Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4])
+        id3EAC3.append(Data([0x0B, 0x77, 0x01, 0x02, 0x03, 0x80, 0x00])) // bsid = 16 (> 10 -> E-AC-3)
+        XCTAssertEqual(LocalMediaHeaderProxy.sniffMediaSegmentContentType(id3EAC3, fallbackURL: nil), "audio/eac3")
+
+        let vttHead = Data("\u{FEFF}WEBVTT\n\n00:00.000 --> 00:02.000\nHi\n".utf8)
+        XCTAssertEqual(LocalMediaHeaderProxy.sniffMediaSegmentContentType(vttHead, fallbackURL: nil), "text/vtt; charset=utf-8")
+    }
+
+    func testV543SourceReliabilityEpisodeExtractorIframeAndSkipMarkers() throws {
+        // 1) `EpisodeNumberExtractor` (`IMG_5356.png` fix: `Tập 5` at index 0 in `#Thuyết minh` must extract `5`, NEVER `1`!)
+        XCTAssertEqual(
+            EpisodeNumberExtractor.extract(fromTitle: "Tập 5", slug: "tap-5", hasNumberedSiblings: true, totalCountInEdition: 8, fallbackIndex: 0),
+            5
+        )
+        XCTAssertEqual(
+            EpisodeNumberExtractor.extract(fromTitle: "Season 2 - Tập 12 (1080p 4K H265)", slug: nil, hasNumberedSiblings: true, totalCountInEdition: 24, fallbackIndex: 0),
+            12
+        )
+        XCTAssertNil(
+            EpisodeNumberExtractor.extract(fromTitle: "OVA Đặc Biệt 2025", slug: "ova-dac-biet", hasNumberedSiblings: true, totalCountInEdition: 13, fallbackIndex: 0),
+            "Unnumbered OVA alongside numbered episodes must return nil instead of colliding with Tập 1"
+        )
+        XCTAssertEqual(
+            EpisodeNumberExtractor.extract(fromTitle: "Full HD", slug: "full", hasNumberedSiblings: false, totalCountInEdition: 1, fallbackIndex: 0),
+            1
+        )
+
+        // 2) `CinemaWebPlayerView.shouldWrapInIframe` (`IMG_5360.png` fix: `streamfree.vip` wraps immediately on first load!)
+        let streamfreeURL = try XCTUnwrap(URL(string: "https://streamfree.vip/embed/vt/dptk01"))
+        let hhpandaBase = try XCTUnwrap(URL(string: "https://hhpanda.st/"))
+        XCTAssertTrue(CinemaWebPlayerView.shouldWrapInIframe(embedURL: streamfreeURL, baseURL: hhpandaBase))
+
+        let drivePreviewURL = try XCTUnwrap(URL(string: "https://drive.google.com/file/d/1AbCdEf/preview"))
+        XCTAssertFalse(CinemaWebPlayerView.shouldWrapInIframe(embedURL: drivePreviewURL, baseURL: hhpandaBase))
+
+        // 3) `SharedDeadHostCache` must NEVER blacklist a live host on `NSURLErrorTimedOut` (-1001)
+        let testURL = try XCTUnwrap(URL(string: "https://timeout-resilient-v543.example/api"))
+        let timeoutErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: nil)
+        SharedDeadHostCache.shared.recordHealthyHost(testURL.host)
+        for _ in 0..<8 {
+            SharedDeadHostCache.shared.recordTransportError(timeoutErr, for: testURL)
+        }
+        XCTAssertFalse(SharedDeadHostCache.shared.isDeadHost(testURL.host), "Timeouts must never blacklist an entire domain")
+
+        // 4) `EditorialMetadataSanitizer` & `SourceSkipMarkerParser`
+        XCTAssertEqual(
+            EditorialMetadataSanitizer.cleanGenres(["[Hành động](/the-loai/hanh-dong)", "ova", "sci-fi", "Đang cập nhật"]),
+            ["Hành động", "OVA", "Sci-Fi"]
+        )
+        XCTAssertEqual(EditorialMetadataSanitizer.normalizeRating(84.0), 8.4)
+        XCTAssertNil(EditorialMetadataSanitizer.normalizeRating(0.0))
+        XCTAssertNil(EditorialMetadataSanitizer.distinctBackdropURL("https://img.site/poster.jpg?w=400", coverURL: "https://img.site/poster.jpg?w=800"))
+
+        let parsedVBook = EditorialMetadataSanitizer.parseStructuredMetadataBlock(
+            "Tác giả: Thiên Tằm Thổ Đậu<br>Thể loại: Huyền huyễn, Tiên hiệp<br>Trạng thái: Hoàn thành<br>Năm: 2025"
+        )
+        XCTAssertEqual(parsedVBook.author, "Thiên Tằm Thổ Đậu")
+        XCTAssertEqual(parsedVBook.genres, ["Huyền huyễn", "Tiên hiệp"])
+        XCTAssertEqual(parsedVBook.status, "Hoàn thành")
+        XCTAssertEqual(parsedVBook.year, "2025")
+
+        let skipDict: [String: Any] = [
+            "skipTimes": [
+                "intro": ["start": 85, "end": 175],
+                "outro": ["start": 1320, "end": 1410]
+            ]
+        ]
+        let parsedSkip = try XCTUnwrap(SourceSkipMarkerParser.parse(fromDict: skipDict))
+        XCTAssertEqual(parsedSkip.introStart, 85)
+        XCTAssertEqual(parsedSkip.introEnd, 175)
+        XCTAssertEqual(parsedSkip.outroStart, 1320)
+        XCTAssertEqual(parsedSkip.outroEnd, 1410)
+
+        let hlsPlaylist = """
+        #EXTM3U
+        #EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z
+        #EXT-X-DATERANGE:ID="op",CLASS="com.apple.hls.intro",START-DATE="2026-01-01T00:01:10Z",DURATION=90.0
+        #EXT-X-DATERANGE:ID="ed",CLASS="com.apple.hls.outro",START-DATE="2026-01-01T00:21:30Z",DURATION=85.0
+        """
+        let hlsSkip = try XCTUnwrap(SourceSkipMarkerParser.parseHLSDateRanges(hlsPlaylist))
+        XCTAssertEqual(hlsSkip.introStart, 70)
+        XCTAssertEqual(hlsSkip.introEnd, 160)
+        XCTAssertEqual(hlsSkip.outroStart, 1290)
+        XCTAssertEqual(hlsSkip.outroEnd, 1375)
+    }
+
+    @MainActor
+    func testV543UniversalLocalOnDeviceAIAndZeroProgressGuard() {
+        let app = AppModel()
+
+        // 1) Universal Local AI visibility across EVERY Text & TTS picker (`IMG_5363.png` fix)
+        XCTAssertTrue(
+            app.textCapableAIProviders.contains(where: { $0.id == AppModel.builtInLocalTextProviderID && $0.vendor == .localOnDevice }),
+            "Built-in Local On-Device Text/Translation AI must always appear in textCapableAIProviders"
+        )
+        XCTAssertTrue(
+            app.ttsCapableAIProviders.contains(where: { $0.id == AppModel.builtInLocalTTSProviderID && $0.vendor == .localOnDevice }),
+            "Built-in Local On-Device Vietnamese TTS must always appear in ttsCapableAIProviders even before pack download"
+        )
+
+        let countBefore = app.aiProviders.count
+        app.selectActiveAIProvider(AppModel.builtInLocalTextProviderID)
+        XCTAssertEqual(app.activeAIProviderID, AppModel.builtInLocalTextProviderID)
+        XCTAssertEqual(app.aiConfig.provider, .localOnDevice)
+        XCTAssertEqual(app.aiConfig.model, "apple-nmt-local")
+        XCTAssertEqual(app.aiProviders.count, countBefore, "Selecting built-in Local AI must not create zombie duplicate entries")
+
+        // Deterministic short-dialogue source language detection
+        XCTAssertEqual(OnDeviceLocalTextAIEngine.detectSourceLanguageCode(for: ["えっ!? お兄ちゃん！"]), "ja")
+        XCTAssertEqual(OnDeviceLocalTextAIEngine.detectSourceLanguageCode(for: ["뭐야? 잠깐만!"]), "ko")
+        XCTAssertEqual(OnDeviceLocalTextAIEngine.detectSourceLanguageCode(for: ["这是什么力量？"]), "zh-Hans")
+
+        // 2) `00:00 / 00:00` Failed Episode Progress Guard (`IMG_5358.png` fix) & Existing Progress Protection
+        let ref = MediaRef(sourceID: SourceID(rawValue: "test.v543.progress"), itemID: ItemID(rawValue: "ep-fail-5"))
+        app.removeProgress(for: ref)
+
+        let zeroFailedSnap = ProgressSnapshot(
+            ref: ref,
+            updatedAt: Date(),
+            payload: .cinema(position: .seconds(0), duration: .seconds(0), completed: false)
+        )
+        app.saveProgress(zeroFailedSnap)
+        XCTAssertNil(app.progress(for: ref), "Failed 00:00 / 00:00 episode must never be added to Tiến trình")
+
+        let validWatchedSnap = ProgressSnapshot(
+            ref: ref,
+            updatedAt: Date(),
+            payload: .cinema(position: .seconds(1120), duration: .seconds(1440), completed: false)
+        )
+        app.saveProgress(validWatchedSnap)
+        XCTAssertNotNil(app.progress(for: ref))
+
+        // Subsequent failed/WebView reopen with duration == 0 must NEVER erase the user's 18:40 watched position!
+        app.saveProgress(zeroFailedSnap)
+        if case let .cinema(pos, dur, _)? = app.progress(for: ref)?.payload {
+            XCTAssertEqual(pos.components.seconds, 1120)
+            XCTAssertEqual(dur.components.seconds, 1440)
+        } else {
+            XCTFail("Existing 18:40 / 24:00 progress must remain intact")
+        }
+        app.removeProgress(for: ref)
+    }
 }

@@ -1113,64 +1113,103 @@ final class OfflineDownloadManager {
                     guard let url = MediaLocator.url(for: cleanURLString) else { return nil }
 
                     let extRaw = url.pathExtension.lowercased()
-                    let ext = (drmToken != nil) ? "jpg" : (["jpg", "jpeg", "png", "webp", "heic", "avif"].contains(extRaw) ? extRaw : "jpg")
-                    let entryName = String(format: "%04d.%@", idx + 1, ext)
+                    let baseExt = ["jpg", "jpeg", "png", "webp", "heic", "avif"].contains(extRaw) ? extRaw : "jpg"
 
-                    func maybeUnscramble(_ data: Data) -> Data? {
-                        guard let drmToken, !drmToken.isEmpty else { return data }
-                        let cfData = data as CFData
-                        guard let src = CGImageSourceCreateWithData(cfData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                              let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: false] as CFDictionary),
-                              let unscrambled = CuuTruyenDRMDescrambler.unscramble(image: cg, drmDataBase64: drmToken, maxPixelWidth: 1600),
-                              let jpg = UIImage(cgImage: unscrambled).jpegData(compressionQuality: 0.90) else {
+                    func maybeUnscramble(_ data: Data) -> (data: Data, ext: String)? {
+                        guard let drmToken, !drmToken.isEmpty else {
+                            return (data, baseExt)
+                        }
+                        return autoreleasepool {
+                            let cfData = data as CFData
+                            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                            let imgOpts: [CFString: Any] = [
+                                kCGImageSourceShouldCache: false,
+                                kCGImageSourceShouldCacheImmediately: false
+                            ]
+                            guard let src = CGImageSourceCreateWithData(cfData, srcOpts as CFDictionary),
+                                  let cg = CGImageSourceCreateImageAtIndex(src, 0, imgOpts as CFDictionary),
+                                  let unscrambled = CuuTruyenDRMDescrambler.unscramble(
+                                      image: cg,
+                                      drmDataBase64: drmToken,
+                                      maxPixelWidth: cg.width
+                                  ) else {
+                                return nil
+                            }
+                            let uti = (CGImageSourceGetType(src) as String?)?.lowercased() ?? ""
+                            let isPNGHeader = data.count >= 4
+                                && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+                            let isMonochrome = (cg.colorSpace?.model == .monochrome)
+                                || (cg.bitsPerPixel <= 16 && cg.alphaInfo == .none)
+                            let preferLosslessPNG = isPNGHeader || uti.contains("png") || isMonochrome || baseExt == "png"
+                            let ui = UIImage(cgImage: unscrambled)
+                            if preferLosslessPNG, let png = ui.pngData() {
+                                return (png, "png")
+                            }
+                            if let jpg = ui.jpegData(compressionQuality: 0.96) {
+                                return (jpg, "jpg")
+                            }
                             return nil
                         }
-                        return jpg
                     }
 
                     if url.isFileURL {
                         let accessed = url.startAccessingSecurityScopedResource()
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                         guard let data = try? Data(contentsOf: url), !data.isEmpty,
-                              let finalData = maybeUnscramble(data) else { return nil }
-                        return (idx, entryName, finalData)
-                    }
-                    if let drmToken, !drmToken.isEmpty,
-                       let unscrambledCached = MangaPageDiskCache.read(for: cleanURLString + "#unscrambled"),
-                       !unscrambledCached.isEmpty {
-                        return (idx, entryName, unscrambledCached)
+                              let resolved = maybeUnscramble(data) else { return nil }
+                        let entryName = String(format: "%04d.%@", idx + 1, resolved.ext)
+                        return (idx, entryName, resolved.data)
                     }
                     if let cached = MangaPageDiskCache.read(for: cleanURLString),
                        MangaPageDiskCache.isValidImageData(cached),
-                       let finalData = maybeUnscramble(cached) {
-                        return (idx, entryName, finalData)
+                       let resolved = maybeUnscramble(cached) {
+                        let entryName = String(format: "%04d.%@", idx + 1, resolved.ext)
+                        return (idx, entryName, resolved.data)
                     }
-                    var req = URLRequest(url: url)
-                    req.timeoutInterval = 20
-                    CloudHTTPAuthRegistry.shared.apply(to: &req)
-                    if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                        req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
+
+                    let inferredReferer = LiveMangaSourceEngine.inferredCDNReferer(for: url)
+                    let upgraded = MangaImageURLUpgrader.upgrade(url.absoluteString, referer: inferredReferer)
+                    let primaryURL = URL(string: upgraded.primaryURL) ?? url
+
+                    func fetchRawImage(_ targetURL: URL) async -> Data? {
+                        var req = URLRequest(url: targetURL)
+                        req.timeoutInterval = 20
+                        CloudHTTPAuthRegistry.shared.apply(to: &req)
+                        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                            req.setValue(LiveMangaSourceEngine.userAgent(for: targetURL), forHTTPHeaderField: "User-Agent")
+                        }
+                        if req.value(forHTTPHeaderField: "Referer") == nil {
+                            if let inferredReferer, !inferredReferer.isEmpty {
+                                req.setValue(inferredReferer, forHTTPHeaderField: "Referer")
+                            } else if let host = targetURL.host?.lowercased(), !host.contains("mangadex") {
+                                req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
+                            }
+                        }
+                        if req.value(forHTTPHeaderField: "Accept") == nil {
+                            req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                        }
+                        guard let (data, resp) = try? await MeineNetwork.mangaPageSession.data(for: req),
+                              let http = resp as? HTTPURLResponse,
+                              (200..<300).contains(http.statusCode),
+                              MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) else {
+                            return nil
+                        }
+                        return data
                     }
-                    if req.value(forHTTPHeaderField: "Referer") == nil,
-                       let host = url.host?.lowercased(), !host.contains("mangadex") {
-                        req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
+
+                    var fetchedData = await fetchRawImage(primaryURL)
+                    if fetchedData == nil,
+                       let fallbackStr = upgraded.fallbackOriginalURL,
+                       let fallbackURL = URL(string: fallbackStr) {
+                        fetchedData = await fetchRawImage(fallbackURL)
                     }
-                    if req.value(forHTTPHeaderField: "Accept") == nil {
-                        req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-                    }
-                    guard let (data, resp) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                          let http = resp as? HTTPURLResponse,
-                          (200..<300).contains(http.statusCode),
-                          MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")),
-                          let finalData = maybeUnscramble(data) else {
+                    guard let data = fetchedData,
+                          let resolved = maybeUnscramble(data) else {
                         return nil
                     }
-                    if drmToken != nil {
-                        MangaPageDiskCache.write(finalData, for: cleanURLString + "#unscrambled")
-                    } else {
-                        MangaPageDiskCache.write(data, for: cleanURLString)
-                    }
-                    return (idx, entryName, finalData)
+                    MangaPageDiskCache.write(data, for: cleanURLString)
+                    let entryName = String(format: "%04d.%@", idx + 1, resolved.ext)
+                    return (idx, entryName, resolved.data)
                 }
             }
 

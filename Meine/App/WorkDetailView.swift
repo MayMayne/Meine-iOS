@@ -104,7 +104,7 @@ struct WorkDetailView: View {
                                     synopsisBlock(synopsis)
                                 }
 
-                                if work.director != nil || work.author != nil || !work.cast.isEmpty {
+                                if hasDisplayableCredits(work) {
                                     creditsBlock(work)
                                 }
 
@@ -300,11 +300,21 @@ struct WorkDetailView: View {
 
     private func metaFactsLine(_ work: CatalogWork) -> some View {
         var facts: [String] = []
-        if let year = work.year, !year.isEmpty { facts.append(year) }
-        if let status = work.status, !status.isEmpty { facts.append(status) }
-        if let badge = work.countBadge, !badge.isEmpty, !facts.contains(badge) { facts.append(badge) }
+        if let year = EditorialMetadataSanitizer.normalizeYear(work.year), !year.isEmpty {
+            facts.append(year)
+        }
+        if let status = EditorialMetadataSanitizer.cleanText(work.status), !status.isEmpty {
+            facts.append(status)
+        }
+        if let badge = EditorialMetadataSanitizer.cleanText(work.countBadge), !badge.isEmpty, !facts.contains(badge) {
+            facts.append(badge)
+        }
+        let validRating: Double? = {
+            guard let r = EditorialMetadataSanitizer.normalizeRating(work.rating), r >= 0.1 else { return nil }
+            return r
+        }()
         return HStack(spacing: 8) {
-            if let rating = work.rating, rating > 0 {
+            if let rating = validRating {
                 HStack(spacing: 3) {
                     Image(systemName: "star.fill")
                         .font(.caption2)
@@ -524,34 +534,78 @@ struct WorkDetailView: View {
         }
     }
 
+    private func sanitizedCredits(for work: CatalogWork) -> (director: String?, author: String?, cast: [String]) {
+        let dirNames = EditorialMetadataSanitizer.cleanPersonList([work.director].compactMap { $0 })
+        let cleanDirector: String? = dirNames.isEmpty ? nil : dirNames.joined(separator: ", ")
+
+        let authNames = EditorialMetadataSanitizer.cleanPersonList([work.author].compactMap { $0 })
+        let rawAuthor: String? = authNames.isEmpty ? nil : authNames.joined(separator: ", ")
+        let cleanAuthor: String? = {
+            guard let rawAuthor else { return nil }
+            if let cleanDirector, rawAuthor.caseInsensitiveCompare(cleanDirector) == .orderedSame {
+                return nil
+            }
+            return rawAuthor
+        }()
+
+        var castNames = EditorialMetadataSanitizer.cleanPersonList(work.cast)
+        if let cleanDirector {
+            let dirSet = Set(dirNames.map { $0.lowercased() })
+            if castNames.count > 1 {
+                castNames.removeAll { dirSet.contains($0.lowercased()) && castNames.count > 1 }
+            }
+        }
+        return (cleanDirector, cleanAuthor, castNames)
+    }
+
+    private func hasDisplayableCredits(_ work: CatalogWork) -> Bool {
+        let credits = sanitizedCredits(for: work)
+        return credits.director != nil || credits.author != nil || !credits.cast.isEmpty
+    }
+
     private func creditsBlock(_ work: CatalogWork) -> some View {
         let pillShape = app.theme.pillShape()
+        let credits = sanitizedCredits(for: work)
         return VStack(alignment: .leading, spacing: 10) {
-            if let director = work.director, !director.isEmpty {
-                HStack(spacing: 6) {
-                    Text("Đạo diễn")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(director)
-                        .font(.caption.weight(.medium))
+            if credits.director != nil || credits.author != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let director = credits.director {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "megaphone.fill")
+                                .font(.caption2)
+                                .foregroundStyle(sourceAccent)
+                            Text("Đạo diễn")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(director)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                        }
+                    }
+                    if let author = credits.author {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: work.kind == .manga || work.kind == .novel ? "pencil.line" : "person.text.rectangle")
+                                .font(.caption2)
+                                .foregroundStyle(sourceAccent)
+                            Text("Tác giả")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(author)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                        }
+                    }
                 }
             }
-            if let author = work.author, !author.isEmpty {
-                HStack(spacing: 6) {
-                    Text("Tác giả")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(author)
-                        .font(.caption.weight(.medium))
-                }
-            }
-            if !work.cast.isEmpty {
+            if !credits.cast.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(work.kind == .manga || work.kind == .novel ? "Nhân vật" : "Diễn viên")
                         .font(.subheadline.weight(.semibold))
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(work.cast, id: \.self) { person in
+                            ForEach(credits.cast, id: \.self) { person in
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(sourceAccent.opacity(0.18))
@@ -755,6 +809,10 @@ struct WorkDetailView: View {
                                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                                         selectedEdition = edition
                                         selectedSeason = nil
+                                    }
+                                    if work.kind == .cinema || work.kind == .shortFilm {
+                                        let nextTarget = resolveResumeTarget(for: work).item
+                                        prewarmCloudMediaIfNeeded(item: nextTarget, sourceIDKey: sourceID.rawValue)
                                     }
                                 }
                             }
@@ -1179,13 +1237,24 @@ struct WorkDetailView: View {
         prewarmCloudTask?.cancel()
         prewarmCloudTask = nil
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
-              !PlaybackBandwidthGate.isActive,
-              let raw = item.streamURL,
+              !PlaybackBandwidthGate.isActive else { return }
+
+        let profile: CloudMediaChunkBuffer.StreamProfile = (item.kind == .music) ? .audio : .video
+        if profile == .video {
+            LocalMediaHeaderProxy.shared.startListenerInBackground()
+            Task(priority: .utility) {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !PlaybackBandwidthGate.isActive else { return }
+                await LocalMediaHeaderProxy.shared.prewarmListener()
+                await EpisodeStreamPrewarmCache.shared.prewarm(item: item)
+            }
+        }
+
+        guard let raw = item.streamURL,
               let url = MediaLocator.url(for: raw),
               !url.isFileURL else { return }
         let titleHint = item.title
         let badgeHint = item.badge
-        let profile: CloudMediaChunkBuffer.StreamProfile = (item.kind == .music) ? .audio : .video
         prewarmCloudTask = Task(priority: .utility) {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }

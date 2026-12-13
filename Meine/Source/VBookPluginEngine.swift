@@ -785,7 +785,8 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
     }
 
     func setOverride(_ rawURL: String?, zipURL: String? = nil, upstreamID: String? = nil, pluginID: String? = nil) {
-        let sanitized = LoadedVBookPackage.sanitizeSourceURL(rawURL)
+        let rawSanitized = LoadedVBookPackage.sanitizeSourceURL(rawURL)
+        let sanitized = rawSanitized.isEmpty ? "" : RuntimeDomainRedirectRegistry.shared.rewriteURLString(rawSanitized)
         lock.lock()
         if sanitized.isEmpty {
             if let zk = canonicalZipKey(zipURL) { overridesByZipKey.removeValue(forKey: zk) }
@@ -1427,6 +1428,14 @@ enum VBookJSRuntime {
             }
 
             let http = box.response as? HTTPURLResponse
+            if let http {
+                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? finalURL.host)
+                if let respHost = http.url?.host,
+                   let origHost = finalURL.host,
+                   respHost.caseInsensitiveCompare(origHost) != .orderedSame {
+                    SharedDeadHostCache.shared.recordHealthyHost(origHost)
+                }
+            }
             var status = http?.statusCode ?? (box.data != nil ? 200 : 504)
             var finalData = box.data ?? Data()
             var resolvedURLString = http?.url?.absoluteString ?? finalURL.absoluteString
@@ -1509,6 +1518,7 @@ enum VBookJSRuntime {
                 }
                 _ = cfSem.wait(timeout: .now() + cfBudget + 0.6)
                 if let cfStatus = cfBox.status, let cfData = cfBox.data, !cfData.isEmpty {
+                    SharedDeadHostCache.shared.recordHealthyHost(finalURL.host)
                     status = cfStatus
                     finalData = cfData
                     resolvedURLString = cfBox.url ?? resolvedURLString
@@ -1582,6 +1592,7 @@ enum VBookJSRuntime {
                     bBox.html = snap.html
                     bBox.url = snap.finalURL
                     let navURL = URL(string: snap.finalURL) ?? targetURL
+                    SharedDeadHostCache.shared.recordHealthyHost(navURL.host ?? targetURL.host)
                     var merged = snap.capturedURLs
                     for u in Self.extractEmbeddedMediaAndAPIURLs(fromHTML: snap.html, baseURL: navURL) where !merged.contains(u) {
                         merged.append(u)
@@ -2878,13 +2889,41 @@ enum VBookUpstreamEngine {
         let origin = URL(string: effectiveHost)
 
         var updated = work
+        var detailSkipMarkers: SourceSkipMarkerSpan? = nil
         if let detailFile = pkg.manifest.script["detail"] {
             let detRes = await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost)
             if detRes.ok, case .object(let obj) = detRes.dataJSON {
-                if let name = obj["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { updated.title = name }
-                if let author = obj["author"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty { updated.author = author }
+                detailSkipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: detRes.dataJSON)
+                let detailRaw = obj["detail"]?.string
+                let parsedBlock = EditorialMetadataSanitizer.parseStructuredMetadataBlock(detailRaw)
+
+                if let name = EditorialMetadataSanitizer.cleanText(obj["name"]?.string) {
+                    updated.title = name
+                }
+                if let author = EditorialMetadataSanitizer.cleanText(obj["author"]?.string) ?? parsedBlock.author {
+                    updated.author = author
+                }
+                if let director = EditorialMetadataSanitizer.cleanText(obj["director"]?.string) ?? parsedBlock.director {
+                    updated.director = director
+                }
+                var rawCastInputs: [String] = []
+                for ck in ["cast", "casts", "actors"] {
+                    if let arr = obj[ck]?.array {
+                        for el in arr {
+                            if let s = (el.string ?? el["name"]?.string), !s.isEmpty { rawCastInputs.append(s) }
+                        }
+                    } else if let s = obj[ck]?.string, !s.isEmpty {
+                        rawCastInputs.append(s)
+                    }
+                }
+                let mergedCast = EditorialMetadataSanitizer.cleanPersonList(rawCastInputs + parsedBlock.cast)
+                if !mergedCast.isEmpty {
+                    updated.cast = mergedCast
+                }
                 if let desc = obj["description"]?.string, !desc.isEmpty {
-                    updated.synopsis = DynamicAPIMapper.cleanHTMLText(desc) ?? desc
+                    updated.synopsis = EditorialMetadataSanitizer.cleanText(desc, preserveNewlines: true)
+                        ?? DynamicAPIMapper.cleanHTMLText(desc)
+                        ?? desc
                 }
                 if let cover = obj["cover"]?.string {
                     let rewrittenCover = VBookDomainOverrideRegistry.rewriteString(cover, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
@@ -2893,12 +2932,47 @@ enum VBookUpstreamEngine {
                         registerImageHostHeaders([resolved], refererBase: effectiveHost)
                     }
                 }
-                if let ongoing = obj["ongoing"]?.bool {
+                if let rawBg = obj["backdrop"]?.string ?? obj["banner"]?.string {
+                    let rewrittenBg = VBookDomainOverrideRegistry.rewriteString(rawBg, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                    let resolvedBg = DynamicAPIMapper.resolveAssetURL(rewrittenBg, baseURL: nil, fallbackOrigin: URL(string: bookURL) ?? origin)
+                    updated.backdropURL = EditorialMetadataSanitizer.distinctBackdropURL(resolvedBg, coverURL: updated.coverURL)
+                } else {
+                    updated.backdropURL = EditorialMetadataSanitizer.distinctBackdropURL(updated.backdropURL, coverURL: updated.coverURL)
+                }
+                if let explicitStatus = EditorialMetadataSanitizer.compactStatusBadge(obj["status"]?.string) ?? parsedBlock.status {
+                    updated.status = explicitStatus
+                } else if let ongoing = obj["ongoing"]?.bool {
                     updated.status = ongoing ? "Đang ra" : "Hoàn thành"
                 }
+                if let yr = EditorialMetadataSanitizer.normalizeYear(obj["year"]?.stringified) ?? parsedBlock.year {
+                    updated.year = yr
+                }
+                if let rt = EditorialMetadataSanitizer.normalizeRating(obj["rating"]?.double) ?? parsedBlock.rating {
+                    updated.rating = rt
+                }
+                var rawGenres: [String] = []
                 if let genres = (obj["genres"]?.array ?? obj["tags"]?.array) {
-                    let gNames = genres.compactMap { $0["title"]?.string ?? $0.string }.filter { !$0.isEmpty }
-                    if !gNames.isEmpty { updated.genres = gNames }
+                    rawGenres.append(contentsOf: genres.compactMap { $0["title"]?.string ?? $0["name"]?.string ?? $0.string })
+                }
+                rawGenres.append(contentsOf: parsedBlock.genres)
+                let cleanGenres = EditorialMetadataSanitizer.cleanGenres(rawGenres)
+                if !cleanGenres.isEmpty {
+                    updated.genres = cleanGenres
+                }
+
+                let polishedSub = EditorialMetadataSanitizer.polishedSubtitle(
+                    rawSubtitle: detailRaw ?? updated.subtitle,
+                    title: updated.title,
+                    synopsis: updated.synopsis,
+                    originTitle: parsedBlock.originTitle,
+                    director: updated.director,
+                    author: updated.author,
+                    status: updated.status,
+                    year: updated.year,
+                    genres: updated.genres
+                )
+                if !polishedSub.isEmpty {
+                    updated.subtitle = polishedSub
                 }
             }
         }
@@ -2954,7 +3028,7 @@ enum VBookUpstreamEngine {
             let isCinemaLike = (work.kind == .cinema || work.kind == .shortFilm || work.kind == .shorts)
             var seenPrimaryURLs = Set<String>()
             var ctaCandidates: [(title: String, resolvedURL: String)] = []
-            var chIdx = 0
+            var collectedPrimaryRows: [(title: String, resolvedURL: String, row: JSONValue)] = []
 
             for pageBlock in pageResults {
                 let tocPageURL = URL(string: pageBlock.targetTOC)
@@ -3007,30 +3081,53 @@ enum VBookUpstreamEngine {
                         }
                     }
                     guard seenPrimaryURLs.insert(normResolved).inserted else { continue }
-
-                    let hash = String(StableHash.sha256Hex(of: resolvedURL).prefix(10))
-                    let chapScheme = "vbook://chap|\(zipURL)|\(resolvedURL)"
-                    chapters.append(CatalogItem(
-                        id: "\(work.id)-vb-\(hash)-\(chIdx)",
-                        title: chName,
-                        subtitle: source.name,
-                        kind: work.kind,
-                        symbol: work.kind.symbol,
-                        streamURL: nil,
-                        coverURL: updated.coverURL,
-                        backdropURL: updated.backdropURL,
-                        synopsis: updated.synopsis,
-                        author: updated.author,
-                        genres: updated.genres,
-                        seriesID: work.id,
-                        seriesTitle: updated.title,
-                        episode: chIdx + 1,
-                        detailURL: chapScheme
-                    ))
-                    chIdx += 1
-                    if chapters.count >= 3_500 { break }
+                    collectedPrimaryRows.append((title: chName, resolvedURL: resolvedURL, row: row))
+                    if collectedPrimaryRows.count >= 3_500 { break }
                 }
-                if chapters.count >= 3_500 { break }
+                if collectedPrimaryRows.count >= 3_500 { break }
+            }
+
+            let hasNumberedSiblings = collectedPrimaryRows.contains { entry in
+                EpisodeNumberExtractor.extractExplicitNumber(fromTitle: entry.title, slug: entry.resolvedURL) != nil
+            }
+            for (chIdx, entry) in collectedPrimaryRows.enumerated() {
+                let extractedEp = EpisodeNumberExtractor.extract(
+                    fromTitle: entry.title,
+                    slug: entry.resolvedURL,
+                    hasNumberedSiblings: hasNumberedSiblings,
+                    totalCountInEdition: collectedPrimaryRows.count,
+                    fallbackIndex: chIdx
+                )
+                let rowSkip = SourceSkipMarkerParser.parse(fromJSONValue: entry.row) ?? detailSkipMarkers
+                let hash = String(StableHash.sha256Hex(of: entry.resolvedURL).prefix(10))
+                let chapScheme = "vbook://chap|\(zipURL)|\(entry.resolvedURL)"
+                chapters.append(CatalogItem(
+                    id: "\(work.id)-vb-\(hash)-\(chIdx)",
+                    title: entry.title,
+                    subtitle: source.name,
+                    kind: work.kind,
+                    symbol: work.kind.symbol,
+                    streamURL: nil,
+                    coverURL: updated.coverURL,
+                    backdropURL: updated.backdropURL,
+                    synopsis: updated.synopsis,
+                    year: updated.year,
+                    status: updated.status,
+                    director: updated.director,
+                    author: updated.author,
+                    cast: updated.cast,
+                    genres: updated.genres,
+                    rating: updated.rating,
+                    seriesID: work.id,
+                    seriesTitle: updated.title,
+                    episode: extractedEp,
+                    episodeTotal: collectedPrimaryRows.count,
+                    detailURL: chapScheme,
+                    introStart: rowSkip?.introStart,
+                    introEnd: rowSkip?.introEnd,
+                    outroStart: rowSkip?.outroStart,
+                    outroEnd: rowSkip?.outroEnd
+                ))
             }
 
             // Pass 2: Promote at most 1 distinct valid reader CTA as "Oneshot" ONLY if Pass 1 found 0 primary chapters
@@ -3050,12 +3147,21 @@ enum VBookUpstreamEngine {
                     coverURL: updated.coverURL,
                     backdropURL: updated.backdropURL,
                     synopsis: updated.synopsis,
+                    year: updated.year,
+                    status: updated.status,
+                    director: updated.director,
                     author: updated.author,
+                    cast: updated.cast,
                     genres: updated.genres,
+                    rating: updated.rating,
                     seriesID: work.id,
                     seriesTitle: updated.title,
                     episode: 1,
-                    detailURL: "vbook://chap|\(zipURL)|\(promoted.resolvedURL)"
+                    detailURL: "vbook://chap|\(zipURL)|\(promoted.resolvedURL)",
+                    introStart: detailSkipMarkers?.introStart,
+                    introEnd: detailSkipMarkers?.introEnd,
+                    outroStart: detailSkipMarkers?.outroStart,
+                    outroEnd: detailSkipMarkers?.outroEnd
                 ))
             }
         }
@@ -3080,6 +3186,7 @@ enum VBookUpstreamEngine {
             CloudHTTPAuthRegistry.shared.apply(to: &req)
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse {
+                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? detailPageURL.host)
                 if (200..<300).contains(http.statusCode),
                    let decoded = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8),
                    !decoded.isEmpty {
@@ -3169,12 +3276,21 @@ enum VBookUpstreamEngine {
                 coverURL: updated.coverURL,
                 backdropURL: updated.backdropURL,
                 synopsis: updated.synopsis,
+                year: updated.year,
+                status: updated.status,
+                director: updated.director,
                 author: updated.author,
+                cast: updated.cast,
                 genres: updated.genres,
+                rating: updated.rating,
                 seriesID: work.id,
                 seriesTitle: updated.title,
                 episode: 1,
-                detailURL: "vbook://chap|\(zipURL)|\(bookURL)"
+                detailURL: "vbook://chap|\(zipURL)|\(bookURL)",
+                introStart: detailSkipMarkers?.introStart,
+                introEnd: detailSkipMarkers?.introEnd,
+                outroStart: detailSkipMarkers?.outroStart,
+                outroEnd: detailSkipMarkers?.outroEnd
             ))
         }
 
@@ -3200,7 +3316,10 @@ enum VBookUpstreamEngine {
             }
             return noFragment
         }()
-        return DynamicAPIMapper.resolveAssetURL(cleanToken, baseURL: nil, fallbackOrigin: fallbackOrigin)
+        guard let resolved = DynamicAPIMapper.resolveAssetURL(cleanToken, baseURL: nil, fallbackOrigin: fallbackOrigin) else {
+            return nil
+        }
+        return MangaImageURLUpgrader.upgrade(resolved).primaryURL
     }
 
     /// Resolves comic page URLs from `vbook://chap|<zipURL>|<chapURL>`
@@ -3247,13 +3366,17 @@ enum VBookUpstreamEngine {
         var out: [String] = []
         if res.ok {
             if let arr = res.dataJSON.array {
+                let imageKeys = ["link", "url", "src", "data", "image"]
                 for entry in arr {
-                    let rawLink = entry.string
-                        ?? entry["link"]?.string
-                        ?? entry["url"]?.string
-                        ?? entry["src"]?.string
-                        ?? entry["data"]?.string
-                        ?? entry["image"]?.string
+                    var rawLink: String? = entry.string
+                    if rawLink == nil {
+                        for ik in imageKeys {
+                            if let s = entry[ik]?.string, !s.isEmpty {
+                                rawLink = s
+                                break
+                            }
+                        }
+                    }
                     guard let rawLink,
                           let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: pageURLObj ?? origin),
                           !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) else { continue }
@@ -3289,6 +3412,7 @@ enum VBookUpstreamEngine {
             CloudHTTPAuthRegistry.shared.apply(to: &req)
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse {
+                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? pageURL.host)
                 let html = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) ?? ""
                 fetchedHTML = html
                 let resolvedPageURL = http.url ?? pageURL
@@ -3419,6 +3543,7 @@ enum VBookUpstreamEngine {
         let subtitles: [(label: String, url: String)]
         let webCandidates: [VBookWebPlayerCandidate]
         let prefersWebView: Bool
+        let skipMarkers: SourceSkipMarkerSpan?
 
         init(
             streamURL: String?,
@@ -3427,7 +3552,8 @@ enum VBookUpstreamEngine {
             mirrorHeaders: [String: [String: String]] = [:],
             subtitles: [(label: String, url: String)] = [],
             webCandidates: [VBookWebPlayerCandidate],
-            prefersWebView: Bool
+            prefersWebView: Bool,
+            skipMarkers: SourceSkipMarkerSpan? = nil
         ) {
             self.streamURL = streamURL
             self.headers = headers
@@ -3436,6 +3562,7 @@ enum VBookUpstreamEngine {
             self.subtitles = subtitles
             self.webCandidates = webCandidates
             self.prefersWebView = prefersWebView
+            self.skipMarkers = skipMarkers
         }
     }
 
@@ -3507,11 +3634,81 @@ enum VBookUpstreamEngine {
         return nil
     }
 
+    static let trackSchemePrefix = "vbook://track|"
+
+    static func isTrackScheme(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return raw.hasPrefix(trackSchemePrefix)
+    }
+
+    private static func makeLazyTrackScheme(zipURL: String, effectiveHost: String, track: JSONValue) -> String? {
+        guard let data = try? JSONEncoder().encode(track), !data.isEmpty else { return nil }
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "\(trackSchemePrefix)\(zipURL)|\(effectiveHost)|\(b64)"
+    }
+
+    private static func unpackTrackScheme(_ schemeURL: String) async -> (LoadedVBookPackage, String, String, JSONValue)? {
+        guard schemeURL.hasPrefix(trackSchemePrefix) else { return nil }
+        let stripped = String(schemeURL.dropFirst(trackSchemePrefix.count))
+        let parts = stripped.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[2].isEmpty else { return nil }
+        let zipURL = parts[0]
+        guard let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL),
+              let jsonData = VBookJSRuntime.decodeFlexibleBase64(parts[2]),
+              let trackJSON = JSONValue.decodeFast(from: jsonData) else {
+            return nil
+        }
+        let registryHost = VBookDomainOverrideRegistry.shared.effectiveBaseHost(for: pkg, zipURL: zipURL)
+        let savedHost = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHost: String = {
+            if !registryHost.isEmpty { return registryHost }
+            if !savedHost.isEmpty { return RuntimeDomainRedirectRegistry.shared.rewriteURLString(savedHost) }
+            return ""
+        }()
+        return (pkg, zipURL, effectiveHost, trackJSON)
+    }
+
+    /// Resolves a lazy `vbook://track|<zipURL>|<effectiveHost>|<base64(trackJSON)>` backup mirror on demand
+    /// when the user switches servers or auto-failover triggers.
+    static func resolveTrack(_ trackSchemeURL: String) async -> VBookResolvedTrack? {
+        if isTrackScheme(trackSchemeURL) {
+            guard let (pkg, zipURL, effectiveHost, trackJSON) = await unpackTrackScheme(trackSchemeURL) else {
+                return nil
+            }
+            let initialSkip = SourceSkipMarkerParser.parse(fromJSONValue: trackJSON)
+            return await resolveTracksCore(
+                pkg: pkg,
+                zipURL: zipURL,
+                effectiveHost: effectiveHost,
+                tracks: [trackJSON],
+                initialSkipMarkers: initialSkip
+            )
+        }
+        if trackSchemeURL.hasPrefix("vbook://chap|") {
+            return await resolvePlayableTrackDetailed(detailSchemeURL: trackSchemeURL)
+        }
+        return nil
+    }
+
+    static func resolveTrack(trackSchemeURL: String) async -> VBookResolvedTrack? {
+        await resolveTrack(trackSchemeURL)
+    }
+
+    static func resolveTrack(detailSchemeURL: String) async -> VBookResolvedTrack? {
+        await resolveTrack(detailSchemeURL)
+    }
+
     /// Full vBook video/audio resolver supporting `native` HLS/MP4, inline `#EXTM3U` / `data:` playlists,
-    /// `webview`/`iframe` players (RoPhim, HHPanda, Bilibili TV), and JSON-wrapped inline HTML embeds (Phim AI Hot),
-    /// with per-mirror headers, subtitles, and clean WebView fallback.
+    /// `webview`/`iframe` players (RoPhim, HHPanda, Bilibili TV), JSON-wrapped inline HTML embeds (Phim AI Hot),
+    /// and lazy `vbook://track|...` backup mirror descriptors (avoiding serial 8-mirror `track.js` latency).
     static func resolvePlayableTrackDetailed(detailSchemeURL: String) async -> VBookResolvedTrack? {
-        guard let (pkg, _, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
+        if isTrackScheme(detailSchemeURL) {
+            return await resolveTrack(detailSchemeURL)
+        }
+        guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return nil }
         let chapRes = await VBookJSRuntime.executeScript(
             named: chapFile,
@@ -3528,12 +3725,44 @@ enum VBookUpstreamEngine {
         }()
         guard !tracks.isEmpty else { return nil }
 
+        let chapSkip = SourceSkipMarkerParser.parse(fromJSONValue: chapRes.dataJSON)
+        return await resolveTracksCore(
+            pkg: pkg,
+            zipURL: zipURL,
+            effectiveHost: effectiveHost,
+            tracks: tracks,
+            initialSkipMarkers: chapSkip
+        )
+    }
+
+    private static let rejectedVBookSubtitleKinds: Set<String> = [
+        "thumbnails", "thumbnail", "chapters", "chapter", "metadata", "sprites", "sprite"
+    ]
+
+    private static func resolveTracksCore(
+        pkg: LoadedVBookPackage,
+        zipURL: String,
+        effectiveHost: String,
+        tracks: [JSONValue],
+        initialSkipMarkers: SourceSkipMarkerSpan?
+    ) async -> VBookResolvedTrack? {
         let trackFile = pkg.manifest.script["track"]
         var resolvedURLs: [String] = []
         var mirrorHeaders: [String: [String: String]] = [:]
         var subtitles: [(label: String, url: String)] = []
         var webCandidates: [VBookWebPlayerCandidate] = []
         var firstHeaders: [String: String] = [:]
+        var skipMarkers: SourceSkipMarkerSpan? = initialSkipMarkers
+        var lazyBackupMirrors: [String] = []
+
+        func firstTrackString(in val: JSONValue, keys: [String]) -> String? {
+            for k in keys {
+                if let s = val[k]?.string, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return s
+                }
+            }
+            return nil
+        }
 
         func extractHeaders(from obj: [String: JSONValue]) -> [String: String] {
             var out: [String: String] = [:]
@@ -3558,26 +3787,71 @@ enum VBookUpstreamEngine {
         }
 
         func extractSubtitles(from obj: [String: JSONValue]) {
-            let subArrays: [[JSONValue]] = [
-                obj["subtitles"]?.array,
-                obj["subs"]?.array,
-                obj["captions"]?.array,
-                obj["tracks"]?.array
-            ].compactMap { $0 }
-            for arr in subArrays {
-                for item in arr {
-                    let kind = (item["kind"]?.string ?? item["type"]?.string ?? "").lowercased()
-                    let rawSub = item["file"]?.string ?? item["url"]?.string ?? item["src"]?.string ?? ""
-                    let cleanSub = cleanTrackURL(rawSub, effectiveHost: effectiveHost)
-                    guard cleanSub.hasPrefix("http://") || cleanSub.hasPrefix("https://") else { continue }
-                    let lowerSub = cleanSub.lowercased()
-                    let looksSub = kind.contains("sub") || kind.contains("caption")
-                        || lowerSub.contains(".vtt") || lowerSub.contains(".srt") || lowerSub.contains(".ass")
-                    guard looksSub else { continue }
-                    let label = item["label"]?.string ?? item["title"]?.string ?? item["lang"]?.string ?? "Phụ đề"
-                    if !subtitles.contains(where: { $0.url == cleanSub }) {
-                        subtitles.append((label: label, url: cleanSub))
+            let subUrlKeys = ["file", "url", "src", "subUrl", "vtt", "srt"]
+            let containerKeys = ["subtitles", "subs", "captions", "tracks", "subtitle", "sub", "subUrl", "vtt", "srt"]
+
+            func isSpriteImage(_ lowerURL: String) -> Bool {
+                let pathOnly = lowerURL.components(separatedBy: "?").first ?? lowerURL
+                return pathOnly.hasSuffix(".jpg")
+                    || pathOnly.hasSuffix(".jpeg")
+                    || pathOnly.hasSuffix(".png")
+                    || pathOnly.hasSuffix(".webp")
+                    || pathOnly.hasSuffix(".gif")
+            }
+
+            func appendSubtitle(rawURL: String, labelHint: String?, kindHint: String?) {
+                if let k = kindHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !k.isEmpty,
+                   (rejectedVBookSubtitleKinds.contains(k) || k.contains("thumbnail") || k.contains("sprite")) {
+                    return
+                }
+                let cleanSub = cleanTrackURL(rawURL, effectiveHost: effectiveHost)
+                let lowerSub = cleanSub.lowercased()
+                guard lowerSub.hasPrefix("http://") || lowerSub.hasPrefix("https://") else { return }
+                guard !isSpriteImage(lowerSub) else { return }
+                let label = (labelHint?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty) ?? "Phụ đề"
+                if !subtitles.contains(where: { $0.url == cleanSub }) {
+                    subtitles.append((label: label, url: cleanSub))
+                }
+            }
+
+            func parseSubNode(_ node: JSONValue, fallbackLabel: String? = nil) {
+                switch node {
+                case .string(let s):
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        appendSubtitle(rawURL: trimmed, labelHint: fallbackLabel, kindHint: nil)
                     }
+                case .object(let dict):
+                    let kindVal = dict["kind"]?.string ?? dict["type"]?.string
+                    var pickedURL = ""
+                    for uk in subUrlKeys {
+                        if let u = dict[uk]?.string, !u.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            pickedURL = u
+                            break
+                        }
+                    }
+                    if !pickedURL.isEmpty {
+                        let lbl = dict["label"]?.string ?? dict["title"]?.string ?? dict["name"]?.string
+                        let lang = dict["lang"]?.string ?? dict["language"]?.string ?? dict["srclang"]?.string
+                        appendSubtitle(rawURL: pickedURL, labelHint: lbl ?? lang ?? fallbackLabel, kindHint: kindVal)
+                    } else {
+                        for (langKey, subVal) in dict {
+                            parseSubNode(subVal, fallbackLabel: langKey)
+                        }
+                    }
+                case .array(let arr):
+                    for el in arr {
+                        parseSubNode(el, fallbackLabel: fallbackLabel)
+                    }
+                default:
+                    break
+                }
+            }
+
+            for key in containerKeys {
+                if let val = obj[key] {
+                    parseSubNode(val)
                 }
             }
         }
@@ -3598,10 +3872,29 @@ enum VBookUpstreamEngine {
             }
         }
 
+        func mergeWithLazyMirrors(_ immediateMirrors: [String], excluding primaryURL: String?) -> [String] {
+            var merged: [String] = []
+            var seen = Set<String>()
+            if let primaryURL, !primaryURL.isEmpty {
+                seen.insert(primaryURL)
+            }
+            for m in immediateMirrors where !m.isEmpty && seen.insert(m).inserted {
+                merged.append(m)
+            }
+            for lazyM in lazyBackupMirrors where !lazyM.isEmpty && seen.insert(lazyM).inserted {
+                merged.append(lazyM)
+            }
+            return merged
+        }
+
         func recordResolved(rawData: String, headers: [String: String], declaredType: String?, hostHint: String?, title: String) async {
             // 1) Inline `#EXTM3U` or `data:application/vnd.apple.mpegurl;base64,...` playlist directly returned by script
             if let inlineM3U8 = extractInlineM3U8Content(rawData) {
-                let baseStr = hostHint ?? headers["Referer"] ?? (effectiveHost.isEmpty ? "https://localhost/" : (effectiveHost + "/"))
+                if skipMarkers == nil {
+                    skipMarkers = SourceSkipMarkerParser.parseHLSDateRanges(inlineM3U8)
+                }
+                let fallbackHost = effectiveHost.isEmpty ? "https://localhost/" : (effectiveHost + "/")
+                let baseStr = hostHint ?? headers["Referer"] ?? fallbackHost
                 let baseURL = URL(string: baseStr) ?? URL(string: "https://localhost/")!
                 if let localURL = await LocalHLSProxyServer.shared.registerInlinePlaylist(
                     m3u8Text: inlineM3U8,
@@ -3619,10 +3912,14 @@ enum VBookUpstreamEngine {
             let trimmed = cleanTrackURL(rawData, effectiveHost: effectiveHost)
             guard !trimmed.isEmpty else { return }
             let lowerType = (declaredType ?? "").lowercased()
-            let base = hostHint ?? headers["Referer"] ?? (effectiveHost.isEmpty ? nil : (effectiveHost + "/"))
+            let fallbackBase: String? = effectiveHost.isEmpty ? nil : (effectiveHost + "/")
+            let base = hostHint ?? headers["Referer"] ?? fallbackBase
 
             // 2) JSON-wrapped inline HTML/embed payload (e.g. Phim AI Hot: JSON.stringify({ data: "<iframe...>", host, embed }))
-            if trimmed.hasPrefix("{"), let parsed = JSONValue.decodeFast(from: Data(trimmed.utf8))?.object {
+            if trimmed.hasPrefix("{"), let parsedVal = JSONValue.decodeFast(from: Data(trimmed.utf8)), case .object(let parsed) = parsedVal {
+                if skipMarkers == nil {
+                    skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: parsedVal)
+                }
                 extractSubtitles(from: parsed)
                 let html = parsed["data"]?.string ?? parsed["html"]?.string
                 let embed = parsed["embed"]?.string.map { cleanTrackURL($0, effectiveHost: effectiveHost) }
@@ -3684,11 +3981,15 @@ enum VBookUpstreamEngine {
             }
         }
 
-        for (idx, tr) in tracks.prefix(8).enumerated() {
+        let candidateTracks = Array(tracks.prefix(8))
+        for (idx, tr) in candidateTracks.enumerated() {
+            if skipMarkers == nil {
+                skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: tr)
+            }
             if let trObj = tr.object { extractSubtitles(from: trObj) }
             let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
-            let directTrackURL = tr["url"]?.string ?? tr["file"]?.string ?? tr["src"]?.string ?? tr["data"]?.string ?? tr.string ?? ""
+            let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
             let trackData = tr["data"]?.string ?? tr.string ?? directTrackURL
             let trType = tr["type"]?.string
             guard !trackData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
@@ -3702,19 +4003,25 @@ enum VBookUpstreamEngine {
                     overrideBaseHost: effectiveHost
                 )
                 if trRes.ok {
+                    if skipMarkers == nil {
+                        skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: trRes.dataJSON)
+                    }
                     if case .object(let obj) = trRes.dataJSON {
                         extractSubtitles(from: obj)
                         let hdrs = extractHeaders(from: obj)
                         let hostHint = obj["host"]?.string
-                        if let stream = obj["data"]?.string ?? obj["url"]?.string ?? obj["file"]?.string ?? obj["src"]?.string {
+                        if let stream = firstTrackString(in: trRes.dataJSON, keys: ["data", "url", "file", "src"]) {
                             await recordResolved(rawData: stream, headers: hdrs, declaredType: obj["type"]?.string ?? trType, hostHint: hostHint, title: serverLabel)
                             handledByTrackScript = true
                         } else if let nestedArr = obj["data"]?.array ?? obj["tracks"]?.array ?? obj["sources"]?.array {
                             for (nIdx, item) in nestedArr.enumerated() {
+                                if skipMarkers == nil {
+                                    skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: item)
+                                }
                                 if let itemObj = item.object { extractSubtitles(from: itemObj) }
                                 let itemHdrs = item.object.map(extractHeaders) ?? hdrs
                                 let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
-                                if let s = item.string ?? item["data"]?.string ?? item["url"]?.string ?? item["file"]?.string {
+                                if let s = item.string ?? firstTrackString(in: item, keys: ["data", "url", "file", "src"]) {
                                     await recordResolved(rawData: s, headers: itemHdrs.isEmpty ? hdrs : itemHdrs, declaredType: item["type"]?.string ?? obj["type"]?.string, hostHint: item["host"]?.string ?? hostHint, title: nTitle)
                                     handledByTrackScript = true
                                 }
@@ -3722,10 +4029,13 @@ enum VBookUpstreamEngine {
                         }
                     } else if let arr = trRes.dataJSON.array {
                         for (nIdx, item) in arr.enumerated() {
+                            if skipMarkers == nil {
+                                skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: item)
+                            }
                             if let itemObj = item.object { extractSubtitles(from: itemObj) }
                             let hdrs = item.object.map(extractHeaders) ?? [:]
                             let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
-                            if let s = item.string ?? item["data"]?.string ?? item["url"]?.string ?? item["file"]?.string {
+                            if let s = item.string ?? firstTrackString(in: item, keys: ["data", "url", "file", "src"]) {
                                 await recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? trType, hostHint: item["host"]?.string, title: nTitle)
                                 handledByTrackScript = true
                             }
@@ -3742,19 +4052,33 @@ enum VBookUpstreamEngine {
                 let hdrs = tr.object.map(extractHeaders) ?? (effectiveHost.isEmpty ? [:] : ["Referer": effectiveHost + "/"])
                 await recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
             }
+
+            // Once the primary/first playable track resolves (`!resolvedURLs.isEmpty` or `!webCandidates.isEmpty`),
+            // DO NOT serially run `track.js` for the remaining backup mirrors! Encode remaining tracks lazily as `vbook://track|...`.
+            if !resolvedURLs.isEmpty || !webCandidates.isEmpty {
+                if idx + 1 < candidateTracks.count {
+                    for remTrack in candidateTracks[(idx + 1)...] {
+                        if let lazyScheme = makeLazyTrackScheme(zipURL: zipURL, effectiveHost: effectiveHost, track: remTrack) {
+                            lazyBackupMirrors.append(lazyScheme)
+                        }
+                    }
+                }
+                break
+            }
         }
 
-        // If native streams exist, return immediately (with webCandidates, mirrorHeaders & subtitles preserved).
+        // If native streams exist, return immediately (with lazy backup mirrors, webCandidates, mirrorHeaders, subtitles & skipMarkers preserved).
         if let first = resolvedURLs.first {
             let primaryHdrs = mirrorHeaders[first] ?? firstHeaders
             return VBookResolvedTrack(
                 streamURL: first,
                 headers: primaryHdrs,
-                mirrors: Array(resolvedURLs.dropFirst()),
+                mirrors: mergeWithLazyMirrors(Array(resolvedURLs.dropFirst()), excluding: first),
                 mirrorHeaders: mirrorHeaders,
                 subtitles: subtitles,
                 webCandidates: webCandidates,
-                prefersWebView: false
+                prefersWebView: false,
+                skipMarkers: skipMarkers
             )
         }
 
@@ -3823,11 +4147,12 @@ enum VBookUpstreamEngine {
                     return VBookResolvedTrack(
                         streamURL: primaryStr,
                         headers: driveHdrs,
-                        mirrors: extraMirrors,
+                        mirrors: mergeWithLazyMirrors(extraMirrors, excluding: primaryStr),
                         mirrorHeaders: mirrorHeaders,
                         subtitles: subtitles,
                         webCandidates: webCandidates,
-                        prefersWebView: false
+                        prefersWebView: false,
+                        skipMarkers: skipMarkers
                     )
                 }
                 if let dlURL = DrivePublicResolver.directDownload(fileID: fileID, resourceKey: rk) ?? URL(string: urlString) {
@@ -3838,11 +4163,12 @@ enum VBookUpstreamEngine {
                         return VBookResolvedTrack(
                             streamURL: directStr,
                             headers: driveHdrs,
-                            mirrors: [],
+                            mirrors: mergeWithLazyMirrors([], excluding: directStr),
                             mirrorHeaders: mirrorHeaders,
                             subtitles: subtitles,
                             webCandidates: webCandidates,
-                            prefersWebView: false
+                            prefersWebView: false,
+                            skipMarkers: skipMarkers
                         )
                     }
                 }
@@ -3858,16 +4184,17 @@ enum VBookUpstreamEngine {
                 return VBookResolvedTrack(
                     streamURL: urlString,
                     headers: directHdrs,
-                    mirrors: [],
+                    mirrors: mergeWithLazyMirrors([], excluding: urlString),
                     mirrorHeaders: mirrorHeaders,
                     subtitles: subtitles,
                     webCandidates: webCandidates,
-                    prefersWebView: false
+                    prefersWebView: false,
+                    skipMarkers: skipMarkers
                 )
             }
 
             // 3) Known native embed extractors (YouTube, Abyss/Hydrax, StreamVSMov, StreamC)
-            if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlString, headers: baseHdrs),
+            if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlString, headers: baseHdrs, skipMarkers: skipMarkers),
                !known.streamURL.isEmpty,
                !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
                 var mergedHdrs = baseHdrs
@@ -3883,11 +4210,12 @@ enum VBookUpstreamEngine {
                 return VBookResolvedTrack(
                     streamURL: known.streamURL,
                     headers: mergedHdrs,
-                    mirrors: [],
+                    mirrors: mergeWithLazyMirrors([], excluding: known.streamURL),
                     mirrorHeaders: mirrorHeaders,
                     subtitles: subtitles,
                     webCandidates: webCandidates,
-                    prefersWebView: false
+                    prefersWebView: false,
+                    skipMarkers: known.skipMarkers ?? skipMarkers
                 )
             }
         }
@@ -3896,11 +4224,12 @@ enum VBookUpstreamEngine {
             return VBookResolvedTrack(
                 streamURL: nil,
                 headers: webCandidates.first?.headers ?? [:],
-                mirrors: [],
+                mirrors: mergeWithLazyMirrors([], excluding: nil),
                 mirrorHeaders: mirrorHeaders,
                 subtitles: subtitles,
                 webCandidates: webCandidates,
-                prefersWebView: true
+                prefersWebView: true,
+                skipMarkers: skipMarkers
             )
         }
 
@@ -3917,11 +4246,12 @@ enum VBookUpstreamEngine {
                 return VBookResolvedTrack(
                     streamURL: sniffed.streamURL,
                     headers: hdrs,
-                    mirrors: [],
+                    mirrors: mergeWithLazyMirrors([], excluding: sniffed.streamURL),
                     mirrorHeaders: mirrorHeaders,
                     subtitles: subtitles,
                     webCandidates: webCandidates,
-                    prefersWebView: false
+                    prefersWebView: false,
+                    skipMarkers: skipMarkers
                 )
             }
         }
@@ -3929,11 +4259,12 @@ enum VBookUpstreamEngine {
         return VBookResolvedTrack(
             streamURL: nil,
             headers: webCandidates.first?.headers ?? [:],
-            mirrors: [],
+            mirrors: mergeWithLazyMirrors([], excluding: nil),
             mirrorHeaders: mirrorHeaders,
             subtitles: subtitles,
             webCandidates: webCandidates,
-            prefersWebView: true
+            prefersWebView: true,
+            skipMarkers: skipMarkers
         )
     }
 
@@ -3973,10 +4304,11 @@ enum VBookUpstreamEngine {
         out.reserveCapacity(arr.count)
 
         for (idx, row) in arr.enumerated() {
-            guard let name = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+            guard let rawName = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty,
                   let rawLink = row["link"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty else {
                 continue
             }
+            let name = EditorialMetadataSanitizer.cleanText(rawName) ?? rawName
             let rewrittenLink = VBookDomainOverrideRegistry.rewriteString(rawLink, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
             let rowHostStr = row["host"]?.string.map {
                 VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
@@ -3987,29 +4319,86 @@ enum VBookUpstreamEngine {
                 VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
             }
             let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: nil, fallbackOrigin: rowOrigin)
+            let rawBackdrop = (row["backdrop"]?.string ?? row["banner"]?.string)?.components(separatedBy: "#").first.map {
+                VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+            }
+            let resolvedBackdropRaw = DynamicAPIMapper.resolveAssetURL(rawBackdrop, baseURL: nil, fallbackOrigin: rowOrigin)
+            let resolvedBackdrop = EditorialMetadataSanitizer.distinctBackdropURL(resolvedBackdropRaw, coverURL: resolvedCover)
+
             let itemKind: MediaKind = {
                 if row["type"]?.string?.lowercased() == "short" { return .shorts }
                 return defaultKind
             }()
-            let rowGenres: [String] = (row["genres"]?.array ?? row["tags"]?.array ?? []).compactMap {
+
+            let rawDesc = row["description"]?.string
+            let rawDetail = row["detail"]?.string
+            let parsedMeta = EditorialMetadataSanitizer.parseStructuredMetadataBlock(rawDetail ?? rawDesc)
+
+            let cleanSynopsis = EditorialMetadataSanitizer.cleanText(rawDesc, preserveNewlines: true)
+            let rowAuthor = EditorialMetadataSanitizer.cleanText(row["author"]?.string) ?? parsedMeta.author
+            let rowDirector = EditorialMetadataSanitizer.cleanText(row["director"]?.string) ?? parsedMeta.director
+            var rawCastInputs: [String] = []
+            for ck in ["cast", "casts", "actors"] {
+                if let arrCast = row[ck]?.array {
+                    for el in arrCast {
+                        if let s = (el.string ?? el["name"]?.string), !s.isEmpty { rawCastInputs.append(s) }
+                    }
+                } else if let s = row[ck]?.string, !s.isEmpty {
+                    rawCastInputs.append(s)
+                }
+            }
+            let rowCast = EditorialMetadataSanitizer.cleanPersonList(rawCastInputs + parsedMeta.cast)
+
+            let rawRowGenres: [String] = (row["genres"]?.array ?? row["tags"]?.array ?? []).compactMap {
                 $0.string ?? $0["title"]?.string ?? $0["name"]?.string
             }
+            let rowGenres = EditorialMetadataSanitizer.cleanGenres(rawRowGenres + parsedMeta.genres)
+            let rowStatus = EditorialMetadataSanitizer.compactStatusBadge(row["status"]?.string) ?? parsedMeta.status
+            let rowYear = EditorialMetadataSanitizer.normalizeYear(row["year"]?.stringified) ?? parsedMeta.year
+            let rowRating = EditorialMetadataSanitizer.normalizeRating(row["rating"]?.double) ?? parsedMeta.rating
+            let rowBadge = EditorialMetadataSanitizer.compactStatusBadge(row["tag"]?.string ?? row["badge"]?.string)
+
+            let polishedSub = EditorialMetadataSanitizer.polishedSubtitle(
+                rawSubtitle: rawDetail ?? rawDesc,
+                title: name,
+                synopsis: cleanSynopsis,
+                originTitle: parsedMeta.originTitle,
+                director: rowDirector,
+                author: rowAuthor,
+                status: rowStatus ?? rowBadge,
+                year: rowYear,
+                genres: rowGenres
+            )
+            let finalSubtitle = polishedSub.isEmpty ? pkg.manifest.metadata.name : polishedSub
+            let rowSkip = SourceSkipMarkerParser.parse(fromJSONValue: row)
+
             let hash = String(StableHash.sha256Hex(of: resolvedLink).prefix(10))
             let trimmedSeriesID = "\(upstreamID)-\(hash)".trimmingCharacters(in: .whitespacesAndNewlines)
             out.append(CatalogItem(
                 id: "\(upstreamID)-vb-\(hash)-\(idx)",
                 title: name,
-                subtitle: row["description"]?.string ?? pkg.manifest.metadata.name,
+                subtitle: finalSubtitle,
                 kind: itemKind,
                 symbol: itemKind.symbol,
                 streamURL: nil,
                 coverURL: resolvedCover,
-                synopsis: row["description"]?.string,
+                backdropURL: resolvedBackdrop,
+                synopsis: cleanSynopsis,
+                year: rowYear,
+                status: rowStatus,
+                director: rowDirector,
+                author: rowAuthor,
+                cast: rowCast,
                 genres: rowGenres,
-                badge: row["tag"]?.string,
+                rating: rowRating,
+                badge: rowBadge,
                 seriesID: trimmedSeriesID,
                 seriesTitle: name,
-                detailURL: resolvedLink
+                detailURL: resolvedLink,
+                introStart: rowSkip?.introStart,
+                introEnd: rowSkip?.introEnd,
+                outroStart: rowSkip?.outroStart,
+                outroEnd: rowSkip?.outroEnd
             ))
         }
         return out

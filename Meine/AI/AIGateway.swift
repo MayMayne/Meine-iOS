@@ -28,7 +28,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
 
     var isTTSOnly: Bool {
         switch self {
-        case .elevenLabs, .azureSpeech, .localPiper, .localKokoro, .localXTTS, .localOnDevice: return true
+        case .elevenLabs, .azureSpeech, .localPiper, .localKokoro, .localXTTS: return true
         default: return false
         }
     }
@@ -44,7 +44,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         case .localPiper: return "http://192.168.1.10:5000"
         case .localKokoro: return "http://192.168.1.10:8880"
         case .localXTTS: return "http://192.168.1.10:8020"
-        case .localOnDevice: return "localai://ttsvn"
+        case .localOnDevice: return "localai://ondevice"
         }
     }
 
@@ -59,7 +59,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         case .localPiper: return "vi_VN-vais1000-medium"
         case .localKokoro: return "kokoro-v1"
         case .localXTTS: return "xtts_v2"
-        case .localOnDevice: return "ttsvn-vits"
+        case .localOnDevice: return "apple-nmt-local"
         }
     }
 }
@@ -84,7 +84,7 @@ enum AIModelCapability: String, Codable, Sendable, CaseIterable {
     static func classify(modelID: String, vendor: AIProviderVendor?) -> AIModelCapability {
         if let vendor {
             switch vendor {
-            case .elevenLabs, .azureSpeech, .localTTS, .localOnDevice:
+            case .elevenLabs, .azureSpeech, .localTTS:
                 return .speech
             default:
                 break
@@ -97,7 +97,7 @@ enum AIModelCapability: String, Codable, Sendable, CaseIterable {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return .text }
         let speechTokens = [
-            "tts", "speech", "kokoro", "piper", "xtts", "eleven_",
+            "tts", "ttsvn", "vieneu", "speech", "kokoro", "piper", "xtts", "eleven_",
             "neural", "playai-tts", "cosyvoice", "fish-speech",
             "orpheus", "chatterbox", "bark", "audio-preview", "voice"
         ]
@@ -866,6 +866,39 @@ actor AIGatewayClient {
     ) async throws -> [MangaBubbleStructuredTranslation] {
         guard !bubbles.isEmpty else { return [] }
         let cfg = overrideConfig ?? config
+        if cfg.provider == .localOnDevice {
+            let rawTexts = bubbles.map(\.text)
+            let translated = try await OnDeviceLocalTextAIEngine.shared.translateBatch(
+                segments: rawTexts,
+                targetLanguageName: targetLanguage,
+                context: storyContext
+            )
+            return bubbles.enumerated().map { idx, inp in
+                let candidate = translated.indices.contains(idx)
+                    ? translated[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                let txt = candidate.isEmpty ? inp.text : candidate
+                let styled = MangaBubbleStyleClassifier.classify(
+                    originalText: inp.text,
+                    translatedText: txt,
+                    shape: inp.shape,
+                    bgLuminance: inp.isDarkBg ? 0.1 : 0.95,
+                    bgConfidence: inp.shape == .floating ? 0.35 : 0.9,
+                    relativeScale: inp.relativeScale
+                )
+                return MangaBubbleStructuredTranslation(
+                    index: inp.index,
+                    translatedText: txt,
+                    role: styled.role,
+                    fontID: nil,
+                    emphasis: styled.emphasis,
+                    alignment: styled.alignment,
+                    outline: styled.outline,
+                    skipOverlay: styled.skipOverlay
+                )
+            }
+        }
+
         if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
             throw AIGatewayError.transport("Model hiện tại (\(cfg.model)) là model giọng nói (TTS), không dùng để dịch chữ. Hãy chọn model văn bản trong AI Gateway.")
         }
@@ -983,6 +1016,15 @@ actor AIGatewayClient {
         let cleanPhrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPhrase.isEmpty else { return "" }
         let cfg = overrideConfig ?? config
+        if cfg.provider == .localOnDevice {
+            let batch = try await OnDeviceLocalTextAIEngine.shared.translateBatch(
+                segments: [cleanPhrase],
+                targetLanguageName: "tiếng Việt",
+                sourceLanguageHint: sourceLanguage,
+                context: context
+            )
+            return batch.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? cleanPhrase
+        }
 
         var systemLines: [String] = [
             "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Dịch câu thoại từ \(sourceLanguage) sang tiếng Việt tự nhiên, ngắn gọn (tối đa 2 dòng), đúng sắc thái nhân vật.",
@@ -1059,6 +1101,19 @@ actor AIGatewayClient {
         relaxedParams: Bool = false,
         allowAuthRefresh: Bool = true
     ) async throws -> String {
+        if cfg.provider == .localOnDevice {
+            do {
+                return try await OnDeviceLocalTextAIEngine.shared.completeSemanticPrompt(
+                    system: system,
+                    user: user,
+                    jsonMode: jsonMode
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw AIGatewayError.transport(error.localizedDescription)
+            }
+        }
         let url = try translateEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 
@@ -1395,6 +1450,19 @@ actor AIGatewayClient {
     ) async throws -> [String] {
         if segments.isEmpty { return [] }
         let cfg = overrideConfig ?? config
+        if cfg.provider == .localOnDevice {
+            do {
+                return try await OnDeviceLocalTextAIEngine.shared.translateBatch(
+                    segments: segments,
+                    targetLanguageName: targetLanguageName,
+                    context: context
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw AIGatewayError.transport(error.localizedDescription)
+            }
+        }
         let url = try translateEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 
@@ -1904,6 +1972,14 @@ actor AIGatewayClient {
     ) async throws -> [TranscribedAudioSegment] {
         let cfg = overrideConfig ?? config
         guard !wavData.isEmpty else { return [] }
+        if cfg.provider == .localOnDevice {
+            return try await Self.transcribeWAVWithLocalSenseVoice(
+                wavData: wavData,
+                language: language,
+                translateToVietnamese: translateToVietnamese,
+                context: context
+            )
+        }
         let trimmedBase = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let lowerBase = trimmedBase.lowercased()
         let usesGeminiOrAntigravityEndpoint = cfg.provider == .gemini
@@ -1998,6 +2074,67 @@ actor AIGatewayClient {
                 config: cfg
             )
         }
+    }
+
+    private static func transcribeWAVWithLocalSenseVoice(
+        wavData: Data,
+        language: String?,
+        translateToVietnamese: Bool,
+        context: StoryAIContext?
+    ) async throws -> [TranscribedAudioSegment] {
+        // Parse 16-bit PCM mono 16kHz WAV payload (standard 44-byte RIFF header)
+        guard wavData.count > 64 else { return [] }
+        let dataOffset = 44
+        let sampleCount = (wavData.count - dataOffset) / 2
+        guard sampleCount >= 3_200 else { return [] }
+
+        var samples = [Float](repeating: 0, count: sampleCount)
+        wavData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<sampleCount {
+                let lo = UInt16(base[dataOffset + i * 2])
+                let hi = UInt16(base[dataOffset + i * 2 + 1])
+                let s = Int16(bitPattern: lo | (hi << 8))
+                samples[i] = Float(s) * scale
+            }
+        }
+
+        let durationSec = Double(sampleCount) / 16_000.0
+        guard let rawText = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
+            samples16kMono: samples,
+            languageCode: language ?? "auto"
+        ), !rawText.isEmpty, !isLikelyHallucinatedTranscript(rawText) else {
+            return []
+        }
+
+        var finalText = rawText
+        var isTranslated = false
+        if translateToVietnamese {
+            let detected = OnDeviceLocalTextAIEngine.detectSourceLanguageCode(for: [rawText])
+            if !detected.hasPrefix("vi"),
+               let batch = try? await OnDeviceLocalTextAIEngine.shared.translateBatch(
+                   segments: [rawText],
+                   targetLanguageName: "tiếng Việt",
+                   sourceLanguageHint: detected,
+                   context: context
+               ),
+               let first = batch.first,
+               !first.isEmpty {
+                finalText = first
+                isTranslated = true
+            }
+        }
+        return [
+            TranscribedAudioSegment(
+                start: 0,
+                end: max(1.0, durationSec),
+                text: finalText,
+                detectedLanguage: language,
+                originalText: rawText,
+                isTranslatedToVietnamese: isTranslated
+            )
+        ]
     }
 
     private func transcribeViaGeminiMultimodal(

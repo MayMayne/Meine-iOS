@@ -311,6 +311,7 @@ final class CinemaSessionManager {
     var isPiPActive: Bool = false
     var isPiPPossible: Bool = false
     var pendingPiPStart: Bool = false
+    var usingWebPlayer: Bool = false
     var aspectMode: CinemaAspectMode = .fit
     var videoSize: CGSize = CGSize(width: 16, height: 9)
     var miniCorner: MiniPlayerCorner = .bottomTrailing
@@ -502,6 +503,7 @@ final class CinemaSessionManager {
             activeResolvedURL = nil
             pendingPiPStart = false
             pendingPiPStartDeadline = nil
+            usingWebPlayer = false
         }
         activeSourceID = sourceID
         activeItem = item
@@ -574,6 +576,7 @@ final class CinemaSessionManager {
         pendingSeekDeadline = nil
         pendingPiPStart = false
         pendingPiPStartDeadline = nil
+        usingWebPlayer = false
         if let done = pendingPiPRestoreCompletion {
             pendingPiPRestoreCompletion = nil
             done(false)
@@ -764,11 +767,19 @@ final class CinemaSessionManager {
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
-        if phase == .background && !host.usingVLC {
+        if phase == .background && !host.usingVLC && !usingWebPlayer {
             // Detach GPU CoreImage videoComposition on background to prevent iOS background Metal termination!
             host.suspendVideoCompositionForBackground()
         }
-        if phase == .active, activeItem != nil, !host.usingVLC {
+        if phase == .active, activeItem != nil {
+            AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
+            let session = AVAudioSession.sharedInstance()
+            if usingWebPlayer || session.category != .playback || session.mode != .moviePlayback {
+                try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+            }
+            try? session.setActive(true)
+        }
+        if phase == .active, activeItem != nil, !usingWebPlayer, !host.usingVLC {
             host.restoreVideoCompositionIfNeeded(isPiPActive: isPiPActive)
             // If iOS suspended LocalMediaHeaderProxy's NWListener while paused in background,
             // transparently rebind AVPlayerItem to the fresh loopback port at the current timestamp (<30ms from NVMe cache)!

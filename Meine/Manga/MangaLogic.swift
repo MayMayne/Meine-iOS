@@ -382,29 +382,41 @@ actor MangaPageDownloadCoordinator {
         return nil
     }
 
-    private func performSingleRequest(urlString: String, url: URL) async -> Data? {
-        guard let entry = active[urlString] else { return nil }
+    private struct SingleRequestOutcome {
+        let data: Data?
+        let statusCode: Int?
+        let transportFailed: Bool
+    }
+
+    private func performSingleRequest(urlString: String, url: URL, refererOverride: String? = nil) async -> SingleRequestOutcome {
+        guard let entry = active[urlString] else {
+            return SingleRequestOutcome(data: nil, statusCode: nil, transportFailed: false)
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
         }
-        if req.value(forHTTPHeaderField: "Referer") == nil,
-           let ref = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
-            req.setValue(ref, forHTTPHeaderField: "Referer")
+        if req.value(forHTTPHeaderField: "Referer") == nil {
+            if let refererOverride, !refererOverride.isEmpty {
+                req.setValue(refererOverride, forHTTPHeaderField: "Referer")
+            } else if let ref = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
+                req.setValue(ref, forHTTPHeaderField: "Referer")
+            }
         }
         if req.value(forHTTPHeaderField: "Accept") == nil {
             req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         }
 
         let initialPriority = entry.priority
-        let result: (Data, URLResponse)? = await withCheckedContinuation { cont in
+        let result: (Data?, URLResponse?, Bool) = await withCheckedContinuation { cont in
             let task = MeineNetwork.mangaPageSession.dataTask(with: req) { data, resp, err in
-                if let data, let resp, err == nil {
-                    cont.resume(returning: (data, resp))
+                if let err {
+                    _ = err
+                    cont.resume(returning: (nil, resp, true))
                 } else {
-                    cont.resume(returning: nil)
+                    cont.resume(returning: (data, resp, false))
                 }
             }
             task.priority = initialPriority
@@ -413,47 +425,287 @@ actor MangaPageDownloadCoordinator {
         }
         setActiveTask(nil, for: urlString)
 
-        guard let (data, resp) = result,
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) else {
-            return nil
+        guard let data = result.0,
+              let resp = result.1,
+              let http = resp as? HTTPURLResponse else {
+            let code = (result.1 as? HTTPURLResponse)?.statusCode
+            return SingleRequestOutcome(data: nil, statusCode: code, transportFailed: result.2)
         }
-        return data
+        guard (200..<300).contains(http.statusCode),
+              MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) else {
+            return SingleRequestOutcome(data: nil, statusCode: http.statusCode, transportFailed: false)
+        }
+        return SingleRequestOutcome(data: data, statusCode: http.statusCode, transportFailed: false)
     }
 
     private func performDownload(urlString: String, url: URL) async -> Data? {
-        if let primary = await performSingleRequest(urlString: urlString, url: url) {
-            return primary
+        let inferredReferer = LiveMangaSourceEngine.inferredCDNReferer(for: url)
+        let upgraded = MangaImageURLUpgrader.upgrade(url.absoluteString, referer: inferredReferer)
+        let primaryTargetURL = URL(string: upgraded.primaryURL) ?? url
+
+        let firstTry = await performSingleRequest(
+            urlString: urlString,
+            url: primaryTargetURL,
+            refererOverride: inferredReferer
+        )
+        if let primaryData = firstTry.data {
+            return primaryData
         }
         guard !Task.isCancelled else { return nil }
-        if let fallback = Self.mangaDexUploadsFallbackURL(for: url) {
-            return await performSingleRequest(urlString: urlString, url: fallback)
+
+        if let fallbackStr = upgraded.fallbackOriginalURL,
+           let fallbackURL = URL(string: fallbackStr) {
+            let shouldRetryOriginal: Bool = {
+                if firstTry.transportFailed { return true }
+                guard let code = firstTry.statusCode else { return true }
+                return code == 403 || code == 404 || code == 410 || code >= 400
+            }()
+            if shouldRetryOriginal {
+                let fallbackTry = await performSingleRequest(
+                    urlString: urlString,
+                    url: fallbackURL,
+                    refererOverride: inferredReferer
+                )
+                if let fallbackData = fallbackTry.data {
+                    return fallbackData
+                }
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+
+        if let mdFallback = Self.mangaDexUploadsFallbackURL(for: url) {
+            return await performSingleRequest(urlString: urlString, url: mdFallback).data
         }
         return nil
+    }
+}
+
+/// Lossless independent-tile (`<= 4096 px`) decoded manga/webtoon page representation.
+/// Preserves 100% full horizontal resolution on ultra-tall Webtoon strips (`800-1200 × 24,000+ px`)
+/// while ensuring no single `UIImage` / Metal texture ever exceeds `4096 px` or pins a `138-384 MB` parent `CGDataProvider`.
+struct DecodedMangaPage: @unchecked Sendable {
+    static let tileMaxPx: Int = 4096
+
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let tiles: [UIImage]
+    let tilePixelHeights: [Int]
+    let estimatedBytes: Int
+
+    var aspectRatio: CGFloat {
+        guard pixelWidth > 0 else { return 1.42 }
+        return CGFloat(pixelHeight) / CGFloat(pixelWidth)
+    }
+
+    var isTiled: Bool {
+        tiles.count > 1
+    }
+
+    /// Returns the direct `UIImage` ONLY for single-tile pages (`tiles.count == 1`).
+    /// Never synthesizes or retains a full-strip `32,000 px` `UIImage` when `tiles.count > 1`!
+    var singleImage: UIImage? {
+        tiles.count == 1 ? tiles.first : nil
+    }
+
+    init(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        tiles: [UIImage],
+        tilePixelHeights: [Int],
+        estimatedBytes: Int? = nil
+    ) {
+        self.pixelWidth = max(1, pixelWidth)
+        self.pixelHeight = max(1, pixelHeight)
+        self.tiles = tiles
+        self.tilePixelHeights = tilePixelHeights
+        if let estimatedBytes {
+            self.estimatedBytes = max(1, estimatedBytes)
+        } else {
+            var sum = 0
+            for t in tiles {
+                if let cg = t.cgImage {
+                    sum += max(1, cg.bytesPerRow * cg.height)
+                } else {
+                    let tw = Int((t.size.width * t.scale).rounded())
+                    let th = Int((t.size.height * t.scale).rounded())
+                    sum += max(1, tw * th * 4)
+                }
+            }
+            self.estimatedBytes = max(1, sum)
+        }
+    }
+
+    init?(singleUIImage image: UIImage) {
+        let cg: CGImage? = {
+            if image.imageOrientation == .up, let direct = image.cgImage {
+                return direct
+            }
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            fmt.opaque = true
+            let sz = CGSize(
+                width: max(1, (image.size.width * image.scale).rounded()),
+                height: max(1, (image.size.height * image.scale).rounded())
+            )
+            let rendered = UIGraphicsImageRenderer(size: sz, format: fmt).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: sz))
+            }
+            return rendered.cgImage ?? image.cgImage
+        }()
+        guard let cg, cg.width > 0, cg.height > 0 else { return nil }
+        let normalizedUI = (image.imageOrientation == .up) ? image : UIImage(cgImage: cg)
+        self.init(
+            pixelWidth: cg.width,
+            pixelHeight: cg.height,
+            tiles: [normalizedUI],
+            tilePixelHeights: [cg.height],
+            estimatedBytes: max(1, cg.bytesPerRow * cg.height)
+        )
+    }
+
+    /// Crops any top-left normalized `[0..1] × [0..1]` region cleanly into an independent `CGImage`,
+    /// seamlessly compositing across 1 or 2+ adjacent `4096 px` tiles when a speech bubble or OCR window spans a tile seam.
+    func cropCGImage(normalizedRect: CGRect) -> CGImage? {
+        guard !tiles.isEmpty, pixelWidth > 0, pixelHeight > 0 else { return nil }
+        let clamped = normalizedRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !clamped.isNull, clamped.width > 0, clamped.height > 0 else { return nil }
+
+        let x0 = max(0, min(pixelWidth - 1, Int(floor(clamped.minX * CGFloat(pixelWidth)))))
+        let y0 = max(0, min(pixelHeight - 1, Int(floor(clamped.minY * CGFloat(pixelHeight)))))
+        let x1 = max(x0 + 1, min(pixelWidth, Int(ceil(clamped.maxX * CGFloat(pixelWidth)))))
+        let y1 = max(y0 + 1, min(pixelHeight, Int(ceil(clamped.maxY * CGFloat(pixelHeight)))))
+        let cropW = x1 - x0
+        let cropH = y1 - y0
+        guard cropW >= 1, cropH >= 1 else { return nil }
+
+        return autoreleasepool {
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: cropW,
+                height: cropH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.interpolationQuality = .high
+
+            var tileTop = 0
+            var drewAny = false
+            for (idx, tile) in tiles.enumerated() {
+                let tileH = idx < tilePixelHeights.count
+                    ? tilePixelHeights[idx]
+                    : (tile.cgImage?.height ?? Int((tile.size.height * tile.scale).rounded()))
+                let tileBottom = tileTop + tileH
+                defer { tileTop = tileBottom }
+
+                let interTop = max(y0, tileTop)
+                let interBottom = min(y1, tileBottom)
+                let interH = interBottom - interTop
+                guard interH > 0, let tileCG = tile.cgImage else { continue }
+
+                let scaleX = Double(tileCG.width) / Double(max(1, pixelWidth))
+                let scaleY = Double(tileCG.height) / Double(max(1, tileH))
+                let localX = max(0, Int(floor(Double(x0) * scaleX)))
+                let localY = max(0, Int(floor(Double(interTop - tileTop) * scaleY)))
+                let localW = max(1, min(tileCG.width - localX, Int(ceil(Double(cropW) * scaleX))))
+                let localH = max(1, min(tileCG.height - localY, Int(ceil(Double(interH) * scaleY))))
+                guard let slice = tileCG.cropping(to: CGRect(x: localX, y: localY, width: localW, height: localH)) else {
+                    continue
+                }
+
+                // CoreGraphics bitmap context has bottom-left origin while y0..y1 is top-down
+                let destTopOffset = interTop - y0
+                let cgDestY = cropH - destTopOffset - interH
+                ctx.draw(slice, in: CGRect(x: 0, y: cgDestY, width: cropW, height: interH))
+                drewAny = true
+            }
+            return drewAny ? ctx.makeImage() : nil
+        }
+    }
+
+    /// Builds a lightweight (`<= maxPixelEdge`) representative `UIImage` for Reverse Image Search
+    /// without ever allocating or holding a `138 MB` full-strip bitmap on tiled Webtoons.
+    func makeSearchThumbnail(maxPixelEdge: Int = 1600) -> UIImage? {
+        guard !tiles.isEmpty, pixelWidth > 0, pixelHeight > 0 else { return nil }
+        let safeMax = max(320, maxPixelEdge)
+
+        if tiles.count == 1, let first = tiles.first {
+            if max(pixelWidth, pixelHeight) <= safeMax {
+                return first
+            }
+            guard let cg = first.cgImage else { return first }
+            return Self.downsampleCGToUIImage(cg, maxPixelEdge: safeMax)
+        }
+
+        // For tall multi-tile Webtoon strips, extract a crisp panel-proportioned window (~1.75:1) from the upper-center content
+        // so Reverse Image Search engines receive sharp full-width artwork instead of a 60×1600 vertical thread.
+        let panelPixelH = min(pixelHeight, max(pixelWidth, Int((Double(pixelWidth) * 1.75).rounded())))
+        let startPixelY: Int = {
+            if pixelHeight <= panelPixelH { return 0 }
+            // Skip potential top banner/logo margin (~12% down, clamped safely)
+            return min(pixelHeight - panelPixelH, max(0, min(pixelHeight / 6, pixelWidth / 2)))
+        }()
+        let normRect = CGRect(
+            x: 0,
+            y: CGFloat(startPixelY) / CGFloat(pixelHeight),
+            width: 1.0,
+            height: CGFloat(panelPixelH) / CGFloat(pixelHeight)
+        )
+        if let panelCG = cropCGImage(normalizedRect: normRect) {
+            if max(panelCG.width, panelCG.height) <= safeMax {
+                return UIImage(cgImage: panelCG)
+            }
+            return Self.downsampleCGToUIImage(panelCG, maxPixelEdge: safeMax)
+        }
+        return tiles.first
+    }
+
+    private static func downsampleCGToUIImage(_ cg: CGImage, maxPixelEdge: Int) -> UIImage? {
+        let w = cg.width
+        let h = cg.height
+        guard w > 0, h > 0 else { return nil }
+        let scale = min(1.0, Double(maxPixelEdge) / Double(max(w, h)))
+        let dstW = max(1, Int((Double(w) * scale).rounded()))
+        let dstH = max(1, Int((Double(h) * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return UIImage(cgImage: cg) }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        guard let out = ctx.makeImage() else { return UIImage(cgImage: cg) }
+        return UIImage(cgImage: out)
     }
 }
 
 /// High-throughput Ring-Buffer image loader & decoder for zero-extraction CBZ/ZIP,
 /// native PDF comics, local image folders, and remote page URLs.
 /// Uses actor-free `MangaPageDiskCache`, deduplicated `MangaPageDownloadCoordinator`,
-/// width-aware `CGImageSource` downsampling, 120 MB decoded RAM ceiling, and bounded 4-way CPU decode concurrency.
+/// independent `4096 px` tile backing stores (zero `8192 px` height crush!), and dynamic mega-strip concurrency bounds.
 actor MangaRingBufferCache {
     static let prefetchAhead = 4
     static let retainBehind = 5
     private static let maxConcurrentDecodes = 4
-    private static let maxDecodedByteBudget: Int = 120 * 1024 * 1024
+    private static let maxDecodedByteBudget: Int = 140 * 1024 * 1024
 
-    /// Thread-safe synchronous RAM mirror enabling 0ms zero-flash image hits during scroll-back.
-    private final class SyncImageBox: @unchecked Sendable {
+    /// Thread-safe synchronous RAM mirror enabling 0ms zero-flash tile hits during scroll-back.
+    private final class SyncPageBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var store: [Int: (image: UIImage, cropped: Bool)] = [:]
+        private var store: [Int: (page: DecodedMangaPage, cropped: Bool)] = [:]
         private var ratios: [Int: CGFloat] = [:]
 
-        func getImage(at index: Int, autoCrop: Bool) -> UIImage? {
+        func getPage(at index: Int, autoCrop: Bool) -> DecodedMangaPage? {
             lock.lock()
             defer { lock.unlock() }
-            if let entry = store[index], entry.cropped == autoCrop { return entry.image }
+            if let entry = store[index], entry.cropped == autoCrop { return entry.page }
             return nil
         }
 
@@ -463,10 +715,12 @@ actor MangaRingBufferCache {
             return ratios[index]
         }
 
-        func setImage(_ img: UIImage, at index: Int, autoCrop: Bool) {
+        func setPage(_ page: DecodedMangaPage, at index: Int, autoCrop: Bool) {
             lock.lock()
-            store[index] = (img, autoCrop)
-            if img.size.width > 0 { ratios[index] = img.size.height / img.size.width }
+            store[index] = (page, autoCrop)
+            if page.pixelWidth > 0 {
+                ratios[index] = page.aspectRatio
+            }
             lock.unlock()
         }
 
@@ -495,20 +749,21 @@ actor MangaRingBufferCache {
         init(_ doc: CGPDFDocument) { self.doc = doc }
     }
 
-    private let syncMirror = SyncImageBox()
+    private let syncMirror = SyncPageBox()
     private var archiveURL: URL?
     private var archiveEntries: [ZIPEntry] = []
     private var pdfURL: URL?
     private var pdfDocumentBox: SendablePDFBox?
     private var pdfPageCount: Int = 0
     private var pageURLs: [String] = []
-    private var decoded: [Int: (image: UIImage, cropped: Bool, bytes: Int)] = [:]
+    private var decoded: [Int: (page: DecodedMangaPage, cropped: Bool, bytes: Int)] = [:]
     private var decodedTotalBytes: Int = 0
     private var lastAnchorIndex: Int = 0
     private var aspectRatios: [Int: CGFloat] = [:]
-    private var inFlight: [Int: (token: UUID, task: Task<UIImage?, Never>, cropped: Bool)] = [:]
+    private var inFlight: [Int: (token: UUID, task: Task<DecodedMangaPage?, Never>, cropped: Bool)] = [:]
     private var targetPixelWidth: Int = 1440
     private var configuredPrefetchAhead: Int = MangaRingBufferCache.prefetchAhead
+    private var isMegaStripChapter: Bool = false
 
     private struct DecodeWaiter {
         let id: UUID
@@ -519,25 +774,50 @@ actor MangaRingBufferCache {
     private var activeDecodes = 0
     private var decodeWaiters: [DecodeWaiter] = []
 
-    private static func estimatedBytes(for image: UIImage) -> Int {
-        if let cg = image.cgImage {
-            return max(1, cg.bytesPerRow * cg.height)
-        }
-        let w = Int((image.size.width * image.scale).rounded())
-        let h = Int((image.size.height * image.scale).rounded())
-        return max(1, w * h * 4)
+    private var effectiveMaxConcurrentDecodes: Int {
+        isMegaStripChapter ? 2 : Self.maxConcurrentDecodes
     }
 
-    private func insertDecoded(_ image: UIImage, at index: Int, autoCrop: Bool) {
-        let bytes = Self.estimatedBytes(for: image)
+    private var effectivePrefetchAhead: Int {
+        isMegaStripChapter ? 1 : configuredPrefetchAhead
+    }
+
+    private var effectiveRetainBehind: Int {
+        isMegaStripChapter ? 1 : Self.retainBehind
+    }
+
+    private func insertDecodedPage(_ page: DecodedMangaPage, at index: Int, autoCrop: Bool) {
+        let wasMegaStrip = isMegaStripChapter
+        if page.pixelHeight > 8192 {
+            isMegaStripChapter = true
+        }
+        let bytes = page.estimatedBytes
         if let prev = decoded[index] {
             decodedTotalBytes = max(0, decodedTotalBytes - prev.bytes)
         }
-        decoded[index] = (image, autoCrop, bytes)
+        decoded[index] = (page, autoCrop, bytes)
         decodedTotalBytes += bytes
-        syncMirror.setImage(image, at: index, autoCrop: autoCrop)
-        if image.size.width > 0 {
-            aspectRatios[index] = image.size.height / image.size.width
+        syncMirror.setPage(page, at: index, autoCrop: autoCrop)
+        if page.pixelWidth > 0 {
+            aspectRatios[index] = page.aspectRatio
+        }
+        if !wasMegaStrip && isMegaStripChapter {
+            // Immediately tighten ring window & cancel distant prefetches so 4 mega-strips never decode 552 MB at once!
+            let count = max(1, totalPages())
+            let anchor = min(max(lastAnchorIndex, 0), count - 1)
+            let low = max(0, anchor - 1)
+            let high = min(count - 1, anchor + 1)
+            let tightRange = low...high
+            for key in Array(decoded.keys) where !tightRange.contains(key) {
+                if let removed = decoded.removeValue(forKey: key) {
+                    decodedTotalBytes = max(0, decodedTotalBytes - removed.bytes)
+                }
+            }
+            syncMirror.evictOutside(tightRange)
+            for (key, entry) in inFlight where !tightRange.contains(key) {
+                entry.task.cancel()
+                inFlight.removeValue(forKey: key)
+            }
         }
         enforceMemoryBudget(anchor: lastAnchorIndex)
     }
@@ -556,8 +836,12 @@ actor MangaRingBufferCache {
         }
     }
 
+    nonisolated func syncCachedPage(at index: Int, autoCrop: Bool) -> DecodedMangaPage? {
+        syncMirror.getPage(at: index, autoCrop: autoCrop)
+    }
+
     nonisolated func syncCachedImage(at index: Int, autoCrop: Bool) -> UIImage? {
-        syncMirror.getImage(at: index, autoCrop: autoCrop)
+        syncMirror.getPage(at: index, autoCrop: autoCrop)?.singleImage
     }
 
     nonisolated func syncCachedAspectRatio(at index: Int) -> CGFloat? {
@@ -578,8 +862,7 @@ actor MangaRingBufferCache {
                         guard !cleanURLString.isEmpty,
                               let url = MediaLocator.url(for: cleanURLString),
                               !url.isFileURL,
-                              MangaPageDiskCache.read(for: cleanURLString) == nil,
-                              MangaPageDiskCache.read(for: cleanURLString + "#unscrambled") == nil else { return }
+                              MangaPageDiskCache.read(for: cleanURLString) == nil else { return }
                         if let data = await MangaPageDownloadCoordinator.shared.fetch(
                             urlString: cleanURLString,
                             url: url,
@@ -597,8 +880,9 @@ actor MangaRingBufferCache {
         clearDecodedImages()
         aspectRatios.removeAll()
         syncMirror.removeAll(clearRatios: true)
-        self.configuredPrefetchAhead = max(2, min(prefetchAhead, 16))
-        self.targetPixelWidth = min(max(screenPixelWidth, 1080), 2048)
+        self.isMegaStripChapter = false
+        self.configuredPrefetchAhead = max(1, min(prefetchAhead, 16))
+        self.targetPixelWidth = min(max(screenPixelWidth, 1290), 2560)
         self.pageURLs = pageURLs
         self.archiveURL = nil
         self.archiveEntries = []
@@ -647,7 +931,7 @@ actor MangaRingBufferCache {
         aspectRatios[index]
     }
 
-    func image(at index: Int, autoCrop: Bool, forceReload: Bool = false) async -> UIImage? {
+    func decodedPage(at index: Int, autoCrop: Bool, forceReload: Bool = false) async -> DecodedMangaPage? {
         lastAnchorIndex = index
         if forceReload {
             if let removed = decoded.removeValue(forKey: index) {
@@ -658,10 +942,10 @@ actor MangaRingBufferCache {
             inFlight.removeValue(forKey: index)
         }
         if let cached = decoded[index], cached.cropped == autoCrop {
-            return cached.image
+            return cached.page
         }
 
-        let loaded: UIImage?
+        let loaded: DecodedMangaPage?
         let alreadyCropped: Bool
         if let running = inFlight[index], running.cropped == autoCrop {
             alreadyCropped = running.cropped
@@ -682,15 +966,16 @@ actor MangaRingBufferCache {
         }
 
         guard let loaded else { return nil }
-        let finalImage: UIImage
-        if autoCrop && !alreadyCropped {
-            finalImage = MangaAutoCrop.cropWhitespace(from: loaded)
-        } else {
-            finalImage = loaded
+        let finalPage = (autoCrop && !alreadyCropped) ? Self.applyAutoCropIfSinglePage(loaded) : loaded
+        insertDecodedPage(finalPage, at: index, autoCrop: autoCrop)
+        return finalPage
+    }
+
+    func image(at index: Int, autoCrop: Bool, forceReload: Bool = false) async -> UIImage? {
+        guard let page = await decodedPage(at: index, autoCrop: autoCrop, forceReload: forceReload) else {
+            return nil
         }
-        // Store single buffer (never retain both raw + cropped bitmaps in RAM simultaneously)
-        insertDecoded(finalImage, at: index, autoCrop: autoCrop)
-        return finalImage
+        return page.singleImage ?? page.makeSearchThumbnail(maxPixelEdge: 1600)
     }
 
     /// Prefetches the current visible page FIRST (high priority, preventing visible-page starvation!),
@@ -700,8 +985,8 @@ actor MangaRingBufferCache {
         guard count > 0 else { return }
         let safe = min(max(current, 0), count - 1)
         lastAnchorIndex = safe
-        let low = max(0, safe - Self.retainBehind)
-        let high = min(count - 1, safe + configuredPrefetchAhead)
+        let low = max(0, safe - effectiveRetainBehind)
+        let high = min(count - 1, safe + effectivePrefetchAhead)
         let validRange = low...high
 
         for key in Array(decoded.keys) where !validRange.contains(key) {
@@ -725,8 +1010,8 @@ actor MangaRingBufferCache {
                 let task = makeDecodeTask(for: idx, autoCrop: autoCrop, highPriority: isImmediate)
                 inFlight[idx] = (token, task, autoCrop)
                 Task { [weak self] in
-                    let img = await task.value
-                    await self?.storePrefetched(img, at: idx, token: token, autoCrop: autoCrop)
+                    let page = await task.value
+                    await self?.storePrefetched(page, at: idx, token: token, autoCrop: autoCrop)
                 }
             }
         }
@@ -741,18 +1026,18 @@ actor MangaRingBufferCache {
         inFlight.removeAll()
     }
 
-    private func storePrefetched(_ img: UIImage?, at index: Int, token: UUID, autoCrop: Bool) {
+    private func storePrefetched(_ page: DecodedMangaPage?, at index: Int, token: UUID, autoCrop: Bool) {
         guard inFlight[index]?.token == token else { return }
         inFlight.removeValue(forKey: index)
-        guard let img else { return }
-        insertDecoded(img, at: index, autoCrop: autoCrop)
+        guard let page else { return }
+        insertDecodedPage(page, at: index, autoCrop: autoCrop)
     }
 
     /// Cancellable LIFO CPU-decode slot acquisition prioritizing visible pages ahead of background prefetches.
     /// IMPORTANT: Acquired ONLY around CPU image decoding/unscrambling — NEVER held across network HTTP downloads!
     private func acquireDecodeSlot(highPriority: Bool) async -> Bool {
         if Task.isCancelled { return false }
-        if activeDecodes < Self.maxConcurrentDecodes {
+        if activeDecodes < effectiveMaxConcurrentDecodes {
             activeDecodes += 1
             return true
         }
@@ -778,7 +1063,7 @@ actor MangaRingBufferCache {
     }
 
     private func releaseDecodeSlot() {
-        if !decodeWaiters.isEmpty {
+        if !decodeWaiters.isEmpty && activeDecodes <= effectiveMaxConcurrentDecodes {
             if let hiIdx = decodeWaiters.lastIndex(where: { $0.highPriority }) {
                 let next = decodeWaiters.remove(at: hiIdx)
                 next.continuation.resume(returning: true)
@@ -791,7 +1076,15 @@ actor MangaRingBufferCache {
         }
     }
 
-    private func makeDecodeTask(for index: Int, autoCrop: Bool, highPriority: Bool, bypassDiskCache: Bool = false) -> Task<UIImage?, Never> {
+    private static func applyAutoCropIfSinglePage(_ page: DecodedMangaPage) -> DecodedMangaPage {
+        guard page.tiles.count == 1, let first = page.tiles.first else {
+            return page
+        }
+        let cropped = MangaAutoCrop.cropWhitespace(from: first)
+        return DecodedMangaPage(singleUIImage: cropped) ?? page
+    }
+
+    private func makeDecodeTask(for index: Int, autoCrop: Bool, highPriority: Bool, bypassDiskCache: Bool = false) -> Task<DecodedMangaPage?, Never> {
         let pdfFileURL = pdfURL
         let pdfBox = pdfDocumentBox
         let pdfCount = pdfPageCount
@@ -804,19 +1097,18 @@ actor MangaRingBufferCache {
             guard let self, !Task.isCancelled else { return nil }
 
             // Stage 1 (I/O & Network): Fetch raw bytes WITHOUT holding a CPU decode slot!
+            // Always cache ONLY the raw `cleanURLString` bytes on disk (never write lossy/bloated `#unscrambled` JPEGs!).
             var fetchedBytes: Data? = nil
             var effectiveDRM: String? = nil
-            var cacheKeyToWrite: String? = nil
-            var writeUnscrambled = false
             var writeVerifiedRawKey: String? = nil
             var readFromDiskKey: String? = nil
 
             if let rawURL, pdfFileURL == nil, archURL == nil {
                 let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
-                let unscrambledKey = cleanURLString + "#unscrambled"
+                let legacyUnscrambledKey = cleanURLString + "#unscrambled"
                 if bypassDiskCache {
                     MangaPageDiskCache.remove(for: cleanURLString)
-                    MangaPageDiskCache.remove(for: unscrambledKey)
+                    MangaPageDiskCache.remove(for: legacyUnscrambledKey)
                 }
                 if LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
                    let localZipEntryURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: cleanURLString) {
@@ -828,20 +1120,12 @@ actor MangaRingBufferCache {
                         _ = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 10)
                         fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL)
                         effectiveDRM = drmToken
-                    } else if !bypassDiskCache, drmToken != nil, let unscrambledData = MangaPageDiskCache.read(for: unscrambledKey) {
-                        // Already unscrambled on disk -> zero re-unscrambling cost!
-                        fetchedBytes = unscrambledData
-                        effectiveDRM = nil
-                        readFromDiskKey = unscrambledKey
-                    } else if !bypassDiskCache, let diskData = MangaPageDiskCache.read(for: cleanURLString),
+                    } else if !bypassDiskCache,
+                              let diskData = MangaPageDiskCache.read(for: cleanURLString),
                               MangaPageDiskCache.isValidImageData(diskData) {
                         fetchedBytes = diskData
                         effectiveDRM = drmToken
                         readFromDiskKey = cleanURLString
-                        if drmToken != nil {
-                            cacheKeyToWrite = unscrambledKey
-                            writeUnscrambled = true
-                        }
                     } else if let data = await MangaPageDownloadCoordinator.shared.fetch(
                         urlString: cleanURLString,
                         url: url,
@@ -849,12 +1133,7 @@ actor MangaRingBufferCache {
                     ), !Task.isCancelled {
                         fetchedBytes = data
                         effectiveDRM = drmToken
-                        if drmToken != nil {
-                            cacheKeyToWrite = unscrambledKey
-                            writeUnscrambled = true
-                        } else {
-                            writeVerifiedRawKey = cleanURLString
-                        }
+                        writeVerifiedRawKey = cleanURLString
                     }
                 }
             }
@@ -866,97 +1145,222 @@ actor MangaRingBufferCache {
             defer { Task { await self.releaseDecodeSlot() } }
             guard !Task.isCancelled else { return nil }
 
-            var rawImg: UIImage?
+            var decodedPage: DecodedMangaPage?
             if let pdfBox, index >= 0, index < pdfCount {
-                rawImg = MangaPDFRenderer.renderPage(in: pdfBox.doc, pageIndex: index, maxPixelWidth: CGFloat(maxW))
+                if let img = MangaPDFRenderer.renderPage(in: pdfBox.doc, pageIndex: index, maxPixelWidth: CGFloat(maxW)) {
+                    decodedPage = DecodedMangaPage(singleUIImage: img)
+                }
             } else if let pdfFileURL, index >= 0, index < pdfCount {
-                rawImg = MangaPDFRenderer.renderPage(at: pdfFileURL, pageIndex: index, maxPixelWidth: CGFloat(maxW))
+                if let img = MangaPDFRenderer.renderPage(at: pdfFileURL, pageIndex: index, maxPixelWidth: CGFloat(maxW)) {
+                    decodedPage = DecodedMangaPage(singleUIImage: img)
+                }
             } else if let archURL, let entry {
                 if let data = LocalFileAccessBroker.shared.withCoordinatedRead(at: archURL, { coordURL in
                     try ZIPStreamArchive.readEntry(entry, from: coordURL)
                 }) {
-                    rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: nil)
+                    decodedPage = Self.decodeTiledWidthAware(data: data, minRetinaPixelWidth: maxW, cuuTruyenDRM: nil)
                 }
             } else if let bytes = fetchedBytes {
-                rawImg = Self.decodeWidthAware(data: bytes, maxPixelWidth: maxW, cuuTruyenDRM: effectiveDRM)
-                if rawImg == nil, let staleDiskKey = readFromDiskKey {
+                decodedPage = Self.decodeTiledWidthAware(data: bytes, minRetinaPixelWidth: maxW, cuuTruyenDRM: effectiveDRM)
+                if decodedPage == nil, let staleDiskKey = readFromDiskKey {
                     MangaPageDiskCache.remove(for: staleDiskKey)
                 }
-                if writeUnscrambled, let unscrambledImg = rawImg, let saveKey = cacheKeyToWrite {
-                    Task.detached(priority: .utility) {
-                        if let jpg = unscrambledImg.jpegData(compressionQuality: 0.90) {
-                            MangaPageDiskCache.write(jpg, for: saveKey)
-                        }
-                    }
-                } else if rawImg != nil, let rawSaveKey = writeVerifiedRawKey {
+                if decodedPage != nil, let rawSaveKey = writeVerifiedRawKey {
                     Task.detached(priority: .utility) {
                         MangaPageDiskCache.write(bytes, for: rawSaveKey)
                     }
                 }
             }
 
-            guard let rawImg, !Task.isCancelled else { return nil }
+            guard let decodedPage, !Task.isCancelled else { return nil }
             if autoCrop {
-                return MangaAutoCrop.cropWhitespace(from: rawImg)
+                return Self.applyAutoCropIfSinglePage(decodedPage)
             }
-            return rawImg
+            return decodedPage
         }
     }
 
-    /// Width-aware `CGImageSource` downsampler with integrated Cứu Truyện `drm_data` unscrambling:
-    /// cuts RAM by >50% on 4K scans while preserving sharp aspect ratios on tall Webtoon strips.
-    private static func decodeWidthAware(data: Data, maxPixelWidth: Int, cuuTruyenDRM: String?) -> UIImage? {
+    /// Horizontal-width-only `CGImageSource` decoder with Independent `4096 px` Tile Backing Store
+    /// and lossless full-height Cứu Truyện DRM unscrambling:
+    /// - Eliminates the `8192 px` vertical height clamp so `800–1200 × 24,000+ px` Webtoon strips keep 100% native width!
+    /// - Slices tall strips (`outH > 4096`) into independent `outW × tileOutH` sRGB bitmaps (`~14 MB` each), releasing `lazyCG` immediately so no tile pins the `138–384 MB` parent `CGDataProvider`.
+    static func decodeTiledWidthAware(data: Data, minRetinaPixelWidth: Int, cuuTruyenDRM: String?) -> DecodedMangaPage? {
         let cfData = data as CFData
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let src = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) else {
-            return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+            guard let fallbackUI = UIImage(data: data) else { return nil }
+            let ready = fallbackUI.preparingForDisplay() ?? fallbackUI
+            return DecodedMangaPage(singleUIImage: ready)
         }
 
-        // Unscrambled Cứu Truyện DRM pages MUST be reassembled at native strip coordinates first, then downsampled cleanly.
+        let lazyOpts: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        let minRetinaWidth = max(CGFloat(minRetinaPixelWidth), 1290.0)
+        let tileMaxPx = DecodedMangaPage.tileMaxPx
+
+        // 1. Cứu Truyện DRM pages: reassemble at 100% full unscrambled height directly into independent `<= 4096 px` tiles!
         if let drm = cuuTruyenDRM, !drm.isEmpty,
-           let fullCG = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: false] as CFDictionary),
-           let unscrambled = CuuTruyenDRMDescrambler.unscramble(image: fullCG, drmDataBase64: drm, maxPixelWidth: maxPixelWidth) {
-            let ui = UIImage(cgImage: unscrambled)
-            return ui.preparingForDisplay() ?? ui
+           let lazyCG = CGImageSourceCreateImageAtIndex(src, 0, lazyOpts as CFDictionary),
+           let drmTiled = CuuTruyenDRMDescrambler.unscrambleToTiledPage(
+               image: lazyCG,
+               drmDataBase64: drm,
+               minRetinaWidth: minRetinaWidth,
+               tileMaxPx: tileMaxPx
+           ) {
+            return drmTiled
         }
 
-        var targetMaxDim = maxPixelWidth
+        // 2. Check EXIF orientation: if non-upright rotated photo scan, normalize upright via ImageIO transform first
         if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-           let pw = props[kCGImagePropertyPixelWidth] as? CGFloat,
-           let ph = props[kCGImagePropertyPixelHeight] as? CGFloat,
-           pw > 0, ph > 0 {
-            let exifOrientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
-            if exifOrientation == 1 && pw <= CGFloat(maxPixelWidth) && ph <= 8192 {
-                let fullOpts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: false]
-                if let cg = CGImageSourceCreateImageAtIndex(src, 0, fullOpts as CFDictionary) {
+           let exifOrientation = props[kCGImagePropertyOrientation] as? Int,
+           exifOrientation != 1 {
+            let pw = (props[kCGImagePropertyPixelWidth] as? CGFloat) ?? minRetinaWidth
+            let ph = (props[kCGImagePropertyPixelHeight] as? CGFloat) ?? minRetinaWidth
+            let maxEdge = Int(ceil(max(pw, ph)))
+            if maxEdge <= 8192 {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: false,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(Int(minRetinaWidth), min(maxEdge, 4096))
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
                     let ui = UIImage(cgImage: cg)
-                    return ui.preparingForDisplay() ?? ui
+                    let ready = ui.preparingForDisplay() ?? ui
+                    return DecodedMangaPage(singleUIImage: ready)
                 }
             }
-            let scale = min(CGFloat(maxPixelWidth) / pw, 1.0)
-            let scaledH = min(ph * scale, 8192)
-            targetMaxDim = max(maxPixelWidth, Int(ceil(max(pw * scale, scaledH))))
         }
-        let thumbOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: targetMaxDim
-        ]
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
-            let ui = UIImage(cgImage: cg)
-            return ui.preparingForDisplay() ?? ui
+
+        var lazyCG: CGImage? = CGImageSourceCreateImageAtIndex(src, 0, lazyOpts as CFDictionary)
+        guard let sourceCG = lazyCG else {
+            guard let fallbackUI = UIImage(data: data) else { return nil }
+            let ready = fallbackUI.preparingForDisplay() ?? fallbackUI
+            return DecodedMangaPage(singleUIImage: ready)
         }
-        return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+
+        let pw = sourceCG.width
+        let ph = sourceCG.height
+        guard pw > 0, ph > 0 else { return nil }
+
+        // Horizontal scale ONLY — NEVER clamp height to 8192!
+        let targetWidthPx = max(minRetinaWidth, CGFloat(pw) <= minRetinaWidth * 1.25 ? CGFloat(pw) : minRetinaWidth)
+        let scale: CGFloat = (CGFloat(pw) <= targetWidthPx * 1.25) ? 1.0 : (targetWidthPx / CGFloat(pw))
+        let outW = max(1, Int((CGFloat(pw) * scale).rounded()))
+        let outH = max(1, Int((CGFloat(ph) * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        // Single standard page (`outH <= 4096`): render into one independent sRGB bitmap context
+        if outH <= tileMaxPx {
+            let singleResult: DecodedMangaPage? = autoreleasepool {
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: outW,
+                    height: outH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                ctx.interpolationQuality = .high
+                ctx.draw(sourceCG, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+                guard let renderedCG = ctx.makeImage() else { return nil }
+                let ui = UIImage(cgImage: renderedCG)
+                return DecodedMangaPage(
+                    pixelWidth: outW,
+                    pixelHeight: outH,
+                    tiles: [ui],
+                    tilePixelHeights: [outH],
+                    estimatedBytes: max(1, renderedCG.bytesPerRow * renderedCG.height)
+                )
+            }
+            lazyCG = nil
+            if let singleResult { return singleResult }
+        }
+
+        // Tall Webtoon strip (`outH > 4096`): slice vertically into independent `<= 4096 px` sRGB backing stores!
+        let expectedTileCount = (outH + tileMaxPx - 1) / tileMaxPx
+        var tiles: [UIImage] = []
+        var tileHeights: [Int] = []
+        var totalBytes = 0
+        tiles.reserveCapacity(expectedTileCount)
+        tileHeights.reserveCapacity(expectedTileCount)
+
+        var tileTopOutY = 0
+        while tileTopOutY < outH {
+            if Task.isCancelled {
+                lazyCG = nil
+                return nil
+            }
+            let tileOutH = min(tileMaxPx, outH - tileTopOutY)
+            let tileBottomOutY = tileTopOutY + tileOutH
+
+            let builtTile: (UIImage, Int)? = autoreleasepool {
+                let srcYf0 = CGFloat(tileTopOutY) / scale
+                let srcYf1 = CGFloat(tileBottomOutY) / scale
+                let cropY0 = max(0, min(ph - 1, Int(floor(srcYf0))))
+                let cropY1 = max(cropY0 + 1, min(ph, Int(ceil(srcYf1))))
+                let cropRect = CGRect(x: 0, y: cropY0, width: pw, height: cropY1 - cropY0)
+                guard let bandCG = sourceCG.cropping(to: cropRect) else { return nil }
+
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: outW,
+                    height: tileOutH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                ctx.interpolationQuality = .high
+
+                let drawTopY = (CGFloat(cropY0) * scale) - CGFloat(tileTopOutY)
+                let drawH = CGFloat(cropY1 - cropY0) * scale
+                let cgDrawY = CGFloat(tileOutH) - drawTopY - drawH
+                ctx.draw(bandCG, in: CGRect(x: 0, y: cgDrawY, width: CGFloat(outW), height: drawH))
+
+                guard let independentCG = ctx.makeImage() else { return nil }
+                let bytes = max(1, independentCG.bytesPerRow * independentCG.height)
+                return (UIImage(cgImage: independentCG), bytes)
+            }
+
+            guard let (tileImg, tileBytes) = builtTile else {
+                lazyCG = nil
+                return nil
+            }
+            tiles.append(tileImg)
+            tileHeights.append(tileOutH)
+            totalBytes += tileBytes
+            tileTopOutY = tileBottomOutY
+        }
+
+        // Release lazyCG immediately so parent ImageIO data provider is freed!
+        lazyCG = nil
+        guard !tiles.isEmpty else { return nil }
+        return DecodedMangaPage(
+            pixelWidth: outW,
+            pixelHeight: outH,
+            tiles: tiles,
+            tilePixelHeights: tileHeights,
+            estimatedBytes: totalBytes
+        )
     }
 }
 
-/// Decodes Cứu Truyện `#v4|dy-h|...` XOR-encrypted `drm_data` strip tables and reassembles scrambled manga pages cleanly.
+/// Decodes Cứu Truyện `#v4|dy-h|...` XOR-encrypted `drm_data` strip tables and reassembles scrambled manga pages cleanly at 100% full height.
 enum CuuTruyenDRMDescrambler {
     static let urlFragmentPrefix = "#meine_ct_drm="
     private static let xorKeyBytes: [UInt8] = Array("3141592653589793".utf8)
 
     struct Strip: Equatable, Sendable {
+        let destY: Int
+        let height: Int
+    }
+
+    private struct PositionedStrip {
+        let srcY: Int
         let destY: Int
         let height: Int
     }
@@ -1007,18 +1411,33 @@ enum CuuTruyenDRMDescrambler {
         return strips
     }
 
-    static func unscramble(image cgImage: CGImage, drmDataBase64: String, maxPixelWidth: Int = 1600) -> CGImage? {
+    /// Reassembles a Cứu Truyện DRM page at 100% full height (no `8192 px` clamp!) for offline `.cbz` export or direct CGImage callers.
+    static func unscramble(image cgImage: CGImage, drmDataBase64: String, maxPixelWidth: Int = Int.max) -> CGImage? {
         let strips = decodeStrips(from: drmDataBase64)
         guard !strips.isEmpty else { return nil }
         let srcW = cgImage.width
         let srcH = cgImage.height
         guard srcW > 0, srcH > 0 else { return nil }
 
-        let scale = min(Double(max(maxPixelWidth, 720)) / Double(srcW), 1.0)
+        var positioned: [PositionedStrip] = []
+        positioned.reserveCapacity(strips.count)
+        var sy = 0
+        var maxDestBottom = 0
+        for strip in strips {
+            let clampedH = min(strip.height, srcH - sy)
+            guard clampedH > 0 else { break }
+            positioned.append(PositionedStrip(srcY: sy, destY: strip.destY, height: clampedH))
+            maxDestBottom = max(maxDestBottom, strip.destY + clampedH)
+            sy += strip.height
+        }
+        let totalSourceHeight = max(srcH, maxDestBottom)
+
+        let effectiveCap = maxPixelWidth <= 0 ? srcW : max(maxPixelWidth, 720)
+        let scale = min(Double(effectiveCap) / Double(srcW), 1.0)
         let outW = max(1, Int((Double(srcW) * scale).rounded()))
-        let outH = max(1, min(8192, Int((Double(srcH) * scale).rounded())))
+        let outH = max(1, Int((Double(totalSourceHeight) * scale).rounded()))
         let actualScaleX = Double(outW) / Double(srcW)
-        let actualScaleY = Double(outH) / Double(srcH)
+        let actualScaleY = Double(outH) / Double(totalSourceHeight)
 
         // Always draw into an sRGB RGBA bitmap context — grayscale B&W scans have a 1-channel CGColorSpace
         // which causes `CGContext(..., bitmapInfo: .premultipliedLast)` to return `nil`!
@@ -1034,21 +1453,115 @@ enum CuuTruyenDRMDescrambler {
         ) else { return nil }
         ctx.interpolationQuality = .high
 
-        var sy = 0
-        for strip in strips {
-            let clampedH = min(strip.height, srcH - sy)
-            guard clampedH > 0 else { break }
-            let cropRect = CGRect(x: 0, y: sy, width: srcW, height: clampedH)
+        for item in positioned {
+            let cropRect = CGRect(x: 0, y: item.srcY, width: srcW, height: item.height)
             if let slice = cgImage.cropping(to: cropRect) {
-                // CoreGraphics origin is bottom-left, while top-down dy=0 is top of image
-                let destTopY = Double(strip.destY) * actualScaleY
-                let destH = Double(clampedH) * actualScaleY
+                let destTopY = Double(item.destY) * actualScaleY
+                let destH = Double(item.height) * actualScaleY
                 let cgY = Double(outH) - destTopY - destH
                 ctx.draw(slice, in: CGRect(x: 0, y: cgY, width: Double(srcW) * actualScaleX, height: destH))
             }
-            sy += strip.height
         }
         return ctx.makeImage()
+    }
+
+    /// Reassembles a Cứu Truyện DRM strip at 100% full vertical resolution directly into independent `<= 4096 px` tiles
+    /// without ever allocating an intermediate full-strip `18,000+ px` `CGContext` or writing lossy `#unscrambled` JPEGs to disk!
+    static func unscrambleToTiledPage(
+        image cgImage: CGImage,
+        drmDataBase64: String,
+        minRetinaWidth: CGFloat,
+        tileMaxPx: Int = DecodedMangaPage.tileMaxPx
+    ) -> DecodedMangaPage? {
+        let strips = decodeStrips(from: drmDataBase64)
+        guard !strips.isEmpty else { return nil }
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        var positioned: [PositionedStrip] = []
+        positioned.reserveCapacity(strips.count)
+        var sy = 0
+        var maxDestBottom = 0
+        for strip in strips {
+            let clampedH = min(strip.height, srcH - sy)
+            guard clampedH > 0 else { break }
+            positioned.append(PositionedStrip(srcY: sy, destY: strip.destY, height: clampedH))
+            maxDestBottom = max(maxDestBottom, strip.destY + clampedH)
+            sy += strip.height
+        }
+        guard !positioned.isEmpty else { return nil }
+        let totalSourceHeight = max(srcH, maxDestBottom)
+
+        let safeMinW = max(minRetinaWidth, 1290.0)
+        let targetWidthPx = max(safeMinW, CGFloat(srcW) <= safeMinW * 1.25 ? CGFloat(srcW) : safeMinW)
+        let scale: CGFloat = (CGFloat(srcW) <= targetWidthPx * 1.25) ? 1.0 : (targetWidthPx / CGFloat(srcW))
+        let outW = max(1, Int((CGFloat(srcW) * scale).rounded()))
+        let outH = max(1, Int((CGFloat(totalSourceHeight) * scale).rounded()))
+        let actualScaleX = Double(outW) / Double(srcW)
+        let actualScaleY = Double(outH) / Double(totalSourceHeight)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        let expectedTiles = (outH + tileMaxPx - 1) / tileMaxPx
+        var tiles: [UIImage] = []
+        var tileHeights: [Int] = []
+        var totalBytes = 0
+        tiles.reserveCapacity(expectedTiles)
+        tileHeights.reserveCapacity(expectedTiles)
+
+        var tileTopY = 0
+        while tileTopY < outH {
+            if Task.isCancelled { return nil }
+            let tileOutH = min(tileMaxPx, outH - tileTopY)
+            let tileBottomY = tileTopY + tileOutH
+
+            let built: (UIImage, Int)? = autoreleasepool {
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: outW,
+                    height: tileOutH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return nil }
+                ctx.interpolationQuality = .high
+
+                let bandTopD = Double(tileTopY)
+                let bandBotD = Double(tileBottomY)
+                for item in positioned {
+                    let destTopY = Double(item.destY) * actualScaleY
+                    let destH = Double(item.height) * actualScaleY
+                    let destBotY = destTopY + destH
+                    guard destBotY > bandTopD && destTopY < bandBotD else { continue }
+
+                    let cropRect = CGRect(x: 0, y: item.srcY, width: srcW, height: item.height)
+                    if let slice = cgImage.cropping(to: cropRect) {
+                        let localTopY = destTopY - bandTopD
+                        let cgY = Double(tileOutH) - localTopY - destH
+                        ctx.draw(slice, in: CGRect(x: 0, y: cgY, width: Double(srcW) * actualScaleX, height: destH))
+                    }
+                }
+                guard let independentCG = ctx.makeImage() else { return nil }
+                let bytes = max(1, independentCG.bytesPerRow * independentCG.height)
+                return (UIImage(cgImage: independentCG), bytes)
+            }
+
+            guard let (tileImg, tileBytes) = built else { return nil }
+            tiles.append(tileImg)
+            tileHeights.append(tileOutH)
+            totalBytes += tileBytes
+            tileTopY = tileBottomY
+        }
+
+        guard !tiles.isEmpty else { return nil }
+        return DecodedMangaPage(
+            pixelWidth: outW,
+            pixelHeight: outH,
+            tiles: tiles,
+            tilePixelHeights: tileHeights,
+            estimatedBytes: totalBytes
+        )
     }
 }
 

@@ -75,6 +75,40 @@ enum HardsubSourceLanguage: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+enum HardsubOCREngineMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case autoHybrid = "autoHybrid"
+    case ppocrLocal = "ppocrLocal"
+    case appleVision = "appleVision"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .autoHybrid: return "Tự động (Vision + PP-OCRv6)"
+        case .ppocrLocal: return "PP-OCRv6 Cục bộ"
+        case .appleVision: return "Apple Vision"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .autoHybrid: return "Auto Vision + PP-OCRv6"
+        case .ppocrLocal: return "PP-OCRv6 Cục bộ"
+        case .appleVision: return "Apple Vision"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .autoHybrid: return "sparkles.rectangle.stack"
+        case .ppocrLocal: return "cpu.fill"
+        case .appleVision: return "eye.fill"
+        }
+    }
+
+    static let userDefaultsKey = "meine.cinema.hardsubOCREngineMode"
+}
+
 // MARK: - Edited / OCR-Extracted SRT Persistence Store (With 4s Debounced Background Flush)
 
 struct EditedSubtitleRecord: Codable, Sendable {
@@ -491,24 +525,12 @@ enum HardsubOCRHelper {
         return joined.isEmpty ? nil : joined
     }
 
-    /// Hybrid Vision + On-Device `PP-OCRv6` hardsub recognizer.
-    nonisolated static func recognizeHardsubWithLocalFallback(
+    /// Runs 2-stage on-device `PP-OCRv6` (`detectAndRecognizePPOCRBlocks` + tight-band `recognizeTextPPOCR` fallback) on the subtitle ROI strip.
+    nonisolated static func recognizeHardsubPPOCR(
         in cgImage: CGImage,
         zone: HardsubCropZone,
-        language: HardsubSourceLanguage,
-        effectiveLanguages: [String]? = nil,
         isPreCroppedROI: Bool = false
     ) async -> String? {
-        if let visionText = recognizeHardsub(
-            in: cgImage,
-            zone: zone,
-            language: language,
-            effectiveLanguages: effectiveLanguages,
-            isPreCroppedROI: isPreCroppedROI
-        ) {
-            return visionText
-        }
-        guard language != .vietnamese else { return nil }
         let ppInstalled = await MainActor.run {
             LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
         }
@@ -516,31 +538,128 @@ enum HardsubOCRHelper {
 
         let w = CGFloat(cgImage.width)
         let h = CGFloat(cgImage.height)
-        let bandRect: CGRect
+        let targetROI: CGImage
         if isPreCroppedROI {
-            bandRect = CGRect(
-                x: floor(w * 0.06),
-                y: floor(h * 0.32),
-                width: floor(w * 0.88),
-                height: floor(h * 0.52)
-            ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+            guard w >= 32, h >= 16 else { return nil }
+            targetROI = cgImage
         } else {
+            guard w >= 64, h >= 64 else { return nil }
             let norm = zone.normalizedTopLeftRect
-            bandRect = CGRect(
-                x: floor((norm.minX + norm.width * 0.06) * w),
-                y: floor((norm.minY + norm.height * 0.35) * h),
-                width: floor((norm.width * 0.88) * w),
-                height: floor((norm.height * 0.48) * h)
+            let cropRect = CGRect(
+                x: floor(norm.minX * w),
+                y: floor(norm.minY * h),
+                width: floor(norm.width * w),
+                height: floor(norm.height * h)
             ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+            guard cropRect.width >= 32, cropRect.height >= 16,
+                  let cropped = cgImage.cropping(to: cropRect) else {
+                return nil
+            }
+            targetROI = cropped
         }
+
+        // 1. Primary 2-stage DBNet + CTC PP-OCRv6 detection on the ROI band (handles 1-line and 2-line hardsubs accurately)
+        let detectedBlocks = await LocalAIRuntimeEngine.shared.detectAndRecognizePPOCRBlocks(
+            cgImage: targetROI,
+            maxSide: 736
+        )
+        let validBlocks: [LocalPPOCRDetectedBlock] = detectedBlocks.compactMap { blk in
+            guard blk.confidence >= 0.44 else { return nil }
+            let clean = blk.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, clean.count <= 140 else { return nil }
+            if clean.count == 1 && clean.unicodeScalars.allSatisfy({ $0.isASCII }) { return nil }
+            return LocalPPOCRDetectedBlock(normalizedRect: blk.normalizedRect, text: clean, confidence: blk.confidence)
+        }
+        if !validBlocks.isEmpty {
+            let sorted = validBlocks.sorted { a, b in
+                if abs(a.normalizedRect.midY - b.normalizedRect.midY) > 0.14 {
+                    return a.normalizedRect.midY < b.normalizedRect.midY
+                }
+                return a.normalizedRect.minX < b.normalizedRect.minX
+            }
+            var rows: [[LocalPPOCRDetectedBlock]] = []
+            for blk in sorted {
+                if let lastRow = rows.last,
+                   let anchor = lastRow.first,
+                   abs(blk.normalizedRect.midY - anchor.normalizedRect.midY) <= 0.14 {
+                    rows[rows.count - 1].append(blk)
+                } else {
+                    rows.append([blk])
+                }
+            }
+            let joined = rows
+                .map { row in row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }.map(\.text).joined(separator: " ") }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                return joined
+            }
+        }
+
+        // 2. Fallback direct CTC recognition on central subtitle band when a single wide line fills the crop
+        let roiW = CGFloat(targetROI.width)
+        let roiH = CGFloat(targetROI.height)
+        let bandRect = CGRect(
+            x: floor(roiW * 0.06),
+            y: floor(roiH * 0.28),
+            width: floor(roiW * 0.88),
+            height: floor(roiH * 0.56)
+        ).intersection(CGRect(x: 0, y: 0, width: roiW, height: roiH))
         guard bandRect.width >= 48, bandRect.height >= 16,
-              let subCrop = cgImage.cropping(to: bandRect),
+              let subCrop = targetROI.cropping(to: bandRect),
               let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: subCrop),
-              pp.confidence >= 0.56,
+              pp.confidence >= 0.54,
               pp.text.count >= 2 else {
             return nil
         }
         return pp.text
+    }
+
+    /// Multi-mode (`Auto Vision + PP-OCRv6` / `PP-OCRv6 Cục bộ` / `Apple Vision`) hardsub recognizer.
+    nonisolated static func recognizeHardsubWithLocalFallback(
+        in cgImage: CGImage,
+        zone: HardsubCropZone,
+        language: HardsubSourceLanguage,
+        effectiveLanguages: [String]? = nil,
+        isPreCroppedROI: Bool = false,
+        engineMode: HardsubOCREngineMode = .autoHybrid
+    ) async -> String? {
+        switch engineMode {
+        case .appleVision:
+            return recognizeHardsub(
+                in: cgImage,
+                zone: zone,
+                language: language,
+                effectiveLanguages: effectiveLanguages,
+                isPreCroppedROI: isPreCroppedROI
+            )
+
+        case .ppocrLocal:
+            if language != .vietnamese,
+               let ppText = await recognizeHardsubPPOCR(in: cgImage, zone: zone, isPreCroppedROI: isPreCroppedROI) {
+                return ppText
+            }
+            return recognizeHardsub(
+                in: cgImage,
+                zone: zone,
+                language: language,
+                effectiveLanguages: effectiveLanguages,
+                isPreCroppedROI: isPreCroppedROI
+            )
+
+        case .autoHybrid:
+            if let visionText = recognizeHardsub(
+                in: cgImage,
+                zone: zone,
+                language: language,
+                effectiveLanguages: effectiveLanguages,
+                isPreCroppedROI: isPreCroppedROI
+            ) {
+                return visionText
+            }
+            guard language != .vietnamese else { return nil }
+            return await recognizeHardsubPPOCR(in: cgImage, zone: zone, isPreCroppedROI: isPreCroppedROI)
+        }
     }
 
     nonisolated static func cgImage(from pixelBuffer: CVPixelBuffer, preferredTransform: CGAffineTransform = .identity) -> CGImage? {
@@ -701,6 +820,24 @@ final class CinemaHardsubOCREngine {
     var sourceLanguage: HardsubSourceLanguage = .auto {
         didSet {
             resetAutoLanguageNarrowing()
+        }
+    }
+    var ocrEngineMode: HardsubOCREngineMode = {
+        if let raw = UserDefaults.standard.string(forKey: HardsubOCREngineMode.userDefaultsKey),
+           let saved = HardsubOCREngineMode(rawValue: raw) {
+            return saved
+        }
+        return .autoHybrid
+    }() {
+        didSet {
+            UserDefaults.standard.set(ocrEngineMode.rawValue, forKey: HardsubOCREngineMode.userDefaultsKey)
+            lastEdgeSignature = .empty
+            lastAuxEdgeSignature = .empty
+        }
+    }
+    var preferLocalOnDeviceTranslation: Bool = UserDefaults.standard.bool(forKey: "meine.cinema.hardsubPreferLocalAI") {
+        didSet {
+            UserDefaults.standard.set(preferLocalOnDeviceTranslation, forKey: "meine.cinema.hardsubPreferLocalAI")
         }
     }
     var liveAITranslate = true
@@ -909,6 +1046,7 @@ final class CinemaHardsubOCREngine {
                 let zone = self.cropZone
                 let lang = self.sourceLanguage
                 let effLangs = self.effectiveRecognitionLanguages()
+                let ocrMode = self.ocrEngineMode
 
                 var roiCG: CGImage? = nil
                 var frameLooksBlank = false
@@ -993,7 +1131,8 @@ final class CinemaHardsubOCREngine {
                         zone: zone,
                         language: lang,
                         effectiveLanguages: effLangs,
-                        isPreCroppedROI: true
+                        isPreCroppedROI: true,
+                        engineMode: ocrMode
                     )
                 }.value
 
@@ -1162,6 +1301,7 @@ final class CinemaHardsubOCREngine {
                 let zone = self.cropZone
                 let lang = self.sourceLanguage
                 let effLangs = self.effectiveRecognitionLanguages()
+                let ocrMode = self.ocrEngineMode
                 let prevSig = self.lastAuxEdgeSignature
 
                 if let sig = HardsubOCRHelper.computeROIGlyphEdgeSignature(pixelBuffer: pb, zone: zone) {
@@ -1188,12 +1328,13 @@ final class CinemaHardsubOCREngine {
 
                 guard let roiCG = HardsubOCRHelper.cgImageForROI(from: pb, zone: zone) else { continue }
                 let recognized: String? = await Task.detached(priority: .utility) {
-                    HardsubOCRHelper.recognizeHardsub(
+                    await HardsubOCRHelper.recognizeHardsubWithLocalFallback(
                         in: roiCG,
                         zone: zone,
                         language: lang,
                         effectiveLanguages: effLangs,
-                        isPreCroppedROI: true
+                        isPreCroppedROI: true,
+                        engineMode: ocrMode
                     )
                 }.value
 
@@ -1333,6 +1474,7 @@ final class CinemaHardsubOCREngine {
 
         let targetLang = targetLanguage
         let preferredEngine = translationEngine
+        let forceLocalAI = preferLocalOnDeviceTranslation
         let sourceLangTitle = sourceLanguage == .auto ? "Ngôn ngữ gốc trong phim" : sourceLanguage.title
         let historySnap = recentDialogueHistory
         let ctxSnap = translationContextProvider?() ?? LiveSTTTranslationContext()
@@ -1346,18 +1488,87 @@ final class CinemaHardsubOCREngine {
 
             let cfg = await aiConfigProvider()
             guard !Task.isCancelled else { return }
+            let engineRequestsLocal = forceLocalAI
+                || preferredEngine.rawValue.lowercased().contains("local")
+                || preferredEngine.title.localizedCaseInsensitiveContains("cục bộ")
+                || (preferredEngine != .googleFast && preferredEngine != .ai && preferredEngine != .aiHybrid)
+            let isLocalOnDevice = engineRequestsLocal
+                || cfg.provider == .localOnDevice
+                || ctxSnap.aiConfig.provider == .localOnDevice
+
             let hasAI: Bool = {
-                if ctxSnap.hasConfiguredAI { return true }
+                if isLocalOnDevice || ctxSnap.hasConfiguredAI { return true }
                 let trimmedKey = cfg.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedBase = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedModel = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
                 return !trimmedBase.isEmpty && !trimmedModel.isEmpty && (!trimmedKey.isEmpty || cfg.allowsKeylessRequest)
             }()
-            let effConfig = ctxSnap.hasConfiguredAI ? ctxSnap.aiConfig : cfg
+
+            let effConfig: AIGatewayConfig = {
+                if isLocalOnDevice {
+                    let baseCfg = ctxSnap.hasConfiguredAI ? ctxSnap.aiConfig : cfg
+                    return AIGatewayConfig(
+                        provider: .localOnDevice,
+                        baseURL: ProviderKind.localOnDevice.defaultBaseURL,
+                        model: ProviderKind.localOnDevice.defaultModel,
+                        apiKey: "",
+                        deepLApiKey: baseCfg.deepLApiKey,
+                        ttsVoiceID: baseCfg.ttsVoiceID,
+                        useBearerAuth: false,
+                        appendV1Suffix: false
+                    )
+                }
+                return ctxSnap.hasConfiguredAI ? ctxSnap.aiConfig : cfg
+            }()
             let effEngine = LiveAudioSubtitleEngine.resolveEffectiveTranslationEngine(
                 preferred: preferredEngine,
                 hasConfiguredAI: hasAI
             )
+
+            // On-Device Local AI NMT path ("AI Cục bộ"): translate clean subtitle lines directly on device!
+            if isLocalOnDevice && effEngine != .googleFast {
+                do {
+                    let subLines = line
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let segments = subLines.isEmpty ? [line] : subLines
+                    let storyCtx = ctxSnap.storyContext ?? StoryAIContext(storyID: ctxSnap.movieTitle.isEmpty ? "hardsub" : ctxSnap.movieTitle)
+                    let translatedSegments = try await AIGatewayClient.shared.translate(
+                        segments: segments,
+                        context: storyCtx,
+                        using: effConfig,
+                        targetLanguageName: targetLang.title
+                    )
+                    let joinedLocal = translatedSegments
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    if !joinedLocal.isEmpty {
+                        self.applyBroadcastTranslation(
+                            line: line,
+                            cue: cue,
+                            translated: joinedLocal,
+                            recordHistory: true,
+                            onTranslated: onTranslated
+                        )
+                        return
+                    }
+                } catch {
+                    if let batch = try? await NonAITranslator.translateGoogleWeb([line], targetLang: targetLang.rawValue),
+                       let fallback = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !fallback.isEmpty {
+                        self.applyBroadcastTranslation(
+                            line: line,
+                            cue: cue,
+                            translated: fallback,
+                            recordHistory: true,
+                            onTranslated: onTranslated
+                        )
+                    }
+                    return
+                }
+            }
 
             // Stage 1 (`.googleFast` or `.aiHybrid`): ultra-fast ~100ms Google draft so subtitle never lags behind video!
             var appliedDraft = false
@@ -1493,6 +1704,7 @@ final class CinemaHardsubOCREngine {
 
         let zone = cropZone
         let lang = sourceLanguage
+        let ocrMode = ocrEngineMode
         let step = max(0.5, min(stepSeconds, 3.0))
 
         batchTask = Task { [weak self] in
@@ -1536,7 +1748,12 @@ final class CinemaHardsubOCREngine {
                         if !prevFP.isEmpty && HardsubOCRHelper.lumaDiff(prevFP, nextFP) < 3.4 {
                             return (nextFP, nil, true)
                         }
-                        let recognized = await HardsubOCRHelper.recognizeHardsubWithLocalFallback(in: cg, zone: zone, language: lang)
+                        let recognized = await HardsubOCRHelper.recognizeHardsubWithLocalFallback(
+                            in: cg,
+                            zone: zone,
+                            language: lang,
+                            engineMode: ocrMode
+                        )
                         return (nextFP, recognized, false)
                     }.value
                     lastFP = fp
@@ -1950,3 +2167,82 @@ struct CinemaSubtitleEditorSheet: View {
         editableCues.sort { $0.start < $1.start }
     }
 }
+
+struct HardsubOCREnginePickerBar: View {
+    @Bindable var hardsubOCR: CinemaHardsubOCREngine
+    var accentColor: Color
+
+    var body: some View {
+        let localMgr = LocalAIModelManager.shared
+        let ppInstalled = localMgr.installedPackIDs.contains("pp-ocrv6-onnx")
+
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(HardsubOCREngineMode.allCases) { mode in
+                        let selected = hardsubOCR.ocrEngineMode == mode
+                        Button {
+                            HapticTap.selection()
+                            hardsubOCR.ocrEngineMode = mode
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode.symbol)
+                                    .font(.caption2)
+                                Text(mode.shortTitle)
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(selected ? .white : .primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                selected ? accentColor : Color.secondary.opacity(0.14),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        HapticTap.selection()
+                        hardsubOCR.preferLocalOnDeviceTranslation.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu.fill")
+                                .font(.caption2)
+                            Text("AI Cục bộ")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(hardsubOCR.preferLocalOnDeviceTranslation ? .white : .primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            hardsubOCR.preferLocalOnDeviceTranslation ? accentColor : Color.secondary.opacity(0.14),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !ppInstalled {
+                if let dlProg = localMgr.activeDownloads["pp-ocrv6-onnx"] {
+                    ProgressView(value: dlProg)
+                        .tint(accentColor)
+                } else {
+                    Button {
+                        HapticTap.medium()
+                        if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "pp-ocrv6-onnx" }) {
+                            localMgr.downloadPack(pack)
+                        }
+                    } label: {
+                        Label("Tải gói PP-OCRv6 Cục bộ (14.5 MB)", systemImage: "arrow.down.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+

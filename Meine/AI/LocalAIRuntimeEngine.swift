@@ -33,6 +33,12 @@ struct LocalTTSPCMClauseChunk: Sendable {
     let totalClauses: Int
 }
 
+struct LocalPPOCRDetectedBlock: Sendable, Equatable {
+    let normalizedRect: CGRect
+    let text: String
+    let confidence: Float
+}
+
 // MARK: - Bundle Lookup & Vietnamese Text -> Espeak IPA Phonemizer
 
 final class VietnameseIPAEngine: @unchecked Sendable {
@@ -983,6 +989,93 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           };
         },
 
+        runPPOCRDet: async function(payload) {
+          if (!state.ppocrDetSession) {
+            state.ppocrDetSession = await ort.InferenceSession.create(
+              'meine-localai://models/pp-ocrv6-onnx/small_det.onnx', sessOpts
+            );
+          }
+          const sess = state.ppocrDetSession;
+          const pixels = base64ToFloat32(payload.chwFloatBase64);
+          const H = payload.height;
+          const W = payload.width;
+          const feeds = {};
+          feeds[sess.inputNames[0]] = new ort.Tensor('float32', pixels, [1, 3, H, W]);
+          const out = await sess.run(feeds);
+          const mapTensor = out[sess.outputNames[0]];
+          const prob = mapTensor.data;
+          const thresh = payload.thresh || 0.30;
+          const boxThresh = payload.boxThresh || 0.50;
+          const unclipRatio = payload.unclipRatio || 1.50;
+
+          const visited = new Uint8Array(H * W);
+          const qx = new Int32Array(H * W);
+          const qy = new Int32Array(H * W);
+          const boxes = [];
+
+          for (let y = 0; y < H; y++) {
+            const rowOff = y * W;
+            for (let x = 0; x < W; x++) {
+              const idx = rowOff + x;
+              if (visited[idx] || prob[idx] < thresh) continue;
+              let head = 0, tail = 0;
+              visited[idx] = 1;
+              qx[tail] = x;
+              qy[tail] = y;
+              tail++;
+
+              let minX = x, maxX = x, minY = y, maxY = y;
+              let scoreSum = 0;
+              while (head < tail) {
+                const cx = qx[head];
+                const cy = qy[head];
+                head++;
+                const pVal = prob[cy * W + cx];
+                scoreSum += pVal;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
+
+                if (cx > 0) {
+                  const ni = cy * W + (cx - 1);
+                  if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx - 1; qy[tail] = cy; tail++; }
+                }
+                if (cx + 1 < W) {
+                  const ni = cy * W + (cx + 1);
+                  if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx + 1; qy[tail] = cy; tail++; }
+                }
+                if (cy > 0) {
+                  const ni = (cy - 1) * W + cx;
+                  if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx; qy[tail] = cy - 1; tail++; }
+                }
+                if (cy + 1 < H) {
+                  const ni = (cy + 1) * W + cx;
+                  if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx; qy[tail] = cy + 1; tail++; }
+                }
+              }
+
+              const area = tail;
+              if (area < 12) continue;
+              const meanScore = scoreSum / area;
+              if (meanScore < boxThresh) continue;
+
+              const bw = (maxX - minX + 1);
+              const bh = (maxY - minY + 1);
+              if (bw < 4 || bh < 4) continue;
+              const perim = 2.0 * (bw + bh);
+              const dist = (area * unclipRatio) / Math.max(1.0, perim);
+              const ux0 = Math.max(0, minX - dist);
+              const uy0 = Math.max(0, minY - dist);
+              const ux1 = Math.min(W, maxX + 1 + dist);
+              const uy1 = Math.min(H, maxY + 1 + dist);
+              boxes.push({ x0: ux0, y0: uy0, x1: ux1, y1: uy1, score: meanScore });
+            }
+          }
+          boxes.sort(function(a, b) { return (a.y0 - b.y0) || (a.x0 - b.x0); });
+          return { boxes: boxes.slice(0, 64) };
+        },
+
         runPPOCRRec: async function(payload) {
           if (!state.ppocrSession) {
             state.ppocrSession = await ort.InferenceSession.create(
@@ -1444,6 +1537,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
     private var senseVoiceTokensCache: [Int: String]?
     private var senseVoiceCMVNCache: (negMean: [Float], invStddev: [Float])?
     private var ppocrCharDictCache: [String]?
+    private var lastSenseVoiceUptime: TimeInterval = 0
     private let kaldiMelMatrix257x80: [Float]
 
     private struct TTSVNVoiceConfig: Sendable {
@@ -1792,7 +1886,19 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             ? voiceID!.trimmingCharacters(in: .whitespacesAndNewlines)
             : defaultVoice
 
+        let senseVoiceRecentlyActive: Bool = {
+            cacheLock.lock()
+            let last = lastSenseVoiceUptime
+            cacheLock.unlock()
+            guard last > 0 else { return false }
+            return (ProcessInfo.processInfo.systemUptime - last) < 18.0
+        }()
+        let avoidVieNeuThrashing = ProcessInfo.processInfo.physicalMemory < 7_500_000_000
+            && senseVoiceRecentlyActive
+            && !installedTTSVN.isEmpty
+
         let useVieNeu: Bool = {
+            if avoidVieNeuThrashing { return false }
             if preferVieNeu && vieNeuInstalled { return true }
             if LocalAIModelCatalog.canonicalVieNeuVoiceName(for: requestedRaw) != nil && vieNeuInstalled {
                 return true
@@ -1962,6 +2068,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             LocalAIModelManager.shared.installedPackIDs.contains("sensevoice-stt-int8")
         }
         guard isInstalled else { return nil }
+        cacheLock.lock()
+        lastSenseVoiceUptime = ProcessInfo.processInfo.systemUptime
+        cacheLock.unlock()
 
         // Run Silero VAD at most once per window (skipped when caller's VAD Slicer already checked!)
         if !alreadyVADChecked {
@@ -2339,6 +2448,158 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : (trimmed, conf)
+    }
+
+    /// Full 2-stage `PP-OCRv6` pipeline (`small_det.onnx` DBNet + `tiny_rec.onnx` CTC):
+    /// - Resizes/pads input to multiples of `32` (`<= maxSide`, e.g. `736 × 736`) required by FPN concat layers
+    /// - Applies ImageNet BGR normalization `mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]` for `small_det.onnx`
+    /// - Rotates vertical Manga/Manhua boxes (`h > w * 1.5`) 90° before `tiny_rec.onnx` recognition
+    func detectAndRecognizePPOCRBlocks(
+        cgImage: CGImage,
+        maxSide: Int = 736
+    ) async -> [LocalPPOCRDetectedBlock] {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW >= 16, srcH >= 16 else { return [] }
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
+        }
+        guard isInstalled else { return [] }
+
+        let safeMax = max(128, min(maxSide, 960))
+        let scale = min(1.0, Double(safeMax) / Double(max(srcW, srcH)))
+        let scaledW = max(32, Int((Double(srcW) * scale).rounded()))
+        let scaledH = max(32, Int((Double(srcH) * scale).rounded()))
+        // Pad up to strict multiple of 32 for DBNet FPN
+        let detW = ((scaledW + 31) / 32) * 32
+        let detH = ((scaledH + 31) / 32) * 32
+
+        var rgba = [UInt8](repeating: 0, count: detW * detH * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let rendered: Bool = rgba.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: detW,
+                      height: detH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: detW * 4,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .medium
+            // CGContext origin is bottom-left: draw into top-left region `(0, detH - scaledH, scaledW, scaledH)` so JS y=0 matches image top!
+            ctx.draw(cgImage, in: CGRect(x: 0, y: detH - scaledH, width: scaledW, height: scaledH))
+            return true
+        }
+        guard rendered else { return [] }
+
+        // ImageNet BGR normalization for PaddleOCR DBNet `small_det.onnx`
+        let plane = detW * detH
+        var chw = [Float](repeating: 0, count: 3 * plane)
+        let inv255: Float = 1.0 / 255.0
+        for i in 0..<plane {
+            let r = (Float(rgba[i * 4]) * inv255 - 0.485) / 0.229
+            let g = (Float(rgba[i * 4 + 1]) * inv255 - 0.456) / 0.224
+            let b = (Float(rgba[i * 4 + 2]) * inv255 - 0.406) / 0.225
+            chw[i] = b
+            chw[plane + i] = g
+            chw[2 * plane + i] = r
+        }
+
+        let b64 = Self.floatArrayToBase64(chw)
+        guard let detResp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+            "runPPOCRDet",
+            payload: [
+                "chwFloatBase64": b64,
+                "width": detW,
+                "height": detH,
+                "thresh": 0.30,
+                "boxThresh": 0.50,
+                "unclipRatio": 1.50
+            ],
+            highPriority: false
+        ),
+              let rawBoxes = detResp["boxes"] as? [[String: Any]],
+              !rawBoxes.isEmpty else {
+            return []
+        }
+
+        var results: [LocalPPOCRDetectedBlock] = []
+        results.reserveCapacity(rawBoxes.count)
+
+        for box in rawBoxes {
+            guard let x0 = (box["x0"] as? NSNumber)?.doubleValue,
+                  let y0 = (box["y0"] as? NSNumber)?.doubleValue,
+                  let x1 = (box["x1"] as? NSNumber)?.doubleValue,
+                  let y1 = (box["y1"] as? NSNumber)?.doubleValue else {
+                continue
+            }
+            let nx0 = max(0.0, min(1.0, x0 / Double(scaledW)))
+            let ny0 = max(0.0, min(1.0, y0 / Double(scaledH)))
+            let nx1 = max(0.0, min(1.0, x1 / Double(scaledW)))
+            let ny1 = max(0.0, min(1.0, y1 / Double(scaledH)))
+            let nw = nx1 - nx0
+            let nh = ny1 - ny0
+            guard nw >= 0.008, nh >= 0.008 else { continue }
+
+            let pxRect = CGRect(
+                x: floor(nx0 * Double(srcW)),
+                y: floor(ny0 * Double(srcH)),
+                width: ceil(nw * Double(srcW)),
+                height: ceil(nh * Double(srcH))
+            ).intersection(CGRect(x: 0, y: 0, width: srcW, height: srcH))
+            guard pxRect.width >= 8, pxRect.height >= 8,
+                  let cropped = cgImage.cropping(to: pxRect) else {
+                continue
+            }
+
+            let recInput: CGImage
+            if cropped.height > Int(Double(cropped.width) * 1.5),
+               let rotated = Self.rotateCGImage90CounterClockwise(cropped) {
+                recInput = rotated
+            } else {
+                recInput = cropped
+            }
+
+            if let rec = await recognizeTextPPOCR(cgImage: recInput),
+               !rec.text.isEmpty {
+                let detScore = Float((box["score"] as? NSNumber)?.doubleValue ?? 0.6)
+                let combinedConf = max(0.1, min(1.0, (detScore + rec.confidence) * 0.5))
+                results.append(
+                    LocalPPOCRDetectedBlock(
+                        normalizedRect: CGRect(x: nx0, y: ny0, width: nw, height: nh),
+                        text: rec.text,
+                        confidence: combinedConf
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    private static func rotateCGImage90CounterClockwise(_ src: CGImage) -> CGImage? {
+        let outW = src.height
+        let outH = src.width
+        guard outW >= 8, outH >= 8 else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.translateBy(x: 0, y: CGFloat(outH))
+        ctx.rotate(by: -.pi / 2.0)
+        ctx.draw(src, in: CGRect(x: 0, y: 0, width: src.width, height: src.height))
+        return ctx.makeImage()
     }
 
     private func loadPPOCRCharacterDict() async -> [String]? {

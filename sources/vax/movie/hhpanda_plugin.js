@@ -680,15 +680,27 @@ function parseDetailResponse(html, pageUrl, datasend) {
                             });
                         }
 
-                        // 2. Tim link embed streamfree.vip
+                        // 2. Tim link embed streamfree.vip / iframe embed
                         var sfm = pbody.match(/(https?:\/\/(?:www\.)?streamfree\.vip\/embed\/(?:v|vt)\/[A-Za-z0-9_-]+)/i);
+                        if (!sfm) sfm = pbody.match(/<iframe[^>]+src=["'](https?:\/\/[^"']+)["']/i);
                         if (sfm && sfm[1]) {
                             var sfurl = sfm[1];
                             log("parseDetailResponse[streamfree-embed]: " + sfurl);
 
+                            if (typeof AppCrypto === 'undefined' || (!AppCrypto.resolveStreamfree && !AppCrypto.buildStreamfreeSession)) {
+                                return JSON.stringify({
+                                    url: sfurl,
+                                    isEmbed: true,
+                                    headers: {
+                                        "Referer": "https://hhpanda.st/"
+                                    },
+                                    subtitles: []
+                                });
+                            }
+
                             // Giai ma truc tiep qua AppCrypto Native (nhanh va chuan xac nhat)
                             var sfJson = "";
-                            if (typeof AppCrypto !== 'undefined' && AppCrypto.resolveStreamfree) {
+                            if (AppCrypto.resolveStreamfree) {
                                 sfJson = AppCrypto.resolveStreamfree(sfurl, pageUrl);
                             }
                             if (sfJson) {
@@ -702,34 +714,6 @@ function parseDetailResponse(html, pageUrl, datasend) {
                                         headers: session.headers,
                                         subtitles: []
                                     });
-                                }
-                            }
-
-                            // Fallback: Tai embed HTML va build session
-                            var resSf = httpRequest(sfurl, {
-                                method: "GET",
-                                headers: {
-                                    "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36",
-                                    "Referer": pageUrl
-                                }
-                            });
-                            if (resSf && resSf.isSuccessful && resSf.body) {
-                                var sfJson2 = "";
-                                if (typeof AppCrypto !== 'undefined' && AppCrypto.buildStreamfreeSession) {
-                                    sfJson2 = AppCrypto.buildStreamfreeSession(sfurl, resSf.body);
-                                }
-                                if (sfJson2) {
-                                    var session2 = JSON.parse(sfJson2);
-                                    if (session2 && session2.m3u8Url) {
-                                        log("parseDetailResponse[exoplayer-m3u8-from-html]: " + session2.m3u8Url);
-                                        return JSON.stringify({
-                                            url: session2.m3u8Url,
-                                            isEmbed: false,
-                                            mimeType: "application/x-mpegURL",
-                                            headers: session2.headers,
-                                            subtitles: []
-                                        });
-                                    }
                                 }
                             }
                         }

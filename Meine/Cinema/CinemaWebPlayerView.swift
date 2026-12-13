@@ -40,14 +40,34 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         return rawUA
     }
 
-    static func isDriveOrYouTubeHost(_ host: String) -> Bool {
+    static func isGoogleDriveHost(_ host: String) -> Bool {
         let low = host.lowercased()
         return low == "drive.google.com"
             || low.hasSuffix(".drive.google.com")
             || low == "docs.google.com"
-            || low.contains("youtube.com")
-            || low.contains("youtube-nocookie.com")
+            || low.hasSuffix(".docs.google.com")
+    }
+
+    static func isYouTubeHost(_ host: String) -> Bool {
+        let low = host.lowercased()
+        return low == "youtube.com"
+            || low.hasSuffix(".youtube.com")
+            || low == "youtube-nocookie.com"
+            || low.hasSuffix(".youtube-nocookie.com")
             || low == "youtu.be"
+    }
+
+    static func isMSEWebSocketEmbedHost(_ host: String) -> Bool {
+        let low = host.lowercased()
+        return low.contains("streamfree.")
+            || low.contains("strmfree.")
+            || low.contains("hydrax.")
+            || low.contains("playhydrax.")
+            || low.contains("abyss")
+            || low == "short.ink"
+            || low.hasSuffix(".short.ink")
+            || low == "short.icu"
+            || low.hasSuffix(".short.icu")
     }
 
     static func shouldOmitAutoplayMutation(for url: URL, existingQueryItems: [URLQueryItem]) -> Bool {
@@ -55,25 +75,39 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             return true
         }
         let host = (url.host ?? "").lowercased()
-        if host == "drive.google.com"
-            || host.hasSuffix(".drive.google.com")
-            || host == "docs.google.com"
+        if isGoogleDriveHost(host)
+            || isMSEWebSocketEmbedHost(host)
             || host == "ok.ru"
-            || host.hasSuffix(".ok.ru")
-            || host.contains("streamfree.")
-            || host.contains("abyss.")
-            || host.contains("hydrax.")
-            || host.contains("playhydrax.")
-            || host.contains("short.ink") {
+            || host.hasSuffix(".ok.ru") {
             return true
         }
         return false
     }
 
     static func shouldWrapInIframe(embedURL: URL, baseURL: URL?) -> Bool {
-        guard let embedHost = embedURL.host?.lowercased() else { return false }
-        if embedHost == "drive.google.com" || embedHost.hasSuffix(".drive.google.com") || embedHost == "docs.google.com" {
+        guard let embedHost = embedURL.host?.lowercased(), !embedHost.isEmpty else { return false }
+        // ONLY Google Drive loads directly as a top-level URLRequest; cross-origin & embed hosts wrap in <iframe> on first load!
+        if isGoogleDriveHost(embedHost) {
             return false
+        }
+        let pathLow = embedURL.path.lowercased()
+        if isMSEWebSocketEmbedHost(embedHost)
+            || embedHost.contains("123embed")
+            || embedHost == "ok.ru"
+            || embedHost.hasSuffix(".ok.ru")
+            || embedHost.contains("vidsrc")
+            || embedHost.contains("2embed")
+            || embedHost.contains("multiembed")
+            || embedHost.contains("filemoon")
+            || embedHost.contains("voe.sx")
+            || embedHost.contains("dood")
+            || embedHost.contains("d000d")
+            || embedHost.contains("streamtape")
+            || embedHost.contains("mixdrop") {
+            return true
+        }
+        if isYouTubeHost(embedHost) && (pathLow.contains("/embed") || embedHost == "youtu.be") {
+            return true
         }
         if let baseHost = baseURL?.host?.lowercased(), !baseHost.isEmpty {
             let normEmbed = embedHost.hasPrefix("www.") ? String(embedHost.dropFirst(4)) : embedHost
@@ -82,8 +116,50 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                 return true
             }
         }
-        let path = embedURL.path.lowercased()
-        return path.contains("/embed") || path.contains("/player") || path.contains("iframe")
+        return pathLow.contains("/embed") || pathLow.contains("/player") || pathLow.contains("iframe")
+    }
+
+    /// Always produces a valid `https://` origin URL for `loadHTMLString(..., baseURL:)` (falling back to `https://\(targetHost)/`).
+    static func validHTTPSRefererOriginURL(rawReferer: String?, fallbackTargetURL: URL?) -> URL {
+        if let raw = rawReferer?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = URL(string: raw),
+           let host = parsed.host?.lowercased(),
+           !host.isEmpty {
+            if parsed.scheme?.lowercased() == "https", let port = parsed.port {
+                if let built = URL(string: "https://\(host):\(port)/") {
+                    return built
+                }
+            }
+            if let built = URL(string: "https://\(host)/") {
+                return built
+            }
+        }
+        if let targetHost = fallbackTargetURL?.host?.lowercased(),
+           !targetHost.isEmpty,
+           let built = URL(string: "https://\(targetHost)/") {
+            return built
+        }
+        return URL(string: "https://localhost/")!
+    }
+
+    static func isBlockedAdOrRedirectURL(_ url: URL) -> Bool {
+        let scheme = (url.scheme ?? "").lowercased()
+        let allowedSchemes: Set<String> = ["https", "http", "about", "blob", "data"]
+        guard allowedSchemes.contains(scheme) else { return true }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        let blockedTokens: [String] = [
+            "apps.apple.com", "itunes.apple.com", "play.google.com",
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google",
+            "popads.", "popcash.", "propellerads.", "onclickads.", "exoclick.", "juicyads.",
+            "trafficjunky.", "tsyndicate.", "adsterra.", "hilltopads.", "clickadu.", "galaksion.",
+            "bet88", "8xbet", "fb88", "fun88", "kubet", "jun88", "new88", "hi88",
+            "789bet", "shbet", "f8bet", "go88", "sunwin", "rikvip", "1xbet", "okvip", "mb66"
+        ]
+        if blockedTokens.contains(where: { host.contains($0) }) {
+            return true
+        }
+        return false
     }
 
     static func isVerticalShortEmbed(_ raw: String) -> Bool {
@@ -91,7 +167,11 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         return low.contains("/shorts/") || low.contains("tiktok.com") || low.contains("91porna")
     }
 
-    static func buildWrapperHTML(innerHTML: String, isVerticalShort: Bool = false) -> String {
+    static func buildWrapperHTML(
+        innerHTML: String,
+        isVerticalShort: Bool = false,
+        referrerPolicy: String = "unsafe-url"
+    ) -> String {
         let portraitRule: String = isVerticalShort
             ? """
             @media (orientation: portrait) {
@@ -117,7 +197,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-        <meta name="referrer" content="unsafe-url">
+        <meta name="referrer" content="\(referrerPolicy)">
         <style>
         html, body {
             margin: 0; padding: 0; width: 100%; height: 100%;
@@ -137,10 +217,11 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
     static func buildIframeTag(for urlString: String) -> String {
         var finalURL = urlString
-        if let parsedURL = URL(string: urlString),
+        let parsedURL = URL(string: urlString)
+        if let parsed = parsedURL,
            var comps = URLComponents(string: urlString) {
             let items = comps.queryItems ?? []
-            if !shouldOmitAutoplayMutation(for: parsedURL, existingQueryItems: items) {
+            if !shouldOmitAutoplayMutation(for: parsed, existingQueryItems: items) {
                 let hasAutoplay = items.contains { $0.name.caseInsensitiveCompare("autoplay") == .orderedSame }
                 let signedKeys: Set<String> = ["sig", "signature", "token", "hash", "md5", "expires", "policy", "key", "auth"]
                 let isPreSigned = items.contains { signedKeys.contains($0.name.lowercased()) }
@@ -154,10 +235,22 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                 }
             }
         }
+        let isYT = isYouTubeHost(parsedURL?.host ?? "")
+        let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
         let escaped = finalURL
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "\"", with: "&quot;")
-        return #"<iframe src="\#(escaped)" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="unsafe-url"></iframe>"#
+        return #"<iframe src="\#(escaped)" referrerpolicy="\#(refPolicy)" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>"#
+    }
+
+    private static func candidateRefererString(from candidate: VBookUpstreamEngine.VBookWebPlayerCandidate) -> String? {
+        if let r = candidate.headers["Referer"], !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return r
+        }
+        if let r = candidate.headers["referer"], !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return r
+        }
+        return candidate.baseURL
     }
 
     private static func refererOriginString(from rawReferer: String?) -> String? {
@@ -191,9 +284,104 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             if (window.__meineMediaBootstrapInstalled) return;
             window.__meineMediaBootstrapInstalled = true;
 
-            // 1) Polyfill MediaSource -> ManagedMediaSource on iPhone WebKit
+            var host = (location.hostname || '').toLowerCase();
+            var isProtectedMSEHost = (
+              host.indexOf('streamfree.') !== -1 ||
+              host.indexOf('strmfree.') !== -1 ||
+              host.indexOf('hydrax.') !== -1 ||
+              host.indexOf('playhydrax.') !== -1 ||
+              host.indexOf('abyss') !== -1 ||
+              host === 'short.ink' || host.slice(-10) === '.short.ink' ||
+              host === 'short.icu' || host.slice(-10) === '.short.icu'
+            );
+
+            // One-shot initial auto-unmute so Mobile Safari autoplay never leaves embedded videos silent,
+            // while respecting any subsequent manual mute taps by the user!
+            function autoUnmuteVideoOnce(video) {
+              if (!video || video.__meineUnmutedOnce) return;
+              video.__meineUnmutedOnce = true;
+              try {
+                if (video.muted || video.volume === 0) {
+                  video.muted = false;
+                  video.removeAttribute('muted');
+                  if (video.volume === 0) { video.volume = 1.0; }
+                }
+              } catch (e) {}
+            }
+
+            function applyInlineVideoAttrs(el) {
+              if (!el || el.nodeType !== 1) return;
+              try {
+                el.playsInline = true;
+                el.setAttribute('playsinline', '');
+                el.setAttribute('webkit-playsinline', '');
+                el.disableRemotePlayback = true;
+                el.setAttribute('disableremoteplayback', '');
+              } catch (e) {}
+              if (!el.__meineUnmuteHooked) {
+                el.__meineUnmuteHooked = true;
+                el.addEventListener('play', function() { autoUnmuteVideoOnce(el); }, true);
+                el.addEventListener('playing', function() { autoUnmuteVideoOnce(el); }, true);
+              }
+            }
+
+            document.addEventListener('play', function(ev) {
+              var t = ev && ev.target;
+              if (t && (t.tagName || '').toLowerCase() === 'video') {
+                applyInlineVideoAttrs(t);
+                autoUnmuteVideoOnce(t);
+              }
+            }, true);
+            document.addEventListener('playing', function(ev) {
+              var t = ev && ev.target;
+              if (t && (t.tagName || '').toLowerCase() === 'video') {
+                applyInlineVideoAttrs(t);
+                autoUnmuteVideoOnce(t);
+              }
+            }, true);
+
+            // CRITICAL: On protected MSE/WebSocket embed hosts (streamfree / Hydrax / Abyss / short.ink),
+            // NEVER assign window.MediaSource = window.ManagedMediaSource (Object.freeze anti-tamper checks!)
+            // and NEVER monkey-patch Document.prototype.referrer / createElement / HTMLMediaElement.prototype!
+            if (isProtectedMSEHost) {
+              var scanLite = function(root) {
+                try {
+                  if (!root || !root.querySelectorAll) return;
+                  var vids = root.querySelectorAll('video');
+                  for (var i = 0; i < vids.length; i++) { applyInlineVideoAttrs(vids[i]); }
+                } catch (e) {}
+              };
+              if (typeof MutationObserver !== 'undefined') {
+                var moLite = new MutationObserver(function(muts) {
+                  for (var i = 0; i < muts.length; i++) {
+                    var added = muts[i].addedNodes;
+                    if (!added) continue;
+                    for (var j = 0; j < added.length; j++) {
+                      var n = added[j];
+                      if (!n || n.nodeType !== 1) continue;
+                      if ((n.tagName || '').toLowerCase() === 'video') applyInlineVideoAttrs(n);
+                      else scanLite(n);
+                    }
+                  }
+                });
+                if (document.documentElement) {
+                  moLite.observe(document.documentElement, { childList: true, subtree: true });
+                  scanLite(document.documentElement);
+                } else {
+                  document.addEventListener('DOMContentLoaded', function() {
+                    if (document.documentElement) {
+                      moLite.observe(document.documentElement, { childList: true, subtree: true });
+                      scanLite(document.documentElement);
+                    }
+                  }, { once: true });
+                }
+              }
+              return;
+            }
+
+            // 1) Polyfill MediaSource -> ManagedMediaSource on standard embeds when MediaSource is absent
             if (typeof window.MediaSource === 'undefined' && typeof window.ManagedMediaSource !== 'undefined') {
-              window.MediaSource = window.ManagedMediaSource;
+              try { window.MediaSource = window.ManagedMediaSource; } catch (e) {}
             }
 
             // 2) Preserve expected document.referrer when top-level navigation omits or strips it
@@ -254,16 +442,10 @@ struct CinemaWebPlayerView: UIViewRepresentable {
               } catch (e) {}
             }
 
-            // 4) Unlock iPhone ManagedMediaSource (`sourceopen` requires `disableRemotePlayback = true` + `playsInline = true`)
+            // 4) Unlock iPhone ManagedMediaSource + auto-unmute + native stream promotion watchdog
             function prepareVideoElement(el) {
               if (!el || el.nodeType !== 1) return el;
-              try {
-                el.disableRemotePlayback = true;
-                el.setAttribute('disableremoteplayback', '');
-                el.playsInline = true;
-                el.setAttribute('playsinline', '');
-                el.setAttribute('webkit-playsinline', '');
-              } catch (e) {}
+              applyInlineVideoAttrs(el);
 
               if (!el.__meineVideoHooked) {
                 el.__meineVideoHooked = true;
@@ -464,8 +646,9 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.isElementFullscreenEnabled = true
 
-        let refererStr = candidate.headers["Referer"] ?? candidate.headers["referer"] ?? candidate.baseURL
+        let refererStr = Self.candidateRefererString(from: candidate)
         Self.refreshUserScripts(
             on: config.userContentController,
             expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? refererStr
@@ -511,14 +694,24 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             webView.customUserAgent = enforcedUA
         }
 
-        let refererStr = candidate.headers["Referer"] ?? candidate.headers["referer"] ?? candidate.baseURL
-        let baseURL = refererStr.flatMap(URL.init(string:))
+        let refererStr = Self.candidateRefererString(from: candidate)
+        let rawRefererURL = refererStr.flatMap(URL.init(string:))
         coordinator.expectedReferer = refererStr
-        coordinator.fallbackBaseURL = baseURL
+
+        let targetURLFromCandidate: URL? = {
+            guard let urlStr = candidate.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !urlStr.isEmpty else { return nil }
+            return URL(string: urlStr)
+        }()
+        let validHTTPSOrigin = Self.validHTTPSRefererOriginURL(
+            rawReferer: refererStr,
+            fallbackTargetURL: targetURLFromCandidate
+        )
+        coordinator.fallbackBaseURL = validHTTPSOrigin
 
         Self.refreshUserScripts(
             on: webView.configuration.userContentController,
-            expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? refererStr
+            expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? validHTTPSOrigin.absoluteString
         )
 
         DispatchQueue.main.async {
@@ -528,30 +721,57 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         // 1) Explicit inline HTML (e.g. Phim AI Hot YouTube iframe)
         if let rawHTML = candidate.html, !rawHTML.isEmpty {
             coordinator.pendingEmbedURL = nil
+            coordinator.isLoadedViaIframeWrapper = true
+            coordinator.wrapperBaseURL = validHTTPSOrigin
+            coordinator.allowNextWrapperMainFrameLoad = true
             webView.scrollView.contentInset = .zero
             let isVert = Self.isVerticalShortEmbed(rawHTML)
+            let isYT = rawHTML.lowercased().contains("youtube.com") || rawHTML.lowercased().contains("youtu.be")
+            let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
             let fullHTML = rawHTML.lowercased().contains("<html")
                 ? rawHTML
-                : Self.buildWrapperHTML(innerHTML: rawHTML, isVerticalShort: isVert)
-            webView.loadHTMLString(fullHTML, baseURL: baseURL)
+                : Self.buildWrapperHTML(innerHTML: rawHTML, isVerticalShort: isVert, referrerPolicy: refPolicy)
+            webView.loadHTMLString(fullHTML, baseURL: validHTTPSOrigin)
             return
         }
 
-        guard let urlStr = candidate.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !urlStr.isEmpty,
-              let targetURL = URL(string: urlStr) else {
+        guard let targetURL = targetURLFromCandidate else {
             coordinator.pendingEmbedURL = nil
+            coordinator.isLoadedViaIframeWrapper = false
+            coordinator.wrapperBaseURL = nil
+            coordinator.allowNextWrapperMainFrameLoad = false
             DispatchQueue.main.async { coordinator.isLoading.wrappedValue = false }
             return
         }
 
         coordinator.pendingEmbedURL = targetURL
 
-        // 2) ITP-safe first-party top-level URLRequest loading (grants streamfree.vip / drive.google.com full first-party cookies,
-        //    WebSockets, CacheStorage & ManagedMediaSource). Dedicated embeds use zero inset; full watch pages keep 52pt top bar clearance.
-        let isDedicatedEmbedLayout = Self.shouldWrapInIframe(embedURL: targetURL, baseURL: baseURL)
-            || Self.isDriveOrYouTubeHost(targetURL.host ?? "")
-        webView.scrollView.contentInset = isDedicatedEmbedLayout
+        // 2) Cross-origin & iframe-only embed hosts (streamfree.vip / Hydrax / Abyss / YouTube embed / Vidsrc / etc.):
+        //    Load via loadHTMLString(iframeWrapper, baseURL: validHTTPSOrigin) ON THE FIRST LOAD (never wait for HTTP 403!).
+        if Self.shouldWrapInIframe(embedURL: targetURL, baseURL: rawRefererURL) {
+            let urlStr = targetURL.absoluteString
+            let isVert = Self.isVerticalShortEmbed(urlStr)
+            let isYT = Self.isYouTubeHost(targetURL.host ?? "")
+            let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
+            let iframeHTML = Self.buildWrapperHTML(
+                innerHTML: Self.buildIframeTag(for: urlStr),
+                isVerticalShort: isVert,
+                referrerPolicy: refPolicy
+            )
+            coordinator.isLoadedViaIframeWrapper = true
+            coordinator.wrapperBaseURL = validHTTPSOrigin
+            coordinator.allowNextWrapperMainFrameLoad = true
+            webView.scrollView.contentInset = .zero
+            webView.loadHTMLString(iframeHTML, baseURL: validHTTPSOrigin)
+            return
+        }
+
+        // 3) Direct top-level URLRequest ONLY for Google Drive (`drive.google.com`, `docs.google.com`) or same-origin full watch pages.
+        coordinator.isLoadedViaIframeWrapper = false
+        coordinator.wrapperBaseURL = nil
+        coordinator.allowNextWrapperMainFrameLoad = false
+        let isGoogleDrive = Self.isGoogleDriveHost(targetURL.host ?? "")
+        webView.scrollView.contentInset = isGoogleDrive
             ? .zero
             : UIEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
 
@@ -604,6 +824,9 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         var fallbackBaseURL: URL?
         var expectedReferer: String?
         var activeCandidateHeaders: [String: String] = [:]
+        var isLoadedViaIframeWrapper = false
+        var wrapperBaseURL: URL?
+        var allowNextWrapperMainFrameLoad = false
         var didAttemptIframe403Fallback = false
         var didPromoteCurrentKey = false
 
@@ -734,30 +957,87 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             callback(streamURL, merged)
         }
 
+        private func matchesWrapperBaseOrigin(_ url: URL) -> Bool {
+            guard let base = wrapperBaseURL else { return false }
+            let s1 = (url.scheme ?? "").lowercased()
+            let s2 = (base.scheme ?? "").lowercased()
+            let h1 = (url.host ?? "").lowercased()
+            let h2 = (base.host ?? "").lowercased()
+            guard s1 == s2, !h1.isEmpty, h1 == h2, url.port == base.port else { return false }
+            let p = url.path
+            return (p.isEmpty || p == "/") && (url.query == nil || url.query?.isEmpty == true)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let reqURL = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            // 1) Block ad/gambling/app-store redirect schemes & known malicious ad domains
+            if CinemaWebPlayerView.isBlockedAdOrRedirectURL(reqURL) {
+                decisionHandler(.cancel)
+                return
+            }
+            // 2) Block target="_blank" popup navigations
+            if navigationAction.targetFrame == nil {
+                decisionHandler(.cancel)
+                return
+            }
+            // 3) When loaded via <iframe> wrapper, lock the main frame strictly to `wrapperBaseURL`
+            //    so `window.top.location` / `<a target="_top">` ad hijacks are 100% cancelled without needing `sandbox`!
+            if isLoadedViaIframeWrapper, navigationAction.targetFrame?.isMainFrame == true {
+                let scheme = (reqURL.scheme ?? "").lowercased()
+                if scheme == "about" || scheme == "data" {
+                    decisionHandler(.allow)
+                    return
+                }
+                if allowNextWrapperMainFrameLoad && matchesWrapperBaseOrigin(reqURL) {
+                    allowNextWrapperMainFrameLoad = false
+                    decisionHandler(.allow)
+                    return
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
         ) {
-            // ONLY fall back to loadHTMLString(iframeWrapper, baseURL: baseURL) if top-level navigation fails with HTTP 403
-            // on a non-Drive / non-YouTube cross-origin embed host.
+            // Backup 1-shot iframe wrapper fallback if a same-origin watch page returns HTTP 403 on a non-Drive host
             if navigationResponse.isForMainFrame,
+               !isLoadedViaIframeWrapper,
                !didAttemptIframe403Fallback,
                let http = navigationResponse.response as? HTTPURLResponse,
                http.statusCode == 403,
                let targetURL = pendingEmbedURL,
                let host = targetURL.host,
-               !CinemaWebPlayerView.isDriveOrYouTubeHost(host),
-               let baseURL = fallbackBaseURL,
-               CinemaWebPlayerView.shouldWrapInIframe(embedURL: targetURL, baseURL: baseURL) {
+               !CinemaWebPlayerView.isGoogleDriveHost(host) {
                 didAttemptIframe403Fallback = true
                 decisionHandler(.cancel)
+                let baseURL = fallbackBaseURL ?? CinemaWebPlayerView.validHTTPSRefererOriginURL(
+                    rawReferer: expectedReferer,
+                    fallbackTargetURL: targetURL
+                )
                 let urlStr = targetURL.absoluteString
                 let isVert = CinemaWebPlayerView.isVerticalShortEmbed(urlStr)
+                let isYT = CinemaWebPlayerView.isYouTubeHost(host)
+                let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
                 let iframeHTML = CinemaWebPlayerView.buildWrapperHTML(
                     innerHTML: CinemaWebPlayerView.buildIframeTag(for: urlStr),
-                    isVerticalShort: isVert
+                    isVerticalShort: isVert,
+                    referrerPolicy: refPolicy
                 )
+                isLoadedViaIframeWrapper = true
+                wrapperBaseURL = baseURL
+                allowNextWrapperMainFrameLoad = true
                 DispatchQueue.main.async {
                     webView.scrollView.contentInset = .zero
                     webView.loadHTMLString(iframeHTML, baseURL: baseURL)
@@ -777,7 +1057,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             let nsErr = error as NSError
-            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && didAttemptIframe403Fallback {
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && (didAttemptIframe403Fallback || isLoadedViaIframeWrapper) {
                 return
             }
             DispatchQueue.main.async { self.isLoading.wrappedValue = false }
@@ -785,7 +1065,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsErr = error as NSError
-            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && didAttemptIframe403Fallback {
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && (didAttemptIframe403Fallback || isLoadedViaIframeWrapper) {
                 return
             }
             DispatchQueue.main.async { self.isLoading.wrappedValue = false }

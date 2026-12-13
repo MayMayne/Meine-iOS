@@ -694,32 +694,38 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
                 AIVoicePreset(id: name, name: name, subtitle: "VieNeu-TTS v3 · 24kHz Offline")
             }
         }
-        let installedTTSVN = LocalAIModelCatalog.ttsvnVoices.filter {
-            LocalAIModelManager.isTTSVNVoiceInstalledOnDisk($0.id)
-        }
-        if !installedTTSVN.isEmpty {
-            return installedTTSVN.map { v in
-                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
-                return AIVoicePreset(id: v.id, name: shortName, subtitle: "\(v.displayName) · 22kHz Offline")
+        // Surface all 17 authentic TTSVN Vietnamese voices (installed ones first, downloadable ones clearly badged)
+        var installedRows: [AIVoicePreset] = []
+        var downloadableRows: [AIVoicePreset] = []
+        for v in LocalAIModelCatalog.ttsvnVoices {
+            let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+            if LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
+                installedRows.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "Đã tải · 22kHz Offline"))
+            } else {
+                downloadableRows.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "Bấm tải ~64 MB · Offline"))
             }
         }
-        return presets(for: .localOnDevice)
+        return installedRows + downloadableRows
     }
 
     static func presets(for vendor: AIProviderVendor) -> [AIVoicePreset] {
         switch vendor {
         case .localOnDevice:
             var list: [AIVoicePreset] = []
-            for v in LocalAIModelCatalog.ttsvnVoices where LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
+            for v in LocalAIModelCatalog.ttsvnVoices {
                 let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
-                list.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "\(v.displayName) · Offline"))
+                let installed = LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id)
+                list.append(AIVoicePreset(
+                    id: v.id,
+                    name: shortName,
+                    subtitle: installed ? "Đã tải · TTSVN Offline" : "Tải lẻ ~64 MB · TTSVN"
+                ))
             }
-            if list.isEmpty {
-                list.append(AIVoicePreset(id: "viet_thao", name: "Việt Thảo", subtitle: "Nam trầm · TTSVN Offline"))
-                list.append(AIVoicePreset(id: "ngoc_huyen_new", name: "Ngọc Huyền", subtitle: "Nữ Bắc · TTSVN Offline"))
-            }
-            for name in LocalAIModelCatalog.vieNeuNanoVoices {
-                list.append(AIVoicePreset(id: name, name: name, subtitle: "VieNeu v3 · 24kHz Offline"))
+            let vieNeuDir = LocalAIModelManager.packDirectory(for: "vieneu-tts-v3-nano")
+            if FileManager.default.fileExists(atPath: vieNeuDir.appendingPathComponent("vector_estimator.onnx").path) {
+                for name in LocalAIModelCatalog.vieNeuNanoVoices {
+                    list.append(AIVoicePreset(id: name, name: name, subtitle: "VieNeu v3 · 24kHz Offline"))
+                }
             }
             return list
         case .azureSpeech:

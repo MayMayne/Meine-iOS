@@ -5703,6 +5703,7 @@ private struct MeineMediaFrameModifier: ViewModifier {
 
         content
             .clipShape(shape)
+            .contentShape(shape)
             .background {
                 if tpl == .neoBrutal && elevMult > 0.05 {
                     let dx = CGFloat(3.5 * min(elevMult, 1.35))
@@ -6889,6 +6890,7 @@ struct CachedCoverImage: View {
                         Image(uiImage: resolvedImage)
                             .resizable()
                             .aspectRatio(contentMode: contentMode)
+                            .allowsHitTesting(false)
                     }
                     .clipped()
             } else if !fallbackSymbol.isEmpty {
@@ -6896,10 +6898,13 @@ struct CachedCoverImage: View {
                     .font(.system(size: 26, weight: .light))
                     .foregroundStyle(.white.opacity(0.90))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
             } else {
                 Color.clear
             }
         }
+        .clipped()
+        .contentShape(Rectangle())
         .task(id: "\(memKey ?? "")|\(localRetryEpoch)") {
             await load(expectedKey: memKey)
         }
@@ -6914,6 +6919,162 @@ struct CachedCoverImage: View {
             return
         }
         // Instant memory hit: skip redundant @State mutation so 120Hz scrolling stays zero-re-render.
+        if CoverImagePipeline.memoryImage(for: expectedKey) != nil {
+            return
+        }
+        for attempt in 0..<3 {
+            if Task.isCancelled { return }
+            if attempt > 0 {
+                var scrollChecks = 0
+                while ScrollMotionGate.isCurrentlyScrolling && scrollChecks < 12 && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    scrollChecks += 1
+                }
+                let backoffNs: UInt64 = attempt == 1 ? 600_000_000 : 1_400_000_000
+                try? await Task.sleep(nanoseconds: backoffNs)
+                if Task.isCancelled { return }
+                if let hit = CoverImagePipeline.memoryImage(for: expectedKey) {
+                    loadedKey = expectedKey
+                    image = hit
+                    return
+                }
+            }
+            let outcome = await CoverImagePipeline.loadOutcome(urlString: urlString, maxPixelSize: maxPixelSize)
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .loaded(let loaded):
+                loadedKey = expectedKey
+                image = loaded
+                return
+            case .permanentFailure:
+                if !isLocalCoverURL {
+                    loadedKey = expectedKey
+                    image = nil
+                }
+                return
+            case .cancelledOrDeferred:
+                continue
+            }
+        }
+    }
+}
+
+/// Smart 16:9 widescreen card artwork view: renders a full-bleed landscape backdrop when a genuine widescreen
+/// image (`width >= height * 1.05` and `backdropURL != nil`) is available, and automatically switches to a
+/// blurred dark ambient fill + sharp `.fit` centered poster whenever `backdropURL == nil` or the decoded image
+/// is portrait/square (`width < height * 1.05`), preventing decapitated 2:3 vertical posters or hit-test overflow.
+struct WidescreenSmartBackdrop: View {
+    var backdropURL: String?
+    var coverURL: String?
+    var fallbackSymbol: String = "film"
+    var width: CGFloat
+    var height: CGFloat
+    var maxPixelSize: Int = 440
+    var requireDistinctBackdrop: Bool = true
+
+    @State private var image: UIImage?
+    @State private var loadedKey: String?
+
+    private var cleanBackdropURL: String? {
+        guard let raw = backdropURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private var effectiveURLString: String? {
+        if let cleanBackdropURL { return cleanBackdropURL }
+        guard let raw = coverURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private var isLocalCoverURL: Bool {
+        guard let raw = effectiveURLString?.lowercased() else { return false }
+        return raw.hasPrefix("file://") || raw.hasPrefix("/") || raw.hasPrefix("meine-cover://")
+    }
+
+    var body: some View {
+        let keyPair: (key: String, bucket: Int)? = effectiveURLString.flatMap { raw in
+            CoverImagePipeline.cacheKey(urlString: raw, maxPixelSize: maxPixelSize)
+        }
+        let memKey = keyPair?.key
+        let memoryHit: UIImage? = memKey.flatMap { CoverImagePipeline.memoryImage(for: $0) }
+        let residentPlaceholder: UIImage? = {
+            if memoryHit != nil || loadedKey == memKey { return nil }
+            guard let raw = effectiveURLString, let bucket = keyPair?.bucket else { return nil }
+            return CoverImagePipeline.residentFallbackImage(urlString: raw, excludingBucket: bucket)
+        }()
+        let resolvedImage: UIImage? = memoryHit ?? (loadedKey == memKey ? image : residentPlaceholder)
+        let localRetryEpoch: Int = (isLocalCoverURL && resolvedImage == nil) ? LocalBookmarkSignal.shared.epoch : 0
+
+        ZStack {
+            Color(hex: "#10131C")
+                .allowsHitTesting(false)
+
+            if let resolvedImage {
+                let isPortraitOrSquare = resolvedImage.size.width < resolvedImage.size.height * 1.05
+                let usePosterAmbientLayout = (requireDistinctBackdrop && cleanBackdropURL == nil) || isPortraitOrSquare
+                if usePosterAmbientLayout {
+                    Color.clear
+                        .overlay {
+                            Image(uiImage: resolvedImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .scaleEffect(1.12)
+                                .blur(radius: 14)
+                                .opacity(0.56)
+                                .allowsHitTesting(false)
+                        }
+                        .clipped()
+                        .allowsHitTesting(false)
+
+                    Color.black.opacity(0.30)
+                        .allowsHitTesting(false)
+
+                    Image(uiImage: resolvedImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: max(24, width - 16), maxHeight: max(24, height - 10))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .shadow(color: .black.opacity(0.44), radius: 5, y: 2)
+                        .allowsHitTesting(false)
+                } else {
+                    Color.clear
+                        .overlay {
+                            Image(uiImage: resolvedImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .allowsHitTesting(false)
+                        }
+                        .clipped()
+                        .allowsHitTesting(false)
+                }
+            } else if !fallbackSymbol.isEmpty {
+                Image(systemName: fallbackSymbol)
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipped()
+        .contentShape(Rectangle())
+        .task(id: "\(memKey ?? "")|\(localRetryEpoch)") {
+            await load(expectedKey: memKey)
+        }
+    }
+
+    private func load(expectedKey: String?) async {
+        guard let urlString = effectiveURLString, !urlString.isEmpty, let expectedKey else {
+            if image != nil || loadedKey != nil {
+                image = nil
+                loadedKey = nil
+            }
+            return
+        }
         if CoverImagePipeline.memoryImage(for: expectedKey) != nil {
             return
         }

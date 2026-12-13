@@ -739,6 +739,7 @@ final class AppModel {
     @ObservationIgnored var isPresentingSystemPicker = false
     @ObservationIgnored var isOAuthSheetPresented = false
     var hydratingSourceIDs: Set<String> = []
+    var updatingSourceIDs: Set<String> = []
     var loadingSplitCatalogIDs: Set<String> = []
     var sourceHydrationErrors: [String: String] = [:]
     var activeAudioSourceID: SourceID?
@@ -1061,29 +1062,59 @@ final class AppModel {
     func work(forWorkID workID: String, in source: SourceManifest) -> CatalogWork? {
         let cleanID = workID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty else { return nil }
-        _ = groupedWorks(for: source)
         let sidRaw = source.id.rawValue
-        if let hit = workGroupCache[sidRaw]?.byID[cleanID] ?? workGroupCache[sidRaw]?.byID[workID] {
-            return hit
-        }
-        // 1) Search live browseStates (where all dynamic browse-tab sources — vBook, Meine/Vax, KKPhim, Keiyoushi — store items & works!)
-        let browsePrefix = "\(sidRaw)::"
-        for (bKey, bState) in browseStates where bKey == sidRaw || bKey.hasPrefix(browsePrefix) {
-            if let hitWork = bState.works.first(where: {
-                $0.id == cleanID
-                    || $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
-                    || $0.episodes.contains(where: { $0.id == cleanID })
+        let suffixToken = "::\(cleanID)"
+
+        func findInBrowseState(_ bState: SourceBrowseState) -> CatalogWork? {
+            if let exactWork = bState.works.first(where: {
+                let wid = $0.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                return wid == cleanID || $0.episodes.contains(where: { $0.id == cleanID })
             }) {
-                return hitWork
+                return exactWork
             }
-            let matchingItems = bState.items.filter {
+            let exactItems = bState.items.filter {
                 $0.id == cleanID || $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
             }
-            if !matchingItems.isEmpty {
-                return CatalogWorkGrouper.buildWork(from: matchingItems, sourceID: source.id)
+            if !exactItems.isEmpty {
+                return CatalogWorkGrouper.buildWork(from: exactItems, sourceID: source.id)
+            }
+            if !cleanID.contains("::") {
+                if let suffixedWork = bState.works.first(where: {
+                    $0.id.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(suffixToken)
+                }) {
+                    return suffixedWork
+                }
+            }
+            return nil
+        }
+
+        // 1) Priority #1: Search the currently active browse tab state (prevents cross-upstream ID collision on Ranking taps!)
+        let activeKey = browseStateKey(sourceID: source.id, upstreamIDs: effectiveUpstreamIDs(for: source))
+        if let activeState = browseStates[activeKey], let hit = findInBrowseState(activeState) {
+            return hit
+        }
+
+        // 2) Search remaining live browseStates in deterministic sorted key order
+        let browsePrefix = "\(sidRaw)::"
+        for bKey in browseStates.keys.sorted() where bKey != activeKey && (bKey == sidRaw || bKey.hasPrefix(browsePrefix)) {
+            if let bState = browseStates[bKey], let hit = findInBrowseState(bState) {
+                return hit
             }
         }
-        // 2) Search transient works & search items
+
+        // 3) Search grouped static/hydrated source catalog
+        _ = groupedWorks(for: source)
+        if let byID = workGroupCache[sidRaw]?.byID {
+            if let hit = byID[cleanID] ?? byID[workID] {
+                return hit
+            }
+            if !cleanID.contains("::"),
+               let hit = workGroupCache[sidRaw]?.works.first(where: { $0.id.hasSuffix(suffixToken) }) {
+                return hit
+            }
+        }
+
+        // 4) Search transient works & search items
         let scopedKey = "\(sidRaw)::\(cleanID)"
         if let transientWork = transientWorksByKey[scopedKey] {
             return transientWork
@@ -1091,7 +1122,7 @@ final class AppModel {
         if let transientItem = transientSearchItems[scopedKey] ?? transientSearchItems["\(sidRaw)::\(workID)"] {
             return CatalogWorkGrouper.buildWork(from: [transientItem], sourceID: source.id)
         }
-        // 3) Search persisted lightweight snapshots for Vault / Collections / Continue Watching-Reading across cold restarts
+        // 5) Search persisted lightweight snapshots for Vault / Collections / Continue Watching-Reading across cold restarts
         if let pinned = pinnedItemSnapshots[scopedKey] ?? pinnedItemSnapshots["\(sidRaw)::\(workID)"] {
             return CatalogWorkGrouper.buildWork(from: [pinned], sourceID: source.id)
         }
@@ -2294,7 +2325,16 @@ final class AppModel {
 
     func saveProgress(_ snapshot: ProgressSnapshot) {
         let key = progressKey(snapshot.ref)
-        if let existing = progressByKey[key] {
+        let existing = progressByKey[key]
+        if case let .cinema(pos, dur, completed) = snapshot.payload, !completed {
+            if dur.components.seconds < 1 {
+                return
+            }
+            if existing == nil && pos.components.seconds < 3 {
+                return
+            }
+        }
+        if let existing {
             if existing.payload == snapshot.payload { return }
             // Avoid rewriting library.json every 5s for tiny sub-second video/audio drift
             switch (existing.payload, snapshot.payload) {
@@ -5028,22 +5068,64 @@ final class AppModel {
         }
 
         var updatedCount = 0
-        for (sid, var fresh) in updates {
+        var updatedIDs: [SourceID] = []
+        for (sid, rawFresh) in updates {
             if let idx = sources.firstIndex(where: { $0.id == sid }) {
-                if fresh.design == nil { fresh.design = sources[idx].design }
-                _ = Self.reapplyPersistedDomainOverrides(to: &fresh)
-                fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
-                fresh.catalog = preserveHarvestedMetadata(incoming: fresh.catalog, existing: sources[idx].catalog)
-                CloudHTTPAuthRegistry.shared.registerFromManifest(fresh)
-                invalidateSourceCaches(for: fresh.id)
-                sources[idx] = fresh
+                let merged = mergeRemoteManifestUpdate(fresh: rawFresh, existing: sources[idx])
+                CloudHTTPAuthRegistry.shared.registerFromManifest(merged)
+                invalidateSourceCaches(for: merged.id)
+                sources[idx] = merged
+                updatedIDs.append(merged.id)
                 updatedCount += 1
             }
         }
         if updatedCount > 0 {
+            for sid in updatedIDs {
+                reloadActiveBrowseStatesInPlace(for: sid)
+            }
             persistSoon()
             showHUD("Đã cập nhật ngầm \(updatedCount) nguồn mới")
         }
+    }
+
+    /// Merges a freshly fetched remote manifest (whose JSON often carries `"catalog": []` for dynamic upstream bundles)
+    /// without wiping the user's live hydrated catalog, per-upstream `enabled` toggles, or custom design/overrides.
+    private func mergeRemoteManifestUpdate(fresh rawFresh: SourceManifest, existing: SourceManifest) -> SourceManifest {
+        var fresh = Self.scrubInlineCredentials(from: rawFresh)
+        if fresh.design == nil { fresh.design = existing.design }
+        fresh.passwordProtected = existing.passwordProtected
+
+        // Preserve user per-upstream enabled toggles by upstream ID
+        if !existing.upstreams.isEmpty && !fresh.upstreams.isEmpty {
+            var enabledByID: [String: Bool] = [:]
+            for up in existing.upstreams {
+                enabledByID[up.id] = up.enabled
+            }
+            for i in fresh.upstreams.indices {
+                if let savedEnabled = enabledByID[fresh.upstreams[i].id] {
+                    fresh.upstreams[i].enabled = savedEnabled
+                }
+            }
+        }
+        _ = Self.reapplyPersistedDomainOverrides(to: &fresh)
+
+        let repairedIncoming = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
+        if repairedIncoming.isEmpty && fresh.hasDynamicUpstream && !existing.catalog.isEmpty {
+            let activeUpstreamIDs = Set(fresh.upstreams.filter(\.enabled).map(\.id))
+            let allFreshUpstreamIDs = Set(fresh.upstreams.map(\.id))
+            let retained = existing.catalog.filter { item in
+                // Drop items tagged exclusively to an upstream removed or disabled in the updated manifest
+                let upTags = item.tags.filter { $0.hasPrefix("up:") }.map { String($0.dropFirst(3)) }
+                guard !upTags.isEmpty else { return true }
+                return upTags.contains { uid in
+                    activeUpstreamIDs.contains(uid) || !allFreshUpstreamIDs.contains(uid) == false && activeUpstreamIDs.contains(uid)
+                }
+            }
+            fresh.catalog = retained
+        } else {
+            fresh.catalog = preserveHarvestedMetadata(incoming: repairedIncoming, existing: existing.catalog)
+        }
+        return fresh
     }
 
     // MARK: - User Domain Override Persistence & Engine Sync
@@ -5540,6 +5622,10 @@ final class AppModel {
         guard let initialIdx = sources.firstIndex(where: { $0.id == sourceID }) else {
             return SourceUpdateOutcome(sourceID: sourceID, succeeded: false, itemCount: 0, delta: 0, latencyMs: 0, message: "Không tìm thấy nguồn.")
         }
+        let rawKey = sourceID.rawValue
+        updatingSourceIDs.insert(rawKey)
+        defer { updatingSourceIDs.remove(rawKey) }
+
         let start = Date()
         var current = sources[initialIdx]
         let prevCount = current.catalog.count
@@ -5594,58 +5680,96 @@ final class AppModel {
             return SourceUpdateOutcome(sourceID: sourceID, succeeded: ok, itemCount: newCount, delta: newCount - prevCount, latencyMs: ms, message: ok ? "Đã quét \(newCount) mục" : "Quét thư mục thất bại")
         }
 
-        // 2) Remote manifest updateURL (ETag / Stremio manifest.json)
+        // 2) Remote manifest updateURL (ETag / Stremio manifest.json) — stage merged candidate without premature empty overwrite!
+        var stagedManifestFromRemote = false
         if current.updateURL != nil, let freshRaw = await SourceAutoUpdater.checkForUpdate(source: current) {
-            var fresh = Self.scrubInlineCredentials(from: freshRaw)
-            _ = Self.reapplyPersistedDomainOverrides(to: &fresh)
-            if fresh.design == nil { fresh.design = current.design }
-            fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
-            fresh.catalog = preserveHarvestedMetadata(incoming: fresh.catalog, existing: current.catalog)
-            if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
-                let live = sources[idx]
-                if fresh.design == nil { fresh.design = live.design }
-                fresh.passwordProtected = live.passwordProtected
+            let liveExisting = source(byID: sourceID) ?? current
+            current = mergeRemoteManifestUpdate(fresh: freshRaw, existing: liveExisting)
+            stagedManifestFromRemote = true
+            if current.upstreams.isEmpty, let idx = sources.firstIndex(where: { $0.id == sourceID }) {
                 invalidateSourceCaches(for: sourceID)
-                sources[idx] = fresh
-                current = fresh
+                sources[idx] = current
             }
         }
 
-        // 3) Rehydrate all dynamic upstreams cleanly honoring per-source / global NSFW preference
+        // 3) Rehydrate active dynamic upstreams cleanly honoring per-source / global NSFW preference
         var anyUpstreamError: String? = nil
         var didReplaceCatalog = false
         if !current.upstreams.isEmpty {
             let snapshot = current
             let includeNSFW = effectiveShowNSFW(for: sourceID)
+            let activeUps = effectiveUpstreamIDs(for: snapshot)
+            let usesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: snapshot, includeNSFW: includeNSFW, upstreamIDs: activeUps)
+            let targetUpstreamIDs: Set<String> = usesBrowseTabs ? activeUps : []
+
             let res = await Task.detached(priority: .userInitiated) { () -> (SourceManifest, String?) in
                 CloudHTTPAuthRegistry.shared.registerFromManifest(snapshot)
-                let outcome = await UpstreamRunner.hydrateWithDiagnostics(snapshot, includeNSFW: includeNSFW)
+                let outcome = await UpstreamRunner.hydrateWithDiagnostics(
+                    snapshot,
+                    includeNSFW: includeNSFW,
+                    upstreamIDs: targetUpstreamIDs
+                )
                 return (outcome.manifest, outcome.errorMessage)
             }.value
             anyUpstreamError = res.1
+
             if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
                 let live = sources[idx]
-                let failedAndEmpty = (res.1 != nil && res.0.catalog.isEmpty && !live.catalog.isEmpty)
+                let incomingCatalog: [CatalogItem] = targetUpstreamIDs.isEmpty
+                    ? res.0.catalog
+                    : res.0.catalog.filter { item in
+                        targetUpstreamIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
+                    }
+                let succeededUpstreamIDs: Set<String> = Set(
+                    (targetUpstreamIDs.isEmpty ? Set(snapshot.upstreams.map(\.id)) : targetUpstreamIDs).filter { uid in
+                        incomingCatalog.contains { Self.itemMatchesUpstream($0, upstreamID: uid) }
+                    }
+                )
+                let failedAndEmpty = (res.1 != nil && incomingCatalog.isEmpty && !live.catalog.isEmpty)
                 if !failedAndEmpty {
                     var merged = res.0
-                    // Preserve user edits to live metadata made while async hydration ran
                     merged.name = live.name
                     merged.passwordProtected = live.passwordProtected
                     merged.design = live.design ?? merged.design
-                    merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: live.catalog)
+                    if !incomingCatalog.isEmpty {
+                        let combined: [CatalogItem]
+                        if !succeededUpstreamIDs.isEmpty {
+                            combined = Self.mergeCatalogPreservingOtherUpstreams(
+                                incoming: incomingCatalog,
+                                existing: current.catalog,
+                                replacedUpstreamIDs: succeededUpstreamIDs
+                            )
+                        } else {
+                            combined = incomingCatalog
+                        }
+                        merged.catalog = preserveHarvestedMetadata(incoming: combined, existing: live.catalog)
+                        didReplaceCatalog = true
+                    } else {
+                        // Never blank existing catalog when a dynamic bundle returns 0 items on partial timeout
+                        merged.catalog = current.catalog.isEmpty ? live.catalog : current.catalog
+                    }
                     invalidateSourceCaches(for: sourceID)
                     sources[idx] = merged
                     current = merged
-                    didReplaceCatalog = true
+                } else if stagedManifestFromRemote {
+                    // Apply updated upstream descriptors/URLs while keeping live catalog intact
+                    var keepCat = current
+                    keepCat.name = live.name
+                    keepCat.passwordProtected = live.passwordProtected
+                    keepCat.design = live.design ?? keepCat.design
+                    if keepCat.catalog.isEmpty { keepCat.catalog = live.catalog }
+                    invalidateSourceCaches(for: sourceID)
+                    sources[idx] = keepCat
+                    current = keepCat
                 } else {
                     current = live
                 }
             }
         }
 
-        // Reset browse cache only when catalog actually refreshed cleanly (never clear on failed offline retry!)
-        if didReplaceCatalog || anyUpstreamError == nil {
-            clearBrowseStates(for: sourceID)
+        // Refresh active browse states in-place (stale-while-revalidate, preserving active genre filters!)
+        if didReplaceCatalog || stagedManifestFromRemote || anyUpstreamError == nil {
+            reloadActiveBrowseStatesInPlace(for: sourceID)
         }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let finalCount = current.catalog.count
@@ -6495,6 +6619,48 @@ final class AppModel {
         }
     }
 
+    /// Re-fetches active browse tabs for `sourceID` using stale-while-revalidate so background source updates
+    /// NEVER leave the Home canvas blank (`"Chưa có dữ liệu"`) and NEVER reset active genre/sort filters.
+    func reloadActiveBrowseStatesInPlace(for sourceID: SourceID) {
+        guard let src = source(byID: sourceID) else { return }
+        let base = sourceID.rawValue
+        let prefix = "\(base)::"
+        let incNSFW = effectiveShowNSFW(for: sourceID)
+
+        Task {
+            await BrowsePageCache.shared.invalidate(sourceID: base)
+        }
+
+        let existingKeys = browseStates.keys.filter { $0 == base || $0.hasPrefix(prefix) }
+        if !existingKeys.isEmpty {
+            for bKey in existingKeys {
+                let ups: Set<String>
+                if bKey.hasPrefix(prefix) {
+                    let rawTail = String(bKey.dropFirst(prefix.count))
+                    ups = Set(rawTail.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+                } else {
+                    ups = []
+                }
+                if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamIDs: ups) {
+                    let st = browseStates[bKey]
+                    loadBrowseTab(
+                        sourceID: sourceID,
+                        upstreamIDs: ups,
+                        sort: st?.sort,
+                        genres: st?.selectedGenres,
+                        genreMatchAll: st?.genreMatchAll,
+                        reset: true
+                    )
+                }
+            }
+        } else if selectedHomeSource?.id == sourceID {
+            let activeUps = effectiveUpstreamIDs(for: src)
+            if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamIDs: activeUps) {
+                loadBrowseTab(sourceID: sourceID, upstreamIDs: activeUps, reset: true)
+            }
+        }
+    }
+
     func browseState(for sourceID: SourceID, upstreamID: String? = nil) -> SourceBrowseState {
         let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
         return browseState(for: sourceID, upstreamIDs: ids)
@@ -7047,7 +7213,33 @@ final class AppModel {
 
     // MARK: - Multi-Provider AI Manager (Open Minis Architecture)
 
+    nonisolated static let builtInLocalTextProviderID = "localai.text.offline"
+    nonisolated static let builtInLocalTTSProviderID = "localai.ttsvn"
+    nonisolated static let builtInLocalVieNeuProviderID = "localai.vieneu"
+
+    nonisolated static func isSyntheticBuiltInLocalProviderID(_ id: String) -> Bool {
+        id == builtInLocalTextProviderID || id == builtInLocalTTSProviderID || id == builtInLocalVieNeuProviderID
+    }
+
     func upsertAIProvider(_ instance: AIProviderInstance, setActiveIfFirst: Bool) {
+        if Self.isSyntheticBuiltInLocalProviderID(instance.id) {
+            // Never persist synthetic built-in `localai.*` rows as duplicate zombie entries in `aiProviders`
+            let trimmedVoice = instance.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedVoice.isEmpty {
+                LocalAIModelManager.shared.preferredLocalTTSVoice = trimmedVoice
+            }
+            if setActiveIfFirst {
+                if instance.hasTextCapability && activeAIProviderID == nil {
+                    activeAIProviderID = instance.id
+                }
+                if instance.hasSpeechCapability && activeTTSProviderID == nil {
+                    activeTTSProviderID = instance.id
+                }
+            }
+            syncActiveAIProviderToGateway()
+            persistSoon()
+            return
+        }
         if let idx = aiProviders.firstIndex(where: { $0.id == instance.id }) {
             aiProviders[idx] = instance
         } else {
@@ -7069,17 +7261,17 @@ final class AppModel {
         aiProviders.removeAll { $0.id == id }
         AIProviderSecretVault.delete(instanceID: id)
         if activeAIProviderID == id {
-            activeAIProviderID = aiProviders.first(where: { $0.hasTextCapability && $0.isEnabled })?.id
+            activeAIProviderID = textCapableAIProviders.first?.id
         }
         if activeTTSProviderID == id {
-            activeTTSProviderID = aiProviders.first(where: { $0.hasSpeechCapability && $0.isEnabled })?.id
+            activeTTSProviderID = ttsCapableAIProviders.first?.id
         }
         syncActiveAIProviderToGateway()
         persistSoon()
     }
 
     func selectActiveAIProvider(_ id: String) {
-        guard aiProviders.contains(where: { $0.id == id }) else { return }
+        guard textCapableAIProviders.contains(where: { $0.id == id }) || aiProviders.contains(where: { $0.id == id }) else { return }
         activeAIProviderID = id
         syncActiveAIProviderToGateway()
         persistSoon()
@@ -7142,14 +7334,19 @@ final class AppModel {
 
     func gatewayConfig(for instance: AIProviderInstance, forSpeech: Bool = false) -> AIGatewayConfig {
         if instance.vendor == .localOnDevice {
-            let speechModel = instance.effectiveSpeechModel.isEmpty ? instance.selectedModel : instance.effectiveSpeechModel
+            let resolvedModel: String
+            if forSpeech {
+                resolvedModel = instance.effectiveSpeechModel.isEmpty ? "ttsvn-vits" : instance.effectiveSpeechModel
+            } else {
+                resolvedModel = instance.effectiveTextModel.isEmpty ? "apple-nmt-local" : instance.effectiveTextModel
+            }
             let voice = instance.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? LocalAIModelManager.shared.preferredLocalTTSVoice
                 : instance.ttsVoiceID
             return AIGatewayConfig(
                 provider: .localOnDevice,
                 baseURL: instance.baseURL,
-                model: speechModel,
+                model: resolvedModel,
                 apiKey: "",
                 deepLApiKey: aiConfig.deepLApiKey,
                 ttsVoiceID: voice,
@@ -7204,21 +7401,53 @@ final class AppModel {
         )
     }
 
-    /// Model-first: any enabled provider exposing at least one text model can translate.
+    /// Model-first: any enabled provider exposing at least one text model — ALWAYS including built-in On-Device Local AI!
     var textCapableAIProviders: [AIProviderInstance] {
-        aiProviders.filter { $0.isEnabled && $0.hasTextCapability }
-    }
-
-    /// Model-first: any enabled provider exposing at least one speech/audio model — PLUS any installed On-Device Local AI TTS packs!
-    var ttsCapableAIProviders: [AIProviderInstance] {
-        var out = aiProviders.filter { $0.isEnabled && $0.hasSpeechCapability }
-        let localMgr = LocalAIModelManager.shared
-        let preferredVoice = localMgr.preferredLocalTTSVoice
-        if localMgr.hasAnyInstalledTTSVNVoice && !out.contains(where: { $0.id == "localai.ttsvn" }) {
+        var out = aiProviders.filter {
+            $0.isEnabled && $0.hasTextCapability && !Self.isSyntheticBuiltInLocalProviderID($0.id)
+        }
+        if !out.contains(where: { $0.vendor == .localOnDevice }) {
             out.append(
                 AIProviderInstance(
-                    id: "localai.ttsvn",
-                    label: "TTSVN Offline (Trên máy)",
+                    id: Self.builtInLocalTextProviderID,
+                    label: "AI Cục bộ (Dịch & Xử lý Offline)",
+                    vendor: .localOnDevice,
+                    authMode: .keyless,
+                    isEnabled: true,
+                    baseURL: "localai://ondevice",
+                    appendV1Suffix: false,
+                    selectedModel: "apple-nmt-local",
+                    selectedSpeechModel: "ttsvn-vits",
+                    ttsVoiceID: LocalAIModelManager.shared.preferredLocalTTSVoice
+                )
+            )
+        }
+        return out
+    }
+
+    /// Model-first: any enabled provider exposing at least one speech/audio model — ALWAYS surfacing On-Device Local AI TTS (`IMG_5363.png`)!
+    var ttsCapableAIProviders: [AIProviderInstance] {
+        var out = aiProviders.filter {
+            $0.isEnabled && $0.hasSpeechCapability && !Self.isSyntheticBuiltInLocalProviderID($0.id)
+        }
+        let localMgr = LocalAIModelManager.shared
+        let preferredVoice = localMgr.preferredLocalTTSVoice
+        let hasTTSVN = localMgr.hasAnyInstalledTTSVNVoice
+        let hasVieNeu = localMgr.installedPackIDs.contains("vieneu-tts-v3-nano")
+
+        if !out.contains(where: { $0.id == Self.builtInLocalTTSProviderID }) {
+            let labelText: String
+            if hasTTSVN {
+                labelText = "AI Cục bộ — TTSVN Offline"
+            } else if hasVieNeu {
+                labelText = "AI Cục bộ — TTSVN (Chưa tải giọng lẻ)"
+            } else {
+                labelText = "AI Cục bộ — Giọng Việt Offline"
+            }
+            out.append(
+                AIProviderInstance(
+                    id: Self.builtInLocalTTSProviderID,
+                    label: labelText,
                     vendor: .localOnDevice,
                     authMode: .keyless,
                     isEnabled: true,
@@ -7230,11 +7459,11 @@ final class AppModel {
                 )
             )
         }
-        if localMgr.installedPackIDs.contains("vieneu-tts-v3-nano") && !out.contains(where: { $0.id == "localai.vieneu" }) {
+        if hasVieNeu && !out.contains(where: { $0.id == Self.builtInLocalVieNeuProviderID }) {
             out.append(
                 AIProviderInstance(
-                    id: "localai.vieneu",
-                    label: "VieNeu-TTS v3 Nano (24kHz Offline)",
+                    id: Self.builtInLocalVieNeuProviderID,
+                    label: "AI Cục bộ — VieNeu-TTS v3 (24kHz Offline)",
                     vendor: .localOnDevice,
                     authMode: .keyless,
                     isEnabled: true,
@@ -7269,7 +7498,15 @@ final class AppModel {
         }
         let explicit = (voiceOverride ?? novelAIVoiceOverride).trimmingCharacters(in: .whitespacesAndNewlines)
         if !explicit.isEmpty {
-            cfg.ttsVoiceID = explicit
+            if cfg.provider == .localOnDevice {
+                // Only apply override when it belongs to an authentic Local AI voice (auto-ignore stale OpenAI "nova"/"alloy")
+                if LocalAIModelCatalog.canonicalTTSVNVoiceID(for: explicit) != nil
+                    || LocalAIModelCatalog.canonicalVieNeuVoiceName(for: explicit) != nil {
+                    cfg.ttsVoiceID = explicit
+                }
+            } else {
+                cfg.ttsVoiceID = explicit
+            }
         }
         return cfg
     }
@@ -7306,10 +7543,14 @@ final class AppModel {
     }
 
     func syncActiveAIProviderToGateway(persistToKeychain: Bool = true) {
-        if let active = aiProviders.first(where: { $0.id == activeAIProviderID }) {
+        let active = textCapableAIProviders.first(where: { $0.id == activeAIProviderID })
+            ?? aiProviders.first(where: { $0.id == activeAIProviderID })
+        if let active {
             aiConfig = gatewayConfig(for: active, forSpeech: false)
             applyAIConfig(persistToKeychain: persistToKeychain)
-            scheduleOAuthRefreshIfExpiring(for: active)
+            if active.vendor != .localOnDevice {
+                scheduleOAuthRefreshIfExpiring(for: active)
+            }
         }
     }
 
@@ -7350,8 +7591,18 @@ final class AppModel {
     }
 
     func ensureFreshActiveAIConfig(forceRefresh: Bool = false) async -> AIGatewayConfig {
-        guard let activeID = activeAIProviderID,
-              let inst = aiProviders.first(where: { $0.id == activeID }) else {
+        guard let activeID = activeAIProviderID else {
+            return aiConfig
+        }
+        if let localInst = textCapableAIProviders.first(where: { $0.id == activeID && $0.vendor == .localOnDevice }) {
+            let cfg = gatewayConfig(for: localInst, forSpeech: false)
+            if aiConfig != cfg {
+                aiConfig = cfg
+                applyAIConfig(persistToKeychain: false)
+            }
+            return cfg
+        }
+        guard let inst = aiProviders.first(where: { $0.id == activeID }) else {
             return aiConfig
         }
         let secret = AIProviderSecretVault.load(instanceID: activeID)
@@ -8064,6 +8315,12 @@ final class AppModel {
                         : !active.catalog.contains { item in targetUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) } }
                     if scopedEmpty && !usesBrowseTabs {
                         await self.rehydrateSource(active.id, force: false)
+                    } else if usesBrowseTabs {
+                        let bKey = self.browseStateKey(sourceID: active.id, upstreamIDs: targetUps)
+                        let bState = self.browseStates[bKey]
+                        if (bState?.items.isEmpty ?? true) && !(bState?.isLoading ?? false) {
+                            self.loadBrowseTab(sourceID: active.id, upstreamIDs: targetUps, reset: true)
+                        }
                     }
                 }
                 await self.upgradeLegacyExpiringCloudSourcesIfNeeded()

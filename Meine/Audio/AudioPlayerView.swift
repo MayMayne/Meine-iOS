@@ -6581,10 +6581,19 @@ struct AudioPlayerView: View {
         Task {
             defer { isLoadingGloss = false }
             let cfg = await app.ensureFreshActiveAIConfig()
-            let sys = "Bạn là trợ lý ngôn ngữ & dịch thuật âm nhạc ngắn gọn bằng tiếng Việt."
-            let usr = "Bài hát: \"\(title)\"\(artist.map { " — \($0)" } ?? "")\nCâu hát: \"\(lineText)\"\n\nHãy giải thích ngắn gọn (2–4 câu) nghĩa tiếng Việt tự nhiên, từ khóa/thành ngữ đáng chú ý (nếu có) và sắc thái cảm xúc."
             do {
-                let answer = try await AIGatewayClient.shared.completePrompt(system: sys, user: usr, using: cfg, timeoutSeconds: 25)
+                let answer: String
+                if cfg.provider == .localOnDevice {
+                    answer = try await OnDeviceLocalTextAIEngine.shared.explainLyricLine(
+                        line: lineText,
+                        songTitle: title,
+                        artist: artist
+                    )
+                } else {
+                    let sys = "Bạn là trợ lý ngôn ngữ & dịch thuật âm nhạc ngắn gọn bằng tiếng Việt."
+                    let usr = "Bài hát: \"\(title)\"\(artist.map { " — \($0)" } ?? "")\nCâu hát: \"\(lineText)\"\n\nHãy giải thích ngắn gọn (2–4 câu) nghĩa tiếng Việt tự nhiên, từ khóa/thành ngữ đáng chú ý (nếu có) và sắc thái cảm xúc."
+                    answer = try await AIGatewayClient.shared.completePrompt(system: sys, user: usr, using: cfg, timeoutSeconds: 25)
+                }
                 let cleaned = answer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
                     glossSheetText = LyricGlossSheetItem(line: lineText, explanation: cleaned)

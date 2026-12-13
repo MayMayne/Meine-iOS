@@ -1,3 +1,4 @@
+import Compression
 import CoreGraphics
 import Foundation
 
@@ -171,6 +172,197 @@ struct SubtitleCue: Identifiable, Hashable, Sendable {
     var text: String
 }
 
+enum CinemaSubtitleDecompressor {
+    private static let subtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt", "webvtt", "sub", "ttml", "dfxp", "smi", "sami", "json", "sbv", "lrc"]
+
+    /// Transparently decompresses RFC 1952 `.gz` (`0x1F 0x8B`) or single/multi-entry `.zip` (`0x50 0x4B 0x03 0x04`) subtitle archives in-memory.
+    static func decompressIfNeeded(_ data: Data) -> Data {
+        guard data.count >= 4 else { return data }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.index(data.startIndex, offsetBy: 1)]
+        let b2 = data[data.index(data.startIndex, offsetBy: 2)]
+        let b3 = data[data.index(data.startIndex, offsetBy: 3)]
+
+        if b0 == 0x1F && b1 == 0x8B {
+            if let inflated = gunzip(data), !inflated.isEmpty {
+                return inflated
+            }
+        } else if b0 == 0x50 && b1 == 0x4B && b2 == 0x03 && b3 == 0x04 {
+            if let extracted = extractFirstSubtitleFromZIP(data), !extracted.isEmpty {
+                return extracted
+            }
+        }
+        return data
+    }
+
+    private static func gunzip(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 18, bytes[0] == 0x1F, bytes[1] == 0x8B, bytes[2] == 0x08 else {
+            return nil
+        }
+        let flags = bytes[3]
+        var offset = 10
+        if (flags & 0x04) != 0 {
+            guard offset + 2 <= bytes.count else { return nil }
+            let xlen = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+            offset += 2 + xlen
+        }
+        if (flags & 0x08) != 0 {
+            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x10) != 0 {
+            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x02) != 0 {
+            offset += 2
+        }
+        let payloadEnd = bytes.count - 8
+        guard offset < payloadEnd else { return nil }
+        let isize = Int(bytes[bytes.count - 4])
+            | (Int(bytes[bytes.count - 3]) << 8)
+            | (Int(bytes[bytes.count - 2]) << 16)
+            | (Int(bytes[bytes.count - 1]) << 24)
+        let hinted = (isize > 0 && isize <= 16 * 1024 * 1024) ? isize : max(bytes.count * 4, 16_384)
+        let rawDeflate = data.subdata(in: offset..<payloadEnd)
+        return inflateRawDeflate(rawDeflate, expectedSize: hinted)
+    }
+
+    private static func extractFirstSubtitleFromZIP(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        guard count >= 30 else { return nil }
+
+        func u16(_ idx: Int) -> Int {
+            Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8)
+        }
+        func u32(_ idx: Int) -> Int {
+            Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8) | (Int(bytes[idx + 2]) << 16) | (Int(bytes[idx + 3]) << 24)
+        }
+
+        // Prefer Central Directory at tail so streaming ZIPs with bit-3 data descriptors resolve exact compressedSize!
+        let minEOCD = max(0, count - 65_557)
+        var eocdPos: Int? = nil
+        var scan = count - 22
+        while scan >= minEOCD {
+            if bytes[scan] == 0x50 && bytes[scan + 1] == 0x4B && bytes[scan + 2] == 0x05 && bytes[scan + 3] == 0x06 {
+                eocdPos = scan
+                break
+            }
+            scan -= 1
+        }
+
+        if let eocd = eocdPos, eocd + 20 <= count {
+            let entryCount = u16(eocd + 10)
+            var cdPos = u32(eocd + 16)
+            var fallbackCandidate: (method: Int, comp: Int, uncomp: Int, localOffset: Int)? = nil
+            for _ in 0..<entryCount {
+                guard cdPos + 46 <= count,
+                      bytes[cdPos] == 0x50, bytes[cdPos + 1] == 0x4B,
+                      bytes[cdPos + 2] == 0x01, bytes[cdPos + 3] == 0x02 else { break }
+                let method = u16(cdPos + 10)
+                let compSize = u32(cdPos + 20)
+                let uncompSize = u32(cdPos + 24)
+                let nameLen = u16(cdPos + 28)
+                let extraLen = u16(cdPos + 30)
+                let commentLen = u16(cdPos + 32)
+                let localOff = u32(cdPos + 42)
+                let nameEnd = cdPos + 46 + nameLen
+                guard nameEnd <= count else { break }
+                let name = String(bytes: bytes[(cdPos + 46)..<nameEnd], encoding: .utf8)
+                    ?? String(bytes: bytes[(cdPos + 46)..<nameEnd], encoding: .isoLatin1)
+                    ?? ""
+                cdPos = nameEnd + extraLen + commentLen
+                if name.hasSuffix("/") || name.contains("__MACOSX") || (name as NSString).lastPathComponent.hasPrefix("._") {
+                    continue
+                }
+                guard compSize > 0, (method == 0 || method == 8) else { continue }
+                let ext = (name as NSString).pathExtension.lowercased()
+                if subtitleExtensions.contains(ext) {
+                    if let out = readLocalZIPEntry(bytes: bytes, data: data, localOffset: localOff, method: method, compSize: compSize, uncompSize: uncompSize) {
+                        return out
+                    }
+                } else if fallbackCandidate == nil {
+                    fallbackCandidate = (method, compSize, uncompSize, localOff)
+                }
+            }
+            if let fb = fallbackCandidate {
+                return readLocalZIPEntry(bytes: bytes, data: data, localOffset: fb.localOffset, method: fb.method, compSize: fb.comp, uncompSize: fb.uncomp)
+            }
+        }
+
+        // Direct local header fallback if EOCD is absent
+        if bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04 {
+            let method = u16(8)
+            let compSize = u32(18)
+            let uncompSize = u32(22)
+            if compSize > 0 {
+                return readLocalZIPEntry(bytes: bytes, data: data, localOffset: 0, method: method, compSize: compSize, uncompSize: uncompSize)
+            }
+        }
+        return nil
+    }
+
+    private static func readLocalZIPEntry(
+        bytes: [UInt8],
+        data: Data,
+        localOffset: Int,
+        method: Int,
+        compSize: Int,
+        uncompSize: Int
+    ) -> Data? {
+        guard localOffset >= 0, localOffset + 30 <= bytes.count,
+              bytes[localOffset] == 0x50, bytes[localOffset + 1] == 0x4B,
+              bytes[localOffset + 2] == 0x03, bytes[localOffset + 3] == 0x04 else { return nil }
+        let nameLen = Int(bytes[localOffset + 26]) | (Int(bytes[localOffset + 27]) << 8)
+        let extraLen = Int(bytes[localOffset + 28]) | (Int(bytes[localOffset + 29]) << 8)
+        let dataStart = localOffset + 30 + nameLen + extraLen
+        let dataEnd = dataStart + compSize
+        guard dataStart >= 0, dataEnd <= data.count else { return nil }
+        let slice = data.subdata(in: dataStart..<dataEnd)
+        if method == 0 { return slice }
+        if method == 8 { return inflateRawDeflate(slice, expectedSize: max(uncompSize, compSize * 4)) }
+        return nil
+    }
+
+    private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) -> Data? {
+        guard !compressed.isEmpty else { return Data() }
+        var capacity = min(max(expectedSize + 128, 16_384), 16 * 1024 * 1024)
+        for _ in 0..<5 {
+            var output = Data(count: capacity)
+            let decodedCount: Int = compressed.withUnsafeBytes { srcPtr in
+                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return output.withUnsafeMutableBytes { dstPtr in
+                    guard let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(
+                        dstBase,
+                        capacity,
+                        srcBase,
+                        compressed.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+            }
+            if decodedCount > 0 && decodedCount < capacity {
+                output.count = decodedCount
+                return output
+            }
+            if decodedCount == capacity && capacity < 32 * 1024 * 1024 {
+                capacity *= 2
+                continue
+            }
+            if decodedCount > 0 {
+                output.count = decodedCount
+                return output
+            }
+            break
+        }
+        return nil
+    }
+}
+
 enum SubtitleParser {
     static func parse(_ raw: String) -> [SubtitleCue] {
         let normalized = raw
@@ -178,7 +370,14 @@ enum SubtitleParser {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
-        if normalized.contains("[Events]") || normalized.contains("Dialogue:") {
+        let trimmedStart = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedStart.hasPrefix("{") || trimmedStart.hasPrefix("[") {
+            let jsonCues = parseJSON(trimmedStart)
+            if !jsonCues.isEmpty { return jsonCues }
+        }
+
+        if normalized.range(of: "[Events]", options: .caseInsensitive) != nil
+            || normalized.range(of: "Dialogue:", options: .caseInsensitive) != nil {
             let ass = parseASS(normalized)
             if !ass.isEmpty { return ass }
         }
@@ -204,24 +403,216 @@ enum SubtitleParser {
         return parseLRCFallback(normalized)
     }
 
-    private static func parseSRTAndVTT(_ normalized: String) -> [SubtitleCue] {
-        let blocks = normalized.components(separatedBy: "\n\n")
+    /// Parses JSON subtitle formats: Bilibili/Vax `{"body":[{"from":..,"to":..,"content":..}]}`,
+    /// YouTube `json3` `{"events":[{"tStartMs":..,"dDurationMs":..,"segs":[{"utf8":..}]}]}`,
+    /// and cue arrays `[{"start":..,"end":..,"text":..}]`.
+    private static func parseJSON(_ rawJSON: String) -> [SubtitleCue] {
+        guard let data = rawJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+
+        func numericSeconds(_ val: Any?, isMilliseconds: Bool = false) -> Double? {
+            let rawNum: Double?
+            if let d = val as? Double {
+                rawNum = d
+            } else if let i = val as? Int {
+                rawNum = Double(i)
+            } else if let n = val as? NSNumber {
+                rawNum = n.doubleValue
+            } else if let s = val as? String {
+                if let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    rawNum = d
+                } else {
+                    return stamp(s)
+                }
+            } else {
+                rawNum = nil
+            }
+            guard let v = rawNum, v.isFinite else { return nil }
+            return isMilliseconds ? (v / 1000.0) : v
+        }
+
         var cues: [SubtitleCue] = []
-        cues.reserveCapacity(blocks.count)
-        for block in blocks {
-            let lines = block
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .map { String($0).trimmingCharacters(in: .whitespaces) }
-            guard let timingIndex = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
-            let parts = lines[timingIndex].components(separatedBy: "-->")
-            guard parts.count >= 2 else { continue }
-            guard let start = stamp(parts[0]), let end = stamp(parts[1]), end > start else { continue }
-            let body = lines.dropFirst(timingIndex + 1)
-                .filter { !$0.isEmpty && !$0.hasPrefix("NOTE") && !$0.hasPrefix("WEBVTT") }
-                .joined(separator: "\n")
-            let cleaned = stripTags(body).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let dict = obj as? [String: Any],
+           let events = dict["events"] as? [[String: Any]] {
+            for ev in events {
+                guard let start = numericSeconds(ev["tStartMs"], isMilliseconds: true) else { continue }
+                let dur = numericSeconds(ev["dDurationMs"], isMilliseconds: true) ?? 2.5
+                let end = start + max(0.25, dur)
+                var textParts: [String] = []
+                if let segs = ev["segs"] as? [[String: Any]] {
+                    for seg in segs {
+                        if let u = seg["utf8"] as? String {
+                            textParts.append(u)
+                        }
+                    }
+                } else if let direct = ev["text"] as? String {
+                    textParts.append(direct)
+                }
+                let joined = decodeSubtitleEntities(stripTags(textParts.joined()))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !joined.isEmpty else { continue }
+                cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: joined))
+            }
+            if !cues.isEmpty {
+                return cues.sorted { $0.start < $1.start }
+            }
+        }
+
+        let rows: [[String: Any]]
+        if let arr = obj as? [[String: Any]] {
+            rows = arr
+        } else if let dict = obj as? [String: Any] {
+            if let body = dict["body"] as? [[String: Any]] {
+                rows = body
+            } else if let list = dict["cues"] as? [[String: Any]] {
+                rows = list
+            } else if let list = dict["data"] as? [[String: Any]] {
+                rows = list
+            } else if let list = dict["subtitles"] as? [[String: Any]] {
+                rows = list
+            } else {
+                rows = []
+            }
+        } else {
+            rows = []
+        }
+
+        for row in rows {
+            var startOpt = numericSeconds(row["from"])
+            if startOpt == nil { startOpt = numericSeconds(row["start"]) }
+            if startOpt == nil { startOpt = numericSeconds(row["startTime"]) }
+            if startOpt == nil { startOpt = numericSeconds(row["tStartMs"], isMilliseconds: true) }
+            guard let start = startOpt else { continue }
+
+            var endOpt = numericSeconds(row["to"])
+            if endOpt == nil { endOpt = numericSeconds(row["end"]) }
+            if endOpt == nil { endOpt = numericSeconds(row["endTime"]) }
+            if endOpt == nil, let dur = numericSeconds(row["duration"]) {
+                endOpt = start + max(0.25, dur)
+            }
+            if endOpt == nil, let durMs = numericSeconds(row["dDurationMs"], isMilliseconds: true) {
+                endOpt = start + max(0.25, durMs)
+            }
+            let rawEnd = endOpt ?? (start + 2.5)
+            guard rawEnd >= start else { continue }
+            let end = rawEnd > start ? rawEnd : (start + 0.8)
+
+            var rawText: String? = row["content"] as? String
+            if rawText == nil { rawText = row["text"] as? String }
+            if rawText == nil { rawText = row["utf8"] as? String }
+            if rawText == nil { rawText = row["line"] as? String }
+            guard let textVal = rawText else { continue }
+
+            let brNormalized = textVal.replacingOccurrences(
+                of: #"<br\s*/?>"#,
+                with: "\n",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            let cleaned = decodeSubtitleEntities(stripTags(brNormalized))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
             cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: cleaned))
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    private static func parseCueTimingLine(_ line: String) -> (start: Double, end: Double)? {
+        guard line.contains("-->") else { return nil }
+        let parts = line.components(separatedBy: "-->")
+        guard parts.count >= 2,
+              let start = stamp(parts[0]),
+              let rawEnd = stamp(parts[1]),
+              rawEnd >= start else {
+            return nil
+        }
+        let end = rawEnd > start ? rawEnd : (start + 0.8)
+        return (start, end)
+    }
+
+    private static func isPureDigits(_ s: String) -> Bool {
+        !s.isEmpty && s.allSatisfy { $0 >= "0" && $0 <= "9" }
+    }
+
+    /// Anchor-based SRT / WebVTT parser centered on `-->` timestamp lines.
+    /// Tolerates whitespace-filled blank lines (`"   \n"`), malformed SRTs missing blank lines between cues,
+    /// skips `STYLE` / `NOTE` / `REGION` metadata blocks, and decodes HTML entities cleanly.
+    private static func parseSRTAndVTT(_ normalized: String) -> [SubtitleCue] {
+        let rawLines = normalized
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        let trimmedLines = rawLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let lineCount = trimmedLines.count
+
+        var cues: [SubtitleCue] = []
+        var idx = 0
+
+        while idx < lineCount {
+            let trimmed = trimmedLines[idx]
+            if trimmed.isEmpty {
+                idx += 1
+                continue
+            }
+
+            let upper = trimmed.uppercased()
+            if upper == "WEBVTT" || upper.hasPrefix("WEBVTT ") || upper.hasPrefix("WEBVTT\t")
+                || upper.hasPrefix("X-TIMESTAMP-MAP") || upper.hasPrefix("KIND:") || upper.hasPrefix("LANGUAGE:") {
+                idx += 1
+                continue
+            }
+
+            // Skip WebVTT STYLE / NOTE / REGION metadata blocks until the next blank line (or next cue timing anchor)
+            let isMetadataBlock = (upper == "STYLE" || upper.hasPrefix("STYLE ") || upper.hasPrefix("STYLE\t")
+                || upper == "NOTE" || upper.hasPrefix("NOTE ") || upper.hasPrefix("NOTE\t")
+                || upper == "REGION" || upper.hasPrefix("REGION ") || upper.hasPrefix("REGION\t"))
+            if isMetadataBlock && !trimmed.contains("-->") {
+                idx += 1
+                while idx < lineCount && !trimmedLines[idx].isEmpty {
+                    if parseCueTimingLine(trimmedLines[idx]) != nil { break }
+                    if isPureDigits(trimmedLines[idx]) && (idx + 1 < lineCount) && parseCueTimingLine(trimmedLines[idx + 1]) != nil {
+                        break
+                    }
+                    idx += 1
+                }
+                continue
+            }
+
+            guard let timing = parseCueTimingLine(trimmed) else {
+                idx += 1
+                continue
+            }
+
+            idx += 1
+            var bodyLines: [String] = []
+            while idx < lineCount {
+                let candidate = trimmedLines[idx]
+                if candidate.isEmpty {
+                    idx += 1
+                    break
+                }
+                // Next cue starts immediately without a blank line (`-->` line directly)
+                if parseCueTimingLine(candidate) != nil {
+                    break
+                }
+                // Malformed SRT missing blank line where an integer cue index precedes the next `-->` line
+                if isPureDigits(candidate) && (idx + 1 < lineCount) && parseCueTimingLine(trimmedLines[idx + 1]) != nil {
+                    idx += 1
+                    break
+                }
+                bodyLines.append(candidate)
+                idx += 1
+            }
+
+            guard !bodyLines.isEmpty else { continue }
+            let joined = bodyLines.joined(separator: "\n")
+                .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\{\\[^}]*\}"#, with: "", options: .regularExpression)
+            let cleaned = decodeSubtitleEntities(stripTags(joined))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            cues.append(SubtitleCue(id: cues.count, start: timing.start, end: timing.end, text: cleaned))
         }
         return cues
     }
@@ -238,7 +629,8 @@ enum SubtitleParser {
                   let start = stamp(parts[0]),
                   let end = stamp(parts[1]),
                   end > start else { continue }
-            let body = stripTags(lines.dropFirst().joined(separator: "\n")).trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = decodeSubtitleEntities(stripTags(lines.dropFirst().joined(separator: "\n")))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !body.isEmpty else { continue }
             cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: body))
         }
@@ -310,28 +702,7 @@ enum SubtitleParser {
 
     private static func decodeSubtitleEntities(_ text: String) -> String {
         guard text.contains("&") else { return text }
-        var s = text
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&#39;", with: "'")
-        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
-            let mutable = NSMutableString(string: s)
-            let matches = regex.matches(in: s, range: NSRange(location: 0, length: mutable.length))
-            for m in matches.reversed() {
-                let raw = mutable.substring(with: m.range(at: 1))
-                let val: UInt32? = raw.lowercased().hasPrefix("x")
-                    ? UInt32(raw.dropFirst(), radix: 16)
-                    : UInt32(raw, radix: 10)
-                if let val, let scalar = UnicodeScalar(val) {
-                    mutable.replaceCharacters(in: m.range, with: String(scalar))
-                }
-            }
-            s = mutable as String
-        }
-        return s.replacingOccurrences(of: "&amp;", with: "&")
+        return EditorialMetadataSanitizer.decodeHTMLEntities(text)
     }
 
     /// Parses MicroDVD `.sub` frame-based subtitles (`{startFrame}{endFrame}Line 1|Line 2`, default 23.976 fps).
@@ -350,7 +721,7 @@ enum SubtitleParser {
                 .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
-            cues.append(SubtitleCue(id: cues.count, start: f1 / fps, end: f2 / fps, text: text))
+            cues.append(SubtitleCue(id: cues.count, start: f1 / fps, end: f2 / fps, text: decodeSubtitleEntities(text)))
         }
         return cues
     }
@@ -367,7 +738,7 @@ enum SubtitleParser {
                   let secs = Double(ns.substring(with: m.range(at: 2)).replacingOccurrences(of: ",", with: ".")) else { return }
             let text = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
-            rows.append((mins * 60.0 + secs, text))
+            rows.append((mins * 60.0 + secs, decodeSubtitleEntities(text)))
         }
         rows.sort { $0.0 < $1.0 }
         var cues: [SubtitleCue] = []
@@ -379,24 +750,73 @@ enum SubtitleParser {
         return cues
     }
 
-    /// Parses SubStation Alpha (.ass / .ssa) dialogue lines while stripping `{...}` style overrides.
+    private static let assVectorDrawingRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\{[^}]*\\p[1-9]\d*[^}]*\}[\s\S]*?(?:\{[^}]*\\p0[^}]*\}|$)"#
+    )
+
+    /// Parses SubStation Alpha (`.ass` / `.ssa`) with dynamic `[Events]` `Format:` column ordering,
+    /// ignoring `Comment:` rows and stripping `\p1..\p0` vector drawing commands before `{...}` override tags.
     private static func parseASS(_ normalized: String) -> [SubtitleCue] {
         var cues: [SubtitleCue] = []
-        for rawLine in normalized.split(separator: "\n") {
-            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("Dialogue:") else { continue }
-            let payload = String(line.dropFirst("Dialogue:".count)).trimmingCharacters(in: .whitespaces)
-            let fields = payload.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false).map(String.init)
-            guard fields.count >= 10 else { continue }
-            guard let start = stamp(fields[1]), let end = stamp(fields[2]), end > start else { continue }
-            var text = fields[9]
+        let hasExplicitEventsHeader = normalized.range(of: "[Events]", options: .caseInsensitive) != nil
+        var inEventsSection = !hasExplicitEventsHeader
+        var startCol = 1
+        var endCol = 2
+        var textCol = 9
+        var totalCols = 10
+
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                inEventsSection = (line.caseInsensitiveCompare("[Events]") == .orderedSame)
+                continue
+            }
+            guard inEventsSection else { continue }
+
+            let lower = line.lowercased()
+            if lower.hasPrefix("comment:") || line.hasPrefix(";") {
+                continue
+            }
+            if lower.hasPrefix("format:") {
+                let spec = String(line.dropFirst("format:".count))
+                let cols = spec.split(separator: ",").map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+                if let sIdx = cols.firstIndex(of: "start"),
+                   let eIdx = cols.firstIndex(of: "end"),
+                   let tIdx = cols.firstIndex(of: "text"),
+                   cols.count >= 3 {
+                    startCol = sIdx
+                    endCol = eIdx
+                    textCol = tIdx
+                    totalCols = cols.count
+                }
+                continue
+            }
+            guard lower.hasPrefix("dialogue:") else { continue }
+
+            let payload = String(line.dropFirst("dialogue:".count)).trimmingCharacters(in: .whitespaces)
+            let maxSplits = max(1, totalCols - 1)
+            let fields = payload.split(separator: ",", maxSplits: maxSplits, omittingEmptySubsequences: false).map(String.init)
+            guard startCol < fields.count, endCol < fields.count, textCol < fields.count else { continue }
+            guard let start = stamp(fields[startCol]),
+                  let rawEnd = stamp(fields[endCol]),
+                  rawEnd > start else { continue }
+
+            var text = fields[textCol]
+            if text.contains("\\p"), let rx = assVectorDrawingRegex {
+                let ns = text as NSString
+                text = rx.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+            }
             text = text.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
             text = text.replacingOccurrences(of: "\\N", with: "\n")
             text = text.replacingOccurrences(of: "\\n", with: "\n")
             text = text.replacingOccurrences(of: "\\h", with: " ")
-            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = decodeSubtitleEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
-            cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: cleaned))
+            cues.append(SubtitleCue(id: cues.count, start: start, end: rawEnd, text: cleaned))
         }
         return cues.sorted { $0.start < $1.start }
     }
@@ -409,8 +829,12 @@ enum SubtitleParser {
         guard !token.isEmpty else { return nil }
         var fraction = 0.0
         if let mark = token.firstIndex(where: { $0 == "," || $0 == "." }) {
-            let digits = token[token.index(after: mark)...].prefix(3)
-            if let value = Double("0.\(digits)") { fraction = value }
+            let rawDigits = String(token[token.index(after: mark)...].prefix(3))
+            let digitsOnly = String(rawDigits.prefix(while: { $0 >= "0" && $0 <= "9" }))
+            if !digitsOnly.isEmpty {
+                let padded = digitsOnly.padding(toLength: 3, withPad: "0", startingAt: 0)
+                if let ms = Double(padded) { fraction = ms / 1000.0 }
+            }
             token = String(token[..<mark])
         }
         let pieces = token.split(separator: ":").compactMap { Double($0) }
@@ -463,6 +887,50 @@ enum OpenSubtitlesService {
             return OpenSubtitleHit(id: id, fileName: name, language: lang, downloadURL: dl)
         }
     }
+
+    static func downloadSubtitle(_ hit: OpenSubtitleHit, fallbackReferer: String? = nil) async -> String? {
+        guard let url = hit.downloadURL else { return nil }
+        let customHeaders = CloudHTTPAuthRegistry.shared.headers(for: url)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        for (k, v) in customHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            let isOpenSubHost = (url.host ?? "").lowercased().contains("opensubtitles.org")
+            let ua = isOpenSubHost
+                ? "MeineiOS v2.0"
+                : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if req.value(forHTTPHeaderField: "Referer") == nil {
+            if let ref = fallbackReferer?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
+                req.setValue(ref, forHTTPHeaderField: "Referer")
+            } else if let host = url.host, let scheme = url.scheme {
+                req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
+            }
+        }
+
+        var fetchedData: Data? = nil
+        if let (data, resp) = try? await URLSession.shared.data(for: req) {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+            if (200..<300).contains(code), !data.isEmpty {
+                fetchedData = data
+            } else if code == 403, req.value(forHTTPHeaderField: "Referer") != nil {
+                var retryReq = req
+                retryReq.setValue(nil, forHTTPHeaderField: "Referer")
+                retryReq.setValue(nil, forHTTPHeaderField: "Origin")
+                if let (retryData, retryResp) = try? await URLSession.shared.data(for: retryReq),
+                   (200..<300).contains((retryResp as? HTTPURLResponse)?.statusCode ?? 0),
+                   !retryData.isEmpty {
+                    fetchedData = retryData
+                }
+            }
+        }
+        guard let rawData = fetchedData else { return nil }
+        let decompressed = CinemaSubtitleDecompressor.decompressIfNeeded(rawData)
+        return TextEncodingDecoder.decode(decompressed)
+    }
 }
 
 enum IntroOutroHint {
@@ -509,11 +977,33 @@ enum IntroOutroHint {
         return nil
     }
 
-    /// Evaluates whether playback has entered the series' real or custom Outro zone.
+    /// Resolves an optional Outro end timestamp (`outroEnd`) when a post-credits scene follows the ending credits (`duration - outroEnd > 15s`).
+    static func postCreditsSeekTarget(current: Double, duration: Double, markers: SeriesSkipMarkers?) -> Double? {
+        guard duration > 25,
+              let markers,
+              let outroEnd = markers.outroEnd,
+              duration - outroEnd > 15.0,
+              let outroStart = resolvedOutroStart(duration: duration, markers: markers),
+              outroEnd > outroStart + 3.0,
+              current >= outroStart,
+              current < outroEnd - 0.8 else {
+            return nil
+        }
+        return outroEnd
+    }
+
+    /// Evaluates whether playback is currently inside the series' real or custom Outro zone.
+    /// Returns `false` once playback passes `outroEnd` into a post-credits scene (`duration - outroEnd > 15s`).
     static func isInOutro(current: Double, duration: Double, markers: SeriesSkipMarkers?) -> Bool {
         guard duration > 10, current >= 0, current < duration else { return false }
         guard let outroStart = resolvedOutroStart(duration: duration, markers: markers) else {
             // Strictly never guess outro/credits without real chapter/AniSkip or user markers.
+            return false
+        }
+        if let outroEnd = markers?.outroEnd,
+           outroEnd > outroStart + 3.0,
+           duration - outroEnd > 15.0,
+           current >= outroEnd - 0.8 {
             return false
         }
         return current >= outroStart
@@ -556,6 +1046,8 @@ enum RealSkipDetector {
         var introStart: Double?
         var introEnd: Double?
         var outroOffset: Double?
+        var outroStart: Double?
+        var outroEnd: Double?
 
         let introTokens = ["opening", "intro", "mở đầu", "giới thiệu", "title sequence", "theme song", "op"]
         let outroTokens = ["ending", "outro", "credits", "end credits", "kết thúc", "preview", "ed"]
@@ -588,6 +1080,8 @@ enum RealSkipDetector {
                       ch.start >= duration * 0.55,
                       (15...300).contains(len),
                       matchesToken(ch.title, tokens: outroTokens) {
+                outroStart = max(0, ch.start)
+                outroEnd = min(duration, ch.end)
                 outroOffset = max(5, duration - ch.start)
             }
         }
@@ -598,6 +1092,8 @@ enum RealSkipDetector {
             introStart: introStart,
             introEnd: introEnd,
             outroOffsetFromEnd: outroOffset,
+            outroStart: outroStart,
+            outroEnd: outroEnd,
             autoSkipIntro: false,
             autoNextOnOutro: false
         )
@@ -617,6 +1113,8 @@ enum RealSkipDetector {
         var introStart: Double?
         var introEnd: Double?
         var outroOffset: Double?
+        var outroStart: Double?
+        var outroEnd: Double?
 
         for row in results {
             let skipType = (row["skipType"] as? String ?? "").lowercased()
@@ -630,6 +1128,8 @@ enum RealSkipDetector {
                 introStart = max(0, s)
                 introEnd = min(effectiveDur - 2, e)
             } else if (skipType == "ed" || skipType == "mixed-ed") && outroOffset == nil {
+                outroStart = max(0, s)
+                outroEnd = min(effectiveDur, e)
                 outroOffset = max(5, effectiveDur - s)
             }
         }
@@ -640,6 +1140,8 @@ enum RealSkipDetector {
             introStart: introStart,
             introEnd: introEnd,
             outroOffsetFromEnd: outroOffset,
+            outroStart: outroStart,
+            outroEnd: outroEnd,
             autoSkipIntro: false,
             autoNextOnOutro: false
         )
@@ -679,14 +1181,13 @@ enum RealSkipDetector {
         return clean.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–|:·")))
     }
 
-    static func fetchAniSkip(
-        title: String,
+    private static func lookupAniSkipSingleQuery(
+        rawTitle: String,
         episode: Int,
         duration: Double,
         seriesKey: String
     ) async -> SeriesSkipMarkers? {
-        guard episode > 0, duration > 60 else { return nil }
-        let query = cleanAnimeQuery(from: title)
+        let query = cleanAnimeQuery(from: rawTitle)
         guard query.count >= 2 else { return nil }
 
         let normKey = query.lowercased()
@@ -733,5 +1234,135 @@ enum RealSkipDetector {
         }()
         await AniSkipLookupCache.shared.setSkip(parsed, for: epKey)
         return parsed
+    }
+
+    static func fetchAniSkip(
+        title: String,
+        alternateQueryTitle: String? = nil,
+        episode: Int,
+        duration: Double,
+        seriesKey: String
+    ) async -> SeriesSkipMarkers? {
+        guard episode > 0, duration > 60 else { return nil }
+        if let hit = await lookupAniSkipSingleQuery(rawTitle: title, episode: episode, duration: duration, seriesKey: seriesKey) {
+            return hit
+        }
+        if let alt = alternateQueryTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !alt.isEmpty {
+            let primaryClean = cleanAnimeQuery(from: title).lowercased()
+            let altClean = cleanAnimeQuery(from: alt).lowercased()
+            if !altClean.isEmpty && altClean != primaryClean {
+                return await lookupAniSkipSingleQuery(rawTitle: alt, episode: episode, duration: duration, seriesKey: seriesKey)
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Tier-1 Headless Episode Stream Prewarm Cache (Zero WKWebView Sniffer, Joined Cleanly by CinemaPlayerView)
+
+actor EpisodeStreamPrewarmCache {
+    static let shared = EpisodeStreamPrewarmCache()
+
+    private let ttlSeconds: TimeInterval = 90.0
+    private var cachedVax: [String: (result: VaxResolvedVideoStream, timestamp: Date)] = [:]
+    private var inFlightVax: [String: Task<VaxResolvedVideoStream?, Never>] = [:]
+    private var cachedVBook: [String: (result: VBookUpstreamEngine.VBookResolvedTrack, timestamp: Date)] = [:]
+    private var inFlightVBook: [String: Task<VBookUpstreamEngine.VBookResolvedTrack?, Never>] = [:]
+
+    /// Starts a headless-safe JS/API stream resolution (`allowWebViewSniff: false`) and prewarms `LocalMediaHeaderProxy`
+    /// for the target episode on `WorkDetailView` appear without opening any `WKWebView` sniffer.
+    func prewarm(item: CatalogItem) {
+        LocalMediaHeaderProxy.shared.startListenerInBackground()
+        let detail = (item.detailURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !detail.isEmpty else { return }
+
+        if VaxUpstreamEngine.isVideoScheme(detail) {
+            if let hit = cachedVax[detail], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+                return
+            }
+            if inFlightVax[detail] != nil { return }
+            let mirrors = item.mirrors
+            let task = Task<VaxResolvedVideoStream?, Never>(priority: .utility) {
+                await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                    videoSchemeURL: detail,
+                    mirrors: mirrors,
+                    allowWebViewSniff: false
+                )
+            }
+            inFlightVax[detail] = task
+            Task {
+                let res = await task.value
+                self.finishVaxPrewarm(detail: detail, result: res)
+            }
+        } else if detail.hasPrefix("vbook://chap|") {
+            if let hit = cachedVBook[detail], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+                return
+            }
+            if inFlightVBook[detail] != nil { return }
+            let task = Task<VBookUpstreamEngine.VBookResolvedTrack?, Never>(priority: .utility) {
+                await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail)
+            }
+            inFlightVBook[detail] = task
+            Task {
+                let res = await task.value
+                self.finishVBookPrewarm(detail: detail, result: res)
+            }
+        }
+    }
+
+    private func finishVaxPrewarm(detail: String, result: VaxResolvedVideoStream?) {
+        inFlightVax.removeValue(forKey: detail)
+        guard let result, (!result.streamURL.isEmpty || !result.webCandidates.isEmpty) else {
+            return
+        }
+        if cachedVax.count > 24 {
+            cachedVax.removeAll(keepingCapacity: true)
+        }
+        cachedVax[detail] = (result, Date())
+    }
+
+    private func finishVBookPrewarm(detail: String, result: VBookUpstreamEngine.VBookResolvedTrack?) {
+        inFlightVBook.removeValue(forKey: detail)
+        guard let result, ((result.streamURL?.isEmpty == false) || !result.webCandidates.isEmpty) else {
+            return
+        }
+        if cachedVBook.count > 24 {
+            cachedVBook.removeAll(keepingCapacity: true)
+        }
+        cachedVBook[detail] = (result, Date())
+    }
+
+    /// Joins an in-flight Tier-1 Vax prewarm or consumes a fresh cached result (`< 90s`).
+    /// Returns `nil` if the plugin requires Tier-2 `WKWebView` sniffing so `CinemaPlayerView` falls through seamlessly.
+    func joinOrCachedVax(detailURL: String) async -> VaxResolvedVideoStream? {
+        if let hit = cachedVax[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+            return hit.result
+        }
+        if let task = inFlightVax[detailURL] {
+            let res = await task.value
+            if let res, (!res.streamURL.isEmpty || !res.webCandidates.isEmpty) {
+                return res
+            }
+        }
+        return nil
+    }
+
+    /// Joins an in-flight Tier-1 VBook prewarm or consumes a fresh cached result (`< 90s`).
+    func joinOrCachedVBook(detailURL: String) async -> VBookUpstreamEngine.VBookResolvedTrack? {
+        if let hit = cachedVBook[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+            return hit.result
+        }
+        if let task = inFlightVBook[detailURL] {
+            let res = await task.value
+            if let res, ((res.streamURL?.isEmpty == false) || !res.webCandidates.isEmpty) {
+                return res
+            }
+        }
+        return nil
+    }
+
+    func invalidate(detailURL: String) {
+        cachedVax.removeValue(forKey: detailURL)
+        cachedVBook.removeValue(forKey: detailURL)
     }
 }
