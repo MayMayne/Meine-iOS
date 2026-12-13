@@ -3137,7 +3137,7 @@ enum LyricParser {
 
                 // Route child spans inside `<span ttm:role="x-translation">` directly to that translation frame
                 if let transIdx = spanStack.lastIndex(where: { $0.isTranslation }) {
-                    appendFinishedChildFrame(frame, trimmed: trimmed, into: &spanStack[transIdx].pendingWords, fallbackBuffer: &spanStack[transIdx].buffer)
+                    appendFinishedChildFrame(frame, trimmed: trimmed, intoSpan: &spanStack[transIdx])
                     currentParagraph = para
                     return
                 }
@@ -3173,16 +3173,16 @@ enum LyricParser {
 
                 // Route child spans inside `<span ttm:role="x-bg">` directly to that background frame
                 if let bgIdx = spanStack.lastIndex(where: { $0.isBackgroundGroup }) {
-                    appendFinishedChildFrame(frame, trimmed: trimmed, into: &spanStack[bgIdx].pendingWords, fallbackBuffer: &spanStack[bgIdx].buffer)
+                    appendFinishedChildFrame(frame, trimmed: trimmed, intoSpan: &spanStack[bgIdx])
                     currentParagraph = para
                     return
                 }
 
                 // Route child spans inside generic wrapper spans (e.g. `<span ttm:role="x-word">`) or into `<p>`
                 if let parentIdx = spanStack.indices.last {
-                    appendFinishedChildFrame(frame, trimmed: trimmed, into: &spanStack[parentIdx].pendingWords, fallbackBuffer: &spanStack[parentIdx].buffer)
+                    appendFinishedChildFrame(frame, trimmed: trimmed, intoSpan: &spanStack[parentIdx])
                 } else {
-                    appendFinishedChildFrame(frame, trimmed: trimmed, into: &para.pendingWords, fallbackBuffer: &para.plainText)
+                    appendFinishedChildFrame(frame, trimmed: trimmed, intoParagraph: &para)
                 }
                 currentParagraph = para
             } else if tag == "p" {
@@ -3259,6 +3259,22 @@ enum LyricParser {
                 }
             }
             return suffix.isEmpty ? .none : classifyWhitespace(suffix)
+        }
+
+        private func appendFinishedChildFrame(_ frame: SpanFrame, trimmed: String, intoSpan parent: inout SpanFrame) {
+            var words = parent.pendingWords
+            var buf = parent.buffer
+            appendFinishedChildFrame(frame, trimmed: trimmed, into: &words, fallbackBuffer: &buf)
+            parent.pendingWords = words
+            parent.buffer = buf
+        }
+
+        private func appendFinishedChildFrame(_ frame: SpanFrame, trimmed: String, intoParagraph para: inout PendingParagraph) {
+            var words = para.pendingWords
+            var buf = para.plainText
+            appendFinishedChildFrame(frame, trimmed: trimmed, into: &words, fallbackBuffer: &buf)
+            para.pendingWords = words
+            para.plainText = buf
         }
 
         private func appendFinishedChildFrame(
