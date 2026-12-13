@@ -14278,8 +14278,19 @@ enum SourceDiskSnapshotStore {
         return dir
     }
 
+    private static func sourceBucketPrefix(forKey key: String) -> String {
+        let sourcePart = key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? key
+        return String(StableHash.sha256Hex(of: sourcePart).prefix(12))
+    }
+
     static func fileURL(namespace: String, key: String, createDir: Bool = true) -> URL? {
         guard let dir = baseDirectory(namespace: namespace, createIfMissing: createDir) else { return nil }
+        let bucket = sourceBucketPrefix(forKey: key)
+        return dir.appendingPathComponent("\(bucket)_\(StableHash.sha256Hex(of: key)).json")
+    }
+
+    private static func legacyFileURL(namespace: String, key: String) -> URL? {
+        guard let dir = baseDirectory(namespace: namespace, createIfMissing: false) else { return nil }
         return dir.appendingPathComponent("\(StableHash.sha256Hex(of: key)).json")
     }
 
@@ -14292,11 +14303,17 @@ enum SourceDiskSnapshotStore {
     /// Lock-free APFS read: writers always use `.atomic` temp-file rename, so concurrent readers never see torn writes
     /// and never block Swift cooperative threads on a serial DispatchQueue.
     static func read<T: Decodable>(_ type: T.Type, namespace: String, key: String) -> T? {
-        guard let url = fileURL(namespace: namespace, key: key, createDir: false),
-              let data = try? Data(contentsOf: url) else {
-            return nil
+        if let url = fileURL(namespace: namespace, key: key, createDir: false),
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(T.self, from: data) {
+            return decoded
         }
-        return try? JSONDecoder().decode(T.self, from: data)
+        if let legacyURL = legacyFileURL(namespace: namespace, key: key),
+           let data = try? Data(contentsOf: legacyURL),
+           let decoded = try? JSONDecoder().decode(T.self, from: data) {
+            return decoded
+        }
+        return nil
     }
 
     static func writeSync<T: Encodable>(_ value: T, namespace: String, key: String) {
@@ -14313,8 +14330,31 @@ enum SourceDiskSnapshotStore {
 
     static func remove(namespace: String, key: String) {
         ioQueue.sync {
-            guard let url = fileURL(namespace: namespace, key: key, createDir: false) else { return }
-            try? FileManager.default.removeItem(at: url)
+            if let url = fileURL(namespace: namespace, key: key, createDir: false) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if let legacyURL = legacyFileURL(namespace: namespace, key: key) {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
+        }
+    }
+
+    /// Removes ONLY disk snapshot files belonging to `sourceID` (even across cold relaunches when in-memory key indexes are empty)
+    /// without ever touching cached pages/genres of any other source!
+    static func removeSourceBucket(namespace: String, sourceID: String) {
+        let bucketPrefix = "\(String(StableHash.sha256Hex(of: sourceID).prefix(12)))_"
+        let legacyExact = "\(StableHash.sha256Hex(of: sourceID)).json"
+        ioQueue.sync {
+            guard let dir = baseDirectory(namespace: namespace, createIfMissing: false),
+                  let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                return
+            }
+            for itemURL in items {
+                let name = itemURL.lastPathComponent
+                if name.hasPrefix(bucketPrefix) || name == legacyExact {
+                    try? FileManager.default.removeItem(at: itemURL)
+                }
+            }
         }
     }
 
@@ -14608,7 +14648,7 @@ actor SourceGenreCache {
     func clear(sourceID: String) {
         let prefix = "\(sourceID)|"
         entries = entries.filter { $0.key != sourceID && !$0.key.hasPrefix(prefix) }
-        SourceDiskSnapshotStore.clearNamespace(diskNamespace)
+        SourceDiskSnapshotStore.removeSourceBucket(namespace: diskNamespace, sourceID: sourceID)
     }
 
     func clearAll() {
@@ -14758,10 +14798,8 @@ actor BrowsePageCache {
             for k in keys {
                 SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: k)
             }
-        } else {
-            // After app relaunch, keyIndexBySource is empty so disk files could survive stale unless cleared!
-            SourceDiskSnapshotStore.clearNamespace(diskNamespace)
         }
+        SourceDiskSnapshotStore.removeSourceBucket(namespace: diskNamespace, sourceID: sourceID)
     }
 
     func clearAll() {
