@@ -2288,20 +2288,22 @@ enum CatalogWorkGrouper {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let lowered = trimmed.lowercased()
-        if lowered.hasPrefix("up:") || lowered.hasPrefix("epg:") || lowered.hasPrefix("ch:") || lowered.hasPrefix("series:") {
+        let internalPrefixes = ["up:", "epg:", "ch:", "series:", "mode:", "src:", "plugin:"]
+        if internalPrefixes.contains(where: { lowered.hasPrefix($0) }) {
             if !trimmed.contains("·") && !trimmed.contains(",") && !trimmed.contains("|") {
                 return ""
             }
         }
         let cleaned = trimmed.replacingOccurrences(
-            of: #"(?i)\b(?:up|epg|ch|series):[^\s·•,|]+"#,
+            of: #"(?i)\b(?:up|epg|ch|series|mode|src|plugin):[^\s·•,|]+"#,
             with: "",
             options: .regularExpression
         )
+        let nullPlaceholders: Set<String> = ["null", "undefined", "nan", "n/a", "none"]
         let parts = cleaned
             .components(separatedBy: CharacterSet(charactersIn: "·•|"))
             .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ","))) }
-            .filter { !$0.isEmpty && !MovieGenreNormalizer.isNoiseTag($0) }
+            .filter { !$0.isEmpty && !nullPlaceholders.contains($0.lowercased()) }
         return parts.joined(separator: " · ")
     }
 
@@ -16750,7 +16752,7 @@ enum LiveMangaSourceEngine {
     /// Strict lazy-load image extractor (`data-original` > `data-src` > `data-lazy-src` > `data-cdn` > `data-sv1` > `srcset` > `src`)
     /// that rejects inline SVG/GIF placeholders, spinners, icons, and site logos.
     static func extractBestImageURL(from imgNode: HTMLNode, relativeTo baseURL: URL) -> String? {
-        let orderedAttrs = ["data-original", "data-src", "data-lazy-src", "data-cdn", "data-sv1", "data-cfsrc", "data-lazy", "data-url", "src"]
+        let orderedAttrs = ["data-original", "data-src", "data-lazy-src", "data-cdn", "data-sv1", "data-sv2", "data-cfsrc", "data-lazy", "data-url", "src"]
         var candidates: [String] = []
         for attrName in orderedAttrs {
             let v = imgNode.attr(attrName).trimmingCharacters(in: .whitespacesAndNewlines)

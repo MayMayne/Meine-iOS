@@ -46,7 +46,7 @@ enum ResumePolicy {
 
     static func effectiveAudioCompletionRatio(forDuration duration: Double) -> Double {
         guard duration >= 600 else { return completionRatio }
-        return max(completionRatio, min(0.985, (duration - 30.0) / duration))
+        return max(completionRatio, min(0.995, (duration - 30.0) / duration))
     }
 
     static func musicResumeToast(seconds: Double, duration: Double) -> String? {

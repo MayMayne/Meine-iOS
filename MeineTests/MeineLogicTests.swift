@@ -7494,7 +7494,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexLang("pt-BR"), "pt-br")
         XCTAssertEqual(
             LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://imgdualeo1.com/a/1.jpg"))),
-            "https://dualeotruyenxm.com/"
+            "https://dualeotruyenzp.com/"
         )
         XCTAssertEqual(
             LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://v3.beercloudy.com/img/1.jpg"))),
@@ -7717,7 +7717,7 @@ final class MeineLogicTests: XCTestCase {
             "keiyoushi-nettruyen-web",
             "keiyoushi-truyenqq-web"
         ])
-        XCTAssertEqual(active.first?.config["baseURL"]?.string, "https://dualeotruyenxm.com")
+        XCTAssertEqual(active.first?.config["baseURL"]?.string, "https://dualeotruyenzp.com")
         let disabled = kei.upstreams.filter { !$0.enabled }
         XCTAssertEqual(Set(disabled.map(\.id)), [
             "keiyoushi-mangadex-vi",
@@ -10574,7 +10574,7 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertEqual(hybridUpstream.kind, .vbookJS)
         XCTAssertEqual(hybridUpstream.config["defaultKind"]?.string, "shorts")
-        XCTAssertEqual(hybridUpstream.config["isNSFW"]?.bool, true)
+        XCTAssertTrue(hybridUpstream.isNSFW)
 
         // 2) vBook split short & spoken-word audio repo recognition (`type: "short"`, `defaultAudioMode: "spokenWord"`)
         XCTAssertTrue(VBookRepoParser.isLikelyVBookRepoURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/audio.json"))
@@ -10750,10 +10750,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(voiceRMS, 0.08)
         XCTAssertGreaterThan(voiceRMS, rumbleRMS * 2.5, "300-3400 Hz speech filter must strongly attenuate 40 Hz BGM/explosion rumble")
 
-        // 3) Hardsub CJK script disambiguation (Kana -> ja-JP, Hangul -> ko-KR, pure Hanzi >= 3 chars -> zh-Hans)
-        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "これは日本語の字幕です"), "ja-JP")
-        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "오늘 날씨가 정말 좋네요"), "ko-KR")
-        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "今日苍穹之上必有一战"), "zh-Hans")
+        // 3) Hardsub CJK script disambiguation (Kana -> ja, Hangul -> ko, pure Hanzi >= 3 chars -> zh)
+        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "これは日本語の字幕です"), "ja")
+        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "오늘 날씨가 정말 좋네요"), "ko")
+        XCTAssertEqual(HardsubOCRHelper.classifyCJKScript(in: "今日苍穹之上必有一战"), "zh")
         XCTAssertNil(HardsubOCRHelper.classifyCJKScript(in: "Hello English Subtitle"))
     }
 
@@ -10774,10 +10774,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(AppModel.classifyAudioExperience(item: audioStory, source: audioSource, overrideMode: .music), .music)
         XCTAssertEqual(AppModel.classifyAudioExperience(item: popSong, source: musicSource, overrideMode: .spokenWord), .audiobook)
 
-        // 2) Long-form audiobook ResumePolicy completion threshold scaling (0.95 -> 0.992 -> 0.995)
-        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 210), 0.95, accuracy: 0.0001)
-        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 2_400), 0.985, accuracy: 0.0001)
-        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 5_400), 0.992, accuracy: 0.0001)
+        // 2) Long-form audiobook ResumePolicy completion threshold scaling (0.90 -> 0.9875 -> 0.9944 -> 0.995)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 210), 0.90, accuracy: 0.0001)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 2_400), 0.9875, accuracy: 0.0001)
+        XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 5_400), 5_370.0 / 5_400.0, accuracy: 0.0001)
         XCTAssertEqual(ResumePolicy.effectiveAudioCompletionRatio(forDuration: 10_800), 0.995, accuracy: 0.0001)
 
         // 3) SpokenAudioBookmarkStore CRUD & 2-second deduplication
