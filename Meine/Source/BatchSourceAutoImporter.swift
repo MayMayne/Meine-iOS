@@ -391,8 +391,13 @@ enum MultiSourceTextExtractor {
             return canonicalSourceURLKey(embedded)
         }
 
-        // 2) Unwrap `meine://`, `meine-vax://`, and `meine-music://` repo aliases
+        // 2) Unwrap `meine://`, `meine-vax://`, and `meine-music://` repo aliases & deep links
         if lower.hasPrefix("meine://") || lower.hasPrefix("meine-vax://") || lower.hasPrefix("meine-music://") {
+            if let comps = URLComponents(string: s),
+               let embedded = comps.queryItems?.first(where: { $0.name.lowercased() == "url" || $0.name.lowercased() == "src" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !embedded.isEmpty {
+                return canonicalSourceURLKey(embedded)
+            }
             if MeineMusicRepoParser.isMusicRepoURL(s) {
                 let resolved = MeineMusicRepoParser.normalizedIndexURL(from: s)
                 if resolved != s {
@@ -406,6 +411,13 @@ enum MultiSourceTextExtractor {
                 let resolved = VaxRepoParser.normalizedIndexURL(from: s)
                 if resolved != s {
                     return canonicalSourceURLKey(resolved)
+                }
+            }
+            if let schemeSep = s.range(of: "://") {
+                let afterScheme = String(s[schemeSep.upperBound...])
+                let hostPart = afterScheme.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+                if hostPart.contains(".") {
+                    return canonicalSourceURLKey("https://" + afterScheme)
                 }
             }
         }
@@ -1454,7 +1466,29 @@ enum BatchSourceAutoImporter {
             return .outcome(.failed(label: labelHint ?? trimmed, reason: unsupported))
         }
 
-        let (pipeCleanURL, pipeHeaders) = IPTVExtendedParser.splitPipeHeaders(from: trimmed)
+        let (rawPipeCleanURL, pipeHeaders) = IPTVExtendedParser.splitPipeHeaders(from: trimmed)
+        let pipeCleanURL: String = {
+            let low = rawPipeCleanURL.lowercased()
+            guard low.hasPrefix("meine://") || low.hasPrefix("meine-vax://") || low.hasPrefix("meine-music://") else {
+                return rawPipeCleanURL
+            }
+            if let comps = URLComponents(string: rawPipeCleanURL),
+               let embedded = comps.queryItems?.first(where: { $0.name.lowercased() == "url" || $0.name.lowercased() == "src" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !embedded.isEmpty {
+                return embedded
+            }
+            if low == "meine://audio" || low.hasPrefix("meine://audio/") {
+                return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/audio.json"
+            }
+            if let schemeSep = rawPipeCleanURL.range(of: "://") {
+                let afterScheme = String(rawPipeCleanURL[schemeSep.upperBound...])
+                let hostPart = afterScheme.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+                if hostPart.contains(".") {
+                    return "https://" + afterScheme
+                }
+            }
+            return rawPipeCleanURL
+        }()
         let lowerClean = pipeCleanURL.lowercased()
 
         // 1) Non-HTTP streaming protocols (`rtmp/rtsp/mms/udp/rtp/srt`) or explicit Kodi pipe headers -> Direct Media (`0` network calls!)
