@@ -1971,10 +1971,13 @@ final class AppModel {
                     isPreview: resolvedMusic.isPreview
                 )
             } else if let vbookChapRaw {
-                let resolved = await VBookUpstreamEngine.resolveVideoOrAudioStreams(detailSchemeURL: vbookChapRaw)
+                let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: vbookChapRaw)
                 guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
-                if let primary = resolved.primary {
-                    playable.streamURL = primary
+                if let resolved, !resolved.streamURL.isEmpty {
+                    playable.streamURL = resolved.streamURL
+                    if !resolved.headers.isEmpty {
+                        playable.httpHeaders = resolved.headers
+                    }
                 } else {
                     showHUD("Không lấy được luồng âm thanh từ nguồn này")
                     return
@@ -8150,8 +8153,8 @@ final class AppModel {
             progressByKey = updatedProgress
             recentSnapshotsCache = nil
 
-            for idx in vault.indices where vault[idx].ref.sourceID == oldSID && movedItemIDs.contains(vault[idx].ref.itemID.rawValue) {
-                vault[idx].ref = MediaRef(sourceID: newSID, itemID: vault[idx].ref.itemID, kind: vault[idx].ref.kind)
+            for idx in vault.indices where vault[idx].sourceID == oldSID && movedItemIDs.contains(vault[idx].itemID) {
+                vault[idx].sourceID = newSID
             }
             for cIdx in publicCollections.indices {
                 for rIdx in publicCollections[cIdx].items.indices {

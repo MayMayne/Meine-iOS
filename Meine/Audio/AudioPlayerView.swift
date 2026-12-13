@@ -7616,7 +7616,6 @@ struct AudioPlayerView: View {
             gateAcquired = false
             engine.lastPlaybackErrorMessage = nil
             let spoken = app.resolvedAudioExperience(for: playableItem, in: sid).isSpokenWord
-            MediaRemoteCoordinator.shared.preferSkipIntervals = spoken
             MediaRemoteCoordinator.shared.refreshCommands()
             if spoken {
                 engine.cancelAutomix()
@@ -7940,7 +7939,6 @@ struct AudioPlayerView: View {
     private func switchPlayerExperienceMode(to targetOverride: AudioExperienceOverride) {
         app.setAudioExperienceOverride(targetOverride, forTrackID: current.id)
         let nowSpoken = app.resolvedAudioExperience(for: current, in: currentSourceID).isSpokenWord
-        MediaRemoteCoordinator.shared.preferSkipIntervals = nowSpoken
         MediaRemoteCoordinator.shared.refreshCommands()
         if nowSpoken {
             lyricsFull = false
@@ -8244,7 +8242,7 @@ struct AudioPlayerView: View {
 
     @ViewBuilder
     private func spokenWordEditorialMetadata(alignment: HorizontalAlignment) -> some View {
-        let rawSub = CatalogWorkGrouper.stripInternalNoiseTokens(embeddedArtist ?? current.artist ?? current.subtitle)
+        let rawSub = CatalogWorkGrouper.stripInternalNoiseTokens(from: embeddedArtist ?? current.artist ?? current.subtitle)
         let cleanSubtitle = rawSub.isEmpty ? audioExperience.badgeTitle : rawSub
         let textAlign: TextAlignment = alignment == .leading ? .leading : .center
 

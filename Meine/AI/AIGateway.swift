@@ -2080,7 +2080,7 @@ actor AIGatewayClient {
         }
         // Fallback: SRT or plain text
         if cleaned.contains("-->") {
-            let parsed = SubtitleParser.parse(cleaned, format: .srt)
+            let parsed = SubtitleParser.parse(cleaned)
             return parsed.compactMap { cue in
                 guard !isLikelyHallucinatedTranscript(cue.text) else { return nil }
                 return TranscribedAudioSegment(start: cue.start, end: max(cue.start + 0.6, cue.end), text: cue.text, detectedLanguage: nil)

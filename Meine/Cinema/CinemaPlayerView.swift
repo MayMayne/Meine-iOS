@@ -6338,7 +6338,7 @@ struct CinemaPlayerView: View {
                     ? nil
                     : app.activeTTSGatewayConfig(voiceOverride: voiceOverride)
                 let adjustedNow = clock.seconds - cueTimeOffsetSeconds
-                let hasPrepopulatedCueNow = !activeCues.isEmpty && cue(at: adjustedNow) != nil
+                let hasPrepopulatedCueNow = !activeCues.isEmpty && currentCue(at: adjustedNow) != nil
                 if !activeCues.isEmpty && (!hardsubOCR.isLiveRunning || hasPrepopulatedCueNow) {
                     subtitleTTS.update(
                         currentTime: adjustedNow,

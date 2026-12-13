@@ -810,7 +810,7 @@ struct NowPlayingMiniBarSlot: View {
             let coverURL = offlineCover ?? track.coverURL
             let palette = ArtworkColorExtractor.deterministicPalette(for: track.title + track.id)
             let coverShape = app.theme.controlShape()
-            let cleanAuthor = CatalogWorkGrouper.stripInternalNoiseTokens(track.artist ?? track.subtitle)
+            let cleanAuthor = CatalogWorkGrouper.stripInternalNoiseTokens(from: track.artist ?? track.subtitle)
             let fallbackSub = app.audioEngine.isBuffering ? "Đang tải…" : (cleanAuthor.isEmpty ? experience.badgeTitle : cleanAuthor)
 
             VStack(spacing: 0) {
@@ -5150,7 +5150,7 @@ struct MediaCard: View {
     var body: some View {
         let displayTitle = workOverride?.title ?? item.title
         let rawSubtitle = workOverride?.subtitle ?? (item.artist ?? item.subtitle)
-        let displaySubtitle = CatalogWorkGrouper.stripInternalNoiseTokens(rawSubtitle)
+        let displaySubtitle = CatalogWorkGrouper.stripInternalNoiseTokens(from: rawSubtitle)
         let displayBadge = workOverride?.countBadge ?? item.badge
         let displayRating = workOverride?.rating ?? item.rating
         let coverURL = workOverride?.coverURL ?? item.coverURL

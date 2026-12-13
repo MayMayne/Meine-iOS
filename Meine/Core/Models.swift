@@ -876,6 +876,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
             try c.encode(httpHeaders, forKey: .httpHeaders)
         }
     }
+
+    var isLiveChannel: Bool {
+        let b = (badge ?? "").uppercased()
+        if b == "LIVE" || b == "IPTV" || b == "TV" || b == "RADIO" { return true }
+        if tags.contains(where: { ["live", "iptv", "radio", "livestream"].contains($0.lowercased()) }) { return true }
+        let s = (streamURL ?? "").lowercased()
+        return s.hasPrefix("rtmp://") || s.hasPrefix("rtsp://")
+    }
 }
 
 enum RepeatMode: String, Codable, Sendable, Hashable, CaseIterable {
@@ -889,6 +897,7 @@ enum AudioExperienceKind: String, Codable, Sendable, Hashable, CaseIterable {
     case liveRadio
 
     var isSpokenWordExperience: Bool { self != .music }
+    var isSpokenWord: Bool { self != .music }
 
     var categoryPillTitle: String {
         switch self {
@@ -898,6 +907,8 @@ enum AudioExperienceKind: String, Codable, Sendable, Hashable, CaseIterable {
         case .liveRadio: return "RADIO TRỰC TIẾP"
         }
     }
+
+    var badgeTitle: String { categoryPillTitle }
 }
 
 enum AudioExperienceOverride: String, Codable, Sendable, Hashable, CaseIterable {

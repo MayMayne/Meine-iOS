@@ -1135,7 +1135,7 @@ final class CinemaHardsubOCREngine {
                     lastRepositionAt = Date()
                     let target = CMTime(seconds: mainT + 3.8, preferredTimescale: 600)
                     let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-                    aux.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+                    _ = await aux.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
                     if aux.rate != desiredScanRate {
                         aux.rate = desiredScanRate
                     }
@@ -1359,23 +1359,6 @@ final class CinemaHardsubOCREngine {
                 hasConfiguredAI: hasAI
             )
 
-            func broadcastTranslation(_ translated: String, recordHistory: Bool) {
-                let clean = translated.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { return }
-                self.cacheTranslation(clean, for: line)
-                if recordHistory {
-                    self.recordDialogueHistory(source: line, translated: clean)
-                }
-                if self.liveOriginalText == line || HardsubOCRHelper.textSimilarity(self.liveOriginalText, line) >= 0.86 {
-                    self.liveTranslatedText = clean
-                    self.liveCaptionKey = "hs-tr-\(cue.id)-\(clean.hashValue & 0xFFFF)"
-                }
-                let waitingCues = self.pendingCuesForOriginal[line] ?? [cue]
-                for c in waitingCues {
-                    onTranslated(c, clean)
-                }
-            }
-
             // Stage 1 (`.googleFast` or `.aiHybrid`): ultra-fast ~100ms Google draft so subtitle never lags behind video!
             var appliedDraft = false
             if effEngine == .googleFast || effEngine == .aiHybrid {
@@ -1383,7 +1366,13 @@ final class CinemaHardsubOCREngine {
                    let draft = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !draft.isEmpty {
                     appliedDraft = true
-                    broadcastTranslation(draft, recordHistory: effEngine == .googleFast)
+                    self.applyBroadcastTranslation(
+                        line: line,
+                        cue: cue,
+                        translated: draft,
+                        recordHistory: effEngine == .googleFast,
+                        onTranslated: onTranslated
+                    )
                 }
             }
 
@@ -1411,19 +1400,54 @@ final class CinemaHardsubOCREngine {
                     }
                     let cleanAI = aiText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanAI.isEmpty {
-                        broadcastTranslation(cleanAI, recordHistory: true)
+                        self.applyBroadcastTranslation(
+                            line: line,
+                            cue: cue,
+                            translated: cleanAI,
+                            recordHistory: true,
+                            onTranslated: onTranslated
+                        )
                     }
                 } catch {
                     if !appliedDraft,
                        let batch = try? await NonAITranslator.translateGoogleWeb([line], targetLang: targetLang.rawValue),
                        let fallback = batch.first?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !fallback.isEmpty {
-                        broadcastTranslation(fallback, recordHistory: true)
+                        self.applyBroadcastTranslation(
+                            line: line,
+                            cue: cue,
+                            translated: fallback,
+                            recordHistory: true,
+                            onTranslated: onTranslated
+                        )
                     }
                 }
             }
         }
         inFlightTranslations[line] = task
+    }
+
+    private func applyBroadcastTranslation(
+        line: String,
+        cue: SubtitleCue,
+        translated: String,
+        recordHistory: Bool,
+        onTranslated: @MainActor (SubtitleCue, String) -> Void
+    ) {
+        let clean = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        cacheTranslation(clean, for: line)
+        if recordHistory {
+            recordDialogueHistory(source: line, translated: clean)
+        }
+        if liveOriginalText == line || HardsubOCRHelper.textSimilarity(liveOriginalText, line) >= 0.86 {
+            liveTranslatedText = clean
+            liveCaptionKey = "hs-tr-\(cue.id)-\(clean.hashValue & 0xFFFF)"
+        }
+        let waitingCues = pendingCuesForOriginal[line] ?? [cue]
+        for c in waitingCues {
+            onTranslated(c, clean)
+        }
     }
 
     func stopLive() {
