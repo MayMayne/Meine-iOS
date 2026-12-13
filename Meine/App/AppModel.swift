@@ -309,7 +309,7 @@ final class AppModel {
         }
     }
 
-    static func defaultVaxBundleID(for category: VaxRepoCategory) -> SourceID {
+    nonisolated static func defaultVaxBundleID(for category: VaxRepoCategory) -> SourceID {
         switch category {
         case .novel: return defaultVaxNovelBundleID
         case .movie: return defaultVaxMovieBundleID

@@ -34,7 +34,7 @@ enum MeineAppVersionInfo {
     }
 }
 
-private extension String {
+extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
 

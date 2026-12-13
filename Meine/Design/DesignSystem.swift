@@ -6857,6 +6857,7 @@ enum CoverImagePipeline {
 struct CachedCoverImage: View {
     var urlString: String?
     var fallbackSymbol: String = "photo"
+    var contentMode: ContentMode = .fill
     var maxPixelSize: Int = 512
     @State private var image: UIImage?
     @State private var loadedKey: String?
@@ -6887,7 +6888,7 @@ struct CachedCoverImage: View {
                     .overlay {
                         Image(uiImage: resolvedImage)
                             .resizable()
-                            .scaledToFill()
+                            .aspectRatio(contentMode: contentMode)
                     }
                     .clipped()
             } else if !fallbackSymbol.isEmpty {
