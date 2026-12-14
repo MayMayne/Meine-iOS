@@ -12004,9 +12004,12 @@ final class MeineLogicTests: XCTestCase {
                 function execute() {
                   var doc = Html.parse("<div class='item'>A</div><div class='item'>B</div>");
                   var missingIsNull = (doc.select(".nope").first() === null);
-                  var els = doc.select(".item");
+                    var els = doc.select(".item");
                   var enumKeys = [];
                   for (var k in els) { enumKeys.push(k); }
+                  var leakedKeys = enumKeys.filter(function(k) { return !/^[0-9]+$/.test(k); });
+                  var emptyKeys = [];
+                  for (var ek in doc.select(".nope")) { emptyKeys.push(ek); }
                   var joined = "";
                   els.each(function(i, el) { joined += i + ":" + el.text() + ";"; });
                   var bytes = new TextEncoder().encode("Xin chào");
@@ -12017,7 +12020,9 @@ final class MeineLogicTests: XCTestCase {
                   var rendered = canvas.encode();
                   return Response.success({
                     missingIsNull: missingIsNull,
-                    enumCount: enumKeys.length,
+                    leakedCount: leakedKeys.length,
+                    emptyEnumCount: emptyKeys.length,
+                    indexKeys: enumKeys.join(","),
                     joined: joined,
                     roundtrip: roundtrip,
                     imgW: img.width,
@@ -12062,7 +12067,9 @@ final class MeineLogicTests: XCTestCase {
         let strictRes = await VBookJSRuntime.executeScript(named: "strict.js", in: pkg)
         XCTAssertTrue(strictRes.ok, strictRes.error ?? "")
         XCTAssertEqual(strictRes.dataJSON["missingIsNull"]?.bool, true)
-        XCTAssertEqual(strictRes.dataJSON["enumCount"]?.int, 0)
+        XCTAssertEqual(strictRes.dataJSON["leakedCount"]?.int, 0)
+        XCTAssertEqual(strictRes.dataJSON["emptyEnumCount"]?.int, 0)
+        XCTAssertEqual(strictRes.dataJSON["indexKeys"]?.string, "0,1")
         XCTAssertEqual(strictRes.dataJSON["joined"]?.string, "0:A;1:B;")
         XCTAssertEqual(strictRes.dataJSON["roundtrip"]?.string, "Xin chào")
         XCTAssertEqual(strictRes.dataJSON["imgW"]?.int, 1)

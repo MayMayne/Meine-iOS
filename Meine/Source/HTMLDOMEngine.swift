@@ -808,7 +808,12 @@ enum CSSSelectorEngine {
                     if !node.rawDataText().localizedCaseInsensitiveContains(needle) { return false }
                 case .contentAny(let needles):
                     let txt = node.text()
-                    if !needles.contains(where: { !$0.isEmpty && txt.localizedCaseInsensitiveContains($0) }) { return false }
+                    let rawData = node.rawDataText()
+                    let matched = needles.contains { needle in
+                        guard !needle.isEmpty else { return false }
+                        return txt.localizedCaseInsensitiveContains(needle) || rawData.localizedCaseInsensitiveContains(needle)
+                    }
+                    if !matched { return false }
                 case .matchesRegex(let pat, let ownOnly):
                     let target = ownOnly ? node.ownText() : node.text()
                     if !CSSSelectorEngine.regexMatches(pat, in: target) { return false }
@@ -1420,10 +1425,8 @@ enum CSSSelectorEngine {
                     if let arg = pArg {
                         let unquoted = stripMatchingQuotes(arg)
                         let parts = unquoted.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                        if parts.count > 1 {
+                        if !parts.isEmpty {
                             sel.pseudos.append(.contentAny(parts))
-                        } else if let single = parts.first {
-                            sel.pseudos.append(.containsText(single))
                         }
                     }
                 case "matches":
@@ -1456,8 +1459,29 @@ enum CSSSelectorEngine {
 
     private static func stripMatchingQuotes(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.count >= 2, (t.first == "\"" && t.last == "\"") || (t.first == "'" && t.last == "'") {
-            return String(t.dropFirst().dropLast())
+        if t.count >= 2, let q = t.first, (q == "\"" || q == "'"), t.last == q {
+            let inner = String(t.dropFirst().dropLast())
+            guard inner.contains("\\") else { return inner }
+            var out = ""
+            out.reserveCapacity(inner.count)
+            var idx = inner.startIndex
+            while idx < inner.endIndex {
+                let ch = inner[idx]
+                if ch == "\\" {
+                    let nextIdx = inner.index(after: idx)
+                    if nextIdx < inner.endIndex {
+                        let next = inner[nextIdx]
+                        if next == "\\" || next == q {
+                            out.append(next)
+                            idx = inner.index(after: nextIdx)
+                            continue
+                        }
+                    }
+                }
+                out.append(ch)
+                idx = inner.index(after: idx)
+            }
+            return out
         }
         return t
     }

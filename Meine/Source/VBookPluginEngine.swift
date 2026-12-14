@@ -2745,7 +2745,8 @@ enum VBookJSRuntime {
             var chunks = [];
             for (var i = 0; i < bytes.length; i += 8192) {
                 var sub = bytes.subarray ? bytes.subarray(i, Math.min(i + 8192, bytes.length)) : Array.prototype.slice.call(bytes, i, i + 8192);
-                chunks.push(String.fromCharCode.apply(null, sub));
+                var arr = (typeof Array.from === "function") ? Array.from(sub) : Array.prototype.slice.call(sub);
+                chunks.push(String.fromCharCode.apply(null, arr));
             }
             var latin1 = chunks.join("");
             if (this.encoding === "latin1" || this.encoding === "iso-8859-1") return latin1;
@@ -2892,7 +2893,10 @@ enum VBookJSRuntime {
             var _w = Math.max(1, Number(width) | 0);
             var _h = Math.max(1, Number(height) | 0);
             var _ops = [];
-            return {
+            function _renderB64() {
+                return __graphicsRenderCanvas(_w, _h, JSON.stringify(_ops));
+            }
+            var _canvas = {
                 width: _w,
                 height: _h,
                 drawImage: function(img) {
@@ -2919,10 +2923,18 @@ enum VBookJSRuntime {
                     _ops.push([img._id, sx, sy, sw, sh, dx, dy, dw, dh]);
                     return this;
                 },
-                capture: function() {
-                    return __graphicsRenderCanvas(_w, _h, JSON.stringify(_ops));
+                fillRect: function() { return this; },
+                clearRect: function() { return this; },
+                getContext: function() { return _canvas; },
+                capture: _renderB64,
+                encode: _renderB64,
+                toBase64: _renderB64,
+                toDataURL: function(mime) {
+                    var b64 = _renderB64();
+                    return b64 ? ("data:" + (mime || "image/png") + ";base64," + b64) : "";
                 }
             };
+            return _canvas;
         }
     };
 
@@ -3333,6 +3345,19 @@ enum VBookJSRuntime {
     __VElements.prototype.toJSON = function() {
         return this._list.map(function(e) { return e.outerHtml(); });
     };
+    (function(protos) {
+        for (var p = 0; p < protos.length; p++) {
+            var proto = protos[p];
+            var names = Object.getOwnPropertyNames(proto);
+            for (var n = 0; n < names.length; n++) {
+                var desc = Object.getOwnPropertyDescriptor(proto, names[n]);
+                if (desc && desc.enumerable) {
+                    desc.enumerable = false;
+                    Object.defineProperty(proto, names[n], desc);
+                }
+            }
+        }
+    })([__VElement.prototype, __VElements.prototype]);
 
     var __installedStringDOMShims = [];
     function __setVBookNullSafeDOM(enabled) {
