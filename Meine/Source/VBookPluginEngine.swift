@@ -4740,6 +4740,10 @@ enum VBookUpstreamEngine {
         let baseURL: String?
         let headers: [String: String]
         let isExplicitWebView: Bool
+
+        var suppressionKey: String {
+            url ?? baseURL ?? title
+        }
     }
 
     struct VBookResolvedTrack: Sendable {

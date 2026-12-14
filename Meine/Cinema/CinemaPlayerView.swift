@@ -294,7 +294,7 @@ struct CinemaPlayerView: View {
                 if usingWebPlayer, !webPlayerCandidates.isEmpty {
                     let safeIdx = min(max(activeWebCandidateIndex, 0), webPlayerCandidates.count - 1)
                     let activeCandidate = webPlayerCandidates[safeIdx]
-                    let promotionAllowed = !suppressedNativePromotionWebKeys.contains(activeCandidate.url)
+                    let promotionAllowed = !suppressedNativePromotionWebKeys.contains(activeCandidate.suppressionKey)
                     ZStack {
                         CinemaWebPlayerView(
                             candidate: activeCandidate,
@@ -751,7 +751,7 @@ struct CinemaPlayerView: View {
         let src = app.source(byID: sourceID)
         let safeIdx = min(max(activeWebCandidateIndex, 0), max(0, webPlayerCandidates.count - 1))
         let webCandURL: URL? = webPlayerCandidates.indices.contains(safeIdx)
-            ? URL(string: webPlayerCandidates[safeIdx].url)
+            ? webPlayerCandidates[safeIdx].url.flatMap(URL.init(string:))
             : nil
         let chapterWebURL = UpstreamRunner.webURL(forChapter: activeItem, in: src)
         let sourceHomeURL = src.flatMap { UpstreamRunner.webURL(forSource: $0) }
@@ -839,29 +839,26 @@ struct CinemaPlayerView: View {
                 }
 
                 if let sourceAuth {
+                    let authBtnLabel: String = sourceAuth.authInfo?.requiresAccountLogin == true
+                        ? "Đăng nhập nguồn"
+                        : (sourceAuth.authInfo != nil ? "Xác thực Cloudflare" : "Mở trang gốc Web")
+                    let authBtnIcon: String = sourceAuth.authInfo != nil ? "lock.shield.fill" : "globe"
+                    let authBtnFill: Color = (sourceAuth.authInfo != nil && webPlayerCandidates.isEmpty)
+                        ? hudCyan.opacity(0.90)
+                        : Color.white.opacity(0.20)
                     Button {
                         HapticTap.selection()
                         sourceAuthSheetTarget = (sourceAuth.url, activeItem.title)
                         presentModal(.sourceAuthWeb)
                     } label: {
-                        Label(
-                            sourceAuth.authInfo?.requiresAccountLogin == true
-                                ? "Đăng nhập nguồn"
-                                : (sourceAuth.authInfo != nil ? "Xác thực Cloudflare" : "Mở trang gốc Web"),
-                            systemImage: sourceAuth.authInfo != nil ? "lock.shield.fill" : "globe"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 44)
-                        .background(
-                            (sourceAuth.authInfo != nil && webPlayerCandidates.isEmpty)
-                                ? hudCyan.opacity(0.90)
-                                : Color.white.opacity(0.20),
-                            in: Capsule()
-                        )
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
-                        .contentShape(Capsule())
+                        Label(authBtnLabel, systemImage: authBtnIcon)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(authBtnFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -945,7 +942,7 @@ struct CinemaPlayerView: View {
         let nextIdx = min(max(candidateIndex, 0), max(0, webPlayerCandidates.count - 1))
         if cachedResolvedPlayURL != nil, webPlayerCandidates.indices.contains(nextIdx) {
             // Prevent infinite WKWebView <-> AVPlayer promotion ping-pong when a promoted native URL just failed!
-            suppressedNativePromotionWebKeys.insert(webPlayerCandidates[nextIdx].url)
+            suppressedNativePromotionWebKeys.insert(webPlayerCandidates[nextIdx].suppressionKey)
         }
         activeWebCandidateIndex = nextIdx
         isResolvingStream = false
@@ -959,194 +956,212 @@ struct CinemaPlayerView: View {
 
     @ViewBuilder
     private func webPlayerTopBar(insets: EdgeInsets) -> some View {
+        if webTopBarCollapsed {
+            webPlayerCollapsedPill(insets: insets)
+        } else {
+            webPlayerExpandedTopBar(insets: insets)
+        }
+    }
+
+    private func webPlayerCollapsedPill(insets: EdgeInsets) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                HapticTap.light()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Quay lại")
+
+            Button {
+                HapticTap.light()
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                    webTopBarCollapsed = false
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Mở thanh điều khiển trình phát Web")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial.opacity(0.78), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+        .padding(.top, max(insets.top + 6, 12))
+        .padding(.leading, 14)
+    }
+
+    private func webPlayerExpandedTopBar(insets: EdgeInsets) -> some View {
         let safeIdx = min(max(activeWebCandidateIndex, 0), max(0, webPlayerCandidates.count - 1))
         let strictSiblings = exactSiblingEditionMatches
         let authTarget = resolveSourceAuthWebTarget()
+        let showMenu = webPlayerCandidates.count > 1 || strictSiblings.count > 1 || cachedResolvedPlayURL != nil || authTarget != nil
 
-        if webTopBarCollapsed {
-            HStack(spacing: 4) {
-                Button {
-                    HapticTap.light()
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Quay lại")
-
-                Button {
-                    HapticTap.light()
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                        webTopBarCollapsed = false
-                    }
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Mở thanh điều khiển trình phát Web")
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(.ultraThinMaterial.opacity(0.78), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
-            .padding(.top, max(insets.top + 6, 12))
-            .padding(.leading, 14)
-        } else {
-            HStack(spacing: 10) {
-                Button {
-                    HapticTap.light()
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-
-                Text(activeItem.title)
-                    .font(.subheadline.weight(.semibold))
+        return HStack(spacing: 10) {
+            Button {
+                HapticTap.light()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
-                    .lineLimit(1)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
 
-                Spacer(minLength: 4)
+            Text(activeItem.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
 
-                if webPlayerCandidates.count > 1 || strictSiblings.count > 1 || cachedResolvedPlayURL != nil || authTarget != nil {
-                    Menu {
-                        if webPlayerCandidates.count > 1 {
-                            Section("Trình phát Web") {
-                                ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
-                                    Button {
-                                        HapticTap.selection()
-                                        activeWebCandidateIndex = idx
-                                    } label: {
-                                        if idx == safeIdx {
-                                            Label(cand.title, systemImage: "checkmark")
-                                        } else {
-                                            Text(cand.title)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if strictSiblings.count > 1 {
-                            Section("Server khác") {
-                                ForEach(strictSiblings, id: \.item.id) { pair in
-                                    Button {
-                                        HapticTap.selection()
-                                        if pair.item.id != activeItem.id {
-                                            switchToEdition(pair.item, label: pair.edition)
-                                        }
-                                    } label: {
-                                        if pair.item.id == activeItem.id {
-                                            Label(pair.edition, systemImage: "checkmark")
-                                        } else {
-                                            Text(pair.edition)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Section("Tiện ích Web") {
-                            if let authTarget {
-                                Button {
-                                    HapticTap.selection()
-                                    sourceAuthSheetTarget = (authTarget.url, activeItem.title)
-                                    presentModal(.sourceAuthWeb)
-                                } label: {
-                                    Label(
-                                        authTarget.authInfo?.requiresAccountLogin == true
-                                            ? "Đăng nhập nguồn / Bắt luồng"
-                                            : "Xác thực Web / Bắt luồng gốc",
-                                        systemImage: "person.badge.key.fill"
-                                    )
-                                }
-                            }
-                            if cachedResolvedPlayURL != nil {
-                                Button {
-                                    HapticTap.selection()
-                                    suppressedNativePromotionWebKeys.removeAll()
-                                    usingWebPlayer = false
-                                    app.cinemaSession.usingWebPlayer = false
-                                    boot(for: activeItem, forceReload: true, preserveDiskCache: true)
-                                } label: {
-                                    Label("Thử lại trình phát gốc", systemImage: "play.tv")
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "server.rack")
-                                .font(.caption.weight(.semibold))
-                            Text(webPlayerCandidates.indices.contains(safeIdx) ? webPlayerCandidates[safeIdx].title : "Server")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.18), in: Capsule())
-                    }
-                }
+            Spacer(minLength: 4)
 
+            if showMenu {
+                webPlayerServerMenu(safeIdx: safeIdx, strictSiblings: strictSiblings, authTarget: authTarget)
+            }
+
+            Button {
+                HapticTap.light()
+                webPlayerReloadToken += 1
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tải lại trình phát Web")
+
+            if !cachedLiveChannelPool.isEmpty || cachedNextEpisode != nil {
                 Button {
                     HapticTap.light()
-                    webPlayerReloadToken += 1
+                    presentModal(.channels)
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 15, weight: .semibold))
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Tải lại trình phát Web")
-
-                if !cachedLiveChannelPool.isEmpty || cachedNextEpisode != nil {
-                    Button {
-                        HapticTap.light()
-                        presentModal(.channels)
-                    } label: {
-                        Image(systemName: "list.bullet.rectangle")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Danh sách tập")
-                }
-
-                Button {
-                    HapticTap.light()
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                        webTopBarCollapsed = true
-                    }
-                } label: {
-                    Image(systemName: "chevron.up.circle")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Thu gọn thanh trên")
+                .accessibilityLabel("Danh sách tập")
             }
-            .padding(.horizontal, 12)
+
+            Button {
+                HapticTap.light()
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                    webTopBarCollapsed = true
+                }
+            } label: {
+                Image(systemName: "chevron.up.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Thu gọn thanh trên")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+        .padding(.top, max(insets.top + 6, 12))
+        .padding(.horizontal, 14)
+    }
+
+    private func webPlayerServerMenu(
+        safeIdx: Int,
+        strictSiblings: [(edition: String, item: CatalogItem)],
+        authTarget: (url: URL, authInfo: VaxUpstreamEngine.VaxAuthChallengeInfo?)?
+    ) -> some View {
+        let currentTitle: String = webPlayerCandidates.indices.contains(safeIdx)
+            ? webPlayerCandidates[safeIdx].title
+            : "Server"
+        return Menu {
+            if webPlayerCandidates.count > 1 {
+                Section("Trình phát Web") {
+                    ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
+                        Button {
+                            HapticTap.selection()
+                            activeWebCandidateIndex = idx
+                        } label: {
+                            if idx == safeIdx {
+                                Label(cand.title, systemImage: "checkmark")
+                            } else {
+                                Text(cand.title)
+                            }
+                        }
+                    }
+                }
+            }
+            if strictSiblings.count > 1 {
+                Section("Server khác") {
+                    ForEach(strictSiblings, id: \.item.id) { pair in
+                        Button {
+                            HapticTap.selection()
+                            if pair.item.id != activeItem.id {
+                                switchToEdition(pair.item, label: pair.edition)
+                            }
+                        } label: {
+                            if pair.item.id == activeItem.id {
+                                Label(pair.edition, systemImage: "checkmark")
+                            } else {
+                                Text(pair.edition)
+                            }
+                        }
+                    }
+                }
+            }
+            Section("Tiện ích Web") {
+                if let authTarget {
+                    let authMenuTitle: String = authTarget.authInfo?.requiresAccountLogin == true
+                        ? "Đăng nhập nguồn / Bắt luồng"
+                        : "Xác thực Web / Bắt luồng gốc"
+                    Button {
+                        HapticTap.selection()
+                        sourceAuthSheetTarget = (authTarget.url, activeItem.title)
+                        presentModal(.sourceAuthWeb)
+                    } label: {
+                        Label(authMenuTitle, systemImage: "person.badge.key.fill")
+                    }
+                }
+                if cachedResolvedPlayURL != nil {
+                    Button {
+                        HapticTap.selection()
+                        suppressedNativePromotionWebKeys.removeAll()
+                        usingWebPlayer = false
+                        app.cinemaSession.usingWebPlayer = false
+                        boot(for: activeItem, forceReload: true, preserveDiskCache: true)
+                    } label: {
+                        Label("Thử lại trình phát gốc", systemImage: "play.tv")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "server.rack")
+                    .font(.caption.weight(.semibold))
+                Text(currentTitle)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
-            .padding(.top, max(insets.top + 6, 12))
-            .padding(.horizontal, 14)
+            .background(Color.white.opacity(0.18), in: Capsule())
         }
     }
 

@@ -5774,9 +5774,15 @@ enum VaxUpstreamEngine {
     struct VaxAuthChallengeInfo: Sendable {
         let host: String
         let statusCode: Int
-        let loginURL: String?
+        let loginURL: URL?
         let message: String
         let recordedAt: Date
+
+        var requiresAccountLogin: Bool {
+            if statusCode == 401 { return true }
+            let low = message.lowercased()
+            return low.contains("đăng nhập") || low.contains("login")
+        }
     }
 
     private static let diagnosticLock = NSLock()
@@ -5801,11 +5807,12 @@ enum VaxUpstreamEngine {
               !WebViewCookieBridge.shouldSkipStaticRegistry(forHost: h) else { return }
         let bare = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
         diagnosticLock.withLock {
-            let effectiveLogin = loginURL ?? _knownLoginURLByHost[bare]
+            let effectiveLoginStr = (loginURL ?? _knownLoginURLByHost[bare])?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedLoginURL = (effectiveLoginStr?.isEmpty == false) ? URL(string: effectiveLoginStr!) : nil
             _authChallengesByHost[bare] = VaxAuthChallengeInfo(
                 host: bare,
                 statusCode: statusCode,
-                loginURL: effectiveLogin,
+                loginURL: parsedLoginURL,
                 message: message,
                 recordedAt: Date()
             )
