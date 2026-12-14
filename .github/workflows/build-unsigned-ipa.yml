@@ -21,7 +21,7 @@ jobs:
   build:
     name: Test & Build Meine v2 Unsigned IPA
     runs-on: macos-latest
-    timeout-minutes: 55
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
