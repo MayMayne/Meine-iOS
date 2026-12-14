@@ -45,6 +45,24 @@ final class CinemaWebVideoBridge {
     @ObservationIgnored var onChallengeDetected: (() -> Void)?
     @ObservationIgnored private var pendingSeekContinuation: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var lastQualityPollAt: Date = .distantPast
+    /// v5.46 — "Pristine" mode for anti-tamper MSE embed hosts (`streamfree.vip` / Hydrax / Abyss / short.ink).
+    /// Their obfuscated VM freezes `MediaSource`/`SourceBuffer` and silently stops feeding segments (video plays
+    /// the first buffered seconds then halts) as soon as it notices foreign DOM/CSS mutations or `.page`-world
+    /// calls into its decoy `jwplayer()`. In this mode Meine NEVER touches their DOM/styles/text tracks nor their
+    /// page world: control goes exclusively through the native `HTMLMediaElement` API from the isolated
+    /// `.defaultClient` world, and aspect/zoom is applied on Meine's own wrapper `<iframe>` from outside.
+    @ObservationIgnored var antiTamperPassive: Bool = false
+    @ObservationIgnored private var didPassiveAutoKick: Bool = false
+    @ObservationIgnored private var lastPassiveAspectSignature: String = ""
+
+    /// True when the active video frame (or the loaded target) belongs to a protected MSE anti-tamper host.
+    var isPassiveFrame: Bool {
+        if antiTamperPassive { return true }
+        if let host = activeFrameInfo?.securityOrigin.host, !host.isEmpty {
+            return CinemaWebPlayerView.isMSEWebSocketEmbedHost(host)
+        }
+        return false
+    }
 
     func resetForNewLoad(resumeAt: Double? = nil) {
         if let cont = pendingSeekContinuation {
@@ -68,6 +86,8 @@ final class CinemaWebVideoBridge {
         pendingResumeSeconds = (resumeAt ?? 0) > 2.0 ? resumeAt : nil
         didApplyPendingResume = false
         lastQualityPollAt = .distantPast
+        didPassiveAutoKick = false
+        lastPassiveAspectSignature = ""
     }
 
     func handleBridgeMessage(_ body: [String: Any], frameInfo: WKFrameInfo, webView: WKWebView?) {
@@ -118,14 +138,17 @@ final class CinemaWebVideoBridge {
         let caption = (body["caption"] as? String) ?? ""
 
         let becameReady = !isReady && (readyState >= 1 || (dur.isFinite && dur > 0) || ct > 0.05)
+        let dimsChanged = vw > 0 && vh > 0 && (vw != videoWidth || vh != videoHeight)
+        if vw > 0 && vh > 0 {
+            videoWidth = vw
+            videoHeight = vh
+        }
         if becameReady {
             isReady = true
             applyChromelessAndAspectNow()
             applyWebViewInteractivity()
-        }
-        if vw > 0 && vh > 0 {
-            videoWidth = vw
-            videoHeight = vh
+        } else if dimsChanged && isPassiveFrame {
+            applyPassiveWrapperAspect()
         }
         if dur.isFinite && dur > 0 {
             duration = dur
@@ -150,6 +173,13 @@ final class CinemaWebVideoBridge {
             cont.resume()
         }
 
+        // Passive anti-tamper hosts: one native `HTMLMediaElement.play()` kick from the isolated world once the
+        // media is ready but still idle (their own player may not autostart inside an iframe). Never `.page` calls.
+        if isPassiveFrame, isReady, !playing, !didPassiveAutoKick, readyState >= 2, ct < 0.5, !requiresInteractiveWebControls {
+            didPassiveAutoKick = true
+            playDOMFallback()
+        }
+
         // Apply saved resume timestamp once the video reports valid metadata/duration
         if !didApplyPendingResume,
            let resume = pendingResumeSeconds,
@@ -166,8 +196,8 @@ final class CinemaWebVideoBridge {
             setRate(desiredRate)
         }
 
-        // Lazily poll JWPlayer / HLS.js quality levels once video is ready
-        if isReady && qualityLevels.isEmpty && Date().timeIntervalSince(lastQualityPollAt) >= 4.0 {
+        // Lazily poll JWPlayer / HLS.js quality levels once video is ready (never on passive anti-tamper hosts)
+        if isReady && !isPassiveFrame && qualityLevels.isEmpty && Date().timeIntervalSince(lastQualityPollAt) >= 4.0 {
             lastQualityPollAt = Date()
             pollQualityLevels()
         }
@@ -203,7 +233,7 @@ final class CinemaWebVideoBridge {
 
     func setSuppressNativeCaptions(_ suppress: Bool) {
         suppressNativeCaptions = suppress
-        guard let webView else { return }
+        guard let webView, !isPassiveFrame else { return }
         let js = """
         try {
           var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
@@ -241,6 +271,13 @@ final class CinemaWebVideoBridge {
         """
         webView.callAsyncJavaScript(wrapperJS, arguments: ["chromeless": chromeless], in: nil, in: .defaultClient, completionHandler: nil)
 
+        // Passive anti-tamper hosts: zero in-frame mutations — zoom Meine's own wrapper <iframe> from the outside.
+        if isPassiveFrame {
+            lastPassiveAspectSignature = ""
+            applyPassiveWrapperAspect()
+            return
+        }
+
         // 2) Toggle chromeless stylesheet + aspect transform inside the active video frame (0ms, zero reload!)
         let frameJS = """
         try {
@@ -258,8 +295,52 @@ final class CinemaWebVideoBridge {
         )
     }
 
+    /// Computes the fill / smart-crop zoom natively (from reported `videoWidth`/`videoHeight` and the WebView bounds)
+    /// and applies it as a CSS transform on Meine's wrapper `<iframe>` in the top-level wrapper document, which a
+    /// cross-origin anti-tamper embed can neither observe nor detect (its own viewport size never changes).
+    func applyPassiveWrapperAspect() {
+        guard let webView else { return }
+        let chromeless = chromelessEnabled && !requiresInteractiveWebControls
+        let bounds = webView.bounds.size
+        var scale: Double = 1.0
+        if chromeless, videoWidth > 0, videoHeight > 0, bounds.width > 1, bounds.height > 1 {
+            let viewAR = Double(bounds.width / bounds.height)
+            let vidAR = Double(videoWidth) / Double(videoHeight)
+            let coverOverContain = max(viewAR / vidAR, vidAR / viewAR)
+            switch aspectMode {
+            case .fit: scale = 1.0
+            case .smartCrop: scale = min(coverOverContain, 1.18)
+            case .fill: scale = coverOverContain
+            }
+        }
+        if !scale.isFinite || scale < 1.0 { scale = 1.0 }
+        let signature = String(format: "%.3f|%ld|%.0fx%.0f", scale, chromeless ? 1 : 0, Double(bounds.width), Double(bounds.height))
+        guard signature != lastPassiveAspectSignature else { return }
+        lastPassiveAspectSignature = signature
+        let js = """
+        try {
+          var frames = document.querySelectorAll('body > iframe');
+          for (var i = 0; i < frames.length; i++) {
+            var f = frames[i];
+            f.style.transformOrigin = '50% 50%';
+            f.style.transition = 'transform 0.22s ease';
+            f.style.transform = (s > 1.001) ? ('scale(' + s.toFixed(3) + ')') : 'none';
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(js, arguments: ["s": scale], in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
     func kickstartAutoplay() {
         guard let webView else { return }
+        if isPassiveFrame {
+            // Never reach into the anti-tamper page world; the bridge auto-kicks natively once media is ready.
+            if activeFrameInfo != nil, !didPassiveAutoKick, isReady {
+                didPassiveAutoKick = true
+                playDOMFallback()
+            }
+            return
+        }
         // Read/command-only .page invocation for JWPlayer (zero global mutations)
         let jwJS = """
         try {
@@ -283,6 +364,10 @@ final class CinemaWebVideoBridge {
     func play() {
         guard let webView else { return }
         isPlaying = true
+        if isPassiveFrame {
+            playDOMFallback()
+            return
+        }
         let jwJS = """
         try {
           if (typeof jwplayer === 'function') {
@@ -321,6 +406,10 @@ final class CinemaWebVideoBridge {
     func pause() {
         guard let webView else { return }
         isPlaying = false
+        if isPassiveFrame {
+            pauseDOMFallback()
+            return
+        }
         let jwJS = """
         try {
           if (typeof jwplayer === 'function') {
@@ -355,6 +444,10 @@ final class CinemaWebVideoBridge {
         guard let webView else { return }
         let safe = seconds.isFinite ? max(0, seconds) : 0
         currentTime = safe
+        if isPassiveFrame {
+            seekDOMFallback(to: safe)
+            return
+        }
         // Prioritize jwplayer().seek(t) so streamfree.vip's custom MSE bytecode provider fetches the target segment cleanly
         let jwJS = """
         try {
@@ -409,6 +502,16 @@ final class CinemaWebVideoBridge {
         desiredRate = clamped
         playbackRate = clamped
         guard let webView else { return }
+        if isPassiveFrame {
+            let passiveJS = """
+            try {
+              var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+              if (v) { v.playbackRate = r; }
+            } catch(e) {}
+            """
+            webView.callAsyncJavaScript(passiveJS, arguments: ["r": Double(clamped)], in: activeFrameInfo, in: .defaultClient, completionHandler: nil)
+            return
+        }
         let jwJS = """
         try {
           if (typeof jwplayer === 'function') {
@@ -428,7 +531,7 @@ final class CinemaWebVideoBridge {
     }
 
     func pollQualityLevels() {
-        guard let webView else { return }
+        guard let webView, !isPassiveFrame else { return }
         let js = """
         try {
           if (typeof jwplayer === 'function') {
@@ -466,7 +569,7 @@ final class CinemaWebVideoBridge {
 
     func setQuality(index: Int) {
         activeQualityIndex = index
-        guard let webView else { return }
+        guard let webView, !isPassiveFrame else { return }
         let js = """
         try {
           if (typeof jwplayer === 'function') {
@@ -552,6 +655,18 @@ final class CinemaWebVideoBridge {
 
             var currentChromeless = \(chromelessFlag);
             var currentAspect = '\(escapedAspect)';
+            // v5.46 pristine mode: anti-tamper MSE hosts (streamfree / Hydrax / Abyss / short.ink) must never see
+            // a single foreign DOM/CSS/text-track mutation — observe & control the native media element only.
+            var __meineHost = (location.hostname || '').toLowerCase();
+            var passive = (
+              __meineHost.indexOf('streamfree.') !== -1 ||
+              __meineHost.indexOf('strmfree.') !== -1 ||
+              __meineHost.indexOf('hydrax.') !== -1 ||
+              __meineHost.indexOf('playhydrax.') !== -1 ||
+              __meineHost.indexOf('abyss') !== -1 ||
+              __meineHost === 'short.ink' || __meineHost.slice(-10) === '.short.ink' ||
+              __meineHost === 'short.icu' || __meineHost.slice(-10) === '.short.icu'
+            );
 
             window.__meinePickVideo = function() {
               var vids = document.querySelectorAll('video');
@@ -577,6 +692,7 @@ final class CinemaWebVideoBridge {
             ].join('\\n');
 
             function applyVideoAspect(v) {
+              if (passive) return;
               if (!v || !currentChromeless) {
                 if (v) { v.style.removeProperty('object-fit'); v.style.removeProperty('transform'); }
                 return;
@@ -603,6 +719,7 @@ final class CinemaWebVideoBridge {
             window.__meineApplyChromeless = function(enabled, aspectKey) {
               currentChromeless = !!enabled;
               if (aspectKey) currentAspect = String(aspectKey);
+              if (passive) return;
               var existing = document.getElementById('meine-chromeless-css');
               var v = window.__meinePickVideo();
               if (currentChromeless && v) {
@@ -626,7 +743,7 @@ final class CinemaWebVideoBridge {
                 for (var i = 0; i < v.textTracks.length; i++) {
                   var tr = v.textTracks[i];
                   if (!tr || tr.mode === 'disabled') continue;
-                  if (currentChromeless && tr.mode === 'showing') {
+                  if (currentChromeless && !passive && tr.mode === 'showing') {
                     tr.mode = 'hidden';
                   }
                   var cues = tr.activeCues;
@@ -662,7 +779,7 @@ final class CinemaWebVideoBridge {
               var ct = (v.currentTime && isFinite(v.currentTime)) ? v.currentTime : 0;
               var playing = !v.paused && !v.ended && v.readyState >= 2;
               var buffering = !v.paused && !v.ended && v.readyState < 3;
-              if (currentChromeless && (v.readyState >= 1 || dur > 0 || ct > 0.05)) {
+              if (currentChromeless && !passive && (v.readyState >= 1 || dur > 0 || ct > 0.05)) {
                 window.__meineApplyChromeless(true, currentAspect);
               }
               post({
@@ -716,7 +833,7 @@ final class CinemaWebVideoBridge {
             }
             window.addEventListener('resize', function() {
               var v = window.__meinePickVideo();
-              if (v && currentChromeless) applyVideoAspect(v);
+              if (v && currentChromeless && !passive) applyVideoAspect(v);
             });
           } catch(e) {}
         })();
@@ -1128,10 +1245,23 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         return """
         (function(){
           try {
+            var host = (location.hostname || '').toLowerCase();
+            // v5.46 pristine mode: on anti-tamper MSE hosts leave ZERO footprint in the page world —
+            // no globals, no listeners, no attribute writes (their VM halts segment delivery when it notices).
+            var isPristineHost = (
+              host.indexOf('streamfree.') !== -1 ||
+              host.indexOf('strmfree.') !== -1 ||
+              host.indexOf('hydrax.') !== -1 ||
+              host.indexOf('playhydrax.') !== -1 ||
+              host.indexOf('abyss') !== -1 ||
+              host === 'short.ink' || host.slice(-10) === '.short.ink' ||
+              host === 'short.icu' || host.slice(-10) === '.short.icu'
+            );
+            if (isPristineHost) return;
+
             if (window.__meineMediaBootstrapInstalled) return;
             window.__meineMediaBootstrapInstalled = true;
 
-            var host = (location.hostname || '').toLowerCase();
             if (window !== window.top) {
               try {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(snifferHandlerName)) {
@@ -1615,6 +1745,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
           try {
             var host = (location.hostname || '').toLowerCase();
             if (host.indexOf('challenges.cloudflare') !== -1 || host.indexOf('accounts.google') !== -1 || host.indexOf('recaptcha') !== -1 || host.indexOf('hcaptcha') !== -1) return;
+            if (host.indexOf('streamfree.') !== -1 || host.indexOf('strmfree.') !== -1 || host.indexOf('hydrax.') !== -1 || host.indexOf('abyss') !== -1 || host === 'short.ink' || host.slice(-10) === '.short.ink' || host === 'short.icu' || host.slice(-10) === '.short.icu') return;
             var isTop = (window === window.top);
             var hasVideo = !!document.querySelector('video, .jwplayer, .plyr, .artplayer-app, .video-js, #player');
             if (!isTop && !hasVideo) return;
@@ -1635,21 +1766,38 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         }
     }
 
+    /// True when the candidate targets (or inline-embeds) an anti-tamper MSE host that requires pristine mode.
+    static func candidateIsProtectedEmbed(_ candidate: VBookUpstreamEngine.VBookWebPlayerCandidate) -> Bool {
+        if let raw = candidate.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let host = URL(string: raw)?.host, isMSEWebSocketEmbedHost(host) {
+            return true
+        }
+        if let html = candidate.html?.lowercased(), !html.isEmpty {
+            let markers = ["streamfree.", "strmfree.", "hydrax.", "playhydrax.", "abyss", "short.ink", "short.icu"]
+            if markers.contains(where: { html.contains($0) }) { return true }
+        }
+        return false
+    }
+
     private static func refreshUserScripts(
         on controller: WKUserContentController,
         expectedRefererOrigin: String?,
         chromeless: Bool,
-        aspectMode: CinemaAspectMode
+        aspectMode: CinemaAspectMode,
+        pristine: Bool = false
     ) {
         controller.removeAllUserScripts()
-        controller.addUserScript(
-            WKUserScript(
-                source: buildDocumentStartBootstrapJS(expectedRefererOrigin: expectedRefererOrigin),
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
+        // Pristine (anti-tamper) loads: no page-world scripts at all — only the isolated `.defaultClient` observer.
+        if !pristine {
+            controller.addUserScript(
+                WKUserScript(
+                    source: buildDocumentStartBootstrapJS(expectedRefererOrigin: expectedRefererOrigin),
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: false
+                )
             )
-        )
-        controller.addUserScript(backdropUserScript)
+            controller.addUserScript(backdropUserScript)
+        }
         controller.addUserScript(
             WKUserScript(
                 source: CinemaWebVideoBridge.buildDefaultClientBridgeJS(
@@ -1677,14 +1825,18 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         config.preferences.isElementFullscreenEnabled = true
 
         let refererStr = Self.candidateRefererString(from: candidate)
+        let pristine = Self.candidateIsProtectedEmbed(candidate)
         Self.refreshUserScripts(
             on: config.userContentController,
             expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? refererStr,
             chromeless: chromeless,
-            aspectMode: aspectMode
+            aspectMode: aspectMode,
+            pristine: pristine
         )
         let proxy = WeakScriptMessageProxy(delegate: context.coordinator)
-        config.userContentController.add(proxy, name: Self.snifferHandlerName)
+        context.coordinator.snifferProxy = proxy
+        // The page-world sniffer handler exposes `window.webkit.messageHandlers` to every frame's page world —
+        // a classic in-app-WebView fingerprint. Only register it for non-protected loads (see `loadCandidate`).
         config.userContentController.add(proxy, contentWorld: .defaultClient, name: CinemaWebVideoBridge.bridgeHandlerName)
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1751,6 +1903,19 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         let rawRefererURL = refererStr.flatMap(URL.init(string:))
         coordinator.expectedReferer = refererStr
 
+        let pristine = Self.candidateIsProtectedEmbed(candidate)
+        bridge?.antiTamperPassive = pristine
+        let ucc = webView.configuration.userContentController
+        let wantsSniffer = !pristine
+        if wantsSniffer != coordinator.snifferRegistered {
+            if wantsSniffer, let proxy = coordinator.snifferProxy {
+                ucc.add(proxy, name: Self.snifferHandlerName)
+            } else {
+                ucc.removeScriptMessageHandler(forName: Self.snifferHandlerName)
+            }
+            coordinator.snifferRegistered = wantsSniffer
+        }
+
         let targetURLFromCandidate: URL? = {
             guard let urlStr = candidate.url?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !urlStr.isEmpty else { return nil }
@@ -1766,7 +1931,8 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             on: webView.configuration.userContentController,
             expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? validHTTPSOrigin.absoluteString,
             chromeless: chromeless,
-            aspectMode: aspectMode
+            aspectMode: aspectMode,
+            pristine: pristine
         )
 
         DispatchQueue.main.async {
@@ -1872,6 +2038,8 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         var didAttemptTopLevelFromIframeFallback = false
         var didReceiveSubframeBoot = false
         var didPromoteCurrentKey = false
+        var snifferProxy: WKScriptMessageHandler?
+        var snifferRegistered = false
         private var subframeWatchdogWorkItem: DispatchWorkItem?
 
         init(

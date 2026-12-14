@@ -1044,6 +1044,10 @@ struct CinemaPlayerView: View {
         let capturedIdx = nextIdx
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 7_500_000_000)
+            // Anti-tamper MSE embeds (streamfree / Hydrax) boot an obfuscated VM before media attaches — give them longer.
+            if webBridge.isPassiveFrame, !webBridge.isReady {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+            }
             guard usingWebPlayer,
                   activeItem.id == capturedItemID,
                   activeWebCandidateIndex == capturedIdx,
@@ -1146,13 +1150,17 @@ struct CinemaPlayerView: View {
                         .font(.caption2.weight(.semibold))
                     Text("Meine")
                         .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .foregroundStyle(.black)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(hudCyan, in: Capsule())
+                .fixedSize()
             }
             .buttonStyle(.plain)
+            .layoutPriority(2)
             .accessibilityLabel("Quay lại giao diện Meine Cinema")
 
             if showMenu {
@@ -6510,6 +6518,7 @@ struct CinemaPlayerView: View {
                     resolvedVBookOpt = await EpisodeStreamPrewarmCache.shared.joinOrCachedVBook(detailURL: detail)
                 }
                 if resolvedVBookOpt == nil {
+                    VaxUpstreamEngine.clearResolveDiagnostic()
                     resolvedVBookOpt = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail)
                 }
                 guard let resolvedVBook = resolvedVBookOpt else {
@@ -6517,7 +6526,11 @@ struct CinemaPlayerView: View {
                     if tryTerminalWebOrSiblingFailover(resumeSec: resumeAt ?? clock.seconds) {
                         return
                     }
-                    playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook. Vui lòng thử lại hoặc đổi server khác."
+                    if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
+                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook (\(diag)). Vui lòng thử lại hoặc đổi server khác."
+                    } else {
+                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook. Vui lòng thử lại hoặc đổi server khác."
+                    }
                     return
                 }
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }

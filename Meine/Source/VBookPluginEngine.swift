@@ -5112,22 +5112,114 @@ enum VBookUpstreamEngine {
         }
         guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return nil }
-        let chapRes = await VBookJSRuntime.executeScript(
+
+        func tracksFrom(_ res: VBookJSResult) -> [JSONValue] {
+            guard res.ok else { return [] }
+            if let arr = res.dataJSON.array { return arr.filter { $0 != .null } }
+            if res.dataJSON != .null { return [res.dataJSON] }
+            return []
+        }
+
+        // v5.46 — `chap.js` of video plugins often fans out to several server APIs sequentially
+        // (HHPanda: 4× `player.php` calls). On Cloudflare-fronted hosts each 403/503 escalates to a
+        // headless WebView fetch, so the legacy 11.5s budget expired and the whole episode died
+        // ("Không thể trích xuất luồng video từ plugin vBook"). Give chap a wider budget up-front.
+        var chapRes = await VBookJSRuntime.executeScript(
             named: chapFile,
             in: pkg,
             arguments: [chapURL],
-            overrideBaseHost: effectiveHost
+            overrideBaseHost: effectiveHost,
+            timeoutSeconds: 20
         )
-        guard chapRes.ok else { return nil }
-
-        let tracks: [JSONValue] = {
-            if let arr = chapRes.dataJSON.array, !arr.isEmpty { return arr }
-            if chapRes.dataJSON != .null { return [chapRes.dataJSON] }
-            return []
+        var tracks = tracksFrom(chapRes)
+        var renderedEpisodeHTML: String? = nil
+        var renderedEpisodeURL: URL? = nil
+        var episodeNeedsInteractiveChallenge = false
+        let episodePageURL: URL? = {
+            guard let u = URL(string: chapURL),
+                  let scheme = u.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  u.host?.isEmpty == false else { return nil }
+            return u
         }()
-        guard !tracks.isEmpty else { return nil }
+        let refererForEpisode: String = effectiveHost.isEmpty
+            ? chapURL
+            : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
 
-        let chapSkip = SourceSkipMarkerParser.parse(fromJSONValue: chapRes.dataJSON)
+        // Stage 2 — mirror the detail/toc recovery: warm the episode page in a headless WKWebView
+        // (mints & syncs `cf_clearance` + the WebView User-Agent), clear the fast cache and retry chap once.
+        if tracks.isEmpty, !Task.isCancelled, let pageURL = episodePageURL {
+            if !chapRes.ok, let err = chapRes.error, !err.isEmpty {
+                VaxUpstreamEngine.recordResolveDiagnostic("chap.js: \(err)")
+            }
+            switch await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: pageURL, referer: refererForEpisode, timeout: 9.5) {
+            case .html(let rendered, let finalURL):
+                if !rendered.isEmpty {
+                    renderedEpisodeHTML = rendered
+                    renderedEpisodeURL = finalURL
+                }
+            case .needsInteractiveChallenge:
+                episodeNeedsInteractiveChallenge = true
+            case .failed:
+                break
+            }
+            if !Task.isCancelled, !episodeNeedsInteractiveChallenge {
+                VBookJSRuntime.clearFastFetchCache()
+                chapRes = await VBookJSRuntime.executeScript(
+                    named: chapFile,
+                    in: pkg,
+                    arguments: [chapURL],
+                    overrideBaseHost: effectiveHost,
+                    timeoutSeconds: 24
+                )
+                tracks = tracksFrom(chapRes)
+                if tracks.isEmpty, !chapRes.ok, let err = chapRes.error, !err.isEmpty {
+                    VaxUpstreamEngine.recordResolveDiagnostic("chap.js: \(err)")
+                }
+            }
+        }
+
+        // Stage 3 — the rendered episode page usually already contains the site's player `<iframe>`
+        // (Halim/WordPress themes inject it after their own AJAX). Synthesize webview tracks from it.
+        if tracks.isEmpty, let html = renderedEpisodeHTML {
+            let srcs = extractEpisodePlayerIframes(from: html, pageURL: renderedEpisodeURL ?? episodePageURL)
+            for (i, src) in srcs.prefix(4).enumerated() {
+                tracks.append(.object([
+                    "title": .string(srcs.count > 1 ? "Server \(i + 1)" : "Trình phát trang nguồn"),
+                    "data": .string(src),
+                    "type": .string("webview")
+                ]))
+            }
+        }
+
+        guard !tracks.isEmpty else {
+            // Stage 4 (terminal) — never dead-end a playable web episode: open the episode page itself
+            // in Meine's Web player (also where the user can complete an interactive Cloudflare check).
+            guard let pageURL = episodePageURL,
+                  episodeNeedsInteractiveChallenge || looksLikePlayableEpisodePage(renderedEpisodeHTML, url: pageURL) else {
+                return nil
+            }
+            let hdrs: [String: String] = ["Referer": refererForEpisode]
+            return VBookResolvedTrack(
+                streamURL: nil,
+                headers: hdrs,
+                mirrors: [],
+                mirrorHeaders: [:],
+                subtitles: [],
+                webCandidates: [VBookWebPlayerCandidate(
+                    title: episodeNeedsInteractiveChallenge ? "Trang tập (cần xác minh)" : "Trang tập phim",
+                    url: pageURL.absoluteString,
+                    html: nil,
+                    baseURL: effectiveHost.isEmpty ? nil : effectiveHost,
+                    headers: hdrs,
+                    isExplicitWebView: true
+                )],
+                prefersWebView: true,
+                skipMarkers: nil
+            )
+        }
+
+        let chapSkip = chapRes.ok ? SourceSkipMarkerParser.parse(fromJSONValue: chapRes.dataJSON) : nil
         return await resolveTracksCore(
             pkg: pkg,
             zipURL: zipURL,
@@ -5135,6 +5227,53 @@ enum VBookUpstreamEngine {
             tracks: tracks,
             initialSkipMarkers: chapSkip
         )
+    }
+
+    private static let episodeIframeSrcRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)<iframe\b[^>]*?\b(?:data-src|src)\s*=\s*["']([^"']+)["']"#,
+        options: []
+    )
+
+    /// Extracts the site's own player `<iframe>` sources from a rendered episode page (skipping ads, socials & blank frames).
+    static func extractEpisodePlayerIframes(from html: String, pageURL: URL?) -> [String] {
+        guard let re = episodeIframeSrcRegex else { return [] }
+        let ns = html as NSString
+        var out: [String] = []
+        let blockedTokens = [
+            "facebook.com/plugins/like", "facebook.com/plugins/page", "googletagmanager", "doubleclick",
+            "googlesyndication", "google.com/recaptcha", "challenges.cloudflare", "hcaptcha", "disqus",
+            "about:blank", "javascript:", "/ads", "banner", "popads", "adsterra", "bet88", "8xbet", "fb88",
+            "kubet", "jun88", "new88", "789bet", "shbet", "f8bet", "go88", "sunwin", "1xbet", "okvip"
+        ]
+        for m in re.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
+            var raw = ns.substring(with: m.range(at: 1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "&amp;", with: "&")
+            guard !raw.isEmpty else { continue }
+            if raw.hasPrefix("//") { raw = "https:" + raw }
+            if !raw.lowercased().hasPrefix("http"), let base = pageURL,
+               let abs = URL(string: raw, relativeTo: base)?.absoluteURL.absoluteString {
+                raw = abs
+            }
+            let low = raw.lowercased()
+            guard low.hasPrefix("https://") || low.hasPrefix("http://") else { continue }
+            if blockedTokens.contains(where: { low.contains($0) }) { continue }
+            if low.contains("not-found") { continue }
+            if !out.contains(raw) { out.append(raw) }
+        }
+        return out
+    }
+
+    /// Only fall back to opening the raw episode page when it is clearly an HTML watch page (never a JSON/API endpoint).
+    static func looksLikePlayableEpisodePage(_ html: String?, url: URL) -> Bool {
+        let path = url.path.lowercased()
+        if path.contains("/api/") || path.hasSuffix(".json") || (path.hasSuffix(".php") && (url.query ?? "").contains("action=")) {
+            return false
+        }
+        guard let html, !html.isEmpty else { return false }
+        let low = html.prefix(400_000).lowercased()
+        return low.contains("<iframe") || low.contains("<video") || low.contains("jwplayer") || low.contains("id=\"player")
+            || low.contains("class=\"player") || low.contains("artplayer") || low.contains("plyr")
     }
 
     private static let rejectedVBookSubtitleKinds: Set<String> = [

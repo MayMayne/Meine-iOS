@@ -2550,6 +2550,31 @@ final class VaxJSRuntime: @unchecked Sendable {
         var showToast = toast;
         var console = { log: log, warn: log, error: log, info: log, debug: log };
         var AppCrypto = { decryptAesGcm: decryptAesGcm, aesDecrypt: AesDecrypt };
+        // v5.46 — native port of Vax's `AppCrypto.fetchDynamicConfig(workerURL, secret)`: the worker returns an
+        // `{alg:"AES-GCM-256", encoding:"base64url", iv, ciphertext[, tag]}` envelope whose key is SHA-256(secret).
+        // Returns the inner `data` object as a JSON string (what Vax plugins `JSON.parse`), or "" on failure.
+        AppCrypto.fetchDynamicConfig = function(workerUrl, secret) {
+          try {
+            var r = httpRequest(String(workerUrl || ""), { headers: { "Accept": "application/json, text/plain, */*" } });
+            var body = (r && typeof r.body === "string") ? r.body : "";
+            if (!body) return "";
+            var env = JSON.parse(body);
+            var plain = "";
+            if (env && env.ciphertext && env.iv) {
+              var ct = String(env.ciphertext);
+              if (env.tag) ct = btoa(atob(ct) + atob(String(env.tag)));
+              var sec = String(secret || "");
+              plain = decryptAesGcm(sha256(sec), String(env.iv), ct);
+              if (!plain) plain = decryptAesGcm(sec, String(env.iv), ct);
+            } else {
+              plain = body;
+            }
+            if (!plain) return "";
+            var obj = JSON.parse(plain);
+            var data = (obj && obj.data && typeof obj.data === "object") ? obj.data : obj;
+            return JSON.stringify(data);
+          } catch (e) { return ""; }
+        };
         var _vaCrypto = AppCrypto;
         function getparam(url, param) {
           var s = String(url || "");
