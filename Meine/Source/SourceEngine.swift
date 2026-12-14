@@ -11627,7 +11627,7 @@ enum UpstreamRunner {
                 let matched = res.items.filter { item in
                     if item.title.localizedCaseInsensitiveContains(trimmed) { return true }
                     if !qFold.isEmpty && GenreSlugHelper.fold(item.title).contains(qFold) { return true }
-                    if let sub = item.subtitle, sub.localizedCaseInsensitiveContains(trimmed) { return true }
+                    if !item.subtitle.isEmpty && item.subtitle.localizedCaseInsensitiveContains(trimmed) { return true }
                     if item.genres.contains(where: { $0.localizedCaseInsensitiveContains(trimmed) }) { return true }
                     return false
                 }.map { item -> CatalogItem in
