@@ -2481,7 +2481,7 @@ enum VBookJSRuntime {
                 let live = nativeCookieGet(effectiveBaseHost)
                 if !live.isEmpty { return live }
             }
-            if let synced = WebOriginStorageRegistry.shared.value(forKey: k, originURL: defaultBaseURL) {
+            if let synced = WebOriginStorageRegistry.shared.value(forKey: k, originURL: defaultBaseURL?.absoluteString ?? effectiveBaseHost) {
                 return synced
             }
             return NSNull()
