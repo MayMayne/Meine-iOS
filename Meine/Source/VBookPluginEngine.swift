@@ -195,6 +195,9 @@ struct VBookJSResult: Sendable {
 enum VBookRepoParser {
     static func isLikelyVBookRepoURL(_ raw: String) -> Bool {
         let lower = raw.lowercased()
+        if lower.contains("/sources/catalog/") || lower.contains("keiyoushi-meine.json") {
+            return false
+        }
         if lower.contains("vbook") && lower.hasSuffix(".json") { return true }
         if lower.contains("/vbook.json")
             || lower.contains("/vbook_movie.json")
@@ -1390,7 +1393,7 @@ enum VBookJSRuntime {
             "__htmlParse", "__htmlSelect", "__htmlText", "__htmlData", "__htmlInner", "__htmlOuter",
             "__htmlAttr", "__htmlSetAttr", "__htmlRemoveAttr", "__htmlAttrs", "__htmlRemove",
             "__htmlOwnText", "__htmlTextNodes", "__htmlTagName", "__htmlHasAttr", "__htmlMatches",
-            "__htmlParent", "__htmlChildren", "__htmlNext", "__htmlPrev", "__sleep", "__htmlClean",
+            "__htmlParent", "__htmlChildren", "__htmlNext", "__htmlPrev", "__htmlClone", "__sleep", "__htmlClean",
             "__cookieGet", "__cookieSet", "__storeGet", "__storeSet", "__storeRemove"
         ]
 
@@ -1490,6 +1493,25 @@ enum VBookJSRuntime {
                 return cached
             }
 
+            let mergeCookieHeader: (String, String) -> String = { base, overlay in
+                var order: [String] = []
+                var map: [String: String] = [:]
+                let ingest: (String) -> Void = { raw in
+                    for part in raw.split(separator: ";") {
+                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard let eq = trimmed.firstIndex(of: "=") else { continue }
+                        let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                        let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                        guard !k.isEmpty else { continue }
+                        if map[k] == nil { order.append(k) }
+                        map[k] = v
+                    }
+                }
+                ingest(base)
+                ingest(overlay)
+                return order.compactMap { k in map[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
+            }
+
             let remainingBudget = cancelToken.map { max(1.2, $0.deadline.timeIntervalSinceNow) } ?? 11.0
             var req = URLRequest(url: finalURL)
             req.httpMethod = method
@@ -1501,6 +1523,7 @@ enum VBookJSRuntime {
             MeineFastCDN.applyFastTransport(to: &req)
 
             var explicitScriptCookie: String? = nil
+            var explicitScriptAccept: String? = nil
             for (k, v) in reqHeadersDict {
                 let valStr = VBookDomainOverrideRegistry.rewriteString(
                     jsParamString(v),
@@ -1514,6 +1537,10 @@ enum VBookJSRuntime {
                 }
                 if k.caseInsensitiveCompare("Cookie") == .orderedSame {
                     explicitScriptCookie = valStr
+                    continue
+                }
+                if k.caseInsensitiveCompare("Accept") == .orderedSame {
+                    explicitScriptAccept = valStr
                 }
                 req.setValue(valStr, forHTTPHeaderField: k)
             }
@@ -1526,25 +1553,28 @@ enum VBookJSRuntime {
                 }
             }
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                req.setValue(
-                    WebViewCookieBridge.syncedUserAgent(forHost: finalURL.host) ?? LiveMangaSourceEngine.browserUA,
-                    forHTTPHeaderField: "User-Agent"
-                )
+            // Always pair synced WebView User-Agent with `cf_clearance` for the target host (overrides hardcoded script Chrome UAs!).
+            if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: finalURL.host), !syncedUA.isEmpty {
+                req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
+            } else if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             }
-            if let explicitScriptCookie, !explicitScriptCookie.isEmpty {
-                req.setValue(explicitScriptCookie, forHTTPHeaderField: "Cookie")
-            }
-            // Ensure manualAcceptEncoding wasn't re-added by any stored host header
+            // Ensure manual Accept-Encoding wasn't re-added by any stored host header
             if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
                ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
                 req.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
             }
-            if req.value(forHTTPHeaderField: "Cookie") == nil,
-               let cookies = HTTPCookieStorage.shared.cookies(for: finalURL), !cookies.isEmpty {
-                for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
-                    req.setValue(v, forHTTPHeaderField: k)
-                }
+            // Merge stored registry cookies + live HTTPCookieStorage (`cf_clearance`) + explicit script cookies without clobbering clearance!
+            var mergedCookie = req.value(forHTTPHeaderField: "Cookie") ?? ""
+            if let cookies = HTTPCookieStorage.shared.cookies(for: finalURL), !cookies.isEmpty,
+               let storageHeader = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"], !storageHeader.isEmpty {
+                mergedCookie = mergeCookieHeader(mergedCookie, storageHeader)
+            }
+            if let explicitScriptCookie, !explicitScriptCookie.isEmpty {
+                mergedCookie = mergeCookieHeader(mergedCookie, explicitScriptCookie)
+            }
+            if !mergedCookie.isEmpty {
+                req.setValue(mergedCookie, forHTTPHeaderField: "Cookie")
             }
 
             if method != "GET" && method != "HEAD" {
@@ -1682,10 +1712,17 @@ enum VBookJSRuntime {
             let looksCF = (status == 403 || status == 503 || cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rawText, title: ""))
             let cfRemaining = cancelToken.map { $0.deadline.timeIntervalSinceNow } ?? 6.0
             if looksCF, method == "GET", !(cancelToken?.isCancelledOrExpired ?? false), cfRemaining > 1.8 {
+                // Purge expired/UA-mismatched clearance cookies before headless WebView retry so `seedWebView` doesn't loop.
+                WebViewCookieBridge.purgeClearanceCookies(forHost: finalURL.host)
                 let cfBudget = min(5.5, max(2.2, cfRemaining - 0.3))
+                let explicitAcceptLow = (explicitScriptAccept ?? "").lowercased()
+                let isXHR = (req.value(forHTTPHeaderField: "X-Requested-With") ?? "").lowercased().contains("xmlhttprequest")
+                let lowerPath = finalURL.path.lowercased()
                 let wantsJSON = (respHeaders["content-type"] ?? "").lowercased().contains("json")
-                    || (req.value(forHTTPHeaderField: "Accept") ?? "").lowercased().contains("json")
-                    || finalURL.path.lowercased().contains("/api/")
+                    || (explicitAcceptLow.contains("json") && !explicitAcceptLow.contains("text/html"))
+                    || isXHR
+                    || lowerPath.contains("/api/")
+                    || lowerPath.hasSuffix(".json")
                 let sameHostOrigin = URL(string: "\(finalURL.scheme ?? "https")://\(finalURL.host ?? "")/") ?? finalURL
                 let refererHeader = req.value(forHTTPHeaderField: "Referer")
                 let cfSem = DispatchSemaphore(value: 0)
@@ -1741,13 +1778,18 @@ enum VBookJSRuntime {
                     cfTask.cancel()
                 }
                 if let cfStatus = cfBox.status, let cfData = cfBox.data, !cfData.isEmpty {
-                    SharedDeadHostCache.shared.recordHealthyHost(finalURL.host)
-                    Self.clearFastFetchCache()
-                    status = cfStatus
-                    finalData = cfData
-                    resolvedURLString = cfBox.url ?? resolvedURLString
-                    if wantsJSON {
-                        respHeaders["content-type"] = "application/json; charset=utf-8"
+                    let cfText = TextEncodingDecoder.decode(cfData)
+                        ?? String(data: cfData, encoding: .utf8)
+                        ?? ""
+                    if !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: cfText, title: "") {
+                        SharedDeadHostCache.shared.recordHealthyHost(finalURL.host)
+                        Self.clearFastFetchCache()
+                        status = cfStatus
+                        finalData = cfData
+                        resolvedURLString = cfBox.url ?? resolvedURLString
+                        if wantsJSON {
+                            respHeaders["content-type"] = "application/json; charset=utf-8"
+                        }
                     }
                 }
             }
@@ -1774,7 +1816,11 @@ enum VBookJSRuntime {
             ]
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
                 let hasSetCookie = respHeaders["set-cookie"] != nil
-                if cacheableGET && !hasSetCookie && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 750_000 {
+                let finalBodyText = TextEncodingDecoder.decode(finalData)
+                    ?? String(data: finalData, encoding: .utf8)
+                    ?? ""
+                let finalLooksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: finalBodyText, title: "")
+                if cacheableGET && !hasSetCookie && !finalLooksChallenge && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 750_000 {
                     Self.fastFetchCacheStore(cacheKey, responseJSON: s)
                 }
                 return s
@@ -2344,6 +2390,10 @@ enum VBookJSRuntime {
                   idx > 0 else { return 0 }
             return domRegistry.register(sibs[idx - 1])
         }
+        let nativeClone: @convention(block) (Int) -> Int = { id in
+            guard let cloned = domRegistry.node(id)?.deepClone() else { return 0 }
+            return domRegistry.register(cloned)
+        }
         let nativeSleep: @convention(block) (Int) -> Void = { ms in
             var remainingMs = max(0, min(ms, 2000))
             while remainingMs > 0 {
@@ -2410,6 +2460,7 @@ enum VBookJSRuntime {
         ctx.setObject(nativeChildren, forKeyedSubscript: "__htmlChildren" as NSString)
         ctx.setObject(nativeNext, forKeyedSubscript: "__htmlNext" as NSString)
         ctx.setObject(nativePrev, forKeyedSubscript: "__htmlPrev" as NSString)
+        ctx.setObject(nativeClone, forKeyedSubscript: "__htmlClone" as NSString)
         ctx.setObject(nativeSleep, forKeyedSubscript: "__sleep" as NSString)
         ctx.setObject(nativeHTMLClean, forKeyedSubscript: "__htmlClean" as NSString)
 
@@ -2498,7 +2549,10 @@ enum VBookJSRuntime {
         ctx.setObject(storageGet, forKeyedSubscript: "__storeGet" as NSString)
         ctx.setObject(storageSet, forKeyedSubscript: "__storeSet" as NSString)
         ctx.setObject(storageRemove, forKeyedSubscript: "__storeRemove" as NSString)
-        ctx.setObject(LiveMangaSourceEngine.browserUA, forKeyedSubscript: "__defaultUA" as NSString)
+        ctx.setObject(
+            WebViewCookieBridge.syncedUserAgent(forHost: defaultBaseURL?.host) ?? LiveMangaSourceEngine.browserUA,
+            forKeyedSubscript: "__defaultUA" as NSString
+        )
         ctx.setObject(effectiveBaseHost, forKeyedSubscript: "__baseHost" as NSString)
 
         // 5) Inject vBook JS Standard Library Prelude + full CryptoJS 4.x (`CipherParams`, `WordArray`, `OpenSSL`, `AES`, `PBKDF2`)
@@ -2561,7 +2615,7 @@ enum VBookJSRuntime {
             let isNullDeref = lowerErr.contains("null is not an object")
                 || lowerErr.contains("undefined is not an object")
                 || lowerErr.contains("cannot read propert")
-            let mentionsDOM = [".attr", ".text", ".owntext", ".html", ".outerhtml", ".select", ".selectfirst", ".first", ".last", ".get", ".parent", ".children", ".hasclass", ".hasattr", ".val", ".data", ".remove", ".tagname", "reading 'select", "reading 'attr", "reading 'text"].contains {
+            let mentionsDOM = [".attr", ".text", ".owntext", ".html", ".outerhtml", ".select", ".selectfirst", ".first", ".last", ".get", ".parent", ".children", ".hasclass", ".hasattr", ".val", ".data", ".remove", ".clone", ".tagname", "reading 'select", "reading 'attr", "reading 'text"].contains {
                 lowerErr.contains($0)
             }
             return isNullDeref && mentionsDOM
@@ -3044,6 +3098,7 @@ enum VBookJSRuntime {
     };
     __VElement.prototype.attributes = function() { return this._id ? __htmlAttrs(this._id) : {}; };
     __VElement.prototype.remove = function() { if (this._id) __htmlRemove(this._id); return this; };
+    __VElement.prototype.clone = function() { return this._id ? new __VElement(__htmlClone(this._id)) : new __VElement(0); };
     __VElement.prototype.parent = function() {
         var pid = this._id ? __htmlParent(this._id) : 0;
         return pid ? new __VElement(pid) : __vbookEmptyElement();
@@ -3324,6 +3379,11 @@ enum VBookJSRuntime {
         for (var i = 0; i < this._list.length; i++) this._list[i].remove();
         return this;
     };
+    __VElements.prototype.clone = function() {
+        var out = [];
+        for (var i = 0; i < this._list.length; i++) out.push(this._list[i].clone());
+        return new __VElements(out);
+    };
     __VElements.prototype.select = function(sel) {
         var out = [], seen = {};
         for (var i = 0; i < this._list.length; i++) {
@@ -3387,7 +3447,8 @@ enum VBookJSRuntime {
                 prev: function() { return ""; },
                 first: function() { return ""; },
                 last: function() { return ""; },
-                remove: function() { return this; }
+                remove: function() { return this; },
+                clone: function() { return this; }
             };
             for (var k in stringShims) {
                 if (Object.prototype.hasOwnProperty.call(stringShims, k) && !(k in String.prototype)) {
@@ -4360,8 +4421,113 @@ enum VBookUpstreamEngine {
             }
         }
 
+        // 2-stage recovery for non-comic works (video/anime/shorts/novel, e.g. hhpanda.st behind Cloudflare) when TOC is empty:
+        // Stage 1: warm detail page via headless WKWebView (minting & syncing fresh cookies + activeUserAgent), clear fast cache, and re-run toc.js once.
+        // Stage 2: if toc.js still returns 0 rows on cinema/shorts, scrape episode anchors directly from rendered HTML via parseWPMangaChapters(isAnime: true).
+        if chapters.isEmpty && !isComicWork, let detailPageURL = URL(string: bookURL) {
+            let refererHeader = effectiveHost.isEmpty
+                ? bookURL
+                : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
+            WebViewCookieBridge.purgeClearanceCookies(forHost: detailPageURL.host)
+            if case .html(let rendered, let finalURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                url: detailPageURL,
+                referer: refererHeader,
+                timeout: 9.5
+            ), !rendered.isEmpty {
+                VBookJSRuntime.clearFastFetchCache()
+                if let tocFile = pkg.manifest.script["toc"] {
+                    let retryRes = await VBookJSRuntime.executeScript(
+                        named: tocFile,
+                        in: pkg,
+                        arguments: [finalURL.absoluteString],
+                        overrideBaseHost: effectiveHost
+                    )
+                    if retryRes.ok, let retryRows = retryRes.dataJSON.array, !retryRows.isEmpty {
+                        var currentSection: String? = nil
+                        var seenRetry = Set<String>()
+                        var collectedRetry: [(title: String, resolvedURL: String, section: String?, row: JSONValue)] = []
+                        for row in retryRows {
+                            if row["type"]?.string == "section" {
+                                let secTitle = (row["name"]?.string ?? row["title"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if let secTitle, !secTitle.isEmpty { currentSection = secTitle }
+                                continue
+                            }
+                            guard let chName = (row["name"]?.string ?? row["title"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !chName.isEmpty,
+                                  let rawURL = (row["url"]?.string ?? row["link"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !rawURL.isEmpty else { continue }
+                            let rewritten = VBookDomainOverrideRegistry.rewriteString(rawURL, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                            let resolved = (rewritten.hasPrefix("http://") || rewritten.hasPrefix("https://") || rewritten.contains("|"))
+                                ? rewritten
+                                : (DynamicAPIMapper.resolveAssetURL(rewritten, baseURL: nil, fallbackOrigin: finalURL) ?? rewritten)
+                            let rowGroup = row["group"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                ?? row["server"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                ?? currentSection
+                            let dk = (rowGroup ?? "") + "|" + resolved.lowercased()
+                            guard seenRetry.insert(dk).inserted else { continue }
+                            collectedRetry.append((title: chName, resolvedURL: resolved, section: rowGroup, row: row))
+                        }
+                        for (idx, entry) in collectedRetry.enumerated() {
+                            let hash = String(StableHash.sha256Hex(of: "\(entry.section ?? "")|\(entry.resolvedURL)").prefix(10))
+                            chapters.append(CatalogItem(
+                                id: "\(work.id)-vb-retry-\(hash)-\(idx)",
+                                title: entry.title,
+                                subtitle: entry.section ?? source.name,
+                                kind: work.kind,
+                                symbol: work.kind.symbol,
+                                streamURL: nil,
+                                coverURL: updated.coverURL,
+                                backdropURL: updated.backdropURL,
+                                synopsis: updated.synopsis,
+                                year: updated.year,
+                                status: updated.status,
+                                director: updated.director,
+                                author: updated.author,
+                                cast: updated.cast,
+                                genres: updated.genres,
+                                rating: updated.rating,
+                                seriesID: work.id,
+                                seriesTitle: updated.title,
+                                episode: idx + 1,
+                                episodeTotal: collectedRetry.count,
+                                detailURL: "vbook://chap|\(zipURL)|\(entry.resolvedURL)",
+                                introStart: detailSkipMarkers?.introStart,
+                                introEnd: detailSkipMarkers?.introEnd,
+                                outroStart: detailSkipMarkers?.outroStart,
+                                outroEnd: detailSkipMarkers?.outroEnd
+                            ))
+                        }
+                    }
+                }
+                if chapters.isEmpty && (work.kind == .cinema || work.kind == .shorts) {
+                    let parsed = LiveMangaSourceEngine.parseWPMangaChapters(
+                        from: rendered,
+                        baseURL: finalURL,
+                        work: updated,
+                        isAnime: true,
+                        allowWholePageFallback: true
+                    )
+                    if !parsed.isEmpty {
+                        chapters = parsed.enumerated().compactMap { idx, item in
+                            guard let rawDet = item.detailURL else { return nil }
+                            let chapTarget = rawDet.hasPrefix("wpmanga://chapter|")
+                                ? String(rawDet.dropFirst("wpmanga://chapter|".count))
+                                : rawDet
+                            let hash = String(StableHash.sha256Hex(of: chapTarget).prefix(10))
+                            var mapped = item
+                            mapped.id = "\(work.id)-vb-vidwv-\(hash)-\(idx)"
+                            mapped.subtitle = source.name
+                            mapped.kind = work.kind
+                            mapped.detailURL = "vbook://chap|\(zipURL)|\(chapTarget)"
+                            return mapped
+                        }
+                    }
+                }
+            }
+        }
+
         // Single-track movie / undeclared-TOC one-shot synthesis ONLY when `chap` exists and either:
-        // - non-comic media (`cinema` / `shorts` / `music` / single-page `novel`) where `toc` is nil or succeeded with 0 rows, OR
+        // - non-comic media (`cinema` / `shorts` / `music` / single-page `novel`) where `toc` is nil or succeeded with 0 rows after recovery, OR
         // - comic plugin that genuinely declares NO `toc` script at all (never synthesize a fake `bookURL` chapter when `toc.js` returned `[]`!).
         if chapters.isEmpty,
            pkg.manifest.script["chap"] != nil,

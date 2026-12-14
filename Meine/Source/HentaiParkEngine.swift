@@ -944,6 +944,11 @@ enum HentaiParkUpstreamEngine {
     }
 
     static func resolvedMediaKind(for config: JSONValue) -> MediaKind {
+        let defaultKindStr = (config["defaultKind"]?.string ?? "").lowercased()
+        let catStr = (config["category"]?.string ?? "").lowercased()
+        if defaultKindStr == "shorts" || catStr == "shortvideo" || catStr == "aidrama" {
+            return .shorts
+        }
         let typeStr = (config["type"]?.string ?? "comic").lowercased()
         switch typeStr {
         case "comic": return .manga
@@ -994,6 +999,7 @@ enum HentaiParkUpstreamEngine {
         let scriptURL = config["scriptURL"]?.string ?? defaultScriptURL(for: key)
         let siteName = config["name"]?.string ?? key
         let kind = resolvedMediaKind(for: config)
+        let categoryHint = config["category"]?.string
         guard !key.isEmpty else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Thiếu key nguồn Hentai-Park")
         }
@@ -1056,7 +1062,8 @@ enum HentaiParkUpstreamEngine {
                 siteName: siteName,
                 scriptURL: scriptURL,
                 upstreamID: upstreamID,
-                defaultKind: kind
+                defaultKind: kind,
+                category: categoryHint
             )
         }
         let hasMore = (value["hasNext"] as? Bool)
@@ -1611,15 +1618,21 @@ enum HentaiParkUpstreamEngine {
         siteName: String,
         scriptURL: String,
         upstreamID: String,
-        defaultKind: MediaKind
+        defaultKind: MediaKind,
+        category: String? = nil
     ) -> CatalogItem? {
         guard let workID = stringVal(entry["id"]), !workID.isEmpty else { return nil }
         let title = (entry["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "#\(workID)"
         let cover = (entry["cover"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let subtitle = (entry["subtitle"] as? String) ?? siteName
         let artist = (entry["author"] as? String) ?? (entry["artist"] as? String)
-        let tags = (entry["tags"] as? [String]) ?? []
+        var tags = (entry["tags"] as? [String]) ?? []
+        let upTag = "up:\(upstreamID)"
+        if !tags.contains(upTag) {
+            tags.append(upTag)
+        }
         let duration = (entry["duration"] as? Double) ?? (entry["duration"] as? Int).map(Double.init)
+        let isLive = category?.lowercased() == "live"
 
         return CatalogItem(
             id: "\(upstreamID)::\(sourceKey)::\(workID)",
@@ -1629,7 +1642,7 @@ enum HentaiParkUpstreamEngine {
             symbol: defaultKind.symbol,
             coverURL: cover,
             author: artist,
-            badge: siteName.uppercased(),
+            badge: isLive ? "LIVE" : siteName.uppercased(),
             tags: tags,
             duration: duration,
             artist: artist,

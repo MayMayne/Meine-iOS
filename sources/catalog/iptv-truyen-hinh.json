@@ -1,0 +1,218 @@
+{
+  "id": "meine.catalog.iptv",
+  "name": "Meine · IPTV & Truyền Hình",
+  "version": "5.45",
+  "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/iptv-truyen-hinh.json",
+  "passwordProtected": false,
+  "design": {
+    "eyebrow": "MEINE CATALOG · IPTV TRUYEN HINH",
+    "tagline": "151+ kênh truyền hình Việt Nam & Quốc tế có EPG + Trực tiếp Thể Thao",
+    "iconSymbol": "tv.fill",
+    "accentHex": "#2563EB",
+    "fontStyle": "cleanSans",
+    "cardStyle": "glass",
+    "defaultLayout": "grid2",
+    "layoutPreset": "widescreen16x9"
+  },
+  "upstreams": [
+    {
+      "id": "iptv.m3u.meine_iptv_m3u",
+      "kind": "iptvM3U",
+      "name": "IPTV Việt Nam & Live Events (151+ Kênh + EPG)",
+      "category": "IPTV M3U",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "url": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/iptv.m3u",
+        "m3uURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/iptv.m3u",
+        "name": "IPTV Việt Nam & Live Events (151+ Kênh + EPG)",
+        "epgURL": "https://lichphatsong.io.vn/epg.xml",
+        "description": "151+ kênh truyền hình VTV, HTV, VTVCab, SCTV, TVB Việt Nam, LIVE EVENTS thể thao & EPG lịch phát sóng chuẩn (đã lọc link sống HTTP 200)."
+      }
+    },
+    {
+      "id": "vax.tv.tvlive",
+      "kind": "vaxJS",
+      "name": "IPTV Truyền Hình",
+      "category": "IPTV",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "tvlive",
+        "pluginID": "tvlive",
+        "name": "IPTV Truyền Hình",
+        "category": "tv",
+        "type": "TV",
+        "file": "tvlive_plugin.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/tvlive_plugin.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
+        "version": "1.0.4",
+        "nsfw": false,
+        "defaultKind": "cinema",
+        "baseURL": "https://freem3u.xyz",
+        "sourceURL": "https://freem3u.xyz",
+        "description": "Danh sách kênh truyền hình trực tiếp IPTV trong nước & quốc tế.",
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/tvlive.png"
+      }
+    },
+    {
+      "id": "vax.tv.tv360",
+      "kind": "vaxJS",
+      "name": "TV360 Live",
+      "category": "IPTV",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "tv360",
+        "pluginID": "tv360",
+        "name": "TV360 Live",
+        "category": "tv",
+        "type": "TV",
+        "file": "tv360_plugin.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/tv360_plugin.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
+        "version": "1.1.1",
+        "nsfw": false,
+        "defaultKind": "cinema",
+        "baseURL": "https://tv360.vn",
+        "sourceURL": "https://tv360.vn",
+        "description": "Kênh truyền hình trực tiếp & giải trí Việt Nam từ TV360.",
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/tv/img/vaxtv_1.jpg?v=7"
+      }
+    },
+    {
+      "id": "vax.tv.vaxlive",
+      "kind": "vaxJS",
+      "name": "Gà Vàng Live (Thể Thao)",
+      "category": "IPTV",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "vaxlive",
+        "pluginID": "vaxlive",
+        "name": "Gà Vàng Live (Thể Thao)",
+        "category": "tv",
+        "type": "TV",
+        "file": "vaxlive_plugin.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/vaxlive_plugin.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
+        "version": "1.16.1",
+        "nsfw": false,
+        "defaultKind": "cinema",
+        "baseURL": "https://gavangtv.page",
+        "sourceURL": "https://gavangtv.page",
+        "description": "Trực tiếp bóng đá, thể thao & sự kiện trực tuyến chất lượng HD.",
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vaxlive.png"
+      }
+    },
+    {
+      "id": "hp.stripchat_asia",
+      "kind": "hentaiPark",
+      "name": "Stripchat 亚洲直播",
+      "category": "Live Cam",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "stripchat_asia",
+        "name": "Stripchat 亚洲直播",
+        "type": "video",
+        "category": "live",
+        "file": "stripchat_asia.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/stripchat_asia.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "中国与亚洲公开直播间",
+        "version": "0.0.8",
+        "nsfw": true,
+        "defaultKind": "cinema"
+      }
+    },
+    {
+      "id": "hp.cam4",
+      "kind": "hentaiPark",
+      "name": "CAM4",
+      "category": "Live Cam",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "cam4",
+        "name": "CAM4",
+        "type": "video",
+        "category": "live",
+        "file": "cam4.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/cam4.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "公开直播间",
+        "version": "0.0.10",
+        "nsfw": true,
+        "defaultKind": "cinema"
+      }
+    },
+    {
+      "id": "hp.soop",
+      "kind": "hentaiPark",
+      "name": "SOOP",
+      "category": "Live Cam",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "soop",
+        "name": "SOOP",
+        "type": "video",
+        "category": "live",
+        "file": "soop.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/soop.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "韩国性感舞蹈与比基尼直播，按原站标签筛选",
+        "version": "0.0.7",
+        "nsfw": true,
+        "defaultKind": "cinema"
+      }
+    },
+    {
+      "id": "hp.xlovecam",
+      "kind": "hentaiPark",
+      "name": "XloveCam",
+      "category": "Live Cam",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "xlovecam",
+        "name": "XloveCam",
+        "type": "video",
+        "category": "live",
+        "file": "xlovecam.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/xlovecam.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "公开直播间",
+        "version": "0.0.9",
+        "nsfw": true,
+        "defaultKind": "cinema"
+      }
+    },
+    {
+      "id": "hp.sinparty",
+      "kind": "hentaiPark",
+      "name": "SinParty",
+      "category": "Live Cam",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "sinparty",
+        "name": "SinParty",
+        "type": "video",
+        "category": "live",
+        "file": "sinparty.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/sinparty.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "自营公开直播间",
+        "version": "0.0.7",
+        "nsfw": true,
+        "defaultKind": "cinema"
+      }
+    }
+  ],
+  "mirrors": [
+    "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/catalog/iptv-truyen-hinh.json"
+  ],
+  "catalog": []
+}

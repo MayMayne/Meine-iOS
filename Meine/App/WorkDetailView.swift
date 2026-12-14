@@ -1228,6 +1228,9 @@ struct WorkDetailView: View {
             if let owningUp {
                 return DynamicAPIConfig.parse(from: owningUp.config).detailURL?.isEmpty == false
             }
+            if current.primaryItem.streamURL != nil && current.detailURL == nil {
+                return false
+            }
             return src.upstreams.contains {
                 DynamicAPIConfig.parse(from: $0.config).detailURL?.isEmpty == false
             }

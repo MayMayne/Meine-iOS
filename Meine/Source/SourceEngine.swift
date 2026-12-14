@@ -9973,25 +9973,31 @@ enum ETagDecision {
 enum SourceAutoUpdater {
     static func checkForUpdate(source: SourceManifest) async -> SourceManifest? {
         guard let updateURL = source.updateURL else { return nil }
-        var getReq = URLRequest(url: updateURL)
-        getReq.timeoutInterval = 18
-        if let etag = source.etag, !etag.isEmpty {
-            getReq.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: updateURL.absoluteString, preferOrigin: false)
+        for cand in candidates {
+            guard let url = URL(string: cand) else { continue }
+            var getReq = URLRequest(url: url)
+            getReq.timeoutInterval = 18
+            MeineFastCDN.applyFastTransport(to: &getReq)
+            if let etag = source.etag, !etag.isEmpty {
+                getReq.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: getReq),
+                  let http = resp as? HTTPURLResponse else {
+                continue
+            }
+            if ETagDecision.isUnchanged(status: http.statusCode) { return nil }
+            let serverETag = http.value(forHTTPHeaderField: "ETag")
+            if let serverETag, !serverETag.isEmpty, serverETag == source.etag { return nil }
+            guard ETagDecision.shouldReplace(status: http.statusCode),
+                  var fresh = try? SourceImporter.decode(data: data) else {
+                continue
+            }
+            fresh.etag = serverETag ?? source.etag
+            fresh.passwordProtected = source.passwordProtected
+            return fresh
         }
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: getReq),
-              let http = resp as? HTTPURLResponse else {
-            return nil
-        }
-        if ETagDecision.isUnchanged(status: http.statusCode) { return nil }
-        let serverETag = http.value(forHTTPHeaderField: "ETag")
-        if let serverETag, !serverETag.isEmpty, serverETag == source.etag { return nil }
-        guard ETagDecision.shouldReplace(status: http.statusCode),
-              var fresh = try? SourceImporter.decode(data: data) else {
-            return nil
-        }
-        fresh.etag = serverETag ?? source.etag
-        fresh.passwordProtected = source.passwordProtected
-        return fresh
+        return nil
     }
 }
 
@@ -11613,6 +11619,24 @@ enum UpstreamRunner {
                 let res = await OPDSEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
+            case .iptvM3U:
+                guard page == 1 else { return SearchBatch(index: idx, items: [], error: nil) }
+                let res = await IPTVM3UEngine.fetchPlaylist(upstreamID: upstream.id, config: upstream.config)
+                let qFold = GenreSlugHelper.fold(trimmed)
+                let upTag = "up:\(upstream.id)"
+                let matched = res.items.filter { item in
+                    if item.title.localizedCaseInsensitiveContains(trimmed) { return true }
+                    if !qFold.isEmpty && GenreSlugHelper.fold(item.title).contains(qFold) { return true }
+                    if let sub = item.subtitle, sub.localizedCaseInsensitiveContains(trimmed) { return true }
+                    if item.genres.contains(where: { $0.localizedCaseInsensitiveContains(trimmed) }) { return true }
+                    return false
+                }.map { item -> CatalogItem in
+                    var copy = item
+                    if !copy.tags.contains(upTag) { copy.tags.append(upTag) }
+                    return copy
+                }
+                return SearchBatch(index: idx, items: matched, error: res.error)
+
             case .suwayomi:
                 let res = await SuwayomiEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
@@ -12169,7 +12193,7 @@ enum UpstreamRunner {
         source.activeUpstreams(includeNSFW: includeNSFW).contains { up in
             if !upstreamIDs.isEmpty && !upstreamIDs.contains(up.id) { return false }
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .hentaiPark, .vaxJS:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .iptvM3U, .hentaiPark, .vaxJS:
                 return true
             case .meineMusic:
                 return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
@@ -12248,7 +12272,7 @@ enum UpstreamRunner {
     /// so we can evaluate multi-genre AND/OR in ONE pass instead of fetching the same `listURL` N times!
     private static func upstreamUsesLocalGenreScan(_ up: UpstreamDescriptor) -> Bool {
         switch up.kind {
-        case .opds:
+        case .opds, .iptvM3U:
             return true
         case .scraper:
             let gTpl = up.config["genreURL"]?.string ?? ""
@@ -12316,7 +12340,7 @@ enum UpstreamRunner {
         }
         let browseable = allSelectedUpstreams.filter { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .vaxJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .iptvM3U, .scraper:
                 return true
             case .meineMusic:
                 return MeineMusicUpstreamEngine.role(for: up.config).canBrowseOrSearchAudio
@@ -12497,11 +12521,26 @@ enum UpstreamRunner {
                 return built
             }
 
-            // H1.4: When an active merged bundle has > 12 upstreams, prioritize the first 14 healthy/active upstreams
-            // on initial Page-1 fanout so JSC VMs and WebKit slots are never starved (spilling over only if < 12 items return).
-            let capInitialWave = prioritizedBrowseable.count > 12 && safePage == 1 && uniqueGenres.isEmpty && upstreamIDs.isEmpty
-            let initialUpstreams = capInitialWave ? Array(prioritizedBrowseable.prefix(14)) : prioritizedBrowseable
-            let overflowUpstreams = capInitialWave && prioritizedBrowseable.count > 14 ? Array(prioritizedBrowseable.dropFirst(14)) : []
+            // H1.4 (v5.45 Wave Slicing): When a merged catalog has > 14 upstreams and user browses "Tất cả",
+            // slice across 14-upstream waves so Page 1 loads 0..13 (p=1), Page 2 loads 14..27 (p=1), etc.
+            // — never starving JSC/WebKit and never skipping page-1 of upstreams 15..N!
+            let waveSize = 14
+            let useWaveSlicing = prioritizedBrowseable.count > waveSize && uniqueGenres.isEmpty && upstreamIDs.isEmpty
+            let (initialUpstreams, overflowUpstreams, upstreamPageNum, hasUnvisitedWaves): ([UpstreamDescriptor], [UpstreamDescriptor], Int, Bool) = {
+                guard useWaveSlicing else {
+                    return (prioritizedBrowseable, [], safePage, false)
+                }
+                let totalWaves = (prioritizedBrowseable.count + waveSize - 1) / waveSize
+                let waveIdx = (safePage - 1) % totalWaves
+                let effectivePage = ((safePage - 1) / totalWaves) + 1
+                let start = waveIdx * waveSize
+                let end = min(start + waveSize, prioritizedBrowseable.count)
+                let slice = Array(prioritizedBrowseable[start..<end])
+                let overflow = (end < prioritizedBrowseable.count)
+                    ? Array(prioritizedBrowseable[end..<min(end + waveSize, prioritizedBrowseable.count)])
+                    : []
+                return (slice, overflow, effectivePage, (waveIdx + 1) < totalWaves)
+            }()
 
             let maxConcurrent = 6
             func executeJobBatch(_ batchJobs: [BrowseJob]) async -> [(Int, CatalogPageResult)] {
@@ -12517,7 +12556,7 @@ enum UpstreamRunner {
                                 upstream: job.upstream,
                                 genresSubset: job.multiGenres,
                                 matchAll: genreMatchAll,
-                                pageNum: safePage
+                                pageNum: upstreamPageNum
                             )
                             return (job.index, res)
                         }
@@ -12531,7 +12570,7 @@ enum UpstreamRunner {
                     out.reserveCapacity(batchJobs.count)
                     var streamedItems: [CatalogItem] = []
                     var streamedSeen = Set<String>()
-                    var streamedNext = false
+                    var streamedNext = hasUnvisitedWaves
                     var partialEmitCount = 0
                     var partialSinceEmit = 0
                     var lastPartialEmit = Date.distantPast
@@ -12569,7 +12608,7 @@ enum UpstreamRunner {
 
             var merged: [CatalogItem] = []
             var seen = Set<String>()
-            var anyNext = !overflowUpstreams.isEmpty
+            var anyNext = hasUnvisitedWaves
             var firstError: String?
             if pages.count == 1 {
                 for item in pages[0].1.items where seen.insert(item.id).inserted {
@@ -12616,7 +12655,7 @@ enum UpstreamRunner {
                 }
             }
 
-            // Merge matching items from selected non-browseable upstreams (Drive/Cloud/PikPak/IPTV/Local) on page 1 in mixed sources
+            // Merge matching items from selected non-browseable upstreams (Drive/Cloud/PikPak/Local) on page 1 in mixed sources
             if safePage == 1 && !nonBrowseableIDs.isEmpty {
                 var nonBrowseItems = source.catalog.filter { item in
                     let inScope = nonBrowseableIDs.contains { uid in
@@ -12667,6 +12706,33 @@ enum UpstreamRunner {
     }
 
     private static func fetchSingleUpstreamPage(
+        sourceName: String,
+        upstream: UpstreamDescriptor,
+        sort: SourceBrowseSort,
+        page: Int,
+        genres: [SourceGenre],
+        genreMatchAll: Bool,
+        includeNSFW: Bool = false
+    ) async -> CatalogPageResult {
+        var result = await fetchSingleUpstreamPageRaw(
+            sourceName: sourceName,
+            upstream: upstream,
+            sort: sort,
+            page: page,
+            genres: genres,
+            genreMatchAll: genreMatchAll,
+            includeNSFW: includeNSFW
+        )
+        let upTag = "up:\(upstream.id)"
+        if !result.items.isEmpty {
+            for i in result.items.indices where !result.items[i].tags.contains(upTag) {
+                result.items[i].tags.append(upTag)
+            }
+        }
+        return result
+    }
+
+    private static func fetchSingleUpstreamPageRaw(
         sourceName: String,
         upstream: UpstreamDescriptor,
         sort: SourceBrowseSort,
@@ -12749,6 +12815,16 @@ enum UpstreamRunner {
                 return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
             }
             let res = await OPDSEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
+            let filtered = genres.isEmpty
+                ? res.items
+                : res.items.filter { itemMatchesGenreFilter($0, genres: genres, matchAll: genreMatchAll) }
+            return CatalogPageResult(items: filtered, hasNextPage: false, nextPage: page + 1, error: res.error)
+
+        case .iptvM3U:
+            if page > 1 {
+                return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
+            }
+            let res = await IPTVM3UEngine.fetchPlaylist(upstreamID: upstream.id, config: upstream.config)
             let filtered = genres.isEmpty
                 ? res.items
                 : res.items.filter { itemMatchesGenreFilter($0, genres: genres, matchAll: genreMatchAll) }
@@ -13782,10 +13858,16 @@ enum MihonRepoParser {
 
     static func isMihonRepoURL(_ raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("/sources/catalog/") || lower.contains("keiyoushi-meine.json") {
+            return false
+        }
         if lower.hasPrefix("tachiyomi://add-repo") || lower.hasPrefix("mihon://add-repo") {
             return true
         }
         let unwrapped = normalizedRepoURLString(from: raw).lowercased()
+        if unwrapped.contains("/sources/catalog/") || unwrapped.contains("keiyoushi-meine.json") {
+            return false
+        }
         return unwrapped.hasSuffix("/index.pb")
             || unwrapped.contains("/index.pb?")
             || unwrapped.hasSuffix("/index.min.json")
@@ -20031,7 +20113,11 @@ enum LiveMangaSourceEngine {
                 }
                 return urls.compactMap { $0 }
             } else if let genre, !genre.slug.isEmpty {
-                let slug = genre.slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? genre.slug
+                let rawSlug = (genre.slug.contains("|") || genre.slug.contains("://"))
+                    ? GenreSlugHelper.slugify(genre.name)
+                    : genre.slug
+                guard !rawSlug.isEmpty else { return [] }
+                let slug = rawSlug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawSlug
                 return [
                     URL(string: "\(rawBase)/tim-truyen/\(slug)?page=\(safePage)"),
                     URL(string: "\(rawBase)/the-loai/\(slug)?page=\(safePage)"),

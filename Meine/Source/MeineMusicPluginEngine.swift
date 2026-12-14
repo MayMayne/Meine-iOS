@@ -255,6 +255,9 @@ enum MeineMusicRepoParser {
     static func isMusicRepoURL(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
+        if lower.contains("/sources/catalog/") || lower.contains("keiyoushi-meine.json") {
+            return false
+        }
         if lower.hasPrefix("meine-music://") || lower == "meine://music" || lower.hasPrefix("meine://music/") {
             return true
         }
@@ -4535,9 +4538,9 @@ enum MeineMusicUpstreamEngine {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được mã nguồn plugin nhạc \(siteName).")
         }
 
-        // Try getTopLists -> getTopListDetail first (only on page 1 unless genre carries topList JSON), fallback to search("top", page, "music")
+        // Try getTopLists -> getTopListDetail first (only on page 1 when no genre filter is active), fallback to search(genre/top, page, "music")
         var collected: [CatalogItem] = []
-        if page == 1,
+        if page == 1, genre == nil,
            let topGroups = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: script, method: "getTopLists", args: [], budgetSeconds: 8.0)?.array {
             for grp in topGroups {
                 if let firstChart = grp["data"]?.array?.first {
@@ -4837,6 +4840,7 @@ enum MeineMusicUpstreamEngine {
         if includeAllStages || !hasWordSynced {
             let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
             let autoWiredLyricsAPIs: [(key: String, name: String, scriptURL: String)] = [
+                ("mf_megalobiz", "Megalobiz LRC (Quốc tế)", "\(lyricsBase)/mf_megalobiz.js"),
                 ("mf_geciwang", "GeciWang Lyrics (歌词网)", "\(lyricsBase)/mf_geciwang.js"),
                 ("mf_geciqianxun", "GeciQianXun Lyrics (歌词千寻)", "\(lyricsBase)/mf_geciqianxun.js"),
                 ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
@@ -4866,7 +4870,7 @@ enum MeineMusicUpstreamEngine {
                     stage2Targets.append((key, u.name ?? u.config["name"]?.string ?? key, sURL))
                 }
             }
-            let cappedTargets = Array(stage2Targets.prefix(includeAllStages ? 12 : 4))
+            let cappedTargets = Array(stage2Targets.prefix(includeAllStages ? 13 : 5))
 
             let stage2: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
                 group.addTask {

@@ -3,7 +3,9 @@
 var axios = require("axios");
 
 var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+var DESKTOP_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 var MIN_FULL_BYTES = 1200000;
+var cachedSCClientId = null;
 
 function cleanText(s) {
   return String(s || "")
@@ -185,6 +187,55 @@ module.exports = {
       }
     } catch (e) {}
 
-    return null;
+    // 3) SoundCloud Strict Full-Track fallback
+    return await fallbackSoundCloud(musicItem.title || "", musicItem.artist || "");
   }
 };
+
+async function getSCClientId() {
+  if (cachedSCClientId) return cachedSCClientId;
+  try {
+    var htmlRes = await axios.get("https://soundcloud.com", { headers: { "User-Agent": DESKTOP_UA }, timeout: 6000 });
+    var scripts = String(htmlRes.data || "").match(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g) || [];
+    var tail = scripts.slice(-4).reverse();
+    for (var i = 0; i < tail.length; i++) {
+      try {
+        var jsRes = await axios.get(tail[i], { headers: { "User-Agent": DESKTOP_UA }, timeout: 5000 });
+        var m = String(jsRes.data || "").match(/client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']/);
+        if (m && m[1]) { cachedSCClientId = m[1]; return cachedSCClientId; }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function fallbackSoundCloud(title, artist) {
+  var cid = await getSCClientId();
+  if (!cid) return null;
+  try {
+    var cleanTitle = cleanText(title).replace(/\([^)]*\)|\[[^\]]*\]|【[^】]*】/g, " ").trim() || cleanText(title);
+    var res = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
+      params: { q: cleanText(cleanTitle + " " + artist), limit: 8, client_id: cid },
+      headers: { "User-Agent": DESKTOP_UA },
+      timeout: 6500
+    });
+    var col = (res.data && Array.isArray(res.data.collection)) ? res.data.collection : [];
+    for (var i = 0; i < col.length; i++) {
+      var tr = col[i];
+      if (!tr || tr.policy === "SNIP" || tr.monetization_model === "SUB_HIGH_TIER") continue;
+      if (Math.round(Number(tr.duration || 0) / 1000) < 60) continue;
+      var tcs = (tr.media && Array.isArray(tr.media.transcodings)) ? tr.media.transcodings : [];
+      for (var j = 0; j < tcs.length; j++) {
+        var tc = tcs[j];
+        if (!tc || !tc.url || tc.url.indexOf("/preview/") >= 0) continue;
+        if (String((tc.format && tc.format.mime_type) || "").indexOf("ogg") >= 0) continue;
+        var sep = tc.url.indexOf("?") >= 0 ? "&" : "?";
+        var sr = await axios.get(tc.url + sep + "client_id=" + encodeURIComponent(cid), { headers: { "User-Agent": DESKTOP_UA }, timeout: 5500 });
+        if (sr.data && sr.data.url && String(sr.data.url).indexOf("http") === 0) {
+          return { url: String(sr.data.url), headers: { "User-Agent": DESKTOP_UA } };
+        }
+      }
+    }
+  } catch (e) {}
+  return null;
+}

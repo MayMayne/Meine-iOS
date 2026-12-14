@@ -454,6 +454,13 @@ final class CinemaSessionManager {
     }
 
     func refreshAutoPiPEligibility() {
+        if host.usingWebPlayer {
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+            if host.isPlaying && activeItem != nil {
+                publishCinemaNowPlayingInfo()
+            }
+            return
+        }
         let isActivePlayback = (host.player.timeControlStatus == .playing)
             || (host.player.timeControlStatus == .waitingToPlayAtSpecifiedRate && host.isPlaying)
             || host.player.rate > 0
@@ -470,11 +477,18 @@ final class CinemaSessionManager {
 
     func publishCinemaNowPlayingInfo() {
         guard let item = activeItem else { return }
+        let effectiveRate: Double = {
+            guard host.isPlaying else { return 0.0 }
+            if host.usingWebPlayer, let r = host.webBridge?.playbackRate, r > 0 {
+                return Double(r)
+            }
+            return Double(host.player.rate > 0 ? host.player.rate : 1.0)
+        }()
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: item.title,
             MPMediaItemPropertyArtist: item.subtitle.isEmpty ? "Meine Cinema" : item.subtitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: host.currentSeconds(),
-            MPNowPlayingInfoPropertyPlaybackRate: host.isPlaying ? Double(host.player.rate > 0 ? host.player.rate : 1.0) : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: effectiveRate,
             MPNowPlayingInfoPropertyIsLiveStream: host.isLoadedURLLive
         ]
         let dur = host.durationSeconds()

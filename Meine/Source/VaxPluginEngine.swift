@@ -289,6 +289,9 @@ enum VaxRepoParser {
     static func isVaxRepoURL(_ raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
+        if lower.contains("/sources/catalog/") || lower.contains("keiyoushi-meine.json") {
+            return false
+        }
         if lower.hasPrefix("meine-vax://") { return true }
         if lower == "meine://novel" || lower == "meine://movie" || lower == "meine://anime" || lower == "meine://short" || lower == "meine://tv" || lower == "meine://clips" || lower == "meine://video_clips"
             || lower.hasPrefix("meine://novel/") || lower.hasPrefix("meine://movie/")
@@ -1653,11 +1656,14 @@ final class VaxJSRuntime: @unchecked Sendable {
             if !spec.noCookie && !isVaxWorker {
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
             }
-            if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                req.setValue(
-                    isVaxWorker ? "VaxPlayer" : (WebViewCookieBridge.syncedUserAgent(forHost: hostLower) ?? Self.desktopUA),
-                    forHTTPHeaderField: "User-Agent"
-                )
+            if isVaxWorker {
+                req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
+            } else if !spec.noCookie,
+                      let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: hostLower),
+                      !syncedUA.isEmpty {
+                req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
+            } else if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
             }
             if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
                ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -6224,16 +6230,29 @@ enum VaxUpstreamEngine {
                 let gLow = g.name.lowercased()
                 let gSlugLow = g.slug.lowercased()
                 if let match = cats.first(where: {
-                    ($0["slug"]?.string?.lowercased() == gSlugLow) || ($0["name"]?.string?.lowercased() == gLow)
+                    let s = $0["slug"]?.string ?? ""
+                    let n = $0["name"]?.string ?? ""
+                    return s.lowercased() == gSlugLow
+                        || n.lowercased() == gLow
+                        || GenreSlugHelper.matches(n, query: g.name)
+                        || GenreSlugHelper.matches(s, query: g.name)
                 }), let s = match["slug"]?.string {
                     return [s]
                 }
                 if let match = sections.first(where: {
-                    ($0["slug"]?.string?.lowercased() == gSlugLow) || ($0["title"]?.string?.lowercased() == gLow)
+                    let s = $0["slug"]?.string ?? ""
+                    let t = $0["title"]?.string ?? ""
+                    return s.lowercased() == gSlugLow
+                        || t.lowercased() == gLow
+                        || GenreSlugHelper.matches(t, query: g.name)
+                        || GenreSlugHelper.matches(s, query: g.name)
                 }), let s = match["slug"]?.string {
                     return [s]
                 }
-                return [g.slug]
+                let cleanSlug = (g.slug.contains("|") || g.slug.contains("://"))
+                    ? GenreSlugHelper.slugify(g.name)
+                    : g.slug
+                return cleanSlug.isEmpty ? [] : [cleanSlug]
             }
             return Array(orderedCandidateSlugs(sections: sections, cats: cats, sort: sort).prefix(2))
         }()

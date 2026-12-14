@@ -39,8 +39,14 @@ struct CinemaPlayerView: View {
     @State private var webPlayerLoading: Bool = false
     @State private var webPlayerReloadToken: Int = 0
     @State private var webTopBarCollapsed: Bool = false
+    @State private var webBridge = CinemaWebVideoBridge()
+    @State private var webRawControlsMode: Bool = false
     @State private var suppressedNativePromotionWebKeys: Set<String> = []
     @State private var sourceAuthSheetTarget: (url: URL, title: String)? = nil
+
+    private var hasActivePlaybackSurface: Bool {
+        playURL != nil || (usingWebPlayer && !webPlayerCandidates.isEmpty && !webRawControlsMode)
+    }
 
     private var effectiveMirrors: [String] {
         var seen: Set<String> = []
@@ -295,18 +301,28 @@ struct CinemaPlayerView: View {
                     let safeIdx = min(max(activeWebCandidateIndex, 0), webPlayerCandidates.count - 1)
                     let activeCandidate = webPlayerCandidates[safeIdx]
                     let promotionAllowed = !suppressedNativePromotionWebKeys.contains(activeCandidate.suppressionKey)
+                    let colorPreset = effectiveColorPreset
                     ZStack {
                         CinemaWebPlayerView(
                             candidate: activeCandidate,
                             reloadToken: webPlayerReloadToken,
                             isLoading: $webPlayerLoading,
+                            bridge: webBridge,
+                            chromeless: !webRawControlsMode,
+                            aspectMode: aspectMode,
                             onPromoteToNativeStream: promotionAllowed ? { promotedURL, promotedHeaders in
                                 promoteWebPlayerStreamToNative(url: promotedURL, headers: promotedHeaders)
                             } : nil
                         )
                         .frame(width: fullSize.width, height: fullSize.height)
 
-                        if webPlayerLoading {
+                        if !colorPreset.isNeutral {
+                            CinemaColorGradeOverlay(preset: colorPreset)
+                                .frame(width: fullSize.width, height: fullSize.height)
+                                .allowsHitTesting(false)
+                        }
+
+                        if webPlayerLoading || (!webRawControlsMode && !webBridge.isReady) || (webBridge.isReady && webBridge.isBuffering && !webBridge.isPlaying) {
                             ProgressView()
                                 .tint(.white)
                                 .scaleEffect(1.15)
@@ -317,16 +333,48 @@ struct CinemaPlayerView: View {
                     }
                     .frame(width: fullSize.width, height: fullSize.height)
 
-                    VStack {
-                        HStack {
-                            webPlayerTopBar(insets: insets)
-                            if webTopBarCollapsed {
-                                Spacer(minLength: 0)
+                    if webRawControlsMode {
+                        VStack {
+                            HStack {
+                                webPlayerTopBar(insets: insets)
+                                if webTopBarCollapsed {
+                                    Spacer(minLength: 0)
+                                }
                             }
+                            Spacer()
                         }
-                        Spacer()
+                        .frame(width: fullSize.width, height: fullSize.height)
+                    } else {
+                        if app.cinemaBannerMaskFraction > 0.005 {
+                            bannerMaskOverlay(in: fullSize)
+                        }
+
+                        if danmakuOn {
+                            CinemaDanmakuLayer(
+                                lines: danmakuLines,
+                                speed: danmakuSpeed,
+                                opacity: danmakuOpacity,
+                                isPlaying: host.isPlaying,
+                                reduceMotion: reduceMotion,
+                                topInset: insets.top,
+                                trailingInset: insets.trailing
+                            )
+                        }
+
+                        captionOverlay(insets: insets)
+
+                        gestureCatcher(in: fullSize)
+
+                        CinemaScrubPreviewLeaf(state: scrubOverlay)
+                        if let gestureMeter {
+                            meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
+                        }
+
+                        if chrome {
+                            controlsOverlay(in: fullSize, insets: insets)
+                                .transition(.opacity)
+                        }
                     }
-                    .frame(width: fullSize.width, height: fullSize.height)
                 } else {
                     videoStage(in: fullSize)
                         .frame(width: fullSize.width, height: fullSize.height)
@@ -944,11 +992,69 @@ struct CinemaPlayerView: View {
             // Prevent infinite WKWebView <-> AVPlayer promotion ping-pong when a promoted native URL just failed!
             suppressedNativePromotionWebKeys.insert(webPlayerCandidates[nextIdx].suppressionKey)
         }
+
+        // Load saved resume position for this episode if not already seeking
+        let resumeSec: Double? = {
+            if clock.seconds > 2.0 { return clock.seconds }
+            let ref = app.mediaRef(sourceID: sourceID, item: activeItem)
+            if let snap = app.progress(for: ref),
+               case .cinema(let cur, let dur, let completed) = snap.payload,
+               !completed {
+                let s = cur.secondsValue
+                let d = dur.secondsValue
+                if s > 3.0 && (d <= 0 || s < d - 15.0) { return s }
+            }
+            return nil
+        }()
+
+        webBridge.resetForNewLoad(resumeAt: resumeSec)
+        webBridge.desiredRate = playbackRate
+        webBridge.aspectMode = aspectMode
+        webBridge.chromelessEnabled = true
+        webBridge.onChallengeDetected = {
+            webRawControlsMode = true
+            app.showHUD("Trang nguồn cần xác minh · Đã bật điều khiển Web gốc")
+        }
+        webBridge.onPlaybackEnded = {
+            guard !isLiveChannel else { return }
+            if sleepEndOfEpisode {
+                host.pause()
+                sleepEndOfEpisode = false
+                app.showHUD("Đã dừng theo hẹn giờ hết tập")
+            } else if smartSkipEnabled, let next = nextEpisode {
+                smoothSwitchToEpisode(next)
+            }
+        }
+        host.webBridge = webBridge
+        host.usingWebPlayer = true
+        host.isOpeningStream = true
+
         activeWebCandidateIndex = nextIdx
+        webRawControlsMode = false
         isResolvingStream = false
         playbackErrorMessage = nil
         usingWebPlayer = true
+        chrome = true
+        armHide()
         app.cinemaSession.usingWebPlayer = true
+        app.cinemaSession.refreshAutoPiPEligibility()
+
+        // 7-second readiness watchdog: if embed requires manual click/verification, hint the user cleanly
+        let capturedItemID = activeItem.id
+        let capturedIdx = nextIdx
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 7_500_000_000)
+            guard usingWebPlayer,
+                  activeItem.id == capturedItemID,
+                  activeWebCandidateIndex == capturedIdx,
+                  !webBridge.isReady,
+                  !webRawControlsMode else { return }
+            webRawControlsMode = true
+            webBridge.requiresInteractiveWebControls = true
+            webBridge.setChromeless(false)
+            app.showHUD("Chạm vào video để bắt đầu phát · Nhấn \"Meine\" để về giao diện gọn")
+        }
+
         if let reasonHUD, !reasonHUD.isEmpty {
             app.showHUD(reasonHUD)
         }
@@ -1007,7 +1113,7 @@ struct CinemaPlayerView: View {
         let authTarget = resolveSourceAuthWebTarget()
         let showMenu = webPlayerCandidates.count > 1 || strictSiblings.count > 1 || cachedResolvedPlayURL != nil || authTarget != nil
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             Button {
                 HapticTap.light()
                 dismiss()
@@ -1026,6 +1132,28 @@ struct CinemaPlayerView: View {
                 .lineLimit(1)
 
             Spacer(minLength: 4)
+
+            Button {
+                HapticTap.selection()
+                webRawControlsMode = false
+                webBridge.requiresInteractiveWebControls = false
+                webBridge.setChromeless(true)
+                chrome = true
+                armHide()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles.tv")
+                        .font(.caption2.weight(.semibold))
+                    Text("Meine")
+                        .font(.caption.weight(.bold))
+                }
+                .foregroundStyle(.black)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(hudCyan, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Quay lại giao diện Meine Cinema")
 
             if showMenu {
                 webPlayerServerMenu(safeIdx: safeIdx, strictSiblings: strictSiblings, authTarget: authTarget)
@@ -1537,6 +1665,50 @@ struct CinemaPlayerView: View {
                         }
                         .accessibilityLabel("Chất lượng luồng Google Drive")
                     }
+                    if usingWebPlayer && webBridge.qualityLevels.count > 1 {
+                        let activeWebQLabel: String = {
+                            if let cur = webBridge.qualityLevels.first(where: { $0.id == webBridge.activeQualityIndex }) {
+                                return cur.label
+                            }
+                            return "Tự động"
+                        }()
+                        Menu {
+                            ForEach(webBridge.qualityLevels) { lvl in
+                                Button {
+                                    HapticTap.selection()
+                                    webBridge.setQuality(index: lvl.id)
+                                    app.showHUD("Chất lượng: \(lvl.label)")
+                                    armHide()
+                                } label: {
+                                    if lvl.id == webBridge.activeQualityIndex {
+                                        Label(lvl.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(lvl.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles.tv")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(hudCyan)
+                                Text(activeWebQLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(hudCyan.opacity(0.45), lineWidth: 0.75))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Chất lượng video Web")
+                    }
                     let editions = siblingEditionMatches
                     if !isLiveChannel && editions.count > 1 {
                         Menu {
@@ -1598,17 +1770,32 @@ struct CinemaPlayerView: View {
                                             HapticTap.selection()
                                             activateWebPlayerFallback(candidateIndex: idx)
                                         } label: {
-                                            Label(cand.title, systemImage: "safari.fill")
+                                            if usingWebPlayer && idx == activeWebCandidateIndex {
+                                                Label(cand.title, systemImage: "checkmark")
+                                            } else {
+                                                Label(cand.title, systemImage: "safari.fill")
+                                            }
+                                        }
+                                    }
+                                    if usingWebPlayer {
+                                        Button {
+                                            HapticTap.selection()
+                                            webRawControlsMode.toggle()
+                                            webBridge.requiresInteractiveWebControls = webRawControlsMode
+                                            webBridge.setChromeless(!webRawControlsMode)
+                                            app.showHUD(webRawControlsMode ? "Đã bật điều khiển Web gốc" : "Đã bật giao diện Meine Cinema")
+                                        } label: {
+                                            Label(webRawControlsMode ? "Giao diện Meine" : "Điều khiển Web gốc", systemImage: "hand.tap")
                                         }
                                     }
                                 }
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "server.rack")
+                                Image(systemName: usingWebPlayer ? "globe" : "server.rack")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(hudCyan)
-                                Text("Server")
+                                Text(usingWebPlayer && webPlayerCandidates.indices.contains(activeWebCandidateIndex) ? webPlayerCandidates[activeWebCandidateIndex].title : "Server")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
@@ -1676,7 +1863,7 @@ struct CinemaPlayerView: View {
                 // CENTER PLAY/PAUSE + ±10s SEEK (Hidden while resolving, buffering/opening, error, or scrubbing!)
                 if playbackErrorMessage == nil
                     && !isResolvingStream
-                    && playURL != nil
+                    && hasActivePlaybackSurface
                     && !((host.isOpeningStream && !host.isPlaying) || host.isBuffering) {
                     MeineGlassContainer(spacing: 24) {
                         HStack(spacing: 34) {
@@ -1768,7 +1955,7 @@ struct CinemaPlayerView: View {
 
                 Spacer()
 
-                if playbackErrorMessage == nil && !isResolvingStream && playURL != nil {
+                if playbackErrorMessage == nil && !isResolvingStream && hasActivePlaybackSurface {
                     bottomTransport(wideChrome: wideChrome)
                         .padding(.horizontal, barHPad)
                         .padding(.bottom, max(insets.bottom, 12) + 6)
@@ -1839,15 +2026,15 @@ struct CinemaPlayerView: View {
                     skipMarkers: activeSkipMarkers,
                     fallbackPosterURL: activeItem.backdropURL ?? activeItem.coverURL,
                     wideLayout: wideChrome,
-                    onCachedPreviewFrame: { sec in
+                    onCachedPreviewFrame: usingWebPlayer ? nil : { sec in
                         host.cachedThumbnail(near: sec, duration: clock.length)
                     },
-                    onRequestPreviewFrame: { sec in
+                    onRequestPreviewFrame: usingWebPlayer ? nil : { sec in
                         await host.generateThumbnail(at: sec, duration: clock.length)
                     },
                     onScrubPreview: { target in
-                        // Avoid firing 15+ HTTP Range requests per drag on remote/Drive streams; live preview local files only
-                        guard !host.usingVLC, playURL?.isFileURL == true else { return }
+                        // Avoid firing 15+ HTTP Range requests per drag on remote/Drive/Web streams; live preview local files only
+                        guard !host.usingVLC, !host.usingWebPlayer, playURL?.isFileURL == true else { return }
                         host.seek(to: target, tolerance: CMTime(seconds: 0.5, preferredTimescale: 600))
                     },
                     onSeekCommit: { target in
@@ -1915,7 +2102,7 @@ struct CinemaPlayerView: View {
 
                 Spacer(minLength: 4)
 
-                if !host.usingVLC && (app.cinemaSession.isPiPPossible || AVPictureInPictureController.isPictureInPictureSupported()) {
+                if usingWebPlayer || (!host.usingVLC && (app.cinemaSession.isPiPPossible || AVPictureInPictureController.isPictureInPictureSupported())) {
                     IconButton(
                         systemName: app.cinemaSession.isPiPActive ? "pip.exit" : "pip.enter",
                         tooltip: "Hình trong hình",
@@ -3042,7 +3229,7 @@ struct CinemaPlayerView: View {
                 }
                 .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
-                if activeItem.streamURL != nil {
+                if activeItem.streamURL != nil && !usingWebPlayer {
                     Button {
                         HapticTap.light()
                         switch dlStatus {
@@ -3131,35 +3318,93 @@ struct CinemaPlayerView: View {
                     Divider()
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Trình phát")
-                        .font(.subheadline.weight(.semibold))
-                    Picker(
-                        "Trình phát",
-                        selection: Binding(
-                            get: { effectiveEngineMode },
-                            set: { newMode in
-                                let wasEffective = effectiveEngineMode
-                                sessionEngineOverride = nil
-                                engineMode = newMode
-                                guard newMode != wasEffective else { return }
-                                let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                                let itemToBoot = activeItem
-                                let driveFID = activeGoogleDriveFileIdentity?.fileID
-                                Task { @MainActor in
-                                    if let driveFID {
-                                        await DrivePlaybackResolver.shared.invalidate(fileID: driveFID)
-                                    }
-                                    boot(for: itemToBoot, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
-                                }
+                if usingWebPlayer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Trình phát Web nhúng", systemImage: "globe")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(webRawControlsMode ? "Web gốc" : "Giao diện Meine")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                HapticTap.selection()
+                                webRawControlsMode.toggle()
+                                webBridge.requiresInteractiveWebControls = webRawControlsMode
+                                webBridge.setChromeless(!webRawControlsMode)
+                                activeModal = nil
+                                app.showHUD(webRawControlsMode ? "Đã bật điều khiển Web gốc" : "Đã bật giao diện Meine Cinema")
+                            } label: {
+                                Label(webRawControlsMode ? "Giao diện Meine" : "Điều khiển Web gốc", systemImage: webRawControlsMode ? "sparkles.tv" : "hand.tap")
                             }
-                        )
-                    ) {
-                        ForEach(CinemaEngineMode.allCases) { m in
-                            Text(m.title).tag(m)
+                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                            Button {
+                                HapticTap.light()
+                                webBridge.pendingResumeSeconds = clock.seconds > 2 ? clock.seconds : nil
+                                webPlayerReloadToken += 1
+                                activeModal = nil
+                                app.showHUD("Đang tải lại trình phát Web…")
+                            } label: {
+                                Label("Tải lại", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        }
+                        if let authTarget = resolveSourceAuthWebTarget() {
+                            Button {
+                                HapticTap.light()
+                                sourceAuthSheetTarget = authTarget
+                                activeModal = nil
+                            } label: {
+                                Label("Xác thực Web nguồn", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                        }
+                        if cachedResolvedPlayURL != nil {
+                            Button {
+                                HapticTap.selection()
+                                let resumeSec = clock.seconds > 2 ? clock.seconds : nil
+                                activeModal = nil
+                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
+                            } label: {
+                                Label("Thử lại trình phát gốc", systemImage: "play.tv")
+                            }
+                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
                         }
                     }
-                    .pickerStyle(.segmented)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Trình phát")
+                            .font(.subheadline.weight(.semibold))
+                        Picker(
+                            "Trình phát",
+                            selection: Binding(
+                                get: { effectiveEngineMode },
+                                set: { newMode in
+                                    let wasEffective = effectiveEngineMode
+                                    sessionEngineOverride = nil
+                                    engineMode = newMode
+                                    guard newMode != wasEffective else { return }
+                                    let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                                    let itemToBoot = activeItem
+                                    let driveFID = activeGoogleDriveFileIdentity?.fileID
+                                    Task { @MainActor in
+                                        if let driveFID {
+                                            await DrivePlaybackResolver.shared.invalidate(fileID: driveFID)
+                                        }
+                                        boot(for: itemToBoot, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
+                                    }
+                                }
+                            )
+                        ) {
+                            ForEach(CinemaEngineMode.allCases) { m in
+                                Text(m.title).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -3232,46 +3477,48 @@ struct CinemaPlayerView: View {
                         Divider()
                     }
 
-                    HStack {
-                        Label("Âm thanh", systemImage: "dot.radiowaves.left.and.right")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text(app.cinemaAudioMode.title)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                    }
+                    if !usingWebPlayer {
+                        HStack {
+                            Label("Âm thanh", systemImage: "dot.radiowaves.left.and.right")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(app.cinemaAudioMode.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(CinemaAudioMode.allCases) { mode in
-                                let selected = app.cinemaAudioMode == mode
-                                Button {
-                                    HapticTap.selection()
-                                    app.cinemaAudioMode = mode
-                                    app.persistSoon()
-                                    host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
-                                    app.showHUD("Âm thanh: \(mode.title)")
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: mode.symbol)
-                                            .font(.caption.weight(.semibold))
-                                        Text(mode.title)
-                                            .font(.caption.weight(selected ? .bold : .medium))
-                                            .lineLimit(1)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(CinemaAudioMode.allCases) { mode in
+                                    let selected = app.cinemaAudioMode == mode
+                                    Button {
+                                        HapticTap.selection()
+                                        app.cinemaAudioMode = mode
+                                        app.persistSoon()
+                                        host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
+                                        app.showHUD("Âm thanh: \(mode.title)")
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: mode.symbol)
+                                                .font(.caption.weight(.semibold))
+                                            Text(mode.title)
+                                                .font(.caption.weight(selected ? .bold : .medium))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                        .padding(.horizontal, 13)
+                                        .frame(minHeight: 44)
+                                        .background(
+                                            selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                                .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
+                                        )
                                     }
-                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                    .padding(.horizontal, 13)
-                                    .frame(minHeight: 44)
-                                    .background(
-                                        selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                            .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
-                                    )
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -3306,29 +3553,31 @@ struct CinemaPlayerView: View {
                     }
                     .buttonStyle(.plain)
 
-                    HStack {
-                        Text("Khuếch đại âm lượng")
-                            .font(.caption.weight(.medium))
-                        Spacer()
-                        Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(app.cinemaVolumeBoost > 1.02 ? app.theme.filledAccentColor : .secondary)
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { app.cinemaVolumeBoost },
-                            set: { val in
-                                app.cinemaVolumeBoost = min(max(val, 1.0), 2.0)
-                                host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                            }
-                        ),
-                        in: 1.0...2.0,
-                        step: 0.05,
-                        onEditingChanged: { editing in
-                            if !editing { app.persistSoon() }
+                    if !usingWebPlayer {
+                        HStack {
+                            Text("Khuếch đại âm lượng")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(app.cinemaVolumeBoost > 1.02 ? app.theme.filledAccentColor : .secondary)
                         }
-                    )
-                    .tint(app.theme.filledAccentColor)
+                        Slider(
+                            value: Binding(
+                                get: { app.cinemaVolumeBoost },
+                                set: { val in
+                                    app.cinemaVolumeBoost = min(max(val, 1.0), 2.0)
+                                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                                }
+                            ),
+                            in: 1.0...2.0,
+                            step: 0.05,
+                            onEditingChanged: { editing in
+                                if !editing { app.persistSoon() }
+                            }
+                        )
+                        .tint(app.theme.filledAccentColor)
+                    }
                 }
 
             case .adsMarkers:
@@ -4619,7 +4868,7 @@ struct CinemaPlayerView: View {
                 if chrome { armHide() }
             }
             .padding(.horizontal, EdgeDeadzone.margin)
-            .allowsHitTesting(playURL != nil && playbackErrorMessage == nil)
+            .allowsHitTesting(hasActivePlaybackSurface && playbackErrorMessage == nil)
     }
 
     private func clearScrub() {
@@ -4628,7 +4877,7 @@ struct CinemaPlayerView: View {
     }
 
     private func requestThumbnail(at targetSeconds: Double) {
-        guard !host.usingVLC else { return }
+        guard !host.usingVLC && !host.usingWebPlayer else { return }
         if let warm = host.cachedThumbnail(near: targetSeconds, duration: clock.length) {
             scrubOverlay.thumbnail = warm
         }
@@ -5851,6 +6100,10 @@ struct CinemaPlayerView: View {
             } else {
                 loadURL = url
             }
+            let promoteResume = clock.seconds > 2.0 ? clock.seconds : nil
+            host.usingWebPlayer = false
+            host.webBridge = nil
+            webRawControlsMode = false
             host.load(
                 url: loadURL,
                 preferVLC: needsVLC,
@@ -5858,7 +6111,7 @@ struct CinemaPlayerView: View {
                 badge: activeItem.badge,
                 contentType: nil,
                 isDriveStream: false,
-                startTime: nil,
+                startTime: promoteResume,
                 cleanHLSAds: app.cinemaHLSAdBlockEnabled
             )
             host.setRate(playbackRate)
@@ -5895,10 +6148,13 @@ struct CinemaPlayerView: View {
         activeMirrorIndex = 0
         runtimeExtraMirrors = []
         usingWebPlayer = false
+        host.usingWebPlayer = false
+        webRawControlsMode = false
         webPlayerCandidates = []
         activeWebCandidateIndex = 0
         webPlayerLoading = false
         webTopBarCollapsed = false
+        webBridge.resetForNewLoad(resumeAt: resumeAt)
         externalSubtitleTracks = []
         selectedExternalSubtitleURL = nil
         embeddedLegibleTranslatedText = nil
@@ -7354,7 +7610,13 @@ struct CinemaPlayerView: View {
             let now = Date()
             let tickSeconds: Double = lastTickAt.map { min(max(now.timeIntervalSince($0), 0.1), 1.0) } ?? 0.25
             lastTickAt = now
-            if host.usingVLC {
+            if host.usingWebPlayer {
+                host.syncWebBridgeState()
+                let webDur = host.durationSeconds()
+                if webDur > 1 && abs(clock.length - webDur) >= 0.5 {
+                    clock.length = webDur
+                }
+            } else if host.usingVLC {
                 host.pollVLCState()
             } else {
                 host.syncAVPlayerState()
@@ -8528,7 +8790,7 @@ struct CinemaPlayerView: View {
     private func persist() {
         guard !isLiveChannel,
               playbackErrorMessage == nil,
-              !usingWebPlayer,
+              (!usingWebPlayer || webBridge.isReady),
               !isResolvingStream,
               clock.length >= 1.0 else {
             return
@@ -8583,6 +8845,15 @@ struct CinemaPlayerView: View {
     }
 
     private func togglePiP() {
+        if usingWebPlayer {
+            Task { @MainActor in
+                let entered = await webBridge.requestPictureInPicture()
+                if !entered {
+                    app.showHUD("Vuốt về màn hình chính để bật PiP cho trình phát Web")
+                }
+            }
+            return
+        }
         guard !host.usingVLC else {
             app.showHUD("Trình phát mở rộng hỗ trợ Mini-Player góc màn hình · Chuyển sang AVPlayer để dùng PiP hệ thống")
             return
@@ -10397,10 +10668,25 @@ final class CinemaPlaybackHost {
     @ObservationIgnored let audioDSP = CinemaAudioDSPProcessor()
     @ObservationIgnored let colorGradeBox = CinemaColorGradeBox()
     var usingVLC = false
+    var usingWebPlayer = false
+    @ObservationIgnored weak var webBridge: CinemaWebVideoBridge? = nil
     var isPlaying = false
     var isMuted = false
     var isOpeningStream = false
     var isBuffering = false
+
+    func syncWebBridgeState() {
+        guard usingWebPlayer, let webBridge else { return }
+        if isPlaying != webBridge.isPlaying { isPlaying = webBridge.isPlaying }
+        let opening = !webBridge.isReady
+        if isOpeningStream != opening { isOpeningStream = opening }
+        let buf = webBridge.isReady && webBridge.isBuffering && !webBridge.isPlaying
+        if isBuffering != buf { isBuffering = buf }
+        if liveLegibleText != webBridge.activeCaptionText {
+            liveLegibleText = webBridge.activeCaptionText
+            liveLegibleSequence &+= 1
+        }
+    }
     var vlcErrorOccurred = false
     var hasLiveAudioTap = false
     var hasLiveVideoComposition = false
@@ -10856,6 +11142,10 @@ final class CinemaPlaybackHost {
     }
 
     func bufferedEndSeconds() -> Double {
+        if usingWebPlayer, let webBridge {
+            let b = webBridge.bufferedEnd
+            return b.isFinite && b >= 0 ? b : 0
+        }
         if usingVLC { return 0 }
         guard let item = player.currentItem else { return 0 }
         let cur = currentSeconds()
@@ -11513,6 +11803,12 @@ final class CinemaPlaybackHost {
     }
 
     func play() {
+        if usingWebPlayer, let webBridge {
+            webBridge.play()
+            if !isPlaying { isPlaying = true }
+            if isOpeningStream { isOpeningStream = false }
+            return
+        }
         #if canImport(VLCKitSPM)
         if usingVLC {
             if vlcErrorOccurred { vlcErrorOccurred = false }
@@ -11552,6 +11848,13 @@ final class CinemaPlaybackHost {
     }
 
     func pause() {
+        if usingWebPlayer, let webBridge {
+            webBridge.pause()
+            if isPlaying { isPlaying = false }
+            if isOpeningStream { isOpeningStream = false }
+            if isBuffering { isBuffering = false }
+            return
+        }
         #if canImport(VLCKitSPM)
         if usingVLC {
             pendingVLCPlay = false
@@ -11596,6 +11899,10 @@ final class CinemaPlaybackHost {
     }
 
     func stopAll(preservingURL: URL? = nil) {
+        if usingWebPlayer {
+            webBridge?.pause()
+            usingWebPlayer = false
+        }
         teardownScrubPreviewPlayer()
         imageGenerator?.cancelAllCGImageGeneration()
         avItemInspectionTask?.cancel()
@@ -11680,6 +11987,10 @@ final class CinemaPlaybackHost {
 
     func seek(to seconds: Double, tolerance: CMTime? = nil) {
         let safe = seconds.isFinite ? max(0, seconds) : 0
+        if usingWebPlayer, let webBridge {
+            webBridge.seek(to: safe)
+            return
+        }
         if let up = loadedUpstreamURL, !up.isFileURL, !loadedURLIsLive {
             CloudMediaChunkBuffer.shared.notifySeekInitiated(for: up)
         }
@@ -11708,6 +12019,10 @@ final class CinemaPlaybackHost {
 
     func seekAsync(to seconds: Double, exact: Bool = false) async {
         let safe = seconds.isFinite ? max(0, seconds) : 0
+        if usingWebPlayer, let webBridge {
+            await webBridge.seekAsync(to: safe)
+            return
+        }
         if let up = loadedUpstreamURL, !up.isFileURL, !loadedURLIsLive {
             CloudMediaChunkBuffer.shared.notifySeekInitiated(for: up)
         }
@@ -11799,6 +12114,10 @@ final class CinemaPlaybackHost {
 
     func setRate(_ rate: Float) {
         desiredRate = rate
+        if usingWebPlayer, let webBridge {
+            webBridge.setRate(rate)
+            return
+        }
         #if canImport(VLCKitSPM)
         if usingVLC {
             if !vlcAwaitingStopToStart && (vlcPlayer.state == .playing || vlcPlayer.state == .paused) {
@@ -11811,6 +12130,10 @@ final class CinemaPlaybackHost {
     }
 
     func currentSeconds() -> Double {
+        if usingWebPlayer, let webBridge {
+            let s = webBridge.currentTime
+            return s.isFinite ? max(0, s) : 0
+        }
         #if canImport(VLCKitSPM)
         if usingVLC {
             if let pending = pendingVLCSeekSeconds, !vlcHasEverPlayed {
@@ -11825,6 +12148,10 @@ final class CinemaPlaybackHost {
     }
 
     func durationSeconds() -> Double {
+        if usingWebPlayer, let webBridge {
+            let d = webBridge.duration
+            return d.isFinite && d > 0 ? d : 0
+        }
         #if canImport(VLCKitSPM)
         if usingVLC {
             let ms = Double(vlcPlayer.media?.length.intValue ?? 0)
@@ -12287,6 +12614,9 @@ final class CinemaPlaybackHost {
     /// - AVPlayer: reads directly from the attached `AVPlayerItemVideoOutput` (without gating on `hasNewPixelBuffer`,
     ///   which returns `false` on still frames), falling back to `AVAssetImageGenerator` only on non-live, non-Drive, non-HLS items.
     func captureCurrentFrame(at fallbackSeconds: Double) async -> UIImage? {
+        if usingWebPlayer, let webBridge {
+            return await webBridge.captureSnapshot()
+        }
         #if canImport(VLCKitSPM)
         if usingVLC {
             if let drawableView = vlcPlayer.drawable as? UIView,

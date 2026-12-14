@@ -1,0 +1,1041 @@
+{
+  "id": "meine.catalog.audio",
+  "name": "Meine · Audio (Âm Nhạc & Truyện Audio)",
+  "version": "5.45",
+  "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/am-thanh.json",
+  "passwordProtected": false,
+  "design": {
+    "eyebrow": "MEINE CATALOG · AM THANH",
+    "tagline": "Âm nhạc Hi-Fi (Top 50 VN Apple Music/Spotify, tự gắn 13 API Lyrics từng chữ) & Truyện Audio / ASMR",
+    "iconSymbol": "headphones",
+    "accentHex": "#06B6D4",
+    "fontStyle": "cleanSans",
+    "cardStyle": "glass",
+    "defaultLayout": "trackList",
+    "layoutPreset": "chartRanking"
+  },
+  "upstreams": [
+    {
+      "id": "meine.music.apple_music_vn",
+      "kind": "meineMusic",
+      "name": "Apple Music · BXH Top 50 VN & Toàn Cầu",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "apple_music_vn",
+        "name": "Apple Music · BXH Top 50 VN & Toàn Cầu",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "recommended",
+        "origin": "Meine · Apple Music",
+        "version": "1.0.2",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_apple_music.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_apple_music.js",
+        "badges": [
+          "Apple Top 50 VN",
+          "US-UK / K-Pop",
+          "Full Track",
+          "FLAC/320k"
+        ],
+        "description": "BXH Apple Music Top 50 Việt Nam, US-UK, UK, Hàn Quốc & Nhật Bản thời gian thực — tự động phát bản đầy đủ 320k/FLAC, không preview 30s."
+      }
+    },
+    {
+      "id": "meine.music.spotify_vn",
+      "kind": "meineMusic",
+      "name": "Spotify · Top 50 Việt Nam & Global",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "spotify_vn",
+        "name": "Spotify · Top 50 Việt Nam & Global",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "recommended",
+        "origin": "Meine · Spotify Charts",
+        "version": "1.0.2",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_spotify.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_spotify.js",
+        "badges": [
+          "Spotify Top 50 VN",
+          "Viral 50",
+          "Global",
+          "Full Track"
+        ],
+        "description": "BXH Spotify Top 50 Việt Nam, Viral 50 VN, Hot Hits Vietnam & Global Top 50 — tự động ghép luồng Hi-Fi 320k/FLAC trọn bài."
+      }
+    },
+    {
+      "id": "meine.music.mf_vpop_zingchart",
+      "kind": "meineMusic",
+      "name": "BXH Nhạc Việt · ZingChart Top 100",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_vpop_zingchart",
+        "name": "BXH Nhạc Việt · ZingChart Top 100",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "recommended",
+        "origin": "Meine · V-Pop Hot",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_vpop_zingchart.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_vpop_zingchart.js",
+        "badges": [
+          "Top 100 VN",
+          "Full Track",
+          "FLAC/320k",
+          "Zing LRC"
+        ],
+        "description": "BXH #zingchart Top 100 Việt Nam thời gian thực, Top 50 Apple VN & V-Pop Hot — phát 100% trọn bài (FLAC/320k) kèm lời đồng bộ."
+      }
+    },
+    {
+      "id": "meine.music.youtube_music_vn",
+      "kind": "meineMusic",
+      "name": "YouTube Music · V-Pop Thịnh Hành & Global",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "youtube_music_vn",
+        "name": "YouTube Music · V-Pop Thịnh Hành & Global",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "recommended",
+        "origin": "Meine · YouTube Music",
+        "version": "1.0.2",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_youtube_music.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_youtube_music.js",
+        "badges": [
+          "V-Pop Hot",
+          "MV Audio",
+          "Remix",
+          "Full Track"
+        ],
+        "description": "V-Pop Thịnh Hành YouTube VN, Nhạc Trẻ Remix, Ballad Chill & US-UK Hot — phát Full Audio 320k/FLAC."
+      }
+    },
+    {
+      "id": "meine.music.deezer_charts_vn",
+      "kind": "meineMusic",
+      "name": "Deezer Charts · Top Toàn Cầu & US-UK",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "deezer_charts_vn",
+        "name": "Deezer Charts · Top Toàn Cầu & US-UK",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "recommended",
+        "origin": "Meine · Deezer Charts",
+        "version": "1.0.1",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_deezer_charts.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_deezer_charts.js",
+        "badges": [
+          "Global Top 50",
+          "US-UK",
+          "Full Track"
+        ],
+        "description": "BXH Deezer Global Top 50 & Top Worldwide — tự động phát bản đầy đủ 320k/FLAC, không preview 30s."
+      }
+    },
+    {
+      "id": "meine.music.mf_apple_vn_top",
+      "kind": "meineMusic",
+      "name": "Top Hits Việt Nam & Toàn Cầu",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_apple_vn_top",
+        "name": "Top Hits Việt Nam & Toàn Cầu",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "recommended",
+        "origin": "Meine · Apple Charts",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_apple_vn_top.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_apple_vn_top.js",
+        "badges": [
+          "Top 50 VN",
+          "US-UK",
+          "K-Pop",
+          "Full Track"
+        ],
+        "description": "BXH Top 50 Việt Nam, US-UK, K-Pop & J-Pop từ Apple Music với ảnh bìa 600px HD — tự động phát bản đầy đủ 320k/FLAC, không bao giờ cắt 30s."
+      }
+    },
+    {
+      "id": "meine.music.mf_netease_hifi",
+      "kind": "meineMusic",
+      "name": "NetEase Hi-Fi (FLAC · 320k)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_netease_hifi",
+        "name": "NetEase Hi-Fi (FLAC · 320k)",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "lossless",
+        "origin": "Open Source · NetEase",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_netease_hifi.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_netease_hifi.js",
+        "badges": [
+          "FLAC",
+          "320k MP3",
+          "Hot 200",
+          "Song Ngữ"
+        ],
+        "description": "Kho nhạc khổng lồ V-Pop, US-UK, K-Pop, C-Pop & Anime OST chất lượng Lossless FLAC / 320k MP3 trọn bài kèm lời song ngữ."
+      }
+    },
+    {
+      "id": "meine.music.mf_soundcloud_full",
+      "kind": "meineMusic",
+      "name": "SoundCloud Full-Track (V-Pop & Chill)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_soundcloud_full",
+        "name": "SoundCloud Full-Track (V-Pop & Chill)",
+        "engine": "musicfree",
+        "role": "audio",
+        "tab": "recommended",
+        "origin": "Open Source · SoundCloud",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_soundcloud_full.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_soundcloud_full.js",
+        "badges": [
+          "V-Pop",
+          "Lofi",
+          "Full Track",
+          "No Preview"
+        ],
+        "description": "SoundCloud bản lọc nghiêm ngặt 100% trọn bài (loại bỏ hoàn toàn bản Go+ preview 30s), ưu tiên V-Pop, Indie, Lofi & Remix Việt."
+      }
+    },
+    {
+      "id": "meine.music.mf_jiosaavn_320k",
+      "kind": "meineMusic",
+      "name": "JioSaavn 320k AAC (Global & Pop)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_jiosaavn_320k",
+        "name": "JioSaavn 320k AAC (Global & Pop)",
+        "engine": "musicfree",
+        "role": "audio",
+        "tab": "international",
+        "origin": "Open Source · JioSaavn",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_jiosaavn_320k.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_jiosaavn_320k.js",
+        "badges": [
+          "320k AAC",
+          "Full Track",
+          "Global"
+        ],
+        "description": "Phát trực tiếp nhạc quốc tế, US-UK & Pop chất lượng cao 320kbps AAC trọn bài, ảnh bìa 500px HD."
+      }
+    },
+    {
+      "id": "meine.music.mf_kuwo_hifi",
+      "kind": "meineMusic",
+      "name": "KuWo Hi-Fi (320k Full)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_kuwo_hifi",
+        "name": "KuWo Hi-Fi (320k Full)",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "lossless",
+        "origin": "Open Source · KuWo",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_kuwo_hifi.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_kuwo_hifi.js",
+        "badges": [
+          "320k",
+          "C-Pop",
+          "Douyin Hot"
+        ],
+        "description": "Kho nhạc Hoa, Douyin Hot, V-Pop & US-UK chất lượng 320k trọn bài (đã lọc bỏ đoạn cắt ngắn)."
+      }
+    },
+    {
+      "id": "meine.music.mf_bilibili_music",
+      "kind": "meineMusic",
+      "name": "Bilibili Audio (OST, Cover & V-Pop)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_bilibili_music",
+        "name": "Bilibili Audio (OST, Cover & V-Pop)",
+        "engine": "musicfree",
+        "role": "audio",
+        "tab": "lossless",
+        "origin": "Open Source · Bilibili",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_bilibili_music.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_bilibili_music.js",
+        "badges": [
+          "Full M4A",
+          "Anime OST",
+          "Cover"
+        ],
+        "description": "Âm thanh Full M4A trực tiếp từ Bilibili — lý tưởng cho Anime OST, bản Cover Acoustic, Piano & nhạc Việt."
+      }
+    },
+    {
+      "id": "meine.music.mf_hearthis_edm",
+      "kind": "meineMusic",
+      "name": "Hearthis.at 320k (Vinahouse & EDM)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_hearthis_edm",
+        "name": "Hearthis.at 320k (Vinahouse & EDM)",
+        "engine": "musicfree",
+        "role": "audio",
+        "tab": "radio",
+        "origin": "Open Source · Hearthis",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_hearthis_edm.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_hearthis_edm.js",
+        "badges": [
+          "320k MP3",
+          "Vinahouse",
+          "DJ Mix"
+        ],
+        "description": "Kho Vinahouse, Remix Việt, EDM & Deep House chất lượng 320kbps MP3 phát trực tiếp trọn bài."
+      }
+    },
+    {
+      "id": "meine.music.mf_vn_radio",
+      "kind": "meineMusic",
+      "name": "Radio Việt Nam 24/7 (Bolero · VOV)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_vn_radio",
+        "name": "Radio Việt Nam 24/7 (Bolero · VOV)",
+        "engine": "musicfree",
+        "role": "audio",
+        "tab": "radio",
+        "origin": "Open Source · RadioBrowser",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_vn_radio.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_vn_radio.js",
+        "badges": [
+          "Live 24/7",
+          "Bolero",
+          "VOV VN"
+        ],
+        "description": "Hơn 35 kênh phát thanh & nhạc sống Việt Nam 24/7 (Zing Bolero, VOV Giao Thông, Acoustic, Lofi & K-Pop)."
+      }
+    },
+    {
+      "id": "meine.music.audius",
+      "kind": "meineMusic",
+      "name": "Audius Hi-Fi 320k",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "audius",
+        "name": "Audius Hi-Fi 320k",
+        "engine": "native",
+        "role": "audio",
+        "tab": "international",
+        "origin": "Native · Audius",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "badges": [
+          "320k MP3",
+          "Full Track",
+          "Indie/EDM"
+        ],
+        "description": "Mạng âm nhạc mã nguồn mở Audius — phát thẳng 320kbps MP3 trọn bài, không quảng cáo, không giới hạn 30s."
+      }
+    },
+    {
+      "id": "meine.music.netease-native",
+      "kind": "meineMusic",
+      "name": "NetEase Native (YRC Word-Sync)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "netease-native",
+        "name": "NetEase Native (YRC Word-Sync)",
+        "engine": "native",
+        "role": "hybrid",
+        "tab": "lossless",
+        "origin": "Native · NetEase",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "badges": [
+          "FLAC/320k",
+          "YRC Word-Sync"
+        ],
+        "description": "Trình phát NetEase tích hợp sẵn giải mã FLAC/320k trọn bài qua LX Hi-Fi và lời bài hát đồng bộ từng chữ YRC."
+      }
+    },
+    {
+      "id": "meine.music.deezer",
+      "kind": "meineMusic",
+      "name": "Deezer Charts (Auto Full-Track)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "deezer",
+        "name": "Deezer Charts (Auto Full-Track)",
+        "engine": "native",
+        "role": "audio",
+        "tab": "international",
+        "origin": "Native · Deezer",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "badges": [
+          "Charts",
+          "Auto 320k"
+        ],
+        "description": "Bảng xếp hạng Deezer quốc tế — tự động khớp bản đầy đủ 320k/FLAC qua bộ giải mã Meine Hi-Fi."
+      }
+    },
+    {
+      "id": "meine.music.soundcloud",
+      "kind": "meineMusic",
+      "name": "SoundCloud Native",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "soundcloud",
+        "name": "SoundCloud Native",
+        "engine": "native",
+        "role": "audio",
+        "tab": "international",
+        "origin": "Native · SoundCloud",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "badges": [
+          "Trending",
+          "HLS"
+        ],
+        "description": "Khám phá âm nhạc cộng đồng từ SoundCloud (ưu tiên dùng SoundCloud Full-Track phía trên để lọc sạch bản Go+ 30s)."
+      }
+    },
+    {
+      "id": "meine.music.mf_joox",
+      "kind": "meineMusic",
+      "name": "JOOX Music (Châu Á)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_joox",
+        "name": "JOOX Music (Châu Á)",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "international",
+        "origin": "MusicFree · JOOX",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_joox.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_joox.js",
+        "badges": [
+          "Châu Á",
+          "Full MP3"
+        ],
+        "description": "Kho nhạc châu Á, K-Pop, C-Pop & quốc tế phát trực tiếp bản MP3 đầy đủ từ JOOX."
+      }
+    },
+    {
+      "id": "meine.music.mf_qq",
+      "kind": "meineMusic",
+      "name": "QQ Music (C-Pop & OST)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_qq",
+        "name": "QQ Music (C-Pop & OST)",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "lossless",
+        "origin": "MusicFree · QQ",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_qq.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_qq.js",
+        "badges": [
+          "C-Pop",
+          "OST"
+        ],
+        "description": "Kho nhạc Hoa ngữ, nhạc phim Trung Quốc & Pop từ QQ Music."
+      }
+    },
+    {
+      "id": "meine.music.mf_cctv",
+      "kind": "meineMusic",
+      "name": "CCTV Music Live (HLS)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_cctv",
+        "name": "CCTV Music Live (HLS)",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "radio",
+        "origin": "MusicFree · CCTV",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_cctv.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_cctv.js",
+        "badges": [
+          "Live HLS",
+          "Sân Khấu"
+        ],
+        "description": "Các màn trình diễn sân khấu & bảng xếp hạng âm nhạc phát trực tiếp chuẩn HLS."
+      }
+    },
+    {
+      "id": "meine.music.mf_djcsj",
+      "kind": "meineMusic",
+      "name": "DJ Club & Nonstop (Vina/Club)",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_djcsj",
+        "name": "DJ Club & Nonstop (Vina/Club)",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "radio",
+        "origin": "MusicFree · DJ",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_djcsj.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_djcsj.js",
+        "badges": [
+          "DJ Mix",
+          "Full Set"
+        ],
+        "description": "Kho nhạc DJ, Vina Bounce & Club Mix trọn set chất lượng cao."
+      }
+    },
+    {
+      "id": "meine.music.mf_meilidj",
+      "kind": "meineMusic",
+      "name": "MeiLi DJ Club Mix",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_meilidj",
+        "name": "MeiLi DJ Club Mix",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "radio",
+        "origin": "MusicFree · DJ",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_meilidj.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_meilidj.js",
+        "badges": [
+          "DJ Mix",
+          "MP3"
+        ],
+        "description": "Tuyển tập DJ Club & remix sôi động trọn bài."
+      }
+    },
+    {
+      "id": "meine.music.mf_spacedj",
+      "kind": "meineMusic",
+      "name": "Space DJ Electronic",
+      "category": "Âm Nhạc",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_spacedj",
+        "name": "Space DJ Electronic",
+        "engine": "musicfree",
+        "role": "hybrid",
+        "tab": "radio",
+        "origin": "MusicFree · DJ",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "mf_spacedj.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_spacedj.js",
+        "badges": [
+          "EDM",
+          "Full MP3"
+        ],
+        "description": "Nhạc điện tử EDM & remix tốc độ cao từ Space DJ."
+      }
+    },
+    {
+      "id": "meine.music.lx_meine_hifi",
+      "kind": "meineMusic",
+      "name": "Meine Hi-Fi Resolver (FLAC · 320k)",
+      "category": "Resolver",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "lx_meine_hifi",
+        "name": "Meine Hi-Fi Resolver (FLAC · 320k)",
+        "engine": "lx",
+        "role": "resolver",
+        "tab": "lossless",
+        "origin": "Meine · Hi-Fi Resolver",
+        "version": "1.0.0",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "lx_meine_hifi.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/lx_meine_hifi.js",
+        "badges": [
+          "FLAC",
+          "320k",
+          "No Preview",
+          "Multi-Engine"
+        ],
+        "description": "Bộ giải mã nhạc trọn bài đa tầng (KXWA FLAC/320k + Bileizhen Hi-Fi + SoundCloud Strict Full), kiểm tra kích thước tệp để loại bỏ hoàn toàn preview 30s."
+      }
+    },
+    {
+      "id": "meine.music.lx_xinghai",
+      "kind": "meineMusic",
+      "name": "LX · XingHai Hi-Fi (FLAC · 320k)",
+      "category": "Resolver",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "lx_xinghai",
+        "name": "LX · XingHai Hi-Fi (FLAC · 320k)",
+        "engine": "lx",
+        "role": "resolver",
+        "tab": "lossless",
+        "origin": "LX · XingHai",
+        "version": "3.2.23",
+        "defaultKind": "music",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "file": "lx_xinghai.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/lx_xinghai.js",
+        "badges": [
+          "FLAC",
+          "320k",
+          "WY/KW"
+        ],
+        "description": "Bộ giải mã nguồn mở XingHai hỗ trợ NetEase & KuWo chất lượng cao đến FLAC 24-bit."
+      }
+    },
+    {
+      "id": "vbook-e8c93a5265",
+      "kind": "vbookJS",
+      "name": "Kenh Truyen Ma",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/kenhtruyenma.zip",
+        "sourceURL": "https://kenhtruyenma.com",
+        "baseURL": "https://kenhtruyenma.com",
+        "pluginType": "audio",
+        "pluginName": "Kenh Truyen Ma",
+        "locale": "vi_VN",
+        "defaultKind": "music",
+        "nsfw": false,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe truyện ma, truyện audio, sách nói online miễn phí."
+      }
+    },
+    {
+      "id": "vbook-3e42a633bb",
+      "kind": "vbookJS",
+      "name": "Zing Audio",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/zingaudio/plugin.zip",
+        "sourceURL": "https://zingaudio.org",
+        "baseURL": "https://zingaudio.org",
+        "pluginType": "audio",
+        "pluginName": "Zing Audio",
+        "locale": "vi_VN",
+        "defaultKind": "music",
+        "nsfw": false,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe truyện audio chọn lọc từ Zing Audio"
+      }
+    },
+    {
+      "id": "vbook-93c343a162",
+      "kind": "vbookJS",
+      "name": "Machu Team",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/audio/machuteam/plugin.zip",
+        "sourceURL": "https://machuteam.vn",
+        "baseURL": "https://machuteam.vn",
+        "pluginType": "audio",
+        "pluginName": "Machu Team",
+        "locale": "vi_VN",
+        "defaultKind": "music",
+        "nsfw": false,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe audio từ machuteam"
+      }
+    },
+    {
+      "id": "vbook-168d18ce0f",
+      "kind": "vbookJS",
+      "name": "ASMR One",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrone/plugin.zip",
+        "sourceURL": "https://asmr.one",
+        "baseURL": "https://asmr.one",
+        "pluginType": "audio",
+        "pluginName": "ASMR One",
+        "locale": "ja",
+        "defaultKind": "music",
+        "nsfw": false,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe ASMR / drama CD từ asmr.one (kèm phụ đề lrc/vtt khi có)"
+      }
+    },
+    {
+      "id": "vbook-05bbc96c00",
+      "kind": "vbookJS",
+      "name": "ASMR Moon (1)",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/asmrmoon/plugin.zip",
+        "sourceURL": "https://asmrmoon.com",
+        "baseURL": "https://asmrmoon.com",
+        "pluginType": "audio",
+        "pluginName": "ASMR Moon (1)",
+        "locale": "zh_CN",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe/xem ASMR online từ asmrmoon.com (中/日韩/English). Tự nhận audio hay video cho từng album, không cần đăng nhập."
+      }
+    },
+    {
+      "id": "vbook-1dfb13effc",
+      "kind": "vbookJS",
+      "name": "ASMR+18",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmr18/plugin.zip",
+        "sourceURL": "https://asmr18.fans",
+        "baseURL": "https://asmr18.fans",
+        "pluginType": "audio",
+        "pluginName": "ASMR+18",
+        "locale": "ja",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe ASMR / drama CD tiếng Nhật (DLsite) từ asmr18.fans"
+      }
+    },
+    {
+      "id": "vbook-4035572747",
+      "kind": "vbookJS",
+      "name": "ASMRchive",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrchive/plugin.zip",
+        "sourceURL": "https://asmrchive.moe",
+        "baseURL": "https://asmrchive.moe",
+        "pluginType": "audio",
+        "pluginName": "ASMRchive",
+        "locale": "en",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Kho lưu trữ ASMR của VTuber (YouTube, Twitch, rplay) từ asmrchive.moe"
+      }
+    },
+    {
+      "id": "vbook-90c9933ad2",
+      "kind": "vbookJS",
+      "name": "ASMR基佬中心",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrgay/plugin.zip",
+        "sourceURL": "https://www.asmrgay.com",
+        "baseURL": "https://www.asmrgay.com",
+        "pluginType": "audio",
+        "pluginName": "ASMR基佬中心",
+        "locale": "zh",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Kho audio ASMR / 中文音声 / 同人音声 trên asmrgay.com (OpenList)"
+      }
+    },
+    {
+      "id": "vbook-6bacfbeecd",
+      "kind": "vbookJS",
+      "name": "Frostedsakura Stash",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/frostedsakura/plugin.zip",
+        "sourceURL": "https://stash.frostedsakura.my.id",
+        "baseURL": "https://stash.frostedsakura.my.id",
+        "pluginType": "audio",
+        "pluginName": "Frostedsakura Stash",
+        "locale": "en",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Kho ASMR / stream VTuber trên stash.frostedsakura.my.id (OpenList)"
+      }
+    },
+    {
+      "id": "vbook-e1df98c1a8",
+      "kind": "vbookJS",
+      "name": "Hentai ASMR (1)",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/hentaiasmr/plugin.zip",
+        "sourceURL": "https://hentaiasmr.moe",
+        "baseURL": "https://hentaiasmr.moe",
+        "pluginType": "audio",
+        "pluginName": "Hentai ASMR (1)",
+        "locale": "ja",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe ASMR / drama CD 18+ tiếng Nhật (kèm EN, 中文) từ hentaiasmr.moe"
+      }
+    },
+    {
+      "id": "vbook-e5797edda4",
+      "kind": "vbookJS",
+      "name": "Japanese ASMR",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/japaneseasmr/plugin.zip",
+        "sourceURL": "https://japaneseasmr.com",
+        "baseURL": "https://japaneseasmr.com",
+        "pluginType": "audio",
+        "pluginName": "Japanese ASMR",
+        "locale": "ja",
+        "defaultKind": "music",
+        "nsfw": true,
+        "defaultAudioMode": "spokenWord",
+        "description": "Nghe ASMR / drama CD tiếng Nhật từ japaneseasmr.com"
+      }
+    },
+    {
+      "id": "hp.hentaiasmr",
+      "kind": "hentaiPark",
+      "name": "Hentai ASMR (2)",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "hentaiasmr",
+        "name": "Hentai ASMR",
+        "type": "voice",
+        "category": "asmr",
+        "file": "hentaiasmr.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/hentaiasmr.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "中文配音与汉化同人音声，支持多轨字幕",
+        "version": "0.0.4",
+        "nsfw": true,
+        "defaultKind": "music",
+        "defaultAudioMode": "spokenWord"
+      }
+    },
+    {
+      "id": "hp.asmrhoney",
+      "kind": "hentaiPark",
+      "name": "ASMRHoney",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "asmrhoney",
+        "name": "ASMRHoney",
+        "type": "voice",
+        "category": "asmr",
+        "file": "asmrhoney.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/asmrhoney.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "中文与多语 ASMR 音视频，支持创作者和标签筛选",
+        "version": "0.0.5",
+        "nsfw": true,
+        "defaultKind": "music",
+        "defaultAudioMode": "spokenWord"
+      }
+    },
+    {
+      "id": "hp.literotica_audio",
+      "kind": "hentaiPark",
+      "name": "Literotica Audio",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "literotica_audio",
+        "name": "Literotica Audio",
+        "type": "voice",
+        "category": "asmr",
+        "file": "literotica_audio.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/literotica_audio.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "英语原创音声与有声故事，支持排行和搜索",
+        "version": "0.0.3",
+        "nsfw": true,
+        "defaultKind": "music",
+        "defaultAudioMode": "spokenWord"
+      }
+    },
+    {
+      "id": "hp.jasmr",
+      "kind": "hentaiPark",
+      "name": "JASMR",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "jasmr",
+        "name": "JASMR",
+        "type": "voice",
+        "category": "asmr",
+        "file": "jasmr.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/jasmr.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "日语同人音声与视频，外挂字幕暂不可用",
+        "version": "0.0.3",
+        "nsfw": true,
+        "defaultKind": "music",
+        "defaultAudioMode": "spokenWord"
+      }
+    },
+    {
+      "id": "hp.asmrgay",
+      "kind": "hentaiPark",
+      "name": "ASMR Gay",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "asmrgay",
+        "name": "ASMR Gay",
+        "type": "voice",
+        "category": "asmr",
+        "file": "asmrgay.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/asmrgay.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "中文及汉化音声归档，支持多层目录与搜索",
+        "version": "0.0.4",
+        "nsfw": true,
+        "defaultKind": "music",
+        "defaultAudioMode": "spokenWord"
+      }
+    },
+    {
+      "id": "hp.asmrmoon",
+      "kind": "hentaiPark",
+      "name": "ASMR Moon (2)",
+      "category": "Truyện Audio & ASMR",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "asmrmoon",
+        "name": "ASMR Moon",
+        "type": "voice",
+        "category": "asmr",
+        "file": "asmrmoon.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/asmrmoon.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "中文、日韩与英语音声归档，支持多层目录与搜索",
+        "version": "0.0.4",
+        "nsfw": true,
+        "defaultKind": "music",
+        "defaultAudioMode": "spokenWord"
+      }
+    }
+  ],
+  "mirrors": [
+    "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/catalog/am-thanh.json"
+  ],
+  "catalog": []
+}

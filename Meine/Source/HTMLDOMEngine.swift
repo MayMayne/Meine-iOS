@@ -49,6 +49,31 @@ final class HTMLNode: @unchecked Sendable {
         return nil
     }
 
+    /// Deep-clones this node and its subtree with detached `parent = nil`, pinning `resolvedBaseURL`
+    /// so `.absUrl(...)`, `.attr(...)`, and `.select(...).remove()` on cloned nodes never mutate the original DOM.
+    func deepClone() -> HTMLNode {
+        func cloneRecursive(_ node: HTMLNode, isRoot: Bool) -> HTMLNode {
+            let copy = HTMLNode(
+                kind: node.kind,
+                attributes: node.attributes,
+                parent: nil,
+                children: [],
+                baseURL: isRoot ? node.resolvedBaseURL : node.baseURL
+            )
+            copy.isRemoved = node.isRemoved
+            if !node.children.isEmpty {
+                copy.children.reserveCapacity(node.children.count)
+                for child in node.children {
+                    let clonedChild = cloneRecursive(child, isRoot: false)
+                    clonedChild.parent = copy
+                    copy.children.append(clonedChild)
+                }
+            }
+            return copy
+        }
+        return cloneRecursive(self, isRoot: true)
+    }
+
     func attr(_ name: String) -> String {
         let lower = name.lowercased()
         if lower.hasPrefix("abs:") {

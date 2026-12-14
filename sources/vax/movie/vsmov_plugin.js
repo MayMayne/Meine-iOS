@@ -94,21 +94,16 @@ function getUrlList(slug, filtersJson) {
             } catch (jsonErr) {}
         }
 
-        // 3. Ghép URL an toàn với BASEURL
-        if(path.indexOf("/danh-sach/phim-le") > -1 || path.indexOf("/danh-sach/phim-bo") > -1 || path.indexOf("/danh-sach/thuyet-minh") > -1 || path.indexOf("/danh-sach/long-tieng") > -1){
-            var resultUrl = BASEURL;
-        }
-        else{
-            var resultUrl = BASEAPI;
-        }
-        
+        // 3. Ghép URL an toàn với BASEAPI (JSON API vsmov.com/api/danh-sach/*)
+        var resultUrl = BASEAPI;
         if (path) {
-            resultUrl += (path.indexOf("/") === 0 ? "" : "/") + path;
+            var cleanPath = path.replace(/\/+$/, "");
+            resultUrl += (cleanPath.indexOf("/") === 0 ? "" : "/") + cleanPath;
         }
 
         // 4. Ghép tham số phân trang page (tự động nhận biết ? hay &)
         if (page > 0 && resultUrl.indexOf("page=") === -1) {
-            resultUrl += "?page=" + page;
+            resultUrl += (resultUrl.indexOf("?") === -1 ? "?" : "&") + "page=" + page;
         }
 
         // 5. Làm sạch dấu // thừa ở path (giữ nguyên https://)

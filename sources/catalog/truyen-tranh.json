@@ -1,0 +1,1271 @@
+{
+  "id": "meine.catalog.manga",
+  "name": "Meine · Truyện Tranh",
+  "version": "5.45",
+  "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-tranh.json",
+  "passwordProtected": false,
+  "design": {
+    "eyebrow": "MEINE CATALOG · TRUYEN TRANH",
+    "tagline": "KhoTruyện API · Keiyoushi Web · vBook Manga/Manhwa/Manhua tổng hợp",
+    "iconSymbol": "books.vertical.fill",
+    "accentHex": "#FF6740",
+    "fontStyle": "editorialSerif",
+    "cardStyle": "glass",
+    "defaultLayout": "grid3",
+    "layoutPreset": "bookshelf3Col"
+  },
+  "upstreams": [
+    {
+      "id": "khotruyen-manga-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Truyện Tranh (API VI)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_manga.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "manga",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Truyện Tranh (API VI)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-dualeotruyen-web",
+      "kind": "wpManga",
+      "name": "Dưa Leo Truyện (Web VI) (1)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://dualeotruyenzp.com",
+        "mirrors": [
+          "https://dualeotruyenxm.com",
+          "https://dualeotruyentj.com"
+        ],
+        "lang": "vi",
+        "sourceName": "Dưa Leo Truyện (Web VI) (1)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-nhattruyen-web",
+      "kind": "wpManga",
+      "name": "Nhật Truyện (Web VI)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://nhattruyenqq.com",
+        "lang": "vi",
+        "sourceName": "Nhật Truyện (Web VI)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-nettruyen-web",
+      "kind": "wpManga",
+      "name": "NetTruyen (Web VI) (1)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://nettruyenar.com",
+        "mirrors": [
+          "https://nettruyenviet10.com"
+        ],
+        "lang": "vi",
+        "sourceName": "NetTruyen (Web VI) (1)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-truyenqq-web",
+      "kind": "wpManga",
+      "name": "TruyệnQQ (Web VI) (1)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://truyenqqko.com",
+        "mirrors": [
+          "https://truyenqqgo.com"
+        ],
+        "lang": "vi",
+        "sourceName": "TruyệnQQ (Web VI) (1)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-cotruyenday-vi",
+      "kind": "wpManga",
+      "name": "CoTruyenDay (Web VI)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://cotruyenday1.com",
+        "lang": "vi",
+        "sourceName": "CoTruyenDay (Web VI)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-cuutruyen-vi",
+      "kind": "cuutruyen",
+      "name": "Cứu Truyện (API VI) (1)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "baseURL": "https://cuutruyen.net/api/v2",
+        "mirrors": [
+          "https://hetcuutruyen.net/api/v2"
+        ],
+        "lang": "vi",
+        "sourceName": "Cứu Truyện (API VI) (1)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-mangadex-vi",
+      "kind": "mangadex",
+      "name": "MangaDex (API VI · Tạm tắt) (1)",
+      "category": "Truyện tranh",
+      "enabled": false,
+      "config": {
+        "baseURL": "https://api.mangadex.org",
+        "lang": "vi",
+        "sourceName": "MangaDex (API VI · Tạm tắt) (1)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "keiyoushi-mangadex-en",
+      "kind": "mangadex",
+      "name": "MangaDex (API EN · Tạm tắt) (2)",
+      "category": "Truyện tranh",
+      "enabled": false,
+      "config": {
+        "baseURL": "https://api.mangadex.org",
+        "lang": "en",
+        "sourceName": "MangaDex (API EN · Tạm tắt) (2)"
+      },
+      "isNSFW": false
+    },
+    {
+      "id": "vbook-f89329de54",
+      "kind": "vbookJS",
+      "name": "Cứu Truyện (2)",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/cuutruyen.zip",
+        "sourceURL": "https://cuutruyen.net",
+        "baseURL": "https://cuutruyen.net",
+        "pluginType": "comic",
+        "pluginName": "Cứu Truyện (2)",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang Cứu Truyện"
+      }
+    },
+    {
+      "id": "vbook-8c40f4b1f0",
+      "kind": "vbookJS",
+      "name": "Destin Team",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/destinteam/plugin.zip",
+        "sourceURL": "https://deiunghe.com/",
+        "baseURL": "https://deiunghe.com/",
+        "pluginType": "comic",
+        "pluginName": "Destin Team",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên Destin Team."
+      }
+    },
+    {
+      "id": "vbook-57bab79d77",
+      "kind": "vbookJS",
+      "name": "NetTruyenViet",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/nettruyenviet.zip",
+        "sourceURL": "https://nettruyenar.com",
+        "baseURL": "https://nettruyenar.com",
+        "pluginType": "comic",
+        "pluginName": "NetTruyenViet",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang nettruyenviet.com"
+      }
+    },
+    {
+      "id": "vbook-37b9362c8c",
+      "kind": "vbookJS",
+      "name": "Yurineko",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/yurineko/plugin.zip",
+        "sourceURL": "https://yurinekoz.com/",
+        "baseURL": "https://yurinekoz.com/",
+        "pluginType": "comic",
+        "pluginName": "Yurineko",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Doc truyen tren trang Yurineko"
+      }
+    },
+    {
+      "id": "vbook-b150ee8261",
+      "kind": "vbookJS",
+      "name": "CBunu Comic",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/cbunu/plugin.zip",
+        "sourceURL": "https://cucbongunu.com/",
+        "baseURL": "https://cucbongunu.com/",
+        "pluginType": "comic",
+        "pluginName": "CBunu Comic",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên CBunu"
+      }
+    },
+    {
+      "id": "vbook-fb9a3562e5",
+      "kind": "vbookJS",
+      "name": "Comicland",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/comicland/plugin.zip",
+        "sourceURL": "https://comicland.org",
+        "baseURL": "https://comicland.org",
+        "pluginType": "comic",
+        "pluginName": "Comicland",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Doc truyen tranh tren Comicland"
+      }
+    },
+    {
+      "id": "vbook-6196b4d6c5",
+      "kind": "vbookJS",
+      "name": "Dưa Leo truyện (2)",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/dualeotruyen/plugin.zip",
+        "sourceURL": "https://dualeotruyenzp.com",
+        "baseURL": "https://dualeotruyenzp.com",
+        "pluginType": "comic",
+        "pluginName": "Dưa Leo truyện (2)",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên dualeotruyen"
+      }
+    },
+    {
+      "id": "vbook-ba6b3a68fc",
+      "kind": "vbookJS",
+      "name": "municipiodaboavista.com",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/municipiodaboavista_com.zip",
+        "sourceURL": "https://www.municipiodaboavista.com",
+        "baseURL": "https://www.municipiodaboavista.com",
+        "pluginType": "comic",
+        "pluginName": "municipiodaboavista.com",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh từ NetTruyen"
+      }
+    },
+    {
+      "id": "vbook-9a7f749742",
+      "kind": "vbookJS",
+      "name": "truyentuoitho",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/truyentuoitho/plugin.zip",
+        "sourceURL": "https://truyentuoitho.com/",
+        "baseURL": "https://truyentuoitho.com/",
+        "pluginType": "comic",
+        "pluginName": "truyentuoitho",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên truyentuoitho.com"
+      }
+    },
+    {
+      "id": "vbook-71950a48fa",
+      "kind": "vbookJS",
+      "name": "Ưng Tỷ Comics",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/ungtycomics/plugin.zip",
+        "sourceURL": "https://ungtycomics.net/",
+        "baseURL": "https://ungtycomics.net/",
+        "pluginType": "comic",
+        "pluginName": "Ưng Tỷ Comics",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang Ưng Tỷ Comics"
+      }
+    },
+    {
+      "id": "vbook-4e49db313e",
+      "kind": "vbookJS",
+      "name": "Sany Team",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/sanyteam/plugin.zip",
+        "sourceURL": "https://teamsany.com/",
+        "baseURL": "https://teamsany.com/",
+        "pluginType": "comic",
+        "pluginName": "Sany Team",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang Sany Team"
+      }
+    },
+    {
+      "id": "vbook-d849256099",
+      "kind": "vbookJS",
+      "name": "ZetTruyen",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hieu45666/vbook_ext@main/ZetTruyen/plugin.zip",
+        "sourceURL": "https://www.zettruyen6.com",
+        "baseURL": "https://www.zettruyen6.com",
+        "pluginType": "comic",
+        "pluginName": "ZetTruyen",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang ZetTruyen"
+      }
+    },
+    {
+      "id": "vbook-c5d52454dc",
+      "kind": "vbookJS",
+      "name": "Navy Team Comic",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/navyteamn-comic/plugin.zip",
+        "sourceURL": "https://navyteams.com/",
+        "baseURL": "https://navyteams.com/",
+        "pluginType": "comic",
+        "pluginName": "Navy Team Comic",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên Navy Team"
+      }
+    },
+    {
+      "id": "vbook-0afd6731aa",
+      "kind": "vbookJS",
+      "name": "tusachxinhxinh",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/tusachxinhxinh/plugin.zip",
+        "sourceURL": "https://tusachxinhxinh12.online/",
+        "baseURL": "https://tusachxinhxinh12.online/",
+        "pluginType": "comic",
+        "pluginName": "tusachxinhxinh",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Doc truyen tranh tren Tu Sach Xinh Xinh"
+      }
+    },
+    {
+      "id": "vbook-e08f064b4b",
+      "kind": "vbookJS",
+      "name": "Jelly Comics",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/jellycomics/plugin.zip",
+        "sourceURL": "https://jellycomics.online/",
+        "baseURL": "https://jellycomics.online/",
+        "pluginType": "comic",
+        "pluginName": "Jelly Comics",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang Jelly Comics"
+      }
+    },
+    {
+      "id": "vbook-e4029325ba",
+      "kind": "vbookJS",
+      "name": "mangadistrict",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/mangadistrict.zip",
+        "sourceURL": "https://mangadistrict.com",
+        "baseURL": "https://mangadistrict.com",
+        "pluginType": "comic",
+        "pluginName": "mangadistrict",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang men18"
+      }
+    },
+    {
+      "id": "vbook-f2a1a69812",
+      "kind": "vbookJS",
+      "name": "Truyện QQ (2)",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/truyen_qq.zip",
+        "sourceURL": "https://truyenqqko.com",
+        "baseURL": "https://truyenqqko.com",
+        "pluginType": "comic",
+        "pluginName": "Truyện QQ (2)",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang Truyện QQ"
+      }
+    },
+    {
+      "id": "vbook-999228017b",
+      "kind": "vbookJS",
+      "name": "TruyenVN",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/truyenvn/plugin.zip",
+        "sourceURL": "https://truyenvn.my",
+        "baseURL": "https://truyenvn.my",
+        "pluginType": "comic",
+        "pluginName": "TruyenVN",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên trang TruyenVN"
+      }
+    },
+    {
+      "id": "vbook-72ce0ee3b6",
+      "kind": "vbookJS",
+      "name": "TruyenGG",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/comic/truyenggvn_ok/plugin.zip",
+        "sourceURL": "https://truyenggvn.com",
+        "baseURL": "https://truyenggvn.com",
+        "pluginType": "comic",
+        "pluginName": "TruyenGG",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "TruyenGGVN - Đọc truyện tranh Manhwa, Manhua, Manga Online"
+      }
+    },
+    {
+      "id": "vbook-9edfaed494",
+      "kind": "vbookJS",
+      "name": "nettruyen (2)",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/nettruyen/plugin.zip",
+        "sourceURL": "https://hinettruyen.com",
+        "baseURL": "https://hinettruyen.com",
+        "pluginType": "comic",
+        "pluginName": "nettruyen (2)",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang Nettruyen"
+      }
+    },
+    {
+      "id": "vbook-c4e5cf9efe",
+      "kind": "vbookJS",
+      "name": "TVKH",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/bananacoo/plugin.zip",
+        "sourceURL": "https://bananacoo.com/",
+        "baseURL": "https://bananacoo.com/",
+        "pluginType": "comic",
+        "pluginName": "TVKH",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên TVKH/Bananacoo."
+      }
+    },
+    {
+      "id": "vbook-cf97c8d7e1",
+      "kind": "vbookJS",
+      "name": "ThienThaiTruyen",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/madokalb112/vbook-ext@main/thienthaitruyen/plugin.zip",
+        "sourceURL": "https://thienthaitruyen17.com",
+        "baseURL": "https://thienthaitruyen17.com",
+        "pluginType": "comic",
+        "pluginName": "ThienThaiTruyen",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện tranh trên ThienThaiTruyen"
+      }
+    },
+    {
+      "id": "vbook-d7fc73384f",
+      "kind": "vbookJS",
+      "name": "Weeb Central",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/weeb_central.zip",
+        "sourceURL": "https://weebcentral.com",
+        "baseURL": "https://weebcentral.com",
+        "pluginType": "comic",
+        "pluginName": "Weeb Central",
+        "locale": "en",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Read manga, manhwa and manhua on Weeb Central"
+      }
+    },
+    {
+      "id": "vbook-003f740174",
+      "kind": "vbookJS",
+      "name": "Omega Scans",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/omegascans/plugin.zip",
+        "sourceURL": "https://omegascans.org",
+        "baseURL": "https://omegascans.org",
+        "pluginType": "comic",
+        "pluginName": "Omega Scans",
+        "locale": "en_EN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên trang omegascans.org"
+      }
+    },
+    {
+      "id": "vbook-558361cd64",
+      "kind": "vbookJS",
+      "name": "Rolia Scan",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/roliascan.zip",
+        "sourceURL": "https://roliascan.com",
+        "baseURL": "https://roliascan.com",
+        "pluginType": "comic",
+        "pluginName": "Rolia Scan",
+        "locale": "en",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc manga, manhwa, manhua tiếng Anh từ Rolia Scan"
+      }
+    },
+    {
+      "id": "vbook-759a4f7cc3",
+      "kind": "vbookJS",
+      "name": "ManhwaBuddy",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/manhwabuddy.com.zip",
+        "sourceURL": "https://manhwabuddy.com",
+        "baseURL": "https://manhwabuddy.com",
+        "pluginType": "comic",
+        "pluginName": "ManhwaBuddy",
+        "locale": "en_US",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Read comics on manhwabuddy.com"
+      }
+    },
+    {
+      "id": "vbook-ffcdd8d6eb",
+      "kind": "vbookJS",
+      "name": "WebtoonScan",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/YomiHub-Project/YomiHub-Extension-Repo@main/repo/vbook/webtoonscan.zip",
+        "sourceURL": "https://webtoonscan.org",
+        "baseURL": "https://webtoonscan.org",
+        "pluginType": "comic",
+        "pluginName": "WebtoonScan",
+        "locale": "en_US",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "WebtoonScan — YomiHub Extension Repo"
+      }
+    },
+    {
+      "id": "vbook-5f6fc87d4f",
+      "kind": "vbookJS",
+      "name": "JulyComic",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/julycomics/plugin.zip",
+        "sourceURL": "https://julycomics.site",
+        "baseURL": "https://julycomics.site",
+        "pluginType": "comic",
+        "pluginName": "JulyComic",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": false,
+        "description": "Đọc truyện trên JulyComic. Ext tự lấy token đăng nhập nếu có, gửi flag 18+ và tự gọi xác nhận 18+ khi có tài khoản. Search `token:<Bearer token>` để nhập nhanh token, `token:clear` xóa token đang lưu."
+      }
+    },
+    {
+      "id": "hp.danbooru",
+      "kind": "hentaiPark",
+      "name": "Danbooru",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "danbooru",
+        "name": "Danbooru",
+        "type": "comic",
+        "category": "illustration",
+        "file": "danbooru.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/danbooru.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "二次元图片图集，保留站内安全、擦边与 R18 分级",
+        "version": "0.0.9",
+        "nsfw": false,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.yandere",
+      "kind": "hentaiPark",
+      "name": "yande.re",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "yandere",
+        "name": "yande.re",
+        "type": "comic",
+        "category": "illustration",
+        "file": "yandere.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/yandere.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "成人插画图库，支持评分排序、搜索与原图",
+        "version": "0.0.11",
+        "nsfw": false,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.gelbooru",
+      "kind": "hentaiPark",
+      "name": "Gelbooru",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "gelbooru",
+        "name": "Gelbooru",
+        "type": "comic",
+        "category": "illustration",
+        "file": "gelbooru.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/gelbooru.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "成人美图画廊，支持评分排序、搜索与原图",
+        "version": "0.0.12",
+        "nsfw": false,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.pixiv",
+      "kind": "hentaiPark",
+      "name": "Pixiv",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "pixiv",
+        "name": "Pixiv",
+        "type": "comic",
+        "category": "other",
+        "file": "pixiv.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/pixiv.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "插画与漫画社区，支持个性化推荐、排行、搜索和多页原图阅读",
+        "version": "0.0.15",
+        "nsfw": false,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "vbook-62855e2a32",
+      "kind": "vbookJS",
+      "name": "DouJins",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/doujins/plugin.zip",
+        "sourceURL": "https://doujins.com",
+        "baseURL": "https://doujins.com",
+        "pluginType": "comic",
+        "pluginName": "DouJins",
+        "locale": "en_EN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên trang doujins.com"
+      }
+    },
+    {
+      "id": "vbook-a10f0fc84a",
+      "kind": "vbookJS",
+      "name": "NetTruyen18",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/comic/nettruyen18_ok/plugin.zip",
+        "sourceURL": "https://nettruyen18.com",
+        "baseURL": "https://nettruyen18.com",
+        "pluginType": "comic",
+        "pluginName": "NetTruyen18",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "NetTruyen18 - truyện tranh online"
+      }
+    },
+    {
+      "id": "khotruyen-hentai-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Hentai 18+ (API)",
+      "category": "Truyện tranh 18+",
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_hentai.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "manga",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Hentai 18+ (API)",
+        "nsfw": true
+      },
+      "isNSFW": true
+    },
+    {
+      "id": "vbook-850adfa95a",
+      "kind": "vbookJS",
+      "name": "Hắc Ám Chi Các",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/hacamchicac/plugin.zip",
+        "sourceURL": "https://haccbl.xyz/",
+        "baseURL": "https://haccbl.xyz/",
+        "pluginType": "comic",
+        "pluginName": "Hắc Ám Chi Các",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên web Hắc Ám Chi Các"
+      }
+    },
+    {
+      "id": "vbook-83cfd820f2",
+      "kind": "vbookJS",
+      "name": "Đọc Truyện Tranh BL",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/doctruyentranhbl/plugin.zip",
+        "sourceURL": "https://truyentranhbl.com/",
+        "baseURL": "https://truyentranhbl.com/",
+        "pluginType": "comic",
+        "pluginName": "Đọc Truyện Tranh BL",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện tranh BL tại doctruyentranhbl"
+      }
+    },
+    {
+      "id": "vbook-f0e33897b3",
+      "kind": "vbookJS",
+      "name": "cartoon18",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/cartoon18.zip",
+        "sourceURL": "https://www.cartoon18.com/",
+        "baseURL": "https://www.cartoon18.com/",
+        "pluginType": "comic",
+        "pluginName": "cartoon18",
+        "locale": "zh_CN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên trang cartoon18"
+      }
+    },
+    {
+      "id": "vbook-b600d38959",
+      "kind": "vbookJS",
+      "name": "LoppyToon -18+",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/loppytoon.zip",
+        "sourceURL": "https://loppytoonn.com",
+        "baseURL": "https://loppytoonn.com",
+        "pluginType": "comic",
+        "pluginName": "LoppyToon -18+",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "LoppyToon - Truyện tranh & tiểu thuyết 18+"
+      }
+    },
+    {
+      "id": "vbook-d51d6321ec",
+      "kind": "vbookJS",
+      "name": "HentaiVN",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/hentaivnreal.com.zip",
+        "sourceURL": "https://hentaivnreal.com",
+        "baseURL": "https://hentaivnreal.com",
+        "pluginType": "comic",
+        "pluginName": "HentaiVN",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên trang hentaivnreal.com"
+      }
+    },
+    {
+      "id": "vbook-4867bc91bd",
+      "kind": "vbookJS",
+      "name": "HentaiVN-live",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/hentaivnx_live.zip",
+        "sourceURL": "https://www.hentaivnx.live",
+        "baseURL": "https://www.hentaivnx.live",
+        "pluginType": "comic",
+        "pluginName": "HentaiVN-live",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên trang Truyện Hentaivnx.live"
+      }
+    },
+    {
+      "id": "vbook-8349c622be",
+      "kind": "vbookJS",
+      "name": "SayHentaiBaby -18+",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/comic/sayhentaibaby/plugin.zip",
+        "sourceURL": "https://sayhentai.site",
+        "baseURL": "https://sayhentai.site",
+        "pluginType": "comic",
+        "pluginName": "SayHentaiBaby -18+",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "SayHentai Baby - Doc truyen hentai -18+ online"
+      }
+    },
+    {
+      "id": "vbook-7aa0386d4a",
+      "kind": "vbookJS",
+      "name": "VinaHentai",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/vinahentai.bond.zip",
+        "sourceURL": "https://vinahentai.love",
+        "baseURL": "https://vinahentai.love",
+        "pluginType": "comic",
+        "pluginName": "VinaHentai",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên trang vinahentai.bond"
+      }
+    },
+    {
+      "id": "vbook-8344612cff",
+      "kind": "vbookJS",
+      "name": "DamCoNuong",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/plugin.zip",
+        "sourceURL": "https://damconuong.com",
+        "baseURL": "https://damconuong.com",
+        "pluginType": "comic",
+        "pluginName": "DamCoNuong",
+        "locale": "vi_VN",
+        "defaultKind": "manga",
+        "nsfw": true,
+        "description": "Đọc truyện trên DamCoNuong"
+      }
+    },
+    {
+      "id": "hp.pixibb",
+      "kind": "hentaiPark",
+      "name": "PixiBB",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "pixibb",
+        "name": "PixiBB",
+        "type": "comic",
+        "category": "gallery",
+        "file": "pixibb.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/pixibb.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "Cosplay 与写真图集，支持推荐、分类与搜索",
+        "version": "0.0.7",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.xiuren",
+      "kind": "hentaiPark",
+      "name": "秀人网",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "xiuren",
+        "name": "秀人网",
+        "type": "comic",
+        "category": "gallery",
+        "file": "xiuren.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/xiuren.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "工作室写真图集，支持热门、模特搜索与整套阅读",
+        "version": "0.0.9",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.pornpics",
+      "kind": "hentaiPark",
+      "name": "PornPics",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "pornpics",
+        "name": "PornPics",
+        "type": "comic",
+        "category": "gallery",
+        "file": "pornpics.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/pornpics.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "国际写真图集，支持评分榜、热门、搜索与整套原图阅读",
+        "version": "0.0.12",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.cosplaytele",
+      "kind": "hentaiPark",
+      "name": "CosplayTele",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "cosplaytele",
+        "name": "CosplayTele",
+        "type": "comic",
+        "category": "gallery",
+        "file": "cosplaytele.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/cosplaytele.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "Cosplay 写真图集，支持热门、角色搜索与整套阅读",
+        "version": "0.0.7",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.nudecosplay",
+      "kind": "hentaiPark",
+      "name": "NudeCosplay",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "nudecosplay",
+        "name": "NudeCosplay",
+        "type": "comic",
+        "category": "gallery",
+        "file": "nudecosplay.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/nudecosplay.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "Cosplay 写真图集，支持总热门、月热门与周热门",
+        "version": "0.0.7",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.ehentai",
+      "kind": "hentaiPark",
+      "name": "E-Hentai",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "ehentai",
+        "name": "E-Hentai",
+        "type": "comic",
+        "category": "doujin",
+        "file": "ehentai.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/ehentai.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "历史最悠久的画廊站，标签体系完善；登录后可切换里站 ExHentai",
+        "version": "0.0.23",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.jm",
+      "kind": "hentaiPark",
+      "name": "禁漫天堂",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "jm",
+        "name": "禁漫天堂",
+        "type": "comic",
+        "category": "doujin",
+        "file": "jm.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/jm.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "中文本子与韩漫资源丰富，支持连载分话、自动切换线路与图片还原",
+        "version": "0.0.16",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.nhentai",
+      "kind": "hentaiPark",
+      "name": "nhentai",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "nhentai",
+        "name": "nhentai",
+        "type": "comic",
+        "category": "doujin",
+        "file": "nhentai.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/nhentai.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "海量同人志，官方 API，支持标签语法与语言过滤",
+        "version": "0.0.14",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.wnacg",
+      "kind": "hentaiPark",
+      "name": "绅士漫画",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "wnacg",
+        "name": "绅士漫画",
+        "type": "comic",
+        "category": "doujin",
+        "file": "wnacg.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/wnacg.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "汉化漫画与图集，支持多话合集和自动切换线路",
+        "version": "0.0.9",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.pica",
+      "kind": "hentaiPark",
+      "name": "哔咔漫画",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "pica",
+        "name": "哔咔漫画",
+        "type": "comic",
+        "category": "doujin",
+        "file": "pica.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/pica.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "分区丰富的老牌漫画社区，支持多话连载（需要账号）",
+        "version": "0.0.16",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.reddit",
+      "kind": "hentaiPark",
+      "name": "红迪",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "reddit",
+        "name": "红迪",
+        "type": "comic",
+        "category": "other",
+        "file": "reddit.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/reddit.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "创作社区推荐、r/社区浏览与已加入社区",
+        "version": "0.0.17",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.myfans",
+      "kind": "hentaiPark",
+      "name": "myfans.jp",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "myfans",
+        "name": "myfans.jp",
+        "type": "comic",
+        "category": "other",
+        "file": "myfans.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/myfans.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "创作者订阅，公开图片、视频及视频预览",
+        "version": "0.0.13",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    },
+    {
+      "id": "hp.fanbox",
+      "kind": "hentaiPark",
+      "name": "pixivFANBOX",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "key": "fanbox",
+        "name": "pixivFANBOX",
+        "type": "comic",
+        "category": "other",
+        "file": "fanbox.js",
+        "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/fanbox.js",
+        "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
+        "description": "创作者订阅，公开目录与封面预览",
+        "version": "0.0.8",
+        "nsfw": true,
+        "defaultKind": "manga"
+      }
+    }
+  ],
+  "mirrors": [
+    "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/catalog/truyen-tranh.json"
+  ],
+  "catalog": []
+}

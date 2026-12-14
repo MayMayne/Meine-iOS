@@ -1507,14 +1507,18 @@ enum BatchSourceAutoImporter {
             return .outcome(.resolved(BatchResolvedManifestEntry(manifest: xtreamManifest)))
         }
 
+        let isNativeCatalogURL = lowerClean.contains("/sources/catalog/") || lowerClean.contains("keiyoushi-meine.json")
+
         // 3) Hentai-Park repo URL
-        if HentaiParkRepoParser.isHentaiParkRepoURL(pipeCleanURL) {
+        if !isNativeCatalogURL && HentaiParkRepoParser.isHentaiParkRepoURL(pipeCleanURL) {
             let repo = await HentaiParkRepoParser.fetchIndex(from: pipeCleanURL)
-            return .outcome(buildHentaiParkBundleOutcome(from: repo))
+            if !repo.sources.isEmpty {
+                return .outcome(buildHentaiParkBundleOutcome(from: repo))
+            }
         }
 
         // 4) Meine Music / Lyrics / MusicFree / LX / NuclearPlayer repo URL
-        if MeineMusicRepoParser.isMusicRepoURL(pipeCleanURL) {
+        if !isNativeCatalogURL && MeineMusicRepoParser.isMusicRepoURL(pipeCleanURL) {
             do {
                 let normalizedMusicURL = MultiSourceTextExtractor.normalizeGitHubRawURLIfApplicable(
                     MeineMusicRepoParser.normalizedIndexURL(from: pipeCleanURL)
@@ -1522,12 +1526,14 @@ enum BatchSourceAutoImporter {
                 let repo = try await MeineMusicRepoParser.fetchRepoIndex(from: normalizedMusicURL)
                 return .outcome(buildMeineMusicBundleOutcome(from: repo))
             } catch {
-                return .outcome(.failed(label: labelHint ?? pipeCleanURL, reason: "Không tải được kho Nhạc: \(error.localizedDescription)"))
+                if !lowerClean.hasPrefix("http") {
+                    return .outcome(.failed(label: labelHint ?? pipeCleanURL, reason: "Không tải được kho Nhạc: \(error.localizedDescription)"))
+                }
             }
         }
 
         // 5) Vax / Meine Repo URL (`meine://novel|movie|anime|short|tv|clips`, `sources/meine/*.json`, `sources/vax/*.json`)
-        if VaxRepoParser.isVaxRepoURL(pipeCleanURL) {
+        if !isNativeCatalogURL && VaxRepoParser.isVaxRepoURL(pipeCleanURL) {
             do {
                 let normalizedVaxURL = MultiSourceTextExtractor.normalizeGitHubRawURLIfApplicable(
                     VaxRepoParser.normalizedIndexURL(from: pipeCleanURL)
@@ -1535,15 +1541,17 @@ enum BatchSourceAutoImporter {
                 let repo = try await VaxRepoParser.fetchRepoIndex(from: normalizedVaxURL)
                 return .outcome(buildVaxBundleOutcome(from: repo, canonicalURL: normalizedVaxURL))
             } catch {
-                return .outcome(.failed(label: labelHint ?? pipeCleanURL, reason: "Không tải được kho Meine: \(error.localizedDescription)"))
+                if !lowerClean.hasPrefix("http") {
+                    return .outcome(.failed(label: labelHint ?? pipeCleanURL, reason: "Không tải được kho Meine: \(error.localizedDescription)"))
+                }
             }
         }
 
         // 6) Mihon / Tachiyomi / Keiyoushi repo URL (`tachiyomi://add-repo?url=...`, `mihon://add-repo?url=...`, `.../index.pb`, `keiyoushi...`)
         // Note: For generic `/index.json` URLs that might actually be Hentai-Park or vBook, `isHentaiParkRepoURL` & `isVBookRepoURL` are checked appropriately.
-        if lowerClean.hasPrefix("tachiyomi://") || lowerClean.hasPrefix("mihon://")
+        if !isNativeCatalogURL && (lowerClean.hasPrefix("tachiyomi://") || lowerClean.hasPrefix("mihon://")
             || lowerClean.contains("keiyoushi") || lowerClean.hasSuffix("/index.pb") || lowerClean.contains("/index.pb?")
-            || lowerClean.hasSuffix("/index.min.json") || lowerClean.contains("/index.min.json?") {
+            || lowerClean.hasSuffix("/index.min.json") || lowerClean.contains("/index.min.json?")) {
             do {
                 let normalizedMihon = MultiSourceTextExtractor.normalizeGitHubRawURLIfApplicable(
                     MihonRepoParser.normalizedRepoURLString(from: pipeCleanURL)
@@ -1551,7 +1559,9 @@ enum BatchSourceAutoImporter {
                 let repo = try await MihonRepoParser.fetchAndParse(from: normalizedMihon)
                 return .outcome(buildMihonBundleOutcome(from: repo, originalURL: normalizedMihon))
             } catch {
-                return .outcome(.failed(label: labelHint ?? pipeCleanURL, reason: "Không đọc được kho tiện ích: \(error.localizedDescription)"))
+                if !lowerClean.hasPrefix("http") {
+                    return .outcome(.failed(label: labelHint ?? pipeCleanURL, reason: "Không đọc được kho tiện ích: \(error.localizedDescription)"))
+                }
             }
         }
 

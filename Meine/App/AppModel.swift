@@ -664,9 +664,8 @@ final class AppModel {
                 return .audiobook
             }
             let matchingUpstream: UpstreamDescriptor? = {
-                for tag in item.tags where tag.lowercased().hasPrefix("up:") {
-                    let uid = String(tag.dropFirst(3))
-                    if let found = source.upstreams.first(where: { $0.id == uid }) { return found }
+                if let matched = source.upstreams.first(where: { Self.itemMatchesUpstream(item, upstreamID: $0.id) }) {
+                    return matched
                 }
                 return source.upstreams.count == 1 ? source.upstreams.first : nil
             }()
@@ -683,8 +682,16 @@ final class AppModel {
                         return .audiobook
                     }
                 }
+                if up.kind == .hentaiPark {
+                    let hpType = (up.config["type"]?.string ?? "").lowercased()
+                    let hpCat = (up.config["category"]?.string ?? "").lowercased()
+                    if hpType == "voice" || hpCat == "asmr" || hpCat == "voice" {
+                        return .audiobook
+                    }
+                }
             } else if !source.upstreams.isEmpty && source.upstreams.allSatisfy({ up in
-                up.kind == .vbookJS && ["audio", "audiobook", "podcast", "radio", "asmr"].contains((up.config["pluginType"]?.string ?? "").lowercased())
+                (up.kind == .vbookJS && ["audio", "audiobook", "podcast", "radio", "asmr"].contains((up.config["pluginType"]?.string ?? "").lowercased()))
+                    || (up.kind == .hentaiPark && ((up.config["type"]?.string ?? "").lowercased() == "voice" || (up.config["category"]?.string ?? "").lowercased() == "asmr"))
             }) {
                 return isLive ? .liveRadio : (hay.contains("podcast") ? .podcast : .audiobook)
             }
@@ -1972,6 +1979,11 @@ final class AppModel {
                 if let d = track.detailURL, d.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(d) { return d }
                 return nil
             }()
+            let hentaiParkAudioRaw: String? = {
+                if let s = track.streamURL, s.hasPrefix("hentaipark://audio|") { return s }
+                if let d = track.detailURL, d.hasPrefix("hentaipark://audio|") { return d }
+                return nil
+            }()
 
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
@@ -2023,6 +2035,25 @@ final class AppModel {
                     }
                 } else {
                     showHUD("Không lấy được luồng âm thanh từ nguồn này")
+                    return
+                }
+            } else if let hentaiParkAudioRaw {
+                let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: hentaiParkAudioRaw)
+                guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                if let resolved, !resolved.streamURL.isEmpty {
+                    playable.streamURL = resolved.streamURL
+                    if !resolved.headers.isEmpty {
+                        playable.httpHeaders = resolved.headers
+                        if let resolvedURL = MediaLocator.url(for: resolved.streamURL) {
+                            let allowHTTP = resolvedURL.scheme?.lowercased() == "http"
+                            if let h = resolvedURL.host {
+                                CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sid.rawValue)
+                            }
+                            CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sid.rawValue)
+                        }
+                    }
+                } else {
+                    showHUD("Không lấy được luồng âm thanh ASMR/Voice từ nguồn này")
                     return
                 }
             } else if let linkedDeferred = downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
@@ -3281,7 +3312,9 @@ final class AppModel {
                             }
                         } else {
                             var cleanUp = incUp
-                            cleanUp.enabled = true
+                            if !(entry.isMergeBundle || incoming.upstreams.count > 1) {
+                                cleanUp.enabled = true
+                            }
                             if existingIDs.contains(cleanUp.id) {
                                 let suffix = String(StableHash.sha256Hex(of: "\(cleanUp.id)|\(key)|\(mergedUps.count)").prefix(6))
                                 cleanUp.id = "\(cleanUp.id)-\(suffix)"
@@ -5053,6 +5086,16 @@ final class AppModel {
             VaxJSRuntime.shared.clearScriptCache()
             VaxUpstreamEngine.clearDeadHosts()
             MusicFreeJSRuntime.shared.clearScriptCache()
+            VBookJSRuntime.clearFastFetchCache()
+            let allVBookZipURLs: [String] = sources.flatMap { src in
+                src.upstreams.compactMap { up -> String? in
+                    guard up.kind == .vbookJS else { return nil }
+                    return up.config["zipURL"]?.string ?? up.config["pluginURL"]?.string
+                }
+            }
+            for z in Set(allVBookZipURLs) {
+                await VBookPackageStore.shared.invalidate(zipURL: z)
+            }
         }
         let candidates = sources.filter { $0.updateURL != nil }
         guard !candidates.isEmpty else { return }
@@ -5084,6 +5127,13 @@ final class AppModel {
                 let merged = mergeRemoteManifestUpdate(fresh: rawFresh, existing: sources[idx])
                 CloudHTTPAuthRegistry.shared.registerFromManifest(merged)
                 invalidateSourceCaches(for: merged.id)
+                let changedZipURLs = (sources[idx].upstreams + merged.upstreams).compactMap { up -> String? in
+                    guard up.kind == .vbookJS else { return nil }
+                    return up.config["zipURL"]?.string ?? up.config["pluginURL"]?.string
+                }
+                for z in Set(changedZipURLs) {
+                    await VBookPackageStore.shared.invalidate(zipURL: z)
+                }
                 sources[idx] = merged
                 updatedIDs.append(merged.id)
                 updatedCount += 1

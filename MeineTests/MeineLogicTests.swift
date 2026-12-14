@@ -12085,4 +12085,133 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(caughtNullRes.dataJSON["title"]?.string, "Free:Caught Retry OK")
         XCTAssertEqual(caughtNullRes.dataJSON["miss"]?.string, "")
     }
+
+    @MainActor
+    func testV545WebEngineNativeHUDVBookCloneAndUnifiedCatalogs() async throws {
+        // 1) All 7 unified category catalogs decode natively, pass active-upstream domain detection, have SFW #0, unique IDs, and are never hijacked by legacy repo parsers
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let catalogDir = repoRoot.appendingPathComponent("sources/catalog", isDirectory: true)
+
+        let expectedCatalogs: [(file: String, id: String, profile: SourceDomainProfile)] = [
+            ("phim.json", "meine.catalog.movie", .cinema),
+            ("hoat-hinh.json", "meine.catalog.anime", .anime),
+            ("phim-ngan.json", "meine.catalog.short", .shorts),
+            ("truyen-tranh.json", "meine.catalog.manga", .manga),
+            ("truyen-chu.json", "meine.catalog.novel", .novel),
+            ("am-thanh.json", "meine.catalog.audio", .music),
+            ("iptv-truyen-hinh.json", "meine.catalog.iptv", .liveTV)
+        ]
+
+        for entry in expectedCatalogs {
+            let fileURL = catalogDir.appendingPathComponent(entry.file)
+            let data = try Data(contentsOf: fileURL)
+            let manifest = try SourceImporter.decode(data: data)
+            XCTAssertEqual(manifest.id.rawValue, entry.id, "Mismatch ID in \(entry.file)")
+            XCTAssertFalse(manifest.upstreams.isEmpty, "Empty upstreams in \(entry.file)")
+            XCTAssertEqual(Set(manifest.upstreams.map(\.id)).count, manifest.upstreams.count, "Duplicate upstream IDs in \(entry.file)")
+            XCTAssertTrue(manifest.upstreams[0].enabled, "Upstream #0 disabled in \(entry.file)")
+            XCTAssertFalse(manifest.upstreams[0].isNSFW, "Upstream #0 must be SFW in \(entry.file)")
+            XCTAssertEqual(
+                SourceDomainDetector.detect(source: manifest, activeUpstreams: [manifest.upstreams[0]]),
+                entry.profile,
+                "Wrong domain profile for \(entry.file)"
+            )
+
+            if entry.file == "iptv-truyen-hinh.json" {
+                XCTAssertEqual(manifest.upstreams[0].kind, .iptvM3U)
+            }
+            if entry.file == "am-thanh.json" {
+                if let spokenUp = manifest.upstreams.first(where: { $0.config["defaultAudioMode"]?.string?.lowercased() == "spokenword" }) {
+                    XCTAssertEqual(
+                        SourceDomainDetector.detect(source: manifest, activeUpstreams: [spokenUp]),
+                        .spokenAudio
+                    )
+                } else {
+                    XCTFail("Expected at least one spokenword upstream in am-thanh.json")
+                }
+            }
+
+            let cdnURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/\(entry.file)"
+            XCTAssertFalse(VBookRepoParser.isLikelyVBookRepoURL(cdnURL), "VBookRepoParser hijacked \(entry.file)")
+            XCTAssertFalse(MeineMusicRepoParser.isMusicRepoURL(cdnURL), "MeineMusicRepoParser hijacked \(entry.file)")
+            XCTAssertFalse(VaxRepoParser.isVaxRepoURL(cdnURL), "VaxRepoParser hijacked \(entry.file)")
+            XCTAssertFalse(MihonRepoParser.isMihonRepoURL(cdnURL), "MihonRepoParser hijacked \(entry.file)")
+        }
+
+        let keiURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json"
+        XCTAssertFalse(MihonRepoParser.isMihonRepoURL(keiURL))
+        XCTAssertFalse(VBookRepoParser.isLikelyVBookRepoURL(keiURL))
+
+        // 2) HTMLNode.deepClone() preserves resolvedBaseURL without mutating original node, and VBookJSRuntime executes .clone()
+        let rawHTML = #"<div class="box"><a href="/chap-1">Chap 1</a><span class="tag">HOT</span></div>"#
+        let doc = HTMLParser.parse(rawHTML, baseURL: URL(string: "https://dualeo.example")!)
+        let box = try XCTUnwrap(doc.select(".box").first)
+        let cloned = box.deepClone()
+        for sp in cloned.select("span") { sp.remove() }
+        XCTAssertFalse(cloned.text().contains("HOT"))
+        XCTAssertTrue(box.text().contains("HOT"))
+        XCTAssertEqual(cloned.select("a").first?.attr("abs:href"), "https://dualeo.example/chap-1")
+
+        let cloneManifestData = #"{"metadata":{"name":"CloneTest","version":1,"source":"https://dualeo.example"},"script":{"clone":"clone.js"}}"#.data(using: .utf8)!
+        let cloneManifest = try JSONDecoder().decode(VBookPluginManifest.self, from: cloneManifestData)
+        let clonePkg = LoadedVBookPackage(
+            pluginID: "test.v545.clone",
+            manifest: cloneManifest,
+            scripts: [
+                "clone.js": """
+                function execute() {
+                  var doc = Html.parse('<div class="box"><a href="/chap-1">Chap 1</a><span class="tag">HOT</span></div>', 'https://dualeo.example');
+                  var orig = doc.select(".box").first();
+                  var copy = orig.clone();
+                  copy.select("span").remove();
+                  var listCopyText = doc.select(".box").clone().text();
+                  return Response.success({
+                    copyText: copy.text(),
+                    origText: orig.text(),
+                    absHref: copy.select("a").first().attr("abs:href"),
+                    listCopyHasHot: listCopyText.indexOf("HOT") !== -1
+                  });
+                }
+                """
+            ]
+        )
+        let cloneRes = await VBookJSRuntime.executeScript(named: "clone.js", in: clonePkg)
+        XCTAssertTrue(cloneRes.ok, cloneRes.error ?? "")
+        XCTAssertEqual(cloneRes.dataJSON["copyText"]?.string, "Chap 1")
+        XCTAssertTrue(cloneRes.dataJSON["origText"]?.string?.contains("HOT") == true)
+        XCTAssertEqual(cloneRes.dataJSON["absHref"]?.string, "https://dualeo.example/chap-1")
+        XCTAssertEqual(cloneRes.dataJSON["listCopyHasHot"]?.bool, true)
+
+        // 3) CinemaWebVideoBridge chromeless CSS preserves JWPlayer container at 100vw/100vh (never display:none on .jw-wrapper) & buildWrapperHTML toggles body.meine-chromeless
+        let clientBridgeJS = CinemaWebVideoBridge.buildDefaultClientBridgeJS(chromeless: true, aspectKey: "smartCrop")
+        XCTAssertTrue(clientBridgeJS.contains("opacity: 0 !important"))
+        XCTAssertTrue(clientBridgeJS.contains(".jw-wrapper"))
+        XCTAssertTrue(clientBridgeJS.contains("100vw !important"))
+        XCTAssertTrue(clientBridgeJS.contains("__meineApplyChromeless"))
+
+        let chromelessHTML = CinemaWebPlayerView.buildWrapperHTML(
+            innerHTML: "<iframe src='https://streamfree.vip/embed/test'></iframe>",
+            isVerticalShort: false,
+            referrerPolicy: "origin",
+            chromeless: true
+        )
+        XCTAssertTrue(chromelessHTML.contains(#"class="meine-chromeless""#))
+
+        // 4) Hentai Park shortvideo / aiDrama upstreams classify as MediaKind.shorts
+        XCTAssertEqual(
+            HentaiParkUpstreamEngine.resolvedMediaKind(for: .object(["type": .string("video"), "category": .string("shortvideo")])),
+            .shorts
+        )
+        XCTAssertEqual(
+            HentaiParkUpstreamEngine.resolvedMediaKind(for: .object(["type": .string("video"), "category": .string("aiDrama")])),
+            .shorts
+        )
+        XCTAssertEqual(
+            HentaiParkUpstreamEngine.resolvedMediaKind(for: .object(["type": .string("video"), "category": .string("anime")])),
+            .cinema
+        )
+    }
 }
+

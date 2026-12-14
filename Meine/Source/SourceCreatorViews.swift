@@ -3695,57 +3695,77 @@ struct SourceImportSheet: View {
             inlineError = unsupported
             return
         }
-        if HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
+        let lowerRaw = raw.lowercased()
+        let isNativeCatalogURL = lowerRaw.contains("/sources/catalog/") || lowerRaw.contains("keiyoushi-meine.json")
+        if !isNativeCatalogURL && HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
             busy = true
-            defer { busy = false }
             let repo = await HentaiParkRepoParser.fetchIndex(from: raw)
-            activePicker = .hentaiParkBrowser(repo)
-            return
+            busy = false
+            if !repo.sources.isEmpty {
+                activePicker = .hentaiParkBrowser(repo)
+                return
+            }
         }
-        if MeineMusicRepoParser.isMusicRepoURL(raw) {
+        if !isNativeCatalogURL && MeineMusicRepoParser.isMusicRepoURL(raw) {
             busy = true
-            defer { busy = false }
             do {
                 let repo = try await MeineMusicRepoParser.fetchRepoIndex(from: raw)
+                busy = false
                 activePicker = .meineMusicBrowser(repo)
+                return
             } catch {
-                inlineError = "Không đọc được kho Nhạc Meine: \(error.localizedDescription)"
+                busy = false
+                if !lowerRaw.hasPrefix("http") {
+                    inlineError = "Không đọc được kho Nhạc Meine: \(error.localizedDescription)"
+                    return
+                }
             }
-            return
         }
-        if VaxRepoParser.isVaxRepoURL(raw) {
+        if !isNativeCatalogURL && VaxRepoParser.isVaxRepoURL(raw) {
             busy = true
-            defer { busy = false }
             do {
                 let repo = try await VaxRepoParser.fetchRepoIndex(from: raw)
+                busy = false
                 activePicker = .vaxBrowser(repo)
+                return
             } catch {
-                inlineError = "Không đọc được kho Meine: \(error.localizedDescription)"
+                busy = false
+                if !lowerRaw.hasPrefix("http") {
+                    inlineError = "Không đọc được kho Meine: \(error.localizedDescription)"
+                    return
+                }
             }
-            return
         }
-        if MihonRepoParser.isMihonRepoURL(raw) {
+        if !isNativeCatalogURL && MihonRepoParser.isMihonRepoURL(raw) {
             busy = true
-            defer { busy = false }
             do {
                 let repo = try await MihonRepoParser.fetchAndParse(from: raw)
+                busy = false
                 app.saveMihonRepo(name: repo.name, repoURL: raw, shortName: repo.shortName)
                 activePicker = .keiyoushiBrowser(repo)
+                return
             } catch {
-                inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
+                busy = false
+                if !lowerRaw.hasPrefix("http") {
+                    inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
+                    return
+                }
             }
-            return
         }
-        if VBookRepoParser.isLikelyVBookRepoURL(raw) {
+        if !isNativeCatalogURL && VBookRepoParser.isLikelyVBookRepoURL(raw) {
             busy = true
-            defer { busy = false }
             do {
                 let repo = try await VBookRepoParser.fetchRepoIndex(from: raw)
+                busy = false
                 activePicker = .vbookBrowser(repo)
+                return
             } catch {
-                inlineError = "Không đọc được kho tiện ích vBook: \(error.localizedDescription)"
+                busy = false
+                if !lowerRaw.hasPrefix("http") {
+                    inlineError = "Không đọc được kho tiện ích vBook: \(error.localizedDescription)"
+                    return
+                }
             }
-            return
         }
 
         let normalizedRaw = MultiSourceTextExtractor.normalizeGitHubRawURLIfApplicable(raw)

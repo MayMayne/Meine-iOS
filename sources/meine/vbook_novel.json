@@ -227,7 +227,7 @@
     {
       "name": "SS Truyện",
       "author": "MuseAi",
-      "path": "https://cdn.jsdelivr.net/gh/qsang2025/Qsang_vbook@main/extensions/novel/sstruyen/plugin.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/sstruyen.zip",
       "version": 4,
       "source": "https://sstruyen.top",
       "icon": "https://cdn.jsdelivr.net/gh/qsang2025/Qsang_vbook@main/extensions/novel/sstruyen/icon.png",
@@ -524,8 +524,8 @@
     {
       "name": "SachHayOnline",
       "author": "fusornat",
-      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/sachhayonline/plugin.zip",
-      "version": 1,
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/sachhayonline.zip",
+      "version": 2,
       "source": "https://www.sachhayonline.com",
       "icon": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/sachhayonline/icon.png",
       "description": "Đọc truyện trên trang sachhayonline.com",
@@ -568,9 +568,9 @@
     {
       "name": "akaytruyen",
       "author": "longvuu",
-      "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/akaytruyen/plugin.zip",
-      "version": 1,
-      "source": "https://akaytruyen.com/",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/akaytruyen.zip",
+      "version": 3,
+      "source": "https://akaytruyen.com",
       "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/akaytruyen/icon.png",
       "description": "Akaytruyen.com là web đọc truyện chính chủ duy nhất của tác giả AkayHau.",
       "type": "novel",
@@ -1316,8 +1316,8 @@
     {
       "name": "kanshuwu",
       "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/kanshuwu/plugin.zip",
-      "version": 1,
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/kanshuwu.zip",
+      "version": 2,
       "source": "https://www.shuwukan.com",
       "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/kanshuwu/icon.png",
       "description": "Đọc truyện trên trang http://www.kanshuwu.org",

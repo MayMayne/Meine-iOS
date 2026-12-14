@@ -2,11 +2,730 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Full-bleed inline WKWebView video player matching vBook Android's `type: "webview"` playback spec.
-/// Supports:
-/// 1) ITP-safe first-party top-level `URLRequest` loading with `Referer` header (unblocking Hydrax `streamfree.vip` & Google Drive cookies/WebSockets/CacheStorage)
-/// 2) Automatic 1-shot `loadHTMLString(wrapper, baseURL: referer)` fallback ONLY on HTTP 403 for non-Drive/non-YouTube cross-origin embed hosts
-/// 3) Inline HTML `<iframe>`/`<video>` payloads and automatic native `AVPlayer`/`VLCKit` stream promotion on `<video>` error or 6s stall at `t == 0`
+/// Quality level reported by an embedded web video player (e.g. JWPlayer / HLS.js).
+struct WebVideoQualityLevel: Identifiable, Hashable, Sendable {
+    let id: Int
+    let label: String
+    let height: Int
+}
+
+/// Two-world (`WKContentWorld.defaultClient` + `WKFrameInfo`) controller bridging an embedded HTML5/JWPlayer
+/// video (including cross-origin MSE iframes like `streamfree.vip`) to Meine's native Cinema Player HUD
+/// without touching `.page` globals or `MediaSource`/`SourceBuffer`.
+@MainActor
+@Observable
+final class CinemaWebVideoBridge {
+    static let bridgeHandlerName = "meineWebBridge"
+
+    var isReady: Bool = false
+    var isPlaying: Bool = false
+    var isBuffering: Bool = false
+    var currentTime: Double = 0
+    var duration: Double = 0
+    var bufferedEnd: Double = 0
+    var playbackRate: Float = 1.0
+    var videoWidth: Int = 0
+    var videoHeight: Int = 0
+    var qualityLevels: [WebVideoQualityLevel] = []
+    var activeQualityIndex: Int = -1
+    var activeCaptionText: String = ""
+    var requiresInteractiveWebControls: Bool = false
+    var chromelessEnabled: Bool = true
+    var aspectMode: CinemaAspectMode = .fit
+
+    @ObservationIgnored weak var webView: WKWebView?
+    @ObservationIgnored var activeFrameInfo: WKFrameInfo?
+    @ObservationIgnored var bestFrameScore: Int = -1
+    @ObservationIgnored var pendingResumeSeconds: Double?
+    @ObservationIgnored var didApplyPendingResume: Bool = false
+    @ObservationIgnored var desiredRate: Float = 1.0
+    @ObservationIgnored var suppressNativeCaptions: Bool = false
+    @ObservationIgnored var onPlaybackEnded: (() -> Void)?
+    @ObservationIgnored var onStateUpdated: (() -> Void)?
+    @ObservationIgnored var onChallengeDetected: (() -> Void)?
+    @ObservationIgnored private var pendingSeekContinuation: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private var lastQualityPollAt: Date = .distantPast
+
+    func resetForNewLoad(resumeAt: Double? = nil) {
+        if let cont = pendingSeekContinuation {
+            pendingSeekContinuation = nil
+            cont.resume()
+        }
+        isReady = false
+        isPlaying = false
+        isBuffering = false
+        currentTime = max(0, resumeAt ?? 0)
+        duration = 0
+        bufferedEnd = 0
+        videoWidth = 0
+        videoHeight = 0
+        qualityLevels = []
+        activeQualityIndex = -1
+        activeCaptionText = ""
+        requiresInteractiveWebControls = false
+        activeFrameInfo = nil
+        bestFrameScore = -1
+        pendingResumeSeconds = (resumeAt ?? 0) > 2.0 ? resumeAt : nil
+        didApplyPendingResume = false
+        lastQualityPollAt = .distantPast
+    }
+
+    func handleBridgeMessage(_ body: [String: Any], frameInfo: WKFrameInfo, webView: WKWebView?) {
+        if let webView { self.webView = webView }
+        let msgType = (body["type"] as? String) ?? ""
+
+        if msgType == "challenge_detected" {
+            if !requiresInteractiveWebControls {
+                requiresInteractiveWebControls = true
+                applyWebViewInteractivity()
+                onChallengeDetected?()
+            }
+            return
+        }
+
+        guard msgType == "state" || msgType == "seeked" || msgType == "ended" else { return }
+
+        let vw = (body["vw"] as? Int) ?? Int((body["vw"] as? Double) ?? 0)
+        let vh = (body["vh"] as? Int) ?? Int((body["vh"] as? Double) ?? 0)
+        let dur = (body["duration"] as? Double) ?? 0
+        let ct = (body["currentTime"] as? Double) ?? 0
+        let readyState = (body["readyState"] as? Int) ?? 0
+
+        // Tie-break multiple video frames: prefer largest pixel area + real VOD duration (> 15s),
+        // preventing 1x1 tracker or short pre-roll ad elements from hijacking control.
+        let areaScore = vw * vh
+        let durationBonus = (dur.isFinite && dur > 15) ? 10_000_000 : ((dur.isFinite && dur > 0) ? 1_000_000 : 0)
+        let readyBonus = readyState >= 2 ? 500_000 : (readyState >= 1 ? 100_000 : 0)
+        let frameScore = durationBonus + readyBonus + areaScore
+
+        let sameFrame: Bool = {
+            guard let cur = activeFrameInfo else { return false }
+            return cur.isMainFrame == frameInfo.isMainFrame
+                && cur.request.url?.absoluteString == frameInfo.request.url?.absoluteString
+        }()
+
+        if activeFrameInfo == nil || sameFrame || frameScore > bestFrameScore {
+            activeFrameInfo = frameInfo
+            bestFrameScore = max(frameScore, sameFrame ? frameScore : bestFrameScore)
+        } else if !sameFrame {
+            return
+        }
+
+        let playing = (body["playing"] as? Bool) ?? false
+        let buffering = (body["buffering"] as? Bool) ?? false
+        let bufEnd = (body["bufferedEnd"] as? Double) ?? 0
+        let rate = Float((body["rate"] as? Double) ?? Double(playbackRate))
+        let caption = (body["caption"] as? String) ?? ""
+
+        let becameReady = !isReady && (readyState >= 1 || (dur.isFinite && dur > 0) || ct > 0.05)
+        if becameReady {
+            isReady = true
+            applyChromelessAndAspectNow()
+            applyWebViewInteractivity()
+        }
+        if vw > 0 && vh > 0 {
+            videoWidth = vw
+            videoHeight = vh
+        }
+        if dur.isFinite && dur > 0 {
+            duration = dur
+        }
+        if ct.isFinite && ct >= 0 {
+            currentTime = ct
+        }
+        if bufEnd.isFinite && bufEnd >= 0 {
+            bufferedEnd = bufEnd
+        }
+        isPlaying = playing
+        isBuffering = buffering && !playing
+        if rate.isFinite && rate > 0.1 {
+            playbackRate = rate
+        }
+        if activeCaptionText != caption {
+            activeCaptionText = caption
+        }
+
+        if msgType == "seeked", let cont = pendingSeekContinuation {
+            pendingSeekContinuation = nil
+            cont.resume()
+        }
+
+        // Apply saved resume timestamp once the video reports valid metadata/duration
+        if !didApplyPendingResume,
+           let resume = pendingResumeSeconds,
+           resume > 2.0,
+           isReady,
+           (duration <= 0 || resume < duration - 5.0) {
+            didApplyPendingResume = true
+            pendingResumeSeconds = nil
+            seek(to: resume)
+        }
+
+        // Keep user-selected playback rate pinned even if JWPlayer resets rate on play/ABR switch
+        if isReady && playing && abs(desiredRate - 1.0) > 0.01 && abs(playbackRate - desiredRate) > 0.04 {
+            setRate(desiredRate)
+        }
+
+        // Lazily poll JWPlayer / HLS.js quality levels once video is ready
+        if isReady && qualityLevels.isEmpty && Date().timeIntervalSince(lastQualityPollAt) >= 4.0 {
+            lastQualityPollAt = Date()
+            pollQualityLevels()
+        }
+
+        onStateUpdated?()
+
+        if msgType == "ended" || (body["ended"] as? Bool) == true {
+            isPlaying = false
+            isBuffering = false
+            onPlaybackEnded?()
+        }
+    }
+
+    func applyWebViewInteractivity() {
+        guard let webView else { return }
+        let interactive = !chromelessEnabled || requiresInteractiveWebControls || !isReady
+        webView.isUserInteractionEnabled = interactive
+        webView.scrollView.isScrollEnabled = interactive
+        webView.scrollView.bounces = interactive
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = interactive
+    }
+
+    func setChromeless(_ enabled: Bool) {
+        chromelessEnabled = enabled
+        applyChromelessAndAspectNow()
+        applyWebViewInteractivity()
+    }
+
+    func setAspectMode(_ mode: CinemaAspectMode) {
+        aspectMode = mode
+        applyChromelessAndAspectNow()
+    }
+
+    func setSuppressNativeCaptions(_ suppress: Bool) {
+        suppressNativeCaptions = suppress
+        guard let webView else { return }
+        let js = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          if (v && v.textTracks) {
+            for (var i = 0; i < v.textTracks.length; i++) {
+              if (suppress && v.textTracks[i].mode === 'showing') {
+                v.textTracks[i].mode = 'hidden';
+              }
+            }
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(js, arguments: ["suppress": suppress], in: activeFrameInfo, in: .defaultClient, completionHandler: nil)
+    }
+
+    func applyChromelessAndAspectNow() {
+        guard let webView else { return }
+        let chromeless = chromelessEnabled && !requiresInteractiveWebControls
+        let aspectKey: String = {
+            switch aspectMode {
+            case .fit: return "fit"
+            case .smartCrop: return "smartCrop"
+            case .fill: return "fill"
+            }
+        }()
+
+        // 1) Toggle full-bleed class on outer wrapper HTML (portrait 16:9 box vs full-screen chromeless)
+        let wrapperJS = """
+        try {
+          if (document.body) {
+            if (chromeless) document.body.classList.add('meine-chromeless');
+            else document.body.classList.remove('meine-chromeless');
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(wrapperJS, arguments: ["chromeless": chromeless], in: nil, in: .defaultClient, completionHandler: nil)
+
+        // 2) Toggle chromeless stylesheet + aspect transform inside the active video frame (0ms, zero reload!)
+        let frameJS = """
+        try {
+          if (typeof window.__meineApplyChromeless === 'function') {
+            window.__meineApplyChromeless(chromeless, aspectKey);
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(
+            frameJS,
+            arguments: ["chromeless": chromeless, "aspectKey": aspectKey],
+            in: activeFrameInfo,
+            in: .defaultClient,
+            completionHandler: nil
+        )
+    }
+
+    func kickstartAutoplay() {
+        guard let webView else { return }
+        // Read/command-only .page invocation for JWPlayer (zero global mutations)
+        let jwJS = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.play === 'function') { p.play(true); return true; }
+          }
+        } catch(e) {}
+        return false;
+        """
+        webView.callAsyncJavaScript(jwJS, arguments: [:], in: activeFrameInfo, in: .page) { [weak self] result in
+            let handled = (try? result.get() as? Bool) ?? false
+            if !handled {
+                Task { @MainActor [weak self] in
+                    self?.playDOMFallback()
+                }
+            }
+        }
+    }
+
+    func play() {
+        guard let webView else { return }
+        isPlaying = true
+        let jwJS = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.play === 'function') { p.play(true); return true; }
+          }
+        } catch(e) {}
+        return false;
+        """
+        webView.callAsyncJavaScript(jwJS, arguments: [:], in: activeFrameInfo, in: .page) { [weak self] result in
+            let handled = (try? result.get() as? Bool) ?? false
+            if !handled {
+                Task { @MainActor [weak self] in
+                    self?.playDOMFallback()
+                }
+            }
+        }
+    }
+
+    private func playDOMFallback() {
+        guard let webView else { return }
+        let js = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          if (v) {
+            var pr = v.play();
+            if (pr && typeof pr.catch === 'function') {
+              pr.catch(function() { try { v.muted = true; v.play(); } catch(e2) {} });
+            }
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: activeFrameInfo, in: .defaultClient, completionHandler: nil)
+    }
+
+    func pause() {
+        guard let webView else { return }
+        isPlaying = false
+        let jwJS = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.pause === 'function') { p.pause(true); return true; }
+          }
+        } catch(e) {}
+        return false;
+        """
+        webView.callAsyncJavaScript(jwJS, arguments: [:], in: activeFrameInfo, in: .page) { [weak self] result in
+            let handled = (try? result.get() as? Bool) ?? false
+            if !handled {
+                Task { @MainActor [weak self] in
+                    self?.pauseDOMFallback()
+                }
+            }
+        }
+    }
+
+    private func pauseDOMFallback() {
+        guard let webView else { return }
+        let js = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          if (v) { v.pause(); }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: activeFrameInfo, in: .defaultClient, completionHandler: nil)
+    }
+
+    func seek(to seconds: Double) {
+        guard let webView else { return }
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        currentTime = safe
+        // Prioritize jwplayer().seek(t) so streamfree.vip's custom MSE bytecode provider fetches the target segment cleanly
+        let jwJS = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.seek === 'function') { p.seek(t); return true; }
+          }
+        } catch(e) {}
+        return false;
+        """
+        webView.callAsyncJavaScript(jwJS, arguments: ["t": safe], in: activeFrameInfo, in: .page) { [weak self] result in
+            let handled = (try? result.get() as? Bool) ?? false
+            if !handled {
+                Task { @MainActor [weak self] in
+                    self?.seekDOMFallback(to: safe)
+                }
+            }
+        }
+    }
+
+    private func seekDOMFallback(to seconds: Double) {
+        guard let webView else { return }
+        let js = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          if (v) { v.currentTime = t; }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(js, arguments: ["t": seconds], in: activeFrameInfo, in: .defaultClient, completionHandler: nil)
+    }
+
+    func seekAsync(to seconds: Double) async {
+        if let prev = pendingSeekContinuation {
+            pendingSeekContinuation = nil
+            prev.resume()
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            pendingSeekContinuation = cont
+            seek(to: seconds)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if let pending = self?.pendingSeekContinuation {
+                    self?.pendingSeekContinuation = nil
+                    pending.resume()
+                }
+            }
+        }
+    }
+
+    func setRate(_ rate: Float) {
+        let clamped = min(max(rate, 0.25), 3.0)
+        desiredRate = clamped
+        playbackRate = clamped
+        guard let webView else { return }
+        let jwJS = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.setPlaybackRate === 'function') { p.setPlaybackRate(r); }
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(jwJS, arguments: ["r": Double(clamped)], in: activeFrameInfo, in: .page, completionHandler: nil)
+        let domJS = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          if (v) { v.playbackRate = r; }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(domJS, arguments: ["r": Double(clamped)], in: activeFrameInfo, in: .defaultClient, completionHandler: nil)
+    }
+
+    func pollQualityLevels() {
+        guard let webView else { return }
+        let js = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.getQualityLevels === 'function') {
+              var lvls = p.getQualityLevels() || [];
+              var cur = typeof p.getCurrentQuality === 'function' ? p.getCurrentQuality() : -1;
+              return {
+                active: cur,
+                levels: lvls.map(function(l, i) {
+                  return { id: i, label: String((l && (l.label || (l.height ? (l.height + 'p') : ''))) || ('Mức ' + (i + 1))), height: Number((l && l.height) || 0) };
+                })
+              };
+            }
+          }
+        } catch(e) {}
+        return null;
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: activeFrameInfo, in: .page) { [weak self] result in
+            guard let dict = try? result.get() as? [String: Any],
+                  let rawLevels = dict["levels"] as? [[String: Any]] else { return }
+            let parsed: [WebVideoQualityLevel] = rawLevels.compactMap { row in
+                guard let id = row["id"] as? Int, let label = row["label"] as? String else { return nil }
+                let h = (row["height"] as? Int) ?? 0
+                return WebVideoQualityLevel(id: id, label: label, height: h)
+            }
+            let active = (dict["active"] as? Int) ?? -1
+            Task { @MainActor [weak self] in
+                guard let self, parsed.count > 1 else { return }
+                self.qualityLevels = parsed
+                self.activeQualityIndex = active
+            }
+        }
+    }
+
+    func setQuality(index: Int) {
+        activeQualityIndex = index
+        guard let webView else { return }
+        let js = """
+        try {
+          if (typeof jwplayer === 'function') {
+            var p = jwplayer();
+            if (p && typeof p.setCurrentQuality === 'function') { p.setCurrentQuality(idx); }
+          }
+        } catch(e) {}
+        """
+        webView.callAsyncJavaScript(js, arguments: ["idx": index], in: activeFrameInfo, in: .page, completionHandler: nil)
+    }
+
+    /// Attempts HTML5 Picture-in-Picture and verifies after 250ms whether iOS WebKit accepted it.
+    func requestPictureInPicture() async -> Bool {
+        guard let webView else { return false }
+        let js = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          if (!v) return 'no_video';
+          if (typeof v.webkitSupportsPresentationMode === 'function' && v.webkitSupportsPresentationMode('picture-in-picture')) {
+            var next = (v.webkitPresentationMode === 'picture-in-picture') ? 'inline' : 'picture-in-picture';
+            v.webkitSetPresentationMode(next);
+            return 'invoked';
+          }
+          return 'unsupported';
+        } catch(e) { return 'error'; }
+        """
+        _ = try? await webView.callAsyncJavaScript(js, arguments: [:], in: activeFrameInfo, contentWorld: .defaultClient)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let verifyJS = """
+        try {
+          var v = window.__meinePickVideo ? window.__meinePickVideo() : document.querySelector('video');
+          return !!(v && v.webkitPresentationMode === 'picture-in-picture');
+        } catch(e) { return false; }
+        """
+        let active = (try? await webView.callAsyncJavaScript(verifyJS, arguments: [:], in: activeFrameInfo, contentWorld: .defaultClient) as? Bool) ?? false
+        return active
+    }
+
+    func captureSnapshot() async -> UIImage? {
+        guard let webView else { return nil }
+        let cfg = WKSnapshotConfiguration()
+        cfg.afterScreenUpdates = false
+        return await withCheckedContinuation { cont in
+            webView.takeSnapshot(with: cfg) { image, _ in
+                cont.resume(returning: image)
+            }
+        }
+    }
+
+    /// Passive DOM/CSS/Event observer script injected strictly into `WKContentWorld.defaultClient`
+    /// so it is 100% invisible to `.page` MSE anti-tamper VMs (`streamfree.vip` / Hydrax).
+    static func buildDefaultClientBridgeJS(chromeless: Bool, aspectKey: String) -> String {
+        let chromelessFlag = chromeless ? "true" : "false"
+        let escapedAspect = aspectKey.replacingOccurrences(of: "'", with: "")
+        return """
+        (function(){
+          try {
+            if (window.__meineClientBridgeInstalled) return;
+            window.__meineClientBridgeInstalled = true;
+
+            var handlerName = '\(bridgeHandlerName)';
+            var post = function(payload) {
+              try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[handlerName]) {
+                  window.webkit.messageHandlers[handlerName].postMessage(payload);
+                }
+              } catch(e) {}
+            };
+
+            function isChallengeFrame() {
+              try {
+                var h = (location.hostname || '').toLowerCase();
+                if (h.indexOf('challenges.cloudflare') !== -1 || h.indexOf('recaptcha') !== -1 || h.indexOf('hcaptcha') !== -1) return true;
+                if (document.querySelector('.cf-turnstile, #cf-challenge-running, iframe[src*="challenges.cloudflare"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) return true;
+              } catch(e) {}
+              return false;
+            }
+
+            if (isChallengeFrame()) {
+              post({ type: 'challenge_detected' });
+              return;
+            }
+
+            var currentChromeless = \(chromelessFlag);
+            var currentAspect = '\(escapedAspect)';
+
+            window.__meinePickVideo = function() {
+              var vids = document.querySelectorAll('video');
+              if (!vids || !vids.length) return null;
+              var best = vids[0];
+              var bestScore = -1;
+              for (var i = 0; i < vids.length; i++) {
+                var v = vids[i];
+                var area = (v.videoWidth || 0) * (v.videoHeight || 0);
+                var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
+                var sc = (dur > 15 ? 1e7 : (dur > 0 ? 1e6 : 0)) + (v.readyState >= 2 ? 5e5 : 0) + area;
+                if (sc > bestScore) { bestScore = sc; best = v; }
+              }
+              return best;
+            };
+
+            var CHROMELESS_CSS = [
+              'html, body { background: #000 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; width: 100vw !important; height: 100vh !important; }',
+              '.jwplayer, .jw-wrapper, .jw-aspect, .jw-media, .video-js, .plyr, .artplayer-app, .dplayer { width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; min-width: 100vw !important; min-height: 100vh !important; background: #000 !important; }',
+              '.jw-controls, .jw-controls-backdrop, .jw-display, .jw-preview, .jw-title, .jw-overlays, .jw-nextup-container, .jw-captions, .jw-logo, .jw-rightclick, .jw-tooltip, .jw-settings-menu, .vjs-control-bar, .vjs-big-play-button, .vjs-loading-spinner, .vjs-text-track-display, .plyr__controls, .plyr__control--overlaid, .art-bottom, .art-mask, .art-loading, .art-layer-autoPlayback, .dplayer-controller, .dplayer-controller-mask, .dplayer-notice { opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }',
+              'video::-webkit-media-controls, video::-webkit-media-controls-enclosure, video::-webkit-media-controls-panel, video::-webkit-media-controls-start-playback-button { display: none !important; -webkit-appearance: none !important; opacity: 0 !important; }',
+              'video { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; background: #000 !important; z-index: 1 !important; }'
+            ].join('\\n');
+
+            function applyVideoAspect(v) {
+              if (!v || !currentChromeless) {
+                if (v) { v.style.removeProperty('object-fit'); v.style.removeProperty('transform'); }
+                return;
+              }
+              if (currentAspect === 'fill') {
+                v.style.setProperty('object-fit', 'cover', 'important');
+                v.style.setProperty('transform', 'none', 'important');
+              } else if (currentAspect === 'smartCrop') {
+                v.style.setProperty('object-fit', 'contain', 'important');
+                var vw = window.innerWidth || 1;
+                var vh = window.innerHeight || 1;
+                var vidW = v.videoWidth || 16;
+                var vidH = v.videoHeight || 9;
+                var containScale = Math.min(vw / vidW, vh / vidH);
+                var coverScale = Math.max(vw / vidW, vh / vidH);
+                var ratio = containScale > 0 ? Math.min(coverScale / containScale, 1.18) : 1.0;
+                v.style.setProperty('transform', ratio > 1.01 ? ('scale(' + ratio.toFixed(3) + ')') : 'none', 'important');
+              } else {
+                v.style.setProperty('object-fit', 'contain', 'important');
+                v.style.setProperty('transform', 'none', 'important');
+              }
+            }
+
+            window.__meineApplyChromeless = function(enabled, aspectKey) {
+              currentChromeless = !!enabled;
+              if (aspectKey) currentAspect = String(aspectKey);
+              var existing = document.getElementById('meine-chromeless-css');
+              var v = window.__meinePickVideo();
+              if (currentChromeless && v) {
+                if (!existing) {
+                  existing = document.createElement('style');
+                  existing.id = 'meine-chromeless-css';
+                  existing.textContent = CHROMELESS_CSS;
+                  (document.head || document.documentElement).appendChild(existing);
+                }
+                applyVideoAspect(v);
+              } else {
+                if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+                if (v) { v.style.removeProperty('object-fit'); v.style.removeProperty('transform'); }
+              }
+            };
+
+            function readActiveCaption(v) {
+              try {
+                if (!v || !v.textTracks) return '';
+                var parts = [];
+                for (var i = 0; i < v.textTracks.length; i++) {
+                  var tr = v.textTracks[i];
+                  if (!tr || tr.mode === 'disabled') continue;
+                  if (currentChromeless && tr.mode === 'showing') {
+                    tr.mode = 'hidden';
+                  }
+                  var cues = tr.activeCues;
+                  if (cues && cues.length) {
+                    for (var j = 0; j < cues.length; j++) {
+                      var t = cues[j] && cues[j].text ? String(cues[j].text).replace(/<[^>]+>/g, '').trim() : '';
+                      if (t) parts.push(t);
+                    }
+                  }
+                }
+                return parts.join('\\n');
+              } catch(e) { return ''; }
+            }
+
+            var lastSentAt = 0;
+            function emitState(v, typeOverride, force) {
+              if (!v) return;
+              var now = Date.now();
+              if (!force && (now - lastSentAt) < 210) return;
+              lastSentAt = now;
+              var bufEnd = 0;
+              try {
+                if (v.buffered && v.buffered.length > 0) {
+                  var ctNow = v.currentTime || 0;
+                  for (var bi = 0; bi < v.buffered.length; bi++) {
+                    var s = v.buffered.start(bi), e = v.buffered.end(bi);
+                    if (ctNow >= s - 1 && ctNow <= e + 1 && e > bufEnd) bufEnd = e;
+                  }
+                  if (bufEnd === 0) bufEnd = v.buffered.end(v.buffered.length - 1);
+                }
+              } catch(e) {}
+              var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
+              var ct = (v.currentTime && isFinite(v.currentTime)) ? v.currentTime : 0;
+              var playing = !v.paused && !v.ended && v.readyState >= 2;
+              var buffering = !v.paused && !v.ended && v.readyState < 3;
+              if (currentChromeless && (v.readyState >= 1 || dur > 0 || ct > 0.05)) {
+                window.__meineApplyChromeless(true, currentAspect);
+              }
+              post({
+                type: typeOverride || 'state',
+                playing: playing,
+                buffering: buffering,
+                currentTime: ct,
+                duration: dur,
+                bufferedEnd: isFinite(bufEnd) ? bufEnd : 0,
+                rate: v.playbackRate || 1.0,
+                vw: v.videoWidth || 0,
+                vh: v.videoHeight || 0,
+                readyState: v.readyState || 0,
+                ended: !!v.ended,
+                caption: readActiveCaption(v)
+              });
+            }
+
+            function bindVideo(v) {
+              if (!v || v.__meineClientBound) return;
+              v.__meineClientBound = true;
+              var evs = ['loadedmetadata', 'durationchange', 'play', 'playing', 'pause', 'waiting', 'stalled', 'ratechange', 'progress'];
+              for (var i = 0; i < evs.length; i++) {
+                (function(evName) {
+                  v.addEventListener(evName, function() {
+                    emitState(v, 'state', evName !== 'progress');
+                  }, true);
+                })(evs[i]);
+              }
+              v.addEventListener('timeupdate', function() { emitState(v, 'state', false); }, true);
+              v.addEventListener('seeked', function() { emitState(v, 'seeked', true); }, true);
+              v.addEventListener('ended', function() { emitState(v, 'ended', true); }, true);
+              if (v.readyState >= 1 || v.currentTime > 0) {
+                emitState(v, 'state', true);
+              }
+            }
+
+            function scan() {
+              if (isChallengeFrame()) {
+                post({ type: 'challenge_detected' });
+                return;
+              }
+              var vids = document.querySelectorAll('video');
+              for (var i = 0; i < vids.length; i++) bindVideo(vids[i]);
+            }
+
+            scan();
+            if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+              var mo = new MutationObserver(function() { scan(); });
+              mo.observe(document.documentElement, { childList: true, subtree: true });
+            }
+            window.addEventListener('resize', function() {
+              var v = window.__meinePickVideo();
+              if (v && currentChromeless) applyVideoAspect(v);
+            });
+          } catch(e) {}
+        })();
+        """
+    }
+}
+
+/// Full-bleed inline WKWebView video player matching vBook Android's `type: "webview"` playback spec,
+/// upgraded in v5.45 with chromeless `WKContentWorld.defaultClient` bridge so Meine renders its full native Cinema HUD on top.
 struct CinemaWebPlayerView: UIViewRepresentable {
     static let ios18MobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
     private static let snifferHandlerName = "meineWebStreamSniffer"
@@ -14,17 +733,26 @@ struct CinemaWebPlayerView: UIViewRepresentable {
     let candidate: VBookUpstreamEngine.VBookWebPlayerCandidate
     let reloadToken: Int
     @Binding var isLoading: Bool
+    var bridge: CinemaWebVideoBridge? = nil
+    var chromeless: Bool = true
+    var aspectMode: CinemaAspectMode = .fit
     var onPromoteToNativeStream: ((URL, [String: String]) -> Void)? = nil
 
     init(
         candidate: VBookUpstreamEngine.VBookWebPlayerCandidate,
         reloadToken: Int,
         isLoading: Binding<Bool>,
+        bridge: CinemaWebVideoBridge? = nil,
+        chromeless: Bool = true,
+        aspectMode: CinemaAspectMode = .fit,
         onPromoteToNativeStream: ((URL, [String: String]) -> Void)? = nil
     ) {
         self.candidate = candidate
         self.reloadToken = reloadToken
         self._isLoading = isLoading
+        self.bridge = bridge
+        self.chromeless = chromeless
+        self.aspectMode = aspectMode
         self.onPromoteToNativeStream = onPromoteToNativeStream
     }
 
@@ -276,8 +1004,10 @@ struct CinemaWebPlayerView: UIViewRepresentable {
     static func buildWrapperHTML(
         innerHTML: String,
         isVerticalShort: Bool = false,
-        referrerPolicy: String = "unsafe-url"
+        referrerPolicy: String = "unsafe-url",
+        chromeless: Bool = true
     ) -> String {
+        let bodyClassAttr = chromeless ? #" class="meine-chromeless""# : ""
         let portraitRule: String = isVerticalShort
             ? """
             @media (orientation: portrait) {
@@ -288,12 +1018,23 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             """
             : """
             @media (orientation: portrait) {
-                iframe, video {
+                body:not(.meine-chromeless) {
+                    padding-bottom: env(safe-area-inset-bottom, 0px);
+                    box-sizing: border-box;
+                }
+                body:not(.meine-chromeless) iframe,
+                body:not(.meine-chromeless) video {
                     width: 100% !important;
                     height: auto !important;
                     aspect-ratio: 16 / 9;
                     max-height: 100% !important;
                     flex: 0 0 auto;
+                }
+                body.meine-chromeless iframe,
+                body.meine-chromeless video {
+                    width: 100% !important;
+                    height: 100% !important;
+                    aspect-ratio: auto !important;
                 }
             }
             """
@@ -316,7 +1057,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         \(portraitRule)
         </style>
         </head>
-        <body>\(innerHTML)</body>
+        <body\(bodyClassAttr)>\(innerHTML)</body>
         </html>
         """
     }
@@ -886,7 +1627,20 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         return WKUserScript(source: backdropJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
     }
 
-    private static func refreshUserScripts(on controller: WKUserContentController, expectedRefererOrigin: String?) {
+    private static func aspectKey(for mode: CinemaAspectMode) -> String {
+        switch mode {
+        case .fit: return "fit"
+        case .smartCrop: return "smartCrop"
+        case .fill: return "fill"
+        }
+    }
+
+    private static func refreshUserScripts(
+        on controller: WKUserContentController,
+        expectedRefererOrigin: String?,
+        chromeless: Bool,
+        aspectMode: CinemaAspectMode
+    ) {
         controller.removeAllUserScripts()
         controller.addUserScript(
             WKUserScript(
@@ -896,10 +1650,21 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             )
         )
         controller.addUserScript(backdropUserScript)
+        controller.addUserScript(
+            WKUserScript(
+                source: CinemaWebVideoBridge.buildDefaultClientBridgeJS(
+                    chromeless: chromeless,
+                    aspectKey: aspectKey(for: aspectMode)
+                ),
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: false,
+                in: .defaultClient
+            )
+        )
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isLoading: $isLoading, onPromoteToNativeStream: onPromoteToNativeStream)
+        Coordinator(isLoading: $isLoading, bridge: bridge, onPromoteToNativeStream: onPromoteToNativeStream)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -914,12 +1679,13 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         let refererStr = Self.candidateRefererString(from: candidate)
         Self.refreshUserScripts(
             on: config.userContentController,
-            expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? refererStr
+            expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? refererStr,
+            chromeless: chromeless,
+            aspectMode: aspectMode
         )
-        config.userContentController.add(
-            WeakScriptMessageProxy(delegate: context.coordinator),
-            name: Self.snifferHandlerName
-        )
+        let proxy = WeakScriptMessageProxy(delegate: context.coordinator)
+        config.userContentController.add(proxy, name: Self.snifferHandlerName)
+        config.userContentController.add(proxy, contentWorld: .defaultClient, name: CinemaWebVideoBridge.bridgeHandlerName)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -929,6 +1695,11 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         context.coordinator.webView = webView
+        context.coordinator.bridge = bridge
+        bridge?.webView = webView
+        bridge?.chromelessEnabled = chromeless
+        bridge?.aspectMode = aspectMode
+        bridge?.applyWebViewInteractivity()
 
         webView.customUserAgent = Self.effectiveMobileSafariUserAgent(from: candidate.headers)
 
@@ -939,6 +1710,16 @@ struct CinemaWebPlayerView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onPromoteToNativeStream = onPromoteToNativeStream
         context.coordinator.webView = webView
+        context.coordinator.bridge = bridge
+        bridge?.webView = webView
+        if let bridge {
+            if bridge.chromelessEnabled != chromeless {
+                bridge.setChromeless(chromeless)
+            }
+            if bridge.aspectMode != aspectMode {
+                bridge.setAspectMode(aspectMode)
+            }
+        }
         let key = "\(candidate.url ?? "")|\(candidate.html ?? "")|\(reloadToken)"
         if context.coordinator.lastLoadedKey != key {
             loadCandidate(into: webView, coordinator: context.coordinator)
@@ -954,6 +1735,12 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         coordinator.didAttemptTopLevelFromIframeFallback = false
         coordinator.didReceiveSubframeBoot = false
         coordinator.activeCandidateHeaders = candidate.headers
+        let preserveResume = bridge?.pendingResumeSeconds
+        bridge?.resetForNewLoad(resumeAt: preserveResume)
+        bridge?.webView = webView
+        bridge?.chromelessEnabled = chromeless
+        bridge?.aspectMode = aspectMode
+        bridge?.applyWebViewInteractivity()
 
         let enforcedUA = Self.effectiveMobileSafariUserAgent(from: candidate.headers)
         if webView.customUserAgent != enforcedUA {
@@ -977,7 +1764,9 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         Self.refreshUserScripts(
             on: webView.configuration.userContentController,
-            expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? validHTTPSOrigin.absoluteString
+            expectedRefererOrigin: Self.refererOriginString(from: refererStr) ?? validHTTPSOrigin.absoluteString,
+            chromeless: chromeless,
+            aspectMode: aspectMode
         )
 
         DispatchQueue.main.async {
@@ -996,7 +1785,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
             let fullHTML = rawHTML.lowercased().contains("<html")
                 ? rawHTML
-                : Self.buildWrapperHTML(innerHTML: rawHTML, isVerticalShort: isVert, referrerPolicy: refPolicy)
+                : Self.buildWrapperHTML(innerHTML: rawHTML, isVerticalShort: isVert, referrerPolicy: refPolicy, chromeless: chromeless)
             webView.loadHTMLString(fullHTML, baseURL: validHTTPSOrigin)
             return
         }
@@ -1022,7 +1811,8 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             let iframeHTML = Self.buildWrapperHTML(
                 innerHTML: Self.buildIframeTag(for: urlStr),
                 isVerticalShort: isVert,
-                referrerPolicy: refPolicy
+                referrerPolicy: refPolicy,
+                chromeless: chromeless
             )
             coordinator.isLoadedViaIframeWrapper = true
             coordinator.wrapperBaseURL = validHTTPSOrigin
@@ -1043,10 +1833,14 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         coordinator.cancelSubframeWatchdog()
         uiView.stopLoading()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: Self.snifferHandlerName)
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: CinemaWebVideoBridge.bridgeHandlerName, contentWorld: .defaultClient)
         uiView.configuration.userContentController.removeAllUserScripts()
         uiView.loadHTMLString("", baseURL: nil)
         uiView.navigationDelegate = nil
         uiView.uiDelegate = nil
+        if coordinator.bridge?.webView === uiView {
+            coordinator.bridge?.webView = nil
+        }
     }
 
     private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
@@ -1063,6 +1857,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let isLoading: Binding<Bool>
+        weak var bridge: CinemaWebVideoBridge?
         var onPromoteToNativeStream: ((URL, [String: String]) -> Void)?
         weak var webView: WKWebView?
         var lastLoadedKey: String = ""
@@ -1081,9 +1876,11 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         init(
             isLoading: Binding<Bool>,
+            bridge: CinemaWebVideoBridge?,
             onPromoteToNativeStream: ((URL, [String: String]) -> Void)?
         ) {
             self.isLoading = isLoading
+            self.bridge = bridge
             self.onPromoteToNativeStream = onPromoteToNativeStream
         }
 
@@ -1144,6 +1941,17 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == CinemaWebVideoBridge.bridgeHandlerName {
+                if let dict = message.body as? [String: Any] {
+                    let frameInfo = message.frameInfo
+                    let wv = message.webView ?? self.webView
+                    Task { @MainActor [weak self] in
+                        self?.bridge?.handleBridgeMessage(dict, frameInfo: frameInfo, webView: wv)
+                    }
+                }
+                return
+            }
+
             guard message.name == CinemaWebPlayerView.snifferHandlerName else { return }
 
             if let dict = message.body as? [String: Any],
@@ -1151,14 +1959,23 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                msgType == "subframe_boot" {
                 didReceiveSubframeBoot = true
                 cancelSubframeWatchdog()
-                if (dict["isTurnstile"] as? Bool) == true,
-                   isLoadedViaIframeWrapper,
-                   !didAttemptTopLevelFromIframeFallback,
-                   let targetURL = pendingEmbedURL,
-                   !CinemaWebPlayerView.isMSEWebSocketEmbedHost(targetURL.host ?? ""),
-                   let wv = message.webView ?? self.webView {
-                    // Cross-origin Turnstile inside an iframe is blocked by WebKit ITP; escalate to top-level immediately!
-                    fallbackFromIframeToTopLevel(targetURL: targetURL, on: wv)
+                if (dict["isTurnstile"] as? Bool) == true {
+                    Task { @MainActor [weak self] in
+                        guard let bridge = self?.bridge else { return }
+                        if !bridge.requiresInteractiveWebControls {
+                            bridge.requiresInteractiveWebControls = true
+                            bridge.applyWebViewInteractivity()
+                            bridge.onChallengeDetected?()
+                        }
+                    }
+                    if isLoadedViaIframeWrapper,
+                       !didAttemptTopLevelFromIframeFallback,
+                       let targetURL = pendingEmbedURL,
+                       !CinemaWebPlayerView.isMSEWebSocketEmbedHost(targetURL.host ?? ""),
+                       let wv = message.webView ?? self.webView {
+                        // Cross-origin Turnstile inside an iframe is blocked by WebKit ITP; escalate to top-level immediately!
+                        fallbackFromIframeToTopLevel(targetURL: targetURL, on: wv)
+                    }
                 }
                 return
             }
@@ -1389,10 +2206,12 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                 let isVert = CinemaWebPlayerView.isVerticalShortEmbed(urlStr)
                 let isYT = CinemaWebPlayerView.isYouTubeHost(host)
                 let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
+                let chromelessNow = MainActor.assumeIsolated { self.bridge?.chromelessEnabled ?? true }
                 let iframeHTML = CinemaWebPlayerView.buildWrapperHTML(
                     innerHTML: CinemaWebPlayerView.buildIframeTag(for: urlStr),
                     isVerticalShort: isVert,
-                    referrerPolicy: refPolicy
+                    referrerPolicy: refPolicy,
+                    chromeless: chromelessNow
                 )
                 isLoadedViaIframeWrapper = true
                 wrapperBaseURL = baseURL
@@ -1411,7 +2230,14 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            DispatchQueue.main.async { self.isLoading.wrappedValue = false }
+            DispatchQueue.main.async {
+                self.isLoading.wrappedValue = false
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard let bridge = self?.bridge, !bridge.isPlaying, !bridge.requiresInteractiveWebControls else { return }
+                bridge.kickstartAutoplay()
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

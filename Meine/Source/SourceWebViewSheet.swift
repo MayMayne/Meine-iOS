@@ -276,6 +276,23 @@ enum WebViewCookieBridge {
         }
     }
 
+    /// Removes stale Cloudflare clearance cookies for `host` from `HTTPCookieStorage.shared` before a fresh
+    /// headless WebView CF retry so `seedWebView` never re-injects an expired or UA-mismatched `cf_clearance`.
+    nonisolated static func purgeClearanceCookies(forHost rawHost: String?) {
+        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else { return }
+        let clearanceNames: Set<String> = ["cf_clearance", "__cf_bm", "cf_chl_2", "cf_chl_rc_ni"]
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] {
+            let nameLow = cookie.name.lowercased()
+            guard clearanceNames.contains(nameLow) else { continue }
+            let dom = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !dom.isEmpty else { continue }
+            if host == dom || host.hasSuffix("." + dom) || dom.hasSuffix("." + host) {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
+        }
+    }
+
     /// Ultra-fast cold-launch cookie hydration reading ONLY `HTTPCookieStorage.shared` (0ms, zero WebKit daemon boot!).
     /// Because `syncCookiesFromWebView` mirrors every WebView cookie into `HTTPCookieStorage.shared`, cold start stays instant.
     nonisolated static func hydrateSharedHTTPCookiesFast() {
@@ -651,6 +668,7 @@ final class HeadlessWebViewFetcher: NSObject {
 
     private func releaseSlot(_ slot: WebViewSlot) {
         slot.leaseSessionID = nil
+        slot.webView?.customUserAgent = LiveMangaSourceEngine.browserUA
         slot.lastUsedAt = Date()
         if let idx = waiters.firstIndex(where: { $0.wantCanvas == slot.isCanvasSlot }) {
             let next = waiters.remove(at: idx)
@@ -914,7 +932,10 @@ final class HeadlessWebViewFetcher: NSObject {
 
         let snap = await collectPageSnapshot(from: wv, fallbackURL: url, overallDeadline: overallDeadline)
         if let host = URL(string: snap.finalURL)?.host {
-            await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 })
+            await WebViewCookieBridge.syncFromWebView(
+                for: [host, url.host].compactMap { $0 },
+                activeUserAgent: wv.customUserAgent ?? LiveMangaSourceEngine.browserUA
+            )
         }
         if snap.hitChallenge {
             return .needsInteractiveChallenge(URL(string: snap.finalURL) ?? url)
@@ -1217,6 +1238,7 @@ final class HeadlessWebViewFetcher: NSObject {
             contentWorld: .page
         ) as? String,
               !rawText.isEmpty,
+              !Self.looksLikeInteractiveChallenge(html: rawText, title: ""),
               let data = rawText.data(using: .utf8) else {
             return nil
         }

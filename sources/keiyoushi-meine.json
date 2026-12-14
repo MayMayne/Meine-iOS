@@ -1,7 +1,7 @@
 {
   "id": "keiyoushi.meine.manga",
   "name": "Keiyoushi · KhoTruyện (Truyện Tranh)",
-  "version": "5.44",
+  "version": "5.45",
   "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json",
   "passwordProtected": false,
   "design": {
@@ -41,8 +41,10 @@
         "baseURL": "https://api.khotruyen.site",
         "defaultKind": "manga",
         "lang": "vi",
-        "sourceName": "KhoTruyện · Hentai 18+ (API)"
-      }
+        "sourceName": "KhoTruyện · Hentai 18+ (API)",
+        "nsfw": true
+      },
+      "isNSFW": true
     },
     {
       "id": "khotruyen-novel-api",

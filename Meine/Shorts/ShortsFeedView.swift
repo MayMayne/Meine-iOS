@@ -1539,8 +1539,13 @@ struct ShortsFeedView: View {
         return d.hasPrefix("vbook://detail|") || d.hasPrefix("vbook://chap|")
     }
 
+    private func isHentaiParkShortItem(_ item: CatalogItem) -> Bool {
+        guard let d = item.detailURL else { return false }
+        return d.hasPrefix("hentaipark://detail|") || d.hasPrefix("hentaipark://video|")
+    }
+
     private func isResolvableShort(_ item: CatalogItem) -> Bool {
-        if isVaxShortItem(item) || isVBookShortItem(item) { return true }
+        if isVaxShortItem(item) || isVBookShortItem(item) || isHentaiParkShortItem(item) { return true }
         if let raw = item.streamURL, let url = MediaLocator.url(for: raw) {
             return CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)
         }
@@ -1902,14 +1907,16 @@ struct ShortsFeedView: View {
         }
 
         var workingItem = entry.item
-        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|`, `meine://detail|`, or `vbook://detail|` item
+        // 1) Hydrate series episodes if this Short card is a work-level `vax://detail|`, `meine://detail|`, `vbook://detail|`, or `hentaipark://detail|` item
         if let detail = workingItem.detailURL,
-           (VaxUpstreamEngine.isDetailScheme(detail) || detail.hasPrefix("vbook://detail|")) {
+           (VaxUpstreamEngine.isDetailScheme(detail) || detail.hasPrefix("vbook://detail|") || detail.hasPrefix("hentaipark://detail|")) {
             let tempWork = CatalogWorkGrouper.buildWork(from: [workingItem], sourceID: entry.sourceID)
             let hydratedWork: CatalogWork?
             if let src = app.source(byID: entry.sourceID) {
                 if detail.hasPrefix("vbook://detail|") {
                     hydratedWork = await VBookUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
+                } else if detail.hasPrefix("hentaipark://detail|") {
+                    hydratedWork = await HentaiParkUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
                 } else {
                     hydratedWork = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
                 }
@@ -1944,7 +1951,31 @@ struct ShortsFeedView: View {
             }
         }
 
-        // 2) Resolve `vax://video|`, `meine://video|`, or `vbook://chap|` WITH embedded subtitles!
+        // 2) Resolve `hentaipark://video|`, `vax://video|`, `meine://video|`, or `vbook://chap|` WITH embedded subtitles!
+        if let detail = workingItem.detailURL, detail.hasPrefix("hentaipark://video|") {
+            guard let resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
+                  let upstreamURL = MediaLocator.url(for: resolvedHP.streamURL) else {
+                return nil
+            }
+            if !resolvedHP.headers.isEmpty {
+                if let hostName = upstreamURL.host {
+                    CloudHTTPAuthRegistry.shared.register(
+                        host: hostName,
+                        headers: resolvedHP.headers,
+                        allowHTTP: upstreamURL.scheme?.lowercased() == "http",
+                        sourceID: entry.sourceID.rawValue
+                    )
+                }
+                CloudHTTPAuthRegistry.shared.register(
+                    urlPrefix: resolvedHP.streamURL,
+                    headers: resolvedHP.headers,
+                    sourceID: entry.sourceID.rawValue
+                )
+            }
+            let mergedMirrors = workingItem.mirrors + resolvedHP.mirrors.filter { $0 != resolvedHP.streamURL && !workingItem.mirrors.contains($0) }
+            return (upstreamURL, upstreamURL, nil, [], nil, mergedMirrors)
+        }
+
         if let detail = workingItem.detailURL, detail.hasPrefix("vbook://chap|") {
             guard let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail),
                   let rawStream = resolvedVBook.streamURL,

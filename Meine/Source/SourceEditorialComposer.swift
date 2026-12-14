@@ -5,31 +5,51 @@ import SwiftUI
 
 enum SourceDomainDetector {
     /// Deterministically classifies any bundled, repo-installed, or user-imported `SourceManifest` into one of 9 visual domains in O(U + min(C, 24)).
-    static func detect(source: SourceManifest, sampleWorks: [CatalogWork] = []) -> SourceDomainProfile {
+    /// When `activeUpstreams` is provided (e.g. currently selected site chip(s) or SFW-filtered upstreams in Home), mixed catalogs like `meine.catalog.audio`
+    /// dynamically switch between `.music` (Music Widgets + Charts) and `.spokenAudio` (Spoken-Word Audio Player) without hidden 18+ or sibling upstreams hijacking the layout.
+    static func detect(
+        source: SourceManifest,
+        sampleWorks: [CatalogWork] = [],
+        activeUpstreams: [UpstreamDescriptor]? = nil
+    ) -> SourceDomainProfile {
         let sid = source.id.rawValue.lowercased()
         let sName = source.name.lowercased()
+        let ups = activeUpstreams ?? source.upstreams
+
+        func isSpokenAudioUpstream(_ up: UpstreamDescriptor) -> Bool {
+            if up.config["defaultAudioMode"]?.string?.lowercased() == "spokenword" { return true }
+            if up.kind == .podcastRSS { return true }
+            let pType = (up.config["pluginType"]?.string ?? "").lowercased()
+            if ["audio", "audiobook", "podcast", "radio", "asmr"].contains(pType) { return true }
+            if up.kind == .hentaiPark {
+                let hpType = (up.config["type"]?.string ?? "").lowercased()
+                let hpCat = (up.config["category"]?.string ?? "").lowercased()
+                if hpType == "voice" || hpCat == "asmr" || hpCat == "voice" { return true }
+            }
+            return false
+        }
 
         // 1) Explicit Spoken-Word Audio (`Meine Truyện Audio & ASMR`)
         if sid == "meine.audio.bundle"
             || source.defaultAudioMode?.lowercased() == "spokenword"
-            || source.upstreams.contains(where: { $0.config["defaultAudioMode"]?.string?.lowercased() == "spokenword" }) {
+            || (!ups.isEmpty && ups.allSatisfy(isSpokenAudioUpstream)) {
             return .spokenAudio
         }
 
-        // 2) Explicit Vax / Meine canonical bundle IDs & categories
+        // 2) Explicit Vax / Meine canonical & unified catalog IDs (note: `meine.catalog.audio` intentionally falls through to Step 3!)
         if sid == "vax.meine.video_clips" || sid.contains("video_clips") || sid.contains("vbook_clips") {
             return .videoClips
         }
-        if sid == "vax.meine.short" || sid.contains("vbook_short") {
+        if sid == "vax.meine.short" || sid == "meine.catalog.short" || sid.contains("vbook_short") {
             return .shorts
         }
-        if sid == "vax.meine.anime" || sid.contains(".anime") {
+        if sid == "vax.meine.anime" || sid == "meine.catalog.anime" || sid.contains(".anime") {
             return .anime
         }
-        if sid == "vax.meine.tv" || sid.hasPrefix("iptv.") || sid.hasPrefix("xtream.") {
+        if sid == "vax.meine.tv" || sid == "meine.catalog.iptv" || sid.hasPrefix("iptv.") || sid.hasPrefix("xtream.") {
             return .liveTV
         }
-        if sid == "vax.meine.novel" || sid.contains("vbook_novel") {
+        if sid == "vax.meine.novel" || sid == "meine.catalog.novel" || sid.contains("vbook_novel") {
             return .novel
         }
         if sid == "meine.music.bundle" || sid.contains("audius") {
@@ -38,15 +58,24 @@ enum SourceDomainDetector {
         if sid.contains("keiyoushi") || sid.contains("mihon") || sid.contains("manga") || sid.contains("vbook_comic") {
             return .manga
         }
-        if sid == "vax.meine.movie" || sid.contains("kkphim") || sid.contains("vbook_movie") {
+        if sid == "vax.meine.movie" || sid == "meine.catalog.movie" || sid.contains("kkphim") || sid.contains("vbook_movie") {
             return .cinema
         }
 
-        // 3) Upstream descriptor inspection
-        let ups = source.upstreams
+        // 3) Upstream descriptor inspection (scoped to `activeUpstreams` when supplied)
         if !ups.isEmpty {
             if ups.contains(where: { $0.kind == .iptvM3U || $0.kind == .xtreamCodes }) {
                 return .liveTV
+            }
+            let musicCount = ups.filter {
+                $0.kind == .meineMusic && MeineMusicUpstreamEngine.role(for: $0.config).canBrowseOrSearchAudio
+            }.count
+            let spokenCount = ups.filter(isSpokenAudioUpstream).count
+            if musicCount > 0 && musicCount >= spokenCount {
+                return .music
+            }
+            if spokenCount > 0 && spokenCount > musicCount {
+                return .spokenAudio
             }
             if ups.allSatisfy({ $0.kind == .meineMusic }) {
                 return .music
@@ -62,7 +91,7 @@ enum SourceDomainDetector {
                 let cat = ($0.config["category"]?.string ?? "").lowercased()
                 let pType = ($0.config["pluginType"]?.string ?? "").lowercased()
                 let dKind = ($0.config["defaultKind"]?.string ?? "").lowercased()
-                return cat == "short" || dKind == "shorts" || pType == "short"
+                return cat == "short" || cat == "shortvideo" || cat == "aidrama" || dKind == "shorts" || pType == "short"
             }) {
                 return .shorts
             }
@@ -71,12 +100,6 @@ enum SourceDomainDetector {
                 return cat == "anime" || $0.config["isAnime"]?.bool == true
             }) {
                 return .anime
-            }
-            if ups.contains(where: {
-                let pType = ($0.config["pluginType"]?.string ?? "").lowercased()
-                return ["audio", "audiobook", "podcast", "radio", "asmr"].contains(pType)
-            }) {
-                return .spokenAudio
             }
             if ups.contains(where: {
                 ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen || $0.kind == .suwayomi)
@@ -96,9 +119,6 @@ enum SourceDomainDetector {
                 return cat == "novel" || pType.contains("novel") || dKind == "novel" || $0.kind == .opds
             }) {
                 return .novel
-            }
-            if ups.contains(where: { $0.kind == .podcastRSS }) {
-                return .spokenAudio
             }
         }
 
@@ -135,21 +155,25 @@ enum SourceDomainDetector {
             }
         }
 
-        if sName.contains("anime") { return .anime }
+        if sName.contains("anime") || sName.contains("hoạt hình") || sName.contains("hoat hinh") { return .anime }
         if sName.contains("truyện tranh") || sName.contains("manga") || sName.contains("comic") { return .manga }
         if sName.contains("tiểu thuyết") || sName.contains("truyện chữ") || sName.contains("novel") { return .novel }
         if sName.contains("audio") || sName.contains("sách nói") || sName.contains("radio") { return .spokenAudio }
         if sName.contains("nhạc") || sName.contains("music") { return .music }
         if sName.contains("tv") || sName.contains("truyền hình") || sName.contains("iptv") { return .liveTV }
-        if sName.contains("short") { return .shorts }
+        if sName.contains("short") || sName.contains("phim ngắn") { return .shorts }
         if sName.contains("clip") { return .videoClips }
         return .cinema
     }
 
     /// Resolves the active `SourceDomainProfile` taking `SourceDesignTheme.layoutPreset` into account,
     /// while auto-healing legacy v5.39/v5.40 sources (`design?.layoutPreset == nil`) to `.autoDomain`.
-    static func effectiveVisualProfile(for source: SourceManifest, sampleWorks: [CatalogWork] = []) -> (profile: SourceDomainProfile, isMinimalPure: Bool) {
-        let detected = detect(source: source, sampleWorks: sampleWorks)
+    static func effectiveVisualProfile(
+        for source: SourceManifest,
+        sampleWorks: [CatalogWork] = [],
+        activeUpstreams: [UpstreamDescriptor]? = nil
+    ) -> (profile: SourceDomainProfile, isMinimalPure: Bool) {
+        let detected = detect(source: source, sampleWorks: sampleWorks, activeUpstreams: activeUpstreams)
         guard let preset = source.design?.layoutPreset else {
             // Auto-heal all existing sources without an explicit `layoutPreset` to their authentic domain world!
             return (detected, false)
@@ -616,7 +640,16 @@ struct SourceEditorialComposerView: View {
     }
 
     private var resolvedProfilePair: (profile: SourceDomainProfile, isMinimalPure: Bool) {
-        SourceDomainDetector.effectiveVisualProfile(for: source, sampleWorks: works)
+        let includeNSFW = app.effectiveShowNSFW(for: source.id)
+        let activeIDs = Set(upstreamSignature.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+        let scopedUps = source.activeUpstreams(includeNSFW: includeNSFW).filter {
+            activeIDs.isEmpty || activeIDs.contains($0.id)
+        }
+        return SourceDomainDetector.effectiveVisualProfile(
+            for: source,
+            sampleWorks: works,
+            activeUpstreams: scopedUps.isEmpty ? nil : scopedUps
+        )
     }
 
     private var orderedSections: [SourceSectionConfig] {

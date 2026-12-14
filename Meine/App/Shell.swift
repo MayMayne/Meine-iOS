@@ -1723,12 +1723,19 @@ struct HomeView: View {
         }
 
         // Customizable Music Widgets Shelf (Loại 1: Thẻ nhạc CD/Vinyl/Cassette/DAP · Loại 2: Lời đồng bộ) — flat on canvas, zero nested cards!
-        let detectedDomain = SourceDomainDetector.detect(source: source)
+        let scopedActiveUpstreams: [UpstreamDescriptor] = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
+            activeUpstreamIDs.isEmpty || activeUpstreamIDs.contains(up.id)
+        }
+        let detectedDomain = SourceDomainDetector.detect(
+            source: source,
+            activeUpstreams: scopedActiveUpstreams.isEmpty ? nil : scopedActiveUpstreams
+        )
         let isSpokenAudioSource = detectedDomain == .spokenAudio
             || source.defaultAudioMode?.lowercased() == "spokenword"
         let isMusicSourceShelf = !isSpokenAudioSource && (
-            isMusicFocused
-                || source.upstreams.contains(where: { $0.kind == .meineMusic })
+            detectedDomain == .music
+                || isMusicFocused
+                || scopedActiveUpstreams.contains(where: { $0.kind == .meineMusic })
                 || selectedCategory == "Nhạc"
         )
         if isMusicSourceShelf {
@@ -7715,8 +7722,42 @@ private struct SourceSitePickerSheet: View {
                             || GenreSlugHelper.fold(up.kind.displayName).contains(foldedQ)
                             || GenreSlugHelper.fold(up.resolvedCategory).contains(foldedQ)
                     }
+                    let allWithNSFWCount = source.browsableUpstreams(includeNSFW: true).count
+                    let hiddenNSFWCount = includeNSFW ? 0 : max(0, allWithNSFWCount - activeUps.count)
 
                     List {
+                        if hiddenNSFWCount > 0 {
+                            Section {
+                                Button {
+                                    HapticTap.selection()
+                                    app.setSourceShowNSFW(source.id, show: true)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "eye.slash.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.orange)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Đang ẩn +\(hiddenNSFWCount) nguồn 18+")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text("Chạm để hiện thêm trong danh sách trang của nguồn này")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text("Bật")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.orange, in: Capsule())
+                                    }
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                         Section {
                             ForEach(filteredUpstreams, id: \.id) { up in
                                 let isPicked = effectiveDraft.contains(up.id)

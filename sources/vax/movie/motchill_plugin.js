@@ -1,7 +1,7 @@
 // https://bilutv.asia
-//BASEURL = "https://motchillze.im";
+//BASEURL = "https://motchillts.mx";
 var iddomain = "motchill"
-BASEURL = "https://motchillze.im";
+BASEURL = "https://motchillts.mx";
 var popup_html = "";
 function getManifest() {
     return JSON.stringify({
@@ -27,10 +27,10 @@ if (typeof httpRequest === "function") {
     var resobj = JSON.parse(res.body);
     if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;   
   } else {
-    BASEURL = "https://motchillze.im";
+    BASEURL = "https://motchillts.mx";
   }
 } else {
-  BASEURL = "https://motchillze.im";
+  BASEURL = "https://motchillts.mx";
 }
 
 BASELINK = BASEURL;
