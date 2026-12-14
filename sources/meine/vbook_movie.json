@@ -7,7 +7,7 @@
     {
       "name": "LunarX",
       "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/lunarx.cz_ok/plugin.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/lunarx.zip",
       "version": 1,
       "source": "https://lunarx.cz",
       "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/lunarx.cz_ok/icon.png",
@@ -51,7 +51,7 @@
     {
       "name": "HHHTQ",
       "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/video/kychi_hhhtq/plugin.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/hhhtq.zip",
       "version": 3,
       "source": "https://hhhtq.team",
       "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/video/kychi_hhhtq/icon.png",
@@ -86,7 +86,7 @@
       "author": "vBook",
       "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/yanhh3d/plugin.zip",
       "version": 1,
-      "source": "https://yanhh3d.ee",
+      "source": "https://yanhh3d.you",
       "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/yanhh3d/icon.png",
       "description": "Xem hoạt hình Trung Quốc (donghua) trên YanHH3D",
       "type": "video",

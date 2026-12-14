@@ -1726,7 +1726,7 @@ struct ShortsFeedView: View {
                         mirrorMime = res.mimeType
                         mirrorSubs = res.subtitles
                     }
-                } else if rawMirror.hasPrefix("vbook://chap|") {
+                } else if rawMirror.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(rawMirror) {
                     if let res = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: rawMirror),
                        let rawStream = res.streamURL,
                        let parsed = MediaLocator.url(for: rawStream) {

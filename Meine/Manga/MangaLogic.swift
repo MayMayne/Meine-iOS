@@ -1104,36 +1104,57 @@ actor MangaRingBufferCache {
             var readFromDiskKey: String? = nil
 
             if let rawURL, pdfFileURL == nil, archURL == nil {
-                let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
-                let legacyUnscrambledKey = cleanURLString + "#unscrambled"
-                if bypassDiskCache {
-                    MangaPageDiskCache.remove(for: cleanURLString)
-                    MangaPageDiskCache.remove(for: legacyUnscrambledKey)
-                }
-                if LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
-                   let localZipEntryURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: cleanURLString) {
-                    fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: localZipEntryURL)
-                    effectiveDRM = drmToken
-                } else if let url = MediaLocator.url(for: cleanURLString) {
-                    if url.isFileURL {
-                        let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(url)
-                        _ = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 10)
-                        fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL)
-                        effectiveDRM = drmToken
-                    } else if !bypassDiskCache,
-                              let diskData = MangaPageDiskCache.read(for: cleanURLString),
-                              MangaPageDiskCache.isValidImageData(diskData) {
+                if rawURL.lowercased().hasPrefix("data:image/") {
+                    if let comma = rawURL.firstIndex(of: ",") {
+                        let b64 = String(rawURL[rawURL.index(after: comma)...])
+                        fetchedBytes = VBookJSRuntime.decodeFlexibleBase64(b64)
+                    }
+                } else if VBookUpstreamEngine.isVBookImageScriptURL(rawURL) {
+                    if bypassDiskCache {
+                        MangaPageDiskCache.remove(for: rawURL)
+                    }
+                    if !bypassDiskCache,
+                       let diskData = MangaPageDiskCache.read(for: rawURL),
+                       MangaPageDiskCache.isValidImageData(diskData) {
                         fetchedBytes = diskData
-                        effectiveDRM = drmToken
-                        readFromDiskKey = cleanURLString
-                    } else if let data = await MangaPageDownloadCoordinator.shared.fetch(
-                        urlString: cleanURLString,
-                        url: url,
-                        highPriority: highPriority
-                    ), !Task.isCancelled {
+                        readFromDiskKey = rawURL
+                    } else if let data = await VBookUpstreamEngine.decodeVBookImageScriptURL(rawURL),
+                              !Task.isCancelled {
                         fetchedBytes = data
+                        writeVerifiedRawKey = rawURL
+                    }
+                } else {
+                    let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
+                    let legacyUnscrambledKey = cleanURLString + "#unscrambled"
+                    if bypassDiskCache {
+                        MangaPageDiskCache.remove(for: cleanURLString)
+                        MangaPageDiskCache.remove(for: legacyUnscrambledKey)
+                    }
+                    if LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
+                       let localZipEntryURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: cleanURLString) {
+                        fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: localZipEntryURL)
                         effectiveDRM = drmToken
-                        writeVerifiedRawKey = cleanURLString
+                    } else if let url = MediaLocator.url(for: cleanURLString) {
+                        if url.isFileURL {
+                            let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(url)
+                            _ = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 10)
+                            fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL)
+                            effectiveDRM = drmToken
+                        } else if !bypassDiskCache,
+                                  let diskData = MangaPageDiskCache.read(for: cleanURLString),
+                                  MangaPageDiskCache.isValidImageData(diskData) {
+                            fetchedBytes = diskData
+                            effectiveDRM = drmToken
+                            readFromDiskKey = cleanURLString
+                        } else if let data = await MangaPageDownloadCoordinator.shared.fetch(
+                            urlString: cleanURLString,
+                            url: url,
+                            highPriority: highPriority
+                        ), !Task.isCancelled {
+                            fetchedBytes = data
+                            effectiveDRM = drmToken
+                            writeVerifiedRawKey = cleanURLString
+                        }
                     }
                 }
             }

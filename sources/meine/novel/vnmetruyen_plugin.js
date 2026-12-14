@@ -89,7 +89,7 @@ if (typeof DOMParser === "undefined") {
    Type: NOVEL — Mode: pattern (chuong-N, linear 1→N)
    ═══════════════════════════════════════════════════════════════ */
 
-const BASEURL = 'https://metruyenhotvn.com';
+const BASEURL = 'https://metruyenhot.fit';
 const TAB_SIZE = 100;
 const CHAPTER_URL_PATTERN = BASEURL + '/{slug}/chuong-{N}/';
 const DEFAULT_POSTER = 'https://i.ibb.co/8M1KZnV/cover-metruyenhot.png';

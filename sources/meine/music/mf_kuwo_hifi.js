@@ -137,9 +137,11 @@ module.exports = {
       } catch (e) {}
     }
 
-    // 2) Cross-match NetEase Hi-Fi (KXWA / Bileizhen)
+    // 2) Cross-match NetEase Hi-Fi (KXWA / Bileizhen / GDStudio)
     try {
-      var q = cleanText((musicItem.title || "") + " " + (musicItem.artist || ""));
+      var rawTitle = cleanText(musicItem.title || "").replace(/\([^)]*\)|\[[^\]]*\]|【[^】]*】/g, " ").trim() || cleanText(musicItem.title || "");
+      var rawArtist = cleanText(musicItem.artist || "").split(/[\/,&]/)[0].trim();
+      var q = cleanText(rawTitle + " " + rawArtist);
       var nr = await axios.post(
         "https://music.163.com/api/cloudsearch/pc",
         "s=" + encodeURIComponent(q) + "&type=1&offset=0&limit=3",
@@ -158,6 +160,16 @@ module.exports = {
         if (typeof kd === "string") { try { kd = JSON.parse(kd.trim()); } catch (e) {} }
         if (kd && Number(kd.code) === 200 && kd.url && await verifyAudio(String(kd.url))) {
           return { url: String(kd.url), headers: { "User-Agent": UA } };
+        }
+        var gr = await axios.get("https://music-api.gdstudio.xyz/api.php", {
+          params: { types: "url", source: "netease", id: String(first.id), br: preferFlac ? "999" : "320" },
+          headers: { "User-Agent": UA },
+          timeout: 6000
+        });
+        var gd = gr.data;
+        if (typeof gd === "string") { try { gd = JSON.parse(gd.trim()); } catch (e) {} }
+        if (gd && gd.url && await verifyAudio(String(gd.url))) {
+          return { url: String(gd.url), headers: { "User-Agent": UA } };
         }
         var br = await axios.get("https://api.bileizhen.top/api/netease", {
           params: { id: String(first.id), level: "exhigh" },

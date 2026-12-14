@@ -736,10 +736,30 @@ struct VaxHTTPReqSpec: Sendable {
         return resolved.absoluteString
     }
 
+    static func isVaxPseudoHeader(_ name: String) -> Bool {
+        switch name.lowercased() {
+        case "sniffer", "custom-js", "block-redirects", "block-ads", "background-webview", "auto-click":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func boolOption(_ val: Any?) -> Bool? {
+        if let b = val as? Bool { return b }
+        if let n = val as? NSNumber { return n.boolValue }
+        if let s = (val as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if s == "true" || s == "1" || s == "yes" { return true }
+            if s == "false" || s == "0" || s == "no" { return false }
+        }
+        return nil
+    }
+
     private static func formURLEncode(_ dict: [String: Any]) -> String {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&=+?#")
-        return dict.map { k, v in
+        return dict.compactMap { k, v -> String? in
+            if v is NSNull { return nil }
             let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
             let vs = (v as? String) ?? String(describing: v)
             let ev = vs.addingPercentEncoding(withAllowedCharacters: allowed) ?? vs
@@ -758,25 +778,33 @@ struct VaxHTTPReqSpec: Sendable {
             self.method = (optMethod?.isEmpty == false ? optMethod! : "GET")
         }
 
-        // Host-scope sensitive manifest default headers (`API-KEY`, `Authorization`, `X-*`) while preserving plugin worker & API headers!
+        // Host-scope sensitive manifest default headers (`API-KEY`, `Authorization`, `X-*`) while never leaking origin browser UAs onto shared Vax workers!
         var parsedHeaders: [String: String] = [:]
         let targetHost = URL(string: self.url)?.host?.lowercased()
         let originHost = baseOrigin.flatMap { URL(string: $0)?.host?.lowercased() }
+        let isSharedVaxWorker: Bool = {
+            guard let t = targetHost else { return false }
+            return t.hasSuffix(".workers.dev") || t.contains("alokillgtv") || t.contains("vaxplugin")
+        }()
         let sameOrTrustedAPI: Bool = {
             guard let t = targetHost else { return false }
-            if t.hasSuffix(".workers.dev") || t.contains("alokillgtv") || t.contains("xemplay") { return true }
+            if isSharedVaxWorker || t.contains("xemplay") { return true }
             guard let o = originHost else { return true }
             if t == o || t.hasSuffix(".\(o)") || o.hasSuffix(".\(t)") { return true }
             return SafeRedirectDelegate.RegistrableDomain.isSameSite(t, o)
         }()
-        for (k, v) in defaultHeaders where !k.isEmpty && !v.isEmpty {
+        for (k, v) in defaultHeaders where !k.isEmpty && !v.isEmpty && !Self.isVaxPseudoHeader(k) {
             let lk = k.lowercased()
+            if isSharedVaxWorker && (lk == "user-agent" || lk == "referer" || lk == "origin") {
+                continue
+            }
             let isSensitive = lk == "api-key" || lk == "x-api-key" || lk == "authorization" || lk == "cookie"
             if !isSensitive || sameOrTrustedAPI {
                 parsedHeaders[k] = v
             }
         }
         func setCaseInsensitive(_ k: String, _ v: String) {
+            guard !Self.isVaxPseudoHeader(k) else { return }
             let lk = k.lowercased()
             if let existing = parsedHeaders.keys.first(where: { $0.lowercased() == lk }) {
                 parsedHeaders.removeValue(forKey: existing)
@@ -787,11 +815,13 @@ struct VaxHTTPReqSpec: Sendable {
             setCaseInsensitive(k, v)
         }
         if let referer = options?["referer"] as? String, !referer.isEmpty,
+           !isSharedVaxWorker,
            !parsedHeaders.keys.contains(where: { $0.lowercased() == "referer" }) {
             setCaseInsensitive("Referer", referer)
         }
         if let rawHdrs = options?["headers"] as? [String: Any] {
             for (k, v) in rawHdrs {
+                if v is NSNull { continue }
                 let strVal = (v as? String) ?? String(describing: v)
                 if !strVal.isEmpty { setCaseInsensitive(k, strVal) }
             }
@@ -799,7 +829,12 @@ struct VaxHTTPReqSpec: Sendable {
         self.headers = parsedHeaders
 
         let contentTypeLower = parsedHeaders.first(where: { $0.key.lowercased() == "content-type" })?.value.lowercased() ?? ""
-        let rawPayloadObj: Any? = options?["body"] ?? options?["data"] ?? options?["form"]
+        let rawPayloadObj: Any? = {
+            for key in ["body", "data", "form"] {
+                if let val = options?[key], !(val is NSNull) { return val }
+            }
+            return nil
+        }()
         if let s = rawPayloadObj as? String {
             self.body = s
         } else if let dict = rawPayloadObj as? [String: Any],
@@ -811,6 +846,8 @@ struct VaxHTTPReqSpec: Sendable {
             self.body = s
         } else if let ub = unwrappedDirect.body, !ub.isEmpty {
             self.body = ub
+        } else if !pipeParsed.dataSend.isEmpty, self.method != "GET", self.method != "HEAD" {
+            self.body = pipeParsed.dataSend
         } else {
             self.body = nil
         }
@@ -823,11 +860,13 @@ struct VaxHTTPReqSpec: Sendable {
             self.timeout = 8.5
         }
 
-        let explicitNoRedirect = (options?["followRedirects"] as? Bool == false)
+        let explicitNoRedirect = (Self.boolOption(options?["noRedirect"]) == true)
+            || (Self.boolOption(options?["followRedirects"]) == false)
+            || (Self.boolOption(options?["followRedirect"]) == false)
             || ((options?["redirect"] as? String)?.lowercased() == "manual")
             || ((options?["maxRedirects"] as? NSNumber)?.intValue == 0)
         self.followRedirects = !explicitNoRedirect
-        self.noCookie = (options?["noCookie"] as? Bool == true)
+        self.noCookie = (Self.boolOption(options?["noCookie"]) == true)
             || ((options?["credentials"] as? String)?.lowercased() == "omit")
         self.responseType = ((options?["responseType"] as? String) ?? "text").lowercased()
     }
@@ -978,12 +1017,37 @@ private final class VaxNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
 final class VaxDomainOverrideRegistry: @unchecked Sendable {
     static let shared = VaxDomainOverrideRegistry()
 
+    private static let persistenceKey = "meine.vax.domainOverrides.v1"
+
     private let lock = NSLock()
     private var overrideByKey: [String: String] = [:]
     private var overrideByScriptURL: [String: String] = [:]
     private var scriptURLByHash: [String: String] = [:]
     private var keyByScriptHash: [String: String] = [:]
     private var originalHostToOverride: [String: String] = [:]
+
+    private init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.persistenceKey) {
+            if let byKey = saved["byKey"] as? [String: String] {
+                overrideByKey = byKey
+            }
+            if let byScript = saved["byScript"] as? [String: String] {
+                overrideByScriptURL = byScript
+            }
+            if let hostMap = saved["hostMap"] as? [String: String] {
+                originalHostToOverride = hostMap
+            }
+        }
+    }
+
+    private func persistLocked() {
+        let payload: [String: Any] = [
+            "byKey": overrideByKey,
+            "byScript": overrideByScriptURL,
+            "hostMap": originalHostToOverride
+        ]
+        UserDefaults.standard.set(payload, forKey: Self.persistenceKey)
+    }
 
     static func sanitizeURL(_ raw: String?) -> String {
         LoadedVBookPackage.sanitizeSourceURL(raw)
@@ -1023,7 +1087,11 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let ov = unlockedOverride(forScriptHash: scriptHash) else { return }
+        let prevCount = originalHostToOverride.count
         registerHostMapping(originalURL: rawOriginal, overrideURL: ov)
+        if originalHostToOverride.count != prevCount {
+            persistLocked()
+        }
     }
 
     func setOverride(_ rawOverride: String?, key: String?, scriptURL: String?, originalURL: String? = nil) {
@@ -1047,6 +1115,7 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
             }
             registerHostMapping(originalURL: originalURL, overrideURL: sanitized)
         }
+        if changed { persistLocked() }
         lock.unlock()
         if !sanitized.isEmpty {
             SharedDeadHostCache.shared.clearHost(sanitized)
@@ -1147,6 +1216,7 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
                 changed = true
             }
         }
+        if changed { persistLocked() }
         lock.unlock()
         SharedDeadHostCache.shared.clearHost(oldHost)
         SharedDeadHostCache.shared.clearHost(cleanOrigin)
@@ -1195,6 +1265,7 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
         if let ovScheme = ovURL.scheme {
             comps.scheme = ovScheme
         }
+        comps.port = ovURL.port
         return comps.string ?? rawURL
     }
 
@@ -1203,6 +1274,7 @@ final class VaxDomainOverrideRegistry: @unchecked Sendable {
         overrideByKey.removeAll()
         overrideByScriptURL.removeAll()
         originalHostToOverride.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.persistenceKey)
         lock.unlock()
         VaxUpstreamEngine.invalidateManifestAndStreamCaches()
     }
@@ -1252,7 +1324,9 @@ final class VaxJSRuntime: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 16
-        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        cfg.httpCookieAcceptPolicy = .always
         noRedirectSession = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -1273,6 +1347,15 @@ final class VaxJSRuntime: @unchecked Sendable {
         lock.withLock {
             contextPool.removeAll()
         }
+    }
+
+    /// Clears short-lived HTTP GET responses and pooled JSContexts after WebView authentication/cookie sync.
+    func clearHTTPAndContextCaches() {
+        lock.withLock {
+            smallHTTPGETCache.removeAll()
+            contextPool.removeAll()
+        }
+        VaxUpstreamEngine.clearAuthChallenges()
     }
 
     /// Clears cached JS plugin scripts (RAM + disk + pooled JSContexts) so newly updated plugins load immediately.
@@ -1540,7 +1623,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             req.httpMethod = spec.method
             req.timeoutInterval = effectiveTimeout
             req.httpShouldHandleCookies = !spec.noCookie
-            for (k, v) in spec.headers where k.lowercased() != "custom-js" {
+            for (k, v) in spec.headers where !VaxHTTPReqSpec.isVaxPseudoHeader(k) {
                 let rewrittenVal = VaxDomainOverrideRegistry.shared.rewriteURLString(v)
                 if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
                    rewrittenVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -1548,13 +1631,10 @@ final class VaxJSRuntime: @unchecked Sendable {
                 }
                 req.setValue(rewrittenVal, forHTTPHeaderField: k)
             }
-            if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                let host = (url.host ?? "").lowercased()
-                if host.contains("vaxplugin") || host.contains("alokillgtv") {
-                    req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
-                } else {
-                    req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
-                }
+            let hostLower = (url.host ?? "").lowercased()
+            let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
+            if isVaxWorker {
+                req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
             }
             if req.value(forHTTPHeaderField: "Accept") == nil {
                 req.setValue("*/*", forHTTPHeaderField: "Accept")
@@ -1570,8 +1650,14 @@ final class VaxJSRuntime: @unchecked Sendable {
                     )
                 }
             }
-            if !spec.noCookie {
+            if !spec.noCookie && !isVaxWorker {
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
+            }
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(
+                    isVaxWorker ? "VaxPlayer" : (WebViewCookieBridge.syncedUserAgent(forHost: hostLower) ?? Self.desktopUA),
+                    forHTTPHeaderField: "User-Agent"
+                )
             }
             if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
                ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -1605,9 +1691,16 @@ final class VaxJSRuntime: @unchecked Sendable {
                     }
                     if let respURL = http.url ?? URL(string: candidate) {
                         let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: respURL)
-                        setCookies = parsedCookies.map { "\($0.name)=\($0.value)" }
                         if !spec.noCookie && !parsedCookies.isEmpty {
                             HTTPCookieStorage.shared.setCookies(parsedCookies, for: respURL, mainDocumentURL: respURL)
+                        }
+                        if !parsedCookies.isEmpty {
+                            setCookies = parsedCookies.map { "\($0.name)=\($0.value)" }
+                        } else if !spec.noCookie,
+                                  (spec.method == "POST" || finalURL != candidate),
+                                  let stored = HTTPCookieStorage.shared.cookies(for: respURL),
+                                  !stored.isEmpty {
+                            setCookies = stored.map { "\($0.name)=\($0.value)" }
                         }
                     }
                     ok = (200..<300).contains(http.statusCode)
@@ -1624,6 +1717,24 @@ final class VaxJSRuntime: @unchecked Sendable {
                     }
                 } else {
                     bodyText = ""
+                }
+                if !isVaxWorker && !WebViewCookieBridge.shouldSkipStaticRegistry(forHost: hostLower) {
+                    if statusCode == 401 {
+                        VaxUpstreamEngine.recordAuthChallenge(
+                            host: hostLower,
+                            statusCode: 401,
+                            loginURL: nil,
+                            message: "Nguồn yêu cầu đăng nhập tài khoản (HTTP 401)."
+                        )
+                    } else if ((statusCode == 403 || statusCode == 503) && HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: bodyText, title: ""))
+                        || finalURL.lowercased().contains("/xac-minh.php") {
+                        VaxUpstreamEngine.recordAuthChallenge(
+                            host: hostLower,
+                            statusCode: statusCode == 200 ? 403 : statusCode,
+                            loginURL: nil,
+                            message: "Nguồn yêu cầu xác minh truy cập trình duyệt (HTTP \(statusCode))."
+                        )
+                    }
                 }
                 box.store(statusCode: statusCode, body: bodyText, headers: hdrMap, setCookies: setCookies, finalURL: finalURL, ok: ok)
                 sem.signal()
@@ -1674,7 +1785,9 @@ final class VaxJSRuntime: @unchecked Sendable {
     private nonisolated func refreshMetadataToDisk(spec: VaxHTTPReqSpec, cacheKey: String, metaFile: URL) -> Bool {
         guard let url = URL(string: spec.url) else { return false }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
-        req.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
+        let hostLower = (url.host ?? "").lowercased()
+        let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
+        req.setValue(isVaxWorker ? "VaxPlayer" : Self.desktopUA, forHTTPHeaderField: "User-Agent")
         MeineFastCDN.applyFastTransport(to: &req)
         let sem = DispatchSemaphore(value: 0)
         var ok = false
@@ -2191,11 +2304,18 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
         ctx.setObject(cryptoJSDecryptBlock, forKeyedSubscript: "CryptoJSAesDecrypt" as NSString)
 
-        // Persistent per-plugin KV store backing `localStorage` & `PluginStorage` across invocations
+        // Persistent per-plugin KV store backing `localStorage` & `PluginStorage` across invocations (falling back to WebView-synced `WebOriginStorageRegistry`)
         let kvGet: @convention(block) (JSValue?) -> Any = { [weak self] kVal in
             guard let self, let k = Self.jsOptionalString(kVal) else { return NSNull() }
-            let hit = self.lock.withLock { self.persistentKV[scriptKey]?[k] }
-            return hit ?? NSNull()
+            if let hit = self.lock.withLock({ self.persistentKV[scriptKey]?[k] }) {
+                return hit
+            }
+            if let baseStr = metaBox.snapshot().baseOrigin,
+               let baseURL = URL(string: baseStr),
+               let synced = WebOriginStorageRegistry.shared.value(forKey: k, originURL: baseURL) {
+                return synced
+            }
+            return NSNull()
         }
         let kvSet: @convention(block) (JSValue?, JSValue?) -> Void = { [weak self] kVal, vVal in
             guard let self, let k = Self.jsOptionalString(kVal) else { return }
@@ -2240,8 +2360,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         let domMatches: @convention(block) (Int, JSValue?) -> Bool = { nodeID, selVal in
             guard let node = domRegistry.node(for: nodeID),
                   let sel = Self.jsOptionalString(selVal), !sel.isEmpty else { return false }
-            let root = node.parent ?? node
-            return root.select(sel).contains(where: { $0 === node })
+            return CSSSelectorEngine.matchesAny(node: node, rawSelector: sel)
         }
         let domText: @convention(block) (Int) -> String = { nodeID in
             guard let node = domRegistry.node(for: nodeID) else { return "" }
@@ -2262,7 +2381,14 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
         let domAttrs: @convention(block) (Int) -> [[String: String]] = { nodeID in
             guard let node = domRegistry.node(for: nodeID) else { return [] }
-            return node.attributes.map { ["name": $0.key, "value": $0.value] }
+            var seen = Set<String>()
+            var out: [[String: String]] = []
+            for (k, v) in node.attributes {
+                if seen.insert(k.lowercased()).inserted {
+                    out.append(["name": k, "value": v])
+                }
+            }
+            return out
         }
         let domRemove: @convention(block) (Int) -> Void = { nodeID in
             domRegistry.node(for: nodeID)?.remove()
@@ -2308,9 +2434,49 @@ final class VaxJSRuntime: @unchecked Sendable {
         let nativeGetCookie: @convention(block) (JSValue?) -> String = { keyVal in
             let raw = (Self.jsOptionalString(keyVal) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { return "" }
-            if let u = URL(string: raw), u.scheme?.lowercased().hasPrefix("http") == true,
-               let cookies = HTTPCookieStorage.shared.cookies(for: u), !cookies.isEmpty {
-                return cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            if let u = URL(string: raw), u.scheme?.lowercased().hasPrefix("http") == true {
+                var pairs: [String: String] = [:]
+                var order: [String] = []
+                if let regCookie = CloudHTTPAuthRegistry.shared.headers(for: u)["Cookie"] {
+                    for part in regCookie.split(separator: ";") {
+                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let eq = trimmed.firstIndex(of: "=") {
+                            let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                            let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                            if !k.isEmpty {
+                                if pairs[k] == nil { order.append(k) }
+                                pairs[k] = v
+                            }
+                        }
+                    }
+                }
+                if let cookies = HTTPCookieStorage.shared.cookies(for: u) {
+                    for c in cookies where !c.name.isEmpty {
+                        if pairs[c.name] == nil { order.append(c.name) }
+                        pairs[c.name] = c.value
+                    }
+                }
+                if !order.isEmpty {
+                    return order.compactMap { k in pairs[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
+                }
+            }
+            if let baseStr = metaBox.snapshot().baseOrigin,
+               let baseU = URL(string: baseStr) {
+                if let scoped = HTTPCookieStorage.shared.cookies(for: baseU),
+                   let scopedMatch = scoped.first(where: { $0.name == raw }) {
+                    return scopedMatch.value
+                }
+                if let regCookie = CloudHTTPAuthRegistry.shared.headers(for: baseU)["Cookie"] {
+                    for part in regCookie.split(separator: ";") {
+                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let eq = trimmed.firstIndex(of: "=") {
+                            let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                            if k == raw {
+                                return String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                            }
+                        }
+                    }
+                }
             }
             if let all = HTTPCookieStorage.shared.cookies {
                 if let match = all.first(where: { $0.name == raw }) {
@@ -2328,7 +2494,6 @@ final class VaxJSRuntime: @unchecked Sendable {
                 if !parsed.isEmpty {
                     HTTPCookieStorage.shared.setCookies(parsed, for: u, mainDocumentURL: u)
                 } else if !rawVal.isEmpty {
-                    // Plain `a=1; b=2` cookie header string
                     var built: [HTTPCookie] = []
                     for part in rawVal.split(separator: ";") {
                         guard let eq = part.firstIndex(of: "=") else { continue }
@@ -2343,10 +2508,30 @@ final class VaxJSRuntime: @unchecked Sendable {
                         HTTPCookieStorage.shared.setCookies(built, for: u, mainDocumentURL: u)
                     }
                 }
+            } else if let baseStr = metaBox.snapshot().baseOrigin,
+                      let baseU = URL(string: baseStr),
+                      let host = baseU.host, !rawVal.isEmpty {
+                if let c = HTTPCookie(properties: [.domain: host, .path: "/", .name: rawKey, .value: rawVal]) {
+                    HTTPCookieStorage.shared.setCookies([c], for: baseU, mainDocumentURL: baseU)
+                }
+            }
+        }
+        let nativeToast: @convention(block) (JSValue?) -> Void = { msgVal in
+            let msg = (Self.jsOptionalString(msgVal) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !msg.isEmpty else { return }
+            let low = msg.lowercased()
+            let looksAuth = low.contains("đăng nhập") || low.contains("login") || low.contains("cookie")
+                || low.contains("xác thực") || low.contains("xác minh") || low.contains("cloudflare")
+            if looksAuth,
+               let baseStr = metaBox.snapshot().baseOrigin,
+               let host = URL(string: baseStr)?.host?.lowercased(),
+               !WebViewCookieBridge.shouldSkipStaticRegistry(forHost: host) {
+                VaxUpstreamEngine.recordAuthChallenge(host: host, statusCode: 401, loginURL: nil, message: msg)
             }
         }
         ctx.setObject(nativeGetCookie, forKeyedSubscript: "__vaxNativeGetCookie" as NSString)
         ctx.setObject(nativeSetCookie, forKeyedSubscript: "__vaxNativeSetCookie" as NSString)
+        ctx.setObject(nativeToast, forKeyedSubscript: "__vaxToast" as NSString)
         ctx.setObject(domTagName, forKeyedSubscript: "__domTagName" as NSString)
 
         let prelude = """
@@ -2356,7 +2541,8 @@ final class VaxJSRuntime: @unchecked Sendable {
         var FALSE = false;
         var TRUE = true;
         function log() { nativeLog([].slice.call(arguments).join(" ")); }
-        function toast() {}
+        function toast(m) { try { __vaxToast(m == null ? "" : String(m)); } catch (e) {} }
+        var showToast = toast;
         var console = { log: log, warn: log, error: log, info: log, debug: log };
         var AppCrypto = { decryptAesGcm: decryptAesGcm, aesDecrypt: AesDecrypt };
         var _vaCrypto = AppCrypto;
@@ -2378,8 +2564,26 @@ final class VaxJSRuntime: @unchecked Sendable {
           decode: function(s) { return decodeBase64(s == null ? "" : String(s)); }
         };
         var Base64 = BASE64;
-        function setTimeout() { return 0; }
-        function clearTimeout() {}
+        var __vaxTimerNextId = 1;
+        var __vaxTimerQueue = [];
+        function setTimeout(fn) {
+          var id = __vaxTimerNextId++;
+          if (typeof fn === "function") {
+            __vaxTimerQueue.push({ id: id, fn: fn, args: [].slice.call(arguments, 2) });
+          }
+          return id;
+        }
+        function clearTimeout(id) {
+          __vaxTimerQueue = __vaxTimerQueue.filter(function(t) { return t.id !== id; });
+        }
+        function __vaxDrainTimers() {
+          for (var iter = 0; iter < 32 && __vaxTimerQueue.length > 0; iter++) {
+            var batch = __vaxTimerQueue.splice(0, __vaxTimerQueue.length);
+            for (var i = 0; i < batch.length; i++) {
+              try { batch[i].fn.apply(null, batch[i].args); } catch (e) {}
+            }
+          }
+        }
         function setInterval() { return 0; }
         function clearInterval() {}
         var localStorage = {
@@ -2415,7 +2619,12 @@ final class VaxJSRuntime: @unchecked Sendable {
             currentScript: null,
             head: { appendChild: function() {} },
             body: { appendChild: function() {} },
-            createElement: function() { return { style: {}, setAttribute: function() {}, appendChild: function() {} }; }
+            getElementById: function() { return null; },
+            querySelector: function() { return null; },
+            querySelectorAll: function() { return []; },
+            getElementsByTagName: function() { return []; },
+            getElementsByClassName: function() { return []; },
+            createElement: function() { return { style: {}, setAttribute: function() {}, getAttribute: function() { return null; }, appendChild: function() {} }; }
           };
         }
         function __vaxWrapHeaders(raw) {
@@ -2724,6 +2933,9 @@ final class VaxJSRuntime: @unchecked Sendable {
           this._ids = Array.isArray(ids) ? ids.filter(function(x){ return x > 0; }) : [];
           this.length = this._ids.length;
           if (prev) this._prev = prev;
+          for (var i = 0; i < this._ids.length; i++) {
+            this[i] = new __VaxDOMEl(this._ids[i]);
+          }
         }
         Object.defineProperty(__VaxJQ.prototype, "elements", {
           get: function() { return this._ids.map(function(id){ return new __VaxJQ([id]); }); }
@@ -2750,13 +2962,25 @@ final class VaxJSRuntime: @unchecked Sendable {
         };
         __VaxJQ.prototype.map = function(fn) {
           var out = [];
-          if (typeof fn !== "function") return out;
-          for (var i = 0; i < this._ids.length; i++) {
-            var w = new __VaxJQ([this._ids[i]]);
-            var r = fn.call(w, i, w);
-            if (r !== null && r !== undefined) out.push(r);
+          if (typeof fn === "function") {
+            for (var i = 0; i < this._ids.length; i++) {
+              var w = new __VaxJQ([this._ids[i]]);
+              var r = fn.call(w, i, w);
+              if (r !== null && r !== undefined) out.push(r);
+            }
           }
+          Object.defineProperty(out, "get", {
+            value: function(idx) { return arguments.length === 0 ? out : out[idx]; },
+            enumerable: false, writable: true, configurable: true
+          });
+          Object.defineProperty(out, "toArray", {
+            value: function() { return out.slice(); },
+            enumerable: false, writable: true, configurable: true
+          });
           return out;
+        };
+        __VaxJQ.prototype.toArray = function() {
+          return this._ids.map(function(id){ return new __VaxDOMEl(id); });
         };
         __VaxJQ.prototype.first = function() { return new __VaxJQ(this._ids.length ? [this._ids[0]] : [], this); };
         __VaxJQ.prototype.last = function() { return new __VaxJQ(this._ids.length ? [this._ids[this._ids.length - 1]] : [], this); };
@@ -2772,6 +2996,21 @@ final class VaxJSRuntime: @unchecked Sendable {
         __VaxJQ.prototype.attr = function(k) {
           if (!this._ids.length) return "";
           return __domAttr(this._ids[0], String(k || "")) || "";
+        };
+        __VaxJQ.prototype.prop = function(k) {
+          if (!this._ids.length) return "";
+          var sk = String(k || "").toLowerCase();
+          if (sk === "tagname" || sk === "nodename") return (__domTagName(this._ids[0]) || "").toUpperCase();
+          if (sk === "outerhtml") return __domOuter(this._ids[0]) || "";
+          if (sk === "innerhtml") return __domInner(this._ids[0]) || "";
+          if (sk === "textcontent" || sk === "innertext") return __domText(this._ids[0]) || "";
+          if (sk === "checked" || sk === "disabled" || sk === "selected") {
+            return (__domAttrs(this._ids[0]) || []).some(function(a){ return String(a.name || "").toLowerCase() === sk; });
+          }
+          return this.attr(k);
+        };
+        __VaxJQ.prototype.tagName = function() {
+          return this._ids.length ? (__domTagName(this._ids[0]) || "").toLowerCase() : "";
         };
         __VaxJQ.prototype.data = function(k) { return this.attr("data-" + String(k || "")); };
         __VaxJQ.prototype.val = function() { return this.attr("value"); };
@@ -2827,14 +3066,38 @@ final class VaxJSRuntime: @unchecked Sendable {
           }
           return new __VaxJQ(out, this);
         };
-        __VaxJQ.prototype.next = function() {
-          var out = [];
-          for (var i = 0; i < this._ids.length; i++) { var n = __domNext(this._ids[i]); if (n > 0) out.push(n); }
+        __VaxJQ.prototype.siblings = function(sel) {
+          var out = [], seen = {};
+          for (var i = 0; i < this._ids.length; i++) {
+            var selfId = this._ids[i];
+            var p = __domParent(selfId);
+            if (p > 0) {
+              var ch = __domChildren(p);
+              for (var j = 0; j < ch.length; j++) {
+                var cid = ch[j];
+                if (cid !== selfId && !seen[cid] && (!sel || __domMatches(cid, String(sel)))) {
+                  seen[cid] = 1;
+                  out.push(cid);
+                }
+              }
+            }
+          }
           return new __VaxJQ(out, this);
         };
-        __VaxJQ.prototype.prev = function() {
+        __VaxJQ.prototype.next = function(sel) {
           var out = [];
-          for (var i = 0; i < this._ids.length; i++) { var p = __domPrev(this._ids[i]); if (p > 0) out.push(p); }
+          for (var i = 0; i < this._ids.length; i++) {
+            var n = __domNext(this._ids[i]);
+            if (n > 0 && (!sel || __domMatches(n, String(sel)))) out.push(n);
+          }
+          return new __VaxJQ(out, this);
+        };
+        __VaxJQ.prototype.prev = function(sel) {
+          var out = [];
+          for (var i = 0; i < this._ids.length; i++) {
+            var p = __domPrev(this._ids[i]);
+            if (p > 0 && (!sel || __domMatches(p, String(sel)))) out.push(p);
+          }
           return new __VaxJQ(out, this);
         };
         __VaxJQ.prototype.filter = function(sel) {
@@ -2848,6 +3111,18 @@ final class VaxJSRuntime: @unchecked Sendable {
           }
           var s = String(sel || "");
           return new __VaxJQ(this._ids.filter(function(id){ return __domMatches(id, s); }), this);
+        };
+        __VaxJQ.prototype.not = function(sel) {
+          if (typeof sel === "function") {
+            var keep = [];
+            for (var i = 0; i < this._ids.length; i++) {
+              var w = new __VaxJQ([this._ids[i]]);
+              if (!sel.call(w, i, w)) keep.push(this._ids[i]);
+            }
+            return new __VaxJQ(keep, this);
+          }
+          var s = String(sel || "");
+          return new __VaxJQ(this._ids.filter(function(id){ return !__domMatches(id, s); }), this);
         };
         __VaxJQ.prototype.closest = function(sel) {
           var s = String(sel || "");
@@ -2864,8 +3139,8 @@ final class VaxJSRuntime: @unchecked Sendable {
           return new __VaxJQ(out, this);
         };
         __VaxJQ.prototype.hasClass = function(cls) {
-          var c = " " + this.attr("class") + " ";
-          return c.indexOf(" " + String(cls || "") + " ") >= 0;
+          var c = " " + this.attr("class").replace(/\\s+/g, " ") + " ";
+          return c.indexOf(" " + String(cls || "").trim() + " ") >= 0;
         };
         __VaxJQ.prototype.is = function(sel) {
           if (!this._ids.length) return false;
@@ -2873,6 +3148,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         };
         function _$(input) {
           if (input instanceof __VaxJQ) return input;
+          if (input instanceof __VaxDOMEl) return new __VaxJQ(input._id > 0 ? [input._id] : []);
           if (typeof input === "number") return new __VaxJQ(input > 0 ? [input] : []);
           if (typeof input === "string") {
             var rootId = __domParse(input);
@@ -2881,6 +3157,27 @@ final class VaxJSRuntime: @unchecked Sendable {
           return new __VaxJQ([]);
         }
         var Html = { parse: function(h) { return _$(String(h || "")); } };
+        var cheerio = {
+          load: function(htmlStr) {
+            var root = _$(String(htmlStr || ""));
+            var fn = function(sel, ctx) {
+              if (sel instanceof __VaxJQ) return sel;
+              if (sel instanceof __VaxDOMEl) return new __VaxJQ(sel._id > 0 ? [sel._id] : []);
+              if (typeof sel === "number") return new __VaxJQ(sel > 0 ? [sel] : []);
+              if (typeof sel === "string") {
+                var t = sel.trim();
+                if (t.length >= 3 && t.charAt(0) === "<" && t.charAt(t.length - 1) === ">") return _$(t);
+                if (ctx) return _$(ctx).find(sel);
+                return root.find(sel);
+              }
+              return new __VaxJQ([]);
+            };
+            fn.html = function(el) { return el ? _$(el).outerHtml() : root.html(); };
+            fn.text = function(el) { return el ? _$(el).text() : root.text(); };
+            fn.root = function() { return root; };
+            return fn;
+          }
+        };
         function __VaxDOMEl(id) { this._id = id; }
         __VaxDOMEl.prototype.querySelector = function(sel) {
           var hits = __domSelect(this._id, String(sel || ""));
@@ -2889,9 +3186,34 @@ final class VaxJSRuntime: @unchecked Sendable {
         __VaxDOMEl.prototype.querySelectorAll = function(sel) {
           return __domSelect(this._id, String(sel || "")).map(function(id){ return new __VaxDOMEl(id); });
         };
+        __VaxDOMEl.prototype.getElementById = function(id) {
+          return id ? this.querySelector("#" + String(id)) : null;
+        };
+        __VaxDOMEl.prototype.getElementsByTagName = function(tag) {
+          return tag ? this.querySelectorAll(String(tag)) : [];
+        };
+        __VaxDOMEl.prototype.getElementsByClassName = function(cls) {
+          if (!cls) return [];
+          var parts = String(cls).trim().split(/\\s+/).filter(Boolean);
+          return parts.length ? this.querySelectorAll("." + parts.join(".")) : [];
+        };
+        __VaxDOMEl.prototype.matches = function(sel) {
+          return sel ? !!__domMatches(this._id, String(sel)) : false;
+        };
+        __VaxDOMEl.prototype.closest = function(sel) {
+          if (!sel) return null;
+          var cur = this._id, depth = 0;
+          while (cur > 0 && depth < 24) {
+            if (__domMatches(cur, String(sel))) return new __VaxDOMEl(cur);
+            cur = __domParent(cur);
+            depth++;
+          }
+          return null;
+        };
         __VaxDOMEl.prototype.getAttribute = function(k) {
-          var v = __domAttr(this._id, String(k || ""));
-          return v === "" ? null : v;
+          var key = String(k || "");
+          if (!this.hasAttribute(key)) return null;
+          return __domAttr(this._id, key);
         };
         __VaxDOMEl.prototype.hasAttribute = function(k) {
           var attrs = __domAttrs(this._id) || [];
@@ -2904,7 +3226,30 @@ final class VaxJSRuntime: @unchecked Sendable {
         __VaxDOMEl.prototype.remove = function() { __domRemove(this._id); };
         Object.defineProperty(__VaxDOMEl.prototype, "id", { get: function() { return __domAttr(this._id, "id") || ""; } });
         Object.defineProperty(__VaxDOMEl.prototype, "className", { get: function() { return __domAttr(this._id, "class") || ""; } });
+        Object.defineProperty(__VaxDOMEl.prototype, "href", { get: function() { return __domAttr(this._id, "href") || ""; } });
+        Object.defineProperty(__VaxDOMEl.prototype, "src", { get: function() { return __domAttr(this._id, "src") || ""; } });
+        Object.defineProperty(__VaxDOMEl.prototype, "value", { get: function() { return __domAttr(this._id, "value") || ""; } });
         Object.defineProperty(__VaxDOMEl.prototype, "attributes", { get: function() { return __domAttrs(this._id) || []; } });
+        Object.defineProperty(__VaxDOMEl.prototype, "attribs", {
+          get: function() {
+            var attrs = __domAttrs(this._id) || [], map = {};
+            for (var i = 0; i < attrs.length; i++) map[attrs[i].name] = attrs[i].value;
+            return map;
+          }
+        });
+        Object.defineProperty(__VaxDOMEl.prototype, "dataset", {
+          get: function() {
+            var attrs = __domAttrs(this._id) || [], ds = {};
+            for (var i = 0; i < attrs.length; i++) {
+              var n = String(attrs[i].name || "");
+              if (n.toLowerCase().indexOf("data-") === 0 && n.length > 5) {
+                var camel = n.slice(5).toLowerCase().replace(/-([a-z0-9])/g, function(_, ch) { return ch.toUpperCase(); });
+                ds[camel] = attrs[i].value;
+              }
+            }
+            return ds;
+          }
+        });
         Object.defineProperty(__VaxDOMEl.prototype, "classList", {
           get: function() {
             var cls = (__domAttr(this._id, "class") || "").split(/\\s+/).filter(Boolean);
@@ -2920,12 +3265,33 @@ final class VaxJSRuntime: @unchecked Sendable {
         Object.defineProperty(__VaxDOMEl.prototype, "innerHTML", { get: function() { return __domInner(this._id); } });
         Object.defineProperty(__VaxDOMEl.prototype, "outerHTML", { get: function() { return __domOuter(this._id); } });
         Object.defineProperty(__VaxDOMEl.prototype, "tagName", { get: function() { return (__domTagName(this._id) || "").toUpperCase(); } });
+        Object.defineProperty(__VaxDOMEl.prototype, "nodeName", { get: function() { return (__domTagName(this._id) || "").toUpperCase(); } });
+        Object.defineProperty(__VaxDOMEl.prototype, "parentElement", {
+          get: function() { var p = __domParent(this._id); return p > 0 ? new __VaxDOMEl(p) : null; }
+        });
+        Object.defineProperty(__VaxDOMEl.prototype, "parentNode", {
+          get: function() { var p = __domParent(this._id); return p > 0 ? new __VaxDOMEl(p) : null; }
+        });
         Object.defineProperty(__VaxDOMEl.prototype, "children", { get: function() { return __domChildren(this._id).map(function(id){ return new __VaxDOMEl(id); }); } });
+        Object.defineProperty(__VaxDOMEl.prototype, "childNodes", { get: function() { return __domChildren(this._id).map(function(id){ return new __VaxDOMEl(id); }); } });
+        Object.defineProperty(__VaxDOMEl.prototype, "firstElementChild", {
+          get: function() { var ch = __domChildren(this._id); return ch.length ? new __VaxDOMEl(ch[0]) : null; }
+        });
+        Object.defineProperty(__VaxDOMEl.prototype, "lastElementChild", {
+          get: function() { var ch = __domChildren(this._id); return ch.length ? new __VaxDOMEl(ch[ch.length - 1]) : null; }
+        });
+        Object.defineProperty(__VaxDOMEl.prototype, "nextElementSibling", {
+          get: function() { var n = __domNext(this._id); return n > 0 ? new __VaxDOMEl(n) : null; }
+        });
+        Object.defineProperty(__VaxDOMEl.prototype, "previousElementSibling", {
+          get: function() { var p = __domPrev(this._id); return p > 0 ? new __VaxDOMEl(p) : null; }
+        });
         function DOMParser() {}
         DOMParser.prototype.parseFromString = function(html) {
           var rootId = __domParse(String(html || ""));
           var doc = new __VaxDOMEl(rootId);
           doc.body = doc.querySelector("body") || doc;
+          doc.head = doc.querySelector("head") || doc;
           doc.documentElement = doc;
           return doc;
         };
@@ -2969,13 +3335,13 @@ final class VaxJSRuntime: @unchecked Sendable {
         let activeOverride = VaxDomainOverrideRegistry.shared.overrideURL(forScript: script)
         var effectiveScript = script
         if let activeOverride, !activeOverride.isEmpty {
-            // Rewrite `const BASEURL = "https://old.host..."` / `const HOST = "..."` before evaluation so ES6 `const` plugins
-            // (e.g. `xtruyen_plugin.js`) never throw readonly assignment errors and derived constants inherit the swapped domain.
-            let declPattern = #"((?:const|let|var)\s+(?:BASEURL|BASE_URL|HOST)\s*=\s*['"])(https?://[^'"]+)(['"])"#
+            // Rewrite `const/let/var` AND bare `BASEURL = "https://old.host..."` / `HOST = "..."` before evaluation so ES6 `const`
+            // and derived constants inherit the swapped domain without clobbering property assignments (`obj.BASEURL = ...`).
+            let declPattern = #"(?:^|[;\r\n])\s*(?:(?:const|let|var)\s+)?(?:BASEURL|BASE_URL|HOST)\s*=\s*(['"])(https?://[^'"]+)\1"#
             if let rx = try? NSRegularExpression(pattern: declPattern) {
                 let ns = effectiveScript as NSString
                 let matches = rx.matches(in: effectiveScript, range: NSRange(location: 0, length: ns.length))
-                for m in matches.reversed() where m.numberOfRanges >= 4 {
+                for m in matches.reversed() where m.numberOfRanges >= 3 {
                     let oldLiteral = ns.substring(with: m.range(at: 2))
                     VaxDomainOverrideRegistry.shared.recordDiscoveredOriginalURL(oldLiteral, forScriptHash: rawScriptHash)
                     let hadTrailingSlash = oldLiteral.hasSuffix("/")
@@ -3034,6 +3400,13 @@ final class VaxJSRuntime: @unchecked Sendable {
                         if (obj && typeof obj === "object") {
                           obj.BASEURL = __ov;
                           if (obj.baseUrl !== undefined) obj.baseUrl = __ov;
+                          if (obj.imageReferer !== undefined) obj.imageReferer = __ov + "/";
+                          if (obj.headers && typeof obj.headers === "object") {
+                            if (obj.headers.Referer !== undefined) obj.headers.Referer = __ov + "/";
+                            if (obj.headers.referer !== undefined) obj.headers.referer = __ov + "/";
+                            if (obj.headers.Origin !== undefined) obj.headers.Origin = __ovOrigin;
+                            if (obj.headers.origin !== undefined) obj.headers.origin = __ovOrigin;
+                          }
                           return (typeof m === "string") ? JSON.stringify(obj) : obj;
                         }
                       } catch(e) {}
@@ -3064,6 +3437,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
         let str = result.toString()
         if str == "__VAX_PROMISE_PENDING__" {
+            ctx.evaluateScript("if (typeof __vaxDrainTimers === 'function') __vaxDrainTimers();")
             guard let reader = ctx.objectForKeyedSubscript("__vaxReadPromise"),
                   !reader.isUndefined, !reader.isNull,
                   let settled = reader.call(withArguments: []),
@@ -3232,9 +3606,32 @@ private final class VaxWebViewMediaSniffer: NSObject, WKScriptMessageHandler, WK
         if let fallback = pendingPassiveCandidate {
             finishSyncingCookies(with: fallback, expectedToken: sniffToken)
         } else {
+            lastSniffSawDeadOrChallengedPage = true
             finish(with: nil, expectedToken: sniffToken)
         }
     }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let expected = sniffToken
+        Task { @MainActor [weak self, weak webView] in
+            guard let self, let wv = webView, expected == self.sniffToken else { return }
+            let title = (try? await wv.evaluateJavaScript("document.title || ''") as? String) ?? ""
+            let html = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML.slice(0, 8000) : ''") as? String) ?? ""
+            if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: html, title: title) {
+                self.lastSniffSawDeadOrChallengedPage = true
+                if let host = wv.url?.host?.lowercased(), !WebViewCookieBridge.shouldSkipStaticRegistry(forHost: host) {
+                    VaxUpstreamEngine.recordAuthChallenge(
+                        host: host,
+                        statusCode: 403,
+                        loginURL: nil,
+                        message: "Trình phát yêu cầu xác minh truy cập trình duyệt."
+                    )
+                }
+            }
+        }
+    }
+
+    private(set) var lastSniffSawDeadOrChallengedPage: Bool = false
 
     func sniff(
         embedURL: URL,
@@ -3243,6 +3640,7 @@ private final class VaxWebViewMediaSniffer: NSObject, WKScriptMessageHandler, WK
         timeoutSeconds: Double = 8.5
     ) async -> (streamURL: String, headers: [String: String])? {
         finish(with: nil)
+        lastSniffSawDeadOrChallengedPage = false
         sniffToken &+= 1
         let myToken = sniffToken
         let trimmedCustomJS = customJS?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5184,6 +5582,7 @@ enum VaxUpstreamEngine {
     static func invalidateManifestAndStreamCaches() {
         VaxManifestCache.shared.invalidateAll()
         ResolvedStreamCache.shared.clearAll()
+        Task { await BrowsePageCache.shared.clearAll() }
     }
 
     static func clearDeadHost(_ hostOrURL: String) {
@@ -5356,20 +5755,91 @@ enum VaxUpstreamEngine {
         }()
         var hdrs: [String: String] = [:]
         if let hObj = manifestJSON?["headers"]?.object {
-            for (k, v) in hObj where k.lowercased() != "custom-js" && k.lowercased() != "sniffer" {
+            for (k, v) in hObj where !VaxHTTPReqSpec.isVaxPseudoHeader(k) {
                 if let s = v.stringified, !s.isEmpty {
                     hdrs[k] = VaxDomainOverrideRegistry.shared.rewriteURLString(s)
                 }
             }
         }
+        if let loginStr = (manifestJSON?["loginUrl"]?.string ?? manifestJSON?["loginURL"]?.string),
+           !loginStr.isEmpty,
+           let originStr = origin,
+           let originHost = URL(string: originStr)?.host?.lowercased() {
+            let resolvedLogin = VaxHTTPReqSpec.resolveRelativeURL(loginStr, baseOrigin: originStr)
+            registerKnownLoginURL(resolvedLogin, forHost: originHost)
+        }
         let readerEl = manifestJSON?["readerElement"]?.string
         return (origin, hdrs, readerEl)
     }
 
+    struct VaxAuthChallengeInfo: Sendable {
+        let host: String
+        let statusCode: Int
+        let loginURL: String?
+        let message: String
+        let recordedAt: Date
+    }
+
     private static let diagnosticLock = NSLock()
     private static var _lastResolveDiagnostic: String?
+    private static var _authChallengesByHost: [String: VaxAuthChallengeInfo] = [:]
+    private static var _knownLoginURLByHost: [String: String] = [:]
     private static let ytVisitorLock = NSLock()
     private static var _cachedYTVisitorData: (value: String, fetchedAt: Date)?
+
+    static func registerKnownLoginURL(_ loginURL: String, forHost rawHost: String?) {
+        guard let h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !h.isEmpty, !loginURL.isEmpty else { return }
+        let bare = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        diagnosticLock.withLock {
+            _knownLoginURLByHost[bare] = loginURL
+        }
+    }
+
+    static func recordAuthChallenge(host rawHost: String?, statusCode: Int, loginURL: String?, message: String) {
+        guard let h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !h.isEmpty,
+              !WebViewCookieBridge.shouldSkipStaticRegistry(forHost: h) else { return }
+        let bare = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        diagnosticLock.withLock {
+            let effectiveLogin = loginURL ?? _knownLoginURLByHost[bare]
+            _authChallengesByHost[bare] = VaxAuthChallengeInfo(
+                host: bare,
+                statusCode: statusCode,
+                loginURL: effectiveLogin,
+                message: message,
+                recordedAt: Date()
+            )
+        }
+    }
+
+    static func lastAuthChallenge(forHost rawHost: String?) -> VaxAuthChallengeInfo? {
+        guard let h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !h.isEmpty else { return nil }
+        let bare = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        return diagnosticLock.withLock {
+            let now = Date()
+            if let exact = _authChallengesByHost[bare], now.timeIntervalSince(exact.recordedAt) < 600 {
+                return exact
+            }
+            for (k, v) in _authChallengesByHost where now.timeIntervalSince(v.recordedAt) < 600 {
+                if bare.hasSuffix("." + k) || k.hasSuffix("." + bare) {
+                    return v
+                }
+            }
+            return nil
+        }
+    }
+
+    static func lastAuthChallenge(forURL url: URL?) -> VaxAuthChallengeInfo? {
+        lastAuthChallenge(forHost: url?.host)
+    }
+
+    static func clearAuthChallenges() {
+        diagnosticLock.withLock {
+            _authChallengesByHost.removeAll()
+        }
+    }
 
     static func recordResolveDiagnostic(_ message: String?) {
         diagnosticLock.withLock {
@@ -5455,6 +5925,7 @@ enum VaxUpstreamEngine {
         let spec = VaxHTTPReqSpec(url: resolvedURL, options: ["referer": effectiveRef as Any, "headers": extra], baseOrigin: effectiveOrigin ?? effectiveRef, defaultHeaders: manifestHeaders)
         var mergedHeaders = spec.headers
         func setHeaderCI(_ k: String, _ v: String) {
+            guard !VaxHTTPReqSpec.isVaxPseudoHeader(k) else { return }
             let lk = k.lowercased()
             if let existing = mergedHeaders.keys.first(where: { $0.lowercased() == lk }) { mergedHeaders.removeValue(forKey: existing) }
             mergedHeaders[k] = VaxDomainOverrideRegistry.shared.rewriteURLString(v)
@@ -5480,7 +5951,7 @@ enum VaxUpstreamEngine {
             var req = URLRequest(url: url)
             req.httpMethod = effectiveMethod
             req.timeoutInterval = 7.0
-            for (k, v) in mergedHeaders where k.lowercased() != "custom-js" && k.lowercased() != "sniffer" {
+            for (k, v) in mergedHeaders where !VaxHTTPReqSpec.isVaxPseudoHeader(k) {
                 if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
                    v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
                     continue
@@ -5497,15 +5968,24 @@ enum VaxUpstreamEngine {
                     req.setValue(defaultCT, forHTTPHeaderField: "Content-Type")
                 }
             }
-            if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                let host = (url.host ?? "").lowercased()
-                req.setValue((host.contains("vaxplugin") || host.contains("alokillgtv")) ? "VaxPlayer" : browserUA, forHTTPHeaderField: "User-Agent")
+            let hostLower = (url.host ?? "").lowercased()
+            let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
+            if isVaxWorker {
+                req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
             }
             if req.value(forHTTPHeaderField: "Accept") == nil {
                 req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
             }
             MeineFastCDN.applyFastTransport(to: &req)
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if !isVaxWorker {
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+            }
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(
+                    isVaxWorker ? "VaxPlayer" : (WebViewCookieBridge.syncedUserAgent(forHost: hostLower) ?? browserUA),
+                    forHTTPHeaderField: "User-Agent"
+                )
+            }
             if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
                ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
                 req.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
@@ -5528,6 +6008,14 @@ enum VaxUpstreamEngine {
                     if (200..<300).contains(http.statusCode), !text.isEmpty, !looksCF {
                         return .ok(text)
                     }
+                    if http.statusCode == 401, !isVaxWorker {
+                        recordAuthChallenge(
+                            host: hostLower,
+                            statusCode: 401,
+                            loginURL: nil,
+                            message: "Nguồn yêu cầu đăng nhập tài khoản (HTTP 401)."
+                        )
+                    }
                     if looksCF, effectiveMethod == "GET", candidate == candidateURLs.first {
                         let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                             url: url,
@@ -5536,6 +6024,14 @@ enum VaxUpstreamEngine {
                         )
                         if case .html(let html, _) = rendered, !html.isEmpty {
                             return .ok(html)
+                        }
+                        if !isVaxWorker {
+                            recordAuthChallenge(
+                                host: hostLower,
+                                statusCode: http.statusCode,
+                                loginURL: nil,
+                                message: "Trang đang yêu cầu xác minh truy cập (HTTP \(http.statusCode))."
+                            )
                         }
                         lastReason = "Trang đang chặn Cloudflare (HTTP \(http.statusCode))"
                     } else {
@@ -6465,7 +6961,9 @@ enum VaxUpstreamEngine {
                     var seenKeys = Set<String>()
                     var primaryCandidate: String? = nil
                     for k in ["id", "link_m3u8", "link_embed", "url", "slug"] {
-                        if let s = ep[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        if let s = ep[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !s.isEmpty,
+                           !LiveMangaSourceEngine.isBlockedSentinelStreamURL(s) {
                             primaryCandidate = s
                             break
                         }
@@ -6473,6 +6971,15 @@ enum VaxUpstreamEngine {
                     if let clean = primaryCandidate {
                         if seenKeys.insert("\(clean)||\(epDatasend)").inserted {
                             rawRefs.append((clean, epDatasend))
+                        }
+                    }
+                    for k in ["link_m3u8", "link_embed", "url"] where rawRefs.count < 6 {
+                        if let s = ep[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !s.isEmpty,
+                           (s.lowercased().hasPrefix("http://") || s.lowercased().hasPrefix("https://")),
+                           !LiveMangaSourceEngine.isBlockedSentinelStreamURL(s),
+                           seenKeys.insert("\(s)||\(epDatasend)").inserted {
+                            rawRefs.append((s, epDatasend))
                         }
                     }
                     if let idsArr = ep["ids"]?.array {
@@ -6487,6 +6994,9 @@ enum VaxUpstreamEngine {
                                         break
                                     }
                                 }
+                            }
+                            if !cand.isEmpty && LiveMangaSourceEngine.isBlockedSentinelStreamURL(cand) {
+                                continue
                             }
                             let midDS = (mid["datasend"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             let effectiveDS = midDS.isEmpty ? epDatasend : midDS
@@ -6561,7 +7071,7 @@ enum VaxUpstreamEngine {
         if episodes.isEmpty {
             let existingPlayable = work.episodes.filter { ep in
                 if let s = ep.streamURL, !s.isEmpty { return true }
-                if let d = ep.detailURL, (d.hasPrefix("vax://video|") || d.hasPrefix("vax://novel|")) { return true }
+                if let d = ep.detailURL, Self.parseMediaScheme(d) != nil { return true }
                 return false
             }
             guard !existingPlayable.isEmpty else {
@@ -6990,6 +7500,8 @@ enum VaxUpstreamEngine {
                 cfg.timeoutIntervalForRequest = max(8, request.timeoutInterval)
                 cfg.timeoutIntervalForResource = max(14, request.timeoutInterval + 4)
                 cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+                cfg.httpCookieStorage = HTTPCookieStorage.shared
+                cfg.httpShouldSetCookies = true
                 let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
                 lock.withLock { self.continuation = cont }
                 let task = session.dataTask(with: request)
@@ -7131,40 +7643,48 @@ enum VaxUpstreamEngine {
         }
 
         let pipeParsed = VaxHTTPReqSpec.parsePipeSpec(urlStr)
-        let resolvedURL = VaxHTTPReqSpec.resolveRelativeURL(pipeParsed.url, baseOrigin: baseOrigin ?? referer)
+        let rawResolvedURL = VaxHTTPReqSpec.resolveRelativeURL(pipeParsed.url, baseOrigin: baseOrigin ?? referer)
+        let resolvedURL = VaxDomainOverrideRegistry.shared.rewriteURLString(rawResolvedURL)
         guard let url = URL(string: resolvedURL),
               let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https") else {
             return .failed("URL embed không hợp lệ")
         }
 
+        let effectiveRef = referer.map { VaxDomainOverrideRegistry.shared.rewriteURLString($0) }
+        let effectiveOrigin = baseOrigin.map { VaxDomainOverrideRegistry.shared.rewriteURLString($0) }
         let spec = VaxHTTPReqSpec(
             url: resolvedURL,
-            options: ["referer": referer as Any, "headers": extra],
-            baseOrigin: baseOrigin ?? referer,
+            options: ["referer": effectiveRef as Any, "headers": extra],
+            baseOrigin: effectiveOrigin ?? effectiveRef,
             defaultHeaders: manifestHeaders
         )
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         req.httpMethod = "GET"
         var hasUA = false
         for (k, v) in spec.headers where k.lowercased() != "sniffer" && k.lowercased() != "custom-js" {
-            req.setValue(v, forHTTPHeaderField: k)
+            req.setValue(VaxDomainOverrideRegistry.shared.rewriteURLString(v), forHTTPHeaderField: k)
             if k.lowercased() == "user-agent" { hasUA = true }
         }
         for (k, v) in pipeParsed.headers where k.lowercased() != "sniffer" && k.lowercased() != "custom-js" {
-            req.setValue(v, forHTTPHeaderField: k)
+            req.setValue(VaxDomainOverrideRegistry.shared.rewriteURLString(v), forHTTPHeaderField: k)
             if k.lowercased() == "user-agent" { hasUA = true }
         }
         if !hasUA {
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         }
+        MeineFastCDN.applyFastTransport(to: &req)
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
 
         let delegate = VaxBoundedFetchDelegate(maxBytes: 2_097_152)
         switch await delegate.run(request: req) {
         case .directMedia(let mime):
             return .directMedia(mimeType: mime)
         case .text(_, let data):
-            let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+            let text = TextEncodingDecoder.decode(data)
+                ?? String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+                ?? ""
             return .text(text)
         case .challengeStatus:
             // Fall back to full fetchHTTPTextDetailed (includes headless WKWebView Cloudflare challenge bypass!)
@@ -7761,7 +8281,7 @@ enum VaxUpstreamEngine {
               let rx = iframeSrcAttrRegex else { return nil }
         let ignoredTokens = [
             "googletagmanager", "googlesyndication", "doubleclick",
-            "facebook.com", "recaptcha", "hcaptcha", "challenges.cloudflare",
+            "recaptcha", "hcaptcha", "challenges.cloudflare",
             "about:blank", "javascript:"
         ]
         let ns = html as NSString
@@ -7773,6 +8293,9 @@ enum VaxUpstreamEngine {
             guard !raw.isEmpty else { continue }
             let low = raw.lowercased()
             if ignoredTokens.contains(where: { low.contains($0) }) { continue }
+            if low.contains("facebook.com") && !low.contains("facebook.com/plugins/video.php") {
+                continue
+            }
             if raw.hasPrefix("//") {
                 raw = "https:" + raw
             } else if !(low.hasPrefix("http://") || low.hasPrefix("https://")), let baseURL {
@@ -7822,7 +8345,7 @@ enum VaxUpstreamEngine {
         customJS = nil
         for key in Array(headers.keys) {
             let lk = key.lowercased()
-            if lk == "custom-js" || lk == "sniffer" || lk == "host" || lk == "origin" {
+            if VaxHTTPReqSpec.isVaxPseudoHeader(lk) || lk == "host" || lk == "origin" {
                 headers.removeValue(forKey: key)
             }
         }
@@ -8039,8 +8562,10 @@ enum VaxUpstreamEngine {
         }
 
         // Pass 2: Run tokenized audio-safe WKWebView sniffer ONLY on sniffable embeds (`123embed`, `ayama`, etc.)!
+        var allSniffsSawDeadOrChallenged = false
         if allowWebViewSniff {
             let sniffableCands = orderedEmbeds.map(\.cand).filter { !$0.isIframeOnly }
+            allSniffsSawDeadOrChallenged = !sniffableCands.isEmpty
             for sniffCand in sniffableCands.prefix(2) {
                 if let webSniffed = await VaxWebViewMediaSniffer.shared.sniff(
                     embedURL: sniffCand.embedURL,
@@ -8076,13 +8601,26 @@ enum VaxUpstreamEngine {
                     ResolvedStreamCache.shared.set(videoSchemeURL, stream: finalStream)
                     return finalStream
                 }
+                let failedOrChallenged = await MainActor.run { VaxWebViewMediaSniffer.shared.lastSniffSawDeadOrChallengedPage }
+                if !failedOrChallenged {
+                    allSniffsSawDeadOrChallenged = false
+                }
                 if let h = sniffCand.embedURL.host {
-                    recordResolveDiagnostic("Không bắt được luồng trực tiếp từ \(h), chuyển sang trình phát Web")
+                    recordResolveDiagnostic(
+                        failedOrChallenged
+                            ? "Máy chủ \(h) không kết nối được hoặc yêu cầu xác minh truy cập"
+                            : "Không bắt được luồng trực tiếp từ \(h), chuyển sang trình phát Web"
+                    )
                 }
             }
         }
 
-        // Sniffer timed out (or disabled) on sniffable embed -> fall back cleanly to inline WebView Player instead of returning `nil`!
+        // Do NOT wrap a dead/challenged embed failure as a "playable" web stream — returning `nil` triggers instant sibling server failover!
+        if allSniffsSawDeadOrChallenged && !orderedEmbeds.contains(where: { $0.cand.isIframeOnly }) {
+            return nil
+        }
+
+        // Sniffer timed out (or disabled) on a live MSE/iframe embed -> fall back cleanly to inline WebView Player
         let fallbackWebStream = VaxResolvedVideoStream(
             streamURL: leadEmbed.embedURL.absoluteString,
             headers: leadEmbed.headers,
@@ -8128,9 +8666,10 @@ enum VaxUpstreamEngine {
         // Always allow plugin `getStreamLink` / `parseDetailResponse` to attach Referer/Origin/subtitles/inline-M3U8!
         var effectiveEpURL = epRef
         var effectiveEpPipeRaw = rawEpRef
+        var effectiveEpHeaders = epPipe.headers
         var directDetailObj: JSONValue? = nil
         var fetchedInitialEmbedHTML: String? = nil
-        let effectiveDS = epPipe.dataSend.isEmpty ? parsed.datasend : epPipe.dataSend
+        var effectiveDS = epPipe.dataSend.isEmpty ? parsed.datasend : epPipe.dataSend
 
         if let fromGetStream = await VaxJSRuntime.shared.invoke(
             script: script,
@@ -8148,6 +8687,8 @@ enum VaxUpstreamEngine {
                 if resolved.lowercased().hasPrefix("http://") || resolved.lowercased().hasPrefix("https://") {
                     effectiveEpPipeRaw = fromGetStream
                     effectiveEpURL = resolved
+                    effectiveEpHeaders = mergeHeadersCI(effectiveEpHeaders, p.headers)
+                    if !p.dataSend.isEmpty { effectiveDS = p.dataSend }
                 }
             }
         } else if !(lowerRef.hasPrefix("http://") || lowerRef.hasPrefix("https://")) {
@@ -8162,8 +8703,11 @@ enum VaxUpstreamEngine {
                     effectiveEpPipeRaw = iframeFromDetail
                     effectiveEpURL = iframeFromDetail
                 } else {
+                    let p = VaxHTTPReqSpec.parsePipeSpec(fromGetDetail)
                     effectiveEpPipeRaw = fromGetDetail
-                    effectiveEpURL = VaxHTTPReqSpec.resolveRelativeURL(VaxHTTPReqSpec.parsePipeSpec(fromGetDetail).url, baseOrigin: manifestMeta.origin)
+                    effectiveEpURL = VaxHTTPReqSpec.resolveRelativeURL(p.url, baseOrigin: manifestMeta.origin)
+                    effectiveEpHeaders = mergeHeadersCI(effectiveEpHeaders, p.headers)
+                    if !p.dataSend.isEmpty { effectiveDS = p.dataSend }
                 }
             }
         }
@@ -8194,10 +8738,10 @@ enum VaxUpstreamEngine {
                     referer: manifestMeta.origin,
                     baseOrigin: manifestMeta.origin,
                     manifestHeaders: manifestMeta.headers,
-                    headers: epPipe.headers
+                    headers: effectiveEpHeaders
                 ) {
                 case .directMedia(let detectedMime):
-                    var hdrs = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
+                    var hdrs = mergeHeadersCI(manifestMeta.headers, effectiveEpHeaders)
                     if headerValueCI("User-Agent", in: hdrs) == nil { hdrs["User-Agent"] = browserUA }
                     if let u = URL(string: effectiveEpURL), let h = u.host {
                         CloudHTTPAuthRegistry.shared.register(host: h, headers: hdrs, allowHTTP: u.scheme?.lowercased() == "http")
@@ -8227,7 +8771,7 @@ enum VaxUpstreamEngine {
                 detailObj = decoded
             } else if let html = fetchedInitialEmbedHTML,
                       let unwrappedIframe = extractIframeSrc(fromHTML: html, baseURL: effectiveEpURL) {
-                var hdrs = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
+                var hdrs = mergeHeadersCI(manifestMeta.headers, effectiveEpHeaders)
                 var noCustomJS: String? = nil
                 sanitizeThirdPartyEmbedTransition(
                     newURL: unwrappedIframe,
@@ -8253,7 +8797,7 @@ enum VaxUpstreamEngine {
                 }
                 return .failed
             } else if isKnownEmbedRef {
-                var hdrs = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
+                var hdrs = mergeHeadersCI(manifestMeta.headers, effectiveEpHeaders)
                 var noCustomJS: String? = nil
                 sanitizeThirdPartyEmbedTransition(
                     newURL: effectiveEpURL,
@@ -8315,8 +8859,8 @@ enum VaxUpstreamEngine {
         var isEmbed = detailObj["isEmbed"]?.bool ?? false
         var explicitMime = detailObj["mimeType"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
         var cleanHeaders: [String: String] = mergeHeadersCI(manifestMeta.headers, epPipe.headers)
-        var wantsSniff = false
-        var customJS: String? = nil
+        var wantsSniff = (detailObj["sniffer"]?.bool == true) || (detailObj["sniffer"]?.string?.lowercased() == "true")
+        var customJS: String? = detailObj["customJs"]?.string ?? detailObj["custom_js"]?.string
         var skipMarkers: SourceSkipMarkerSpan? = SourceSkipMarkerParser.parse(fromJSONValue: detailObj)
 
         if let rawHdrs = detailObj["headers"]?.object {
@@ -8331,11 +8875,17 @@ enum VaxUpstreamEngine {
                     if let s = v.string, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { customJS = s }
                     continue
                 }
+                if VaxHTTPReqSpec.isVaxPseudoHeader(lk) {
+                    continue
+                }
                 if let s = v.stringified, !s.isEmpty {
                     overrideHdrs[k] = s
                 }
             }
             cleanHeaders = mergeHeadersCI(cleanHeaders, overrideHdrs)
+        }
+        for key in Array(cleanHeaders.keys) where VaxHTTPReqSpec.isVaxPseudoHeader(key) {
+            cleanHeaders.removeValue(forKey: key)
         }
         if headerValueCI("User-Agent", in: cleanHeaders) == nil {
             cleanHeaders["User-Agent"] = browserUA
@@ -8634,14 +9184,17 @@ enum VaxUpstreamEngine {
             if let unwrapped = extractURLFromBase64DataHTML(candidateNextURL) {
                 candidateNextURL = unwrapped
             }
-            // Guard against a second-hop `parseEmbedResponse` catch block overwriting a valid embed URL with `blankvd.mp4`!
-            if hopIndex > 0 && LiveMangaSourceEngine.isBlockedSentinelStreamURL(candidateNextURL) {
+            // Guard against ANY `parseEmbedResponse` catch/fallback block overwriting a valid embed URL with `blankvd.mp4`!
+            if LiveMangaSourceEngine.isBlockedSentinelStreamURL(candidateNextURL) {
                 break
             }
 
             let prevURL = streamURL
             streamURL = candidateNextURL
             cleanHeaders = mergeHeadersCI(cleanHeaders, nextPipe.headers)
+            if !nextPipe.dataSend.isEmpty {
+                currentDatasend = nextPipe.dataSend
+            }
             if let explicitEmbedFlag = embedJSON?["isEmbed"]?.bool {
                 isEmbed = explicitEmbedFlag
             } else if streamURL != prevURL && isIframeOnlyEmbedHost(streamURL) {

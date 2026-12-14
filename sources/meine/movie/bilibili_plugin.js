@@ -1676,11 +1676,11 @@ function getHomeSections() {
       /* ⭐ Kiểm tra VIP khi tải trang chủ + toast thông báo tài khoản */
       try { checkVipStatus(); } catch (e) { log('checkVipStatus err: ' + (e && e.message || e)); }
       return JSON.stringify([
-          {"slug": "/intl/gateway/web/v2/user/archives?s_locale=vi_VN&platform=web&ps=20&mid=1351254091","title": "🎬 Phim Bud","type": "Horizontal"},
-          {"slug": "/intl/gateway/web/v2/ogv/index/items_v2?s_locale=vi_VN&platform=web&season_type=5&style_id=-1&ps=20","title": "🎬 Phim Ngắn","type": "Horizontal"},
-         {"slug": "/intl/gateway/web/v2/search_v2?s_locale=vi_VN&platform=web&keyword=phim+việt+name&highlight=1&ps=20&qid=&sort=0&duration_type=0","title": "Phim Tiếng Việt","type": "Horizontal"},
-          {"slug": "/catelist=true","title": "Kênh Nổi Tiếng","type": "Horizontal"},
           {"slug": "/intl/gateway/web/v2/ogv/index/items_v2?s_locale=vi_VN&platform=web&ps=20&season_type=1,4","title": "Anime Mới","type": "Grid"},
+          {"slug": "/intl/gateway/web/v2/ogv/index/items_v2?s_locale=vi_VN&platform=web&season_type=5&style_id=-1&ps=20","title": "🎬 Phim Ngắn","type": "Horizontal"},
+          {"slug": "/intl/gateway/web/v2/user/archives?s_locale=vi_VN&platform=web&ps=20&mid=1351254091","title": "🎬 Phim Bud","type": "Horizontal"},
+          {"slug": "/intl/gateway/web/v2/search_v2?s_locale=vi_VN&platform=web&keyword=phim+việt+name&highlight=1&ps=20&qid=&sort=0&duration_type=0","title": "Phim Tiếng Việt","type": "Horizontal"},
+          {"slug": "/catelist=true","title": "Kênh Nổi Tiếng","type": "Horizontal"},
       ]);
   }
   

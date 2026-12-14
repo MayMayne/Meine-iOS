@@ -1066,6 +1066,17 @@ function parseDetailResponse(html, apiUrl, datasend) {
 
     if (needLogin401) {
         notifyUser("Tập phim này chỉ có bản 1080p (yêu cầu đăng nhập). Vui lòng vào Cài đặt Plugin -> nhấn Đăng nhập trên WebView!");
+        if (cleanUrl && cleanUrl.indexOf("http") === 0) {
+            return JSON.stringify({
+                url: cleanUrl,
+                isEmbed: true,
+                headers: {
+                    "User-Agent": UA,
+                    "Referer": BASEURL + "/"
+                },
+                subtitles: subtitles
+            });
+        }
     } else {
         notifyUser("Không thể khởi tạo luồng phát cho tập này. Vui lòng thử tập/nguồn khác!");
     }

@@ -46,15 +46,48 @@ function clean(s){return String(s||"").replace(/<[^>]+>/g," ").replace(/\s+/g," 
 function abs(u){if(!u)return "";return /^https?:\/\//i.test(u)?u:BASEURL+"/"+String(u).replace(/^\/+/,"");}
 
 function aniQuery(query, variables) {
-    var r=req(ANILIST,{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},body:JSON.stringify({query:query,variables:variables||{}})});
-    var j=json(bodyOf(r)); return j && j.data;
+    for (var attempt = 0; attempt < 2; attempt++) {
+        var r=req(ANILIST,{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},body:JSON.stringify({query:query,variables:variables||{}})});
+        var j=json(bodyOf(r));
+        if (j && j.data) return j.data;
+        if (r && Number(r.status || r.statusCode || 0) !== 429) break;
+    }
+    return null;
+}
+function jikanFallbackList(url) {
+    try {
+        var api = (url && url.indexOf("anilist:") === 0)
+            ? ("https://api.jikan.moe/v4/anime?limit=25&q=" + encodeURIComponent(decodeURIComponent(url.substring(8))))
+            : ("https://api.jikan.moe/v4/top/anime?limit=25" + (url && url.indexOf("airing") > -1 ? "&filter=airing" : "&filter=bypopularity"));
+        var r = req(api, { headers: { "Accept": "application/json", "User-Agent": UA } });
+        var j = json(bodyOf(r)), arr = (j && Array.isArray(j.data)) ? j.data : [];
+        var out = [];
+        for (var i = 0; i < arr.length; i++) {
+            var a = arr[i];
+            if (!a || !a.mal_id) continue;
+            var img = (a.images && a.images.jpg && (a.images.jpg.large_image_url || a.images.jpg.image_url)) || "";
+            out.push({
+                id: "mal:" + a.mal_id,
+                title: a.title_english || a.title || "Anime",
+                originName: a.title_japanese || a.title || "",
+                posterUrl: img, backdropUrl: img,
+                description: clean(a.synopsis || ""),
+                quality: "HD",
+                episode_current: a.episodes ? (String(a.episodes) + " tập") : String(a.status || ""),
+                year: a.year || ""
+            });
+        }
+        return out;
+    } catch (e) { return []; }
 }
 var SEARCH_Q="query($q:String){Page(perPage:30){media(search:$q,type:ANIME,sort:POPULARITY_DESC){id title{romaji english native}coverImage{large}description episodes status startDate{year}}}}";
 var POPULAR_Q="query($sort:[MediaSort]){Page(perPage:30){media(type:ANIME,sort:$sort){id title{romaji english native}coverImage{large}description episodes status startDate{year}}}}";
 function mediaItem(m){if(!m)return null;var t=m.title||{};return {id:"ani:"+m.id,title:t.english||t.romaji||t.native||"Anime",originName:t.romaji||t.native||"",posterUrl:m.coverImage&&m.coverImage.large||"",backdropUrl:m.coverImage&&m.coverImage.large||"",description:clean(m.description),quality:"HD",episode_current:m.episodes?String(m.episodes)+" tập":String(m.status||""),year:m.startDate&&m.startDate.year||""};}
 function parseListResponse(htmlResponse,url){
     var d=url&&url.indexOf("anilist:")===0?aniQuery(SEARCH_Q,{q:decodeURIComponent(url.substring(7))}):aniQuery(POPULAR_Q,{sort:url&&url.indexOf("airing")>-1?["TRENDING_DESC"]:["POPULARITY_DESC"]});
-    var a=d&&d.Page&&d.Page.media||[],items=[];for(var i=0;i<a.length;i++){var x=mediaItem(a[i]);if(x)items.push(x);}return JSON.stringify({items:items,pagination:{currentPage:1,totalPages:1}});
+    var a=d&&d.Page&&d.Page.media||[],items=[];for(var i=0;i<a.length;i++){var x=mediaItem(a[i]);if(x)items.push(x);}
+    if(!items.length) items=jikanFallbackList(url);
+    return JSON.stringify({items:items,pagination:{currentPage:1,totalPages:1}});
 }
 function parseSearchResponse(html,url){return parseListResponse(html,url);}
 

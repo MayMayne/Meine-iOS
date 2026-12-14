@@ -123,11 +123,14 @@ async function getLyric(musicItem) {
   const duration = Number(musicItem.duration) || 0;
   const isrc = String(musicItem.isrc || "").trim();
 
-  // 1) Try LrcMux word-synced lyrics first
+  // 1) Try LrcMux word-synced lyrics first (with duration, then relaxed without duration)
   if (title && artist) {
     const p = { artist, title };
     if (duration > 10) p.duration = Math.round(duration);
-    const lrc = await _fetchLrcMux(p);
+    let lrc = await _fetchLrcMux(p);
+    if (!lrc && duration > 10) {
+      lrc = await _fetchLrcMux({ artist, title });
+    }
     if (lrc) return { rawLrc: lrc };
   }
   if (isrc) {

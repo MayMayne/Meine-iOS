@@ -1185,6 +1185,14 @@ function parseEmbedResponse(html, url) {
     } catch (e) {
         log("parseEmbedResponse[err]:\n " + e);
     }
+    if (url && typeof url === "string" && /^https?:\/\//i.test(url) && url.indexOf("blankvd.mp4") === -1) {
+        return JSON.stringify({
+            url: url,
+            isEmbed: true,
+            headers: { "Referer": (typeof BASEURL === "string" && BASEURL ? BASEURL.replace(/\/+$/, "") : "https://hhpanda.st") + "/" },
+            subtitles: []
+        });
+    }
     return JSON.stringify({ 
         url: "https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4", 
         mimeType: "video/mp4", 

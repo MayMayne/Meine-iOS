@@ -8103,14 +8103,21 @@ struct AudioPlayerView: View {
                     if let direct = firstEp.streamURL, !direct.isEmpty {
                         playableItem.streamURL = direct
                     } else if let epDetail = firstEp.detailURL,
-                              epDetail.hasPrefix("vbook://chap|"),
+                              epDetail.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(epDetail),
                               let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: epDetail) {
                         if !resolved.headers.isEmpty {
+                            playableItem.httpHeaders = resolved.headers
+                            if let resolvedURL = MediaLocator.url(for: resolved.streamURL), let h = resolvedURL.host {
+                                CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: resolvedURL.scheme?.lowercased() == "http", sourceID: sid.rawValue)
+                            }
                             CloudHTTPAuthRegistry.shared.register(
                                 urlPrefix: resolved.streamURL,
                                 headers: resolved.headers,
                                 sourceID: sid.rawValue
                             )
+                        }
+                        if !resolved.mirrors.isEmpty {
+                            playableItem.mirrors = resolved.mirrors
                         }
                         playableItem.streamURL = resolved.streamURL
                     }
@@ -8123,14 +8130,21 @@ struct AudioPlayerView: View {
                 }
             } else if (playableItem.streamURL?.isEmpty ?? true),
                       let detail = playableItem.detailURL,
-                      detail.hasPrefix("vbook://chap|") {
+                      detail.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(detail) {
                 if let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail) {
                     if !resolved.headers.isEmpty {
+                        playableItem.httpHeaders = resolved.headers
+                        if let resolvedURL = MediaLocator.url(for: resolved.streamURL), let h = resolvedURL.host {
+                            CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: resolvedURL.scheme?.lowercased() == "http", sourceID: sid.rawValue)
+                        }
                         CloudHTTPAuthRegistry.shared.register(
                             urlPrefix: resolved.streamURL,
                             headers: resolved.headers,
                             sourceID: sid.rawValue
                         )
+                    }
+                    if !resolved.mirrors.isEmpty {
+                        playableItem.mirrors = resolved.mirrors
                     }
                     playableItem.streamURL = resolved.streamURL
                 } else {

@@ -216,7 +216,7 @@ function getUrlList(slug, filtersJson, filtersArg) {
     return API + "/rankings/views-weekly?limit=20&offset=" + ((page - 1) * 20) + "|data:rank";
   }
 
-  if (!sort) sort = "newest";
+  if (!sort || sort === "newest") sort = "updated";
   if (s === "danh-gia") sort = "rating";
 
   var g = genreOf(genre);
@@ -224,9 +224,10 @@ function getUrlList(slug, filtersJson, filtersArg) {
     g = genreOf(s);
   }
 
+  var offset = (page - 1) * PAGE_SIZE;
   var out = g
-    ? API + "/movies?page=" + page + "&sort=" + encodeURIComponent(sort) + "&genre=" + encodeURIComponent(g) + "|data:genre"
-    : API + "/movies?page=" + page + "&sort=" + encodeURIComponent(sort) + "|data:list";
+    ? API + "/movies?page=" + page + "&sort=" + encodeURIComponent(sort) + "&genre=" + encodeURIComponent(g) + "&limit=" + PAGE_SIZE + "&offset=" + offset + "|data:genre"
+    : API + "/movies?page=" + page + "&sort=" + encodeURIComponent(sort) + "&limit=" + PAGE_SIZE + "&offset=" + offset + "|data:list";
   log("list p=" + page + " f=" + String(filtersJson).slice(0, 90) + " -> " + out.slice(0, 120));
   return out;
 }

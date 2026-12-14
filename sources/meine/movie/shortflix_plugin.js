@@ -7,7 +7,7 @@ var popup_html = "";
 var CURSOR_CACHE = {};
 var URL_TO_PAGE_MAP = {};
 var URL_TO_PATH_MAP = {};
-var DEV = FALSE;
+var DEV = false;
 function getManifest() {
     return JSON.stringify({
         "id": "shortflix",

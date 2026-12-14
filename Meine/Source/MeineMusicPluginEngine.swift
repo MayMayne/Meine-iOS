@@ -2297,6 +2297,46 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         }
         ctx.setObject(b64DecBlock, forKeyedSubscript: "__lxB64ToUTF8" as NSString)
 
+        let randBytesBlock: @convention(block) (Int) -> String = { count in
+            let n = max(0, min(count, 4096))
+            guard n > 0 else { return "" }
+            var buf = [UInt8](repeating: 0, count: n)
+            _ = SecRandomCopyBytes(kSecRandomDefault, n, &buf)
+            return Data(buf).base64EncodedString()
+        }
+        ctx.setObject(randBytesBlock, forKeyedSubscript: "__lxRandomBytesB64" as NSString)
+
+        let aesBlock: @convention(block) (String, String, String, String, String, String) -> String = { op, inputB64, mode, keyStr, ivStr, pad in
+            guard let inData = Data(base64Encoded: inputB64, options: .ignoreUnknownCharacters) else { return "" }
+            let keyData = Data(base64Encoded: keyStr, options: .ignoreUnknownCharacters) ?? Data(keyStr.utf8)
+            let ivData: Data? = ivStr.isEmpty ? nil : (Data(base64Encoded: ivStr, options: .ignoreUnknownCharacters) ?? Data(ivStr.utf8))
+            let encrypt = op.lowercased() != "decrypt"
+            let effMode = mode.lowercased().contains("ecb") ? "ecb" : "cbc"
+            guard let out = MusicCryptoBridge.aesCrypt(encrypt: encrypt, input: inData, key: keyData, iv: ivData, mode: effMode, padding: pad) else {
+                return ""
+            }
+            return out.base64EncodedString()
+        }
+        ctx.setObject(aesBlock, forKeyedSubscript: "__lxAESCryptB64" as NSString)
+
+        let zlibInflateBlock: @convention(block) (String) -> String = { inputB64 in
+            guard let inData = Data(base64Encoded: inputB64, options: .ignoreUnknownCharacters), !inData.isEmpty else { return "" }
+            if let dec = try? (inData as NSData).decompressed(using: .zlib) as Data {
+                return dec.base64EncodedString()
+            }
+            return inputB64
+        }
+        ctx.setObject(zlibInflateBlock, forKeyedSubscript: "__lxZlibInflateB64" as NSString)
+
+        let zlibDeflateBlock: @convention(block) (String) -> String = { inputB64 in
+            guard let inData = Data(base64Encoded: inputB64, options: .ignoreUnknownCharacters), !inData.isEmpty else { return "" }
+            if let comp = try? (inData as NSData).compressed(using: .zlib) as Data {
+                return comp.base64EncodedString()
+            }
+            return inputB64
+        }
+        ctx.setObject(zlibDeflateBlock, forKeyedSubscript: "__lxZlibDeflateB64" as NSString)
+
         ctx.evaluateScript(Self.lxBootstrapJS)
     }
 
@@ -2330,6 +2370,15 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         var EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' };
         g.__lx_inited_sources = {};
         g.__lx_request_handler = null;
+
+        function __toB64Arg(val) {
+            if (val && typeof val === 'object' && typeof val._b64 === 'string') return val._b64;
+            return __lxUTF8ToB64(String(val == null ? '' : val));
+        }
+        function __toRawStrArg(val) {
+            if (val && typeof val === 'object' && typeof val._b64 === 'string') return val._b64;
+            return String(val == null ? '' : val);
+        }
 
         g.lx = {
             EVENT_NAMES: EVENT_NAMES,
@@ -2392,17 +2441,26 @@ final class LXMusicJSRuntime: @unchecked Sendable {
                 },
                 crypto: {
                     md5: function(s) { return __lxMD5(String(s || '')); },
-                    randomBytes: function(n) {
-                        var s = '';
-                        for (var i = 0; i < n; i++) s += String.fromCharCode(Math.floor(Math.random() * 256));
-                        return { _b64: __lxUTF8ToB64(s) };
+                    randomBytes: function(n) { return { _b64: __lxRandomBytesB64(Number(n) || 0) }; },
+                    aesEncrypt: function(buf, mode, key, iv) {
+                        var m = String(mode || 'aes-128-cbc'), k = key, i = iv;
+                        if (typeof mode === 'string' && !/aes|cbc|ecb/i.test(mode) && arguments.length >= 3) {
+                            m = 'aes-128-cbc'; k = mode; i = key;
+                        }
+                        return { _b64: __lxAESCryptB64('encrypt', __toB64Arg(buf), m, __toRawStrArg(k), __toRawStrArg(i || ''), 'pkcs7') };
                     },
-                    aesEncrypt: function(buf) { return buf; },
+                    aesDecrypt: function(buf, mode, key, iv) {
+                        var m = String(mode || 'aes-128-cbc'), k = key, i = iv;
+                        if (typeof mode === 'string' && !/aes|cbc|ecb/i.test(mode) && arguments.length >= 3) {
+                            m = 'aes-128-cbc'; k = mode; i = key;
+                        }
+                        return { _b64: __lxAESCryptB64('decrypt', __toB64Arg(buf), m, __toRawStrArg(k), __toRawStrArg(i || ''), 'pkcs7') };
+                    },
                     rsaEncrypt: function(buf) { return buf; }
                 },
                 zlib: {
-                    inflate: function(buf) { return Promise.resolve(buf); },
-                    deflate: function(buf) { return Promise.resolve(buf); }
+                    inflate: function(buf) { return Promise.resolve({ _b64: __lxZlibInflateB64(__toB64Arg(buf)) }); },
+                    deflate: function(buf) { return Promise.resolve({ _b64: __lxZlibDeflateB64(__toB64Arg(buf)) }); }
                 }
             }
         };
@@ -2984,6 +3042,20 @@ enum MeineNativeMusicEngine {
                 installedUpstreams: installedUpstreams
             ) {
                 return resolved
+            }
+        }
+        // 1b) Cross-match via QQ Music / KuGou LX metadata search
+        let cleanQ = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanQ.isEmpty {
+            for lxPlat in ["tx", "kg"] {
+                if let resolved = await LXAudioResolverPool.shared.resolve(
+                    platform: lxPlat,
+                    musicInfo: ["songmid": cleanQ, "id": cleanQ, "name": payload.title, "singer": payload.artist],
+                    preferredQuality: preferredQuality,
+                    installedUpstreams: installedUpstreams
+                ) {
+                    return resolved
+                }
             }
         }
         // 2) Cross-match via Audius 320k
@@ -4254,8 +4326,11 @@ enum MeineNativeMusicEngine {
 
         let qLower = (targetTitle + " " + unionedTargetArtists).lowercased()
         let rLow = candidateTitle.lowercased()
-        for noise in ["live", "remix", "karaoke", "instrumental", "sped up", "slowed", "vinahouse", "jerk drill", "cover"] {
-            if rLow.contains(noise) && !qLower.contains(noise) {
+        let noiseWords = ["live", "remix", "karaoke", "instrumental", "sped up", "slowed", "vinahouse", "jerk drill", "cover"]
+        for noise in noiseWords {
+            let pat = "\\b" + NSRegularExpression.escapedPattern(for: noise) + "\\b"
+            if rLow.range(of: pat, options: .regularExpression) != nil &&
+               qLower.range(of: pat, options: .regularExpression) == nil {
                 score -= 26.0
             }
         }
@@ -4643,12 +4718,24 @@ enum MeineMusicUpstreamEngine {
                     }
                 }
             }
+            let isLikelyPreviewClip: (String) -> Bool = { rawURL in
+                let low = rawURL.lowercased()
+                return low.contains("cdnt-preview.dzcdn.net")
+                    || low.contains("audio-ssl.itunes.apple.com")
+                    || low.contains("p.scdn.co/mp3-preview")
+                    || low.contains("preview.")
+                    || low.contains("/preview")
+                    || low.contains("preview=1")
+                    || (low.contains("126.net") && low.contains("trial"))
+            }
             if let mfResult {
                 resolved = mfResult
-            } else if let direct = payload.extraURL, direct.hasPrefix("http") {
+            } else if let direct = payload.extraURL,
+                      direct.hasPrefix("http"),
+                      !isLikelyPreviewClip(direct) {
                 resolved = MeineResolvedAudioStream(streamURL: direct, headers: [:], actualQuality: .standard128, mimeHint: inferAudioMime(url: direct, quality: .standard128), lyrics: nil, isPreview: false, providerName: payload.pluginKey)
             } else {
-                // Automatic cross-match rescue via LX / Audius if MusicFree CDN expired!
+                // Automatic cross-match rescue via LX / Audius if MusicFree CDN expired or only gave a 30s preview!
                 resolved = await MeineNativeMusicEngine.resolveDeezerFullTrack(
                     payload: payload,
                     preferredQuality: preferredQuality,

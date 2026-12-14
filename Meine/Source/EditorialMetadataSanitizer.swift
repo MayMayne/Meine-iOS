@@ -470,7 +470,10 @@ enum EditorialMetadataSanitizer {
 
 enum EpisodeNumberExtractor {
     private static let noiseStripRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?i)\b(?:2160p|1440p|1080p|720p|480p|360p|4k|8k|2d|3d|h\.?264|h\.?265|hevc|x264|x265|av1|aac\d*(?:\.\d+)?|ddp?\d*(?:\.\d+)?|bluray|web-?dl|hdr10\+?|fps\d+|19[7-9]\d|20[0-3]\d|(?:season|phần|phan|mùa|mua|ss|part)\s*\d+)\b"#
+        pattern: #"(?i)\b(?:2160p|1440p|1080p|720p|480p|360p|4k|8k|2d|3d|h\.?264|h\.?265|hevc|x264|x265|av1|aac\d*(?:\.\d+)?|ddp?\d*(?:\.\d+)?|bluray|web-?dl|hdr10\+?|fps\d+|(?:season|phần|phan|mùa|mua|ss|part)\s*\d+|fhd|hd|sd)\b|\(\s*(?:hd|fhd|sd|cam|ts|sub|vietsub|thuyết\s*minh|lồng\s*tiếng|full|end)\s*\)|\[\s*(?:hd|fhd|sd|vietsub|full|end)\s*\]"#
+    )
+    private static let yearNoiseRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(?:19[7-9]\d|20[0-3]\d)\b"#
     )
     private static let explicitEpisodeRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?i)(?:tập|tap|ep(?:isode)?|chương|chuong|chap(?:ter)?|bài|bai|phần\s*tập)\s*#?0*(\d{1,5})\b"#
@@ -479,7 +482,8 @@ enum EpisodeNumberExtractor {
         pattern: #"(?i)\bs\d{1,2}\s*e0*(\d{1,4})\b"#
     )
     private static let pureNumberRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"^\s*(?:#|ep\.?|tập|tap)?\s*0*(\d{1,5})(?:\s*[-–|/:.]\s*(?:end|cuối|cuoi|full|vietsub|thuyết\s*minh|lồng\s*tiếng).*)?\s*$"#
+        pattern: #"^\s*(?:[-–|/:.]+\s*)?(?:#|ep\.?|tập|tap)?\s*0*(\d{1,5})(?:\s*[-–|/:.]\s*(?:end|cuối|cuoi|full|vietsub|thuyết\s*minh|lồng\s*tiếng).*)?\s*$"#,
+        options: .caseInsensitive
     )
     private static let slugEpisodeRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[-_/])(?:tap|ep|episode|chap|chapter|chuong)[-_]?0*(\d{1,5})(?:$|[-_/.?])"#
@@ -499,6 +503,14 @@ enum EpisodeNumberExtractor {
 
     static func extractExplicitNumber(fromTitle title: String, slug: String? = nil) -> Int? {
         var cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTokens = cleaned.split(whereSeparator: \.isWhitespace)
+        if rawTokens.count > 1, let yearRx = yearNoiseRegex {
+            cleaned = yearRx.stringByReplacingMatches(
+                in: cleaned,
+                range: NSRange(location: 0, length: (cleaned as NSString).length),
+                withTemplate: " "
+            )
+        }
         if let noiseRx = noiseStripRegex, !cleaned.isEmpty {
             cleaned = noiseRx.stringByReplacingMatches(
                 in: cleaned,

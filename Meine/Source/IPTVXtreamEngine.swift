@@ -163,18 +163,36 @@ enum IPTVExtendedParser {
         normalizeHTTPHeaderKeyIfAllowed(raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Registers per-channel headers on both the exact URL and (for HLS `.m3u8` streams) its directory prefix
-    /// so relative media playlists and `.ts` segments inherit `Referer`/`Cookie`/`User-Agent` seamlessly.
+    private static func unquoteHeaderValue(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= 2,
+           (s.first == "\"" && s.last == "\"") || (s.first == "'" && s.last == "'") {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+
+    /// Registers per-channel headers on both the exact URL and (for HLS `.m3u8` streams or extensionless/query IPTV gateways)
+    /// its directory prefix so relative media playlists, 302 redirects, and `.ts` segments inherit `Referer`/`Cookie`/`User-Agent`.
     static func registerStreamHeaders(_ headers: [String: String], forStreamURL resolved: String) {
         guard !headers.isEmpty else { return }
         CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved, headers: headers)
         if let u = URL(string: resolved),
            let scheme = u.scheme?.lowercased(),
-           (scheme == "http" || scheme == "https"),
-           HLSAdCleaner.isHLSURL(u) {
-            let dirPrefix = u.deletingLastPathComponent().absoluteString
-            if dirPrefix.count >= 12 {
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: dirPrefix, headers: headers)
+           (scheme == "http" || scheme == "https") {
+            let isExtensionlessOrQueryGateway = u.pathExtension.isEmpty || !(u.query ?? "").isEmpty
+            if HLSAdCleaner.isHLSURL(u) || isExtensionlessOrQueryGateway {
+                let dirPrefix = u.deletingLastPathComponent().absoluteString
+                if dirPrefix.count >= 12 {
+                    CloudHTTPAuthRegistry.shared.register(urlPrefix: dirPrefix, headers: headers)
+                } else if let host = u.host, !host.isEmpty,
+                          CloudHTTPAuthRegistry.shared.headers(for: URL(string: "\(scheme)://\(host)/") ?? u).isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(
+                        host: host,
+                        headers: headers,
+                        allowHTTP: scheme == "http"
+                    )
+                }
             }
         }
     }
@@ -270,10 +288,10 @@ enum IPTVExtendedParser {
                 let opt = trimASCIIWhitespace(line.dropFirst("#EXTVLCOPT:".count))
                 if let eq = opt.firstIndex(of: "=") {
                     let k = trimASCIIWhitespace(opt[..<eq])
-                    let v = trimASCIIWhitespace(opt[opt.index(after: eq)...])
+                    let v = unquoteHeaderValue(String(trimASCIIWhitespace(opt[opt.index(after: eq)...])))
                     if !k.isEmpty, !v.isEmpty,
                        let allowedKey = normalizeHTTPHeaderKeyIfAllowed(String(k)) {
-                        pendingHeaders[allowedKey] = String(v)
+                        pendingHeaders[allowedKey] = v
                     }
                 }
                 return
@@ -294,14 +312,14 @@ enum IPTVExtendedParser {
                 let prop = trimASCIIWhitespace(line.dropFirst("#KODIPROP:".count))
                 if let eq = prop.firstIndex(of: "=") {
                     let key = trimASCIIWhitespace(prop[..<eq]).lowercased()
-                    let val = String(trimASCIIWhitespace(prop[prop.index(after: eq)...]))
+                    let val = unquoteHeaderValue(String(trimASCIIWhitespace(prop[prop.index(after: eq)...])))
                     if (key == "inputstream.adaptive.stream_headers" || key == "inputstream.adaptive.manifest_headers"),
                        !val.isEmpty {
                         for pair in val.split(separator: "&") {
                             let kv = pair.split(separator: "=", maxSplits: 1)
                             guard kv.count == 2 else { continue }
                             let rawK = String(kv[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-                            let rawV = (String(kv[1]).removingPercentEncoding ?? String(kv[1])).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let rawV = unquoteHeaderValue(String(kv[1]).removingPercentEncoding ?? String(kv[1]))
                             if let allowedKey = normalizeHTTPHeaderKeyIfAllowed(rawK), !rawV.isEmpty {
                                 pendingHeaders[allowedKey] = rawV
                             }
@@ -791,6 +809,31 @@ enum XtreamCodesEngine {
             return ([], "Thiếu tài khoản (username) Xtream Codes.")
         }
 
+        var xtreamHeaders: [String: String] = [:]
+        if let cfgHdrs = config["headers"]?.object {
+            for (k, v) in cfgHdrs {
+                if let s = v.string, !s.isEmpty { xtreamHeaders[k] = s }
+            }
+        }
+        if let customHdrs = creds?.customHeaders {
+            for (k, v) in customHdrs where !v.isEmpty {
+                xtreamHeaders[k] = v
+            }
+        }
+        if !xtreamHeaders.isEmpty, let serverURL = URL(string: server), let host = serverURL.host {
+            CloudHTTPAuthRegistry.shared.register(
+                host: host,
+                headers: xtreamHeaders,
+                allowHTTP: serverURL.scheme?.lowercased() == "http",
+                sourceID: sourceIDKey.isEmpty ? nil : sourceIDKey
+            )
+            CloudHTTPAuthRegistry.shared.register(
+                urlPrefix: server,
+                headers: xtreamHeaders,
+                sourceID: sourceIDKey.isEmpty ? nil : sourceIDKey
+            )
+        }
+
         let encUser = percentEncodePathComponent(user)
         let encPass = percentEncodePathComponent(pass)
         let includeVOD = config["includeVOD"]?.bool ?? true
@@ -937,7 +980,8 @@ enum XtreamCodesEngine {
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 22
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
@@ -1022,6 +1066,7 @@ enum XtreamCodesEngine {
         var req = URLRequest(url: url)
         req.timeoutInterval = 12
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
             return nil

@@ -3191,15 +3191,21 @@ function iqVaxLoadMediaPlaylist(playlistUrl, headers, depth) {
 }
 
 function iqVaxPickDash(url, context) {
-  var bids = [600, 500, 300, 200, 100];
+  var bids = [600, 300, 100];
   var kinds = ["m3u8", "f4v"];
   iqVaxPickDash.lastError = null;
   for (var ki = 0; ki < kinds.length; ki++) {
     for (var bi = 0; bi < bids.length; bi++) {
       try {
         var res = fetchDashDataFromContext(context, bids[bi], false, kinds[ki]);
+        var videos = res && res.data && res.data.program && Array.isArray(res.data.program.video) ? res.data.program.video : [];
         var v = pickDashVideo(res.data, bids[bi]);
         if (isPlayableDashItem(v)) return { dash: res.data, video: v, bid: bids[bi] };
+        // If response already listed videos and NONE have playable media URLs for this format, skip remaining bids for this kind
+        if (videos.length > 0 && !videos.some(function(x){ return isPlayableDashItem(x); })) {
+          if (v && v.s) iqVaxPickDash.lastError = (BID_LABELS[String(v.bid || bids[bi])] || bids[bi]) + " bị giới hạn VIP";
+          break;
+        }
         if (v && v.s) iqVaxPickDash.lastError = (BID_LABELS[String(v.bid || bids[bi])] || bids[bi]) + " bị giới hạn VIP";
       } catch (e) {
         iqVaxPickDash.lastError = e && e.message ? e.message : String(e);

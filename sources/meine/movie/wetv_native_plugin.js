@@ -1866,12 +1866,42 @@ function getStreamLink(episodeId, datasend) {
   return vaxJson({ url: url, mimeType: "application/x-mpegURL", isEmbed: false, headers: headers, subtitles: subs || [], skipTimes: [] });
 }
 /* Native fallback: WeTV hiện redirect 307 Next.js JSON cũ; API channel trả JSON trực tiếp. */
+function parseWetvRSCChannelHTML(html, id) {
+  var cards = [], seen = {};
+  var raw = String(html || "");
+  if (!raw) return null;
+  // Unescape Next.js RSC flight payload strings ("\"cid\":\"...\"") as well as plain JSON
+  var flat = raw.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  var re = /"cid":"([a-z0-9]{10,20})"[^}]{0,400}?"title":"([^"]+)"[^}]{0,500}?(?:"pic"|"imageUrl"|"imgVertical"|"imgHorizon"):"([^"]+)"/g;
+  var m;
+  while ((m = re.exec(flat))) {
+    var cid = trimText(m[1]), title = trimText(m[2]), pic = trimText(m[3]);
+    if (!cid || !title || seen[cid]) continue;
+    seen[cid] = 1;
+    cards.push({ cid: cid, id: cid, title: title, pic: pic });
+    if (cards.length >= 48) break;
+  }
+  if (!cards.length) {
+    var re2 = /href="\/vi\/play\/([a-z0-9]{10,20})"[^>]*>[\s\S]{0,600}?alt="([^"]+)"[\s\S]{0,400}?src="([^"]+)"/gi;
+    while ((m = re2.exec(raw))) {
+      var c2 = trimText(m[1]), t2 = trimText(m[2]), p2 = trimText(m[3]);
+      if (!c2 || seen[c2]) continue;
+      seen[c2] = 1;
+      cards.push({ cid: c2, id: c2, title: t2 || "WeTV", pic: p2 });
+      if (cards.length >= 48) break;
+    }
+  }
+  return cards.length ? { modules: [{ items: cards }], has_next_page: false, page_ctx: "" } : null;
+}
+
 function wetvChannelRequest(id, pageCtx) {
   id = String(id || "1001").replace(/[^0-9]/g, "") || "1001";
-  var ctx = encodeURIComponent(String(pageCtx || ""));
+  var refPath = id === "1001" ? "" : ("/channel/" + encodeURIComponent(id));
+  var q = "id=" + encodeURIComponent(id);
+  if (pageCtx) q += "&pageCtx=" + encodeURIComponent(String(pageCtx));
   var urls = [
-    WETV_API_BASE + "/channel?pageCtx=" + ctx + "&id=" + encodeURIComponent(id),
-    WETV_API_BASE + "/channel?id=" + encodeURIComponent(id) + "&pageCtx=" + ctx
+    WETV_API_BASE + "/channel?" + q,
+    WETV_API_BASE + "/channel?pageCtx=" + encodeURIComponent(String(pageCtx || "")) + "&id=" + encodeURIComponent(id)
   ];
   var last = null;
   for (var i = 0; i < urls.length; i++) {
@@ -1879,8 +1909,7 @@ function wetvChannelRequest(id, pageCtx) {
       var r = httpRequest(urls[i], { method: "GET", noCookie: true, headers: {
         "User-Agent": VAX_WETV_UA,
         "Accept": "application/json, text/plain, */*",
-        "Referer": WETV_BASE + WETV_LANG_PATH + "/channel/" + id,
-        "Origin": WETV_BASE
+        "Referer": WETV_BASE + WETV_LANG_PATH + refPath
       }});
       if (r && r.isSuccessful) {
         var body = String(r.body || "").replace(/^\s*[\w$.]+\(/, "").replace(/\);?\s*$/, "");
@@ -1889,6 +1918,24 @@ function wetvChannelRequest(id, pageCtx) {
       }
       last = r && r.status;
     } catch (e) { last = e; }
+  }
+  if (!pageCtx) {
+    var ssrUrls = id === "1001"
+      ? [WETV_BASE + WETV_LANG_PATH]
+      : [WETV_BASE + WETV_LANG_PATH + "/channel/" + encodeURIComponent(id) + "?id=" + encodeURIComponent(id), WETV_BASE + WETV_LANG_PATH];
+    for (var s = 0; s < ssrUrls.length; s++) {
+      try {
+        var r2 = httpRequest(ssrUrls[s], { method: "GET", noCookie: true, headers: {
+          "User-Agent": VAX_WETV_UA,
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Referer": WETV_BASE + WETV_LANG_PATH
+        }});
+        if (r2 && r2.isSuccessful && r2.body) {
+          var parsed = parseWetvRSCChannelHTML(r2.body, id);
+          if (parsed) return parsed;
+        }
+      } catch (e2) {}
+    }
   }
   throw new Error("WeTV API channel HTTP " + String(last || 404));
 }

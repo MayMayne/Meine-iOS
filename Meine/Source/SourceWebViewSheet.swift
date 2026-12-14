@@ -1,27 +1,181 @@
 import SwiftUI
+import UIKit
 import WebKit
+
+/// Thread-safe origin-indexed `localStorage` auth KV store bridged between `WKWebView` (`SourceWebViewSheet`)
+/// and headless JS plugin runtimes (`VaxJSRuntime` & `VBookJSRuntime`), unlocking SPA token/gate sites (e.g. `HuaziDM` `hz_user_access`).
+final class WebOriginStorageRegistry: @unchecked Sendable {
+    static let shared = WebOriginStorageRegistry()
+
+    private let lock = NSLock()
+    private let defaultsKey = "meine.web.originStorage.v1"
+    private var byHost: [String: [String: String]] = [:]
+
+    private init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: [String: String]] {
+            byHost = saved
+        }
+    }
+
+    static func normalizeHost(_ rawHostOrURL: String) -> String {
+        let trimmed = rawHostOrURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "" }
+        if let u = URL(string: trimmed), let h = u.host?.lowercased(), !h.isEmpty {
+            return h.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }
+        return trimmed
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .split(separator: "/").first.map(String.init)?
+            .split(separator: ":").first.map(String.init)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+    }
+
+    static func registrableRootDomain(_ host: String) -> String {
+        let clean = normalizeHost(host)
+        let parts = clean.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return clean }
+        let twoPartTLDs: Set<String> = ["co.uk", "com.vn", "net.vn", "org.vn", "io.vn", "id.vn", "com.cn", "co.jp", "co.kr", "com.tw", "com.hk", "dpdns.org", "workers.dev"]
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        if twoPartTLDs.contains(lastTwo), parts.count >= 3 {
+            return "\(parts[parts.count - 3]).\(lastTwo)"
+        }
+        return lastTwo
+    }
+
+    private static func isExcludedOriginHost(_ host: String) -> Bool {
+        if host.isEmpty { return true }
+        return host.contains("cloudflare.com")
+            || host.contains("challenges.cloudflare")
+            || host == "accounts.google.com"
+            || host.contains("recaptcha")
+            || host.contains("hcaptcha")
+            || host.contains("turnstile")
+    }
+
+    func storeEntries(_ entries: [String: String], forHost rawHost: String) {
+        let host = Self.normalizeHost(rawHost)
+        guard !host.isEmpty, !Self.isExcludedOriginHost(host), !entries.isEmpty else { return }
+        var filtered: [String: String] = [:]
+        for (k, v) in entries {
+            let cleanK = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanK.isEmpty, cleanK.count <= 128, v.utf8.count <= 8_192 else { continue }
+            filtered[cleanK] = v
+            if filtered.count >= 40 { break }
+        }
+        guard !filtered.isEmpty else { return }
+
+        let root = Self.registrableRootDomain(host)
+        var snapshotToSave: [String: [String: String]]?
+        lock.lock()
+        var bucket = byHost[host] ?? [:]
+        for (k, v) in filtered { bucket[k] = v }
+        if bucket.count > 48 {
+            for k in Array(bucket.keys.prefix(bucket.count - 48)) {
+                bucket.removeValue(forKey: k)
+            }
+        }
+        byHost[host] = bucket
+        if !root.isEmpty && root != host {
+            var rootBucket = byHost[root] ?? [:]
+            for (k, v) in filtered { rootBucket[k] = v }
+            byHost[root] = rootBucket
+        }
+        snapshotToSave = byHost
+        lock.unlock()
+
+        if let snapshotToSave {
+            UserDefaults.standard.set(snapshotToSave, forKey: defaultsKey)
+        }
+    }
+
+    func value(forKey key: String, originURL rawOrigin: String) -> String? {
+        let host = Self.normalizeHost(rawOrigin)
+        guard !host.isEmpty, !key.isEmpty else { return nil }
+        let noWWW = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let root = Self.registrableRootDomain(host)
+        lock.lock()
+        defer { lock.unlock() }
+        if let v = byHost[host]?[key] { return v }
+        if let v = byHost[noWWW]?[key] { return v }
+        if !root.isEmpty, let v = byHost[root]?[key] { return v }
+        return nil
+    }
+}
 
 /// Bridges cookies between in-app `WKWebView` (`WKHTTPCookieStore`) and `HTTPCookieStorage.shared` / `CloudHTTPAuthRegistry`
 /// so solving Cloudflare Turnstile or signing into a web source immediately unlocks API & image fetches in Meine.
 @MainActor
 enum WebViewCookieBridge {
-    /// Google Drive and MangaDex manage their own cookies/User-Agent rules; freezing stale WebView cookies
-    /// or browser `Mozilla/5.0` UA into `CloudHTTPAuthRegistry` causes Google Drive 403/HTML loops and MangaDex bot challenges.
+    nonisolated static let desktopSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+    private nonisolated static let uaDefaultsKey = "meine.webview.uaByHost.v1"
+    private nonisolated static let uaLock = NSLock()
+    nonisolated(unsafe) private static var uaByHostCache: [String: String] = {
+        (UserDefaults.standard.dictionary(forKey: "meine.webview.uaByHost.v1") as? [String: String]) ?? [:]
+    }()
+
+    /// Google Drive, MangaDex, and Vax Worker gateways manage their own cookies/User-Agent rules; freezing browser
+    /// `Mozilla/5.0` UA into `CloudHTTPAuthRegistry` breaks `VaxPlayer` Workers, Google Drive, and MangaDex.
     nonisolated static func shouldSkipStaticRegistry(forHost host: String) -> Bool {
         let h = host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
         if h.isEmpty { return true }
+        if h.contains("vaxplugin") || h.contains("alokillgtv") { return true }
         let excluded = [
             "google.com", "googleusercontent.com", "googleapis.com", "gstatic.com",
-            "mangadex.org", "mangadex.network"
+            "mangadex.org", "mangadex.network", "workers.dev"
         ]
         return excluded.contains(where: { h == $0 || h.hasSuffix(".\($0)") })
     }
 
+    nonisolated static func recordSyncedUserAgent(_ userAgent: String, forHosts hosts: [String]) {
+        let cleanUA = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUA.isEmpty else { return }
+        var targets = Set<String>()
+        for raw in hosts {
+            let h = WebOriginStorageRegistry.normalizeHost(raw)
+            guard !h.isEmpty, !shouldSkipStaticRegistry(forHost: h) else { continue }
+            targets.insert(h)
+            let root = WebOriginStorageRegistry.registrableRootDomain(h)
+            if !root.isEmpty, !shouldSkipStaticRegistry(forHost: root) {
+                targets.insert(root)
+            }
+        }
+        guard !targets.isEmpty else { return }
+        var snapshot: [String: String]?
+        uaLock.lock()
+        for t in targets {
+            uaByHostCache[t] = cleanUA
+        }
+        snapshot = uaByHostCache
+        uaLock.unlock()
+        if let snapshot {
+            UserDefaults.standard.set(snapshot, forKey: uaDefaultsKey)
+        }
+    }
+
+    nonisolated static func syncedUserAgent(forHost rawHost: String?) -> String? {
+        guard let rawHost else { return nil }
+        let h = WebOriginStorageRegistry.normalizeHost(rawHost)
+        guard !h.isEmpty, !shouldSkipStaticRegistry(forHost: h) else { return nil }
+        let noWWW = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        let root = WebOriginStorageRegistry.registrableRootDomain(h)
+        uaLock.lock()
+        defer { uaLock.unlock() }
+        if let exact = uaByHostCache[h] { return exact }
+        if let stripped = uaByHostCache[noWWW] { return stripped }
+        if !root.isEmpty, let parent = uaByHostCache[root] { return parent }
+        return nil
+    }
+
     static func syncFromWebView(
         websiteDataStore: WKWebsiteDataStore? = nil,
-        for hosts: [String]
+        for hosts: [String],
+        activeUserAgent: String? = nil
     ) async {
         let store = websiteDataStore ?? .default()
+        if let activeUserAgent, !activeUserAgent.isEmpty {
+            recordSyncedUserAgent(activeUserAgent, forHosts: hosts)
+        }
         let rawCookies = await store.httpCookieStore.allCookies()
         let now = Date()
         let cookies = rawCookies.filter { cookie in
@@ -30,46 +184,88 @@ enum WebViewCookieBridge {
         }
         guard !cookies.isEmpty else { return }
         let shared = HTTPCookieStorage.shared
-        var groupedByDomain: [String: [HTTPCookie]] = [:]
         for cookie in cookies {
             let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
             guard !domain.isEmpty else { continue }
             if !shouldSkipStaticRegistry(forHost: domain) {
                 shared.setCookie(cookie)
             }
-            groupedByDomain[domain, default: []].append(cookie)
         }
 
-        var targetHosts = Set(
-            hosts
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
-        for domain in groupedByDomain.keys {
-            targetHosts.insert(domain)
+        // Scope CloudHTTPAuthRegistry updates to the requested hosts (+ their registrable roots) so unrelated CDN Referers are never clobbered
+        var targetHosts = Set<String>()
+        for raw in hosts {
+            let h = WebOriginStorageRegistry.normalizeHost(raw)
+            guard !h.isEmpty, !shouldSkipStaticRegistry(forHost: h) else { continue }
+            targetHosts.insert(h)
+            let root = WebOriginStorageRegistry.registrableRootDomain(h)
+            if !root.isEmpty, !shouldSkipStaticRegistry(forHost: root) {
+                targetHosts.insert(root)
+            }
         }
 
         for targetHost in targetHosts where !shouldSkipStaticRegistry(forHost: targetHost) {
             let matching = cookies.filter { cookie in
                 let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-                return !d.isEmpty && (targetHost == d || targetHost.hasSuffix(".\(d)"))
+                return !d.isEmpty && (targetHost == d || targetHost.hasSuffix(".\(d)") || d.hasSuffix(".\(targetHost)"))
             }
+            let effectiveUA = activeUserAgent
+                ?? syncedUserAgent(forHost: targetHost)
+                ?? LiveMangaSourceEngine.browserUA
+            var headersToRegister: [String: String] = [
+                "User-Agent": effectiveUA
+            ]
             if !matching.isEmpty {
-                let headerValue = matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                CloudHTTPAuthRegistry.shared.register(
-                    host: targetHost,
-                    headers: [
-                        "Cookie": headerValue,
-                        "User-Agent": LiveMangaSourceEngine.browserUA,
-                        "Referer": "https://\(targetHost)/"
-                    ]
-                )
+                headersToRegister["Cookie"] = matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
             }
+            if let probeURL = URL(string: "https://\(targetHost)/") {
+                let existing = CloudHTTPAuthRegistry.shared.headers(for: probeURL)
+                if let existingRef = existing["Referer"] ?? existing["referer"], !existingRef.isEmpty {
+                    headersToRegister["Referer"] = existingRef
+                } else {
+                    headersToRegister["Referer"] = "https://\(targetHost)/"
+                }
+            } else {
+                headersToRegister["Referer"] = "https://\(targetHost)/"
+            }
+            CloudHTTPAuthRegistry.shared.register(
+                host: targetHost,
+                headers: headersToRegister,
+                allowHTTP: true
+            )
         }
     }
 
-    static func syncFromWebView(websiteDataStore: WKWebsiteDataStore? = nil, for host: String?) async {
-        await syncFromWebView(websiteDataStore: websiteDataStore, for: host.map { [$0] } ?? [])
+    static func syncFromWebView(
+        websiteDataStore: WKWebsiteDataStore? = nil,
+        for host: String?,
+        activeUserAgent: String? = nil
+    ) async {
+        await syncFromWebView(
+            websiteDataStore: websiteDataStore,
+            for: host.map { [$0] } ?? [],
+            activeUserAgent: activeUserAgent
+        )
+    }
+
+    /// Unified cache invalidation after solving Cloudflare Turnstile or signing into a source via `SourceWebViewSheet`.
+    static func invalidateCachesAfterAuthSync(sourceID: String? = nil) {
+        VaxJSRuntime.shared.clearHTTPAndContextCaches()
+        VaxUpstreamEngine.clearDeadHosts()
+        VBookJSRuntime.clearFastFetchCache()
+        SharedDeadHostCache.shared.clearAll()
+        Task {
+            await EpisodeStreamPrewarmCache.shared.clearAll()
+            if let sourceID, !sourceID.isEmpty {
+                await BrowsePageCache.shared.clear(sourceID: sourceID)
+                await SourceGenreCache.shared.clear(sourceID: sourceID)
+            } else {
+                await BrowsePageCache.shared.clearAll()
+            }
+            await WorkDetailCache.shared.clearAll()
+            await VBookHomeTabCache.shared.clearAll()
+            await MangaChapterPageCache.shared.clearAll()
+        }
     }
 
     static func seedWebView(websiteDataStore: WKWebsiteDataStore? = nil, for url: URL) async {
@@ -99,13 +295,22 @@ enum WebViewCookieBridge {
         }
         for (domain, domainCookies) in byDomain {
             let headerValue = domainCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            let effectiveUA = syncedUserAgent(forHost: domain) ?? LiveMangaSourceEngine.browserUA
+            var hdrs: [String: String] = [
+                "Cookie": headerValue,
+                "User-Agent": effectiveUA
+            ]
+            if let probeURL = URL(string: "https://\(domain)/"),
+               let existingRef = CloudHTTPAuthRegistry.shared.headers(for: probeURL)["Referer"],
+               !existingRef.isEmpty {
+                hdrs["Referer"] = existingRef
+            } else {
+                hdrs["Referer"] = "https://\(domain)/"
+            }
             CloudHTTPAuthRegistry.shared.register(
                 host: domain,
-                headers: [
-                    "Cookie": headerValue,
-                    "User-Agent": LiveMangaSourceEngine.browserUA,
-                    "Referer": "https://\(domain)/"
-                ]
+                headers: hdrs,
+                allowHTTP: true
             )
         }
     }
@@ -146,19 +351,28 @@ enum WebViewCookieBridge {
 
         for (domain, domainCookies) in byDomain {
             let headerValue = domainCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            let effectiveUA = syncedUserAgent(forHost: domain) ?? LiveMangaSourceEngine.browserUA
+            var hdrs: [String: String] = [
+                "Cookie": headerValue,
+                "User-Agent": effectiveUA
+            ]
+            if let probeURL = URL(string: "https://\(domain)/"),
+               let existingRef = CloudHTTPAuthRegistry.shared.headers(for: probeURL)["Referer"],
+               !existingRef.isEmpty {
+                hdrs["Referer"] = existingRef
+            } else {
+                hdrs["Referer"] = "https://\(domain)/"
+            }
             CloudHTTPAuthRegistry.shared.register(
                 host: domain,
-                headers: [
-                    "Cookie": headerValue,
-                    "User-Agent": LiveMangaSourceEngine.browserUA,
-                    "Referer": "https://\(domain)/"
-                ]
+                headers: hdrs,
+                allowHTTP: true
             )
         }
     }
 
     /// Strips any stale MangaDex cookies from `HTTPCookieStorage.shared` and removes frozen static `Cookie` headers
-    /// from `CloudHTTPAuthRegistry` for MangaDex & Google Drive — WITHOUT deleting live Google Drive session/confirm cookies!
+    /// from `CloudHTTPAuthRegistry` for MangaDex, Google Drive, & Vax Workers — WITHOUT deleting live Google Drive session/confirm cookies!
     nonisolated static func purgeForbiddenSharedCookies() {
         let shared = HTTPCookieStorage.shared
         for cookie in shared.cookies ?? [] {
@@ -169,7 +383,8 @@ enum WebViewCookieBridge {
         }
         for host in [
             "api.mangadex.org", "mangadex.org", "uploads.mangadex.org",
-            "drive.google.com", "drive.usercontent.google.com"
+            "drive.google.com", "drive.usercontent.google.com",
+            "vaxplugin.alokillgtv.workers.dev", "tokenvip.alokillgtv04.workers.dev"
         ] {
             CloudHTTPAuthRegistry.shared.clearCookieHeader(forHost: host)
         }
@@ -539,13 +754,21 @@ final class HeadlessWebViewFetcher: NSObject {
                 var origDraw = CanvasRenderingContext2D.prototype.drawImage;
                 CanvasRenderingContext2D.prototype.drawImage = function() {
                   try {
+                    var c = this.canvas;
+                    if (c) {
+                      c.__meineDrawCount = (c.__meineDrawCount || 0) + 1;
+                      if (arguments.length === 9 && (Math.abs(Number(arguments[1]) - Number(arguments[5])) > 1 || Math.abs(Number(arguments[2]) - Number(arguments[6])) > 1)) {
+                        c.__meineScrambled = true;
+                        if (window.__meineCanvasUrls) window.__meineCanvasUrls.delete(c);
+                      }
+                    }
                     var img = arguments[0];
                     var src = img && (img.currentSrc || img.src || img.__v7Url);
                     if (typeof src === 'string' && /^https?:/.test(src)) {
                       var norm = normalizeURL(src);
                       pushURL(norm);
-                      if (this.canvas && !window.__meineCanvasUrls.has(this.canvas)) {
-                        window.__meineCanvasUrls.set(this.canvas, norm);
+                      if (c && !c.__meineScrambled && !window.__meineCanvasUrls.has(c)) {
+                        window.__meineCanvasUrls.set(c, norm);
                       }
                     }
                   } catch(e) {}
@@ -556,9 +779,21 @@ final class HeadlessWebViewFetcher: NSObject {
             """
             cfg.userContentController.addUserScript(WKUserScript(source: hookJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         } else {
-            // Capture dynamic XHR / fetch / <video>.src / <source>.src URLs for Engine.newBrowser().waitUrl(pattern)
+            // Capture dynamic XHR / fetch / <video>.src / <source>.src URLs & expose Android vBook `window.Cache` for Engine.newBrowser()
             let netSniffJS = """
             (function(){
+              if (!window.Cache) {
+                window.Cache = {
+                  _m: {},
+                  putVariable: function(k, v) {
+                    this._m[String(k)] = (v === undefined || v === null) ? '' : String(v);
+                  },
+                  getVariable: function(k) {
+                    var sk = String(k);
+                    return Object.prototype.hasOwnProperty.call(this._m, sk) ? this._m[sk] : '';
+                  }
+                };
+              }
               if (window.__meineNetSniffed) return;
               window.__meineNetSniffed = true;
               window.__meineNetUrls = [];
@@ -575,7 +810,10 @@ final class HeadlessWebViewFetcher: NSObject {
                 var origFetch = window.fetch;
                 if (origFetch) {
                   window.fetch = function(input, init) {
-                    try { recordU(typeof input === 'string' ? input : (input && input.url)); } catch(e) {}
+                    try {
+                      var u = typeof input === 'string' ? input : (input && (typeof input.url === 'string' ? input.url : (typeof input.href === 'string' ? input.href : '')));
+                      recordU(u);
+                    } catch(e) {}
                     return origFetch.apply(this, arguments);
                   };
                 }
@@ -687,7 +925,12 @@ final class HeadlessWebViewFetcher: NSObject {
         return .html(snap.html, URL(string: snap.finalURL) ?? url)
     }
 
-    private func collectPageSnapshot(from wv: WKWebView, fallbackURL: URL, overallDeadline: Date) async -> BrowserSnapshot {
+    private func collectPageSnapshot(
+        from wv: WKWebView,
+        fallbackURL: URL,
+        overallDeadline: Date,
+        allowMinimalDocument: Bool = false
+    ) async -> BrowserSnapshot {
         var lastHTML = ""
         var lastTitle = ""
         var finalURL = wv.url ?? fallbackURL
@@ -732,6 +975,9 @@ final class HeadlessWebViewFetcher: NSObject {
 
                 let challenge = Self.looksLikeInteractiveChallenge(html: lastHTML, title: lastTitle)
                 if !challenge && (readyState == "complete" || readyState == "interactive") {
+                    if allowMinimalDocument && readyState == "complete" {
+                        break
+                    }
                     if textLen > 80 && linkCount >= 1 && lastHTML.count > 600 {
                         break
                     }
@@ -761,15 +1007,31 @@ final class HeadlessWebViewFetcher: NSObject {
         )
     }
 
-    // MARK: - Stateful Leased Browser Session for `Engine.newBrowser()` (`launch -> callJs -> waitUrl -> html -> close`)
+    // MARK: - Stateful Leased Browser Session for `Engine.newBrowser()` (`launch / loadHtml -> callJs -> getVariable -> waitUrl -> html -> close`)
 
     func openBrowserSession(sessionID: String, url: URL, userAgent: String?, referer: String?, timeout: Double) async -> BrowserSnapshot? {
+        // When a plugin launches `about:blank` (e.g. Cứu Truyện `image_decode.js`), use a valid HTTPS base origin via `loadHTMLString`
+        // so `window.localStorage` / `document.cookie` never throw opaque-origin `SecurityError` and exit in < 100ms!
+        if url.absoluteString.lowercased().hasPrefix("about:") {
+            let originCandidate = referer.flatMap(URL.init(string:)).flatMap { $0.host != nil ? $0 : nil }
+                ?? URL(string: "https://cuutruyen.net/")!
+            return await openBrowserHTMLSession(
+                sessionID: sessionID,
+                html: "<!doctype html><html><head></head><body></body></html>",
+                baseURL: originCandidate,
+                userAgent: userAgent,
+                timeout: min(timeout, 1.5)
+            )
+        }
+
         guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
         slot.leaseSessionID = sessionID
         let overallDeadline = Date().addingTimeInterval(max(2.5, timeout))
         let wv = await ensureWebView(for: slot, attachBlockRules: false)
         if let ua = userAgent, !ua.isEmpty {
             wv.customUserAgent = ua
+        } else if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: url.host) {
+            wv.customUserAgent = syncedUA
         } else {
             wv.customUserAgent = LiveMangaSourceEngine.browserUA
         }
@@ -789,7 +1051,53 @@ final class HeadlessWebViewFetcher: NSObject {
         _ = await slot.loadAndAwaitFinish(wv, request: req, timeoutSeconds: navBudget)
         let snap = await collectPageSnapshot(from: wv, fallbackURL: url, overallDeadline: overallDeadline)
         if let host = URL(string: snap.finalURL)?.host {
-            await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 })
+            await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 }, activeUserAgent: wv.customUserAgent)
+        }
+        return snap
+    }
+
+    func openBrowserHTMLSession(
+        sessionID: String,
+        html: String,
+        baseURL: URL?,
+        userAgent: String?,
+        timeout: Double
+    ) async -> BrowserSnapshot? {
+        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
+        slot.leaseSessionID = sessionID
+        let validBase: URL = {
+            if let baseURL, let scheme = baseURL.scheme?.lowercased(), (scheme == "https" || scheme == "http"), baseURL.host != nil {
+                return baseURL
+            }
+            return URL(string: "https://example.com/")!
+        }()
+        let overallDeadline = Date().addingTimeInterval(max(1.2, timeout))
+        let wv = await ensureWebView(for: slot, attachBlockRules: false)
+        if let ua = userAgent, !ua.isEmpty {
+            wv.customUserAgent = ua
+        } else if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: validBase.host) {
+            wv.customUserAgent = syncedUA
+        } else {
+            wv.customUserAgent = LiveMangaSourceEngine.browserUA
+        }
+        await WebViewCookieBridge.seedWebView(for: validBase)
+        if Task.isCancelled {
+            wv.stopLoading()
+            releaseSlot(slot)
+            return nil
+        }
+
+        _ = wv.loadHTMLString(html, baseURL: validBase)
+        let navBudget = max(0.35, min(overallDeadline.timeIntervalSinceNow - 0.2, min(timeout * 0.65, 3.5)))
+        await slot.awaitAnyPendingNavigation(timeoutSeconds: navBudget)
+        let snap = await collectPageSnapshot(
+            from: wv,
+            fallbackURL: validBase,
+            overallDeadline: overallDeadline,
+            allowMinimalDocument: true
+        )
+        if let host = validBase.host, host != "example.com" {
+            await WebViewCookieBridge.syncFromWebView(for: [host], activeUserAgent: wv.customUserAgent)
         }
         return snap
     }
@@ -799,29 +1107,56 @@ final class HeadlessWebViewFetcher: NSObject {
               let wv = slot.webView else {
             return nil
         }
-        let fallbackURL = wv.url ?? URL(string: "about:blank")!
-        let wrappedJS = """
-        (function(){
-          try {
-            var __r = eval(\(Self.jsQuotedString(script)));
-            if (__r === undefined || __r === null) return '';
-            if (typeof __r === 'string') return __r;
-            return JSON.stringify(__r);
-          } catch (e) {
-            return '';
-          }
-        })();
-        """
-        let rawVal = try? await wv.evaluateJavaScript(wrappedJS)
-        let jsOut = (rawVal as? String) ?? (rawVal.map { "\($0)" })
-        await slot.awaitAnyPendingNavigation(timeoutSeconds: min(max(waitSeconds, 0.15), 5.0))
+        let fallbackURL = wv.url ?? URL(string: "https://example.com/")!
+        let trimmedScript = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        var jsOut: String? = nil
+        if !trimmedScript.isEmpty {
+            let wrappedJS = """
+            (function(){
+              var __src = \(Self.jsQuotedString(trimmedScript));
+              try {
+                var __r;
+                try {
+                  __r = (0, eval)(__src);
+                } catch (__se) {
+                  if (__se && __se.name === 'SyntaxError') {
+                    __r = (new Function(__src))();
+                  } else {
+                    throw __se;
+                  }
+                }
+                if (__r === undefined || __r === null) return '';
+                if (typeof __r === 'string') return __r;
+                return JSON.stringify(__r);
+              } catch (e) {
+                return '';
+              }
+            })();
+            """
+            let rawVal = try? await wv.evaluateJavaScript(wrappedJS)
+            jsOut = (rawVal as? String) ?? (rawVal.map { "\($0)" })
+        }
+        await slot.awaitAnyPendingNavigation(timeoutSeconds: min(max(waitSeconds, 0.12), 5.0))
         var snap = await collectPageSnapshot(
             from: wv,
             fallbackURL: fallbackURL,
-            overallDeadline: Date().addingTimeInterval(min(max(waitSeconds * 0.5, 0.6), 3.0))
+            overallDeadline: Date().addingTimeInterval(min(max(waitSeconds * 0.5, 0.45), 3.0)),
+            allowMinimalDocument: true
         )
         snap.jsResult = jsOut
+        if let host = fallbackURL.host, host != "example.com" {
+            await WebViewCookieBridge.syncFromWebView(for: [host], activeUserAgent: wv.customUserAgent)
+        }
         return snap
+    }
+
+    func getBrowserSessionVariable(sessionID: String, key: String) async -> String {
+        guard let slot = generalSlots.first(where: { $0.isBusy && $0.leaseSessionID == sessionID }),
+              let wv = slot.webView else {
+            return ""
+        }
+        let js = "(window.Cache && typeof window.Cache.getVariable === 'function') ? String(window.Cache.getVariable(\(Self.jsQuotedString(key))) || '') : ''"
+        return (try? await wv.evaluateJavaScript(js) as? String) ?? ""
     }
 
     func closeBrowserSession(sessionID: String) {
@@ -866,7 +1201,7 @@ final class HeadlessWebViewFetcher: NSObject {
                 try? await Task.sleep(nanoseconds: 350_000_000)
             }
             if let host = origin.host {
-                await WebViewCookieBridge.syncFromWebView(for: host)
+                await WebViewCookieBridge.syncFromWebView(for: host, activeUserAgent: wv.customUserAgent)
             }
         }
 
@@ -912,8 +1247,12 @@ final class HeadlessWebViewFetcher: NSObject {
         let scrollAndCollectJS = """
         return await new Promise((resolve) => {
           const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+          const isValidCanvasDataURI = (u) => {
+            return typeof u === 'string' && u.length > 256 && /^data:image\\/(jpeg|jpg|png|webp);base64,/i.test(u);
+          };
           const isGarbage = (u) => {
             if (!u || typeof u !== 'string') return true;
+            if (isValidCanvasDataURI(u)) return false;
             const low = u.trim().toLowerCase();
             if (!low.startsWith('http://') && !low.startsWith('https://')) return true;
             let path = low;
@@ -1011,7 +1350,6 @@ final class HeadlessWebViewFetcher: NSObject {
           const isTinyLoadedThumbnail = (el) => {
             if (!el || typeof el.naturalWidth !== 'number') return false;
             if (el.naturalWidth > 0) {
-              // Preserve horizontally sliced webtoon strips (e.g. 720x64) where width >= 220 even if height is small!
               if (el.naturalWidth < 180 && (el.naturalHeight === 0 || el.naturalHeight < 180)) return true;
               if (el.naturalWidth <= 96 && el.naturalHeight <= 96) return true;
             } else if (el.width > 0 && el.width < 120 && el.height > 0 && el.height < 120) {
@@ -1019,15 +1357,32 @@ final class HeadlessWebViewFetcher: NSObject {
             }
             return false;
           };
+          const exportCanvasIfReady = (c) => {
+            if (!c || c.tagName !== 'CANVAS') return null;
+            if (!(c.width >= 180 && c.height >= 180 && (c.__meineDrawCount || 0) > 0)) return null;
+            try {
+              const dataUri = c.toDataURL('image/jpeg', 0.92);
+              if (isValidCanvasDataURI(dataUri)) return dataUri;
+            } catch(e) {}
+            return null;
+          };
           const slotUrl = (el) => {
             if (!el || !el.isConnected || isExcludedNode(el)) return null;
+            if (el.tagName === 'CANVAS' && el.__meineScrambled) {
+              const unscrambled = exportCanvasIfReady(el);
+              if (unscrambled) return unscrambled;
+            }
             if (typeof el.__v7Url === 'string' && !isGarbage(el.__v7Url)) {
               return el.__v7Url.startsWith('//') ? ((location.protocol || 'https:') + el.__v7Url) : el.__v7Url.trim();
             }
             const bindings = window.__meineCanvasUrls;
-            if (bindings && bindings.has(el)) {
+            if (!el.__meineScrambled && bindings && bindings.has(el)) {
               const bound = bindings.get(el);
               if (!isGarbage(bound)) return bound;
+            }
+            if (el.tagName === 'CANVAS') {
+              const fallbackCanvas = exportCanvasIfReady(el);
+              if (fallbackCanvas) return fallbackCanvas;
             }
             const lazyDirect = lazyAttrSrc(el);
             if (lazyDirect) return lazyDirect;
@@ -1039,12 +1394,20 @@ final class HeadlessWebViewFetcher: NSObject {
             if (!el.querySelector) return null;
             const inner = el.querySelector('img, canvas');
             if (!inner || isExcludedNode(inner)) return null;
+            if (inner.tagName === 'CANVAS' && inner.__meineScrambled) {
+              const innerUnscrambled = exportCanvasIfReady(inner);
+              if (innerUnscrambled) return innerUnscrambled;
+            }
             if (typeof inner.__v7Url === 'string' && !isGarbage(inner.__v7Url)) {
               return inner.__v7Url.startsWith('//') ? ((location.protocol || 'https:') + inner.__v7Url) : inner.__v7Url.trim();
             }
-            if (bindings && bindings.has(inner)) {
+            if (!inner.__meineScrambled && bindings && bindings.has(inner)) {
               const b = bindings.get(inner);
               if (!isGarbage(b)) return b;
+            }
+            if (inner.tagName === 'CANVAS') {
+              const innerFallback = exportCanvasIfReady(inner);
+              if (innerFallback) return innerFallback;
             }
             const innerLazy = lazyAttrSrc(inner);
             if (innerLazy) return innerLazy;
@@ -1087,7 +1450,6 @@ final class HeadlessWebViewFetcher: NSObject {
               });
               const after = slots.map((el) => el.nextElementSibling);
               let lastGainAt = Date.now();
-              // Fast pass 1: immediately harvest all statically-present or already-drawn slots in 0ms!
               let unresolved = [];
               for (let i = 0; i < slots.length; i++) {
                 const found = slotUrl(slots[i]);
@@ -1098,7 +1460,6 @@ final class HeadlessWebViewFetcher: NSObject {
                   unresolved.push(i);
                 }
               }
-              // Fast pass 2: only scroll & wait for truly lazy/canvas unresolved slots, extending quiescence when <canvas> slots exist
               const hasCanvasSlots = unresolved.some((idx) => slots[idx] && (slots[idx].tagName === 'CANVAS' || (slots[idx].querySelector && slots[idx].querySelector('canvas'))));
               const quiescenceLimit = hasCanvasSlots ? 3000 : 1200;
               if (unresolved.length > 0 && !(slots.length >= 2 && out.length >= slots.length)) {
@@ -1148,10 +1509,15 @@ final class HeadlessWebViewFetcher: NSObject {
         ) as? [String]) ?? []
 
         if let host = (wv.url ?? url).host {
-            await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 })
+            await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 }, activeUserAgent: wv.customUserAgent)
         }
         let effectiveRef = referer ?? url.absoluteString
-        return collected.map { MangaImageURLUpgrader.upgrade($0, referer: effectiveRef).primaryURL }
+        return collected.map { rawItem in
+            if rawItem.lowercased().hasPrefix("data:image/") {
+                return rawItem
+            }
+            return MangaImageURLUpgrader.upgrade(rawItem, referer: effectiveRef).primaryURL
+        }
     }
 }
 
@@ -1161,15 +1527,17 @@ struct SourceWebViewPayload: Identifiable, Hashable {
     let title: String
 }
 
-/// Tachimanga-inspired in-app `WKWebView` browser with matched `browserUA`, Cloudflare cookie sync,
-/// navigation toolbar (Back / Forward / Reload / Open in Safari / Done), and strict HTTP(S) scheme filtering.
+/// Tachimanga-inspired in-app `WKWebView` browser with matched/togglable `User-Agent`, Cloudflare cookie + `localStorage` sync,
+/// OAuth popup support (`window.opener` preserved), ad/gambling redirect blocking, and live `.m3u8`/`.mp4` stream detection.
 struct SourceWebViewSheet: View {
     let url: URL
     let title: String
     var chapters: [CatalogItem] = []
     var activeChapterID: String? = nil
+    var sourceID: String? = nil
     var onSelectChapter: (@MainActor (CatalogItem) -> Void)? = nil
     var onCookiesSynced: (@MainActor () -> Void)? = nil
+    var onPlayDetectedStream: (@MainActor (URL, [String: String]) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -1196,6 +1564,9 @@ struct SourceWebViewSheet: View {
               origHost != finalHost,
               !finalHost.contains("cloudflare"),
               !finalHost.contains("google."),
+              !finalHost.contains("facebook."),
+              !finalHost.contains("discord."),
+              !finalHost.contains("apple.com"),
               !finalHost.contains("captcha") else { return }
         await LiveMangaSourceEngine.recordRuntimeMirrorRedirect(from: url, to: finalURL)
     }
@@ -1213,7 +1584,7 @@ struct SourceWebViewSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.shield.fill")
                             .foregroundStyle(.green)
-                        Text("Đã đồng bộ phiên & cookie trình duyệt về Meine")
+                        Text("Đã đồng bộ phiên, cookie & bộ nhớ trang về Meine")
                             .font(.caption.weight(.semibold))
                         Spacer()
                     }
@@ -1226,55 +1597,130 @@ struct SourceWebViewSheet: View {
                     SourceWKWebViewRepresentable(initialURL: url, controller: controller)
                         .ignoresSafeArea(edges: .bottom)
 
-                    if controller.isAutoScrolling {
-                        HStack(spacing: 4) {
-                            Button {
-                                HapticTap.selection()
-                                controller.adjustAutoScrollSpeed(by: -14)
-                            } label: {
-                                Image(systemName: "minus")
-                                    .font(.caption.weight(.bold))
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Giảm tốc độ tự cuộn")
-
-                            Button {
-                                HapticTap.light()
-                                controller.setAutoScroll(false)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "pause.fill")
-                                        .font(.caption2.weight(.bold))
-                                    Text("\(Int(controller.autoScrollSpeed)) pt/s")
-                                        .font(.caption.monospacedDigit().weight(.semibold))
+                    if let popupWV = controller.popupWebView {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "lock.shield")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(controller.popupTitle.isEmpty ? "Cửa sổ đăng nhập / xác thực" : controller.popupTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Spacer()
+                                Button {
+                                    HapticTap.light()
+                                    controller.closePopupWebView()
+                                } label: {
+                                    Label("Đóng", systemImage: "xmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
                                 }
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dừng tự cuộn")
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial)
 
+                            Divider().opacity(0.3)
+
+                            SourcePopupWKWebViewRepresentable(webView: popupWV)
+                                .id(ObjectIdentifier(popupWV))
+                                .ignoresSafeArea(edges: .bottom)
+                        }
+                        .background(Color(uiColor: .systemBackground))
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    VStack(spacing: 8) {
+                        if let detectedURL = controller.detectedStreamURL,
+                           let playCallback = onPlayDetectedStream {
                             Button {
                                 HapticTap.selection()
-                                controller.adjustAutoScrollSpeed(by: 14)
+                                let hosts = activeHosts
+                                let headers = controller.buildPromotedStreamHeaders(for: detectedURL)
+                                didNotifyOnClose = true
+                                controller.setAutoScroll(false)
+                                Task { @MainActor in
+                                    await controller.harvestLocalStorageAndSyncCookies(
+                                        hosts: hosts,
+                                        sourceID: sourceID,
+                                        invalidateCaches: true
+                                    )
+                                    await persistRedirectedMirrorIfNeeded()
+                                    onCookiesSynced?()
+                                    playCallback(detectedURL, headers)
+                                    dismiss()
+                                }
                             } label: {
-                                Image(systemName: "plus")
-                                    .font(.caption.weight(.bold))
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
+                                HStack(spacing: 8) {
+                                    Image(systemName: "play.tv.fill")
+                                        .font(.subheadline.weight(.bold))
+                                    Text(HLSAdCleaner.isHLSURL(detectedURL) ? "Phát luồng HLS bằng Meine" : "Phát video gốc bằng Meine")
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 42)
+                                .background(Color(hex: "#177A94"), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+                                .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Tăng tốc độ tự cuộn")
                         }
-                        .foregroundStyle(.primary)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
-                        .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
-                        .padding(.bottom, 12)
+
+                        if controller.isAutoScrolling {
+                            HStack(spacing: 4) {
+                                Button {
+                                    HapticTap.selection()
+                                    controller.adjustAutoScrollSpeed(by: -14)
+                                } label: {
+                                    Image(systemName: "minus")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Giảm tốc độ tự cuộn")
+
+                                Button {
+                                    HapticTap.light()
+                                    controller.setAutoScroll(false)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "pause.fill")
+                                            .font(.caption2.weight(.bold))
+                                        Text("\(Int(controller.autoScrollSpeed)) pt/s")
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dừng tự cuộn")
+
+                                Button {
+                                    HapticTap.selection()
+                                    controller.adjustAutoScrollSpeed(by: 14)
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Tăng tốc độ tự cuộn")
+                            }
+                            .foregroundStyle(.primary)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+                            .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
+                        }
                     }
+                    .padding(.bottom, 12)
                 }
             }
             .navigationTitle(controller.pageTitle.isEmpty ? title : controller.pageTitle)
@@ -1285,8 +1731,13 @@ struct SourceWebViewSheet: View {
                         let hosts = activeHosts
                         didNotifyOnClose = true
                         controller.setAutoScroll(false)
+                        controller.closePopupWebView()
                         Task {
-                            await WebViewCookieBridge.syncFromWebView(for: hosts)
+                            await controller.harvestLocalStorageAndSyncCookies(
+                                hosts: hosts,
+                                sourceID: sourceID,
+                                invalidateCaches: true
+                            )
                             await persistRedirectedMirrorIfNeeded()
                             onCookiesSynced?()
                             dismiss()
@@ -1311,9 +1762,21 @@ struct SourceWebViewSheet: View {
                     }
 
                     Button {
+                        HapticTap.selection()
+                        controller.toggleDesktopMode(fallbackHosts: activeHosts)
+                    } label: {
+                        Image(systemName: controller.isDesktopMode ? "desktopcomputer" : "iphone")
+                    }
+                    .accessibilityLabel(controller.isDesktopMode ? "Đang dùng giao diện Máy tính" : "Đang dùng giao diện Điện thoại")
+
+                    Button {
                         let hosts = activeHosts
                         Task {
-                            await WebViewCookieBridge.syncFromWebView(for: hosts)
+                            await controller.harvestLocalStorageAndSyncCookies(
+                                hosts: hosts,
+                                sourceID: sourceID,
+                                invalidateCaches: true
+                            )
                             await persistRedirectedMirrorIfNeeded()
                             syncedBanner = true
                             onCookiesSynced?()
@@ -1379,11 +1842,15 @@ struct SourceWebViewSheet: View {
         }
         .onDisappear {
             controller.setAutoScroll(false)
+            controller.closePopupWebView()
             guard !didNotifyOnClose else { return }
             let hosts = activeHosts
+            let sid = sourceID
             let callback = onCookiesSynced
+            let ua = controller.activeUserAgent
             Task { @MainActor in
-                await WebViewCookieBridge.syncFromWebView(for: hosts)
+                await WebViewCookieBridge.syncFromWebView(for: hosts, activeUserAgent: ua)
+                WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sid)
                 await persistRedirectedMirrorIfNeeded()
                 callback?()
             }
@@ -1472,8 +1939,26 @@ struct SourceWebViewSheet: View {
     }
 }
 
+private final class WeakSourceWebMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private struct SourcePopupWKWebViewRepresentable: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
 @MainActor
-final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDelegate {
+final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    fileprivate static let streamHandlerName = "meineSourceStream"
+
     @Published var canGoBack = false
     @Published var canGoForward = false
     @Published var isLoading = false
@@ -1482,15 +1967,53 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
     @Published var currentURL: URL?
     @Published var isAutoScrolling = false
     @Published var autoScrollSpeed: Double = 56
+    @Published var isDesktopMode = false
+    @Published var detectedStreamURL: URL?
+    @Published fileprivate var popupWebView: WKWebView?
+    @Published fileprivate var popupTitle: String = ""
 
+    private var detectedStreamScore: Int = 0
+    private var detectedExtraHeaders: [String: String] = [:]
     weak var webView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
+    private var popupTitleObservation: NSKeyValueObservation?
     private var displayLink: CADisplayLink?
     private var subpixelCarry: Double = 0
+
+    var activeUserAgent: String {
+        isDesktopMode ? WebViewCookieBridge.desktopSafariUA : LiveMangaSourceEngine.browserUA
+    }
+
+    func configureInitialUserAgent(for initialURL: URL) -> String {
+        if let savedUA = WebViewCookieBridge.syncedUserAgent(forHost: initialURL.host),
+           savedUA == WebViewCookieBridge.desktopSafariUA {
+            isDesktopMode = true
+        } else {
+            isDesktopMode = false
+        }
+        return activeUserAgent
+    }
+
+    func toggleDesktopMode(fallbackHosts: [String]) {
+        isDesktopMode.toggle()
+        let ua = activeUserAgent
+        webView?.customUserAgent = ua
+        popupWebView?.customUserAgent = ua
+        WebViewCookieBridge.recordSyncedUserAgent(ua, forHosts: fallbackHosts)
+        webView?.reload()
+    }
+
+    func closePopupWebView() {
+        popupTitleObservation = nil
+        popupWebView?.stopLoading()
+        popupWebView = nil
+        popupTitle = ""
+    }
 
     func attach(_ webView: WKWebView) {
         self.webView = webView
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         observations.removeAll()
         observations = [
             webView.observe(\.canGoBack, options: [.new]) { [weak self] view, _ in
@@ -1526,6 +2049,11 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
             webView.observe(\.url, options: [.new]) { [weak self] view, _ in
                 Task { @MainActor [weak self, weak view] in
                     guard let self, let view else { return }
+                    if view.url != self.currentURL {
+                        self.detectedStreamURL = nil
+                        self.detectedStreamScore = 0
+                        self.detectedExtraHeaders.removeAll()
+                    }
                     self.currentURL = view.url
                 }
             }
@@ -1533,7 +2061,82 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
     }
 
     func load(_ url: URL) {
+        detectedStreamURL = nil
+        detectedStreamScore = 0
+        detectedExtraHeaders.removeAll()
         webView?.load(URLRequest(url: url))
+    }
+
+    func buildPromotedStreamHeaders(for streamURL: URL) -> [String: String] {
+        var hdrs: [String: String] = [:]
+        for (k, v) in detectedExtraHeaders where !v.isEmpty {
+            hdrs[k] = v
+        }
+        hdrs["User-Agent"] = activeUserAgent
+        if let refURL = currentURL, let scheme = refURL.scheme?.lowercased(), (scheme == "http" || scheme == "https") {
+            let refOrigin = "\(scheme)://\(refURL.host ?? "")"
+            if hdrs["Referer"] == nil && hdrs["referer"] == nil {
+                hdrs["Referer"] = refURL.absoluteString
+            }
+            if hdrs["Origin"] == nil && hdrs["origin"] == nil, !(refURL.host ?? "").isEmpty {
+                hdrs["Origin"] = refOrigin
+            }
+        }
+        if let cookies = HTTPCookieStorage.shared.cookies(for: streamURL), !cookies.isEmpty {
+            let cookieStr = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            if !cookieStr.isEmpty {
+                hdrs["Cookie"] = cookieStr
+            }
+        }
+        return hdrs
+    }
+
+    func harvestLocalStorageAndSyncCookies(
+        hosts: [String],
+        sourceID: String? = nil,
+        invalidateCaches: Bool = false
+    ) async {
+        let harvestJS = """
+        (function(){
+          try {
+            var ls = window.localStorage;
+            if (!ls) return {};
+            var len = ls.length;
+            var out = {};
+            var count = 0;
+            var rx = /(token|auth|session|cookie|user|access|jwt|login|member|vip|cf_|clearance|verify|pass)/i;
+            for (var i = 0; i < len && count < 40; i++) {
+              var k = ls.key(i);
+              if (!k) continue;
+              if (len <= 24 || rx.test(k)) {
+                var v = ls.getItem(k);
+                if (typeof v === 'string' && v.length <= 8192) {
+                  out[k] = v;
+                  count++;
+                }
+              }
+            }
+            return out;
+          } catch(e) {
+            return {};
+          }
+        })();
+        """
+        for candidateWV in [popupWebView, webView].compactMap({ $0 }) {
+            if let pageHost = candidateWV.url?.host,
+               let dict = try? await candidateWV.evaluateJavaScript(harvestJS) as? [String: String],
+               !dict.isEmpty {
+                WebOriginStorageRegistry.shared.storeEntries(dict, forHost: pageHost)
+            }
+        }
+        var allHosts = hosts
+        if let ph = popupWebView?.url?.host {
+            allHosts.append(ph)
+        }
+        await WebViewCookieBridge.syncFromWebView(for: allHosts, activeUserAgent: activeUserAgent)
+        if invalidateCaches {
+            WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID)
+        }
     }
 
     func setAutoScroll(_ enabled: Bool) {
@@ -1588,6 +2191,29 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
     func reload() { webView?.reload() }
     func stopLoading() { webView?.stopLoading() }
 
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == Self.streamHandlerName,
+              let body = message.body as? [String: Any],
+              let rawURL = body["url"] as? String,
+              let candURL = URL(string: rawURL),
+              let scheme = candURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              !CinemaWebPlayerView.isBlockedAdOrRedirectURL(candURL),
+              !LiveMangaSourceEngine.isBlockedSentinelStreamURL(rawURL) else {
+            return
+        }
+        let score = (body["score"] as? Int) ?? 50
+        if score >= detectedStreamScore {
+            detectedStreamScore = score
+            detectedStreamURL = candURL
+            if let hdrs = body["headers"] as? [String: String] {
+                for (k, v) in hdrs where !v.isEmpty {
+                    detectedExtraHeaders[k] = v
+                }
+            }
+        }
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction
@@ -1596,16 +2222,280 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
             return .cancel
         }
         let scheme = targetURL.scheme?.lowercased() ?? ""
-        return (scheme == "http" || scheme == "https" || scheme == "about") ? .allow : .cancel
+        if scheme == "about" || scheme == "blob" || scheme == "data" {
+            return .allow
+        }
+        guard scheme == "http" || scheme == "https" else {
+            return .cancel
+        }
+        if CinemaWebPlayerView.isBlockedAdOrRedirectURL(targetURL) {
+            return .cancel
+        }
+        return .allow
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let host = webView.url?.host
-        self.currentURL = webView.url
-        Task { @MainActor in
-            await WebViewCookieBridge.syncFromWebView(for: host)
+        if webView === self.webView {
+            self.currentURL = webView.url
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.harvestLocalStorageAndSyncCookies(
+                hosts: [host].compactMap { $0 },
+                invalidateCaches: false
+            )
         }
     }
+
+    // MARK: - WKUIDelegate (OAuth/SSO Popups Preserving `window.opener` + Native JS Dialogs)
+
+    private static func isLikelyAuthOrDialogPopup(targetURL: URL?, openerURL: URL?, windowFeatures: WKWindowFeatures) -> Bool {
+        guard let targetURL else {
+            // `window.open('', 'oauth', 'width=500,height=600')` starts at nil / about:blank before JS assigns location
+            return windowFeatures.width != nil || windowFeatures.height != nil
+        }
+        let scheme = targetURL.scheme?.lowercased() ?? ""
+        if scheme == "about" { return true }
+        guard scheme == "http" || scheme == "https" else { return false }
+        let host = (targetURL.host ?? "").lowercased()
+        let path = targetURL.path.lowercased()
+        if host.contains("accounts.google.")
+            || host.contains("appleid.apple.com")
+            || host.contains("discord.com")
+            || host.contains("facebook.com")
+            || host.contains("github.com")
+            || host.contains("cloudflare.com")
+            || host.contains("auth0.com")
+            || host.contains("clerk.") {
+            return true
+        }
+        if path.contains("/oauth")
+            || path.contains("/auth")
+            || path.contains("/login")
+            || path.contains("/signin")
+            || path.contains("/sso")
+            || path.contains("/verify")
+            || path.contains("/challenge") {
+            return true
+        }
+        if let openerHost = openerURL?.host?.lowercased(), !openerHost.isEmpty {
+            let sameRoot = WebOriginStorageRegistry.registrableRootDomain(host) == WebOriginStorageRegistry.registrableRootDomain(openerHost)
+            if sameRoot && (windowFeatures.width != nil || windowFeatures.height != nil) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        let targetURL = navigationAction.request.url
+        if let targetURL, CinemaWebPlayerView.isBlockedAdOrRedirectURL(targetURL) {
+            return nil
+        }
+        // 1) OAuth / SSO / Auth dialog popup: mount child WKWebView with WebKit's exact `configuration` so `window.opener.postMessage` works!
+        if Self.isLikelyAuthOrDialogPopup(targetURL: targetURL, openerURL: webView.url, windowFeatures: windowFeatures) {
+            closePopupWebView()
+            configuration.allowsInlineMediaPlayback = true
+            let child = WKWebView(frame: .zero, configuration: configuration)
+            child.customUserAgent = activeUserAgent
+            child.navigationDelegate = self
+            child.uiDelegate = self
+            popupTitle = targetURL?.host ?? "Xác thực"
+            popupTitleObservation = child.observe(\.title, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return }
+                    let t = (view.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { self.popupTitle = t }
+                }
+            }
+            popupWebView = child
+            return child
+        }
+        // 2) Same-root user-tapped `<a target="_blank">` link: navigate in main WebView
+        if let targetURL,
+           let scheme = targetURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           let openerHost = webView.url?.host {
+            let sameRoot = WebOriginStorageRegistry.registrableRootDomain(targetURL.host ?? "")
+                == WebOriginStorageRegistry.registrableRootDomain(openerHost)
+            if sameRoot || navigationAction.navigationType == .linkActivated {
+                if sameRoot {
+                    webView.load(navigationAction.request)
+                }
+            }
+        }
+        // 3) Cross-origin non-auth popunders (click-hijack ads): silently block!
+        return nil
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if webView === popupWebView {
+            let host = webView.url?.host
+            closePopupWebView()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.harvestLocalStorageAndSyncCookies(
+                    hosts: [host, self.currentURL?.host].compactMap { $0 },
+                    invalidateCaches: true
+                )
+            }
+        }
+    }
+
+    private func topPresentingViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard var top = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
+                ?? activeScene?.windows.first?.rootViewController else {
+            return nil
+        }
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard let presenter = topPresentingViewController() else {
+            completionHandler()
+            return
+        }
+        let alert = UIAlertController(title: webView.url?.host ?? "Thông báo", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let presenter = topPresentingViewController() else {
+            completionHandler(true)
+            return
+        }
+        let alert = UIAlertController(title: webView.url?.host ?? "Xác nhận", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Huỷ", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "Đồng ý", style: .default) { _ in completionHandler(true) })
+        presenter.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        guard let presenter = topPresentingViewController() else {
+            completionHandler(defaultText)
+            return
+        }
+        let alert = UIAlertController(title: webView.url?.host ?? "Nhập thông tin", message: prompt, preferredStyle: .alert)
+        alert.addTextField { tf in tf.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Huỷ", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
+            completionHandler(alert?.textFields?.first?.text)
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    fileprivate static let streamSnifferUserScript: String = """
+    (function(){
+      if (window.__meineSrcStreamHooked) return;
+      window.__meineSrcStreamHooked = true;
+      var bestScore = 0;
+      var adRx = /(\\/ads?\\/|preroll|midroll|vast|imasdk|doubleclick|googlesyndication|adsterra|exoclick|popads|blankvd\\.mp4)/i;
+      var childVariantRx = /(chunklist|360p|480p|720p|1080p|audio[_-]|sub[_-]|segment)/i;
+      function maskFn(patched, orig) {
+        try {
+          Object.defineProperty(patched, 'toString', {
+            value: function() { return Function.prototype.toString.call(orig); },
+            configurable: true
+          });
+        } catch(e) {}
+        return patched;
+      }
+      function scoreMedia(u) {
+        if (!u || typeof u !== 'string') return 0;
+        if (!/^https?:\\/\\//i.test(u)) return 0;
+        if (adRx.test(u)) return 0;
+        var low = u.toLowerCase();
+        if (/master[^\\/]*\\.m3u8/i.test(low)) return 100;
+        if (/\\.m3u8(\\?|#|$)/i.test(low)) return childVariantRx.test(low) ? 72 : 88;
+        if (/\\.(mp4|m4v)(\\?|#|$)/i.test(low)) return 65;
+        return 0;
+      }
+      function report(rawU, hdrs) {
+        try {
+          if (!rawU) return;
+          var abs = new URL(String(rawU), document.baseURI || location.href).href;
+          var sc = scoreMedia(abs);
+          if (sc <= 0 || sc < bestScore) return;
+          bestScore = sc;
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(streamHandlerName)) {
+            window.webkit.messageHandlers.\(streamHandlerName).postMessage({ url: abs, score: sc, headers: hdrs || {} });
+          }
+        } catch(e) {}
+      }
+      try {
+        if (typeof window.fetch === 'function') {
+          var origFetch = window.fetch;
+          window.fetch = maskFn(function(input, init) {
+            try {
+              var u = typeof input === 'string' ? input : (input && (typeof input.url === 'string' ? input.url : (typeof input.href === 'string' ? input.href : '')));
+              var h = {};
+              if (init && init.headers && typeof init.headers === 'object') {
+                if (typeof init.headers.forEach === 'function') {
+                  init.headers.forEach(function(v, k) { if (/^(authorization|x-)/i.test(k)) h[k] = String(v); });
+                } else {
+                  for (var k in init.headers) if (/^(authorization|x-)/i.test(k)) h[k] = String(init.headers[k]);
+                }
+              }
+              report(u, h);
+            } catch(e) {}
+            return origFetch.apply(this, arguments);
+          }, origFetch);
+        }
+      } catch(e) {}
+      try {
+        var origOpen = XMLHttpRequest.prototype.open;
+        var origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+        var origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = maskFn(function(m, u) {
+          this.__meineU = u;
+          this.__meineH = {};
+          return origOpen.apply(this, arguments);
+        }, origOpen);
+        XMLHttpRequest.prototype.setRequestHeader = maskFn(function(k, v) {
+          try { if (this.__meineH && /^(authorization|x-)/i.test(k)) this.__meineH[String(k)] = String(v); } catch(e) {}
+          return origSetHdr.apply(this, arguments);
+        }, origSetHdr);
+        XMLHttpRequest.prototype.send = maskFn(function() {
+          try { if (this.__meineU) report(this.__meineU, this.__meineH); } catch(e) {}
+          return origSend.apply(this, arguments);
+        }, origSend);
+      } catch(e) {}
+      document.addEventListener('loadedmetadata', function(ev) {
+        var t = ev && ev.target;
+        if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+          report(t.currentSrc || t.src, {});
+        }
+      }, true);
+    })();
+    """
 }
 
 private struct SourceWKWebViewRepresentable: UIViewRepresentable {
@@ -1616,8 +2506,17 @@ private struct SourceWKWebViewRepresentable: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.allowsInlineMediaPlayback = true
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let ucc = WKUserContentController()
+        ucc.add(WeakSourceWebMessageProxy(target: controller), name: SourceWebViewController.streamHandlerName)
+        ucc.addUserScript(WKUserScript(
+            source: SourceWebViewController.streamSnifferUserScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        cfg.userContentController = ucc
         let webView = WKWebView(frame: .zero, configuration: cfg)
-        webView.customUserAgent = LiveMangaSourceEngine.browserUA
+        webView.customUserAgent = controller.configureInitialUserAgent(for: initialURL)
         webView.allowsBackForwardNavigationGestures = true
         controller.attach(webView)
         Task { @MainActor in

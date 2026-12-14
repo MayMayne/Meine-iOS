@@ -1968,8 +1968,8 @@ final class AppModel {
                 ? track.streamURL
                 : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
             let vbookChapRaw: String? = {
-                if let s = track.streamURL, s.hasPrefix("vbook://chap|") { return s }
-                if let d = track.detailURL, d.hasPrefix("vbook://chap|") { return d }
+                if let s = track.streamURL, s.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(s) { return s }
+                if let d = track.detailURL, d.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(d) { return d }
                 return nil
             }()
 
@@ -2010,6 +2010,16 @@ final class AppModel {
                     playable.streamURL = resolved.streamURL
                     if !resolved.headers.isEmpty {
                         playable.httpHeaders = resolved.headers
+                        if let resolvedURL = MediaLocator.url(for: resolved.streamURL) {
+                            let allowHTTP = resolvedURL.scheme?.lowercased() == "http"
+                            if let h = resolvedURL.host {
+                                CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sid.rawValue)
+                            }
+                            CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sid.rawValue)
+                        }
+                    }
+                    if !resolved.mirrors.isEmpty {
+                        playable.mirrors = resolved.mirrors
                     }
                 } else {
                     showHUD("Không lấy được luồng âm thanh từ nguồn này")
@@ -6820,10 +6830,11 @@ final class AppModel {
         let genreCacheKey: String? = chosenGenres.isEmpty
             ? nil
             : "\(matchAll ? "all:" : "any:")\(chosenGenres.map(\.slug).sorted().joined(separator: ","))"
+        let incNSFWFlag = effectiveShowNSFW(for: sourceID)
 
         var paintedCache = false
         if reset {
-            if let cached = await BrowsePageCache.shared.get(sourceID: sourceID.rawValue, upstreamID: upCacheKey, sort: chosenSort, genreSlug: genreCacheKey),
+            if let cached = await BrowsePageCache.shared.get(sourceID: sourceID.rawValue, upstreamID: upCacheKey, sort: chosenSort, genreSlug: genreCacheKey, includeNSFW: incNSFWFlag),
                !cached.page.items.isEmpty {
                 let cachedItems = cached.page.items
                 let cachedWorks: [CatalogWork]
@@ -6903,6 +6914,7 @@ final class AppModel {
             upstreamID: upCacheKey,
             sort: chosenSort,
             genreSlug: genreCacheKey,
+            includeNSFW: incNSFWFlag,
             page: targetPage
            ) {
             result = prefetched
@@ -6913,7 +6925,7 @@ final class AppModel {
                 page: targetPage,
                 genres: chosenGenres,
                 genreMatchAll: matchAll,
-                includeNSFW: effectiveShowNSFW(for: sourceID),
+                includeNSFW: incNSFWFlag,
                 upstreamIDs: upstreamIDs,
                 onPartialBatch: partialCallback
             )
@@ -6942,6 +6954,7 @@ final class AppModel {
                 upstreamID: upCacheKey,
                 sort: chosenSort,
                 genreSlug: genreCacheKey,
+                includeNSFW: incNSFWFlag,
                 items: groupedPayload.mergedItems,
                 works: groupedPayload.works,
                 hasNextPage: result.hasNextPage
@@ -7039,6 +7052,7 @@ final class AppModel {
                 upstreamID: upCacheKey,
                 sort: chosenSort,
                 genreSlug: genreCacheKey,
+                includeNSFW: incNSFW,
                 page: nextPage
             ) {
                 return
@@ -7058,6 +7072,7 @@ final class AppModel {
                 upstreamID: upCacheKey,
                 sort: chosenSort,
                 genreSlug: genreCacheKey,
+                includeNSFW: incNSFW,
                 page: nextPage,
                 result: res
             )

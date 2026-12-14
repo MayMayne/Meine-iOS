@@ -84,13 +84,52 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         return false
     }
 
+    private static func brandStem(forHost rawHost: String) -> String {
+        var h = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        for prefix in ["www.", "m.", "mobile.", "play.", "watch.", "phim."] where h.hasPrefix(prefix) {
+            h = String(h.dropFirst(prefix.count))
+            break
+        }
+        let parts = h.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return h }
+        let twoPartTLDs: Set<String> = ["co.uk", "com.vn", "net.vn", "org.vn", "io.vn", "id.vn", "com.cn", "co.jp", "co.kr", "com.tw", "com.hk", "dpdns.org"]
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        if twoPartTLDs.contains(lastTwo), parts.count >= 3 {
+            return parts[parts.count - 3]
+        }
+        return parts[parts.count - 2]
+    }
+
     static func shouldWrapInIframe(embedURL: URL, baseURL: URL?) -> Bool {
         guard let embedHost = embedURL.host?.lowercased(), !embedHost.isEmpty else { return false }
-        // ONLY Google Drive loads directly as a top-level URLRequest; cross-origin & embed hosts wrap in <iframe> on first load!
+        let pathLow = embedURL.path.lowercased()
+
+        // Tier A — Force Direct Top-Level URLRequest (hosts/routes that reject <iframe> via X-Frame-Options / CSP or ITP cookie partitioning)
         if isGoogleDriveHost(embedHost) {
             return false
         }
-        let pathLow = embedURL.path.lowercased()
+        let isExplicitEmbedPath = pathLow.contains("/embed")
+            || pathLow.contains("/player")
+            || pathLow.contains("iframe")
+            || pathLow.contains("/plugins/video.php")
+
+        if isYouTubeHost(embedHost) {
+            return pathLow.contains("/embed") || embedHost == "youtu.be"
+        }
+        if embedHost.contains("facebook.com") || embedHost == "fb.watch" || embedHost.hasSuffix(".fb.com") {
+            return pathLow.contains("/plugins/video.php")
+        }
+        if embedHost.contains("tiktok.com") {
+            return pathLow.contains("/embed")
+        }
+        if embedHost == "vimeo.com" || embedHost.hasSuffix(".vimeo.com") {
+            return embedHost == "player.vimeo.com" || pathLow.contains("/video/") && embedHost.hasPrefix("player.")
+        }
+        if embedHost.contains("dailymotion.com") {
+            return pathLow.contains("/embed")
+        }
+
+        // Tier B — Force Iframe Wrapper (MSE/WebSocket & dedicated third-party embed servers requiring Sec-Fetch-Dest: iframe / window !== top)
         if isMSEWebSocketEmbedHost(embedHost)
             || embedHost.contains("123embed")
             || embedHost == "ok.ru"
@@ -103,20 +142,87 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             || embedHost.contains("dood")
             || embedHost.contains("d000d")
             || embedHost.contains("streamtape")
-            || embedHost.contains("mixdrop") {
+            || embedHost.contains("mixdrop")
+            || embedHost.contains("streamwish")
+            || embedHost.contains("vidhide")
+            || embedHost.contains("luluvdo")
+            || embedHost.contains("hglink")
+            || embedHost.contains("vtbe")
+            || embedHost == "player.vimeo.com" {
             return true
         }
-        if isYouTubeHost(embedHost) && (pathLow.contains("/embed") || embedHost == "youtu.be") {
+        if isExplicitEmbedPath {
             return true
         }
+
+        // Full watch-page routes (even when mirror TLD rotated, e.g. rophim.red -> rophim.soy/xem-phim/..., baprangtv.com/phim/...)
+        let isFullWatchPageRoute = pathLow.contains("/xem-phim")
+            || pathLow.hasPrefix("/phim/")
+            || pathLow.contains("/watch")
+            || pathLow.contains("/tap-")
+            || pathLow.contains("/episode")
+            || pathLow.hasPrefix("/reel/")
+            || pathLow.hasPrefix("/reels/")
+            || pathLow.hasPrefix("/shorts/")
+        if isFullWatchPageRoute {
+            return false
+        }
+
+        // Tier C — Cross-origin check: same brand across TLD mirrors stays top-level; distinct third-party embed host wraps in <iframe>
         if let baseHost = baseURL?.host?.lowercased(), !baseHost.isEmpty {
             let normEmbed = embedHost.hasPrefix("www.") ? String(embedHost.dropFirst(4)) : embedHost
             let normBase = baseHost.hasPrefix("www.") ? String(baseHost.dropFirst(4)) : baseHost
-            if normEmbed != normBase {
+            if normEmbed != normBase && brandStem(forHost: normEmbed) != brandStem(forHost: normBase) {
                 return true
             }
         }
-        return pathLow.contains("/embed") || pathLow.contains("/player") || pathLow.contains("iframe")
+        return false
+    }
+
+    /// Detects `X-Frame-Options` or `Content-Security-Policy: frame-ancestors` headers that block child `<iframe>` rendering in WebKit.
+    static func isIframeBlockedByResponseHeaders(response: HTTPURLResponse, wrapperOrigin: URL?) -> Bool {
+        let respHost = (response.url?.host ?? "").lowercased()
+        let wrapHost = (wrapperOrigin?.host ?? "").lowercased()
+        let sameOrigin = !respHost.isEmpty
+            && respHost == wrapHost
+            && (response.url?.scheme ?? "").lowercased() == (wrapperOrigin?.scheme ?? "").lowercased()
+
+        for (rawK, rawV) in response.allHeaderFields {
+            let key = String(describing: rawK).lowercased()
+            let val = String(describing: rawV).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if key == "x-frame-options" {
+                if val.contains("deny") { return true }
+                if val.contains("sameorigin") && !sameOrigin { return true }
+            } else if key == "content-security-policy" {
+                for directive in val.split(separator: ";") {
+                    let trimmed = directive.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("frame-ancestors") else { continue }
+                    let tokens = trimmed.dropFirst("frame-ancestors".count)
+                        .split(whereSeparator: \.isWhitespace)
+                        .map(String.init)
+                    guard !tokens.isEmpty else { continue }
+                    if tokens.contains("*") || tokens.contains("https:") || tokens.contains("https://*") {
+                        continue
+                    }
+                    if tokens.contains("'none'") { return true }
+                    if tokens == ["'self'"] && !sameOrigin { return true }
+                    let allowsWrapper = tokens.contains { tok in
+                        if tok == "'self'" { return sameOrigin }
+                        let cleanTok = tok
+                            .replacingOccurrences(of: "https://", with: "")
+                            .replacingOccurrences(of: "http://", with: "")
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        if cleanTok.hasPrefix("*.") {
+                            let suffix = String(cleanTok.dropFirst(2))
+                            return wrapHost == suffix || wrapHost.hasSuffix(".\(suffix)")
+                        }
+                        return !wrapHost.isEmpty && cleanTok == wrapHost
+                    }
+                    if !allowsWrapper { return true }
+                }
+            }
+        }
+        return false
     }
 
     /// Always produces a valid `https://` origin URL for `loadHTMLString(..., baseURL:)` (falling back to `https://\(targetHost)/`).
@@ -285,6 +391,18 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             window.__meineMediaBootstrapInstalled = true;
 
             var host = (location.hostname || '').toLowerCase();
+            if (window !== window.top) {
+              try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(snifferHandlerName)) {
+                  window.webkit.messageHandlers.\(snifferHandlerName).postMessage({
+                    type: 'subframe_boot',
+                    pageURL: String(location.href || ''),
+                    isTurnstile: host.indexOf('challenges.cloudflare.com') !== -1
+                  });
+                }
+              } catch (e) {}
+            }
+
             var isProtectedMSEHost = (
               host.indexOf('streamfree.') !== -1 ||
               host.indexOf('strmfree.') !== -1 ||
@@ -342,7 +460,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
             // CRITICAL: On protected MSE/WebSocket embed hosts (streamfree / Hydrax / Abyss / short.ink),
             // NEVER assign window.MediaSource = window.ManagedMediaSource (Object.freeze anti-tamper checks!)
-            // and NEVER monkey-patch Document.prototype.referrer / createElement / HTMLMediaElement.prototype!
+            // and NEVER monkey-patch Document.prototype.referrer / createElement / HTMLMediaElement.prototype / fetch / XHR!
             if (isProtectedMSEHost) {
               var scanLite = function(root) {
                 try {
@@ -379,6 +497,16 @@ struct CinemaWebPlayerView: UIViewRepresentable {
               return;
             }
 
+            function maskNativeFn(patched, orig) {
+              try {
+                Object.defineProperty(patched, 'toString', {
+                  value: function() { return Function.prototype.toString.call(orig); },
+                  configurable: true
+                });
+              } catch (e) {}
+              return patched;
+            }
+
             // 1) Polyfill MediaSource -> ManagedMediaSource on standard embeds when MediaSource is absent
             if (typeof window.MediaSource === 'undefined' && typeof window.ManagedMediaSource !== 'undefined') {
               try { window.MediaSource = window.ManagedMediaSource; } catch (e) {}
@@ -399,42 +527,168 @@ struct CinemaWebPlayerView: UIViewRepresentable {
               } catch (e) {}
             }
 
-            // 3) Stream URL recognizer + promotion messenger
-            var lastDirectStreamURL = '';
+            // 3) Ranked Master-Preserving Stream Recognizer + [native code] fetch/XHR sniffer + Promotion Messenger
+            var bestStreamURL = '';
+            var bestStreamScore = 0;
+            var bestStreamHeaders = {};
             var promotedOnce = false;
+            var sawCustomDecrypt = (host.indexOf('vax.local') !== -1);
 
-            function normalizeStreamCandidate(raw) {
+            try {
+              if (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.decrypt === 'function') {
+                var origDecrypt = window.crypto.subtle.decrypt;
+                window.crypto.subtle.decrypt = maskNativeFn(function() {
+                  sawCustomDecrypt = true;
+                  return origDecrypt.apply(this, arguments);
+                }, origDecrypt);
+              }
+            } catch (e) {}
+
+            var adTokenRx = /(\\/ads?\\/|preroll|midroll|postroll|vast|imasdk|doubleclick|googlesyndication|adsterra|exoclick|popads|blankvd\\.mp4|example\\.com\\/qa\\.mp4)/i;
+            var childVariantRx = /(chunklist|[_\\/-](?:240|360|480|720|1080|1440|2160)p|audio[_-]|sub[_-]|subtitles?\\/|segment)/i;
+
+            function scoreCandidateURL(cleanURL, forceHLS) {
+              var low = cleanURL.toLowerCase();
+              if (adTokenRx.test(low) || low.indexOf('vax.local') !== -1) return 0;
+              var isHLS = forceHLS || /\\.m3u8(?:$|[?#&])/i.test(low) || low.indexOf('format=m3u8') !== -1;
+              if (isHLS) {
+                if (/master[^\\/]*\\.m3u8/i.test(low)) return 100;
+                return childVariantRx.test(low) ? 72 : 88;
+              }
+              if (/\\.(?:mp4|m4v|mov)(?:$|[?#&])/i.test(low) ||
+                  low.indexOf('googlevideo.com/videoplayback') !== -1 ||
+                  low.indexOf('mime=video/') !== -1) {
+                return 60;
+              }
+              return 0;
+            }
+
+            function normalizeStreamCandidate(raw, forceHLS) {
               if (!raw || typeof raw !== 'string') return '';
               var s = raw.trim();
               if (!s || s.indexOf('blob:') === 0 || s.indexOf('data:') === 0 || s.indexOf('javascript:') === 0) return '';
-              try { s = new URL(s, location.href).href; } catch (e) {}
+              try { s = new URL(s, document.baseURI || location.href).href; } catch (e) {}
               if (!/^https?:\\/\\//i.test(s)) return '';
-              var low = s.toLowerCase();
-              if (low.indexOf('blankvd.mp4') !== -1 || low.indexOf('example.com/qa.mp4') !== -1) return '';
-              if (/\\.(?:m3u8|mp4|m4v|mov)(?:$|[?#&])/i.test(low) ||
-                  low.indexOf('googlevideo.com/videoplayback') !== -1 ||
-                  low.indexOf('mime=video/') !== -1 ||
-                  low.indexOf('format=m3u8') !== -1) {
-                return s;
-              }
-              return '';
+              return scoreCandidateURL(s, !!forceHLS) > 0 ? s : '';
             }
 
-            function recordCandidate(raw) {
-              var clean = normalizeStreamCandidate(raw);
-              if (clean) { lastDirectStreamURL = clean; }
+            function recordCandidate(raw, extraHeaders, forceHLS) {
+              var clean = normalizeStreamCandidate(raw, forceHLS);
+              if (!clean) return '';
+              var sc = scoreCandidateURL(clean, !!forceHLS);
+              if (sc > 0 && sc >= bestStreamScore) {
+                // Never let an equal-scored or lower-scored child variant overwrite an already captured master/primary HLS manifest
+                if (bestStreamScore >= 88 && sc <= bestStreamScore && childVariantRx.test(clean.toLowerCase())) {
+                  return clean;
+                }
+                bestStreamURL = clean;
+                bestStreamScore = sc;
+                if (extraHeaders && typeof extraHeaders === 'object') {
+                  var copy = {};
+                  for (var hk in extraHeaders) {
+                    if (Object.prototype.hasOwnProperty.call(extraHeaders, hk) && extraHeaders[hk]) {
+                      copy[hk] = String(extraHeaders[hk]);
+                    }
+                  }
+                  bestStreamHeaders = copy;
+                }
+              }
               return clean;
             }
 
+            try {
+              if (typeof window.fetch === 'function') {
+                var origFetch = window.fetch;
+                window.fetch = maskNativeFn(function(input, init) {
+                  var reqU = '';
+                  var reqH = {};
+                  try {
+                    reqU = typeof input === 'string' ? input : (input && (typeof input.url === 'string' ? input.url : (typeof input.href === 'string' ? input.href : '')));
+                    if (init && init.headers && typeof init.headers === 'object') {
+                      if (typeof init.headers.forEach === 'function') {
+                        init.headers.forEach(function(v, k) {
+                          if (/^(authorization|x-)/i.test(k)) reqH[k] = String(v);
+                        });
+                      } else {
+                        for (var k in init.headers) {
+                          if (Object.prototype.hasOwnProperty.call(init.headers, k) && /^(authorization|x-)/i.test(k)) {
+                            reqH[k] = String(init.headers[k]);
+                          }
+                        }
+                      }
+                    }
+                    if (reqU) recordCandidate(reqU, reqH, false);
+                  } catch (e) {}
+                  var p = origFetch.apply(this, arguments);
+                  try {
+                    if (p && typeof p.then === 'function') {
+                      p.then(function(resp) {
+                        try {
+                          if (!resp || !resp.headers || typeof resp.headers.get !== 'function') return;
+                          var ct = (resp.headers.get('content-type') || '').toLowerCase();
+                          if (ct.indexOf('mpegurl') !== -1) {
+                            recordCandidate(resp.url || reqU, reqH, true);
+                          }
+                        } catch (e2) {}
+                      }, function() {});
+                    }
+                  } catch (e) {}
+                  return p;
+                }, origFetch);
+              }
+            } catch (e) {}
+
+            try {
+              var origOpen = XMLHttpRequest.prototype.open;
+              var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+              var origSend = XMLHttpRequest.prototype.send;
+              if (origOpen && origSend) {
+                XMLHttpRequest.prototype.open = maskNativeFn(function(method, url) {
+                  this.__meineU = (typeof url === 'string') ? url : (url && url.href ? url.href : String(url || ''));
+                  this.__meineH = {};
+                  return origOpen.apply(this, arguments);
+                }, origOpen);
+                if (origSetHeader) {
+                  XMLHttpRequest.prototype.setRequestHeader = maskNativeFn(function(k, v) {
+                    try {
+                      if (this.__meineH && /^(authorization|x-)/i.test(k)) {
+                        this.__meineH[String(k)] = String(v);
+                      }
+                    } catch (e) {}
+                    return origSetHeader.apply(this, arguments);
+                  }, origSetHeader);
+                }
+                XMLHttpRequest.prototype.send = maskNativeFn(function() {
+                  try {
+                    var selfXhr = this;
+                    if (selfXhr.__meineU) recordCandidate(selfXhr.__meineU, selfXhr.__meineH, false);
+                    selfXhr.addEventListener('readystatechange', function() {
+                      try {
+                        if (selfXhr.readyState === 2) {
+                          var ct = (selfXhr.getResponseHeader('content-type') || '').toLowerCase();
+                          if (ct.indexOf('mpegurl') !== -1) {
+                            recordCandidate(selfXhr.responseURL || selfXhr.__meineU, selfXhr.__meineH, true);
+                          }
+                        }
+                      } catch (e2) {}
+                    });
+                  } catch (e) {}
+                  return origSend.apply(this, arguments);
+                }, origSend);
+              }
+            } catch (e) {}
+
             function reportPromotion(url, reason) {
               if (promotedOnce) return;
-              var clean = recordCandidate(url) || lastDirectStreamURL;
-              if (!clean) return;
+              if (url) recordCandidate(url);
+              var chosen = bestStreamURL || normalizeStreamCandidate(url, false);
+              if (!chosen) return;
               promotedOnce = true;
               try {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(snifferHandlerName)) {
                   window.webkit.messageHandlers.\(snifferHandlerName).postMessage({
-                    url: clean,
+                    url: chosen,
+                    headers: bestStreamHeaders || {},
                     reason: reason || 'fallback',
                     pageURL: String(location.href || '')
                   });
@@ -462,7 +716,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                       if (direct) break;
                     }
                   }
-                  return direct || lastDirectStreamURL;
+                  return bestStreamURL || direct;
                 };
                 var armStallWatchdog = function() {
                   clearStall();
@@ -491,7 +745,16 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                   if ((el.currentTime || 0) > 0 || el.readyState >= 3) { clearStall(); }
                 }, true);
                 el.addEventListener('timeupdate', function() {
-                  if ((el.currentTime || 0) > 0.05) { clearStall(); }
+                  var ct = el.currentTime || 0;
+                  if (ct > 0.05) { clearStall(); }
+                  // Safe blob: HLS promotion once real content plays past 0.35s without custom WebCrypto segment decryption
+                  if (!promotedOnce && !sawCustomDecrypt && bestStreamScore >= 72 && bestStreamURL && ct > 0.35) {
+                    var cSrc = String(el.currentSrc || el.src || '');
+                    var vw = el.videoWidth || 0;
+                    if (cSrc.indexOf('blob:') === 0 && (vw >= 240 || vw === 0)) {
+                      reportPromotion(bestStreamURL, 'blob_hls_verified');
+                    }
+                  }
                 }, true);
               }
               return el;
@@ -499,31 +762,31 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
             var origCreateElement = Document.prototype.createElement;
             if (origCreateElement) {
-              Document.prototype.createElement = function(tagName) {
+              Document.prototype.createElement = maskNativeFn(function(tagName) {
                 var el = origCreateElement.apply(this, arguments);
                 if (tagName && String(tagName).toLowerCase() === 'video') {
                   prepareVideoElement(el);
                 }
                 return el;
-              };
+              }, origCreateElement);
             }
 
             if (typeof HTMLMediaElement !== 'undefined') {
               var origLoad = HTMLMediaElement.prototype.load;
               if (origLoad) {
-                HTMLMediaElement.prototype.load = function() {
+                HTMLMediaElement.prototype.load = maskNativeFn(function() {
                   prepareVideoElement(this);
                   recordCandidate(this.currentSrc || this.src);
                   return origLoad.apply(this, arguments);
-                };
+                }, origLoad);
               }
               var origPlay = HTMLMediaElement.prototype.play;
               if (origPlay) {
-                HTMLMediaElement.prototype.play = function() {
+                HTMLMediaElement.prototype.play = maskNativeFn(function() {
                   prepareVideoElement(this);
                   recordCandidate(this.currentSrc || this.src);
                   return origPlay.apply(this, arguments);
-                };
+                }, origPlay);
               }
               var srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
               if (srcDesc && srcDesc.set) {
@@ -542,7 +805,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
             var origSetAttr = Element.prototype.setAttribute;
             if (origSetAttr) {
-              Element.prototype.setAttribute = function(name, value) {
+              Element.prototype.setAttribute = maskNativeFn(function(name, value) {
                 if (name && String(name).toLowerCase() === 'src') {
                   var tag = (this.tagName || '').toLowerCase();
                   if (tag === 'video' || tag === 'source') {
@@ -554,7 +817,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                   }
                 }
                 return origSetAttr.apply(this, arguments);
-              };
+              }, origSetAttr);
             }
 
             recordCandidate(location.href);
@@ -684,9 +947,12 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
     private func loadCandidate(into webView: WKWebView, coordinator: Coordinator) {
         let key = "\(candidate.url ?? "")|\(candidate.html ?? "")|\(reloadToken)"
+        coordinator.cancelSubframeWatchdog()
         coordinator.lastLoadedKey = key
         coordinator.didPromoteCurrentKey = false
         coordinator.didAttemptIframe403Fallback = false
+        coordinator.didAttemptTopLevelFromIframeFallback = false
+        coordinator.didReceiveSubframeBoot = false
         coordinator.activeCandidateHeaders = candidate.headers
 
         let enforcedUA = Self.effectiveMobileSafariUserAgent(from: candidate.headers)
@@ -763,38 +1029,18 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             coordinator.allowNextWrapperMainFrameLoad = true
             webView.scrollView.contentInset = .zero
             webView.loadHTMLString(iframeHTML, baseURL: validHTTPSOrigin)
+            if !Self.isMSEWebSocketEmbedHost(targetURL.host ?? "") {
+                coordinator.armSubframeWatchdog(for: targetURL, expectedKey: key)
+            }
             return
         }
 
-        // 3) Direct top-level URLRequest ONLY for Google Drive (`drive.google.com`, `docs.google.com`) or same-origin full watch pages.
-        coordinator.isLoadedViaIframeWrapper = false
-        coordinator.wrapperBaseURL = nil
-        coordinator.allowNextWrapperMainFrameLoad = false
-        let isGoogleDrive = Self.isGoogleDriveHost(targetURL.host ?? "")
-        webView.scrollView.contentInset = isGoogleDrive
-            ? .zero
-            : UIEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
-
-        var req = URLRequest(url: targetURL)
-        req.timeoutInterval = 25
-        for (k, v) in candidate.headers {
-            let low = k.lowercased()
-            if low == "user-agent" {
-                continue
-            }
-            if low == "accept-encoding", v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
-                continue
-            }
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        req.setValue(enforcedUA, forHTTPHeaderField: "User-Agent")
-        if req.value(forHTTPHeaderField: "Referer") == nil, let refererStr, !refererStr.isEmpty {
-            req.setValue(refererStr, forHTTPHeaderField: "Referer")
-        }
-        webView.load(req)
+        // 3) Direct top-level URLRequest for Google Drive & full watch pages (zero 52pt vertical offset so 100vh/fixed players align cleanly).
+        coordinator.loadTopLevelDirectRequest(targetURL: targetURL, into: webView, enforcedUA: enforcedUA)
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelSubframeWatchdog()
         uiView.stopLoading()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: Self.snifferHandlerName)
         uiView.configuration.userContentController.removeAllUserScripts()
@@ -828,7 +1074,10 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         var wrapperBaseURL: URL?
         var allowNextWrapperMainFrameLoad = false
         var didAttemptIframe403Fallback = false
+        var didAttemptTopLevelFromIframeFallback = false
+        var didReceiveSubframeBoot = false
         var didPromoteCurrentKey = false
+        private var subframeWatchdogWorkItem: DispatchWorkItem?
 
         init(
             isLoading: Binding<Bool>,
@@ -838,15 +1087,93 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             self.onPromoteToNativeStream = onPromoteToNativeStream
         }
 
+        func cancelSubframeWatchdog() {
+            subframeWatchdogWorkItem?.cancel()
+            subframeWatchdogWorkItem = nil
+        }
+
+        func armSubframeWatchdog(for targetURL: URL, expectedKey: String) {
+            cancelSubframeWatchdog()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.lastLoadedKey == expectedKey,
+                      self.isLoadedViaIframeWrapper,
+                      !self.didReceiveSubframeBoot,
+                      !self.didAttemptTopLevelFromIframeFallback,
+                      let wv = self.webView else { return }
+                self.fallbackFromIframeToTopLevel(targetURL: targetURL, on: wv)
+            }
+            subframeWatchdogWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
+        }
+
+        func loadTopLevelDirectRequest(targetURL: URL, into webView: WKWebView, enforcedUA: String? = nil) {
+            cancelSubframeWatchdog()
+            isLoadedViaIframeWrapper = false
+            wrapperBaseURL = nil
+            allowNextWrapperMainFrameLoad = false
+            webView.scrollView.contentInset = .zero
+
+            let ua = enforcedUA ?? webView.customUserAgent ?? CinemaWebPlayerView.effectiveMobileSafariUserAgent(from: activeCandidateHeaders)
+            var req = URLRequest(url: targetURL)
+            req.timeoutInterval = 25
+            for (k, v) in activeCandidateHeaders {
+                let low = k.lowercased()
+                if low == "user-agent" { continue }
+                if low == "accept-encoding", v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                    continue
+                }
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            if req.value(forHTTPHeaderField: "Referer") == nil, let expectedReferer, !expectedReferer.isEmpty {
+                req.setValue(expectedReferer, forHTTPHeaderField: "Referer")
+            }
+            webView.load(req)
+        }
+
+        func fallbackFromIframeToTopLevel(targetURL: URL, on webView: WKWebView) {
+            guard !didAttemptTopLevelFromIframeFallback else { return }
+            didAttemptTopLevelFromIframeFallback = true
+            cancelSubframeWatchdog()
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, let webView else { return }
+                self.isLoading.wrappedValue = true
+                self.loadTopLevelDirectRequest(targetURL: targetURL, into: webView)
+            }
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == CinemaWebPlayerView.snifferHandlerName,
-                  !didPromoteCurrentKey,
+            guard message.name == CinemaWebPlayerView.snifferHandlerName else { return }
+
+            if let dict = message.body as? [String: Any],
+               let msgType = dict["type"] as? String,
+               msgType == "subframe_boot" {
+                didReceiveSubframeBoot = true
+                cancelSubframeWatchdog()
+                if (dict["isTurnstile"] as? Bool) == true,
+                   isLoadedViaIframeWrapper,
+                   !didAttemptTopLevelFromIframeFallback,
+                   let targetURL = pendingEmbedURL,
+                   !CinemaWebPlayerView.isMSEWebSocketEmbedHost(targetURL.host ?? ""),
+                   let wv = message.webView ?? self.webView {
+                    // Cross-origin Turnstile inside an iframe is blocked by WebKit ITP; escalate to top-level immediately!
+                    fallbackFromIframeToTopLevel(targetURL: targetURL, on: wv)
+                }
+                return
+            }
+
+            guard !didPromoteCurrentKey,
                   onPromoteToNativeStream != nil else { return }
             let rawURLStr: String
             var pageURLStr: String?
+            var sniffedHeaders: [String: String] = [:]
             if let dict = message.body as? [String: Any], let u = dict["url"] as? String {
                 rawURLStr = u.trimmingCharacters(in: .whitespacesAndNewlines)
                 pageURLStr = (dict["pageURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let hMap = dict["headers"] as? [String: String] {
+                    sniffedHeaders = hMap
+                }
             } else if let s = message.body as? String {
                 rawURLStr = s.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
@@ -856,6 +1183,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                   let streamURL = URL(string: rawURLStr),
                   let scheme = streamURL.scheme?.lowercased(),
                   (scheme == "https" || scheme == "http"),
+                  !CinemaWebPlayerView.isBlockedAdOrRedirectURL(streamURL),
                   !LiveMangaSourceEngine.isBlockedSentinelStreamURL(rawURLStr) else {
                 return
             }
@@ -868,7 +1196,10 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                 if let cur = wv?.url?.absoluteString, cur.hasPrefix("http") { return cur }
                 return expectedReferer ?? streamURL.absoluteString
             }()
-            let baseHeadersSnapshot = activeCandidateHeaders
+            var baseHeadersSnapshot = activeCandidateHeaders
+            for (hk, hv) in sniffedHeaders where !hv.isEmpty {
+                baseHeadersSnapshot[hk] = hv
+            }
             let promoteCallback = onPromoteToNativeStream
             let keyAtCapture = lastLoadedKey
 
@@ -929,22 +1260,29 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         ) {
             guard expectedKey == lastLoadedKey, let callback else { return }
             var merged: [String: String] = [:]
+            func setHeaderCaseInsensitive(_ key: String, _ val: String) {
+                for existing in Array(merged.keys) where existing.caseInsensitiveCompare(key) == .orderedSame {
+                    merged.removeValue(forKey: existing)
+                }
+                merged[key] = val
+            }
             for (k, v) in baseHeaders where !v.isEmpty {
                 if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
                    v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
                     continue
                 }
-                merged[k] = v
+                setHeaderCaseInsensitive(k, v)
             }
-            merged["User-Agent"] = userAgent
+            setHeaderCaseInsensitive("User-Agent", userAgent)
             if !referer.isEmpty {
-                merged["Referer"] = referer
+                setHeaderCaseInsensitive("Referer", referer)
                 if let refURL = URL(string: referer), let sch = refURL.scheme, let h = refURL.host {
-                    merged["Origin"] = refURL.port.map { "\(sch)://\(h):\($0)" } ?? "\(sch)://\(h)"
+                    let orig = refURL.port.map { "\(sch)://\(h):\($0)" } ?? "\(sch)://\(h)"
+                    setHeaderCaseInsensitive("Origin", orig)
                 }
             }
             if !cookiePairs.isEmpty {
-                merged["Cookie"] = cookiePairs.joined(separator: "; ")
+                setHeaderCaseInsensitive("Cookie", cookiePairs.joined(separator: "; "))
             }
             if let host = streamURL.host?.lowercased(), !host.isEmpty {
                 CloudHTTPAuthRegistry.shared.register(
@@ -1011,10 +1349,31 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
         ) {
-            // Backup 1-shot iframe wrapper fallback if a same-origin watch page returns HTTP 403 on a non-Drive host
+            // Layer 1 (0ms): If an iframe-wrapped child frame returns X-Frame-Options: DENY/SAMEORIGIN or CSP frame-ancestors blocking our wrapper,
+            // cancel the blocked subframe immediately and reload the target URL as a direct top-level URLRequest!
+            if !navigationResponse.isForMainFrame,
+               isLoadedViaIframeWrapper,
+               !didAttemptTopLevelFromIframeFallback,
+               let http = navigationResponse.response as? HTTPURLResponse,
+               let targetURL = pendingEmbedURL {
+                let respHost = (http.url?.host ?? "").lowercased()
+                let targetHost = (targetURL.host ?? "").lowercased()
+                let isPrimarySubframe = respHost == targetHost
+                    || respHost.hasSuffix(".\(targetHost)")
+                    || targetHost.hasSuffix(".\(respHost)")
+                    || !didReceiveSubframeBoot
+                if isPrimarySubframe && CinemaWebPlayerView.isIframeBlockedByResponseHeaders(response: http, wrapperOrigin: wrapperBaseURL) {
+                    decisionHandler(.cancel)
+                    fallbackFromIframeToTopLevel(targetURL: targetURL, on: webView)
+                    return
+                }
+            }
+
+            // Backup 1-shot iframe wrapper fallback if a direct top-level load returns HTTP 403 on a non-Drive host
             if navigationResponse.isForMainFrame,
                !isLoadedViaIframeWrapper,
                !didAttemptIframe403Fallback,
+               !didAttemptTopLevelFromIframeFallback,
                let http = navigationResponse.response as? HTTPURLResponse,
                http.statusCode == 403,
                let targetURL = pendingEmbedURL,
@@ -1057,7 +1416,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             let nsErr = error as NSError
-            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && (didAttemptIframe403Fallback || isLoadedViaIframeWrapper) {
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && (didAttemptIframe403Fallback || didAttemptTopLevelFromIframeFallback || isLoadedViaIframeWrapper) {
                 return
             }
             DispatchQueue.main.async { self.isLoading.wrappedValue = false }
@@ -1065,7 +1424,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsErr = error as NSError
-            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && (didAttemptIframe403Fallback || isLoadedViaIframeWrapper) {
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && (didAttemptIframe403Fallback || didAttemptTopLevelFromIframeFallback || isLoadedViaIframeWrapper) {
                 return
             }
             DispatchQueue.main.async { self.isLoading.wrappedValue = false }

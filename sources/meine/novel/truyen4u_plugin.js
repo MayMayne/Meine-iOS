@@ -168,6 +168,7 @@ function _parseStoryList($doc) {
 
         var href = $a.attr("href") || "";
         if (!href || seen[href]) return;
+        if (/\/truyen-tranh[-_/]/i.test(href)) return;
         seen[href] = true;
 
         var title = $self.find("h2.crop-text-2 a").first().text().trim();

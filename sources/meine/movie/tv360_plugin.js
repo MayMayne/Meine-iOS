@@ -51,12 +51,12 @@ function getUrlDetail(slug) {
   if (!slug) return "";
   slug = String(slug);
   if (slug.indexOf("http") !== 0) {
-    return BASEURL + "/api/ping?slug=" + encodeURIComponent(slug);
+    return channelUrl(slug, slug);
   }
   var ch = getParam(slug, "ch");
   var name = getSlugFromUrl(slug);
   if (!ch) return slug;
-  return BASEURL + "/api/ping?ch=" + encodeURIComponent(ch) + "&slug=" + encodeURIComponent(name);
+  return channelUrl(ch, name);
 }
 
 function channelUrl(id, slug) {
@@ -265,6 +265,8 @@ function getDirectLink(ch, slug, pageUrl) {
         } catch (eLookup) {}
       }
       var normSlug = normalize(effSlug).replace(/-/g, "");
+      var probeCount = 0;
+      var firstDirect = "";
       for (var pass = 0; pass < 2; pass++) {
         for (var i = 0; i < list.length; i++) {
           var row = list[i];
@@ -278,14 +280,20 @@ function getDirectLink(ch, slug, pageUrl) {
             var item = srvs[si];
             var su = typeof item === "string" ? item : (item && item.url);
             if (su && /^https?:\/\//i.test(su) && !/shaka\.html|play\.json|\.mpd/i.test(su)) {
-              var pr = httpRequest(su, { method: "GET", headers: { "User-Agent": UA } });
+              if (!firstDirect) firstDirect = su;
+              if (probeCount >= 3) break;
+              probeCount++;
+              var pr = httpRequest(su, { method: "GET", timeout: 2500, headers: { "User-Agent": UA } });
               if (pr && (pr.statusCode === 200 || pr.statusCode === 206) && String(pr.body || "").indexOf("#EXTM3U") !== -1) {
                 return su;
               }
             }
           }
+          if (probeCount >= 3) break;
         }
+        if (probeCount >= 3) break;
       }
+      if (firstDirect) return firstDirect;
     }
   } catch (e2) {}
   // Secondary fallback: live verified Meine IPTV M3U

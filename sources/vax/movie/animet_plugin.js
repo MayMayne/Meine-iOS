@@ -634,8 +634,23 @@ function parseMovieDetail(html, apiUrl, datasend) {
       }
     }
 
+    if (!servers.length && (/xac-minh\.php|Xác minh truy cập|Xác minh người dùng Việt Nam|cf-turnstile|challenges\.cloudflare\.com/i.test(html))) {
+      var targetPage = apiUrl.split("|")[0];
+      if (typeof toast === "function") {
+        toast("Nguồn AnimeT yêu cầu xác minh trình duyệt (ngoài Việt Nam) — bấm Mở WebView để xác thực rồi tải lại.");
+      }
+      servers.push({
+        "name": "Xác thực WebView",
+        "episodes": [{
+          "id": targetPage,
+          "name": "Xác thực trình duyệt",
+          "slug": "verify-webview"
+        }]
+      });
+    }
+
     return JSON.stringify({
-      "id": canonicalUrl, "title": title, "posterUrl": poster, "backdropUrl": poster,
+      "id": canonicalUrl, "title": title || "AnimeT", "posterUrl": poster, "backdropUrl": poster,
       "description": description, "quality": "HD", "episode_current": "", "servers": servers,
       "extra": watchUrl
     });
@@ -661,11 +676,20 @@ function parseDetailResponse(html, apiUrl, datasend) {
     if (!movieId) { var m = html.match(/MovieId\s*=\s*['"](\d+)['"]/); if (m) movieId = m[1]; }
     if (!epHash)  { var m = html.match(/EpisodeId\s*=\s*['"](\d+)['"]/); if (m) epHash = m[1]; }
 
-    log("movieId=" + movieId + " epHash=" + epHash + " sv=" + sv);
-    if (!movieId || !epHash) throw new Error("Thiếu movieId hoặc epHash");
-
-    var refererUrl = apiUrl.split("|")[0];
-    var ajaxRes = httpRequest("https://animesub.site/ajax/player", {
+    var baseOrigin = String(BASEURL || "https://animesub.site").replace(/\/+$/, "");
+    var refererUrl = apiUrl.split("|")[0] || (baseOrigin + "/");
+    if (!movieId || !epHash) {
+      if (/^https?:\/\//i.test(refererUrl)) {
+        return JSON.stringify({
+          url: refererUrl,
+          isEmbed: true,
+          headers: { "Referer": baseOrigin + "/", "User-Agent": UA },
+          subtitles: []
+        });
+      }
+      throw new Error("Thiếu movieId hoặc epHash");
+    }
+    var ajaxRes = httpRequest(baseOrigin + "/ajax/player", {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -699,7 +723,7 @@ function parseDetailResponse(html, apiUrl, datasend) {
         url: iframeUrl,
         isEmbed: true,
         headers: {
-          "Referer": "https://animesub.site/",
+          "Referer": baseOrigin + "/",
           "User-Agent": UA
         },
         subtitles: []
@@ -715,7 +739,7 @@ function parseDetailResponse(html, apiUrl, datasend) {
         url: decoded,
         isEmbed: true,
         headers: {
-          "Referer": BASEURL,
+          "Referer": baseOrigin + "/",
           "User-Agent": UA
         },
         subtitles: []
@@ -727,7 +751,7 @@ function parseDetailResponse(html, apiUrl, datasend) {
     return JSON.stringify({
       url: iframeUrl,
       isEmbed: true,
-      headers: { "Referer": "https://animesub.site/", "User-Agent": UA },
+      headers: { "Referer": baseOrigin + "/", "User-Agent": UA },
       subtitles: []
     });
   } catch (e) {

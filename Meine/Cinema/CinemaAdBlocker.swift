@@ -3430,6 +3430,60 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
                         return
                     }
+                    if !relay.isSegmentRelay,
+                       !relay.isKeyRelay,
+                       !pendingSniff.isEmpty,
+                       let owner,
+                       let rawText = String(data: pendingSniff, encoding: .utf8) ?? String(data: pendingSniff, encoding: .isoLatin1),
+                       rawText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).hasPrefix("#EXTM3U") {
+                        let effectiveBase = httpResp.url ?? relay.upstream
+                        let inheritedHeaders = CloudHTTPAuthRegistry.shared.headers(for: relay.upstream)
+                        if !inheritedHeaders.isEmpty,
+                           let upHost = relay.upstream.host?.lowercased(),
+                           let effHost = effectiveBase.host?.lowercased(),
+                           upHost != effHost {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: effHost,
+                                headers: inheritedHeaders,
+                                allowHTTP: effectiveBase.scheme?.lowercased() == "http"
+                            )
+                        }
+                        let port = owner.currentListeningPort()
+                        let rewritten: String
+                        if HLSAdCleaner.isMasterPlaylist(rawText) && port > 0 {
+                            rewritten = HLSAdCleaner.rewriteMasterPlaylist(rawText, baseURL: effectiveBase, proxySubtitles: true) { variantURL in
+                                let scheme = variantURL.scheme?.lowercased() ?? ""
+                                guard scheme == "http" || scheme == "https" else { return variantURL }
+                                if variantURL.host == "127.0.0.1" || variantURL.host == "localhost" { return variantURL }
+                                if !inheritedHeaders.isEmpty, let vh = variantURL.host?.lowercased() {
+                                    CloudHTTPAuthRegistry.shared.register(
+                                        host: vh,
+                                        headers: inheritedHeaders,
+                                        allowHTTP: scheme == "http"
+                                    )
+                                }
+                                let encoded = LocalMediaHeaderProxy.encodeBase64URL(variantURL.absoluteString)
+                                return URL(string: "http://127.0.0.1:\(port)/relay.m3u8?u=\(encoded)") ?? variantURL
+                            }
+                        } else {
+                            rewritten = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+                                rawText,
+                                baseURL: effectiveBase,
+                                port: port,
+                                registerHeaders: inheritedHeaders
+                            )
+                        }
+                        let body = Data(rewritten.utf8)
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                        var packet = Data(hdr.utf8)
+                        packet.append(body)
+                        relay.sessionBox.sendQueue.async {
+                            relay.conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                                relay.conn.cancel()
+                            })
+                        }
+                        return
+                    }
                     var bodyData = pendingSniff
                     var forcedCT: String? = nil
                     var stripped = 0

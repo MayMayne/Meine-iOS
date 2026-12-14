@@ -68,6 +68,10 @@ final class HTMLNode: @unchecked Sendable {
         return ""
     }
 
+    func absUrl(_ name: String) -> String {
+        attr("abs:\(name)")
+    }
+
     func rawDataText() -> String {
         guard !isRemoved else { return "" }
         var out = ""
@@ -91,6 +95,22 @@ final class HTMLNode: @unchecked Sendable {
         collectText(into: &chunks)
         let joined = chunks.joined()
         return HTMLParser.collapseWhitespace(joined)
+    }
+
+    func ownText() -> String {
+        guard !isRemoved else { return "" }
+        var chunks: [String] = []
+        for child in children where !child.isRemoved {
+            switch child.kind {
+            case .text(let s):
+                chunks.append(s)
+            case .element(let tag):
+                if tag == "br" { chunks.append("\n") }
+            case .document:
+                break
+            }
+        }
+        return HTMLParser.collapseWhitespace(chunks.joined())
     }
 
     private func collectText(into chunks: inout [String]) {
@@ -176,9 +196,10 @@ final class HTMLNode: @unchecked Sendable {
         CSSSelectorEngine.selectFirst(selector, in: self)
     }
 
-    private static let blockTags: Set<String> = [
+    static let blockTags: Set<String> = [
         "p", "div", "section", "article", "header", "footer", "main", "aside", "nav",
-        "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "tr", "blockquote", "pre", "hr"
+        "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "tr", "blockquote", "pre", "hr",
+        "table", "dl", "form", "figure", "fieldset"
     ]
 }
 
@@ -191,12 +212,18 @@ enum HTMLParser {
     ]
 
     private static let autoCloseSameTags: Set<String> = ["a", "p", "li", "dt", "dd", "option", "tr", "td", "th"]
+    private static let pClosingBlockTags: Set<String> = [
+        "address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset",
+        "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+        "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul"
+    ]
 
     static func parse(_ html: String, baseURL: URL? = nil) -> HTMLNode {
         let root = HTMLNode(kind: .document, baseURL: baseURL)
         guard !html.isEmpty else { return root }
 
         var stack: [HTMLNode] = [root]
+        var didApplyBaseHref = false
         let scalars = Array(html.unicodeScalars)
         let n = scalars.count
         var i = 0
@@ -303,7 +330,7 @@ enum HTMLParser {
                     let isStructuralClose: Bool = {
                         switch closeTag {
                         case "div", "section", "article", "main", "header", "footer", "nav", "aside",
-                             "ul", "ol", "dl", "form", "figure", "table", "tbody", "thead", "tr", "li",
+                             "ul", "ol", "dl", "form", "figure", "table", "tbody", "thead", "tfoot", "tr", "td", "th", "li",
                              "body", "html":
                             return true
                         default:
@@ -379,47 +406,116 @@ enum HTMLParser {
                     }
                 }
 
-                // Auto-close unclosed same-level tags like <li>...<li> or <p>...<p>
-                if tag == "li", stack.count > 1 {
-                    var liIdx: Int?
-                    for idx in stride(from: stack.count - 1, through: 1, by: -1) {
-                        let openTag = stack[idx].tagName
-                        if openTag == "li" {
-                            liIdx = idx
-                            break
-                        }
-                        if openTag == "ul" || openTag == "ol" || openTag == "menu" || openTag == "dir"
-                            || openTag == "table" || openTag == "body" || openTag == "html" {
-                            break
+                // Honor first <base href="..."> for abs: attribute resolution
+                if tag == "base" && !didApplyBaseHref,
+                   let rawHref = attrs["href"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawHref.isEmpty {
+                    if let resolvedBase = URL(string: rawHref, relativeTo: root.baseURL)?.absoluteURL ?? URL(string: rawHref) {
+                        root.baseURL = resolvedBase
+                        didApplyBaseHref = true
+                    }
+                }
+
+                // HTML5 / JSoup implicit tag auto-closing rules
+                if stack.count > 1 {
+                    func unwindToFirst(_ targets: Set<String>, stopBoundaries: Set<String>) {
+                        for idx in stride(from: stack.count - 1, through: 1, by: -1) {
+                            let openTag = stack[idx].tagName
+                            if targets.contains(openTag) {
+                                stack.removeSubrange(idx..<stack.count)
+                                return
+                            }
+                            if stopBoundaries.contains(openTag) {
+                                return
+                            }
                         }
                     }
-                    if let liIdx {
-                        stack.removeSubrange(liIdx..<stack.count)
+
+                    if tag == "li" {
+                        unwindToFirst(["li"], stopBoundaries: ["ul", "ol", "menu", "dir", "table", "body", "html"])
+                    } else if tag == "tr" {
+                        unwindToFirst(["tr"], stopBoundaries: ["tbody", "thead", "tfoot", "table", "body", "html"])
+                    } else if tag == "td" || tag == "th" {
+                        unwindToFirst(["td", "th"], stopBoundaries: ["tr", "tbody", "thead", "tfoot", "table", "body", "html"])
+                    } else if tag == "dt" || tag == "dd" {
+                        unwindToFirst(["dt", "dd"], stopBoundaries: ["dl", "table", "body", "html"])
+                    } else if tag == "option" {
+                        unwindToFirst(["option"], stopBoundaries: ["optgroup", "select", "datalist", "body", "html"])
+                    } else if tag == "optgroup" {
+                        unwindToFirst(["optgroup", "option"], stopBoundaries: ["select", "body", "html"])
+                    } else if tag == "a" {
+                        unwindToFirst(["a"], stopBoundaries: ["table", "body", "html"])
+                    } else if pClosingBlockTags.contains(tag) {
+                        unwindToFirst(["p"], stopBoundaries: ["table", "td", "th", "li", "dd", "dt", "body", "html"])
+                    } else if autoCloseSameTags.contains(tag), let top = stack.last, top.tagName == tag {
+                        stack.removeLast()
                     }
-                } else if autoCloseSameTags.contains(tag), let top = stack.last, top.tagName == tag, stack.count > 1 {
-                    stack.removeLast()
                 }
 
                 let parent = stack.last ?? root
                 let elem = HTMLNode(kind: .element(tag: tag), attributes: attrs, parent: parent)
                 parent.children.append(elem)
 
-                // Raw text elements (<script>, <style>) — fast scan to matching close tag
+                // Raw text elements (<script>, <style>) — string/template/comment/boundary-aware scan to matching close tag
                 if (tag == "script" || tag == "style") && !selfClosing {
                     let closeNeedle = "</\(tag)"
                     let rawStart = i
                     var foundClose = false
+                    var inQuote: UnicodeScalar? = nil
+                    var inLineComment = false
+                    var inBlockComment = false
                     while i < n {
-                        if charAt(i) == "<", i + closeNeedle.count < n,
-                           slice(i, i + closeNeedle.count).lowercased() == closeNeedle {
-                            let rawText = slice(rawStart, i)
-                            if !rawText.isEmpty {
-                                elem.children.append(HTMLNode(kind: .text(rawText), parent: elem))
+                        let c = charAt(i)
+                        if tag == "script" {
+                            if inLineComment {
+                                if c == "\n" || c == "\r" { inLineComment = false }
+                                i += 1
+                                continue
                             }
-                            while i < n && charAt(i) != ">" { i += 1 }
-                            if i < n { i += 1 }
-                            foundClose = true
-                            break
+                            if inBlockComment {
+                                if c == "*", i + 1 < n, charAt(i + 1) == "/" {
+                                    inBlockComment = false
+                                    i += 2
+                                    continue
+                                }
+                                i += 1
+                                continue
+                            }
+                            if let q = inQuote {
+                                if c == "\\" && i + 1 < n {
+                                    i += 2
+                                    continue
+                                }
+                                if c == q || (q != "`" && (c == "\n" || c == "\r")) {
+                                    inQuote = nil
+                                }
+                                i += 1
+                                continue
+                            }
+                            if c == "/" && i + 1 < n {
+                                let nxt = charAt(i + 1)
+                                if nxt == "/" { inLineComment = true; i += 2; continue }
+                                if nxt == "*" { inBlockComment = true; i += 2; continue }
+                            }
+                            if c == "\"" || c == "'" || c == "`" {
+                                inQuote = c
+                                i += 1
+                                continue
+                            }
+                        }
+                        if c == "<", i + closeNeedle.count < n,
+                           slice(i, i + closeNeedle.count).lowercased() == closeNeedle {
+                            let boundary = charAt(i + closeNeedle.count)
+                            if boundary == ">" || boundary == "/" || isSpace(boundary) {
+                                let rawText = slice(rawStart, i)
+                                if !rawText.isEmpty {
+                                    elem.children.append(HTMLNode(kind: .text(rawText), parent: elem))
+                                }
+                                while i < n && charAt(i) != ">" { i += 1 }
+                                if i < n { i += 1 }
+                                foundClose = true
+                                break
+                            }
                         }
                         i += 1
                     }
@@ -456,7 +552,7 @@ enum HTMLParser {
             let ch = input[idx]
             if ch == "&", let semi = input[idx...].firstIndex(of: ";") {
                 let dist = input.distance(from: idx, to: semi)
-                if dist >= 2 && dist <= 12 {
+                if dist >= 2 && dist <= 32 {
                     let entity = String(input[input.index(after: idx)..<semi])
                     if let decoded = decodeSingleEntity(entity) {
                         out.append(decoded)
@@ -470,6 +566,22 @@ enum HTMLParser {
         }
         return out
     }
+
+    private static let namedEntities: [String: String] = [
+        "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "#39": "'", "nbsp": " ",
+        "ndash": "–", "mdash": "—", "hellip": "…", "laquo": "«", "raquo": "»",
+        "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "copy": "©", "reg": "®",
+        "trade": "™", "deg": "°", "times": "×", "divide": "÷", "plusmn": "±",
+        "bull": "•", "middot": "·", "euro": "€", "pound": "£", "yen": "¥", "cent": "¢",
+        "sect": "§", "para": "¶", "larr": "←", "rarr": "→", "uarr": "↑", "darr": "↓",
+        "harr": "↔", "hearts": "♥", "spades": "♠", "clubs": "♣", "diams": "♦",
+        "agrave": "à", "aacute": "á", "acirc": "â", "atilde": "ã", "auml": "ä", "aring": "å",
+        "egrave": "è", "eacute": "é", "ecirc": "ê", "euml": "ë",
+        "igrave": "ì", "iacute": "í", "icirc": "î", "iuml": "ï",
+        "ograve": "ò", "oacute": "ó", "ocirc": "ô", "otilde": "õ", "ouml": "ö",
+        "ugrave": "ù", "uacute": "ú", "ucirc": "û", "uuml": "ü",
+        "yacute": "ý", "yuml": "ÿ", "ccedil": "ç", "ntilde": "ñ", "szlig": "ß"
+    ]
 
     private static func decodeSingleEntity(_ entity: String) -> String? {
         if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
@@ -486,25 +598,11 @@ enum HTMLParser {
             }
             return nil
         }
-        switch entity {
-        case "amp": return "&"
-        case "lt": return "<"
-        case "gt": return ">"
-        case "quot": return "\""
-        case "apos", "#39": return "'"
-        case "nbsp": return " "
-        case "ndash": return "–"
-        case "mdash": return "—"
-        case "hellip": return "…"
-        case "laquo": return "«"
-        case "raquo": return "»"
-        case "lsquo": return "‘"
-        case "rsquo": return "’"
-        case "ldquo": return "“"
-        case "rdquo": return "”"
-        case "copy": return "©"
-        default: return nil
+        if let hit = namedEntities[entity] {
+            return hit
         }
+        let viaGrouper = MediaFolderGrouper.decodeHTMLEntities("&\(entity);")
+        return viaGrouper != "&\(entity);" ? viaGrouper : nil
     }
 
     static func collapseWhitespace(_ s: String) -> String {
@@ -546,17 +644,21 @@ enum CSSSelectorEngine {
 
     private enum AttrOp {
         case exists
+        case attrPrefix // [^data-]
         case equals
+        case notEquals  // !=
         case prefix     // ^=
         case suffix     // $=
         case contains   // *=
-        case word       // ~=
+        case dashPrefix // |=
+        case wordOrRegex // ~= (CSS whitespace word OR JSoup regex)
     }
 
     private struct AttrCheck {
         let name: String
         let op: AttrOp
         let value: String
+        let caseInsensitive: Bool
     }
 
     private enum PseudoCheck {
@@ -564,17 +666,36 @@ enum CSSSelectorEngine {
         case lastChild
         case firstOfType
         case lastOfType
+        case onlyChild
+        case onlyOfType
+        case empty
         case nthChild(Int)
         case nthChildModulo(step: Int, offset: Int)
         case nthOfType(Int)
         case containsText(String)
-        case notSimple(SimpleSelector)
+        case containsOwnText(String)
+        case containsDataText(String)
+        case contentAny([String])
+        case matchesRegex(String, ownOnly: Bool)
+        case hasSelector(String)
+        case notSelector(String)
     }
 
     private enum ResultFilter {
         case first
         case last
         case eq(Int)
+        case gt(Int)
+        case lt(Int)
+    }
+
+    private static func regexMatches(_ pattern: String, in target: String) -> Bool {
+        guard !pattern.isEmpty else { return true }
+        if let rx = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) {
+            let range = NSRange(target.startIndex..<target.endIndex, in: target)
+            return rx.firstMatch(in: target, options: [], range: range) != nil
+        }
+        return false
     }
 
     private struct SimpleSelector {
@@ -593,18 +714,45 @@ enum CSSSelectorEngine {
                 for cls in classes where !node.hasClass(cls) { return false }
             }
             for check in attrs {
+                if check.op == .attrPrefix {
+                    let pfx = check.name.lowercased()
+                    let hit = node.attributes.keys.contains { $0.lowercased().hasPrefix(pfx) }
+                    if !hit { return false }
+                    continue
+                }
                 let exists = node.attributes.keys.contains { $0.caseInsensitiveCompare(check.name) == .orderedSame }
+                if check.op == .notEquals {
+                    if exists {
+                        let val = node.attr(check.name)
+                        let same = check.caseInsensitive
+                            ? (val.caseInsensitiveCompare(check.value) == .orderedSame)
+                            : (val == check.value)
+                        if same { return false }
+                    }
+                    continue
+                }
                 if !exists { return false }
-                let val = node.attr(check.name)
+                let rawVal = node.attr(check.name)
+                let val = check.caseInsensitive ? rawVal.lowercased() : rawVal
+                let cmp = check.caseInsensitive ? check.value.lowercased() : check.value
                 switch check.op {
-                case .exists: break
-                case .equals: if val != check.value { return false }
-                case .prefix: if !val.hasPrefix(check.value) { return false }
-                case .suffix: if !val.hasSuffix(check.value) { return false }
-                case .contains: if !val.contains(check.value) { return false }
-                case .word:
+                case .exists, .attrPrefix, .notEquals:
+                    break
+                case .equals:
+                    if val != cmp { return false }
+                case .prefix:
+                    if !val.hasPrefix(cmp) { return false }
+                case .suffix:
+                    if !val.hasSuffix(cmp) { return false }
+                case .contains:
+                    if !val.contains(cmp) { return false }
+                case .dashPrefix:
+                    if val != cmp && !val.hasPrefix(cmp + "-") { return false }
+                case .wordOrRegex:
                     let words = val.split(whereSeparator: \.isWhitespace).map(String.init)
-                    if !words.contains(check.value) { return false }
+                    if !words.contains(cmp) && !CSSSelectorEngine.regexMatches(check.value, in: rawVal) {
+                        return false
+                    }
                 }
             }
             for pseudo in pseudos {
@@ -619,6 +767,19 @@ enum CSSSelectorEngine {
                 case .lastOfType:
                     guard let sibs = node.parent?.elementChildren.filter({ $0.tagName == node.tagName }),
                           sibs.last === node else { return false }
+                case .onlyChild:
+                    guard let sibs = node.parent?.elementChildren, sibs.count == 1, sibs.first === node else { return false }
+                case .onlyOfType:
+                    guard let sibs = node.parent?.elementChildren.filter({ $0.tagName == node.tagName }),
+                          sibs.count == 1, sibs.first === node else { return false }
+                case .empty:
+                    let hasContent = node.children.contains { ch in
+                        if ch.isRemoved { return false }
+                        if ch.isElement { return true }
+                        if case .text(let s) = ch.kind { return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        return false
+                    }
+                    if hasContent { return false }
                 case .nthChild(let n):
                     guard n >= 1, let sibs = node.parent?.elementChildren, n <= sibs.count, sibs[n - 1] === node else { return false }
                 case .nthChildModulo(let step, let offset):
@@ -627,9 +788,12 @@ enum CSSSelectorEngine {
                     let pos = idx + 1
                     if step == 0 {
                         if pos != offset { return false }
-                    } else {
+                    } else if step > 0 {
                         let diff = pos - offset
                         if diff < 0 || diff % step != 0 { return false }
+                    } else {
+                        let diff = pos - offset
+                        if diff > 0 || diff % (-step) != 0 { return false }
                     }
                 case .nthOfType(let n):
                     guard n >= 1,
@@ -637,9 +801,29 @@ enum CSSSelectorEngine {
                           n <= sibs.count,
                           sibs[n - 1] === node else { return false }
                 case .containsText(let needle):
+                    if !node.text().localizedCaseInsensitiveContains(needle) { return false }
+                case .containsOwnText(let needle):
+                    if !node.ownText().localizedCaseInsensitiveContains(needle) { return false }
+                case .containsDataText(let needle):
                     if !node.rawDataText().localizedCaseInsensitiveContains(needle) { return false }
-                case .notSimple(let inner):
-                    if inner.matches(node) { return false }
+                case .contentAny(let needles):
+                    let txt = node.text()
+                    if !needles.contains(where: { !$0.isEmpty && txt.localizedCaseInsensitiveContains($0) }) { return false }
+                case .matchesRegex(let pat, let ownOnly):
+                    let target = ownOnly ? node.ownText() : node.text()
+                    if !CSSSelectorEngine.regexMatches(pat, in: target) { return false }
+                case .hasSelector(let sub):
+                    let trimmedSub = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedSub.isEmpty else { return false }
+                    let hasHit: Bool
+                    if trimmedSub.hasPrefix(">") || trimmedSub.hasPrefix("+") || trimmedSub.hasPrefix("~") {
+                        hasHit = !CSSSelectorEngine.select(trimmedSub, in: node).isEmpty
+                    } else {
+                        hasHit = CSSSelectorEngine.selectDescendantsOnlyFirst(trimmedSub, in: node) != nil
+                    }
+                    if !hasHit { return false }
+                case .notSelector(let sub):
+                    if CSSSelectorEngine.matchesAny(node: node, rawSelector: sub) { return false }
                 }
             }
             return true
@@ -652,6 +836,27 @@ enum CSSSelectorEngine {
         var hasResultFilters: Bool {
             parts.contains { !$0.simple.resultFilters.isEmpty }
         }
+
+        var hasLeadingSiblingCombinator: Bool {
+            guard let c = parts.first?.combinator else { return false }
+            return c == .adjacentSibling || c == .generalSibling
+        }
+    }
+
+    static func matchesAny(node: HTMLNode, rawSelector: String) -> Bool {
+        guard node.isElement else { return false }
+        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var docRoot = node
+        while let p = docRoot.parent { docRoot = p }
+        let groups = splitTopLevel(trimmed, by: ",")
+        let parsedGroups = groups.compactMap { parseComplexSelector($0) }
+        for sel in parsedGroups {
+            if matchesComplex(node, selector: sel, stopAt: docRoot) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func applyResultFilters(_ nodes: [HTMLNode], filters: [ResultFilter]) -> [HTMLNode] {
@@ -665,6 +870,12 @@ enum CSSSelectorEngine {
                 current = [current[current.count - 1]]
             case .eq(let idx):
                 current = (idx >= 0 && idx < current.count) ? [current[idx]] : []
+            case .gt(let idx):
+                let start = max(0, idx + 1)
+                current = start < current.count ? Array(current[start...]) : []
+            case .lt(let idx):
+                let end = min(current.count, max(0, idx))
+                current = end > 0 ? Array(current[..<end]) : []
             }
         }
         return current
@@ -675,21 +886,26 @@ enum CSSSelectorEngine {
         for (idx, part) in sel.parts.enumerated() {
             var next: [HTMLNode] = []
             var seen = Set<ObjectIdentifier>()
-            let comb = idx == 0 ? (part.combinator ?? .descendant) : (part.combinator ?? .descendant)
+            let comb = part.combinator ?? .descendant
 
-            func collectDescendants(of base: HTMLNode) {
+            func collectDescendants(of base: HTMLNode, includeBaseIfFirst: Bool) {
+                if includeBaseIfFirst && base.isElement {
+                    if part.simple.matches(base), seen.insert(ObjectIdentifier(base)).inserted {
+                        next.append(base)
+                    }
+                }
                 for ch in base.children where ch.isElement {
                     if part.simple.matches(ch), seen.insert(ObjectIdentifier(ch)).inserted {
                         next.append(ch)
                     }
-                    collectDescendants(of: ch)
+                    collectDescendants(of: ch, includeBaseIfFirst: false)
                 }
             }
 
             for base in currentSet {
                 switch comb {
                 case .descendant:
-                    collectDescendants(of: base)
+                    collectDescendants(of: base, includeBaseIfFirst: idx == 0 && part.combinator == nil)
                 case .child:
                     for ch in base.children where ch.isElement {
                         if part.simple.matches(ch), seen.insert(ObjectIdentifier(ch)).inserted {
@@ -724,6 +940,31 @@ enum CSSSelectorEngine {
         return currentSet
     }
 
+    private static func selectDescendantsOnlyFirst(_ rawSelector: String, in root: HTMLNode) -> HTMLNode? {
+        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let groups = splitTopLevel(trimmed, by: ",")
+        let parsedGroups = groups.compactMap { parseComplexSelector($0) }
+        guard !parsedGroups.isEmpty else { return nil }
+        if parsedGroups.contains(where: { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }) {
+            return select(rawSelector, in: root).first { $0 !== root }
+        }
+        func visitFirst(_ node: HTMLNode) -> HTMLNode? {
+            for child in node.children where child.isElement {
+                for sel in parsedGroups {
+                    if matchesComplex(child, selector: sel, stopAt: root) {
+                        return child
+                    }
+                }
+                if let hit = visitFirst(child) {
+                    return hit
+                }
+            }
+            return nil
+        }
+        return visitFirst(root)
+    }
+
     static func selectFirst(_ rawSelector: String, in root: HTMLNode) -> HTMLNode? {
         let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -731,8 +972,16 @@ enum CSSSelectorEngine {
         let parsedGroups = groups.compactMap { parseComplexSelector($0) }
         guard !parsedGroups.isEmpty else { return nil }
 
-        if parsedGroups.contains(where: \.hasResultFilters) {
+        if parsedGroups.contains(where: { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }) {
             return select(rawSelector, in: root).first
+        }
+
+        if root.isElement {
+            for sel in parsedGroups where sel.parts.first?.combinator == nil {
+                if matchesComplex(root, selector: sel, stopAt: root) {
+                    return root
+                }
+            }
         }
 
         func visitFirst(_ node: HTMLNode) -> HTMLNode? {
@@ -758,15 +1007,18 @@ enum CSSSelectorEngine {
         let parsedGroups = groups.compactMap { parseComplexSelector($0) }
         guard !parsedGroups.isEmpty else { return [] }
 
-        if parsedGroups.contains(where: \.hasResultFilters) {
+        if parsedGroups.contains(where: { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }) {
             var results: [HTMLNode] = []
             var seenIDs = Set<ObjectIdentifier>()
             for sel in parsedGroups {
                 let hits: [HTMLNode]
-                if sel.hasResultFilters {
+                if sel.hasResultFilters || sel.hasLeadingSiblingCombinator {
                     hits = selectComplexWithFilters(sel, in: root)
                 } else {
                     var sub: [HTMLNode] = []
+                    if root.isElement && sel.parts.first?.combinator == nil && matchesComplex(root, selector: sel, stopAt: root) {
+                        sub.append(root)
+                    }
                     func visitSub(_ node: HTMLNode) {
                         for ch in node.children where ch.isElement {
                             if matchesComplex(ch, selector: sel, stopAt: root) {
@@ -787,6 +1039,17 @@ enum CSSSelectorEngine {
 
         var results: [HTMLNode] = []
         var seenIDs = Set<ObjectIdentifier>()
+
+        if root.isElement {
+            for sel in parsedGroups where sel.parts.first?.combinator == nil {
+                if matchesComplex(root, selector: sel, stopAt: root) {
+                    if seenIDs.insert(ObjectIdentifier(root)).inserted {
+                        results.append(root)
+                    }
+                    break
+                }
+            }
+        }
 
         func visit(_ node: HTMLNode) {
             for child in node.children where child.isElement {
@@ -824,6 +1087,9 @@ enum CSSSelectorEngine {
                 return node.parent === stopAt
             }
             return true
+        }
+        if node === stopAt {
+            return false
         }
         guard let comb = current.combinator else { return true }
 
@@ -869,7 +1135,18 @@ enum CSSSelectorEngine {
         var bracketDepth = 0
         var parenDepth = 0
         var quote: Character? = nil
+        var escaped = false
         for ch in s {
+            if escaped {
+                cur.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                cur.append(ch)
+                escaped = true
+                continue
+            }
             if let q = quote {
                 cur.append(ch)
                 if ch == q { quote = nil }
@@ -939,6 +1216,10 @@ enum CSSSelectorEngine {
             var quote: Character? = nil
             while i < n {
                 let c = chars[i]
+                if c == "\\", i + 1 < n {
+                    i += 2
+                    continue
+                }
                 if let q = quote {
                     if c == q { quote = nil }
                     i += 1
@@ -957,7 +1238,7 @@ enum CSSSelectorEngine {
             let token = String(chars[start..<i])
             guard !token.isEmpty else { break }
             let simple = parseSimpleSelector(token)
-            let comb: Combinator? = parts.isEmpty ? (pendingCombinator == .child ? .child : nil) : (pendingCombinator ?? .descendant)
+            let comb: Combinator? = parts.isEmpty ? pendingCombinator : (pendingCombinator ?? .descendant)
             parts.append((combinator: comb, simple: simple))
             pendingCombinator = nil
         }
@@ -1008,14 +1289,22 @@ enum CSSSelectorEngine {
                 i += 1
                 let start = i
                 var q: Character? = nil
-                while i < n {
+                var bDepth = 1
+                while i < n && bDepth > 0 {
                     let ch = chars[i]
+                    if ch == "\\", i + 1 < n {
+                        i += 2
+                        continue
+                    }
                     if let curQ = q {
                         if ch == curQ { q = nil }
                     } else if ch == "\"" || ch == "'" {
                         q = ch
+                    } else if ch == "[" {
+                        bDepth += 1
                     } else if ch == "]" {
-                        break
+                        bDepth -= 1
+                        if bDepth == 0 { break }
                     }
                     i += 1
                 }
@@ -1033,9 +1322,23 @@ enum CSSSelectorEngine {
                     i += 1
                     let aStart = i
                     var depth = 1
+                    var q: Character? = nil
                     while i < n && depth > 0 {
-                        if chars[i] == "(" { depth += 1 }
-                        else if chars[i] == ")" { depth -= 1; if depth == 0 { break } }
+                        let ch = chars[i]
+                        if ch == "\\", i + 1 < n {
+                            i += 2
+                            continue
+                        }
+                        if let curQ = q {
+                            if ch == curQ { q = nil }
+                        } else if ch == "\"" || ch == "'" {
+                            q = ch
+                        } else if ch == "(" {
+                            depth += 1
+                        } else if ch == ")" {
+                            depth -= 1
+                            if depth == 0 { break }
+                        }
                         i += 1
                     }
                     pArg = String(chars[aStart..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1054,6 +1357,12 @@ enum CSSSelectorEngine {
                     sel.pseudos.append(.firstOfType)
                 case "last-of-type":
                     sel.pseudos.append(.lastOfType)
+                case "only-child":
+                    sel.pseudos.append(.onlyChild)
+                case "only-of-type":
+                    sel.pseudos.append(.onlyOfType)
+                case "empty":
+                    sel.pseudos.append(.empty)
                 case "nth-child":
                     if let arg = pArg?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                         if arg == "odd" {
@@ -1065,9 +1374,13 @@ enum CSSSelectorEngine {
                         } else if let nRange = arg.range(of: "n") {
                             let aPart = arg[..<nRange.lowerBound].trimmingCharacters(in: .whitespaces)
                             let bPart = arg[nRange.upperBound...].replacingOccurrences(of: " ", with: "")
-                            let step = aPart.isEmpty ? 1 : (Int(aPart) ?? 1)
+                            let step: Int = {
+                                if aPart.isEmpty || aPart == "+" { return 1 }
+                                if aPart == "-" { return -1 }
+                                return Int(aPart) ?? 1
+                            }()
                             let off = bPart.isEmpty ? 0 : (Int(bPart) ?? 0)
-                            if step > 0 {
+                            if step != 0 || off > 0 {
                                 sel.pseudos.append(.nthChildModulo(step: step, offset: off))
                             }
                         }
@@ -1080,14 +1393,56 @@ enum CSSSelectorEngine {
                     if let arg = pArg, let idx = Int(arg), idx >= 0 {
                         sel.resultFilters.append(.eq(idx))
                     }
-                case "contains", "containsown", "content":
+                case "gt":
+                    if let arg = pArg, let idx = Int(arg) {
+                        sel.resultFilters.append(.gt(idx))
+                    }
+                case "lt":
+                    if let arg = pArg, let idx = Int(arg) {
+                        sel.resultFilters.append(.lt(idx))
+                    }
+                case "contains":
                     if let arg = pArg {
-                        let unquoted = arg.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                        let unquoted = stripMatchingQuotes(arg)
                         if !unquoted.isEmpty { sel.pseudos.append(.containsText(unquoted)) }
+                    }
+                case "containsown":
+                    if let arg = pArg {
+                        let unquoted = stripMatchingQuotes(arg)
+                        if !unquoted.isEmpty { sel.pseudos.append(.containsOwnText(unquoted)) }
+                    }
+                case "containsdata":
+                    if let arg = pArg {
+                        let unquoted = stripMatchingQuotes(arg)
+                        if !unquoted.isEmpty { sel.pseudos.append(.containsDataText(unquoted)) }
+                    }
+                case "content":
+                    if let arg = pArg {
+                        let unquoted = stripMatchingQuotes(arg)
+                        let parts = unquoted.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                        if parts.count > 1 {
+                            sel.pseudos.append(.contentAny(parts))
+                        } else if let single = parts.first {
+                            sel.pseudos.append(.containsText(single))
+                        }
+                    }
+                case "matches":
+                    if let arg = pArg {
+                        let unquoted = stripMatchingQuotes(arg)
+                        if !unquoted.isEmpty { sel.pseudos.append(.matchesRegex(unquoted, ownOnly: false)) }
+                    }
+                case "matchesown":
+                    if let arg = pArg {
+                        let unquoted = stripMatchingQuotes(arg)
+                        if !unquoted.isEmpty { sel.pseudos.append(.matchesRegex(unquoted, ownOnly: true)) }
+                    }
+                case "has":
+                    if let arg = pArg, !arg.isEmpty {
+                        sel.pseudos.append(.hasSelector(arg))
                     }
                 case "not":
                     if let arg = pArg, !arg.isEmpty {
-                        sel.pseudos.append(.notSimple(parseSimpleSelector(arg)))
+                        sel.pseudos.append(.notSelector(arg))
                     }
                 default:
                     break
@@ -1099,20 +1454,69 @@ enum CSSSelectorEngine {
         return sel
     }
 
-    private static func parseAttrCheck(_ raw: String) -> AttrCheck? {
-        guard !raw.isEmpty else { return nil }
-        let ops: [(String, AttrOp)] = [("^=", .prefix), ("$=", .suffix), ("*=", .contains), ("~=", .word), ("=", .equals)]
-        for (tok, op) in ops {
-            if let range = raw.range(of: tok) {
-                let name = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-                let val = String(raw[range.upperBound...])
-                    .trimmingCharacters(in: .whitespaces)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                guard !name.isEmpty else { return nil }
-                return AttrCheck(name: name, op: op, value: val)
-            }
+    private static func stripMatchingQuotes(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.count >= 2, (t.first == "\"" && t.last == "\"") || (t.first == "'" && t.last == "'") {
+            return String(t.dropFirst().dropLast())
         }
-        return AttrCheck(name: raw, op: .exists, value: "")
+        return t
+    }
+
+    private static func parseAttrCheck(_ raw: String) -> AttrCheck? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("^") && !trimmed.contains("=") {
+            let pfx = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            guard !pfx.isEmpty else { return nil }
+            return AttrCheck(name: pfx, op: .attrPrefix, value: "", caseInsensitive: false)
+        }
+        var inQuote: Character? = nil
+        var eqIdx: String.Index? = nil
+        var cur = trimmed.startIndex
+        while cur < trimmed.endIndex {
+            let ch = trimmed[cur]
+            if let q = inQuote {
+                if ch == q { inQuote = nil }
+            } else if ch == "\"" || ch == "'" {
+                inQuote = ch
+            } else if ch == "=" {
+                eqIdx = cur
+                break
+            }
+            cur = trimmed.index(after: cur)
+        }
+        if let eq = eqIdx {
+            var opStart = eq
+            var op: AttrOp = .equals
+            if eq > trimmed.startIndex {
+                let prev = trimmed.index(before: eq)
+                switch trimmed[prev] {
+                case "^": op = .prefix; opStart = prev
+                case "$": op = .suffix; opStart = prev
+                case "*": op = .contains; opStart = prev
+                case "~": op = .wordOrRegex; opStart = prev
+                case "|": op = .dashPrefix; opStart = prev
+                case "!": op = .notEquals; opStart = prev
+                default: break
+                }
+            }
+            let name = String(trimmed[..<opStart]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { return nil }
+            var rhs = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            var caseInsensitive = false
+            // Detect CSS4 `[attr="val" i]` / `[attr='val' i]` / `[attr=val i]`
+            if rhs.count >= 3,
+               (rhs.hasSuffix(" i") || rhs.hasSuffix(" I") || rhs.hasSuffix("\ti") || rhs.hasSuffix("\tI")) {
+                let withoutFlag = String(rhs.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                if !withoutFlag.isEmpty {
+                    rhs = withoutFlag
+                    caseInsensitive = true
+                }
+            }
+            let val = stripMatchingQuotes(rhs)
+            return AttrCheck(name: name, op: op, value: val, caseInsensitive: caseInsensitive)
+        }
+        return AttrCheck(name: trimmed, op: .exists, value: "", caseInsensitive: false)
     }
 }
 

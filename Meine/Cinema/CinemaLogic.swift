@@ -1365,4 +1365,13 @@ actor EpisodeStreamPrewarmCache {
         cachedVax.removeValue(forKey: detailURL)
         cachedVBook.removeValue(forKey: detailURL)
     }
+
+    func clearAll() {
+        for (_, t) in inFlightVax { t.cancel() }
+        for (_, t) in inFlightVBook { t.cancel() }
+        inFlightVax.removeAll()
+        inFlightVBook.removeAll()
+        cachedVax.removeAll()
+        cachedVBook.removeAll()
+    }
 }

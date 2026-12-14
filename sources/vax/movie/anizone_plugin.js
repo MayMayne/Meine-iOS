@@ -212,10 +212,13 @@ function subtitleDataUri(sub) {
 
 function parseMovieDetail(htmlResponse, url) {
     var title = (htmlResponse.match(/<title>([^<]+)/i) || ["", "Anime"])[1].replace(/\s*[—|-]\s*AniZone.*/i, "").trim();
-    var eps = [], re = /(?:href|:href)=["']((?:https?:\/\/anizone\.to)?\/anime\/[^"']+)["']/gi, m, seen = {};
+    var eps = [], re = /(?:href|:href)=["']((?:https?:\/\/anizone\.to)?\/anime\/[^/"'?\s]+\/\d+[^"']*)["']/gi, m, seen = {};
     while ((m = re.exec(htmlResponse || "")) !== null) {
-        var id = absoluteUrl(m[1]); if (seen[id]) continue; seen[id] = true;
-        var ep = id.match(/\/([^/]+)\/(\d+)(?:\?|$)/); eps.push({ id: id, name: ep ? "Tập " + ep[2] : "Xem", slug: m[1] });
+        var id = absoluteUrl(m[1]).replace(/#.*$/, "");
+        if (!id || id === url || seen[id]) continue;
+        seen[id] = true;
+        var ep = id.match(/\/([^/]+)\/(\d+)(?:\?|$)/);
+        eps.push({ id: id, name: ep ? "Tập " + ep[2] : "Xem", slug: m[1] });
     }
     if (!eps.length) eps.push({ id: url, name: "Xem", slug: url });
     return JSON.stringify({ id: url, title: clean(title), posterUrl: "", backdropUrl: "", description: "", quality: "HD", year: "", episode_current: eps.length + " tập", servers: [{ name: "AniZone", episodes: eps }], duration: "", casts: "", director: "", country: "", lang: "SUB", extra: "" });

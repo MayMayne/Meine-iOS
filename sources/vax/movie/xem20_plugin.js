@@ -144,6 +144,17 @@ function _loginSharedAccount() {
   });
   if (!r2) return "";
   _extractCookiesFromRes(r2, jar);
+  try {
+    if (typeof getCookie === "function") {
+      var natCk = String(getCookie(BASE) || "").trim();
+      if (natCk && natCk.indexOf("=") !== -1) {
+        natCk.split(/;\s*/).forEach(function(part) {
+          var eq = part.indexOf("=");
+          if (eq > 0) jar[part.substring(0, eq).trim()] = part.substring(eq + 1).trim();
+        });
+      }
+    }
+  } catch (eNat) {}
 
   var finalCookie = _cookieJarToString(jar);
   if (finalCookie && finalCookie.indexOf("phimhdchill-session") !== -1) {
@@ -527,10 +538,11 @@ function parseDetailResponse(html, apiUrl, datasend) {
   }
   if (!token) { console.error("✗ no token"); return JSON.stringify({ url: "", isEmbed: false }); }
 
-  // 4. POST
+  // 4. POST (noRedirect: true để lấy chính xác Location: https://downfshare.top/x/... hoặc phát hiện redirect hết quota)
   console.log("POST:", payload.a);
   var rPost = httpRequest(payload.a, {
     method: "POST",
+    noRedirect: true,
     headers: {
       "User-Agent": UA,
       "Cookie": cookie,
@@ -545,9 +557,13 @@ function parseDetailResponse(html, apiUrl, datasend) {
   console.log("POST status:", rPost.status, "len:", rPost.body ? rPost.body.length : 0);
 
   var dfHtml = rPost.body || "";
+  var locHdr = "";
+  if (rPost.headers) locHdr = rPost.headers.location || rPost.headers.Location || "";
   var dfUrl = "";
-  if (rPost.headers) dfUrl = rPost.headers.location || rPost.headers.Location || "";
-  if (!dfUrl && dfHtml) { var um = dfHtml.match(/(https:\/\/downfshare\.top\/x\/[a-f0-9]+)/); if (um) dfUrl = um[1]; }
+  if (locHdr && locHdr.indexOf("downfshare.") !== -1) {
+    dfUrl = locHdr;
+  }
+  if (!dfUrl && dfHtml) { var um = dfHtml.match(/(https:\/\/downfshare\.top\/x\/[a-f0-9]+)/i); if (um) dfUrl = um[1]; }
 
   if (dfHtml.indexOf("downloadBtn") === -1 && dfUrl) {
     var rDf = httpRequest(dfUrl, {
@@ -561,11 +577,16 @@ function parseDetailResponse(html, apiUrl, datasend) {
     if (rDf && rDf.body) dfHtml = rDf.body;
   }
 
-  // Check limit
-  if (dfHtml.indexOf("giới hạn tải hôm nay") !== -1) {
-    console.error("✗ downfshare 50GB/ngày");
-    toast("Đã đạt giới hạn 50GB/ngày của downfshare.top. Thử lại sau 0h hoặc đổi IP.");
-    return JSON.stringify({ url: "", isEmbed: false });
+  // Check limit (cả từ downfshare.top hoặc khi tài khoản dùng chung hết lượt getlink và redirect ngược về xem20.net)
+  var redirectedBackToOrigin = locHdr && locHdr.indexOf("downfshare.") === -1 && (locHdr.indexOf("xem20.") !== -1 || locHdr.charAt(0) === "/");
+  if (dfHtml.indexOf("giới hạn tải hôm nay") !== -1 || redirectedBackToOrigin) {
+    console.error("✗ downfshare/xem20 quota");
+    toast("Tài khoản dùng chung Xem20 đã hết băng thông hôm nay — mở trang Web để đăng nhập tài khoản cá nhân.");
+    return JSON.stringify({
+      url: payload.m || (BASE + "/login"),
+      isEmbed: true,
+      headers: { "User-Agent": UA, "Referer": BASE + "/" }
+    });
   }
 
   // 5. Trích link

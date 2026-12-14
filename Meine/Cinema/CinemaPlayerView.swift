@@ -38,6 +38,9 @@ struct CinemaPlayerView: View {
     @State private var usingWebPlayer: Bool = false
     @State private var webPlayerLoading: Bool = false
     @State private var webPlayerReloadToken: Int = 0
+    @State private var webTopBarCollapsed: Bool = false
+    @State private var suppressedNativePromotionWebKeys: Set<String> = []
+    @State private var sourceAuthSheetTarget: (url: URL, title: String)? = nil
 
     private var effectiveMirrors: [String] {
         var seen: Set<String> = []
@@ -84,7 +87,7 @@ struct CinemaPlayerView: View {
     @State private var colorTintEnabled = false
 
     private enum CinemaModal: String, Identifiable {
-        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, subtitleEditor, channels, reverseImageSearch, googleDriveAuth, googleDrivePreview
+        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, subtitleEditor, channels, reverseImageSearch, googleDriveAuth, googleDrivePreview, sourceAuthWeb
         var id: String { rawValue }
     }
 
@@ -290,14 +293,16 @@ struct CinemaPlayerView: View {
 
                 if usingWebPlayer, !webPlayerCandidates.isEmpty {
                     let safeIdx = min(max(activeWebCandidateIndex, 0), webPlayerCandidates.count - 1)
+                    let activeCandidate = webPlayerCandidates[safeIdx]
+                    let promotionAllowed = !suppressedNativePromotionWebKeys.contains(activeCandidate.url)
                     ZStack {
                         CinemaWebPlayerView(
-                            candidate: webPlayerCandidates[safeIdx],
+                            candidate: activeCandidate,
                             reloadToken: webPlayerReloadToken,
                             isLoading: $webPlayerLoading,
-                            onPromoteToNativeStream: { promotedURL, promotedHeaders in
+                            onPromoteToNativeStream: promotionAllowed ? { promotedURL, promotedHeaders in
                                 promoteWebPlayerStreamToNative(url: promotedURL, headers: promotedHeaders)
-                            }
+                            } : nil
                         )
                         .frame(width: fullSize.width, height: fullSize.height)
 
@@ -313,7 +318,12 @@ struct CinemaPlayerView: View {
                     .frame(width: fullSize.width, height: fullSize.height)
 
                     VStack {
-                        webPlayerTopBar(insets: insets)
+                        HStack {
+                            webPlayerTopBar(insets: insets)
+                            if webTopBarCollapsed {
+                                Spacer(minLength: 0)
+                            }
+                        }
                         Spacer()
                     }
                     .frame(width: fullSize.width, height: fullSize.height)
@@ -574,6 +584,29 @@ struct CinemaPlayerView: View {
             } else {
                 ContentUnavailableView("Không tìm thấy tệp Google Drive", systemImage: "exclamationmark.triangle")
             }
+        case .sourceAuthWeb:
+            if let authTarget = sourceAuthSheetTarget ?? resolveSourceAuthWebTarget().map({ ($0.url, activeItem.title) }) {
+                SourceWebViewSheet(
+                    url: authTarget.0,
+                    title: authTarget.1,
+                    onCookiesSynced: {
+                        WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
+                        let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                        if usingWebPlayer {
+                            webPlayerReloadToken += 1
+                        } else {
+                            boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                        }
+                    },
+                    onPlayDetectedStream: { detectedURL, detectedHeaders in
+                        activeModal = nil
+                        usingWebPlayer = true
+                        promoteWebPlayerStreamToNative(url: detectedURL, headers: detectedHeaders)
+                    }
+                )
+            } else {
+                ContentUnavailableView("Không có trang gốc để xác thực", systemImage: "globe.badge.chevron.backward")
+            }
         }
     }
 
@@ -696,19 +729,57 @@ struct CinemaPlayerView: View {
 
     // MARK: - Video Stage (True Edge-to-Edge Full-Screen Fill + Real-Time Color Grading + Banner Edge Matte Mask)
 
+    private func sanitizeHTMLWebTargetURL(_ candidate: URL) -> URL {
+        let lowerPath = candidate.path.lowercased()
+        if lowerPath.contains("/ajax/")
+            || lowerPath.hasPrefix("/api/")
+            || lowerPath.contains("/wp-admin/admin-ajax.php")
+            || lowerPath.hasSuffix(".json")
+            || lowerPath.hasSuffix(".m3u8")
+            || lowerPath.hasSuffix(".mp4") {
+            if let scheme = candidate.scheme, let host = candidate.host {
+                let portPart = candidate.port.map { ":\($0)" } ?? ""
+                if let root = URL(string: "\(scheme)://\(host)\(portPart)/") {
+                    return root
+                }
+            }
+        }
+        return candidate
+    }
+
+    private func resolveSourceAuthWebTarget() -> (url: URL, authInfo: VaxUpstreamEngine.VaxAuthChallengeInfo?)? {
+        let src = app.source(byID: sourceID)
+        let safeIdx = min(max(activeWebCandidateIndex, 0), max(0, webPlayerCandidates.count - 1))
+        let webCandURL: URL? = webPlayerCandidates.indices.contains(safeIdx)
+            ? URL(string: webPlayerCandidates[safeIdx].url)
+            : nil
+        let chapterWebURL = UpstreamRunner.webURL(forChapter: activeItem, in: src)
+        let sourceHomeURL = src.flatMap { UpstreamRunner.webURL(forSource: $0) }
+        guard let rawURL = webCandURL ?? chapterWebURL ?? sourceHomeURL,
+              let scheme = rawURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        let cleanPageURL = sanitizeHTMLWebTargetURL(rawURL)
+        let authInfo = VaxUpstreamEngine.lastAuthChallenge(forURL: cleanPageURL)
+            ?? (rawURL.host.flatMap { VaxUpstreamEngine.lastAuthChallenge(forHost: $0) })
+        let targetURL = authInfo?.loginURL ?? cleanPageURL
+        return (targetURL, authInfo)
+    }
+
     @ViewBuilder
     private func cinemaErrorRecoveryActions(showVLCFallback: Bool) -> some View {
         let hasDriveID = activeGoogleDriveFileIdentity != nil
         let isDriveQuotaOrAuth = hasDriveID
             && GoogleDriveAuthSession.isGoogleDriveQuotaOrAuthError(playbackErrorMessage)
         let currentlyVLC = host.usingVLC || effectiveEngineMode == .ffmpegVLC
+        let sourceAuth = hasDriveID ? nil : resolveSourceAuthWebTarget()
 
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
                     HapticTap.selection()
-                    VaxJSRuntime.shared.clearScriptCache()
-                    VaxUpstreamEngine.clearDeadHosts()
+                    WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
                     let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
                     boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
                 } label: {
@@ -750,20 +821,50 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            if !webPlayerCandidates.isEmpty {
-                Button {
-                    HapticTap.selection()
-                    activateWebPlayerFallback()
-                } label: {
-                    Label("Mở trình phát Web", systemImage: "safari.fill")
+            HStack(spacing: 10) {
+                if !webPlayerCandidates.isEmpty {
+                    Button {
+                        HapticTap.selection()
+                        activateWebPlayerFallback()
+                    } label: {
+                        Label("Mở trình phát Web", systemImage: "safari.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(hudCyan.opacity(0.90), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let sourceAuth {
+                    Button {
+                        HapticTap.selection()
+                        sourceAuthSheetTarget = (sourceAuth.url, activeItem.title)
+                        presentModal(.sourceAuthWeb)
+                    } label: {
+                        Label(
+                            sourceAuth.authInfo?.requiresAccountLogin == true
+                                ? "Đăng nhập nguồn"
+                                : (sourceAuth.authInfo != nil ? "Xác thực Cloudflare" : "Mở trang gốc Web"),
+                            systemImage: sourceAuth.authInfo != nil ? "lock.shield.fill" : "globe"
+                        )
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .frame(minHeight: 44)
-                        .background(hudCyan.opacity(0.90), in: Capsule())
+                        .background(
+                            (sourceAuth.authInfo != nil && webPlayerCandidates.isEmpty)
+                                ? hudCyan.opacity(0.90)
+                                : Color.white.opacity(0.20),
+                            in: Capsule()
+                        )
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
                         .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
 
             let strictSiblings = exactSiblingEditionMatches.filter { $0.item.id != activeItem.id }
@@ -841,7 +942,12 @@ struct CinemaPlayerView: View {
         }
         hardsubOCR.stopAll()
         host.stopAll()
-        activeWebCandidateIndex = min(max(candidateIndex, 0), max(0, webPlayerCandidates.count - 1))
+        let nextIdx = min(max(candidateIndex, 0), max(0, webPlayerCandidates.count - 1))
+        if cachedResolvedPlayURL != nil, webPlayerCandidates.indices.contains(nextIdx) {
+            // Prevent infinite WKWebView <-> AVPlayer promotion ping-pong when a promoted native URL just failed!
+            suppressedNativePromotionWebKeys.insert(webPlayerCandidates[nextIdx].url)
+        }
+        activeWebCandidateIndex = nextIdx
         isResolvingStream = false
         playbackErrorMessage = nil
         usingWebPlayer = true
@@ -855,121 +961,193 @@ struct CinemaPlayerView: View {
     private func webPlayerTopBar(insets: EdgeInsets) -> some View {
         let safeIdx = min(max(activeWebCandidateIndex, 0), max(0, webPlayerCandidates.count - 1))
         let strictSiblings = exactSiblingEditionMatches
-        HStack(spacing: 10) {
-            Button {
-                HapticTap.light()
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
+        let authTarget = resolveSourceAuthWebTarget()
 
-            Text(activeItem.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if webPlayerCandidates.count > 1 || strictSiblings.count > 1 || cachedResolvedPlayURL != nil {
-                Menu {
-                    if webPlayerCandidates.count > 1 {
-                        Section("Trình phát Web") {
-                            ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
-                                Button {
-                                    HapticTap.selection()
-                                    activeWebCandidateIndex = idx
-                                } label: {
-                                    if idx == safeIdx {
-                                        Label(cand.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(cand.title)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if strictSiblings.count > 1 {
-                        Section("Server khác") {
-                            ForEach(strictSiblings, id: \.item.id) { pair in
-                                Button {
-                                    HapticTap.selection()
-                                    if pair.item.id != activeItem.id {
-                                        switchToEdition(pair.item, label: pair.edition)
-                                    }
-                                } label: {
-                                    if pair.item.id == activeItem.id {
-                                        Label(pair.edition, systemImage: "checkmark")
-                                    } else {
-                                        Text(pair.edition)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if cachedResolvedPlayURL != nil {
-                        Button {
-                            HapticTap.selection()
-                            usingWebPlayer = false
-                            app.cinemaSession.usingWebPlayer = false
-                            boot(for: activeItem, forceReload: true, preserveDiskCache: true)
-                        } label: {
-                            Label("Thử lại trình phát gốc", systemImage: "play.tv")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "server.rack")
-                            .font(.caption.weight(.semibold))
-                        Text(webPlayerCandidates.indices.contains(safeIdx) ? webPlayerCandidates[safeIdx].title : "Server")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.18), in: Capsule())
-                }
-            }
-
-            Button {
-                HapticTap.light()
-                webPlayerReloadToken += 1
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Tải lại trình phát Web")
-
-            if !cachedLiveChannelPool.isEmpty || cachedNextEpisode != nil {
+        if webTopBarCollapsed {
+            HStack(spacing: 4) {
                 Button {
                     HapticTap.light()
-                    presentModal(.channels)
+                    dismiss()
                 } label: {
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 16, weight: .semibold))
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Quay lại")
+
+                Button {
+                    HapticTap.light()
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        webTopBarCollapsed = false
+                    }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Mở thanh điều khiển trình phát Web")
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(.ultraThinMaterial.opacity(0.78), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+            .padding(.top, max(insets.top + 6, 12))
+            .padding(.leading, 14)
+        } else {
+            HStack(spacing: 10) {
+                Button {
+                    HapticTap.light()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+
+                Text(activeItem.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if webPlayerCandidates.count > 1 || strictSiblings.count > 1 || cachedResolvedPlayURL != nil || authTarget != nil {
+                    Menu {
+                        if webPlayerCandidates.count > 1 {
+                            Section("Trình phát Web") {
+                                ForEach(Array(webPlayerCandidates.enumerated()), id: \.offset) { idx, cand in
+                                    Button {
+                                        HapticTap.selection()
+                                        activeWebCandidateIndex = idx
+                                    } label: {
+                                        if idx == safeIdx {
+                                            Label(cand.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(cand.title)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if strictSiblings.count > 1 {
+                            Section("Server khác") {
+                                ForEach(strictSiblings, id: \.item.id) { pair in
+                                    Button {
+                                        HapticTap.selection()
+                                        if pair.item.id != activeItem.id {
+                                            switchToEdition(pair.item, label: pair.edition)
+                                        }
+                                    } label: {
+                                        if pair.item.id == activeItem.id {
+                                            Label(pair.edition, systemImage: "checkmark")
+                                        } else {
+                                            Text(pair.edition)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Section("Tiện ích Web") {
+                            if let authTarget {
+                                Button {
+                                    HapticTap.selection()
+                                    sourceAuthSheetTarget = (authTarget.url, activeItem.title)
+                                    presentModal(.sourceAuthWeb)
+                                } label: {
+                                    Label(
+                                        authTarget.authInfo?.requiresAccountLogin == true
+                                            ? "Đăng nhập nguồn / Bắt luồng"
+                                            : "Xác thực Web / Bắt luồng gốc",
+                                        systemImage: "person.badge.key.fill"
+                                    )
+                                }
+                            }
+                            if cachedResolvedPlayURL != nil {
+                                Button {
+                                    HapticTap.selection()
+                                    suppressedNativePromotionWebKeys.removeAll()
+                                    usingWebPlayer = false
+                                    app.cinemaSession.usingWebPlayer = false
+                                    boot(for: activeItem, forceReload: true, preserveDiskCache: true)
+                                } label: {
+                                    Label("Thử lại trình phát gốc", systemImage: "play.tv")
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "server.rack")
+                                .font(.caption.weight(.semibold))
+                            Text(webPlayerCandidates.indices.contains(safeIdx) ? webPlayerCandidates[safeIdx].title : "Server")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.18), in: Capsule())
+                    }
+                }
+
+                Button {
+                    HapticTap.light()
+                    webPlayerReloadToken += 1
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Danh sách tập")
+                .accessibilityLabel("Tải lại trình phát Web")
+
+                if !cachedLiveChannelPool.isEmpty || cachedNextEpisode != nil {
+                    Button {
+                        HapticTap.light()
+                        presentModal(.channels)
+                    } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Danh sách tập")
+                }
+
+                Button {
+                    HapticTap.light()
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        webTopBarCollapsed = true
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Thu gọn thanh trên")
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+            .padding(.top, max(insets.top + 6, 12))
+            .padding(.horizontal, 14)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
-        .padding(.top, max(insets.top + 6, 12))
-        .padding(.horizontal, 14)
     }
 
     @ViewBuilder
@@ -4785,11 +4963,19 @@ struct CinemaPlayerView: View {
 
     private static func isStandaloneFullTitle(_ normalized: String) -> Bool {
         switch normalized {
-        case "full", "hd", "fhd", "full hd", "phim le", "movie", "ban full", "tap full":
+        case "full", "hd", "fhd", "full hd", "phim le", "movie", "ban full", "tap full",
+             "1080p", "720p", "4k", "2160p", "480p", "cam", "hdcam", "vietsub", "thuyet minh", "long tieng":
             return true
         default:
             return false
         }
+    }
+
+    private static func isTrailerOrPreviewTitle(_ normalized: String) -> Bool {
+        normalized.contains("trailer")
+            || normalized.contains("preview")
+            || normalized.contains("teaser")
+            || normalized.contains("behind")
     }
 
     /// Matches the exact same episode across sibling language/server editions (`#Vietsub` <-> `#Thuyết minh`),
@@ -4805,7 +4991,12 @@ struct CinemaPlayerView: View {
         let activeResolvedEp = activeExplicitEp ?? RealSkipDetector.extractEpisodeNumber(from: activeItem)
         let activeSeason = activeItem.season
         let activeNormTitle = Self.normalizedEpisodeMatchTitle(activeItem.title)
-        let activeIsStandaloneFull = (activeResolvedEp == nil) && Self.isStandaloneFullTitle(activeNormTitle)
+        let activeIsTrailer = Self.isTrailerOrPreviewTitle(activeNormTitle)
+        let activeIsStandaloneFull = (activeResolvedEp == nil) && !activeIsTrailer && Self.isStandaloneFullTitle(activeNormTitle)
+        let activeEditionRows = rows.filter {
+            ($0.edition ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == (activeItem.edition ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let activeIsSingleMovieRow = (activeResolvedEp == nil) && !activeIsTrailer && activeEditionRows.count == 1
 
         var matches: [(edition: String, item: CatalogItem)] = []
         for ed in editions {
@@ -4831,6 +5022,7 @@ struct CinemaPlayerView: View {
                     return candEp == targetEp
                 }
             } else {
+                let candidateIsSingleMovieRow = edItems.count == 1
                 matchedCandidate = edItems.first { cand in
                     if let s1 = activeSeason, let s2 = cand.season, s1 != s2 {
                         return false
@@ -4838,10 +5030,14 @@ struct CinemaPlayerView: View {
                     let candEp = cand.episode ?? RealSkipDetector.extractEpisodeNumber(from: cand)
                     guard candEp == nil else { return false }
                     let candNorm = Self.normalizedEpisodeMatchTitle(cand.title)
+                    let candIsTrailer = Self.isTrailerOrPreviewTitle(candNorm)
                     if !activeNormTitle.isEmpty && candNorm == activeNormTitle {
                         return true
                     }
-                    if activeIsStandaloneFull && Self.isStandaloneFullTitle(candNorm) {
+                    if !candIsTrailer && activeIsStandaloneFull && Self.isStandaloneFullTitle(candNorm) {
+                        return true
+                    }
+                    if !candIsTrailer && activeIsSingleMovieRow && candidateIsSingleMovieRow {
                         return true
                     }
                     return false
@@ -4922,7 +5118,7 @@ struct CinemaPlayerView: View {
                     mirrorMimeType = resolvedMirror.mimeType
                 }
             }
-        } else if rawMirror.hasPrefix("vbook://chap|") {
+        } else if rawMirror.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(rawMirror) {
             if let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: rawMirror) {
                 guard bootGeneration == gen else { return }
                 if let sm = resolvedVBook.skipMarkers, !sm.isEmpty {
@@ -5687,6 +5883,7 @@ struct CinemaPlayerView: View {
         webPlayerCandidates = []
         activeWebCandidateIndex = 0
         webPlayerLoading = false
+        webTopBarCollapsed = false
         externalSubtitleTracks = []
         selectedExternalSubtitleURL = nil
         embeddedLegibleTranslatedText = nil
@@ -5697,8 +5894,10 @@ struct CinemaPlayerView: View {
         let prevResolvedURL = (cachedResolvedPlayURLItemID == target.id) ? cachedResolvedPlayURL : nil
         if cachedResolvedPlayURLItemID != nil && cachedResolvedPlayURLItemID != target.id {
             sessionEngineOverride = nil
+            suppressedNativePromotionWebKeys.removeAll()
         } else if forceReload {
             sessionEngineOverride = nil
+            suppressedNativePromotionWebKeys.removeAll()
         }
         if lastKnownDriveIdentity?.itemID != target.id {
             lastKnownDriveIdentity = nil
@@ -7860,7 +8059,7 @@ struct CinemaPlayerView: View {
                                         mirrorMimeType = resolvedMirror.mimeType
                                     }
                                 }
-                            } else if rawMirror.hasPrefix("vbook://chap|") {
+                            } else if rawMirror.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(rawMirror) {
                                 if let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: rawMirror) {
                                     guard !Task.isCancelled && bootGeneration == failGen else { break }
                                     if let sm = resolvedVBook.skipMarkers, !sm.isEmpty {
@@ -8728,12 +8927,18 @@ struct CinemaPlayerView: View {
 
     /// Final-stage VOD auto-recovery when native streams & mirrors fail:
     /// 1) Switches to embedded WebView player if `webPlayerCandidates` are available.
-    /// 2) Otherwise switches to the next untried exact same-episode sibling server (never jumping Tập 1 -> Tập 5!).
+    /// 2) Otherwise switches to at most 2 untried exact same-episode sibling servers (never jumping Tập 1 -> Tập 5,
+    ///    and short-circuiting immediately if the source host itself is gated by an active login / Cloudflare challenge).
     private func tryTerminalWebOrSiblingFailover(resumeSec: Double) -> Bool {
         if !webPlayerCandidates.isEmpty && !usingWebPlayer {
             PlaybackBandwidthGate.setActive(false)
             activateWebPlayerFallback(reasonHUD: "Luồng gốc lỗi — tự chuyển trình phát Web nhúng")
             return true
+        }
+        // Cap automatic sibling failover at 2 backup servers (initial + 2 backups = 3 item IDs) and skip if same host is CF/login-challenged
+        guard triedEditionItemIDs.count < 3 else { return false }
+        if resolveSourceAuthWebTarget()?.authInfo != nil {
+            return false
         }
         let siblings = exactSiblingEditionMatches
         if let nextSibling = siblings.first(where: { pair in

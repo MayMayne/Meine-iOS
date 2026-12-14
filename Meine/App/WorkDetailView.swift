@@ -116,12 +116,19 @@ struct WorkDetailView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 } else if detailLoadFailed {
+                                    let fallbackWebURL = UpstreamRunner.webURL(forWork: work, in: source)
+                                    let authInfo = fallbackWebURL.flatMap { VaxUpstreamEngine.lastAuthChallenge(forURL: $0) }
+                                    let authTargetURL = authInfo?.loginURL ?? fallbackWebURL
                                     VStack(alignment: .leading, spacing: 8) {
                                         HStack(spacing: 10) {
-                                            Image(systemName: "wifi.exclamationmark")
+                                            Image(systemName: authInfo != nil ? "lock.shield.fill" : "wifi.exclamationmark")
                                                 .font(.subheadline)
                                                 .foregroundStyle(.orange)
-                                            Text("Không thể tải chi tiết tập/chương từ nguồn.")
+                                            Text(authInfo?.requiresAccountLogin == true
+                                                ? "Nguồn này yêu cầu đăng nhập tài khoản để tải danh sách tập."
+                                                : (authInfo != nil
+                                                    ? "Nguồn đang bật xác thực chống bot / Cloudflare."
+                                                    : "Không thể tải chi tiết tập/chương từ nguồn."))
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                             Spacer(minLength: 4)
@@ -129,24 +136,19 @@ struct WorkDetailView: View {
                                         HStack(spacing: 10) {
                                             Button("Thử lại") {
                                                 HapticTap.light()
-                                                VaxJSRuntime.shared.clearScriptCache()
-                                                VaxJSRuntime.shared.evictAllPooledContexts()
-                                                VaxUpstreamEngine.clearDeadHosts()
-                                                VBookJSRuntime.clearFastFetchCache()
-                                                SharedDeadHostCache.shared.clearAll()
+                                                WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
                                                 Task {
-                                                    await VBookHomeTabCache.shared.clearAll()
                                                     await hydrateIfNeeded(force: true)
                                                 }
                                             }
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(sourceAccent)
 
-                                            if let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
+                                            if let targetURL = authTargetURL {
                                                 Text("·").font(.caption).foregroundStyle(.tertiary)
-                                                Button("Mở trang gốc WebView") {
+                                                Button(authInfo?.requiresAccountLogin == true ? "Đăng nhập nguồn" : "Xác thực / Mở WebView") {
                                                     HapticTap.light()
-                                                    webViewTarget = WebSheetTarget(url: webURL, title: work.title)
+                                                    webViewTarget = WebSheetTarget(url: targetURL, title: work.title)
                                                 }
                                                 .font(.caption.weight(.semibold))
                                                 .foregroundStyle(.primary)
@@ -179,22 +181,51 @@ struct WorkDetailView: View {
         .toolbarColorScheme(scheme, for: .navigationBar)
         .toolbar {
             if let work, let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
+                let authInfo = VaxUpstreamEngine.lastAuthChallenge(forURL: webURL)
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         HapticTap.light()
-                        webViewTarget = WebSheetTarget(url: webURL, title: work.title)
+                        let openURL = (detailLoadFailed ? authInfo?.loginURL : nil) ?? webURL
+                        webViewTarget = WebSheetTarget(url: openURL, title: work.title)
                     } label: {
-                        Image(systemName: "globe")
+                        Image(systemName: authInfo != nil ? "person.badge.key.fill" : "globe")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .accessibilityLabel("Mở trang gốc trong WebView")
+                    .accessibilityLabel(authInfo != nil ? "Đăng nhập / Xác thực nguồn trong WebView" : "Mở trang gốc trong WebView")
                 }
             }
         }
         .sheet(item: $webViewTarget) { target in
-            SourceWebViewSheet(url: target.url, title: target.title) {
-                Task { await hydrateIfNeeded(force: true) }
-            }
+            SourceWebViewSheet(
+                url: target.url,
+                title: target.title,
+                onCookiesSynced: {
+                    WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
+                    Task { await hydrateIfNeeded(force: true) }
+                },
+                onPlayDetectedStream: (work?.kind == .cinema || work?.kind == .shortFilm) ? { detectedURL, detectedHeaders in
+                    guard let currentWork = work else { return }
+                    webViewTarget = nil
+                    if !detectedHeaders.isEmpty {
+                        if let h = detectedURL.host {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: h,
+                                headers: detectedHeaders,
+                                allowHTTP: detectedURL.scheme?.lowercased() == "http",
+                                sourceID: sourceID.rawValue
+                            )
+                        }
+                        CloudHTTPAuthRegistry.shared.register(
+                            urlPrefix: detectedURL.absoluteString,
+                            headers: detectedHeaders,
+                            sourceID: sourceID.rawValue
+                        )
+                    }
+                    var directItem = currentWork.primaryItem
+                    directItem.streamURL = detectedURL.absoluteString
+                    onOpenItem(sourceID, directItem, nil)
+                } : nil
+            )
         }
         .hidesMeineTabBar()
         .environment(\.colorScheme, scheme)

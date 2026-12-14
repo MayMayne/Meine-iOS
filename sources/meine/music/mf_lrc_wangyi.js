@@ -851,6 +851,47 @@ module.exports = {
       return res || { isEnd: true, data: [] };
     };
   }
+  var origGetLyric = mod.getLyric;
+  mod.getLyric = async function (musicItem) {
+    if (!musicItem) return { rawLrc: "" };
+    try {
+      if (musicItem.id && typeof origGetLyric === "function") {
+        var lr = await origGetLyric(musicItem);
+        if (lr && (lr.rawLrc || lr.lyric)) return lr;
+      }
+    } catch (e) {}
+    var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
+    var wyId = musicItem.id && /^\d+$/.test(String(musicItem.id)) ? String(musicItem.id) : "";
+    if (!wyId && (musicItem.title || musicItem.artist)) {
+      try {
+        var q = String((musicItem.title || "") + " " + (musicItem.artist || "")).trim();
+        var sr = await axiosRef.post(
+          "https://music.163.com/api/cloudsearch/pc",
+          "s=" + encodeURIComponent(q) + "&type=1&offset=0&limit=5",
+          { headers: { "User-Agent": UA, "Referer": "https://music.163.com/", "Content-Type": "application/x-www-form-urlencoded" }, timeout: 6000 }
+        );
+        var sd = sr.data;
+        if (typeof sd === "string") { try { sd = JSON.parse(sd.trim()); } catch (e) {} }
+        var first = sd && sd.result && Array.isArray(sd.result.songs) && sd.result.songs[0];
+        if (first && first.id) wyId = String(first.id);
+      } catch (e) {}
+    }
+    if (wyId) {
+      try {
+        var res = await axiosRef.get("https://music.163.com/api/song/lyric", {
+          params: { id: wyId, lv: -1, tv: -1, yv: -1 },
+          headers: { "User-Agent": UA, "Referer": "https://music.163.com/" },
+          timeout: 6000
+        });
+        var d = res.data;
+        if (typeof d === "string") { try { d = JSON.parse(d.trim()); } catch (e) {} }
+        var rawLrc = (d && d.lrc && d.lrc.lyric) ? String(d.lrc.lyric) : "";
+        var tLrc = (d && d.tlyric && d.tlyric.lyric) ? String(d.tlyric.lyric) : "";
+        if (rawLrc) return { rawLrc: rawLrc, translation: tLrc || undefined };
+      } catch (e) {}
+    }
+    return { rawLrc: "" };
+  };
   mod.getMediaSource = async function (musicItem, quality) {
     try {
       if (typeof origGetMedia === "function") {

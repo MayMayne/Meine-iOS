@@ -11728,4 +11728,353 @@ final class MeineLogicTests: XCTestCase {
         }
         app.removeProgress(for: ref)
     }
+
+    func testV544SourceAndEngineIntegrity() throws {
+        // 1) `VBookPluginManifest` lenient version & encrypt decoding
+        let lenientJSON = """
+        {
+          "metadata": {
+            "name": "LenientTest",
+            "version": "3",
+            "encrypt": "true",
+            "source": "https://example.org/"
+          },
+          "script": { "home": "home.js" }
+        }
+        """.data(using: .utf8)!
+        let decodedLenient = try JSONDecoder().decode(VBookPluginManifest.self, from: lenientJSON)
+        XCTAssertEqual(decodedLenient.metadata.version, 3)
+        XCTAssertEqual(decodedLenient.metadata.encrypt, true)
+
+        let numericJSON = """
+        {
+          "metadata": {
+            "name": "NumericTest",
+            "version": 2.0,
+            "encrypt": 0
+          }
+        }
+        """.data(using: .utf8)!
+        let decodedNumeric = try JSONDecoder().decode(VBookPluginManifest.self, from: numericJSON)
+        XCTAssertEqual(decodedNumeric.metadata.version, 2)
+        XCTAssertEqual(decodedNumeric.metadata.encrypt, false)
+
+        // 2) `VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs` & `vbook://track|` scheme detection
+        let formattedNovel = VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs(
+            "<p>Đoạn 1</p><script>alert(1)</script><p>Đoạn 2<br>Dòng 2</p>"
+        )
+        XCTAssertTrue(formattedNovel.contains("Đoạn 1"))
+        XCTAssertTrue(formattedNovel.contains("Đoạn 2"))
+        XCTAssertTrue(formattedNovel.contains("Dòng 2"))
+        XCTAssertFalse(formattedNovel.contains("alert(1)"))
+
+        XCTAssertTrue(VBookUpstreamEngine.isTrackScheme("\(VBookUpstreamEngine.trackSchemePrefix)https://example.com/p.zip|https://host.test|e30"))
+        XCTAssertFalse(VBookUpstreamEngine.isTrackScheme("https://cdn.example.com/video/master.m3u8"))
+
+        // 3) `VaxDomainOverrideRegistry` runtime host redirect + subdomain & port rewrite
+        VaxDomainOverrideRegistry.shared.clearAll()
+        VaxDomainOverrideRegistry.shared.recordRuntimeHostRedirect(
+            fromHost: "old-vax-v544.example",
+            toOrigin: "https://new-vax-v544.example:8443"
+        )
+        XCTAssertEqual(
+            VaxDomainOverrideRegistry.shared.rewriteURLString("https://cdn.old-vax-v544.example/v1/ep"),
+            "https://cdn.new-vax-v544.example:8443/v1/ep"
+        )
+        VaxDomainOverrideRegistry.shared.clearAll()
+
+        // 4) `HTMLDOMEngine`: entity decoding, `<script>` string-aware scanning, `:nth-child(-n+3)`, quote-aware `[href=...]`
+        let htmlDoc = HTMLParser.parse(
+            """
+            <html><body>
+            <script>var bad = "</div><a>fake</a>";</script>
+            <div class="box">
+              <p>Ch&agrave;o m&#7915;ng, &ecirc;m!</p>
+              <a href="https://example.com/a*=b">Link1</a>
+              <ul><li>1</li><li>2</li><li>3</li><li>4</li></ul>
+            </div>
+            </body></html>
+            """
+        )
+        XCTAssertTrue(htmlDoc.select("div.box p").first?.text().contains("Chào mừng, êm!") == true)
+        XCTAssertEqual(htmlDoc.select("div.box a[href=\"https://example.com/a*=b\"]").count, 1)
+        XCTAssertEqual(htmlDoc.select("ul li:nth-child(-n+3)").count, 3)
+
+        // 5) `EpisodeNumberExtractor`, `DynamicAPIMapper.resolveAssetURL`, `BrowsePageCache`, `isBlockedSentinelStreamURL`
+        XCTAssertEqual(EpisodeNumberExtractor.extractExplicitNumber(fromTitle: "1999"), 1999)
+        XCTAssertEqual(EpisodeNumberExtractor.extractExplicitNumber(fromTitle: "01 (HD)"), 1)
+        XCTAssertEqual(EpisodeNumberExtractor.extractExplicitNumber(fromTitle: "Phần 1 - 05"), 5)
+        XCTAssertTrue(EpisodeNumberExtractor.isSingleMovieLabel("Full HD"))
+
+        XCTAssertEqual(
+            DynamicAPIMapper.resolveAssetURL("/img/poster.jpg", baseURL: "https://site.test/sub/path?x=1", fallbackOrigin: nil),
+            "https://site.test/img/poster.jpg"
+        )
+
+        let sfwKey = BrowsePageCache.cacheKey(sourceID: "test.src", sort: .popular, genreSlug: "all", includeNSFW: false)
+        let nsfwKey = BrowsePageCache.cacheKey(sourceID: "test.src", sort: .popular, genreSlug: "all", includeNSFW: true)
+        XCTAssertNotEqual(sfwKey, nsfwKey)
+
+        XCTAssertTrue(LiveMangaSourceEngine.isBlockedSentinelStreamURL("https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4"))
+        XCTAssertTrue(LiveMangaSourceEngine.isBlockedSentinelStreamURL("about:blank"))
+        XCTAssertFalse(LiveMangaSourceEngine.isBlockedSentinelStreamURL("https://cdn.example.com/hls/master.m3u8"))
+
+        // 6) `MeineNativeMusicEngine.strictLyricsTrackMatchScore` word boundary ("Olive" vs "live")
+        let oliveScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Good Days Olive",
+            targetArtist: "SZA",
+            targetDuration: 279,
+            candidateTitle: "Good Days Olive",
+            candidateArtist: "SZA",
+            candidateDuration: 279
+        )
+        let oliveMismatchPenaltyCheck = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Good Days",
+            targetArtist: "SZA",
+            targetDuration: 279,
+            candidateTitle: "Good Days Olive",
+            candidateArtist: "SZA",
+            candidateDuration: 279
+        )
+        let liveCoverScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Good Days",
+            targetArtist: "SZA",
+            targetDuration: 279,
+            candidateTitle: "Good Days (Live)",
+            candidateArtist: "SZA",
+            candidateDuration: 279
+        )
+        XCTAssertNotNil(oliveScore)
+        XCTAssertNotNil(oliveMismatchPenaltyCheck)
+        XCTAssertNotNil(liveCoverScore)
+        if let oliveMismatchPenaltyCheck, let liveCoverScore {
+            XCTAssertGreaterThan(oliveMismatchPenaltyCheck, liveCoverScore)
+        }
+    }
+
+    func testV544WebViewDOMAndRuntimeUpgrades() async throws {
+        // 1) `CinemaWebPlayerView` 3-tier `shouldWrapInIframe` & `isIframeBlockedByResponseHeaders`
+        XCTAssertFalse(
+            CinemaWebPlayerView.shouldWrapInIframe(
+                embedURL: URL(string: "https://rophim.soy/xem-phim/dao-hai-tac.tap-1")!,
+                baseURL: URL(string: "https://rophim.red/")
+            )
+        )
+        XCTAssertFalse(
+            CinemaWebPlayerView.shouldWrapInIframe(
+                embedURL: URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!,
+                baseURL: URL(string: "https://example.org/")
+            )
+        )
+        XCTAssertTrue(
+            CinemaWebPlayerView.shouldWrapInIframe(
+                embedURL: URL(string: "https://www.youtube.com/embed/dQw4w9WgXcQ")!,
+                baseURL: URL(string: "https://example.org/")
+            )
+        )
+        XCTAssertTrue(
+            CinemaWebPlayerView.shouldWrapInIframe(
+                embedURL: URL(string: "https://www.facebook.com/plugins/video.php?href=https%3A%2F%2Ffb.watch%2F123")!,
+                baseURL: URL(string: "https://animet.test/")
+            )
+        )
+        XCTAssertFalse(
+            CinemaWebPlayerView.shouldWrapInIframe(
+                embedURL: URL(string: "https://www.facebook.com/reel/123456")!,
+                baseURL: URL(string: "https://example.org/")
+            )
+        )
+        XCTAssertTrue(
+            CinemaWebPlayerView.shouldWrapInIframe(
+                embedURL: URL(string: "https://abysscdn.com/?v=xyz123")!,
+                baseURL: URL(string: "https://hhpanda.test/")
+            )
+        )
+
+        let blockedResp = HTTPURLResponse(
+            url: URL(string: "https://watch.site.test/phim/1")!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["X-Frame-Options": "DENY"]
+        )!
+        XCTAssertTrue(
+            CinemaWebPlayerView.isIframeBlockedByResponseHeaders(
+                response: blockedResp,
+                wrapperOrigin: URL(string: "https://watch.site.test/")
+            )
+        )
+        let cspSelfCrossOrigin = HTTPURLResponse(
+            url: URL(string: "https://player.other.test/v/1")!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Security-Policy": "frame-ancestors 'self'"]
+        )!
+        XCTAssertTrue(
+            CinemaWebPlayerView.isIframeBlockedByResponseHeaders(
+                response: cspSelfCrossOrigin,
+                wrapperOrigin: URL(string: "https://origin.site.test/")
+            )
+        )
+
+        // 2) `HTMLDOMEngine` Jsoup parity (`<base href>`, ES6 backticks in `<script>`, malformed `<tr><td>`, `:has`, `:gt`, `:lt`, `:matchesOwn`, `:content`, `[attr!=val]`, `[attr="val" i]`, root-inclusive `el.select`)
+        let richDoc = HTMLParser.parse(
+            """
+            <html>
+            <head><base href="https://cdn.manga.test/base/"></head>
+            <body>
+              <script>const tpl = `</div><div class="ghost">bad</div>`;</script>
+              <table><tr><td>Cell1<td>Cell2<tr><td>Row2</table>
+              <div class="list">
+                <div class="card" data-kind="VIP"><span class="badge">Hot</span>DirectVIP</div>
+                <div class="card" data-kind="free">NormalItem</div>
+                <div class="card" data-kind="trailer">Preview</div>
+              </div>
+              <a class="rel" href="chap-01.html">Chương 1</a>
+            </body>
+            </html>
+            """,
+            baseURL: URL(string: "https://manga.test/")
+        )
+        XCTAssertEqual(richDoc.select("div.ghost").count, 0)
+        XCTAssertEqual(richDoc.select("table tr").count, 2)
+        XCTAssertEqual(richDoc.select("table td").count, 3)
+        XCTAssertEqual(richDoc.select("div.card:has(span.badge)").count, 1)
+        XCTAssertEqual(richDoc.select("div.card:gt(0)").count, 2)
+        XCTAssertEqual(richDoc.select("div.card:lt(2)").count, 2)
+        XCTAssertEqual(richDoc.select("div.card:matchesOwn(DirectVIP)").count, 1)
+        XCTAssertEqual(richDoc.select("div.card:content(\"DirectVIP|Preview\")").count, 2)
+        XCTAssertEqual(richDoc.select("div.card[data-kind!=\"trailer\"]").count, 2)
+        XCTAssertEqual(richDoc.select("div.card[data-kind=\"vip\" i]").count, 1)
+        XCTAssertEqual(richDoc.select("a.rel[href~=\"chap-[0-9]+\\\\.html\"]").count, 1)
+        XCTAssertEqual(richDoc.select("a.rel").first?.absUrl("href"), "https://cdn.manga.test/base/chap-01.html")
+        if let firstCard = richDoc.select("div.card").first {
+            // Jsoup root-inclusive scoped select
+            XCTAssertEqual(firstCard.select("div.card").count, 1)
+        }
+
+        // 3) `WebOriginStorageRegistry`, `WebViewCookieBridge.shouldSkipStaticRegistry`, `CloudHTTPAuthRegistry` parent-domain fallback, `IPTVExtendedParser` quote-stripping, & `isBannerOrPlaceholderImageURL` base64 guard
+        WebOriginStorageRegistry.shared.storeEntries(["hz_user_access": "tok_v544"], forHost: "www.huazidm.test")
+        XCTAssertEqual(WebOriginStorageRegistry.shared.value(forKey: "hz_user_access", originURL: "https://api.huazidm.test/v1"), "tok_v544")
+        XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "vaxplugin.alokillgtv.workers.dev"))
+        XCTAssertFalse(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "rophim.soy"))
+
+        CloudHTTPAuthRegistry.shared.register(host: "rophim.v544test.soy", headers: ["Referer": "https://rophim.v544test.soy/"], allowHTTP: false)
+        let subHeaders = CloudHTTPAuthRegistry.shared.headers(for: URL(string: "https://api.rophim.v544test.soy/v1/list")!)
+        XCTAssertEqual(subHeaders["Referer"], "https://rophim.v544test.soy/")
+
+        let parsedM3U = IPTVExtendedParser.parseExtendedM3U(
+            """
+            #EXTM3U
+            #EXTINF:-1 group-title="Test",Kênh Test
+            #EXTVLCOPT:http-user-agent="Mozilla/5.0 TestSafari"
+            https://live.test.vn/tv/?id=1
+            """,
+            upstreamID: "test-iptv"
+        )
+        XCTAssertEqual(parsedM3U.items.count, 1)
+        XCTAssertEqual(parsedM3U.perStreamHeaders["https://live.test.vn/tv/?id=1"]?["User-Agent"], "Mozilla/5.0 TestSafari")
+
+        let fakeLargeDataImage = "data:image/jpeg;base64," + String(repeating: "A/ads/ico/banner", count: 40)
+        XCTAssertFalse(LiveMangaSourceEngine.isBannerOrPlaceholderImageURL(fakeLargeDataImage))
+        if let vbookImgURL = VBookUpstreamEngine.makeVBookImageScriptURL(
+            zipURL: "https://example.com/p.zip",
+            scriptName: "image.js",
+            input: "https://img.test/ads/page1.bin",
+            effectiveHost: "https://img.test"
+        ) {
+            XCTAssertFalse(LiveMangaSourceEngine.isBannerOrPlaceholderImageURL(vbookImgURL))
+        }
+
+        // 4) `VBookJSRuntime`: `TextEncoder`/`TextDecoder`, `Graphics`, non-enumerable `__VElements`, commented `// load(...)`, strict `first() === null` on Attempt 1, and automatic 1-shot null-chaining retry
+        let manifestData = """
+        {
+          "metadata": { "name": "V544RuntimeTest", "version": 1, "source": "https://example.org" },
+          "script": { "strict": "strict.js", "nullchain": "nullchain.js" }
+        }
+        """.data(using: .utf8)!
+        let vbookManifest = try JSONDecoder().decode(VBookPluginManifest.self, from: manifestData)
+        let oneByOnePNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        let pkg = LoadedVBookPackage(
+            pluginID: "test.v544.runtime",
+            manifest: vbookManifest,
+            scripts: [
+                "strict.js": """
+                // load("nonexistent_commented_file.js")
+                function execute() {
+                  var doc = Html.parse("<div class='item'>A</div><div class='item'>B</div>");
+                  var missingIsNull = (doc.select(".nope").first() === null);
+                  var els = doc.select(".item");
+                  var enumKeys = [];
+                  for (var k in els) { enumKeys.push(k); }
+                  var joined = "";
+                  els.each(function(i, el) { joined += i + ":" + el.text() + ";"; });
+                  var bytes = new TextEncoder().encode("Xin chào");
+                  var roundtrip = new TextDecoder().decode(bytes);
+                  var img = Graphics.createImage("\(oneByOnePNG)");
+                  var canvas = Graphics.createCanvas(2, 2);
+                  canvas.drawImage(img, 0, 0, 1, 1, 0, 0, 2, 2);
+                  var rendered = canvas.encode();
+                  return Response.success({
+                    missingIsNull: missingIsNull,
+                    enumCount: enumKeys.length,
+                    joined: joined,
+                    roundtrip: roundtrip,
+                    imgW: img.width,
+                    renderedNonEmpty: rendered.length > 20
+                  });
+                }
+                """,
+                "nullchain.js": """
+                function execute() {
+                  var doc = Html.parse("<div class='title'>Truyện Test</div>");
+                  var optionalSub = doc.select(".missing-subtitle").first().text();
+                  var mainTitle = doc.select(".title").first().text();
+                  return Response.success({ mainTitle: mainTitle, optionalSub: optionalSub });
+                }
+                """,
+                "caughtnull.js": """
+                // Contract: { load("nonexistent_inside_braces_comment.js") }
+                function execute() {
+                  try {
+                    if (1 === 1) let rhinoTag = "Free";
+                    else rhinoTag = "VIP";
+                    var doc = Html.parse("<div class='title'>Caught Retry OK</div>");
+                    var miss = doc.selectFirst(".nope").select("a").text();
+                    return Response.success({ title: rhinoTag + ":" + doc.select(".title").first().text(), miss: miss });
+                  } catch (e) {
+                    return Response.error(e.message || String(e));
+                  }
+                }
+                """
+            ]
+        )
+
+        XCTAssertEqual(
+            VBookDomainOverrideRegistry.rewriteString(
+                "tps://www.sachhayonline.com/tua-sach/ai-lam-duoc",
+                originalBaseHost: "https://www.sachhayonline.com",
+                effectiveBaseHost: "https://www.sachhayonline.com"
+            ),
+            "https://www.sachhayonline.com/tua-sach/ai-lam-duoc"
+        )
+
+        let strictRes = await VBookJSRuntime.executeScript(named: "strict.js", in: pkg)
+        XCTAssertTrue(strictRes.ok, strictRes.error ?? "")
+        XCTAssertEqual(strictRes.dataJSON["missingIsNull"]?.bool, true)
+        XCTAssertEqual(strictRes.dataJSON["enumCount"]?.int, 0)
+        XCTAssertEqual(strictRes.dataJSON["joined"]?.string, "0:A;1:B;")
+        XCTAssertEqual(strictRes.dataJSON["roundtrip"]?.string, "Xin chào")
+        XCTAssertEqual(strictRes.dataJSON["imgW"]?.int, 1)
+        XCTAssertEqual(strictRes.dataJSON["renderedNonEmpty"]?.bool, true)
+
+        let nullChainRes = await VBookJSRuntime.executeScript(named: "nullchain.js", in: pkg)
+        XCTAssertTrue(nullChainRes.ok, nullChainRes.error ?? "")
+        XCTAssertEqual(nullChainRes.dataJSON["mainTitle"]?.string, "Truyện Test")
+        XCTAssertEqual(nullChainRes.dataJSON["optionalSub"]?.string, "")
+
+        let caughtNullRes = await VBookJSRuntime.executeScript(named: "caughtnull.js", in: pkg)
+        XCTAssertTrue(caughtNullRes.ok, caughtNullRes.error ?? "")
+        XCTAssertEqual(caughtNullRes.dataJSON["title"]?.string, "Free:Caught Retry OK")
+        XCTAssertEqual(caughtNullRes.dataJSON["miss"]?.string, "")
+    }
 }

@@ -71,7 +71,7 @@ if (typeof DOMParser === "undefined") {
    https://truyenfullmoi.net/cdn/medias/covers/1/1147-chang-re-bac-si_cover_large.jpg
    ═══════════════════════════════════════════════════════════════ */
 
-const BASEURL = 'https://truyenfullmoi.net';
+const BASEURL = 'https://truyenhaytq.com';
 const TAB_SIZE = 100;
 const CHAPTER_URL_PATTERN = BASEURL + '/{slug}/chuong-{N}.html';
 const DEFAULT_POSTER = BASEURL + '/cdn/img/pixel-cover.gif';

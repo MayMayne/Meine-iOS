@@ -143,9 +143,12 @@ async function getLyric(musicItem) {
     if (lrc) return { rawLrc: lrc };
   }
 
-  const q = (String(musicItem.title || "") + " " + String(musicItem.artist || "")).trim();
+  const title = String(musicItem.title || "").trim();
+  const artist = String(musicItem.artist || "").trim();
+  const q = (title + " " + artist).trim();
   if (q) {
-    const rows = await _queryMegalobiz(q);
+    let rows = await _queryMegalobiz(q);
+    if (!rows.length && title && artist) rows = await _queryMegalobiz(title);
     if (rows.length > 0) {
       const lrc = await _fetchMegalobizLrc(rows[0].id, rows[0].lrc_url);
       if (lrc) return { rawLrc: lrc };
@@ -158,6 +161,21 @@ async function getLyric(musicItem) {
       const $ = (0, cheerio_1.load)(res);
       const rawLrc = $("p#J_lyric").text().trim();
       if (rawLrc) return { rawLrc };
+    } catch (e) {}
+  }
+
+  if (title) {
+    try {
+      const res = await axios_1.default.get("https://lrclib.net/api/search", {
+        params: artist ? { track_name: title, artist_name: artist } : { q: title },
+        headers: { "User-Agent": UA },
+        timeout: 6000
+      });
+      const list = Array.isArray(res.data) ? res.data : [];
+      for (const it of list) {
+        const lrc = (it && (it.syncedLyrics || it.plainLyrics)) ? String(it.syncedLyrics || it.plainLyrics).trim() : "";
+        if (lrc) return { rawLrc: lrc };
+      }
     } catch (e) {}
   }
 

@@ -1,8 +1,11 @@
 import CommonCrypto
+import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
 import JavaScriptCore
 import Security
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -81,11 +84,90 @@ struct VBookPluginManifest: Codable, Sendable {
         var type: String?
         var tag: String?
         var encrypt: Bool? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case name, author, version, source, regexp, description, locale, type, tag, encrypt
+        }
+
+        init(
+            name: String,
+            author: String? = nil,
+            version: Int? = nil,
+            source: String? = nil,
+            regexp: String? = nil,
+            description: String? = nil,
+            locale: String? = nil,
+            type: String? = nil,
+            tag: String? = nil,
+            encrypt: Bool? = nil
+        ) {
+            self.name = name
+            self.author = author
+            self.version = version
+            self.source = source
+            self.regexp = regexp
+            self.description = description
+            self.locale = locale
+            self.type = type
+            self.tag = tag
+            self.encrypt = encrypt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.name = (try? c.decode(String.self, forKey: .name)) ?? "Plugin"
+            self.author = try? c.decodeIfPresent(String.self, forKey: .author)
+            if let vInt = try? c.decodeIfPresent(Int.self, forKey: .version) {
+                self.version = vInt
+            } else if let vDouble = try? c.decodeIfPresent(Double.self, forKey: .version) {
+                self.version = Int(vDouble)
+            } else if let vStr = try? c.decodeIfPresent(String.self, forKey: .version),
+                      let parsed = Int(vStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                self.version = parsed
+            } else {
+                self.version = nil
+            }
+            self.source = try? c.decodeIfPresent(String.self, forKey: .source)
+            self.regexp = try? c.decodeIfPresent(String.self, forKey: .regexp)
+            self.description = try? c.decodeIfPresent(String.self, forKey: .description)
+            self.locale = try? c.decodeIfPresent(String.self, forKey: .locale)
+            self.type = try? c.decodeIfPresent(String.self, forKey: .type)
+            self.tag = try? c.decodeIfPresent(String.self, forKey: .tag)
+            if let eBool = try? c.decodeIfPresent(Bool.self, forKey: .encrypt) {
+                self.encrypt = eBool
+            } else if let eInt = try? c.decodeIfPresent(Int.self, forKey: .encrypt) {
+                self.encrypt = eInt != 0
+            } else if let eStr = try? c.decodeIfPresent(String.self, forKey: .encrypt) {
+                let lower = eStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lower == "true" || lower == "1" { self.encrypt = true }
+                else if lower == "false" || lower == "0" { self.encrypt = false }
+                else { self.encrypt = nil }
+            } else {
+                self.encrypt = nil
+            }
+        }
     }
 
     var metadata: Metadata
     var script: [String: String]
     var config: JSONValue? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case metadata, script, config
+    }
+
+    init(metadata: Metadata, script: [String: String], config: JSONValue? = nil) {
+        self.metadata = metadata
+        self.script = script
+        self.config = config
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.metadata = try c.decode(Metadata.self, forKey: .metadata)
+        self.script = (try? c.decodeIfPresent([String: String].self, forKey: .script)) ?? [:]
+        self.config = try? c.decodeIfPresent(JSONValue.self, forKey: .config)
+    }
 
     var defaultConfigValues: [String: String] {
         guard let obj = config?.object else { return [:] }
@@ -750,10 +832,30 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
     static let shared = VBookDomainOverrideRegistry()
 
     private let lock = NSLock()
+    private let defaultsKey = "meine.vbook.domainOverrides.v1"
     private var overridesByZipKey: [String: String] = [:]
     private var overridesByUpstreamID: [String: String] = [:]
     private var overridesByPluginID: [String: String] = [:]
     private var runtimeHostRedirects: [String: String] = [:]
+
+    private init() {
+        if let raw = UserDefaults.standard.dictionary(forKey: defaultsKey) {
+            if let z = raw["zip"] as? [String: String] { overridesByZipKey = z }
+            if let u = raw["upstream"] as? [String: String] { overridesByUpstreamID = u }
+            if let p = raw["plugin"] as? [String: String] { overridesByPluginID = p }
+            if let r = raw["redirect"] as? [String: String] { runtimeHostRedirects = r }
+        }
+    }
+
+    private func persistLocked() {
+        let payload: [String: [String: String]] = [
+            "zip": overridesByZipKey,
+            "upstream": overridesByUpstreamID,
+            "plugin": overridesByPluginID,
+            "redirect": runtimeHostRedirects
+        ]
+        UserDefaults.standard.set(payload, forKey: defaultsKey)
+    }
 
     private func canonicalZipKey(_ rawZip: String?) -> String? {
         guard let rawZip else { return nil }
@@ -775,10 +877,12 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         }
         let bareOld = oldHost.hasPrefix("www.") ? String(oldHost.dropFirst(4)) : oldHost
         lock.lock()
+        let changed = (runtimeHostRedirects[oldHost] != cleanOrigin)
         runtimeHostRedirects[oldHost] = cleanOrigin
         if bareOld != oldHost {
             runtimeHostRedirects[bareOld] = cleanOrigin
         }
+        if changed { persistLocked() }
         lock.unlock()
         SharedDeadHostCache.shared.clearHost(oldHost)
         SharedDeadHostCache.shared.clearHost(cleanOrigin)
@@ -797,9 +901,15 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
             if let uid = upstreamID, !uid.isEmpty { overridesByUpstreamID[uid] = sanitized }
             if let pid = pluginID, !pid.isEmpty { overridesByPluginID[pid] = sanitized }
         }
+        persistLocked()
         lock.unlock()
+        VBookJSRuntime.clearFastFetchCache()
         if !sanitized.isEmpty {
             SharedDeadHostCache.shared.clearHost(sanitized)
+        }
+        Task {
+            await BrowsePageCache.shared.clearAll()
+            await WorkDetailCache.shared.clearAll()
         }
     }
 
@@ -858,6 +968,7 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         overridesByUpstreamID.removeAll()
         overridesByPluginID.removeAll()
         runtimeHostRedirects.removeAll()
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
         lock.unlock()
     }
 
@@ -865,7 +976,15 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         guard !input.isEmpty else { return input }
         let orig = LoadedVBookPackage.sanitizeSourceURL(originalBaseHost)
         let eff = LoadedVBookPackage.sanitizeSourceURL(effectiveBaseHost)
-        var out = input
+        var out = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowPrefix = out.lowercased()
+        if lowPrefix.hasPrefix("tps://") {
+            out = "https://" + String(out.dropFirst(6))
+        } else if lowPrefix.hasPrefix("ttps://") {
+            out = "https://" + String(out.dropFirst(7))
+        } else if lowPrefix.hasPrefix("tp://") {
+            out = "http://" + String(out.dropFirst(5))
+        }
         if !orig.isEmpty, !eff.isEmpty, orig.caseInsensitiveCompare(eff) != .orderedSame {
             // 1) Replace full base URL (preserving or swapping path prefix if user supplied one)
             if out.range(of: orig, options: .caseInsensitive) != nil {
@@ -912,7 +1031,10 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
 
 enum VBookJSRuntime {
     private static let loadDirectiveRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"load\s*\(\s*['"]([^'"]+)['"]\s*\)\s*;?"#
+        pattern: #"(?:^|[\r\n;{}])\s*(load\s*\(\s*['"]([^'"]+)['"]\s*\)\s*;?)"#
+    )
+    private static let rhinoSingleStmtLetRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(\b(?:if\s*\([^()\r\n]*\)|else)\s+)let\s+([A-Za-z_$][A-Za-z0-9_$]*\s*=)"#
     )
 
     private static let builtinCryptoScriptNames: Set<String> = [
@@ -924,8 +1046,10 @@ enum VBookJSRuntime {
         if let direct = scripts[clean] { return direct }
         let noDot = clean.hasPrefix("./") ? String(clean.dropFirst(2)) : clean
         if let hit = scripts[noDot] { return hit }
+        if let hit = scripts["src/" + noDot] { return hit }
         let base = (noDot as NSString).lastPathComponent
         if let hit = scripts[base] { return hit }
+        if let hit = scripts["src/" + base] { return hit }
         if builtinCryptoScriptNames.contains(base.lowercased()) {
             // `CryptoJS` 4.x is injected natively into every JSContext prelude (`VBookCryptoJSScript.source`)
             return ""
@@ -934,10 +1058,17 @@ enum VBookJSRuntime {
     }
 
     /// Expands `load('config.js')` text substitutions recursively (up to depth 4) per vBook specification,
-    /// deduplicating repeated loads of the same helper file to prevent duplicate `let`/`const` SyntaxErrors.
+    /// deduplicating repeated loads of the same helper file and normalizing Rhino single-statement `if (...) let` syntax.
     static func preprocessLoads(_ source: String, scripts: [String: String], depth: Int = 0) -> String {
         var loaded = Set<String>()
-        return preprocessLoads(source, scripts: scripts, depth: depth, loaded: &loaded)
+        let expanded = preprocessLoads(source, scripts: scripts, depth: depth, loaded: &loaded)
+        guard let rxLet = rhinoSingleStmtLetRegex else { return expanded }
+        let nsExpanded = expanded as NSString
+        return rxLet.stringByReplacingMatches(
+            in: expanded,
+            range: NSRange(location: 0, length: nsExpanded.length),
+            withTemplate: "$1var $2"
+        )
     }
 
     private static func preprocessLoads(_ source: String, scripts: [String: String], depth: Int, loaded: inout Set<String>) -> String {
@@ -947,8 +1078,17 @@ enum VBookJSRuntime {
         guard !matches.isEmpty else { return source }
 
         var result = source
-        for m in matches.reversed() where m.numberOfRanges >= 2 {
-            let fileName = ns.substring(with: m.range(at: 1))
+        for m in matches.reversed() where m.numberOfRanges >= 3 {
+            let loadCallRange = m.range(at: 1)
+            // Ignore `load(...)` inside `// ...` single-line comments (e.g. `// { load("foo.js")`)
+            let lineRange = ns.lineRange(for: NSRange(location: loadCallRange.location, length: 0))
+            if loadCallRange.location > lineRange.location {
+                let prefixOnLine = ns.substring(with: NSRange(location: lineRange.location, length: loadCallRange.location - lineRange.location))
+                if prefixOnLine.contains("//") {
+                    continue
+                }
+            }
+            let fileName = ns.substring(with: m.range(at: 2))
             let normKey = (fileName.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent.lowercased()
             let replacement: String
             if loaded.contains(normKey) {
@@ -956,9 +1096,9 @@ enum VBookJSRuntime {
             } else {
                 loaded.insert(normKey)
                 let rawReplacement = lookupScript(fileName, in: scripts) ?? ""
-                replacement = rawReplacement.isEmpty ? "" : preprocessLoads(rawReplacement, scripts: scripts, depth: depth + 1, loaded: &loaded)
+                replacement = rawReplacement.isEmpty ? "" : "\n" + preprocessLoads(rawReplacement, scripts: scripts, depth: depth + 1, loaded: &loaded) + "\n"
             }
-            if let swiftRange = Range(m.range, in: result) {
+            if let swiftRange = Range(loadCallRange, in: result) {
                 result.replaceSubrange(swiftRange, with: replacement)
             }
         }
@@ -1193,6 +1333,35 @@ enum VBookJSRuntime {
         }
         let domRegistry = DOMRegistry()
 
+        final class GraphicsRegistry {
+            var images: [Int: CGImage] = [:]
+            var fingerprintCache: [String: Int] = [:]
+            var nextID = 1
+            static func fingerprint(of b64: String) -> String {
+                guard b64.count >= 64 else { return b64 }
+                return "\(b64.count)|\(b64.prefix(32))|\(b64.suffix(32))"
+            }
+            func register(_ img: CGImage, b64: String? = nil) -> Int {
+                let id = nextID
+                nextID += 1
+                images[id] = img
+                if let b64, !b64.isEmpty {
+                    fingerprintCache[Self.fingerprint(of: b64)] = id
+                }
+                return id
+            }
+            func clear() {
+                images.removeAll()
+                fingerprintCache.removeAll()
+            }
+        }
+        let graphicsRegistry = GraphicsRegistry()
+
+        final class SeenGETTracker {
+            var keys = Set<String>()
+        }
+        let seenGETTracker = SeenGETTracker()
+
         final class BrowserLeaseTracker: @unchecked Sendable {
             private let lock = NSLock()
             private var ids = Set<String>()
@@ -1213,13 +1382,16 @@ enum VBookJSRuntime {
         let browserLeases = BrowserLeaseTracker()
 
         let nativeBridgeKeys: [NSString] = [
-            "__nativeFetch", "__nativeBrowserLaunch", "__nativeBrowserEval", "__nativeBrowserClose",
+            "__nativeFetch", "__nativeBrowserLaunch", "__nativeBrowserLoadHtml",
+            "__nativeBrowserEval", "__nativeBrowserGetVar", "__nativeBrowserClose",
             "__cryptoRandomBytes", "__cryptoHash", "__cryptoHMAC", "__cryptoAES",
             "__decodeB64", "__encodeB64", "__encodeB64Latin1",
+            "__graphicsDecodeImage", "__graphicsRenderCanvas",
             "__htmlParse", "__htmlSelect", "__htmlText", "__htmlData", "__htmlInner", "__htmlOuter",
-            "__htmlAttr", "__htmlAttrs", "__htmlRemove", "__htmlOwnText", "__htmlTagName", "__htmlHasAttr",
+            "__htmlAttr", "__htmlSetAttr", "__htmlRemoveAttr", "__htmlAttrs", "__htmlRemove",
+            "__htmlOwnText", "__htmlTextNodes", "__htmlTagName", "__htmlHasAttr", "__htmlMatches",
             "__htmlParent", "__htmlChildren", "__htmlNext", "__htmlPrev", "__sleep", "__htmlClean",
-            "__storeGet", "__storeSet", "__storeRemove"
+            "__cookieGet", "__cookieSet", "__storeGet", "__storeSet", "__storeRemove"
         ]
 
         defer {
@@ -1228,6 +1400,7 @@ enum VBookJSRuntime {
                 ctx.setObject(nil, forKeyedSubscript: k)
             }
             domRegistry.nodes.removeAll()
+            graphicsRegistry.clear()
             let leakedSessions = browserLeases.drainAll()
             if !leakedSessions.isEmpty {
                 Task { @MainActor in
@@ -1282,10 +1455,16 @@ enum VBookJSRuntime {
             guard var resolvedComps = comps else {
                 return #"{"ok":false,"status":400,"url":"","headers":{},"bodyBase64":""}"#
             }
+            let jsParamString: (Any) -> String = { val in
+                if let num = val as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return num.boolValue ? "true" : "false"
+                }
+                return "\(val)"
+            }
             if let queries = parsedOpts["queries"] as? [String: Any], !queries.isEmpty {
                 var items = resolvedComps.queryItems ?? []
                 for (k, v) in queries {
-                    items.append(URLQueryItem(name: k, value: "\(v)"))
+                    items.append(URLQueryItem(name: k, value: jsParamString(v)))
                 }
                 resolvedComps.queryItems = items
             }
@@ -1298,9 +1477,16 @@ enum VBookJSRuntime {
             }
 
             let method = (parsedOpts["method"] as? String ?? "GET").uppercased()
-            let cacheableGET = (method == "GET") && ((parsedOpts["headers"] as? [String: Any])?["Authorization"] == nil)
-            let cacheKey = finalURL.absoluteString
-            if cacheableGET, let cached = Self.fastFetchCacheGet(cacheKey) {
+            let reqHeadersDict = (parsedOpts["headers"] as? [String: Any]) ?? [:]
+            let hasSensitiveCustomHeader = reqHeadersDict.keys.contains { k in
+                let lk = k.lowercased()
+                return lk == "authorization" || lk == "cookie" || lk == "x-requested-with" || lk.hasPrefix("x-")
+            }
+            let cacheableGET = (method == "GET") && !hasSensitiveCustomHeader
+            let headerDigest = reqHeadersDict.keys.sorted().map { "\($0.lowercased())=\(reqHeadersDict[$0] ?? "")" }.joined(separator: "&")
+            let cacheKey = headerDigest.isEmpty ? finalURL.absoluteString : "\(finalURL.absoluteString)|\(headerDigest)"
+            let isFirstAttemptInThisRun = seenGETTracker.keys.insert(cacheKey).inserted
+            if cacheableGET && isFirstAttemptInThisRun, let cached = Self.fastFetchCacheGet(cacheKey) {
                 return cached
             }
 
@@ -1310,30 +1496,45 @@ enum VBookJSRuntime {
             let requestedMs = (parsedOpts["timeout"] as? Double) ?? 5_500
             let clampedSeconds = min(max(min(requestedMs, 7_500) / 1000.0, 2.2), min(6.5, remainingBudget))
             req.timeoutInterval = clampedSeconds
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue("vi-VN,vi;q=0.9,zh-CN;q=0.7,en-US;q=0.6", forHTTPHeaderField: "Accept-Language")
             req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
             MeineFastCDN.applyFastTransport(to: &req)
 
-            if let hdrs = parsedOpts["headers"] as? [String: Any] {
-                for (k, v) in hdrs {
-                    let valStr = VBookDomainOverrideRegistry.rewriteString(
-                        "\(v)",
-                        originalBaseHost: origBaseHost,
-                        effectiveBaseHost: effectiveBaseHost
-                    )
-                    // Never allow manual `Accept-Encoding: br, gzip` to disable CFNetwork's automatic Brotli/Gzip decompression!
-                    if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
-                       valStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
-                        continue
-                    }
-                    req.setValue(valStr, forHTTPHeaderField: k)
+            var explicitScriptCookie: String? = nil
+            for (k, v) in reqHeadersDict {
+                let valStr = VBookDomainOverrideRegistry.rewriteString(
+                    jsParamString(v),
+                    originalBaseHost: origBaseHost,
+                    effectiveBaseHost: effectiveBaseHost
+                )
+                // Never allow manual `Accept-Encoding: br, gzip` to disable CFNetwork's automatic Brotli/Gzip decompression!
+                if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
+                   valStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                    continue
                 }
+                if k.caseInsensitiveCompare("Cookie") == .orderedSame {
+                    explicitScriptCookie = valStr
+                }
+                req.setValue(valStr, forHTTPHeaderField: k)
             }
             if req.value(forHTTPHeaderField: "Referer") == nil, !effectiveBaseHost.isEmpty {
-                req.setValue(effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"), forHTTPHeaderField: "Referer")
+                let targetHost = finalURL.host?.lowercased() ?? ""
+                let baseHostLower = URL(string: effectiveBaseHost)?.host?.lowercased() ?? ""
+                let isSameSite = !baseHostLower.isEmpty && (targetHost == baseHostLower || targetHost.hasSuffix("." + baseHostLower) || baseHostLower.hasSuffix("." + targetHost))
+                if isSameSite {
+                    req.setValue(effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"), forHTTPHeaderField: "Referer")
+                }
             }
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(
+                    WebViewCookieBridge.syncedUserAgent(forHost: finalURL.host) ?? LiveMangaSourceEngine.browserUA,
+                    forHTTPHeaderField: "User-Agent"
+                )
+            }
+            if let explicitScriptCookie, !explicitScriptCookie.isEmpty {
+                req.setValue(explicitScriptCookie, forHTTPHeaderField: "Cookie")
+            }
             // Ensure manualAcceptEncoding wasn't re-added by any stored host header
             if let ae = req.value(forHTTPHeaderField: "Accept-Encoding"),
                ae.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -1348,19 +1549,31 @@ enum VBookJSRuntime {
 
             if method != "GET" && method != "HEAD" {
                 let cType = (req.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let isFormParams = (parsedOpts["isFormParams"] as? Bool) == true
                 if let bodyStr = parsedOpts["body"] as? String {
                     req.httpBody = bodyStr.data(using: .utf8)
+                    if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                        let trimmed = bodyStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let inferred = (trimmed.hasPrefix("{") || trimmed.hasPrefix("["))
+                            ? "application/json; charset=utf-8"
+                            : "application/x-www-form-urlencoded"
+                        req.setValue(inferred, forHTTPHeaderField: "Content-Type")
+                    }
                 } else if let bodyObj = parsedOpts["body"], !(bodyObj is NSNull) {
-                    if cType.contains("application/json"),
+                    let wantsForm = cType.contains("application/x-www-form-urlencoded") || (isFormParams && !cType.contains("application/json"))
+                    if !wantsForm,
                        JSONSerialization.isValidJSONObject(bodyObj),
                        let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) {
                         req.httpBody = jsonData
+                        if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                        }
                     } else if let bodyDict = bodyObj as? [String: Any] {
                         var formAllowed = CharacterSet.alphanumerics
                         formAllowed.insert(charactersIn: "-._~")
                         let encoded = bodyDict.map { k, v in
                             let ek = k.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? k
-                            let ev = "\(v)".addingPercentEncoding(withAllowedCharacters: formAllowed) ?? "\(v)"
+                            let ev = jsParamString(v).addingPercentEncoding(withAllowedCharacters: formAllowed) ?? jsParamString(v)
                             return "\(ek)=\(ev)"
                         }.joined(separator: "&")
                         req.httpBody = encoded.data(using: .utf8)
@@ -1371,7 +1584,7 @@ enum VBookJSRuntime {
                               let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) {
                         req.httpBody = jsonData
                         if req.value(forHTTPHeaderField: "Content-Type") == nil {
-                            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
                         }
                     }
                 }
@@ -1399,15 +1612,11 @@ enum VBookJSRuntime {
                 task.cancel()
                 return #"{"ok":false,"status":504,"statusText":"Timeout","url":"","headers":{},"bodyBase64":""}"#
             }
-            if let err = box.error {
-                SharedDeadHostCache.shared.recordTransportError(err, for: finalURL)
-            }
 
-            // Automatic http -> https upgrade retry if plain http failed without DNS/timeout error
+            // Automatic http -> https upgrade retry before recording transport strike
             if box.response == nil,
                !(cancelToken?.isCancelledOrExpired ?? false),
                finalURL.scheme?.lowercased() == "http",
-               !SharedDeadHostCache.shared.isDeadHost(finalURL.host),
                var httpsComps = URLComponents(url: finalURL, resolvingAgainstBaseURL: false) {
                 httpsComps.scheme = "https"
                 if let httpsURL = httpsComps.url {
@@ -1423,17 +1632,29 @@ enum VBookJSRuntime {
                     }
                     cancelToken?.onCancel { retryTask.cancel() }
                     retryTask.resume()
-                    _ = retrySem.wait(timeout: .now() + retryReq.timeoutInterval + 0.4)
+                    if retrySem.wait(timeout: .now() + retryReq.timeoutInterval + 0.4) == .timedOut {
+                        retryTask.cancel()
+                    }
                 }
+            }
+            if box.response == nil, let err = box.error {
+                SharedDeadHostCache.shared.recordTransportError(err, for: finalURL)
             }
 
             let http = box.response as? HTTPURLResponse
             if let http {
                 SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? finalURL.host)
-                if let respHost = http.url?.host,
+                if let respURL = http.url,
+                   let respHost = respURL.host,
                    let origHost = finalURL.host,
                    respHost.caseInsensitiveCompare(origHost) != .orderedSame {
                     SharedDeadHostCache.shared.recordHealthyHost(origHost)
+                    if let scheme = respURL.scheme {
+                        VBookDomainOverrideRegistry.shared.recordRuntimeHostRedirect(
+                            fromHost: origHost,
+                            toOrigin: "\(scheme)://\(respHost)"
+                        )
+                    }
                 }
             }
             var status = http?.statusCode ?? (box.data != nil ? 200 : 504)
@@ -1516,9 +1737,12 @@ enum VBookJSRuntime {
                     cfTask.cancel()
                     cfSem.signal()
                 }
-                _ = cfSem.wait(timeout: .now() + cfBudget + 0.6)
+                if cfSem.wait(timeout: .now() + cfBudget + 0.6) == .timedOut {
+                    cfTask.cancel()
+                }
                 if let cfStatus = cfBox.status, let cfData = cfBox.data, !cfData.isEmpty {
                     SharedDeadHostCache.shared.recordHealthyHost(finalURL.host)
+                    Self.clearFastFetchCache()
                     status = cfStatus
                     finalData = cfData
                     resolvedURLString = cfBox.url ?? resolvedURLString
@@ -1528,16 +1752,29 @@ enum VBookJSRuntime {
                 }
             }
 
+            let detectedCharset: String = {
+                if let ct = respHeaders["content-type"]?.lowercased(),
+                   let range = ct.range(of: #"charset\s*=\s*["']?([a-z0-9\-_]+)"#, options: .regularExpression) {
+                    let sub = String(ct[range])
+                    if let eq = sub.firstIndex(of: "=") {
+                        return sub[sub.index(after: eq)...].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+                    }
+                }
+                return "auto"
+            }()
+
             let out: [String: Any] = [
                 "ok": (200..<300).contains(status),
                 "status": status,
                 "statusText": HTTPURLResponse.localizedString(forStatusCode: status),
                 "url": resolvedURLString,
                 "headers": respHeaders,
+                "detectedCharset": detectedCharset,
                 "bodyBase64": finalData.base64EncodedString()
             ]
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
-                if cacheableGET && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 750_000 {
+                let hasSetCookie = respHeaders["set-cookie"] != nil
+                if cacheableGET && !hasSetCookie && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 750_000 {
                     Self.fastFetchCacheStore(cacheKey, responseJSON: s)
                 }
                 return s
@@ -1546,7 +1783,7 @@ enum VBookJSRuntime {
         }
         ctx.setObject(nativeFetch, forKeyedSubscript: "__nativeFetch" as NSString)
 
-        // 1b) Stateful Headless WKWebView Bridge for `Engine.newBrowser()` (`launch` -> `callJs` -> `waitUrl` -> `close`)
+        // 1b) Stateful Headless WKWebView Bridge for `Engine.newBrowser()` (`launch` -> `loadHtml` -> `callJs` -> `getVariable` -> `waitUrl` -> `close`)
         let nativeBrowserLaunch: @convention(block) (String, Double, String) -> String = { rawURL, timeoutMs, customUA in
             if cancelToken?.isCancelledOrExpired == true {
                 return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
@@ -1556,14 +1793,7 @@ enum VBookJSRuntime {
                 originalBaseHost: origBaseHost,
                 effectiveBaseHost: effectiveBaseHost
             ).trimmingCharacters(in: .whitespacesAndNewlines)
-            if targetStr.hasPrefix("//") { targetStr = "https:" + targetStr }
-            else if targetStr.hasPrefix("/") && !effectiveOrigin.isEmpty { targetStr = effectiveOrigin + targetStr }
-            guard let targetURL = URL(string: targetStr) ?? targetStr.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) else {
-                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
-            }
-            if SharedDeadHostCache.shared.isDeadHost(targetURL.host) {
-                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
-            }
+
             let remaining = cancelToken.map { max(2.0, $0.deadline.timeIntervalSinceNow) } ?? 8.0
             let budget = min(max(timeoutMs / 1000.0, 3.0), min(7.5, remaining))
             let sessionID = UUID().uuidString
@@ -1577,9 +1807,57 @@ enum VBookJSRuntime {
                 var opened: Bool = false
             }
             let bBox = BrowserBox()
+            let uaOpt = customUA.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : customUA
+
+            if targetStr.isEmpty || targetStr.lowercased() == "about:blank" {
+                let fallbackBase = URL(string: effectiveOrigin.isEmpty ? "https://example.com/" : effectiveOrigin)
+                bBox.url = fallbackBase?.absoluteString ?? "https://example.com/"
+                let launchTask = Task { @MainActor in
+                    if let snap = await HeadlessWebViewFetcher.shared.openBrowserHTMLSession(
+                        sessionID: sessionID,
+                        html: "<!DOCTYPE html><html><head></head><body></body></html>",
+                        baseURL: fallbackBase,
+                        userAgent: uaOpt,
+                        timeout: budget
+                    ) {
+                        bBox.opened = true
+                        bBox.html = snap.html
+                        bBox.url = snap.finalURL
+                        bBox.discoveredURLs = snap.capturedURLs
+                    }
+                    sem.signal()
+                }
+                cancelToken?.onCancel {
+                    launchTask.cancel()
+                    sem.signal()
+                }
+                if sem.wait(timeout: .now() + budget + 1.0) == .timedOut {
+                    launchTask.cancel()
+                }
+                if !bBox.opened {
+                    browserLeases.remove(sessionID)
+                }
+                let out: [String: Any] = [
+                    "ok": bBox.opened,
+                    "sessionID": bBox.opened ? sessionID : "",
+                    "url": bBox.url,
+                    "html": bBox.html,
+                    "urls": bBox.discoveredURLs
+                ]
+                if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
+                    return s
+                }
+                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
+            }
+
+            if targetStr.hasPrefix("//") { targetStr = "https:" + targetStr }
+            else if targetStr.hasPrefix("/") && !effectiveOrigin.isEmpty { targetStr = effectiveOrigin + targetStr }
+            guard let targetURL = URL(string: targetStr) ?? targetStr.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) else {
+                browserLeases.remove(sessionID)
+                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
+            }
             bBox.url = targetURL.absoluteString
             let ref = effectiveBaseHost.isEmpty ? nil : (effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"))
-            let uaOpt = customUA.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : customUA
             let launchTask = Task { @MainActor in
                 if let snap = await HeadlessWebViewFetcher.shared.openBrowserSession(
                     sessionID: sessionID,
@@ -1605,7 +1883,9 @@ enum VBookJSRuntime {
                 launchTask.cancel()
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + budget + 1.2)
+            if sem.wait(timeout: .now() + budget + 1.2) == .timedOut {
+                launchTask.cancel()
+            }
             if !bBox.opened {
                 browserLeases.remove(sessionID)
             }
@@ -1623,11 +1903,81 @@ enum VBookJSRuntime {
         }
         ctx.setObject(nativeBrowserLaunch, forKeyedSubscript: "__nativeBrowserLaunch" as NSString)
 
+        let nativeBrowserLoadHtml: @convention(block) (String, String, Double, String) -> String = { rawHTML, rawBaseURL, timeoutMs, customUA in
+            if cancelToken?.isCancelledOrExpired == true {
+                return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
+            }
+            let rewrittenBase = VBookDomainOverrideRegistry.rewriteString(
+                rawBaseURL,
+                originalBaseHost: origBaseHost,
+                effectiveBaseHost: effectiveBaseHost
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedBaseStr = rewrittenBase.isEmpty ? (effectiveOrigin.isEmpty ? "https://example.com/" : effectiveOrigin) : rewrittenBase
+            let baseURL = URL(string: resolvedBaseStr) ?? URL(string: effectiveOrigin.isEmpty ? "https://example.com/" : effectiveOrigin)
+            let remaining = cancelToken.map { max(1.5, $0.deadline.timeIntervalSinceNow) } ?? 6.0
+            let budget = min(max(timeoutMs / 1000.0, 1.8), min(6.5, remaining))
+            let sessionID = UUID().uuidString
+            browserLeases.insert(sessionID)
+
+            let sem = DispatchSemaphore(value: 0)
+            final class LoadHTMLBox: @unchecked Sendable {
+                var html: String = ""
+                var url: String = ""
+                var urls: [String] = []
+                var opened: Bool = false
+            }
+            let lBox = LoadHTMLBox()
+            lBox.url = baseURL?.absoluteString ?? resolvedBaseStr
+            let uaOpt = customUA.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : customUA
+            let loadTask = Task { @MainActor in
+                if let snap = await HeadlessWebViewFetcher.shared.openBrowserHTMLSession(
+                    sessionID: sessionID,
+                    html: rawHTML,
+                    baseURL: baseURL,
+                    userAgent: uaOpt,
+                    timeout: budget
+                ) {
+                    lBox.opened = true
+                    lBox.html = snap.html
+                    lBox.url = snap.finalURL
+                    let navURL = URL(string: snap.finalURL) ?? baseURL ?? URL(string: "https://example.com/")!
+                    var merged = snap.capturedURLs
+                    for u in Self.extractEmbeddedMediaAndAPIURLs(fromHTML: snap.html, baseURL: navURL) where !merged.contains(u) {
+                        merged.append(u)
+                    }
+                    lBox.urls = merged
+                }
+                sem.signal()
+            }
+            cancelToken?.onCancel {
+                loadTask.cancel()
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + budget + 1.0) == .timedOut {
+                loadTask.cancel()
+            }
+            if !lBox.opened {
+                browserLeases.remove(sessionID)
+            }
+            let out: [String: Any] = [
+                "ok": lBox.opened,
+                "sessionID": lBox.opened ? sessionID : "",
+                "url": lBox.url,
+                "html": lBox.html,
+                "urls": lBox.urls
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
+                return s
+            }
+            return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
+        }
+        ctx.setObject(nativeBrowserLoadHtml, forKeyedSubscript: "__nativeBrowserLoadHtml" as NSString)
+
         let nativeBrowserEval: @convention(block) (String, String, Double) -> String = { sessionID, script, waitMs in
             guard !sessionID.isEmpty, !(cancelToken?.isCancelledOrExpired ?? false) else {
                 return #"{"ok":false,"url":"","html":"","urls":[],"result":""}"#
             }
-            let waitSec = min(max(waitMs / 1000.0, 0.2), 3.5)
+            let waitSec = min(max(waitMs / 1000.0, 0.15), 3.5)
             let sem = DispatchSemaphore(value: 0)
             final class EvalBox: @unchecked Sendable {
                 var html: String = ""
@@ -1674,6 +2024,26 @@ enum VBookJSRuntime {
             return #"{"ok":false,"url":"","html":"","urls":[],"result":""}"#
         }
         ctx.setObject(nativeBrowserEval, forKeyedSubscript: "__nativeBrowserEval" as NSString)
+
+        let nativeBrowserGetVar: @convention(block) (String, String) -> String = { sessionID, key in
+            guard !sessionID.isEmpty, !key.isEmpty, !(cancelToken?.isCancelledOrExpired ?? false) else { return "" }
+            let sem = DispatchSemaphore(value: 0)
+            final class VarBox: @unchecked Sendable {
+                var value: String = ""
+            }
+            let vBox = VarBox()
+            let vTask = Task { @MainActor in
+                vBox.value = await HeadlessWebViewFetcher.shared.getBrowserSessionVariable(sessionID: sessionID, key: key)
+                sem.signal()
+            }
+            cancelToken?.onCancel {
+                vTask.cancel()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.0)
+            return vBox.value
+        }
+        ctx.setObject(nativeBrowserGetVar, forKeyedSubscript: "__nativeBrowserGetVar" as NSString)
 
         let nativeBrowserClose: @convention(block) (String) -> Void = { sessionID in
             guard !sessionID.isEmpty else { return }
@@ -1755,7 +2125,13 @@ enum VBookJSRuntime {
         // 2) Flexible Base64 <-> Multi-Charset (UTF-8 / GBK / GB18030 / Big5 / Shift_JIS / EUC-KR / Latin1) decode & encode bridge
         let nativeDecodeBase64: @convention(block) (String, String) -> String = { b64, charset in
             guard let data = Self.decodeFlexibleBase64(b64), !data.isEmpty else { return "" }
-            let cs = charset.lowercased()
+            let cs = charset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cs.isEmpty || cs == "auto" {
+                return TextEncodingDecoder.decode(data)
+                    ?? String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1)
+                    ?? ""
+            }
             if cs.contains("gb") || cs.contains("18030") {
                 let enc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
                 if let s = String(data: data, encoding: String.Encoding(rawValue: enc)) { return s }
@@ -1771,10 +2147,17 @@ enum VBookJSRuntime {
                 let enc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.EUC_KR.rawValue))
                 if let s = String(data: data, encoding: String.Encoding(rawValue: enc)) { return s }
             }
+            if cs.contains("1258") || cs.contains("cp1258") {
+                let enc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.windowsVietnamese.rawValue))
+                if let s = String(data: data, encoding: String.Encoding(rawValue: enc)) { return s }
+            }
+            if cs.contains("utf-16") || cs.contains("utf16") {
+                if let s = String(data: data, encoding: .utf16) { return s }
+            }
             if cs.contains("latin") || cs.contains("iso-8859") || cs.contains("windows-1252") {
                 if let s = String(data: data, encoding: .isoLatin1) { return s }
             }
-            return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+            return String(data: data, encoding: .utf8) ?? TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .isoLatin1) ?? ""
         }
         ctx.setObject(nativeDecodeBase64, forKeyedSubscript: "__decodeB64" as NSString)
 
@@ -1796,6 +2179,74 @@ enum VBookJSRuntime {
             return Data(bytes).base64EncodedString()
         }
         ctx.setObject(nativeEncodeBase64Latin1, forKeyedSubscript: "__encodeB64Latin1" as NSString)
+
+        // 2b) Batched CoreGraphics `Graphics` Bridge (`Graphics.createImage(b64)`, `Graphics.createCanvas(w, h)`)
+        let nativeGraphicsDecodeImage: @convention(block) (String) -> [String: Any] = { rawB64 in
+            var cleanB64 = rawB64.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanB64.lowercased().hasPrefix("data:image/"),
+               let comma = cleanB64.firstIndex(of: ",") {
+                cleanB64 = String(cleanB64[cleanB64.index(after: comma)...])
+            }
+            guard !cleanB64.isEmpty else { return ["id": 0, "width": 0, "height": 0] }
+            let fp = GraphicsRegistry.fingerprint(of: cleanB64)
+            if let cachedID = graphicsRegistry.fingerprintCache[fp],
+               let cachedCG = graphicsRegistry.images[cachedID] {
+                return ["id": cachedID, "width": cachedCG.width, "height": cachedCG.height]
+            }
+            guard let imgData = Self.decodeFlexibleBase64(cleanB64), !imgData.isEmpty,
+                  let src = CGImageSourceCreateWithData(imgData as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+                return ["id": 0, "width": 0, "height": 0]
+            }
+            let id = graphicsRegistry.register(cgImage, b64: cleanB64)
+            return ["id": id, "width": cgImage.width, "height": cgImage.height]
+        }
+        ctx.setObject(nativeGraphicsDecodeImage, forKeyedSubscript: "__graphicsDecodeImage" as NSString)
+
+        let nativeGraphicsRenderCanvas: @convention(block) (Int, Int, String) -> String = { outW, outH, opsJSON in
+            guard outW > 0, outW <= 8192, outH > 0, outH <= 65535, outW * outH <= 36_000_000,
+                  let opsData = opsJSON.data(using: .utf8),
+                  let ops = (try? JSONSerialization.jsonObject(with: opsData)) as? [[Double]] else {
+                return ""
+            }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let cgCtx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return ""
+            }
+            let canvasHeight = CGFloat(outH)
+            for op in ops where op.count >= 9 {
+                let imgID = Int(op[0])
+                guard let src = graphicsRegistry.images[imgID] else { continue }
+                let sx = CGFloat(op[1]), sy = CGFloat(op[2]), sw = CGFloat(op[3]), sh = CGFloat(op[4])
+                let dx = CGFloat(op[5]), dy = CGFloat(op[6]), dw = CGFloat(op[7]), dh = CGFloat(op[8])
+                guard sw > 0, sh > 0, dw > 0, dh > 0 else { continue }
+                let bounds = CGRect(x: 0, y: 0, width: CGFloat(src.width), height: CGFloat(src.height))
+                let cropRect = CGRect(x: sx, y: sy, width: sw, height: sh).intersection(bounds)
+                guard !cropRect.isNull, !cropRect.isEmpty, let slice = src.cropping(to: cropRect) else { continue }
+                cgCtx.interpolationQuality = (abs(sw - dw) < 0.01 && abs(sh - dh) < 0.01) ? .none : .high
+                let destRect = CGRect(x: dx, y: canvasHeight - dy - dh, width: dw, height: dh)
+                cgCtx.draw(slice, in: destRect)
+            }
+            guard let outImage = cgCtx.makeImage() else { return "" }
+            let outData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(outData as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+                return ""
+            }
+            CGImageDestinationAddImage(dest, outImage, nil)
+            guard CGImageDestinationFinalize(dest), outData.length > 0 else { return "" }
+            let b64 = (outData as Data).base64EncodedString()
+            _ = graphicsRegistry.register(outImage, b64: b64)
+            return b64
+        }
+        ctx.setObject(nativeGraphicsRenderCanvas, forKeyedSubscript: "__graphicsRenderCanvas" as NSString)
 
         // 3) Native HTML DOM + CSS Selector bridge
         let defaultBaseURL = URL(string: effectiveBaseHost)
@@ -1823,6 +2274,19 @@ enum VBookJSRuntime {
         let nativeAttr: @convention(block) (Int, String) -> String = { nodeID, key in
             domRegistry.node(for: nodeID)?.attr(key) ?? ""
         }
+        let nativeSetAttr: @convention(block) (Int, String, String) -> Void = { nodeID, key, val in
+            guard let node = domRegistry.node(for: nodeID), !key.isEmpty else { return }
+            if let existing = node.attributes.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
+                node.attributes[existing] = val
+            } else {
+                node.attributes[key] = val
+            }
+        }
+        let nativeRemoveAttr: @convention(block) (Int, String) -> Void = { nodeID, key in
+            guard let node = domRegistry.node(for: nodeID), !key.isEmpty else { return }
+            let targets = node.attributes.keys.filter { $0.caseInsensitiveCompare(key) == .orderedSame }
+            for t in targets { node.attributes.removeValue(forKey: t) }
+        }
         let nativeAttrs: @convention(block) (Int) -> [String: String] = { nodeID in
             domRegistry.node(for: nodeID)?.attributes ?? [:]
         }
@@ -1830,14 +2294,17 @@ enum VBookJSRuntime {
             domRegistry.node(for: nodeID)?.remove()
         }
         let nativeOwnText: @convention(block) (Int) -> String = { nodeID in
-            guard let node = domRegistry.node(for: nodeID), !node.isRemoved else { return "" }
-            var direct = ""
+            domRegistry.node(for: nodeID)?.ownText() ?? ""
+        }
+        let nativeTextNodes: @convention(block) (Int) -> [String] = { nodeID in
+            guard let node = domRegistry.node(for: nodeID), !node.isRemoved else { return [] }
+            var out: [String] = []
             for child in node.children where !child.isRemoved {
                 if case .text(let s) = child.kind {
-                    direct += s
+                    out.append(s)
                 }
             }
-            return HTMLParser.collapseWhitespace(direct)
+            return out
         }
         let nativeTagName: @convention(block) (Int) -> String = { nodeID in
             domRegistry.node(for: nodeID)?.tagName ?? ""
@@ -1850,6 +2317,10 @@ enum VBookJSRuntime {
                 return node.attributes.keys.contains { $0.lowercased() == stripped }
             }
             return node.attributes.keys.contains { $0.lowercased() == lower }
+        }
+        let nativeMatches: @convention(block) (Int, String) -> Bool = { nodeID, selector in
+            guard let node = domRegistry.node(for: nodeID) else { return false }
+            return CSSSelectorEngine.matchesAny(node: node, rawSelector: selector)
         }
         let nativeParent: @convention(block) (Int) -> Int = { nodeID in
             guard let p = domRegistry.node(for: nodeID)?.parent, p.isElement else { return 0 }
@@ -1882,10 +2353,39 @@ enum VBookJSRuntime {
                 remainingMs -= step
             }
         }
-        let nativeHTMLClean: @convention(block) (String) -> String = { raw in
+        let nativeHTMLClean: @convention(block) (String, String) -> String = { raw, allowedTagsCSV in
             let parsed = HTMLParser.parse(raw)
             for script in parsed.select("script, style, noscript, iframe") {
                 script.remove()
+            }
+            let allowedSet = Set(
+                allowedTagsCSV
+                    .lowercased()
+                    .split { $0 == "," || $0 == " " || $0 == ";" }
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+            if !allowedSet.isEmpty {
+                func unwrapDisallowed(_ parent: HTMLNode) {
+                    var i = 0
+                    while i < parent.children.count {
+                        let child = parent.children[i]
+                        if child.isRemoved {
+                            i += 1
+                            continue
+                        }
+                        unwrapDisallowed(child)
+                        if child.isElement && !allowedSet.contains(child.tagName) {
+                            let grandchildren = child.children.filter { !$0.isRemoved }
+                            for gc in grandchildren { gc.parent = parent }
+                            parent.children.replaceSubrange(i...i, with: grandchildren)
+                            i += grandchildren.count
+                        } else {
+                            i += 1
+                        }
+                    }
+                }
+                unwrapDisallowed(parsed)
             }
             return parsed.innerHTML()
         }
@@ -1897,11 +2397,15 @@ enum VBookJSRuntime {
         ctx.setObject(nativeHTML, forKeyedSubscript: "__htmlInner" as NSString)
         ctx.setObject(nativeOuterHTML, forKeyedSubscript: "__htmlOuter" as NSString)
         ctx.setObject(nativeAttr, forKeyedSubscript: "__htmlAttr" as NSString)
+        ctx.setObject(nativeSetAttr, forKeyedSubscript: "__htmlSetAttr" as NSString)
+        ctx.setObject(nativeRemoveAttr, forKeyedSubscript: "__htmlRemoveAttr" as NSString)
         ctx.setObject(nativeAttrs, forKeyedSubscript: "__htmlAttrs" as NSString)
         ctx.setObject(nativeRemove, forKeyedSubscript: "__htmlRemove" as NSString)
         ctx.setObject(nativeOwnText, forKeyedSubscript: "__htmlOwnText" as NSString)
+        ctx.setObject(nativeTextNodes, forKeyedSubscript: "__htmlTextNodes" as NSString)
         ctx.setObject(nativeTagName, forKeyedSubscript: "__htmlTagName" as NSString)
         ctx.setObject(nativeHasAttr, forKeyedSubscript: "__htmlHasAttr" as NSString)
+        ctx.setObject(nativeMatches, forKeyedSubscript: "__htmlMatches" as NSString)
         ctx.setObject(nativeParent, forKeyedSubscript: "__htmlParent" as NSString)
         ctx.setObject(nativeChildren, forKeyedSubscript: "__htmlChildren" as NSString)
         ctx.setObject(nativeNext, forKeyedSubscript: "__htmlNext" as NSString)
@@ -1909,13 +2413,84 @@ enum VBookJSRuntime {
         ctx.setObject(nativeSleep, forKeyedSubscript: "__sleep" as NSString)
         ctx.setObject(nativeHTMLClean, forKeyedSubscript: "__htmlClean" as NSString)
 
-        // 4) Persistent per-plugin storage backed by UserDefaults prefix
+        // 4) Persistent per-plugin storage + live CookieJar (`HTTPCookieStorage.shared` & `WebOriginStorageRegistry`)
+        let resolveCookieURL: (String) -> URL? = { raw in
+            let rewritten = VBookDomainOverrideRegistry.rewriteString(
+                raw,
+                originalBaseHost: origBaseHost,
+                effectiveBaseHost: effectiveBaseHost
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rewritten.isEmpty, let u = URL(string: rewritten), u.host != nil { return u }
+            return defaultBaseURL
+        }
+        let nativeCookieGet: @convention(block) (String) -> String = { rawURL in
+            guard let url = resolveCookieURL(rawURL) else { return "" }
+            var pairs: [String: String] = [:]
+            var order: [String] = []
+            if let regCookie = CloudHTTPAuthRegistry.shared.headers(for: url)["Cookie"] {
+                for part in regCookie.split(separator: ";") {
+                    let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let eq = trimmed.firstIndex(of: "=") {
+                        let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                        let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                        if !k.isEmpty {
+                            if pairs[k] == nil { order.append(k) }
+                            pairs[k] = v
+                        }
+                    }
+                }
+            }
+            if let live = HTTPCookieStorage.shared.cookies(for: url) {
+                for c in live where !c.name.isEmpty {
+                    if pairs[c.name] == nil { order.append(c.name) }
+                    pairs[c.name] = c.value
+                }
+            }
+            return order.compactMap { k in pairs[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
+        }
+        let nativeCookieSet: @convention(block) (String, String) -> Void = { rawURL, rawCookie in
+            guard let url = resolveCookieURL(rawURL), let host = url.host, !rawCookie.isEmpty else { return }
+            let setCookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": rawCookie], for: url)
+            for c in setCookies { HTTPCookieStorage.shared.setCookie(c) }
+            let reservedAttrs: Set<String> = ["path", "domain", "expires", "max-age", "secure", "httponly", "samesite"]
+            for part in rawCookie.split(separator: ";") {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let eq = trimmed.firstIndex(of: "=") else { continue }
+                let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty, !reservedAttrs.contains(k.lowercased()) else { continue }
+                if let cookie = HTTPCookie(properties: [
+                    .domain: host,
+                    .path: "/",
+                    .name: k,
+                    .value: v
+                ]) {
+                    HTTPCookieStorage.shared.setCookie(cookie)
+                }
+            }
+        }
+        ctx.setObject(nativeCookieGet, forKeyedSubscript: "__cookieGet" as NSString)
+        ctx.setObject(nativeCookieSet, forKeyedSubscript: "__cookieSet" as NSString)
+
         let storagePrefix = "meine.vbook.store.\(pluginID)."
         let storageGet: @convention(block) (String) -> Any = { k in
-            UserDefaults.standard.string(forKey: storagePrefix + k) ?? NSNull()
+            if let direct = UserDefaults.standard.string(forKey: storagePrefix + k) {
+                return direct
+            }
+            if k == "__cookie" {
+                let live = nativeCookieGet(effectiveBaseHost)
+                if !live.isEmpty { return live }
+            }
+            if let synced = WebOriginStorageRegistry.shared.value(forKey: k, originURL: defaultBaseURL) {
+                return synced
+            }
+            return NSNull()
         }
         let storageSet: @convention(block) (String, String) -> Void = { k, v in
             UserDefaults.standard.set(v, forKey: storagePrefix + k)
+            if k == "__cookie" {
+                nativeCookieSet(effectiveBaseHost, v)
+            }
         }
         let storageRemove: @convention(block) (String) -> Void = { k in
             UserDefaults.standard.removeObject(forKey: storagePrefix + k)
@@ -1980,17 +2555,66 @@ enum VBookJSRuntime {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Script không định nghĩa hàm execute().")
         }
 
-        let rawReturn = executeFn.call(withArguments: activeArguments)
+        var didNullSafeRetry = false
+        func looksLikeNullDerefError(_ rawErr: String) -> Bool {
+            let lowerErr = rawErr.lowercased()
+            let isNullDeref = lowerErr.contains("null is not an object")
+                || lowerErr.contains("undefined is not an object")
+                || lowerErr.contains("cannot read propert")
+            let mentionsDOM = [".attr", ".text", ".owntext", ".html", ".outerhtml", ".select", ".selectfirst", ".first", ".last", ".get", ".parent", ".children", ".hasclass", ".hasattr", ".val", ".data", ".remove", ".tagname", "reading 'select", "reading 'attr", "reading 'text"].contains {
+                lowerErr.contains($0)
+            }
+            return isNullDeref && mentionsDOM
+        }
+
+        var rawReturn = executeFn.call(withArguments: activeArguments)
+        if let err = capturedException,
+           looksLikeNullDerefError(err),
+           !(cancelToken?.isCancelledOrExpired ?? false),
+           let toggleNullSafe = ctx.objectForKeyedSubscript("__setVBookNullSafeDOM"),
+           !toggleNullSafe.isUndefined {
+            // Automatic 1-shot retry for encrypted official `kychi` plugins that unconditionally chain `.first().attr(...)`
+            // while keeping Attempt 1 100% compliant with `doc.select(".nope").first() === null`!
+            didNullSafeRetry = true
+            capturedException = nil
+            seenGETTracker.keys.removeAll()
+            _ = toggleNullSafe.call(withArguments: [true])
+            rawReturn = executeFn.call(withArguments: activeArguments)
+            _ = toggleNullSafe.call(withArguments: [false])
+        }
         if let err = capturedException {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Lỗi chạy execute(): \(err)")
         }
 
         // Serialize JS return value cleanly to JSON string
         guard let serializer = ctx.objectForKeyedSubscript("__serializeResult"),
-              let jsonString = serializer.call(withArguments: [rawReturn as Any])?.toString(),
-              let data = jsonString.data(using: .utf8),
-              let parsed = JSONValue.decodeFast(from: data) else {
+              var jsonString = serializer.call(withArguments: [rawReturn as Any])?.toString(),
+              var data = jsonString.data(using: .utf8),
+              var parsed = JSONValue.decodeFast(from: data) else {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không giải mã được kết quả trả về từ script vBook.")
+        }
+
+        if !didNullSafeRetry,
+           parsed["__vbook_ok"]?.bool == false,
+           let caughtMsg = parsed["error"]?.string,
+           looksLikeNullDerefError(caughtMsg),
+           !(cancelToken?.isCancelledOrExpired ?? false),
+           let toggleNullSafe = ctx.objectForKeyedSubscript("__setVBookNullSafeDOM"),
+           !toggleNullSafe.isUndefined {
+            didNullSafeRetry = true
+            capturedException = nil
+            seenGETTracker.keys.removeAll()
+            _ = toggleNullSafe.call(withArguments: [true])
+            let retryReturn = executeFn.call(withArguments: activeArguments)
+            _ = toggleNullSafe.call(withArguments: [false])
+            if capturedException == nil,
+               let retryStr = serializer.call(withArguments: [retryReturn as Any])?.toString(),
+               let retryData = retryStr.data(using: .utf8),
+               let retryParsed = JSONValue.decodeFast(from: retryData) {
+                jsonString = retryStr
+                data = retryData
+                parsed = retryParsed
+            }
         }
 
         if let okFlag = parsed["__vbook_ok"]?.bool {
@@ -2000,6 +2624,9 @@ enum VBookJSRuntime {
             } else {
                 return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: parsed["error"]?.string ?? "Script trả về lỗi.")
             }
+        }
+        if parsed == .null {
+            return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Script trả về rỗng.")
         }
         return VBookJSResult(ok: true, dataJSON: parsed, data2: nil, error: nil)
     }
@@ -2098,6 +2725,34 @@ enum VBookJSRuntime {
             return this.split(String(search)).join(String(replacement));
         };
     }
+    if (typeof TextEncoder === "undefined") {
+        function TextEncoder() { this.encoding = "utf-8"; }
+        TextEncoder.prototype.encode = function(str) {
+            var s = unescape(encodeURIComponent(String(str === undefined ? "" : str)));
+            var out = new Uint8Array(s.length);
+            for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+            return out;
+        };
+        globalThis.TextEncoder = TextEncoder;
+    }
+    if (typeof TextDecoder === "undefined") {
+        function TextDecoder(label) { this.encoding = String(label || "utf-8").toLowerCase(); }
+        TextDecoder.prototype.decode = function(input) {
+            if (!input) return "";
+            var bytes = input instanceof Uint8Array
+                ? input
+                : (input.buffer ? new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength) : new Uint8Array(input));
+            var chunks = [];
+            for (var i = 0; i < bytes.length; i += 8192) {
+                var sub = bytes.subarray ? bytes.subarray(i, Math.min(i + 8192, bytes.length)) : Array.prototype.slice.call(bytes, i, i + 8192);
+                chunks.push(String.fromCharCode.apply(null, sub));
+            }
+            var latin1 = chunks.join("");
+            if (this.encoding === "latin1" || this.encoding === "iso-8859-1") return latin1;
+            return __decodeB64(__encodeB64Latin1(latin1), this.encoding || "utf-8");
+        };
+        globalThis.TextDecoder = TextDecoder;
+    }
     if (typeof URLSearchParams === "undefined") {
         function URLSearchParams(init) {
             this._pairs = [];
@@ -2128,7 +2783,43 @@ enum VBookJSRuntime {
         URLSearchParams.prototype.toString = function() {
             return this._pairs.map(function(p) { return encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1]); }).join("&");
         };
+        URLSearchParams.prototype.toJSON = function() {
+            return this.toString();
+        };
     }
+    var Json = {
+        parse: function(str) {
+            if (str && typeof str === "object") return str;
+            try { return JSON.parse(String(str || "")); } catch (e) { return null; }
+        },
+        stringify: function(obj) {
+            try { return JSON.stringify(obj); } catch (e) { return ""; }
+        }
+    };
+    var Regexp = {
+        find: function(str, pattern, group) {
+            try {
+                var m = String(str || "").match(new RegExp(pattern));
+                if (!m) return "";
+                var idx = (typeof group === "number") ? group : 0;
+                return (m[idx] !== undefined && m[idx] !== null) ? String(m[idx]) : "";
+            } catch (e) { return ""; }
+        },
+        findAll: function(str, pattern, group) {
+            try {
+                var re = new RegExp(pattern, "g");
+                var out = [], m, s = String(str || ""), idx = (typeof group === "number") ? group : 0;
+                while ((m = re.exec(s)) !== null) {
+                    if (m[idx] !== undefined && m[idx] !== null) out.push(String(m[idx]));
+                    if (m.index === re.lastIndex) re.lastIndex++;
+                }
+                return out;
+            } catch (e) { return []; }
+        },
+        match: function(str, pattern) {
+            try { return new RegExp(pattern).test(String(str || "")); } catch (e) { return false; }
+        }
+    };
     var Response = {
         success: function(data, data2) {
             return { __vbook_ok: true, data: data, data2: (data2 === undefined || data2 === null) ? null : String(data2) };
@@ -2159,9 +2850,29 @@ enum VBookJSRuntime {
             return (v === null || v === undefined) ? (fallback !== undefined ? fallback : null) : v;
         }
     };
+    var Cookie = {
+        get: function(url) { return __cookieGet(String(url || __baseHost || "")); },
+        getCookie: function(url) { return __cookieGet(String(url || __baseHost || "")); },
+        set: function(a, b) {
+            if (arguments.length >= 2) __cookieSet(String(a || __baseHost || ""), String(b || ""));
+            else __cookieSet(String(__baseHost || ""), String(a || ""));
+        },
+        setCookie: function(a, b) {
+            if (arguments.length >= 2) __cookieSet(String(a || __baseHost || ""), String(b || ""));
+            else __cookieSet(String(__baseHost || ""), String(a || ""));
+        }
+    };
     var localCookie = {
-        getCookie: function() { return localStorage.getItem("__cookie") || ""; },
-        setCookie: function(c) { localStorage.setItem("__cookie", String(c || "")); }
+        get: function(url) { return url ? Cookie.get(url) : (localStorage.getItem("__cookie") || Cookie.get(__baseHost) || ""); },
+        getCookie: function(url) { return url ? Cookie.get(url) : (localStorage.getItem("__cookie") || Cookie.get(__baseHost) || ""); },
+        set: function(a, b) {
+            if (arguments.length >= 2) { Cookie.set(a, b); localStorage.setItem("__cookie", String(b || "")); }
+            else { Cookie.set(__baseHost, a); localStorage.setItem("__cookie", String(a || "")); }
+        },
+        setCookie: function(a, b) {
+            if (arguments.length >= 2) { Cookie.set(a, b); localStorage.setItem("__cookie", String(b || "")); }
+            else { Cookie.set(__baseHost, a); localStorage.setItem("__cookie", String(a || "")); }
+        }
     };
     function atob(s) { return __decodeB64(String(s || ""), "latin1"); }
     function btoa(s) { return __encodeB64Latin1(String(s || "")); }
@@ -2171,41 +2882,177 @@ enum VBookJSRuntime {
     };
     function sleep(ms) { __sleep(Number(ms || 0) | 0); }
 
+    var Graphics = {
+        createImage: function(b64) {
+            var meta = __graphicsDecodeImage(String(b64 || ""));
+            if (!meta || !meta.id) return null;
+            return { _id: meta.id, width: Number(meta.width) || 0, height: Number(meta.height) || 0 };
+        },
+        createCanvas: function(width, height) {
+            var _w = Math.max(1, Number(width) | 0);
+            var _h = Math.max(1, Number(height) | 0);
+            var _ops = [];
+            return {
+                width: _w,
+                height: _h,
+                drawImage: function(img) {
+                    if (!img || !img._id) return this;
+                    var sx = 0, sy = 0, sw = img.width, sh = img.height, dx = 0, dy = 0, dw = img.width, dh = img.height;
+                    if (arguments.length === 3) {
+                        dx = Number(arguments[1]) || 0;
+                        dy = Number(arguments[2]) || 0;
+                    } else if (arguments.length === 5) {
+                        dx = Number(arguments[1]) || 0;
+                        dy = Number(arguments[2]) || 0;
+                        dw = Number(arguments[3]) || 0;
+                        dh = Number(arguments[4]) || 0;
+                    } else if (arguments.length >= 9) {
+                        sx = Number(arguments[1]) || 0;
+                        sy = Number(arguments[2]) || 0;
+                        sw = Number(arguments[3]) || 0;
+                        sh = Number(arguments[4]) || 0;
+                        dx = Number(arguments[5]) || 0;
+                        dy = Number(arguments[6]) || 0;
+                        dw = Number(arguments[7]) || 0;
+                        dh = Number(arguments[8]) || 0;
+                    }
+                    _ops.push([img._id, sx, sy, sw, sh, dx, dy, dw, dh]);
+                    return this;
+                },
+                capture: function() {
+                    return __graphicsRenderCanvas(_w, _h, JSON.stringify(_ops));
+                }
+            };
+        }
+    };
+
+    var __vbookNullSafeDOM = false;
+    function __vbookEmptyElement() {
+        return __vbookNullSafeDOM ? "" : null;
+    }
+
+    if (!Array.prototype.size) {
+        Object.defineProperty(Array.prototype, "size", {
+            value: function() { return this.length; },
+            enumerable: false, writable: true, configurable: true
+        });
+    }
+    if (!Array.prototype.get) {
+        Object.defineProperty(Array.prototype, "get", {
+            value: function(i) { return (i >= 0 && i < this.length) ? this[i] : __vbookEmptyElement(); },
+            enumerable: false, writable: true, configurable: true
+        });
+    }
+    if (!Array.prototype.isEmpty) {
+        Object.defineProperty(Array.prototype, "isEmpty", {
+            value: function() { return this.length === 0; },
+            enumerable: false, writable: true, configurable: true
+        });
+    }
+
     function __VElement(id) {
-        this._id = id;
+        Object.defineProperty(this, "_id", { value: id | 0, enumerable: false, writable: true, configurable: true });
     }
     __VElement.prototype.text = function() { return this._id ? __htmlText(this._id) : ""; };
     __VElement.prototype.ownText = function() { return this._id ? __htmlOwnText(this._id) : ""; };
     __VElement.prototype.title = function() {
-        var t = this.selectFirst("title");
-        return t ? t.text() : "";
+        var t = this.select("title");
+        return t.size() > 0 ? t._list[0].text() : "";
+    };
+    __VElement.prototype.body = function() {
+        var b = this.select("body");
+        return b.size() > 0 ? b._list[0] : this;
+    };
+    __VElement.prototype.head = function() {
+        var h = this.select("head");
+        return h.size() > 0 ? h._list[0] : this;
     };
     __VElement.prototype.textNodes = function() {
-        var t = this.ownText();
-        return t ? [{ text: function() { return t; }, toString: function() { return t; } }] : [];
+        if (!this._id) return [];
+        var arr = __htmlTextNodes(this._id) || [];
+        var out = [];
+        for (var i = 0; i < arr.length; i++) {
+            (function(raw) {
+                out.push({
+                    text: function() { return String(raw).replace(/\\s+/g, " ").trim(); },
+                    getWholeText: function() { return String(raw); },
+                    isBlank: function() { return String(raw).trim().length === 0; },
+                    toString: function() { return String(raw); }
+                });
+            })(arr[i]);
+        }
+        return out;
     };
     __VElement.prototype.data = function() { return this._id ? __htmlData(this._id) : ""; };
     __VElement.prototype.tagName = function() { return this._id ? __htmlTagName(this._id) : ""; };
+    __VElement.prototype.nodeName = __VElement.prototype.tagName;
     __VElement.prototype.className = function() { return this.attr("class"); };
     __VElement.prototype.id = function() { return this.attr("id"); };
     __VElement.prototype.html = function() { return this._id ? __htmlInner(this._id) : ""; };
     __VElement.prototype.outerHtml = function() { return this._id ? __htmlOuter(this._id) : ""; };
     __VElement.prototype.attr = function(name, value) {
-        if (arguments.length >= 2) return this;
+        if (arguments.length >= 2) {
+            if (this._id) __htmlSetAttr(this._id, String(name || ""), String(value === undefined || value === null ? "" : value));
+            return this;
+        }
         return this._id ? __htmlAttr(this._id, String(name || "")) : "";
+    };
+    __VElement.prototype.absUrl = function(name) {
+        if (!this._id || !name) return "";
+        return __htmlAttr(this._id, "abs:" + String(name)) || __htmlAttr(this._id, String(name));
+    };
+    __VElement.prototype.removeAttr = function(name) {
+        if (this._id && name) __htmlRemoveAttr(this._id, String(name));
+        return this;
     };
     __VElement.prototype.hasAttr = function(name) { return this._id ? !!__htmlHasAttr(this._id, String(name || "")) : false; };
     __VElement.prototype.hasClass = function(cls) {
         var c = this.attr("class");
         if (!c || !cls) return false;
-        return (" " + c + " ").indexOf(" " + String(cls) + " ") >= 0;
+        return (" " + c.replace(/\\s+/g, " ") + " ").indexOf(" " + String(cls).trim() + " ") >= 0;
     };
-    __VElement.prototype.val = function() { return this.attr("value"); };
+    __VElement.prototype.addClass = function(cls) {
+        if (cls && !this.hasClass(cls)) {
+            var cur = this.attr("class").trim();
+            this.attr("class", cur ? (cur + " " + String(cls).trim()) : String(cls).trim());
+        }
+        return this;
+    };
+    __VElement.prototype.removeClass = function(cls) {
+        if (!cls) return this;
+        var target = String(cls).trim();
+        var parts = this.attr("class").split(/\\s+/).filter(function(p) { return p && p !== target; });
+        this.attr("class", parts.join(" "));
+        return this;
+    };
+    __VElement.prototype.is = function(sel) { return (this._id && sel) ? !!__htmlMatches(this._id, String(sel)) : false; };
+    __VElement.prototype.val = function(v) {
+        if (arguments.length >= 1) return this.attr("value", v);
+        return this.attr("value");
+    };
     __VElement.prototype.attributes = function() { return this._id ? __htmlAttrs(this._id) : {}; };
     __VElement.prototype.remove = function() { if (this._id) __htmlRemove(this._id); return this; };
     __VElement.prototype.parent = function() {
         var pid = this._id ? __htmlParent(this._id) : 0;
-        return pid ? new __VElement(pid) : null;
+        return pid ? new __VElement(pid) : __vbookEmptyElement();
+    };
+    __VElement.prototype.parents = function() {
+        var out = [], cur = this._id ? __htmlParent(this._id) : 0;
+        while (cur) {
+            out.push(new __VElement(cur));
+            cur = __htmlParent(cur);
+        }
+        return new __VElements(out);
+    };
+    __VElement.prototype.closest = function(sel) {
+        if (!sel) return __vbookEmptyElement();
+        var cur = this;
+        while (cur && cur._id) {
+            if (cur.is(sel)) return cur;
+            var pid = __htmlParent(cur._id);
+            cur = pid ? new __VElement(pid) : null;
+        }
+        return __vbookEmptyElement();
     };
     __VElement.prototype.children = function() {
         if (!this._id) return new __VElements([]);
@@ -2214,13 +3061,31 @@ enum VBookJSRuntime {
         for (var i = 0; i < ids.length; i++) arr.push(new __VElement(ids[i]));
         return new __VElements(arr);
     };
+    __VElement.prototype.child = function(i) { return this.children().get(i); };
+    __VElement.prototype.childrenSize = function() { return this._id ? __htmlChildren(this._id).length : 0; };
+    __VElement.prototype.siblingElements = function() {
+        var p = this._id ? __htmlParent(this._id) : 0;
+        if (!p) return new __VElements([]);
+        var ids = __htmlChildren(p), out = [];
+        for (var i = 0; i < ids.length; i++) {
+            if (ids[i] !== this._id) out.push(new __VElement(ids[i]));
+        }
+        return new __VElements(out);
+    };
+    __VElement.prototype.elementSiblingIndex = function() {
+        var p = this._id ? __htmlParent(this._id) : 0;
+        if (!p) return 0;
+        var ids = __htmlChildren(p);
+        for (var i = 0; i < ids.length; i++) if (ids[i] === this._id) return i;
+        return 0;
+    };
     __VElement.prototype.nextElementSibling = function() {
         var nid = this._id ? __htmlNext(this._id) : 0;
-        return nid ? new __VElement(nid) : null;
+        return nid ? new __VElement(nid) : __vbookEmptyElement();
     };
     __VElement.prototype.previousElementSibling = function() {
         var pid = this._id ? __htmlPrev(this._id) : 0;
-        return pid ? new __VElement(pid) : null;
+        return pid ? new __VElement(pid) : __vbookEmptyElement();
     };
     __VElement.prototype.next = __VElement.prototype.nextElementSibling;
     __VElement.prototype.prev = __VElement.prototype.previousElementSibling;
@@ -2233,33 +3098,75 @@ enum VBookJSRuntime {
     };
     __VElement.prototype.selectFirst = function(sel) {
         var list = this.select(sel);
-        return list.size() > 0 ? list.first() : null;
+        return list.size() > 0 ? list._list[0] : __vbookEmptyElement();
     };
-    __VElement.prototype.first = function() { return this._id ? this : null; };
-    __VElement.prototype.last = function() { return this._id ? this : null; };
+    __VElement.prototype.getElementById = function(id) {
+        return id ? this.selectFirst("#" + String(id)) : __vbookEmptyElement();
+    };
+    __VElement.prototype.getElementsByTag = function(tag) {
+        return tag ? this.select(String(tag)) : new __VElements([]);
+    };
+    __VElement.prototype.getElementsByClass = function(cls) {
+        if (!cls) return new __VElements([]);
+        var parts = String(cls).trim().split(/\\s+/).filter(Boolean);
+        return parts.length ? this.select("." + parts.join(".")) : new __VElements([]);
+    };
+    __VElement.prototype.getElementsByAttribute = function(attr) {
+        return attr ? this.select("[" + String(attr) + "]") : new __VElements([]);
+    };
+    __VElement.prototype.first = function() { return this._id ? this : __vbookEmptyElement(); };
+    __VElement.prototype.last = function() { return this._id ? this : __vbookEmptyElement(); };
     __VElement.prototype.eq = function(i) { return (i === 0 && this._id) ? new __VElements([this]) : new __VElements([]); };
     __VElement.prototype.isEmpty = function() { return !this._id; };
     __VElement.prototype.toString = function() { return this.html(); };
     __VElement.prototype.toJSON = function() { return this.outerHtml(); };
 
     function __VElements(list) {
-        this._list = list || [];
-        this.length = this._list.length;
-        for (var i = 0; i < this._list.length; i++) {
-            this[i] = this._list[i];
+        var arr = list || [];
+        Object.defineProperty(this, "_list", { value: arr, enumerable: false, writable: true, configurable: true });
+        Object.defineProperty(this, "length", { value: arr.length, enumerable: false, writable: true, configurable: true });
+        for (var i = 0; i < arr.length; i++) {
+            this[i] = arr[i];
         }
     }
     __VElements.prototype.size = function() { return this._list.length; };
     __VElements.prototype.isEmpty = function() { return this._list.length === 0; };
-    __VElements.prototype.get = function(i) { return (i >= 0 && i < this._list.length) ? this._list[i] : null; };
+    __VElements.prototype.toArray = function() { return this._list.slice(); };
+    __VElements.prototype.slice = function(start, end) { return new __VElements(this._list.slice(start, end)); };
+    __VElements.prototype.get = function(i) {
+        var idx = Number(i);
+        return (idx >= 0 && idx < this._list.length) ? this._list[idx] : __vbookEmptyElement();
+    };
     __VElements.prototype.eq = function(i) {
         var idx = i < 0 ? (this._list.length + i) : i;
         return (idx >= 0 && idx < this._list.length) ? new __VElements([this._list[idx]]) : new __VElements([]);
     };
-    __VElements.prototype.first = function() { return this._list.length > 0 ? this._list[0] : null; };
-    __VElements.prototype.last = function() { return this._list.length > 0 ? this._list[this._list.length - 1] : null; };
-    __VElements.prototype.forEach = function(cb) { for (var i = 0; i < this._list.length; i++) cb(this._list[i], i); };
-    __VElements.prototype.each = function(cb) { this.forEach(cb); return this; };
+    __VElements.prototype.first = function() { return this._list.length > 0 ? this._list[0] : __vbookEmptyElement(); };
+    __VElements.prototype.last = function() { return this._list.length > 0 ? this._list[this._list.length - 1] : __vbookEmptyElement(); };
+    __VElements.prototype.forEach = function(cb) {
+        for (var i = 0; i < this._list.length; i++) cb(this._list[i], i, this._list);
+    };
+    __VElements.prototype.each = function(cb) {
+        for (var i = 0; i < this._list.length; i++) {
+            if (cb.call(this._list[i], i, this._list[i]) === false) break;
+        }
+        return this;
+    };
+    __VElements.prototype.eachText = function() {
+        var out = [];
+        for (var i = 0; i < this._list.length; i++) {
+            var t = this._list[i].text();
+            if (t) out.push(t);
+        }
+        return out;
+    };
+    __VElements.prototype.eachAttr = function(name) {
+        var out = [];
+        for (var i = 0; i < this._list.length; i++) {
+            if (this._list[i].hasAttr(name)) out.push(this._list[i].attr(name));
+        }
+        return out;
+    };
     __VElements.prototype.filter = function(pred) {
         var out = [];
         if (typeof pred === "function") {
@@ -2268,7 +3175,7 @@ enum VBookJSRuntime {
             }
         } else if (typeof pred === "string") {
             for (var j = 0; j < this._list.length; j++) {
-                if (this._list[j].select(pred).size() > 0) out.push(this._list[j]);
+                if (this._list[j].is(pred) || this._list[j].select(pred).size() > 0) out.push(this._list[j]);
             }
         }
         return new __VElements(out);
@@ -2279,20 +3186,61 @@ enum VBookJSRuntime {
             for (var i = 0; i < this._list.length; i++) {
                 if (!sel(this._list[i], i)) out.push(this._list[i]);
             }
-        } else {
-            if (typeof sel === "string" && sel) {
-                for (var j = 0; j < this._list.length; j++) {
-                    var el = this._list[j];
-                    var p = el.parent();
-                    var hits = (p && p._id) ? p.select(sel) : el.select(sel);
-                    var matched = false;
-                    for (var k = 0; k < hits._list.length; k++) {
-                        if (hits._list[k]._id === el._id) { matched = true; break; }
-                    }
-                    if (!matched) out.push(el);
-                }
+        } else if (typeof sel === "string" && sel) {
+            for (var j = 0; j < this._list.length; j++) {
+                if (!this._list[j].is(sel)) out.push(this._list[j]);
             }
-            return new __VElements(out);
+        }
+        return new __VElements(out);
+    };
+    __VElements.prototype.is = function(sel) {
+        if (!sel) return false;
+        for (var i = 0; i < this._list.length; i++) {
+            if (this._list[i].is(sel)) return true;
+        }
+        return false;
+    };
+    __VElements.prototype.next = function(sel) {
+        var out = [];
+        for (var i = 0; i < this._list.length; i++) {
+            var nid = this._list[i]._id ? __htmlNext(this._list[i]._id) : 0;
+            if (nid) {
+                var nEl = new __VElement(nid);
+                if (!sel || nEl.is(sel)) out.push(nEl);
+            }
+        }
+        return new __VElements(out);
+    };
+    __VElements.prototype.prev = function(sel) {
+        var out = [];
+        for (var i = 0; i < this._list.length; i++) {
+            var pid = this._list[i]._id ? __htmlPrev(this._list[i]._id) : 0;
+            if (pid) {
+                var pEl = new __VElement(pid);
+                if (!sel || pEl.is(sel)) out.push(pEl);
+            }
+        }
+        return new __VElements(out);
+    };
+    __VElements.prototype.parents = function() {
+        var out = [], seen = {};
+        for (var i = 0; i < this._list.length; i++) {
+            var ps = this._list[i].parents();
+            for (var j = 0; j < ps._list.length; j++) {
+                var id = ps._list[j]._id;
+                if (id && !seen[id]) { seen[id] = true; out.push(ps._list[j]); }
+            }
+        }
+        return new __VElements(out);
+    };
+    __VElements.prototype.children = function() {
+        var out = [], seen = {};
+        for (var i = 0; i < this._list.length; i++) {
+            var cs = this._list[i].children();
+            for (var j = 0; j < cs._list.length; j++) {
+                var id = cs._list[j]._id;
+                if (id && !seen[id]) { seen[id] = true; out.push(cs._list[j]); }
+            }
         }
         return new __VElements(out);
     };
@@ -2301,6 +3249,16 @@ enum VBookJSRuntime {
         for (var i = 0; i < this._list.length; i++) out.push(cb(this._list[i], i));
         return out;
     };
+    if (typeof Symbol !== "undefined" && Symbol.iterator) {
+        __VElements.prototype[Symbol.iterator] = function() {
+            var idx = 0, arr = this._list;
+            return {
+                next: function() {
+                    return idx < arr.length ? { value: arr[idx++], done: false } : { done: true };
+                }
+            };
+        };
+    }
     __VElements.prototype.text = function() {
         var parts = [];
         for (var i = 0; i < this._list.length; i++) {
@@ -2328,7 +3286,10 @@ enum VBookJSRuntime {
         return parts.join("");
     };
     __VElements.prototype.attr = function(name, value) {
-        if (arguments.length >= 2) return this;
+        if (arguments.length >= 2) {
+            for (var k = 0; k < this._list.length; k++) this._list[k].attr(name, value);
+            return this;
+        }
         for (var i = 0; i < this._list.length; i++) {
             var v = this._list[i].attr(name);
             if (v) return v;
@@ -2352,29 +3313,90 @@ enum VBookJSRuntime {
         return this;
     };
     __VElements.prototype.select = function(sel) {
-        var out = [];
+        var out = [], seen = {};
         for (var i = 0; i < this._list.length; i++) {
             var sub = this._list[i].select(sel);
-            for (var j = 0; j < sub._list.length; j++) out.push(sub._list[j]);
+            for (var j = 0; j < sub._list.length; j++) {
+                var id = sub._list[j]._id;
+                if (!id || !seen[id]) {
+                    if (id) seen[id] = true;
+                    out.push(sub._list[j]);
+                }
+            }
         }
         return new __VElements(out);
     };
     __VElements.prototype.selectFirst = function(sel) {
         var list = this.select(sel);
-        return list.size() > 0 ? list.first() : null;
+        return list.size() > 0 ? list._list[0] : __vbookEmptyElement();
     };
     __VElements.prototype.toJSON = function() {
         return this._list.map(function(e) { return e.outerHtml(); });
     };
 
+    var __installedStringDOMShims = [];
+    function __setVBookNullSafeDOM(enabled) {
+        __vbookNullSafeDOM = !!enabled;
+        if (enabled) {
+            var stringShims = {
+                attr: function() { return ""; },
+                absUrl: function() { return ""; },
+                text: function() { return String(this); },
+                ownText: function() { return String(this); },
+                html: function() { return String(this); },
+                outerHtml: function() { return String(this); },
+                data: function() { return String(this); },
+                val: function() { return ""; },
+                tagName: function() { return ""; },
+                className: function() { return ""; },
+                hasAttr: function() { return false; },
+                hasClass: function() { return false; },
+                is: function() { return false; },
+                select: function() { return new __VElements([]); },
+                selectFirst: function() { return ""; },
+                children: function() { return new __VElements([]); },
+                parent: function() { return ""; },
+                nextElementSibling: function() { return ""; },
+                previousElementSibling: function() { return ""; },
+                next: function() { return ""; },
+                prev: function() { return ""; },
+                first: function() { return ""; },
+                last: function() { return ""; },
+                remove: function() { return this; }
+            };
+            for (var k in stringShims) {
+                if (Object.prototype.hasOwnProperty.call(stringShims, k) && !(k in String.prototype)) {
+                    Object.defineProperty(String.prototype, k, {
+                        value: stringShims[k],
+                        enumerable: false, writable: true, configurable: true
+                    });
+                    __installedStringDOMShims.push(k);
+                }
+            }
+        } else {
+            while (__installedStringDOMShims.length > 0) {
+                var key = __installedStringDOMShims.pop();
+                try { delete String.prototype[key]; } catch (e) {}
+            }
+        }
+    }
+
     var Html = {
         parse: function(str, baseUrl) {
+            if (str instanceof __VElement) return str;
+            if (str && typeof str === "object" && typeof str.html === "function" && typeof str.status === "number") {
+                return str.html();
+            }
             return new __VElement(__htmlParse(String(str || ""), String(baseUrl || __baseHost || "")));
         },
         clean: function(str, tags) {
-            return __htmlClean(String(str || ""));
+            var allowed = "";
+            if (Array.isArray(tags)) allowed = tags.join(",");
+            else if (typeof tags === "string") allowed = tags;
+            return __htmlClean(String(str || ""), allowed);
         }
     };
+    var Jsoup = Html;
 
     var Engine = {
         newBrowser: function() {
@@ -2384,6 +3406,7 @@ enum VBookJSRuntime {
             var _urls = [];
             var _sid = "";
             var _ua = "";
+            var _extraHeaders = {};
             function _mergeUrls(arr) {
                 if (!Array.isArray(arr)) return;
                 for (var i = 0; i < arr.length; i++) {
@@ -2392,6 +3415,14 @@ enum VBookJSRuntime {
             }
             return {
                 setUserAgent: function(ua) { _ua = String(ua || ""); return this; },
+                setHeaders: function(h) { if (h && typeof h === "object") _extraHeaders = h; return this; },
+                setExtraHeaders: function(h) { if (h && typeof h === "object") _extraHeaders = h; return this; },
+                setCookie: function(a, b) {
+                    if (arguments.length >= 2) Cookie.set(a, b);
+                    else Cookie.set(_url || __baseHost, a);
+                    return this;
+                },
+                getCookie: function(u) { return Cookie.get(u || _url || __baseHost); },
                 block: function() { return this; },
                 urls: function() { return _urls.slice(); },
                 launch: function(url, timeout) {
@@ -2401,13 +3432,15 @@ enum VBookJSRuntime {
                     var res = {};
                     try { res = JSON.parse(rawJSON); } catch (e) {}
                     _sid = (res && res.sessionID) ? String(res.sessionID) : "";
-                    if (res && res.ok && res.html) {
+                    if (res && res.ok) {
                         _url = res.url || _url;
                         _html = res.html || "";
                         _urls = Array.isArray(res.urls) ? res.urls.slice() : [];
                         _doc = Html.parse(_html, _url);
-                    } else {
-                        var fallback = fetch(_url, { method: "GET", headers: { "Accept": "text/html,application/xhtml+xml,application/json,*/*" }, timeout: timeout || 6500 });
+                    } else if (_url && _url.toLowerCase() !== "about:blank") {
+                        var hdrs = { "Accept": "text/html,application/xhtml+xml,application/json,*/*" };
+                        for (var hk in _extraHeaders) if (Object.prototype.hasOwnProperty.call(_extraHeaders, hk)) hdrs[hk] = _extraHeaders[hk];
+                        var fallback = fetch(_url, { method: "GET", headers: hdrs, timeout: timeout || 6500 });
                         _url = fallback.url || _url;
                         _html = fallback.text("utf-8") || "";
                         _urls = [];
@@ -2415,10 +3448,48 @@ enum VBookJSRuntime {
                     }
                     return _doc;
                 },
-                launchAsync: function(url) { return this.launch(url, 7000); },
+                launchAsync: function(url) { this.launch(url, 7000); return this; },
+                loadHtml: function(a, b, c) {
+                    if (_sid) { __nativeBrowserClose(_sid); _sid = ""; }
+                    var htmlArg = String(a || "");
+                    var baseArg = "";
+                    var timeoutArg = 5000;
+                    if (typeof b === "number") {
+                        timeoutArg = b;
+                    } else if (typeof b === "string") {
+                        if (/^https?:\\/\\/[^\\s<>]+$/i.test(htmlArg.trim()) && b.indexOf("<") >= 0) {
+                            baseArg = htmlArg.trim();
+                            htmlArg = b;
+                        } else {
+                            baseArg = b;
+                        }
+                        if (typeof c === "number") timeoutArg = c;
+                    }
+                    _html = htmlArg;
+                    _url = String(baseArg || _url || __baseHost || "");
+                    _doc = Html.parse(_html, _url);
+                    try {
+                        var rawJSON = __nativeBrowserLoadHtml(_html, _url, Number(timeoutArg || 5000), _ua);
+                        var res = {};
+                        try { res = JSON.parse(rawJSON); } catch (e) {}
+                        _sid = (res && res.sessionID) ? String(res.sessionID) : "";
+                        if (res && res.ok) {
+                            if (res.url) _url = res.url;
+                            if (res.html) {
+                                _html = res.html;
+                                _doc = Html.parse(_html, _url);
+                            }
+                            _mergeUrls(res.urls);
+                        }
+                    } catch (e) {}
+                    return _doc;
+                },
                 callJs: function(script, wait) {
-                    if (!_sid) return _doc;
-                    var rawJSON = __nativeBrowserEval(_sid, String(script || ""), Number(wait || 800));
+                    if (!_sid) {
+                        this.loadHtml(_html || "<!DOCTYPE html><html><body></body></html>", _url || __baseHost, 2500);
+                        if (!_sid) return _doc;
+                    }
+                    var rawJSON = __nativeBrowserEval(_sid, String(script || ""), Number(wait || 600));
                     var res = {};
                     try { res = JSON.parse(rawJSON); } catch (e) {}
                     if (res && res.ok) {
@@ -2428,8 +3499,15 @@ enum VBookJSRuntime {
                             _doc = Html.parse(_html, _url);
                         }
                         _mergeUrls(res.urls);
+                        if (typeof res.result === "string" && res.result.length > 0) {
+                            return Html.parse(res.result, _url);
+                        }
                     }
                     return _doc;
+                },
+                getVariable: function(key) {
+                    if (!_sid || !key) return "";
+                    return __nativeBrowserGetVar(_sid, String(key));
                 },
                 waitUrl: function(pattern, timeout) {
                     if (!pattern) return _urls[0] || "";
@@ -2443,7 +3521,7 @@ enum VBookJSRuntime {
                     }
                     var hit = _findMatch();
                     if (hit) return hit;
-                    var pollRounds = _sid ? Math.min(3, Math.max(1, Math.floor(Number(timeout || 1500) / 500))) : 0;
+                    var pollRounds = _sid ? Math.min(4, Math.max(1, Math.floor(Number(timeout || 1800) / 450))) : 0;
                     for (var r = 0; r < pollRounds; r++) {
                         var rawJSON = __nativeBrowserEval(_sid, "window.__meineNetUrls || []", 450);
                         try {
@@ -2455,7 +3533,22 @@ enum VBookJSRuntime {
                     }
                     return "";
                 },
-                html: function() { return _doc; },
+                html: function(timeout) {
+                    if (_sid && typeof timeout === "number" && timeout > 0) {
+                        var rawJSON = __nativeBrowserEval(_sid, "", Number(timeout));
+                        try {
+                            var res = JSON.parse(rawJSON);
+                            if (res && res.ok && res.html) {
+                                if (res.url) _url = res.url;
+                                _html = res.html;
+                                _doc = Html.parse(_html, _url);
+                                _mergeUrls(res.urls);
+                            }
+                        } catch (e) {}
+                    }
+                    return _doc;
+                },
+                dom: function(timeout) { return this.html(timeout); },
                 text: function() { return _html; },
                 close: function() {
                     if (_sid) {
@@ -2484,14 +3577,16 @@ enum VBookJSRuntime {
                 return (res.headers && res.headers[lk]) ? String(res.headers[lk]) : "";
             },
             base64: function() { return res.bodyBase64 || ""; },
-            text: function(charset) { return __decodeB64(res.bodyBase64 || "", charset || "utf-8"); },
-            json: function() { return JSON.parse(__decodeB64(res.bodyBase64 || "", "utf-8")); },
-            html: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || "utf-8"), resolvedPageUrl); }
+            text: function(charset) { return __decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"); },
+            string: function(charset) { return __decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"); },
+            json: function() { return JSON.parse(__decodeB64(res.bodyBase64 || "", res.detectedCharset || "auto")); },
+            html: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"), resolvedPageUrl); },
+            dom: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"), resolvedPageUrl); }
         };
     }
 
     function __HttpReq(method, url) {
-        this._method = method;
+        this._method = String(method || "GET").toUpperCase();
         this._url = url;
         this._headers = {};
         this._queries = {};
@@ -2499,9 +3594,20 @@ enum VBookJSRuntime {
         this._body = undefined;
         this._timeout = 6500;
     }
-    __HttpReq.prototype.headers = function(h) { this._headers = h || {}; return this; };
-    __HttpReq.prototype.params = function(q) { this._params = q || {}; return this; };
-    __HttpReq.prototype.queries = function(q) { this._queries = q || {}; return this; };
+    __HttpReq.prototype.method = function(m) { this._method = String(m || "GET").toUpperCase(); return this; };
+    __HttpReq.prototype.header = function(k, v) { if (k) this._headers[k] = v; return this; };
+    __HttpReq.prototype.headers = function(h) {
+        if (h && typeof h === "object") { for (var k in h) if (Object.prototype.hasOwnProperty.call(h, k)) this._headers[k] = h[k]; }
+        return this;
+    };
+    __HttpReq.prototype.params = function(q) {
+        if (q && typeof q === "object") { for (var k in q) if (Object.prototype.hasOwnProperty.call(q, k)) this._params[k] = q[k]; }
+        return this;
+    };
+    __HttpReq.prototype.queries = function(q) {
+        if (q && typeof q === "object") { for (var k in q) if (Object.prototype.hasOwnProperty.call(q, k)) this._queries[k] = q[k]; }
+        return this;
+    };
     __HttpReq.prototype.body = function(b) { this._body = b; return this; };
     __HttpReq.prototype.timeout = function(t) { this._timeout = t || 6500; return this; };
     __HttpReq.prototype._exec = function() {
@@ -2509,22 +3615,27 @@ enum VBookJSRuntime {
         var mergedQueries = {};
         for (var k in this._queries) mergedQueries[k] = this._queries[k];
         var postBody = this._body;
+        var isFormParams = false;
         if (isGetLike) {
             for (var p in this._params) {
                 if (mergedQueries[p] === undefined) mergedQueries[p] = this._params[p];
             }
         } else if (postBody === undefined && this._params && Object.keys(this._params).length > 0) {
             postBody = this._params;
+            isFormParams = true;
         }
-        return fetch(this._url, { method: this._method, headers: this._headers, queries: mergedQueries, body: postBody, timeout: this._timeout });
+        return fetch(this._url, { method: this._method, headers: this._headers, queries: mergedQueries, body: postBody, isFormParams: isFormParams, timeout: this._timeout });
     };
+    __HttpReq.prototype.exec = function() { return this._exec(); };
     __HttpReq.prototype.string = function(charset) { return this._exec().text(charset); };
+    __HttpReq.prototype.text = function(charset) { return this._exec().text(charset); };
     __HttpReq.prototype.html = function(charset) { return this._exec().html(charset); };
     __HttpReq.prototype.json = function() { return this._exec().json(); };
 
     var Http = {
         get: function(url) { return new __HttpReq("GET", url); },
-        post: function(url) { return new __HttpReq("POST", url); }
+        post: function(url) { return new __HttpReq("POST", url); },
+        request: function(url) { return new __HttpReq("GET", url); }
     };
 
     function __serializeResult(val) {
@@ -2687,10 +3798,13 @@ enum VBookUpstreamEngine {
                     effectiveBaseHost: effectiveHost
                 )
                 let belongsToHost: Bool = {
+                    if pluginGenres.contains(where: { $0.slug == genre.slug || $0.slug == "\(sFile)|\(iArg)" }) {
+                        return true
+                    }
                     if let u = URL(string: iArg), let h = u.host?.lowercased(), let baseH = origin?.host?.lowercased() {
                         return h == baseH || h.hasSuffix("." + baseH) || baseH.hasSuffix("." + h)
                     }
-                    return pluginGenres.contains(where: { $0.slug == genre.slug || $0.slug == "\(sFile)|\(iArg)" }) || pkg.manifest.script["genre"] == nil
+                    return pkg.manifest.script["genre"] == nil
                 }()
                 if belongsToHost {
                     matchedScript = sFile
@@ -2724,8 +3838,11 @@ enum VBookUpstreamEngine {
             return CatalogPageResult(items: items, hasNextPage: (res.data2?.isEmpty == false) && !items.isEmpty, nextPage: page + 1, error: res.ok ? nil : res.error)
         }
 
-        // 2) Explore script if declared (page 1)
-        if page == 1, let exploreFile = pkg.manifest.script["explore"] {
+        // 2) Explore script only when neither home.js nor gen.js is available (otherwise home/gen handle pagination cleanly)
+        if page == 1,
+           pkg.manifest.script["home"] == nil,
+           pkg.manifest.script["gen"] == nil,
+           let exploreFile = pkg.manifest.script["explore"] {
             let res = await VBookJSRuntime.executeScript(named: exploreFile, in: pkg, overrideBaseHost: effectiveHost)
             if res.ok, let sections = res.dataJSON.array {
                 var all: [CatalogItem] = []
@@ -2991,6 +4108,7 @@ enum VBookUpstreamEngine {
 
         var chapters: [CatalogItem] = []
         var allTocWavesSucceeded = true
+        let isComicWork = (work.kind == .manga || pkg.manifest.metadata.type?.lowercased() == "comic")
 
         if let tocFile = pkg.manifest.script["toc"] {
             var pageResults: [(pageIdx: Int, targetTOC: String, ok: Bool, rows: [JSONValue])] = []
@@ -3023,20 +4141,22 @@ enum VBookUpstreamEngine {
             pageResults.sort { $0.pageIdx < $1.pageIdx }
             allTocWavesSucceeded = pageResults.allSatisfy(\.ok)
 
-            let bookURLObj = URL(string: bookURL)
             let normBookURL = LiveMangaSourceEngine.normalizedChapterComparisonURL(bookURL)
-            let isCinemaLike = (work.kind == .cinema || work.kind == .shortFilm || work.kind == .shorts)
-            var seenPrimaryURLs = Set<String>()
-            var ctaCandidates: [(title: String, resolvedURL: String)] = []
-            var collectedPrimaryRows: [(title: String, resolvedURL: String, row: JSONValue)] = []
+            var seenPrimaryKeys = Set<String>()
+            var collectedPrimaryRows: [(title: String, resolvedURL: String, section: String?, row: JSONValue)] = []
 
             for pageBlock in pageResults {
                 let tocPageURL = URL(string: pageBlock.targetTOC)
+                var currentSection: String? = nil
                 for row in pageBlock.rows {
-                    if row["type"]?.string == "section" { continue }
-                    guard let chName = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    if row["type"]?.string == "section" {
+                        let secTitle = (row["name"]?.string ?? row["title"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let secTitle, !secTitle.isEmpty { currentSection = secTitle }
+                        continue
+                    }
+                    guard let chName = (row["name"]?.string ?? row["title"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !chName.isEmpty,
-                          let rawURL = row["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let rawURL = (row["url"]?.string ?? row["link"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !rawURL.isEmpty else { continue }
                     let rewrittenRowURL = VBookDomainOverrideRegistry.rewriteString(
                         rawURL,
@@ -3048,7 +4168,10 @@ enum VBookUpstreamEngine {
                     }
                     let rowOrigin = rowHostStr.flatMap(URL.init(string:)) ?? origin
                     let resolvedURL: String = {
-                        if rewrittenRowURL.hasPrefix("http://") || rewrittenRowURL.hasPrefix("https://") {
+                        if rewrittenRowURL.hasPrefix("http://") || rewrittenRowURL.hasPrefix("https://") || rewrittenRowURL.contains("|") {
+                            return rewrittenRowURL
+                        }
+                        if rowHostStr == nil && !rewrittenRowURL.contains("/") && !rewrittenRowURL.contains(".") {
                             return rewrittenRowURL
                         }
                         if !rewrittenRowURL.hasPrefix("/"),
@@ -3058,30 +4181,16 @@ enum VBookUpstreamEngine {
                         }
                         return DynamicAPIMapper.resolveAssetURL(rewrittenRowURL, baseURL: nil, fallbackOrigin: rowOrigin ?? tocPageURL) ?? rewrittenRowURL
                     }()
-                    let normResolved = LiveMangaSourceEngine.normalizedChapterComparisonURL(resolvedURL)
-                    if let resolvedObj = URL(string: resolvedURL) {
-                        // Allow single-movie `toc.js` that returns the watch/detail URL itself ONLY for cinema/shorts, never for comics/novels!
-                        let detailCompareURL = isCinemaLike ? nil : bookURLObj
-                        let verdict = LiveMangaSourceEngine.classifyChapterLink(
-                            rawHref: rawURL,
-                            resolvedURL: resolvedObj,
-                            rawTitle: chName,
-                            detailURL: detailCompareURL,
-                            isAnime: isCinemaLike,
-                            isFallbackAll: false
-                        )
-                        switch verdict {
-                        case .reject:
-                            continue
-                        case .cta:
-                            ctaCandidates.append((title: chName, resolvedURL: resolvedURL))
-                            continue
-                        case .primary:
-                            break
-                        }
+                    if isComicWork && !resolvedURL.contains("#") && LiveMangaSourceEngine.normalizedChapterComparisonURL(resolvedURL) == normBookURL {
+                        continue
                     }
-                    guard seenPrimaryURLs.insert(normResolved).inserted else { continue }
-                    collectedPrimaryRows.append((title: chName, resolvedURL: resolvedURL, row: row))
+                    let rowGroup = row["group"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? row["server"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? currentSection
+                    // Preserve #fragment and server/group label so multi-server episodes sharing base URL are kept intact
+                    let dedupeKey = (rowGroup ?? "") + "|" + resolvedURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard seenPrimaryKeys.insert(dedupeKey).inserted else { continue }
+                    collectedPrimaryRows.append((title: chName, resolvedURL: resolvedURL, section: rowGroup, row: row))
                     if collectedPrimaryRows.count >= 3_500 { break }
                 }
                 if collectedPrimaryRows.count >= 3_500 { break }
@@ -3099,12 +4208,12 @@ enum VBookUpstreamEngine {
                     fallbackIndex: chIdx
                 )
                 let rowSkip = SourceSkipMarkerParser.parse(fromJSONValue: entry.row) ?? detailSkipMarkers
-                let hash = String(StableHash.sha256Hex(of: entry.resolvedURL).prefix(10))
+                let hash = String(StableHash.sha256Hex(of: "\(entry.section ?? "")|\(entry.resolvedURL)").prefix(10))
                 let chapScheme = "vbook://chap|\(zipURL)|\(entry.resolvedURL)"
                 chapters.append(CatalogItem(
                     id: "\(work.id)-vb-\(hash)-\(chIdx)",
                     title: entry.title,
-                    subtitle: source.name,
+                    subtitle: entry.section ?? source.name,
                     kind: work.kind,
                     symbol: work.kind.symbol,
                     streamURL: nil,
@@ -3129,44 +4238,7 @@ enum VBookUpstreamEngine {
                     outroEnd: rowSkip?.outroEnd
                 ))
             }
-
-            // Pass 2: Promote at most 1 distinct valid reader CTA as "Oneshot" ONLY if Pass 1 found 0 primary chapters
-            if chapters.isEmpty,
-               let promoted = ctaCandidates.first(where: { cand in
-                   let normCand = LiveMangaSourceEngine.normalizedChapterComparisonURL(cand.resolvedURL)
-                   return !normCand.isEmpty && (isCinemaLike || normCand != normBookURL)
-               }) {
-                let hash = String(StableHash.sha256Hex(of: promoted.resolvedURL).prefix(10))
-                chapters.append(CatalogItem(
-                    id: "\(work.id)-vb-cta-\(hash)",
-                    title: isCinemaLike ? "Full / Tập 1" : "Oneshot",
-                    subtitle: source.name,
-                    kind: work.kind,
-                    symbol: work.kind.symbol,
-                    streamURL: nil,
-                    coverURL: updated.coverURL,
-                    backdropURL: updated.backdropURL,
-                    synopsis: updated.synopsis,
-                    year: updated.year,
-                    status: updated.status,
-                    director: updated.director,
-                    author: updated.author,
-                    cast: updated.cast,
-                    genres: updated.genres,
-                    rating: updated.rating,
-                    seriesID: work.id,
-                    seriesTitle: updated.title,
-                    episode: 1,
-                    detailURL: "vbook://chap|\(zipURL)|\(promoted.resolvedURL)",
-                    introStart: detailSkipMarkers?.introStart,
-                    introEnd: detailSkipMarkers?.introEnd,
-                    outroStart: detailSkipMarkers?.outroStart,
-                    outroEnd: detailSkipMarkers?.outroEnd
-                ))
-            }
         }
-
-        let isComicWork = (work.kind == .manga || pkg.manifest.metadata.type?.lowercased() == "comic")
 
         // For multi-chapter comics when `toc.js` returns `[]` (e.g. site changed TOC class names), NEVER synthesize a fake chapter
         // pointing to `bookURL`! Instead fetch the detail HTML and extract real chapter links via `LiveMangaSourceEngine.parseWPMangaChapters`.
@@ -3180,10 +4252,15 @@ enum VBookUpstreamEngine {
 
             var req = URLRequest(url: detailPageURL)
             req.timeoutInterval = 10
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue(refererHeader, forHTTPHeaderField: "Referer")
             MeineFastCDN.applyFastTransport(to: &req)
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(
+                    WebViewCookieBridge.syncedUserAgent(forHost: detailPageURL.host) ?? LiveMangaSourceEngine.browserUA,
+                    forHTTPHeaderField: "User-Agent"
+                )
+            }
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse {
                 SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? detailPageURL.host)
@@ -3299,12 +4376,68 @@ enum VBookUpstreamEngine {
         return updated
     }
 
-    /// Extracts a clean HTTP(S) image URL from a vBook comic page entry (stripping `#script=...` fragments
-    /// and trailing space-delimited DRM/metadata JSON payloads such as CuuTruyen's `"https://... [{\"x\":0...}]"`).
+    static let vbookImageScriptSchemePrefix = "vbook-img://"
+
+    static func isVBookImageScriptURL(_ urlString: String) -> Bool {
+        urlString.hasPrefix(vbookImageScriptSchemePrefix)
+    }
+
+    static func makeVBookImageScriptURL(zipURL: String, scriptName: String, input: String, effectiveHost: String) -> String? {
+        let payload: [String: String] = [
+            "zip": zipURL,
+            "script": scriptName,
+            "input": input,
+            "host": effectiveHost
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return vbookImageScriptSchemePrefix + b64
+    }
+
+    static func decodeVBookImageScriptURL(_ urlString: String) async -> Data? {
+        guard isVBookImageScriptURL(urlString) else { return nil }
+        let encoded = String(urlString.dropFirst(vbookImageScriptSchemePrefix.count))
+        guard let jsonData = VBookJSRuntime.decodeFlexibleBase64(encoded),
+              let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: String],
+              let zipURL = dict["zip"], !zipURL.isEmpty,
+              let scriptName = dict["script"], !scriptName.isEmpty,
+              let input = dict["input"], !input.isEmpty,
+              let pkg = try? await VBookPackageLoader.shared.loadPackage(zipURLString: zipURL) else {
+            return nil
+        }
+        let host = dict["host"] ?? ""
+        let res = await VBookJSRuntime.executeScript(
+            named: scriptName,
+            in: pkg,
+            arguments: [input],
+            overrideBaseHost: host.isEmpty ? nil : host,
+            timeoutSeconds: 16.0
+        )
+        guard res.ok else { return nil }
+        var b64 = (res.dataJSON.string ?? res.dataJSON["data"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !b64.isEmpty else { return nil }
+        if b64.lowercased().hasPrefix("data:image/"), let comma = b64.firstIndex(of: ",") {
+            b64 = String(b64[b64.index(after: comma)...])
+        }
+        return VBookJSRuntime.decodeFlexibleBase64(b64)
+    }
+
+    /// Extracts a clean HTTP(S), `data:image/`, or `vbook-img://` image URL from a vBook comic page entry
+    /// (preserving `#meine_ct_drm=` while stripping `#script=...` fragments and trailing space-delimited DRM JSON payloads).
     static func sanitizeVBookImageURL(_ raw: String, fallbackOrigin: URL?) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("data:") else { return nil }
-        let noFragment = trimmed.components(separatedBy: "#").first ?? trimmed
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("data:image/") {
+            return trimmed.count > 256 ? trimmed : nil
+        }
+        if isVBookImageScriptURL(trimmed) {
+            return trimmed
+        }
+        let (withoutCTDRM, ctDRMToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(trimmed)
+        let noFragment = withoutCTDRM.components(separatedBy: "#").first ?? withoutCTDRM
         let cleanToken: String = {
             if let spaceJSON = noFragment.range(of: #"\s+[\[\{]"#, options: .regularExpression) {
                 return String(noFragment[..<spaceJSON.lowerBound])
@@ -3319,16 +4452,17 @@ enum VBookUpstreamEngine {
         guard let resolved = DynamicAPIMapper.resolveAssetURL(cleanToken, baseURL: nil, fallbackOrigin: fallbackOrigin) else {
             return nil
         }
-        return MangaImageURLUpgrader.upgrade(resolved).primaryURL
+        let upgraded = MangaImageURLUpgrader.upgrade(resolved).primaryURL
+        return CuuTruyenDRMDescrambler.attachDRM(ctDRMToken, to: upgraded)
     }
 
     /// Resolves comic page URLs from `vbook://chap|<zipURL>|<chapURL>`
     static func resolveComicPages(detailSchemeURL: String) async -> [String] {
-        guard let (pkg, _, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
+        guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return [] }
 
         let lowerChap = chapURL.lowercased()
-        if lowerChap.contains("cuutruyen"),
+        if (lowerChap.contains("cuutruyen") || pkg.baseHost.lowercased().contains("cuutruyen")),
            let rx = try? NSRegularExpression(pattern: #"/chapters/(\d+)"#),
            let m = rx.firstMatch(in: chapURL, range: NSRange(chapURL.startIndex..., in: chapURL)),
            let idRange = Range(m.range(at: 1), in: chapURL) {
@@ -3364,30 +4498,83 @@ enum VBookUpstreamEngine {
         }()
 
         var out: [String] = []
+        var explicitHeaderHosts: Set<String> = []
         if res.ok {
             if let arr = res.dataJSON.array {
                 let imageKeys = ["link", "url", "src", "data", "image"]
                 for entry in arr {
-                    var rawLink: String? = entry.string
-                    if rawLink == nil {
+                    var candidateLinks: [String] = []
+                    if let s = entry.string, !s.isEmpty {
+                        candidateLinks.append(s)
+                    } else {
                         for ik in imageKeys {
                             if let s = entry[ik]?.string, !s.isEmpty {
-                                rawLink = s
+                                candidateLinks.append(s)
                                 break
                             }
                         }
+                        if let fallbacks = entry["fallback"]?.array {
+                            for fb in fallbacks {
+                                if let fbStr = (fb.string ?? fb["url"]?.string ?? fb["link"]?.string), !fbStr.isEmpty {
+                                    candidateLinks.append(fbStr)
+                                }
+                            }
+                        }
                     }
-                    guard let rawLink,
-                          let resolved = sanitizeVBookImageURL(rawLink, fallbackOrigin: pageURLObj ?? origin),
-                          !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) else { continue }
-                    out.append(resolved)
-                    if let hdrs = entry["headers"]?.object, !hdrs.isEmpty, let host = URL(string: resolved)?.host {
+
+                    if let scriptName = entry["script"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !scriptName.isEmpty,
+                       let primaryInput = candidateLinks.first {
+                        let rewrittenInput = VBookDomainOverrideRegistry.rewriteString(
+                            primaryInput,
+                            originalBaseHost: pkg.baseHost,
+                            effectiveBaseHost: effectiveHost
+                        )
+                        if let lazyURL = makeVBookImageScriptURL(
+                            zipURL: zipURL,
+                            scriptName: scriptName,
+                            input: rewrittenInput,
+                            effectiveHost: effectiveHost
+                        ) {
+                            out.append(lazyURL)
+                            if let hdrs = entry["headers"]?.object, !hdrs.isEmpty,
+                               let rawHTTP = sanitizeVBookImageURL(rewrittenInput, fallbackOrigin: pageURLObj ?? origin),
+                               let host = URL(string: rawHTTP)?.host?.lowercased() {
+                                var hDict: [String: String] = [:]
+                                for (k, v) in hdrs {
+                                    if let s = v.stringified, !s.isEmpty { hDict[k] = s }
+                                }
+                                if !hDict.isEmpty {
+                                    CloudHTTPAuthRegistry.shared.register(host: host, headers: hDict)
+                                    explicitHeaderHosts.insert(host)
+                                }
+                            }
+                            continue
+                        }
+                    }
+
+                    var chosenURL: String? = nil
+                    for cand in candidateLinks {
+                        if let resolved = sanitizeVBookImageURL(cand, fallbackOrigin: pageURLObj ?? origin),
+                           !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) {
+                            chosenURL = resolved
+                            break
+                        }
+                    }
+                    guard var finalPageURL = chosenURL else { continue }
+                    if let drm = (entry["drm_data"]?.string ?? entry["drmData"]?.string), !drm.isEmpty {
+                        finalPageURL = CuuTruyenDRMDescrambler.attachDRM(drm, to: finalPageURL)
+                    }
+                    out.append(finalPageURL)
+                    if let hdrs = entry["headers"]?.object, !hdrs.isEmpty,
+                       let host = URL(string: CuuTruyenDRMDescrambler.splitURLAndDRM(finalPageURL).cleanURL)?.host?.lowercased() {
                         var hDict: [String: String] = [:]
                         for (k, v) in hdrs {
                             if let s = v.stringified, !s.isEmpty { hDict[k] = s }
                         }
                         if !hDict.isEmpty {
                             CloudHTTPAuthRegistry.shared.register(host: host, headers: hDict)
+                            explicitHeaderHosts.insert(host)
                         }
                     }
                 }
@@ -3399,17 +4586,22 @@ enum VBookUpstreamEngine {
 
         let isDuaLeo = lowerChap.contains("dualeotruyen")
 
-        // Fallback & DuaLeo V12 upgrade: if chap.js returned <= 2 pages (e.g. site banners only) or failed, inspect chapter HTML directly
+        // Fallback & `<canvas>` / DuaLeo V12 upgrade: when `chap.js` returns <= 2 pages (e.g. only 1-2 credit banners around `<canvas>` pages), inspect chapter HTML
         var fetchedHTML: String? = nil
         if (isDuaLeo && out.count < 3) || out.count <= 2, let pageURL = pageURLObj {
             var req = URLRequest(url: pageURL)
             req.timeoutInterval = 10
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             if let fullChapterReferer {
                 req.setValue(fullChapterReferer, forHTTPHeaderField: "Referer")
             }
             MeineFastCDN.applyFastTransport(to: &req)
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(
+                    WebViewCookieBridge.syncedUserAgent(forHost: pageURL.host) ?? LiveMangaSourceEngine.browserUA,
+                    forHTTPHeaderField: "User-Agent"
+                )
+            }
             if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse {
                 SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? pageURL.host)
@@ -3417,15 +4609,16 @@ enum VBookUpstreamEngine {
                 fetchedHTML = html
                 let resolvedPageURL = http.url ?? pageURL
                 if (200..<300).contains(http.statusCode), !html.isEmpty {
+                    let minUpgradeCount = out.isEmpty ? 1 : max(3, out.count + 1)
                     if isDuaLeo {
                         let v12Pages = DuaLeoV10Decoder.extractPages(fromHTML: html, pageURL: resolvedPageURL)
-                        if v12Pages.count > out.count {
+                        if v12Pages.count >= minUpgradeCount {
                             out = v12Pages
                         }
                     }
-                    if out.count < 3 {
+                    if (isDuaLeo && out.count < 3) || out.count <= 2 {
                         let detailed = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: html, pageURL: resolvedPageURL)
-                        if detailed.pages.count > out.count {
+                        if detailed.pages.count >= minUpgradeCount {
                             out = detailed.pages
                         }
                     }
@@ -3440,31 +4633,43 @@ enum VBookUpstreamEngine {
             }
         }
 
-        // Escalate to offscreen WKWebView whenever `out.isEmpty` or chapter relies on <canvas>, JS image injection, or WebKit cookie challenge
-        if out.count < 3, let pageURL = pageURLObj {
+        // Escalate to offscreen WKWebView whenever `out.isEmpty` or `<= 2` pages with `<canvas>` / DuaLeo / WebKit JS challenge
+        if ((isDuaLeo && out.count < 3) || out.count <= 2), let pageURL = pageURLObj {
             let lowerHTML = (fetchedHTML ?? "").lowercased()
-            let needsWebView = out.isEmpty
-                || fetchedHTML == nil
-                || isDuaLeo
-                || lowerHTML.contains("<canvas")
+            let hasDynamicOrCanvasMarkers = lowerHTML.contains("<canvas")
                 || lowerHTML.contains("__v7")
                 || lowerHTML.contains("data-sv1")
                 || lowerHTML.contains("cf-browser-verification")
                 || lowerHTML.contains("just a moment")
+            let needsWebView = out.isEmpty
+                || (fetchedHTML == nil && out.isEmpty)
+                || isDuaLeo
+                || hasDynamicOrCanvasMarkers
             if needsWebView {
+                let minUpgradeCount = out.isEmpty ? 1 : max(3, out.count + 1)
                 let wvPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
                     url: pageURL,
                     referer: fullChapterReferer,
                     timeout: 14.0
                 ).filter { !MangaChapterPageResolver.isBannerOrPlaceholderImageURL($0) }
-                if wvPages.count > out.count {
+                if wvPages.count >= minUpgradeCount {
                     out = wvPages
                 }
             }
         }
 
         if !out.isEmpty {
-            registerImageHostHeaders(out, refererBase: fullChapterReferer ?? effectiveHost)
+            let unauthed = explicitHeaderHosts.isEmpty
+                ? out
+                : out.filter { urlStr in
+                    guard !urlStr.lowercased().hasPrefix("data:"), !isVBookImageScriptURL(urlStr),
+                          let host = URL(string: CuuTruyenDRMDescrambler.splitURLAndDRM(urlStr).cleanURL)?.host?.lowercased() else { return false }
+                    return !explicitHeaderHosts.contains(host)
+                }
+            let httpOnly = unauthed.filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+            if !httpOnly.isEmpty {
+                registerImageHostHeaders(httpOnly, refererBase: fullChapterReferer ?? effectiveHost)
+            }
         }
         return out
     }
@@ -3510,9 +4715,11 @@ enum VBookUpstreamEngine {
         var s = rawHTML
             .replacingOccurrences(of: #"(?is)<(?:script|style|noscript|iframe)\b[^>]*>.*?</(?:script|style|noscript|iframe)>"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)</(?:p|div|li|h[1-6]|blockquote)>"#, with: "\n\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)<(?:p|div)\b[^>]*>"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)<hr\s*/?>"#, with: "\n\n", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)</(?:p|div|li|h[1-6]|blockquote|tr|section|article|pre)>"#, with: "\n\n", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)<(?:p|div|tr|section|article|pre)\b[^>]*>"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)</?td\b[^>]*>"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?is)</?[a-z!/][^>]*>"#, with: "", options: .regularExpression)
         s = MediaFolderGrouper.decodeHTMLEntities(s)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -3960,8 +5167,12 @@ enum VBookUpstreamEngine {
             let rewrittenURL = VBookDomainOverrideRegistry.rewriteString(trimmed, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
             guard rewrittenURL.hasPrefix("http://") || rewrittenURL.hasPrefix("https://") else { return }
 
+            let pluginTypeLower = (pkg.manifest.metadata.type ?? "").lowercased()
+            let isAudioPlugin = ["audio", "music", "podcast", "radio", "novel_audio"].contains(pluginTypeLower)
+            let isAudioDeclaredType = ["audio", "mp3", "aac", "flac", "m4a", "ogg", "opus", "wav"].contains(lowerType)
             let isExplicitWV = (lowerType == "webview" || lowerType == "web" || lowerType == "iframe") || isKnownWebEmbedHost(rewrittenURL)
-            if isExplicitWV || (!isDirectPlayableMediaURL(rewrittenURL) && lowerType != "native" && lowerType != "hls" && lowerType != "mp4") {
+            let isNativeDeclared = lowerType == "native" || lowerType == "hls" || lowerType == "mp4" || isAudioDeclaredType || (isAudioPlugin && !isExplicitWV)
+            if isExplicitWV || (!isDirectPlayableMediaURL(rewrittenURL) && !isNativeDeclared) {
                 appendWebCandidate(VBookWebPlayerCandidate(
                     title: title,
                     url: rewrittenURL,
@@ -3981,6 +5192,16 @@ enum VBookUpstreamEngine {
             }
         }
 
+        func serializeTrackParam(_ v: JSONValue?) -> String? {
+            guard let v else { return nil }
+            if let s = v.stringified { return s }
+            if case .null = v { return nil }
+            if let data = try? JSONEncoder().encode(v), let s = String(data: data, encoding: .utf8) {
+                return s
+            }
+            return nil
+        }
+
         let candidateTracks = Array(tracks.prefix(8))
         for (idx, tr) in candidateTracks.enumerated() {
             if skipMarkers == nil {
@@ -3990,7 +5211,7 @@ enum VBookUpstreamEngine {
             let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
             let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
-            let trackData = tr["data"]?.string ?? tr.string ?? directTrackURL
+            let trackData = serializeTrackParam(tr["data"]) ?? tr.stringified ?? directTrackURL
             let trType = tr["type"]?.string
             guard !trackData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
 
@@ -4053,9 +5274,9 @@ enum VBookUpstreamEngine {
                 await recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
             }
 
-            // Once the primary/first playable track resolves (`!resolvedURLs.isEmpty` or `!webCandidates.isEmpty`),
-            // DO NOT serially run `track.js` for the remaining backup mirrors! Encode remaining tracks lazily as `vbook://track|...`.
-            if !resolvedURLs.isEmpty || !webCandidates.isEmpty {
+            // Once a native stream resolves (`!resolvedURLs.isEmpty`), encode remaining tracks lazily as `vbook://track|...`.
+            // If only a webCandidate matched so far, keep checking subsequent tracks in case Server 2+ yields a native `.m3u8`/`.mp4`.
+            if !resolvedURLs.isEmpty {
                 if idx + 1 < candidateTracks.count {
                     for remTrack in candidateTracks[(idx + 1)...] {
                         if let lazyScheme = makeLazyTrackScheme(zipURL: zipURL, effectiveHost: effectiveHost, track: remTrack) {
@@ -4304,8 +5525,8 @@ enum VBookUpstreamEngine {
         out.reserveCapacity(arr.count)
 
         for (idx, row) in arr.enumerated() {
-            guard let rawName = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty,
-                  let rawLink = row["link"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty else {
+            guard let rawName = (row["name"]?.string ?? row["title"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty,
+                  let rawLink = (row["link"]?.string ?? row["url"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty else {
                 continue
             }
             let name = EditorialMetadataSanitizer.cleanText(rawName) ?? rawName
