@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.anime",
   "name": "Meine · Hoạt Hình & Anime",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/hoat-hinh.json",
   "passwordProtected": false,
   "design": {

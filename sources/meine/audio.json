@@ -7,8 +7,8 @@
   "data": [
     {
       "name": "Kenh Truyen Ma",
-      "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/kenhtruyenma.zip",
+      "author": "kychitoge",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/plugin.zip",
       "version": 2,
       "source": "https://kenhtruyenma.com",
       "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/icon.png",

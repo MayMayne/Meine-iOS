@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.novel",
   "name": "Meine · Truyện Chữ",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-chu.json",
   "passwordProtected": false,
   "design": {
@@ -34,7 +34,7 @@
     {
       "id": "vax.novel.truyenfull",
       "kind": "vaxJS",
-      "name": "TruyenFull (1)",
+      "name": "TruyenFull",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -259,7 +259,7 @@
     {
       "id": "vax.novel.doctruyen14",
       "kind": "vaxJS",
-      "name": "DocTruyen14 (1)",
+      "name": "DocTruyen14",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -434,39 +434,39 @@
     {
       "id": "vbook-256166d09e",
       "kind": "vbookJS",
-      "name": "[APP] Wikidich",
+      "name": "WikiCV",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/wikidich-app/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/wikicv/plugin.zip",
         "sourceURL": "https://wikicv.org",
         "baseURL": "https://wikicv.org",
         "pluginType": "novel",
-        "pluginName": "[APP] Wikidich",
+        "pluginName": "WikiCV",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang app Wiki Dịch"
+        "description": "Nguồn WikiCV (https://wikicv.org)"
       }
     },
     {
       "id": "vbook-d9ce614288",
       "kind": "vbookJS",
-      "name": "Truyện Full (2)",
+      "name": "Truyện Hoàn",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyenfull.today_ok/plugin.zip",
-        "sourceURL": "https://truyenfull.today",
-        "baseURL": "https://truyenfull.today",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/truyenhoan/plugin.zip",
+        "sourceURL": "https://truyenhoan.com/",
+        "baseURL": "https://truyenhoan.com/",
         "pluginType": "novel",
-        "pluginName": "Truyện Full (2)",
+        "pluginName": "Truyện Hoàn",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang Truyện Full"
+        "description": "Nguồn Truyện Hoàn (https://truyenhoan.com/)"
       }
     },
     {
@@ -534,15 +534,15 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/khoa301020/vbook-ext@master/syosetu/plugin.zip",
-        "sourceURL": "https://yomou.syosetu.com/",
-        "baseURL": "https://yomou.syosetu.com/",
-        "pluginType": "novel",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/jp_novel/syosetu.com_ok/plugin.zip",
+        "sourceURL": "https://syosetu.com",
+        "baseURL": "https://syosetu.com",
+        "pluginType": "japanese_novel",
         "pluginName": "Syosetu",
-        "locale": "vi_VN",
+        "locale": "ja_JP",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "小説を読もう！"
+        "description": "Nguồn Syosetu (https://syosetu.com)"
       }
     },
     {
@@ -567,7 +567,7 @@
     {
       "id": "vbook-4d9b8b634a",
       "kind": "vbookJS",
-      "name": "TruyenTV",
+      "name": "TruyenTV (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -586,7 +586,7 @@
     {
       "id": "vbook-051fba274a",
       "kind": "vbookJS",
-      "name": "App Truyen Chu (2)",
+      "name": "App Truyen Chu",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -624,7 +624,7 @@
     {
       "id": "vbook-025ce3a467",
       "kind": "vbookJS",
-      "name": "Wattpad - Tiếng Việt",
+      "name": "Wattpad - Tiếng Việt (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -681,7 +681,7 @@
     {
       "id": "vbook-8e8ac461bf",
       "kind": "vbookJS",
-      "name": "Si Truyện CV",
+      "name": "Si Truyện CV (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -757,20 +757,20 @@
     {
       "id": "vbook-e943e7c59a",
       "kind": "vbookJS",
-      "name": "Tadu (塔读)",
+      "name": "52shuku (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/tadu/plugin.zip",
-        "sourceURL": "https://www.tadu.com",
-        "baseURL": "https://www.tadu.com",
-        "pluginType": "novel",
-        "pluginName": "Tadu (塔读)",
-        "locale": "vi_VN",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/52shuku/plugin.zip",
+        "sourceURL": "https://www.52shuku.net",
+        "baseURL": "https://www.52shuku.net",
+        "pluginType": "chinese_novel",
+        "pluginName": "52shuku",
+        "locale": "zh_CN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang www.tadu.com"
+        "description": "Đọc truyện trên trang https://www.52shuku.net"
       }
     },
     {
@@ -795,7 +795,7 @@
     {
       "id": "vbook-5bb4b20a72",
       "kind": "vbookJS",
-      "name": "nTruyen",
+      "name": "nTruyen (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -890,20 +890,20 @@
     {
       "id": "vbook-a875ab1493",
       "kind": "vbookJS",
-      "name": "Truyện dịch miễn phí",
+      "name": "Truyện Dịch AI (.top)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/truyendichmienphi/plugin.zip",
-        "sourceURL": "https://cnnovel.site",
-        "baseURL": "https://cnnovel.site",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi-truyendichaitop/plugin.zip",
+        "sourceURL": "https://truyendichai.top",
+        "baseURL": "https://truyendichai.top",
         "pluginType": "novel",
-        "pluginName": "Truyện dịch miễn phí",
-        "locale": "vi-VN",
+        "pluginName": "Truyện Dịch AI (.top)",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "TruyenDichMienPhi.com là nền tảng đọc truyện chữ online miễn phí. Truyện dịch rõ nghĩa, mượt mà, không quảng cáo, không cần đăng nhập. Cập nhật nhanh các thể loại hot: tiên hiệp, huyền ảo, đô thị, kiếm hiệp, xuyên không..."
+        "description": "Nguồn Truyện Dịch AI (.top) (https://truyendichai.top)"
       }
     },
     {
@@ -966,7 +966,7 @@
     {
       "id": "vbook-c015d710ef",
       "kind": "vbookJS",
-      "name": "Truyện Kim Dung",
+      "name": "Truyện Kim Dung (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -985,20 +985,20 @@
     {
       "id": "vbook-554b614818",
       "kind": "vbookJS",
-      "name": "Vozer",
+      "name": "Si Truyện CV (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/vozer/plugin.zip",
-        "sourceURL": "https://quykhu.com",
-        "baseURL": "https://quykhu.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/sitruyencv.com_ok/plugin.zip",
+        "sourceURL": "https://sitruyencv.com/",
+        "baseURL": "https://sitruyencv.com/",
         "pluginType": "novel",
-        "pluginName": "Vozer",
-        "locale": "vi-VN",
+        "pluginName": "Si Truyện CV",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Vozer là web đọc truyện online miễn phí với với tổng hợp đầy đủ chuyện trên trời dưới đất, nhưng nổi bật nhất vẫn là là Truyện Voz. Nơi đây sản sinh ra những tác giả có những cuốn tự truyện có thể nói là huyền thoại một thời. Vozer có nhiều truyện mới nhất từ các tác giả với tất cả thể loại như Tâm linh, Tình yêu, Truyện ma,..."
+        "description": "Nguồn Si Truyện CV (https://sitruyencv.com/)"
       }
     },
     {
@@ -1023,20 +1023,20 @@
     {
       "id": "vbook-e8c1dbc57a",
       "kind": "vbookJS",
-      "name": "CiWeiMao 【刺猬猫】",
+      "name": "bFaloo (飞卢)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/ciweimao/plugin.zip",
-        "sourceURL": "https://wap.ciweimao.com",
-        "baseURL": "https://wap.ciweimao.com",
-        "pluginType": "novel",
-        "pluginName": "CiWeiMao 【刺猬猫】",
-        "locale": "vi_VN",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/bfaloo/plugin.zip",
+        "sourceURL": "https://b.faloo.com",
+        "baseURL": "https://b.faloo.com",
+        "pluginType": "chinese_novel",
+        "pluginName": "bFaloo (飞卢)",
+        "locale": "zh_CN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang www.ciweimao.com"
+        "description": "Nguồn bFaloo (飞卢) (https://b.faloo.com)"
       }
     },
     {
@@ -1080,20 +1080,20 @@
     {
       "id": "vbook-5ab961d0c9",
       "kind": "vbookJS",
-      "name": "ptwxz",
+      "name": "ILWXS",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hajljnopera/vbook-ext@main/ptwxz/plugin.zip",
-        "sourceURL": "https://www.e9t5h.cc",
-        "baseURL": "https://www.e9t5h.cc",
-        "pluginType": "novel",
-        "pluginName": "ptwxz",
-        "locale": "vi_VN",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Evamirion/vbook-ext@main/ilwxs/ilwxs.zip",
+        "sourceURL": "https://www.ilwxs.com",
+        "baseURL": "https://www.ilwxs.com",
+        "pluginType": "chinese_novel",
+        "pluginName": "ILWXS",
+        "locale": "zh_CN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang https://www.piaotian.com"
+        "description": "Nguồn ILWXS (https://www.ilwxs.com)"
       }
     },
     {
@@ -1137,20 +1137,20 @@
     {
       "id": "vbook-b30f4471ef",
       "kind": "vbookJS",
-      "name": "Mê truyện chữ chấm CO",
+      "name": "Mê Truyện Chữ .co",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hieu45666/vbook_ext@main/MTC.co/plugin.zip",
-        "sourceURL": "https://metruyenchu.co/",
-        "baseURL": "https://metruyenchu.co/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/metruyenchu.co_ok/plugin.zip",
+        "sourceURL": "https://metruyenchu.co",
+        "baseURL": "https://metruyenchu.co",
         "pluginType": "novel",
-        "pluginName": "Mê truyện chữ chấm CO",
+        "pluginName": "Mê Truyện Chữ .co",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang Mê truyện cv"
+        "description": "Nguồn Mê Truyện Chữ .co (https://metruyenchu.co)"
       }
     },
     {
@@ -1213,7 +1213,7 @@
     {
       "id": "vbook-448fddac38",
       "kind": "vbookJS",
-      "name": "Đọc Truyện 14 (2)",
+      "name": "Đọc Truyện 14",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -1232,20 +1232,20 @@
     {
       "id": "vbook-1f71de1c39",
       "kind": "vbookJS",
-      "name": "Tiệm Truyện Chữ",
+      "name": "Tiên Vực (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/tiemtruyenchu.com.zip",
-        "sourceURL": "https://tiemtruyenchu.cloud",
-        "baseURL": "https://tiemtruyenchu.cloud",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/tienvuc/plugin.zip",
+        "sourceURL": "https://tienvuc.live",
+        "baseURL": "https://tienvuc.live",
         "pluginType": "novel",
-        "pluginName": "Tiệm Truyện Chữ",
+        "pluginName": "Tiên Vực",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang tiemtruyenchu.com"
+        "description": "Tiên Vực - repo kychi"
       }
     },
     {
@@ -1270,20 +1270,20 @@
     {
       "id": "vbook-0c1f241e56",
       "kind": "vbookJS",
-      "name": "La Cà Truyện",
+      "name": "Truyện Dịch AI (.fit)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/lacatruyen_ok/plugin.zip",
-        "sourceURL": "https://lacatruyen.space",
-        "baseURL": "https://lacatruyen.space",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/truyendichai/plugin.zip",
+        "sourceURL": "https://truyendich.fit",
+        "baseURL": "https://truyendich.fit",
         "pluginType": "novel",
-        "pluginName": "La Cà Truyện",
+        "pluginName": "Truyện Dịch AI (.fit)",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện tại La Cà Truyện"
+        "description": "Nguồn Truyện Dịch AI (.fit) (https://truyendich.fit)"
       }
     },
     {
@@ -1365,20 +1365,20 @@
     {
       "id": "vbook-f5e337f28e",
       "kind": "vbookJS",
-      "name": "MonkeyD",
+      "name": "TruyenTv (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/monkeydd.com_ok/plugin.zip",
-        "sourceURL": "https://monkeydd.com",
-        "baseURL": "https://monkeydd.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi_truyentv/plugin.zip",
+        "sourceURL": "https://www.tvtruyen2.com",
+        "baseURL": "https://www.tvtruyen2.com",
         "pluginType": "novel",
-        "pluginName": "MonkeyD",
-        "locale": "vi-VN",
+        "pluginName": "TruyenTv",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên MonkeyD"
+        "description": "Nguồn TruyenTv (https://www.tvtruyen2.com)"
       }
     },
     {
@@ -1403,20 +1403,20 @@
     {
       "id": "vbook-19ba8ae18e",
       "kind": "vbookJS",
-      "name": "Mọt Truyện",
+      "name": "LoHi2 Truyện",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/mottruyenapp/plugin.zip",
-        "sourceURL": "https://mottruyen.bid",
-        "baseURL": "https://mottruyen.bid",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/lohi2/plugin.zip",
+        "sourceURL": "https://lohi2.com",
+        "baseURL": "https://lohi2.com",
         "pluginType": "novel",
-        "pluginName": "Mọt Truyện",
+        "pluginName": "LoHi2 Truyện",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên app Mọt Truyện"
+        "description": "Nguồn LoHi2 Truyện (https://lohi2.com)"
       }
     },
     {
@@ -1479,7 +1479,7 @@
     {
       "id": "vbook-3d81a293b2",
       "kind": "vbookJS",
-      "name": "Tiên Vực",
+      "name": "Tiên Vực (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -1574,39 +1574,39 @@
     {
       "id": "vbook-fb730177f3",
       "kind": "vbookJS",
-      "name": "Tu Tiên (.pro)",
+      "name": "Mê Truyện Sáng Tác",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/tutien.pro_ok/plugin.zip",
-        "sourceURL": "https://tutien.pro/",
-        "baseURL": "https://tutien.pro/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/metruyensangtac/plugin.zip",
+        "sourceURL": "https://metruyensangtac.vn",
+        "baseURL": "https://metruyensangtac.vn",
         "pluginType": "novel",
-        "pluginName": "Tu Tiên (.pro)",
+        "pluginName": "Mê Truyện Sáng Tác",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên tutien.pro"
+        "description": "Nguồn Mê Truyện Sáng Tác (https://metruyensangtac.vn)"
       }
     },
     {
       "id": "vbook-a4ba559219",
       "kind": "vbookJS",
-      "name": "TruyenCV.io",
+      "name": "Truyện CV (.io)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/truyencv.io.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyencv.io_ok/plugin.zip",
         "sourceURL": "https://truyencv.io",
         "baseURL": "https://truyencv.io",
         "pluginType": "novel",
-        "pluginName": "TruyenCV.io",
+        "pluginName": "Truyện CV (.io)",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang truyencv.io"
+        "description": "Nguồn Truyện CV (.io) (https://truyencv.io)"
       }
     },
     {
@@ -1631,7 +1631,7 @@
     {
       "id": "vbook-0a7dcba8e7",
       "kind": "vbookJS",
-      "name": "Valvrareteam",
+      "name": "Valvrareteam (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -1707,7 +1707,7 @@
     {
       "id": "vbook-57e00d2da7",
       "kind": "vbookJS",
-      "name": "52shuku",
+      "name": "52shuku (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -1764,20 +1764,20 @@
     {
       "id": "vbook-fde799748b",
       "kind": "vbookJS",
-      "name": "Novelpia Global",
+      "name": "FanMTL (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/global.novelpia.com_ok/plugin.zip",
-        "sourceURL": "https://global.novelpia.com",
-        "baseURL": "https://global.novelpia.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/fanmtl.com_ok/plugin.zip",
+        "sourceURL": "https://www.fanmtl.com",
+        "baseURL": "https://www.fanmtl.com",
         "pluginType": "novel",
-        "pluginName": "Novelpia Global",
+        "pluginName": "FanMTL",
         "locale": "en_US",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Novelpia Global English novels"
+        "description": "Nguồn FanMTL (https://www.fanmtl.com)"
       }
     },
     {
@@ -1840,20 +1840,20 @@
     {
       "id": "vbook-79de9e7560",
       "kind": "vbookJS",
-      "name": "txt520",
+      "name": "Đồng Nhân Tiểu Thuyết (QBTR)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/txt520/plugin.zip",
-        "sourceURL": "http://www.txt520.com",
-        "baseURL": "http://www.txt520.com",
-        "pluginType": "novel",
-        "pluginName": "txt520",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Evamirion/vbook-ext@main/qbtr/plugin.zip",
+        "sourceURL": "https://www.qbtr.cc",
+        "baseURL": "https://www.qbtr.cc",
+        "pluginType": "chinese_novel",
+        "pluginName": "Đồng Nhân Tiểu Thuyết (QBTR)",
         "locale": "zh_CN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang http://www.txt520.com"
+        "description": "Nguồn Đồng Nhân Tiểu Thuyết (QBTR) (https://www.qbtr.cc)"
       }
     },
     {
@@ -1935,20 +1935,20 @@
     {
       "id": "vbook-9e75bab21a",
       "kind": "vbookJS",
-      "name": "xyushu5",
+      "name": "App Truyện Chữ (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/xyushu5/plugin.zip",
-        "sourceURL": "https://m.xyushu5.com/",
-        "baseURL": "https://m.xyushu5.com/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/apptruyenchu_ok/plugin.zip",
+        "sourceURL": "https://apptruyenchu.app",
+        "baseURL": "https://apptruyenchu.app",
         "pluginType": "novel",
-        "pluginName": "xyushu5",
-        "locale": "zh_CN",
+        "pluginName": "App Truyện Chữ",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang https://www.xyushu5.com"
+        "description": "Nguồn App Truyện Chữ (https://apptruyenchu.app)"
       }
     },
     {
@@ -1973,20 +1973,20 @@
     {
       "id": "vbook-23b9519c7d",
       "kind": "vbookJS",
-      "name": "NovelNext",
+      "name": "Novel Next",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/novelnext.me_ok/plugin.zip",
-        "sourceURL": "https://novelnext.me",
-        "baseURL": "https://novelnext.me",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_EN/novelnext/plugin.zip",
+        "sourceURL": "https://www.novelnext.me",
+        "baseURL": "https://www.novelnext.me",
         "pluginType": "novel",
-        "pluginName": "NovelNext",
+        "pluginName": "Novel Next",
         "locale": "en_US",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Read novels on NovelNext"
+        "description": "Nguồn Novel Next (https://www.novelnext.me)"
       }
     },
     {
@@ -2144,20 +2144,20 @@
     {
       "id": "vbook-6c06eb2503",
       "kind": "vbookJS",
-      "name": "17 Tiểu thuyết",
+      "name": "QuanBen",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/chinese_novel/m.1qxs.com_ok/plugin.zip",
-        "sourceURL": "https://m.1qxs.com/",
-        "baseURL": "https://m.1qxs.com/",
-        "pluginType": "novel",
-        "pluginName": "17 Tiểu thuyết",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hajljnopera/vbook-ext@main/quanben/plugin.zip",
+        "sourceURL": "https://quanben.io",
+        "baseURL": "https://quanben.io",
+        "pluginType": "chinese_novel",
+        "pluginName": "QuanBen",
         "locale": "zh_CN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Doc truyen tren trang 1QXS"
+        "description": "Nguồn QuanBen (https://quanben.io)"
       }
     },
     {
@@ -2258,39 +2258,39 @@
     {
       "id": "vbook-31e7d1889d",
       "kind": "vbookJS",
-      "name": "gongzicp",
+      "name": "Truyện Kim Dung (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/gongzicp/plugin.zip",
-        "sourceURL": "https://www.gongzicp.com",
-        "baseURL": "https://www.gongzicp.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/truyenkimdung/plugin.zip",
+        "sourceURL": "https://truyenkimdung.net",
+        "baseURL": "https://truyenkimdung.net",
         "pluginType": "novel",
-        "pluginName": "gongzicp",
-        "locale": "zh_CN",
+        "pluginName": "Truyện Kim Dung",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang www.gongzicp.com"
+        "description": "Nguồn Truyện Kim Dung (https://truyenkimdung.net)"
       }
     },
     {
       "id": "vbook-7379287600",
       "kind": "vbookJS",
-      "name": "wodeshucheng5",
+      "name": "D Truyện (WeTruyen)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/wodeshucheng5/plugin.zip",
-        "sourceURL": "https://www.wodeshucheng5.com",
-        "baseURL": "https://www.wodeshucheng5.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/d_truyen.zip",
+        "sourceURL": "https://wetruyen.com",
+        "baseURL": "https://wetruyen.com",
         "pluginType": "novel",
-        "pluginName": "wodeshucheng5",
-        "locale": "zh_CN",
+        "pluginName": "D Truyện (WeTruyen)",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang wodeshucheng5"
+        "description": "Nguồn D Truyện (WeTruyen) (https://wetruyen.com)"
       }
     },
     {
@@ -2315,58 +2315,58 @@
     {
       "id": "vbook-84be639deb",
       "kind": "vbookJS",
-      "name": "Fanqienovel - LV",
+      "name": "FanqieNovel (番茄小说)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/Fanqienovel.zip",
-        "sourceURL": "https://fanqienovel.com",
-        "baseURL": "https://fanqienovel.com",
-        "pluginType": "novel",
-        "pluginName": "Fanqienovel - LV",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/chinese_novel/fanqienovel_ok/plugin.zip",
+        "sourceURL": "https://fanqienovel.com/",
+        "baseURL": "https://fanqienovel.com/",
+        "pluginType": "chinese_novel",
+        "pluginName": "FanqieNovel (番茄小说)",
         "locale": "zh_CN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang Fanqienovel- LV"
+        "description": "Nguồn FanqieNovel (番茄小说) (https://fanqienovel.com/)"
       }
     },
     {
       "id": "vbook-9ab7a826c5",
       "kind": "vbookJS",
-      "name": "[QQ] html5",
+      "name": "TruyenDich.AI (.store)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/chinese_novel/kychi_html5qq/plugin.zip",
-        "sourceURL": "https://bookshelf.html5.qq.com",
-        "baseURL": "https://bookshelf.html5.qq.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/yae-miko-313/ext-vbook@main/extensions/novel/truyendich.ai/plugin.zip",
+        "sourceURL": "https://truyendich.store",
+        "baseURL": "https://truyendich.store",
         "pluginType": "novel",
-        "pluginName": "[QQ] html5",
-        "locale": "zh_CN",
+        "pluginName": "TruyenDich.AI (.store)",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "QQ浏览器小说接口书源"
+        "description": "Nguồn TruyenDich.AI (.store) (https://truyendich.store)"
       }
     },
     {
       "id": "vbook-bc43c69842",
       "kind": "vbookJS",
-      "name": "Elysia",
+      "name": "kakuyomu (1)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/elysia/plugin.zip",
-        "sourceURL": "https://cwm.elysia.rip",
-        "baseURL": "https://cwm.elysia.rip",
-        "pluginType": "novel",
-        "pluginName": "Elysia",
-        "locale": "zh_CN",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Evamirion/vbook-ext@main/kakuyomu/kakuyomu.zip",
+        "sourceURL": "https://kakuyomu.jp/",
+        "baseURL": "https://kakuyomu.jp/",
+        "pluginType": "japanese_novel",
+        "pluginName": "kakuyomu",
+        "locale": "ja-jp",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang Elysia"
+        "description": "kakuyomu"
       }
     },
     {
@@ -2543,20 +2543,20 @@
     {
       "id": "vbook-b9a32651d7",
       "kind": "vbookJS",
-      "name": "jwxs",
+      "name": "nTruyen (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/TuanHai03/vbook-extensions@main/jwxs/plugin.zip",
-        "sourceURL": "https://www.jwxs.org/",
-        "baseURL": "https://www.jwxs.org/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi_ntruyen/plugin.zip",
+        "sourceURL": "https://sstruyen.top/",
+        "baseURL": "https://sstruyen.top/",
         "pluginType": "novel",
-        "pluginName": "jwxs",
-        "locale": "zh_CN",
+        "pluginName": "nTruyen",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "精武小说网"
+        "description": "Nguồn nTruyen (https://sstruyen.top/)"
       }
     },
     {
@@ -2619,20 +2619,20 @@
     {
       "id": "vbook-087c61e8ed",
       "kind": "vbookJS",
-      "name": "Myrics",
+      "name": "Valvrareteam (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/myrics/plugin.zip",
-        "sourceURL": "https://myrics.com",
-        "baseURL": "https://myrics.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/valvrareteam/plugin.zip",
+        "sourceURL": "https://valvrareteam.net",
+        "baseURL": "https://valvrareteam.net",
         "pluginType": "novel",
-        "pluginName": "Myrics",
-        "locale": "zh_CN",
+        "pluginName": "Valvrareteam",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang myrics.com"
+        "description": "Nguồn Valvrareteam (https://valvrareteam.net)"
       }
     },
     {
@@ -2657,7 +2657,7 @@
     {
       "id": "vbook-738655df57",
       "kind": "vbookJS",
-      "name": "Fan MTL",
+      "name": "Fan MTL (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -2676,20 +2676,20 @@
     {
       "id": "vbook-f70cba697d",
       "kind": "vbookJS",
-      "name": "shuqi.com",
+      "name": "Wattpad Tiếng Việt (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/shuqi.com/plugin.zip",
-        "sourceURL": "https://www.shuqi.com/",
-        "baseURL": "https://www.shuqi.com/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/wattpad/plugin.zip",
+        "sourceURL": "https://www.wattpad.com",
+        "baseURL": "https://www.wattpad.com",
         "pluginType": "novel",
-        "pluginName": "shuqi.com",
-        "locale": "zh_CN",
+        "pluginName": "Wattpad Tiếng Việt",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên shuqi.com"
+        "description": "Nguồn Wattpad Tiếng Việt (https://www.wattpad.com)"
       }
     },
     {
@@ -2771,7 +2771,7 @@
     {
       "id": "vbook-4d2c1c3f23",
       "kind": "vbookJS",
-      "name": "kakuyomu",
+      "name": "kakuyomu (2)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
@@ -2866,20 +2866,20 @@
     {
       "id": "vbook-0f963f5a9e",
       "kind": "vbookJS",
-      "name": "Sfacg 💰",
+      "name": "ShiBaShuWu (18+)",
       "category": "Truyện chữ",
-      "isNSFW": false,
+      "isNSFW": true,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/sfacg/plugin.zip",
-        "sourceURL": "https://m.sfacg.com",
-        "baseURL": "https://m.sfacg.com",
-        "pluginType": "novel",
-        "pluginName": "Sfacg 💰",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/chinese_novel/shibashuwu/plugin.zip",
+        "sourceURL": "https://www.shibashuwu.net",
+        "baseURL": "https://www.shibashuwu.net",
+        "pluginType": "chinese_novel",
+        "pluginName": "ShiBaShuWu (18+)",
         "locale": "zh_CN",
         "defaultKind": "novel",
-        "nsfw": false,
-        "description": "Đọc truyện trên trang https://book.sfacg.com"
+        "nsfw": true,
+        "description": "Nguồn ShiBaShuWu (18+) (https://www.shibashuwu.net)"
       }
     },
     {
@@ -2904,20 +2904,20 @@
     {
       "id": "vbook-596d6d8dc3",
       "kind": "vbookJS",
-      "name": "douyinxs",
+      "name": "SS Truyện (.net)",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/douyinxs.zip",
-        "sourceURL": "https://m.douyinxs.com/",
-        "baseURL": "https://m.douyinxs.com/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/qsang2025/Qsang_vbook@main/extensions/novel/sstruyen/plugin.zip",
+        "sourceURL": "https://sstruyen.net",
+        "baseURL": "https://sstruyen.net",
         "pluginType": "novel",
-        "pluginName": "douyinxs",
-        "locale": "zh_CN",
+        "pluginName": "SS Truyện (.net)",
+        "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Đọc truyện trên trang douyinxs"
+        "description": "Nguồn SS Truyện (.net) (https://sstruyen.net)"
       }
     },
     {
@@ -3037,20 +3037,20 @@
     {
       "id": "vbook-d574363b5c",
       "kind": "vbookJS",
-      "name": "Mino Truyện",
+      "name": "Mê Truyện Chữ VN",
       "category": "Truyện chữ",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/minotruyen/plugin.zip",
-        "sourceURL": "https://minotruyenv6.xyz/",
-        "baseURL": "https://minotruyenv6.xyz/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/metruyenchu/plugin.zip",
+        "sourceURL": "https://metruyenchu.com.vn",
+        "baseURL": "https://metruyenchu.com.vn",
         "pluginType": "novel",
-        "pluginName": "Mino Truyện",
+        "pluginName": "Mê Truyện Chữ VN",
         "locale": "vi_VN",
         "defaultKind": "novel",
         "nsfw": false,
-        "description": "Chỉ dùng được trên vBook beta. Đọc manga, truyện tranh và tiểu thuyết trên Mino Truyện.\nSearch mặc định ở kho Tiểu thuyết; có thể đổi sang Manga, Truyện tranh hoặc 18+ trong cấu hình.\nNội dung 18+ chỉ xuất hiện ở trang chủ, thể loại và search khi bật cấu hình; link trực tiếp vẫn đọc được."
+        "description": "Nguồn Mê Truyện Chữ VN (https://metruyenchu.com.vn)"
       }
     },
     {
@@ -3189,20 +3189,20 @@
     {
       "id": "vbook-68eac12c59",
       "kind": "vbookJS",
-      "name": "rourouwu",
+      "name": "Storya (3)",
       "category": "Truyện chữ",
-      "isNSFW": true,
+      "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/rourouwu.zip",
-        "sourceURL": "https://wap.rourouwu.co",
-        "baseURL": "https://wap.rourouwu.co",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/storya/plugin.zip",
+        "sourceURL": "https://storya.click",
+        "baseURL": "https://storya.click",
         "pluginType": "novel",
-        "pluginName": "rourouwu",
-        "locale": "zh_CN",
+        "pluginName": "Storya",
+        "locale": "vi_VN",
         "defaultKind": "novel",
-        "nsfw": true,
-        "description": "Đọc truyện trên trang rourouwu"
+        "nsfw": false,
+        "description": "Nguồn Storya (https://storya.click)"
       }
     },
     {

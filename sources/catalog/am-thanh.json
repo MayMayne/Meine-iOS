@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.audio",
   "name": "Meine · Audio (Âm Nhạc & Truyện Audio)",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/am-thanh.json",
   "passwordProtected": false,
   "design": {
@@ -689,7 +689,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/kenhtruyenma.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/plugin.zip",
         "sourceURL": "https://kenhtruyenma.com",
         "baseURL": "https://kenhtruyenma.com",
         "pluginType": "audio",

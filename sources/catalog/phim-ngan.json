@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.short",
   "name": "Meine · Phim Ngắn (Shorts)",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim-ngan.json",
   "passwordProtected": false,
   "design": {
@@ -243,7 +243,7 @@
     {
       "id": "vax.short.freereels",
       "kind": "vaxJS",
-      "name": "FreeReels (1)",
+      "name": "FreeReels",
       "category": "Phim ngắn",
       "isNSFW": false,
       "enabled": true,
@@ -490,7 +490,7 @@
     {
       "id": "vbook-add7b57ce3",
       "kind": "vbookJS",
-      "name": "FreeReels (vBook) (2)",
+      "name": "FreeReels (vBook)",
       "category": "Phim ngắn",
       "isNSFW": false,
       "enabled": true,
@@ -512,22 +512,22 @@
     {
       "id": "vbook-a9a9669a55",
       "kind": "vbookJS",
-      "name": "FQ Video",
+      "name": "Hồng Quả (Phim Ngắn)",
       "category": "Phim ngắn",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "key": "fq_video",
-        "pluginZipURL": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/plugin.zip",
-        "pluginName": "FQ Video",
+        "key": "hongguo",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/plugin.zip",
+        "pluginName": "Hồng Quả (Phim Ngắn)",
         "pluginType": "short",
         "category": "short",
         "version": "19",
         "nsfw": false,
         "defaultKind": "shorts",
-        "sourceURL": "https://fanqienovel.com",
-        "baseURL": "https://fanqienovel.com",
-        "description": "Phim ngắn và hoạt hình Fanqie, API trực tiếp và phát native; không cần root.",
+        "sourceURL": "https://hongguoduanju.com",
+        "baseURL": "https://hongguoduanju.com",
+        "description": "Phim ngắn Trung Quốc Hồng Quả (thay thế FQ Video)",
         "iconURL": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/icon.png"
       }
     },

@@ -27,13 +27,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Showbox",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/showbox/plugin.zip",
-      "version": 6,
-      "source": "https://rophimz.id/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/showbox/icon.png",
-      "description": "Xem phim trên Showbox.",
+      "name": "VieFlix",
+      "author": "Darkrai9x",
+      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@refs/heads/master/vieflix/plugin.zip",
+      "version": 1,
+      "source": "https://vieflix.pro",
+      "icon": "",
+      "description": "Xem phim bộ, phim lẻ HD Vietsub (thay thế Showbox)",
       "type": "video",
       "locale": "vi_VN"
     },

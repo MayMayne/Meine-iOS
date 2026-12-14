@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.movie",
   "name": "Meine · Phim",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim.json",
   "passwordProtected": false,
   "design": {
@@ -68,7 +68,7 @@
     {
       "id": "vax.movie.rophim",
       "kind": "vaxJS",
-      "name": "Rổ Phim (1)",
+      "name": "Rổ Phim",
       "category": "Phim",
       "isNSFW": false,
       "enabled": true,
@@ -1041,26 +1041,26 @@
     {
       "id": "vbook-bc551f3b0d",
       "kind": "vbookJS",
-      "name": "Showbox",
+      "name": "VieFlix (1)",
       "category": "Phim",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/showbox/plugin.zip",
-        "sourceURL": "https://rophimz.id/",
-        "baseURL": "https://rophimz.id/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/vieflix/plugin.zip",
+        "sourceURL": "https://vieflix.pro",
+        "baseURL": "https://vieflix.pro",
         "pluginType": "video",
-        "pluginName": "Showbox",
-        "locale": "vi_VN",
+        "pluginName": "VieFlix",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
-        "description": "Xem phim trên Showbox."
+        "description": "Xem phim online HD Vietsub (VieFlix / phimapi)"
       }
     },
     {
       "id": "vbook-dbba8035ab",
       "kind": "vbookJS",
-      "name": "RoPhim (2)",
+      "name": "RoPhim",
       "category": "Phim",
       "isNSFW": false,
       "enabled": true,
@@ -1174,7 +1174,7 @@
     {
       "id": "vbook-dbf11efdfc",
       "kind": "vbookJS",
-      "name": "VieFlix",
+      "name": "VieFlix (2)",
       "category": "Phim",
       "isNSFW": false,
       "enabled": true,

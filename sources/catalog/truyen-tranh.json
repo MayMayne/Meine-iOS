@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.manga",
   "name": "Meine · Truyện Tranh",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-tranh.json",
   "passwordProtected": false,
   "design": {
@@ -34,7 +34,7 @@
     {
       "id": "keiyoushi-dualeotruyen-web",
       "kind": "wpManga",
-      "name": "Dưa Leo Truyện (Web VI) (1)",
+      "name": "Dưa Leo Truyện (Web VI)",
       "category": "Truyện tranh",
       "enabled": true,
       "config": {
@@ -64,7 +64,7 @@
     {
       "id": "keiyoushi-nettruyen-web",
       "kind": "wpManga",
-      "name": "NetTruyen (Web VI) (1)",
+      "name": "NetTruyen (Web VI)",
       "category": "Truyện tranh",
       "enabled": true,
       "config": {
@@ -80,7 +80,7 @@
     {
       "id": "keiyoushi-truyenqq-web",
       "kind": "wpManga",
-      "name": "TruyệnQQ (Web VI) (1)",
+      "name": "TruyệnQQ (Web VI)",
       "category": "Truyện tranh",
       "enabled": true,
       "config": {
@@ -109,7 +109,7 @@
     {
       "id": "keiyoushi-cuutruyen-vi",
       "kind": "cuutruyen",
-      "name": "Cứu Truyện (API VI) (1)",
+      "name": "Cứu Truyện (API VI)",
       "category": "Truyện tranh",
       "enabled": true,
       "config": {
@@ -125,7 +125,7 @@
     {
       "id": "keiyoushi-mangadex-vi",
       "kind": "mangadex",
-      "name": "MangaDex (API VI · Tạm tắt) (1)",
+      "name": "MangaDex (API VI · Tạm tắt)",
       "category": "Truyện tranh",
       "enabled": false,
       "config": {
@@ -138,7 +138,7 @@
     {
       "id": "keiyoushi-mangadex-en",
       "kind": "mangadex",
-      "name": "MangaDex (API EN · Tạm tắt) (2)",
+      "name": "MangaDex (API EN · Tạm tắt)",
       "category": "Truyện tranh",
       "enabled": false,
       "config": {
@@ -151,7 +151,7 @@
     {
       "id": "vbook-f89329de54",
       "kind": "vbookJS",
-      "name": "Cứu Truyện (2)",
+      "name": "Cứu Truyện",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
@@ -170,20 +170,20 @@
     {
       "id": "vbook-8c40f4b1f0",
       "kind": "vbookJS",
-      "name": "Destin Team",
+      "name": "ZetTruyen (1)",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/destinteam/plugin.zip",
-        "sourceURL": "https://deiunghe.com/",
-        "baseURL": "https://deiunghe.com/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/hieu45666/vbook_ext@main/ZetTruyen/plugin.zip",
+        "sourceURL": "https://www.zettruyen6.com",
+        "baseURL": "https://www.zettruyen6.com",
         "pluginType": "comic",
-        "pluginName": "Destin Team",
+        "pluginName": "ZetTruyen",
         "locale": "vi_VN",
         "defaultKind": "manga",
         "nsfw": false,
-        "description": "Đọc truyện tranh trên Destin Team."
+        "description": "Đọc truyện trên trang ZetTruyen"
       }
     },
     {
@@ -265,7 +265,7 @@
     {
       "id": "vbook-6196b4d6c5",
       "kind": "vbookJS",
-      "name": "Dưa Leo truyện (2)",
+      "name": "Dưa Leo truyện",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
@@ -360,7 +360,7 @@
     {
       "id": "vbook-d849256099",
       "kind": "vbookJS",
-      "name": "ZetTruyen",
+      "name": "ZetTruyen (2)",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
@@ -455,7 +455,7 @@
     {
       "id": "vbook-f2a1a69812",
       "kind": "vbookJS",
-      "name": "Truyện QQ (2)",
+      "name": "Truyện QQ",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
@@ -512,7 +512,7 @@
     {
       "id": "vbook-9edfaed494",
       "kind": "vbookJS",
-      "name": "nettruyen (2)",
+      "name": "nettruyen",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
@@ -822,20 +822,20 @@
     {
       "id": "vbook-850adfa95a",
       "kind": "vbookJS",
-      "name": "Hắc Ám Chi Các",
+      "name": "Mino Truyện",
       "category": "Truyện tranh",
-      "isNSFW": true,
+      "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/hacamchicac/plugin.zip",
-        "sourceURL": "https://haccbl.xyz/",
-        "baseURL": "https://haccbl.xyz/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/minotruyen/plugin.zip",
+        "sourceURL": "https://minotruyenv7.xyz",
+        "baseURL": "https://minotruyenv7.xyz",
         "pluginType": "comic",
-        "pluginName": "Hắc Ám Chi Các",
+        "pluginName": "Mino Truyện",
         "locale": "vi_VN",
         "defaultKind": "manga",
-        "nsfw": true,
-        "description": "Đọc truyện trên web Hắc Ám Chi Các"
+        "nsfw": false,
+        "description": "Đọc truyện tranh Mino Truyện (thay thế Hắc Ám Chi Các)"
       }
     },
     {
@@ -860,20 +860,20 @@
     {
       "id": "vbook-f0e33897b3",
       "kind": "vbookJS",
-      "name": "cartoon18",
+      "name": "Everia",
       "category": "Truyện tranh",
       "isNSFW": true,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/cartoon18.zip",
-        "sourceURL": "https://www.cartoon18.com/",
-        "baseURL": "https://www.cartoon18.com/",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/everia/plugin.zip",
+        "sourceURL": "https://everia.club",
+        "baseURL": "https://everia.club",
         "pluginType": "comic",
-        "pluginName": "cartoon18",
-        "locale": "zh_CN",
+        "pluginName": "Everia",
+        "locale": "en_US",
         "defaultKind": "manga",
         "nsfw": true,
-        "description": "Đọc truyện trên trang cartoon18"
+        "description": "Truyện tranh & Photobook (thay thế cartoon18)"
       }
     },
     {
@@ -976,18 +976,18 @@
       "kind": "vbookJS",
       "name": "DamCoNuong",
       "category": "Truyện tranh",
-      "isNSFW": true,
+      "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/plugin.zip",
-        "sourceURL": "https://damconuong.com",
-        "baseURL": "https://damconuong.com",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/damconuong/plugin.zip",
+        "sourceURL": "https://damconuong.cafe",
+        "baseURL": "https://damconuong.cafe",
         "pluginType": "comic",
         "pluginName": "DamCoNuong",
         "locale": "vi_VN",
         "defaultKind": "manga",
-        "nsfw": true,
-        "description": "Đọc truyện trên DamCoNuong"
+        "nsfw": false,
+        "description": "Đọc truyện tranh DamCoNuong (.cafe)"
       }
     },
     {

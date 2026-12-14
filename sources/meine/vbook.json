@@ -27,13 +27,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Showbox",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/showbox/plugin.zip",
-      "version": 6,
-      "source": "https://rophimz.id/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/showbox/icon.png",
-      "description": "Xem phim trên Showbox.",
+      "name": "VieFlix",
+      "author": "Darkrai9x",
+      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@refs/heads/master/vieflix/plugin.zip",
+      "version": 1,
+      "source": "https://vieflix.pro",
+      "icon": "",
+      "description": "Xem phim bộ, phim lẻ HD Vietsub (thay thế Showbox)",
       "type": "video",
       "locale": "vi_VN"
     },
@@ -457,13 +457,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Destin Team",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/destinteam/plugin.zip",
-      "version": 4,
-      "source": "https://deiunghe.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/destinteam/icon.png",
-      "description": "Đọc truyện tranh trên Destin Team.",
+      "name": "ZetTruyen",
+      "author": "alexsonxxx",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/zettruyen/plugin.zip",
+      "version": 1,
+      "source": "https://www.zettruyen6.com",
+      "icon": "",
+      "description": "Đọc truyện tranh tiếng Việt (thay thế Destin Team)",
       "type": "comic",
       "locale": "vi_VN"
     },
@@ -677,13 +677,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Hắc Ám Chi Các",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/hacamchicac/plugin.zip",
-      "version": 12,
-      "source": "https://haccbl.xyz/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/hacamchicac/icon.png",
-      "description": "Đọc truyện trên web Hắc Ám Chi Các",
+      "name": "Mino Truyện",
+      "author": "kur21",
+      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/minotruyen/plugin.zip",
+      "version": 1,
+      "source": "https://minotruyenv7.xyz",
+      "icon": "",
+      "description": "Đọc truyện tranh Mino Truyện (thay thế Hắc Ám Chi Các)",
       "type": "comic",
       "locale": "vi_VN"
     },
@@ -721,15 +721,16 @@
       "locale": "en"
     },
     {
-      "name": "cartoon18",
-      "author": "Nahona",
-      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/cartoon18.zip",
+      "name": "Everia",
+      "author": "kur21",
+      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/everia/plugin.zip",
       "version": 1,
-      "source": "https://www.cartoon18.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/Image/cartoon18.png",
-      "description": "Đọc truyện trên trang cartoon18",
+      "source": "https://everia.club",
+      "icon": "",
+      "description": "Truyện tranh & Photobook (thay thế cartoon18)",
       "type": "comic",
-      "locale": "zh_CN"
+      "locale": "en_US",
+      "tag": "nsfw"
     },
     {
       "name": "Omega Scans",
@@ -865,19 +866,19 @@
     },
     {
       "name": "DamCoNuong",
-      "author": "doanthien123z",
-      "path": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/plugin.zip",
-      "version": 7,
-      "source": "https://damconuong.com",
-      "icon": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/icon.png",
-      "description": "Đọc truyện trên DamCoNuong",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/damconuong/plugin.zip",
+      "version": 1,
+      "source": "https://damconuong.cafe",
+      "icon": "",
+      "description": "Đọc truyện tranh DamCoNuong (.cafe)",
       "type": "comic",
       "locale": "vi_VN"
     },
     {
       "name": "Kenh Truyen Ma",
       "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/kenhtruyenma.zip",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/plugin.zip",
       "version": 2,
       "source": "https://kenhtruyenma.com",
       "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/icon.png",
@@ -999,24 +1000,24 @@
       "locale": "ja"
     },
     {
-      "name": "[APP] Wikidich",
-      "author": "vBook",
-      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/wikidich-app/plugin.zip",
-      "version": 11,
+      "name": "WikiCV",
+      "author": "alexsonxxx",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/wikicv/plugin.zip",
+      "version": 1,
       "source": "https://wikicv.org",
-      "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/wikidich-app/icon.png",
-      "description": "Đọc truyện trên trang app Wiki Dịch",
+      "icon": "",
+      "description": "Nguồn WikiCV (https://wikicv.org)",
       "type": "novel",
       "locale": "vi_VN"
     },
     {
-      "name": "Truyện Full",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyenfull.today_ok/plugin.zip",
-      "version": 4,
-      "source": "https://truyenfull.today",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyenfull.today_ok/icon.png",
-      "description": "Đọc truyện trên trang Truyện Full",
+      "name": "Truyện Hoàn",
+      "author": "kychitoge",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/truyenhoan/plugin.zip",
+      "version": 1,
+      "source": "https://truyenhoan.com/",
+      "icon": "",
+      "description": "Nguồn Truyện Hoàn (https://truyenhoan.com/)",
       "type": "novel",
       "locale": "vi_VN"
     },
@@ -1055,14 +1056,14 @@
     },
     {
       "name": "Syosetu",
-      "author": "Beast666",
-      "path": "https://cdn.jsdelivr.net/gh/khoa301020/vbook-ext@master/syosetu/plugin.zip",
-      "version": 5,
-      "source": "https://yomou.syosetu.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/khoa301020/vbook-ext@master/syosetu/icon.png",
-      "description": "小説を読もう！",
-      "type": "novel",
-      "locale": "vi_VN"
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/jp_novel/syosetu.com_ok/plugin.zip",
+      "version": 1,
+      "source": "https://syosetu.com",
+      "icon": "",
+      "description": "Nguồn Syosetu (https://syosetu.com)",
+      "type": "japanese_novel",
+      "locale": "ja_JP"
     },
     {
       "name": "Dingdian 【顶点】",
@@ -1186,15 +1187,15 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Tadu (塔读)",
-      "author": "Nhocconsr",
-      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/tadu/plugin.zip",
-      "version": 2,
-      "source": "https://www.tadu.com",
-      "icon": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/tadu/icon.png",
-      "description": "Đọc truyện trên trang www.tadu.com",
-      "type": "novel",
-      "locale": "vi_VN"
+      "name": "52ShuKu",
+      "author": "BaoBao666888",
+      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/52shuku/plugin.zip",
+      "version": 1,
+      "source": "https://www.52shuku.net",
+      "icon": "",
+      "description": "Nguồn 52ShuKu (https://www.52shuku.net)",
+      "type": "chinese_novel",
+      "locale": "zh_CN"
     },
     {
       "name": "Bàn Long",
@@ -1263,15 +1264,15 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Truyện dịch miễn phí",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/truyendichmienphi/plugin.zip",
-      "version": 17,
-      "source": "https://cnnovel.site",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/truyendichmienphi/icon.png",
-      "description": "TruyenDichMienPhi.com là nền tảng đọc truyện chữ online miễn phí. Truyện dịch rõ nghĩa, mượt mà, không quảng cáo, không cần đăng nhập. Cập nhật nhanh các thể loại hot: tiên hiệp, huyền ảo, đô thị, kiếm hiệp, xuyên không...",
+      "name": "Truyện Dịch AI (.top)",
+      "author": "kychitoge",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi-truyendichaitop/plugin.zip",
+      "version": 1,
+      "source": "https://truyendichai.top",
+      "icon": "",
+      "description": "Nguồn Truyện Dịch AI (.top) (https://truyendichai.top)",
       "type": "novel",
-      "locale": "vi-VN"
+      "locale": "vi_VN"
     },
     {
       "name": "Audio Truyện Full",
@@ -1329,15 +1330,15 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Vozer",
-      "author": "mizhm",
-      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/vozer/plugin.zip",
-      "version": 6,
-      "source": "https://quykhu.com",
-      "icon": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/vozer/icon.png",
-      "description": "Vozer là web đọc truyện online miễn phí với với tổng hợp đầy đủ chuyện trên trời dưới đất, nhưng nổi bật nhất vẫn là là Truyện Voz. Nơi đây sản sinh ra những tác giả có những cuốn tự truyện có thể nói là huyền thoại một thời. Vozer có nhiều truyện mới nhất từ các tác giả với tất cả thể loại như Tâm linh, Tình yêu, Truyện ma,...",
+      "name": "Si Truyện CV",
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/sitruyencv.com_ok/plugin.zip",
+      "version": 1,
+      "source": "https://sitruyencv.com/",
+      "icon": "",
+      "description": "Nguồn Si Truyện CV (https://sitruyencv.com/)",
       "type": "novel",
-      "locale": "vi-VN"
+      "locale": "vi_VN"
     },
     {
       "name": "Hang Truyện Chữ",
@@ -1351,15 +1352,15 @@
       "locale": "vi_VN"
     },
     {
-      "name": "CiWeiMao 【刺猬猫】",
-      "author": "Nhocconsr",
-      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/ciweimao/plugin.zip",
-      "version": 3,
-      "source": "https://wap.ciweimao.com",
-      "icon": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/ciweimao/icon.png",
-      "description": "Đọc truyện trên trang www.ciweimao.com",
-      "type": "novel",
-      "locale": "vi_VN"
+      "name": "bFaloo (飞卢)",
+      "author": "lethituyen",
+      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/bfaloo/plugin.zip",
+      "version": 1,
+      "source": "https://b.faloo.com",
+      "icon": "",
+      "description": "Nguồn bFaloo (飞卢) (https://b.faloo.com)",
+      "type": "chinese_novel",
+      "locale": "zh_CN"
     },
     {
       "name": "Truyện Mơ",
@@ -1384,15 +1385,15 @@
       "locale": "vi_VN"
     },
     {
-      "name": "ptwxz",
-      "author": "hajljnopera",
-      "path": "https://cdn.jsdelivr.net/gh/hajljnopera/vbook-ext@main/ptwxz/plugin.zip",
-      "version": 4,
-      "source": "https://www.e9t5h.cc",
-      "icon": "https://cdn.jsdelivr.net/gh/hajljnopera/vbook-ext@main/ptwxz/icon.png",
-      "description": "Đọc truyện trên trang https://www.piaotian.com",
-      "type": "novel",
-      "locale": "vi_VN"
+      "name": "ILWXS",
+      "author": "Evamirion",
+      "path": "https://cdn.jsdelivr.net/gh/Evamirion/vbook-ext@main/ilwxs/ilwxs.zip",
+      "version": 1,
+      "source": "https://www.ilwxs.com",
+      "icon": "",
+      "description": "Nguồn ILWXS (https://www.ilwxs.com)",
+      "type": "chinese_novel",
+      "locale": "zh_CN"
     },
     {
       "name": "TruyenC",
@@ -1417,13 +1418,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Mê truyện chữ chấm CO",
-      "author": "HieuDM",
-      "path": "https://cdn.jsdelivr.net/gh/hieu45666/vbook_ext@main/MTC.co/plugin.zip",
-      "version": 2,
-      "source": "https://metruyenchu.co/",
-      "icon": "https://cdn.jsdelivr.net/gh/hieu45666/vbook_ext@main/MTC.co/icon.png",
-      "description": "Đọc truyện trên trang Mê truyện cv",
+      "name": "Mê Truyện Chữ .co",
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/metruyenchu.co_ok/plugin.zip",
+      "version": 1,
+      "source": "https://metruyenchu.co",
+      "icon": "",
+      "description": "Nguồn Mê Truyện Chữ .co (https://metruyenchu.co)",
       "type": "novel",
       "locale": "vi_VN"
     },
@@ -1472,13 +1473,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Tiệm Truyện Chữ",
-      "author": "Will Sun",
-      "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/tiemtruyenchu.com.zip",
-      "version": 12,
-      "source": "https://tiemtruyenchu.cloud",
-      "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/tiemtruyenchu.com.png",
-      "description": "Đọc truyện trên trang tiemtruyenchu.com",
+      "name": "Tiên Vực",
+      "author": "lethituyen",
+      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/tienvuc/plugin.zip",
+      "version": 1,
+      "source": "https://tienvuc.me",
+      "icon": "",
+      "description": "Nguồn Tiên Vực (https://tienvuc.me)",
       "type": "novel",
       "locale": "vi_VN"
     },
@@ -1494,13 +1495,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "La Cà Truyện",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/lacatruyen_ok/plugin.zip",
-      "version": 10,
-      "source": "https://lacatruyen.space",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/lacatruyen_ok/icon.png",
-      "description": "Đọc truyện tại La Cà Truyện",
+      "name": "Truyện Dịch AI (.fit)",
+      "author": "alexsonxxx",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/truyendichai/plugin.zip",
+      "version": 1,
+      "source": "https://truyendich.fit",
+      "icon": "",
+      "description": "Nguồn Truyện Dịch AI (.fit) (https://truyendich.fit)",
       "type": "novel",
       "locale": "vi_VN"
     },
@@ -1549,15 +1550,15 @@
       "locale": "vi_VN"
     },
     {
-      "name": "MonkeyD",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/monkeydd.com_ok/plugin.zip",
+      "name": "TruyenTv",
+      "author": "kychitoge",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi_truyentv/plugin.zip",
       "version": 1,
-      "source": "https://monkeydd.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/monkeydd.com_ok/icon.png",
-      "description": "Đọc truyện trên MonkeyD",
+      "source": "https://www.tvtruyen2.com",
+      "icon": "",
+      "description": "Nguồn TruyenTv (https://www.tvtruyen2.com)",
       "type": "novel",
-      "locale": "vi-VN"
+      "locale": "vi_VN"
     },
     {
       "name": "akaytruyen",
@@ -1571,13 +1572,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Mọt Truyện",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/mottruyenapp/plugin.zip",
-      "version": 2,
-      "source": "https://mottruyen.bid",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/mottruyenapp/icon.png",
-      "description": "Đọc truyện trên app Mọt Truyện",
+      "name": "LoHi2 Truyện",
+      "author": "alexsonxxx",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/lohi2/plugin.zip",
+      "version": 1,
+      "source": "https://lohi2.com",
+      "icon": "",
+      "description": "Nguồn LoHi2 Truyện (https://lohi2.com)",
       "type": "novel",
       "locale": "vi_VN"
     },
@@ -1670,24 +1671,24 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Tu Tiên (.pro)",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/tutien.pro_ok/plugin.zip",
+      "name": "Mê Truyện Sáng Tác",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/metruyensangtac/plugin.zip",
       "version": 1,
-      "source": "https://tutien.pro/",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/tutien.pro_ok/icon.png",
-      "description": "Đọc truyện trên tutien.pro",
+      "source": "https://metruyensangtac.vn",
+      "icon": "",
+      "description": "Nguồn Mê Truyện Sáng Tác (https://metruyensangtac.vn)",
       "type": "novel",
       "locale": "vi_VN"
     },
     {
-      "name": "TruyenCV.io",
-      "author": "Will Sun",
-      "path": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/truyencv.io.zip",
-      "version": 2,
+      "name": "Truyện CV (.io)",
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyencv.io_ok/plugin.zip",
+      "version": 1,
       "source": "https://truyencv.io",
-      "icon": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/icon/truyencv.io.png",
-      "description": "Đọc truyện trên trang truyencv.io",
+      "icon": "",
+      "description": "Nguồn Truyện CV (.io) (https://truyencv.io)",
       "type": "novel",
       "locale": "vi_VN"
     },
@@ -1791,13 +1792,13 @@
       "locale": "zh_CN"
     },
     {
-      "name": "Novelpia Global",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/global.novelpia.com_ok/plugin.zip",
+      "name": "FanMTL",
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/fanmtl.com_ok/plugin.zip",
       "version": 1,
-      "source": "https://global.novelpia.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/global.novelpia.com_ok/icon.png",
-      "description": "Novelpia Global English novels",
+      "source": "https://www.fanmtl.com",
+      "icon": "",
+      "description": "Nguồn FanMTL (https://www.fanmtl.com)",
       "type": "novel",
       "locale": "en_US"
     },
@@ -1835,13 +1836,13 @@
       "locale": "zh_TW"
     },
     {
-      "name": "txt520",
-      "author": "Moleys",
-      "path": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/txt520/plugin.zip",
-      "version": 2,
-      "source": "http://www.txt520.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/txt520/icon.png",
-      "description": "Đọc truyện trên trang http://www.txt520.com",
+      "name": "Đồng Nhân Tiểu Thuyết (QBTR)",
+      "author": "Evamirion",
+      "path": "https://cdn.jsdelivr.net/gh/Evamirion/vbook-ext@main/qbtr/plugin.zip",
+      "version": 1,
+      "source": "https://www.qbtr.cc",
+      "icon": "",
+      "description": "Nguồn Đồng Nhân Tiểu Thuyết (QBTR) (https://www.qbtr.cc)",
       "type": "chinese_novel",
       "locale": "zh_CN"
     },
@@ -1890,15 +1891,15 @@
       "locale": "zh_CN"
     },
     {
-      "name": "xyushu5",
-      "author": "B",
-      "path": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/xyushu5/plugin.zip",
-      "version": 3,
-      "source": "https://m.xyushu5.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/xyushu5/icon.png",
-      "description": "Đọc truyện trên trang https://www.xyushu5.com",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "name": "App Truyện Chữ",
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/apptruyenchu_ok/plugin.zip",
+      "version": 1,
+      "source": "https://apptruyenchu.app",
+      "icon": "",
+      "description": "Nguồn App Truyện Chữ (https://apptruyenchu.app)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "lwxs",
@@ -1912,13 +1913,13 @@
       "locale": "zh_CN"
     },
     {
-      "name": "NovelNext",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/novelnext.me_ok/plugin.zip",
-      "version": 2,
-      "source": "https://novelnext.me",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/novelnext.me_ok/icon.png",
-      "description": "Read novels on NovelNext",
+      "name": "Novel Next",
+      "author": "duongden",
+      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_EN/novelnext/plugin.zip",
+      "version": 1,
+      "source": "https://www.novelnext.me",
+      "icon": "",
+      "description": "Nguồn Novel Next (https://www.novelnext.me)",
       "type": "novel",
       "locale": "en_US"
     },
@@ -2022,14 +2023,14 @@
       "locale": "zh_CN"
     },
     {
-      "name": "17 Tiểu thuyết",
-      "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/chinese_novel/m.1qxs.com_ok/plugin.zip",
-      "version": 5,
-      "source": "https://m.1qxs.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/chinese_novel/m.1qxs.com_ok/icon.png",
-      "description": "Doc truyen tren trang 1QXS",
-      "type": "novel",
+      "name": "QuanBen",
+      "author": "hajljnopera",
+      "path": "https://cdn.jsdelivr.net/gh/hajljnopera/vbook-ext@main/quanben/plugin.zip",
+      "version": 1,
+      "source": "https://quanben.io",
+      "icon": "",
+      "description": "Nguồn QuanBen (https://quanben.io)",
+      "type": "chinese_novel",
       "locale": "zh_CN"
     },
     {
@@ -2110,26 +2111,26 @@
       "locale": "zh_CN"
     },
     {
-      "name": "gongzicp",
-      "author": "vBook",
-      "path": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/gongzicp/plugin.zip",
-      "version": 2,
-      "source": "https://www.gongzicp.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Darkrai9x/vbook-extensions@master/gongzicp/icon.png",
-      "description": "Đọc truyện trên trang www.gongzicp.com",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "name": "Truyện Kim Dung",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/truyenkimdung/plugin.zip",
+      "version": 1,
+      "source": "https://truyenkimdung.net",
+      "icon": "",
+      "description": "Nguồn Truyện Kim Dung (https://truyenkimdung.net)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
-      "name": "wodeshucheng5",
-      "author": "Đường đen",
-      "path": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/wodeshucheng5/plugin.zip",
-      "version": 4,
-      "source": "https://www.wodeshucheng5.com",
-      "icon": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/wodeshucheng5/icon.png",
-      "description": "Đọc truyện trên trang wodeshucheng5",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "name": "D Truyện (WeTruyen)",
+      "author": "Meine",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/d_truyen.zip",
+      "version": 1,
+      "source": "https://wetruyen.com",
+      "icon": "",
+      "description": "Nguồn D Truyện (WeTruyen) (https://wetruyen.com)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "书本书 Shubenshu",
@@ -2143,37 +2144,37 @@
       "locale": "zh_CN"
     },
     {
-      "name": "Fanqienovel - LV",
-      "author": "Nahona",
-      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/Fanqienovel.zip",
-      "version": 4,
-      "source": "https://fanqienovel.com",
-      "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAbFBMVEVHcEz////////////xlYDvURbrUi3////yWBb////tSxPrQwr6yLr+6eD1rp+yxsn8jVv6aRr7YAH3YRn0XBj+fjf+chznbVToNwDkOA7gKwb2vqLZGAPaIQXSEAP6czL7iVHvhFOXoqTFqJdaQzLXAAAAJHRSTlMAPK7/////xv9V//////8L///////8//////8Z////3GOMViZIqNtXAAABaElEQVR4AWIgCgBqnwvkhmEoCKBKBU0FZpAUQ+D+d+x+yw66w91w9s1aPnzx5wiplJL8+7D1VO8Azr/3ewJHAqs4cL6/QPmhgR2gjSSQJvgnMNYpk77vAktvWfqeE9jPfwGH/AWcLcoqpcjcB7AFirpulkddVa19Aa6tSrTNcUkDUladfQBRlehRS2m0lBKmLsuq2EBLPdVaG9EbDQMB0rkFdF2HHjV6z52H0CTKrqscQLH2xnsTAGKgb6voToyhL2v0jvc+DM6OIQpuk0ggDXjL3RBjr2IMnFuv5TPAAYx3XI3jgGfGbTTpGATWE5owKABk6OMQDMQzwECMVE7ThJUYvcfEA0gjbKZSPw2AIuvNBloCniORAEVxxC+AMTYT0Fr0w7iCp4UW4ExgOUNMABDf0xkujCbokDqEEDExpD4EQ2BGTSLdZsAEJfUGl0g9XWUGIEEEPYFe9Jfr9Zpv5vSeW56zU35ivzemLVyWHDaNAAAAAElFTkSuQmCC",
-      "description": "Đọc truyện trên trang Fanqienovel- LV",
+      "name": "FanqieNovel (番茄小说)",
+      "author": "Ivan1hai",
+      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/chinese_novel/fanqienovel_ok/plugin.zip",
+      "version": 1,
+      "source": "https://fanqienovel.com/",
+      "icon": "",
+      "description": "Nguồn FanqieNovel (番茄小说) (https://fanqienovel.com/)",
       "type": "chinese_novel",
       "locale": "zh_CN"
     },
     {
-      "name": "[QQ] html5",
-      "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/chinese_novel/kychi_html5qq/plugin.zip",
-      "version": 2,
-      "source": "https://bookshelf.html5.qq.com",
-      "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/chinese_novel/kychi_html5qq/icon.png",
-      "description": "QQ浏览器小说接口书源",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "name": "TruyenDich.AI (.store)",
+      "author": "yae-miko-313",
+      "path": "https://cdn.jsdelivr.net/gh/yae-miko-313/ext-vbook@main/extensions/novel/truyendich.ai/plugin.zip",
+      "version": 1,
+      "source": "https://truyendich.store",
+      "icon": "",
+      "description": "Nguồn TruyenDich.AI (.store) (https://truyendich.store)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
-      "name": "Elysia",
-      "author": "Moleys",
-      "path": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/elysia/plugin.zip",
-      "version": 8,
-      "source": "https://cwm.elysia.rip",
-      "icon": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/elysia/icon.png",
-      "description": "Đọc truyện trên trang Elysia",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "name": "Kakuyomu",
+      "author": "mizhm",
+      "path": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/kakuyomu/plugin.zip",
+      "version": 1,
+      "source": "https://kakuyomu.jp",
+      "icon": "",
+      "description": "Nguồn Kakuyomu (https://kakuyomu.jp)",
+      "type": "japanese_novel",
+      "locale": "ja_JP"
     },
     {
       "name": "Matt Reading Translations",
@@ -2198,15 +2199,15 @@
       "locale": "zh_CN"
     },
     {
-      "name": "rourouwu",
-      "author": "Nahona",
-      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/rourouwu.zip",
-      "version": 2,
-      "source": "https://wap.rourouwu.co",
-      "icon": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/Image/rourou.png",
-      "description": "Đọc truyện trên trang rourouwu",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "name": "Storya",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/storya/plugin.zip",
+      "version": 1,
+      "source": "https://storya.click",
+      "icon": "",
+      "description": "Nguồn Storya (https://storya.click)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "sjks88",
@@ -2286,15 +2287,15 @@
       "locale": "zh_CN"
     },
     {
-      "name": "jwxs",
-      "author": "TH03",
-      "path": "https://cdn.jsdelivr.net/gh/TuanHai03/vbook-extensions@main/jwxs/plugin.zip",
-      "version": 4,
-      "source": "https://www.jwxs.org/",
+      "name": "nTruyen",
+      "author": "kychitoge",
+      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi_ntruyen/plugin.zip",
+      "version": 1,
+      "source": "https://sstruyen.top/",
       "icon": "",
-      "description": "精武小说网",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "description": "Nguồn nTruyen (https://sstruyen.top/)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "[dmxs]耽美小说",
@@ -2330,15 +2331,15 @@
       "locale": "zh_CN"
     },
     {
-      "name": "Myrics",
-      "author": "Nhocconsr",
-      "path": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/myrics/plugin.zip",
+      "name": "Valvrareteam",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/valvrareteam/plugin.zip",
       "version": 1,
-      "source": "https://myrics.com",
-      "icon": "https://cdn.jsdelivr.net/gh/lethituyen/vbooks-extension@master/myrics/icon.png",
-      "description": "Đọc truyện trên trang myrics.com",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "source": "https://valvrareteam.net",
+      "icon": "",
+      "description": "Nguồn Valvrareteam (https://valvrareteam.net)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "笔趣阁-abcbiquge",
@@ -2363,15 +2364,15 @@
       "locale": "en_US"
     },
     {
-      "name": "shuqi.com",
-      "author": "longvuu",
-      "path": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/shuqi.com/plugin.zip",
+      "name": "Wattpad Tiếng Việt",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/wattpad/plugin.zip",
       "version": 1,
-      "source": "https://www.shuqi.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/longvuu/vbook-extensions@master/shuqi.com/icon.png",
-      "description": "Đọc truyện trên shuqi.com",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "source": "https://www.wattpad.com",
+      "icon": "",
+      "description": "Nguồn Wattpad Tiếng Việt (https://www.wattpad.com)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "07br",
@@ -2473,15 +2474,16 @@
       "locale": "zh-CN"
     },
     {
-      "name": "Sfacg 💰",
-      "author": "Moleys",
-      "path": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/sfacg/plugin.zip",
-      "version": 2,
-      "source": "https://m.sfacg.com",
-      "icon": "https://cdn.jsdelivr.net/gh/Moleys/vbook-ext@main/sfacg/icon.png",
-      "description": "Đọc truyện trên trang https://book.sfacg.com",
+      "name": "ShiBaShuWu (18+)",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/chinese_novel/shibashuwu/plugin.zip",
+      "version": 1,
+      "source": "https://www.shibashuwu.net",
+      "icon": "",
+      "description": "Nguồn ShiBaShuWu (18+) (https://www.shibashuwu.net)",
       "type": "chinese_novel",
-      "locale": "zh_CN"
+      "locale": "zh_CN",
+      "tag": "nsfw"
     },
     {
       "name": "idejian",
@@ -2495,15 +2497,15 @@
       "locale": "zh_CN"
     },
     {
-      "name": "douyinxs",
-      "author": "Nahona",
-      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/douyinxs.zip",
+      "name": "SS Truyện (.net)",
+      "author": "qsang2025",
+      "path": "https://cdn.jsdelivr.net/gh/qsang2025/Qsang_vbook@main/extensions/novel/sstruyen/plugin.zip",
       "version": 1,
-      "source": "https://m.douyinxs.com/",
-      "icon": "https://m.douyinxs.com/static/ss_wap_bqg/favicon.ico",
-      "description": "Đọc truyện trên trang douyinxs",
-      "type": "chinese_novel",
-      "locale": "zh_CN"
+      "source": "https://sstruyen.net",
+      "icon": "",
+      "description": "Nguồn SS Truyện (.net) (https://sstruyen.net)",
+      "type": "novel",
+      "locale": "vi_VN"
     },
     {
       "name": "[APP] Shubl",
@@ -2572,13 +2574,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Mino Truyện",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/minotruyen/plugin.zip",
-      "version": 2,
-      "source": "https://minotruyenv6.xyz/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/minotruyen/icon.png",
-      "description": "Chỉ dùng được trên vBook beta. Đọc manga, truyện tranh và tiểu thuyết trên Mino Truyện.\nSearch mặc định ở kho Tiểu thuyết; có thể đổi sang Manga, Truyện tranh hoặc 18+ trong cấu hình.\nNội dung 18+ chỉ xuất hiện ở trang chủ, thể loại và search khi bật cấu hình; link trực tiếp vẫn đọc được.",
+      "name": "Mê Truyện Chữ VN",
+      "author": "vbook_MeoU",
+      "path": "https://cdn.jsdelivr.net/gh/hienpro00123/vbook_MeoU@main/novel/metruyenchu/plugin.zip",
+      "version": 1,
+      "source": "https://metruyenchu.com.vn",
+      "icon": "",
+      "description": "Nguồn Mê Truyện Chữ VN (https://metruyenchu.com.vn)",
       "type": "novel",
       "locale": "vi_VN"
     },

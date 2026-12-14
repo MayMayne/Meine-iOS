@@ -16,13 +16,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Destin Team",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/destinteam/plugin.zip",
-      "version": 4,
-      "source": "https://deiunghe.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/destinteam/icon.png",
-      "description": "Đọc truyện tranh trên Destin Team.",
+      "name": "ZetTruyen",
+      "author": "alexsonxxx",
+      "path": "https://cdn.jsdelivr.net/gh/alexsonxxx/vbook@main/extensions/zettruyen/plugin.zip",
+      "version": 1,
+      "source": "https://www.zettruyen6.com",
+      "icon": "",
+      "description": "Đọc truyện tranh tiếng Việt (thay thế Destin Team)",
       "type": "comic",
       "locale": "vi_VN"
     },
@@ -236,13 +236,13 @@
       "locale": "vi_VN"
     },
     {
-      "name": "Hắc Ám Chi Các",
-      "author": "QuocBao",
-      "path": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/hacamchicac/plugin.zip",
-      "version": 12,
-      "source": "https://haccbl.xyz/",
-      "icon": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/hacamchicac/icon.png",
-      "description": "Đọc truyện trên web Hắc Ám Chi Các",
+      "name": "Mino Truyện",
+      "author": "kur21",
+      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/minotruyen/plugin.zip",
+      "version": 1,
+      "source": "https://minotruyenv7.xyz",
+      "icon": "",
+      "description": "Đọc truyện tranh Mino Truyện (thay thế Hắc Ám Chi Các)",
       "type": "comic",
       "locale": "vi_VN"
     },
@@ -280,15 +280,16 @@
       "locale": "en"
     },
     {
-      "name": "cartoon18",
-      "author": "Nahona",
-      "path": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/cartoon18.zip",
+      "name": "Everia",
+      "author": "kur21",
+      "path": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/everia/plugin.zip",
       "version": 1,
-      "source": "https://www.cartoon18.com/",
-      "icon": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/Image/cartoon18.png",
-      "description": "Đọc truyện trên trang cartoon18",
+      "source": "https://everia.club",
+      "icon": "",
+      "description": "Truyện tranh & Photobook (thay thế cartoon18)",
       "type": "comic",
-      "locale": "zh_CN"
+      "locale": "en_US",
+      "tag": "nsfw"
     },
     {
       "name": "Omega Scans",
@@ -424,12 +425,12 @@
     },
     {
       "name": "DamCoNuong",
-      "author": "doanthien123z",
-      "path": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/plugin.zip",
-      "version": 7,
-      "source": "https://damconuong.com",
-      "icon": "https://cdn.jsdelivr.net/gh/doanthien123z/vbook-ext@main/damconuong/icon.png",
-      "description": "Đọc truyện trên DamCoNuong",
+      "author": "ustaezav",
+      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/damconuong/plugin.zip",
+      "version": 1,
+      "source": "https://damconuong.cafe",
+      "icon": "",
+      "description": "Đọc truyện tranh DamCoNuong (.cafe)",
       "type": "comic",
       "locale": "vi_VN"
     }

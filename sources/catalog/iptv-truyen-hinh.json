@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.iptv",
   "name": "Meine · IPTV & Truyền Hình",
-  "version": "5.45",
+  "version": "5.46",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/iptv-truyen-hinh.json",
   "passwordProtected": false,
   "design": {

@@ -286,18 +286,18 @@
       "isNSFW": false
     },
     {
-      "key": "fq_video",
-      "id": "fq_video",
-      "name": "FQ Video",
+      "key": "vbook_hongguo_short",
+      "id": "vbook_hongguo_short",
+      "name": "Hồng Quả (Phim Ngắn)",
       "version": "19",
       "type": "SHORT",
       "kind": "vbookJS",
       "file": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/plugin.zip",
-      "pluginZipURL": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/plugin.zip",
-      "baseUrl": "https://fanqienovel.com",
+      "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/plugin.zip",
+      "baseUrl": "https://hongguoduanju.com",
       "iconUrl": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/icon.png",
-      "author": "Đường đen",
-      "description": "Phim ngắn và hoạt hình Fanqie, API trực tiếp và phát native; không cần root.",
+      "author": "duongden",
+      "description": "Phim ngắn Trung Quốc Hồng Quả (thay thế FQ Video)",
       "isNSFW": false
     },
     {
