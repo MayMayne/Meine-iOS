@@ -1,0 +1,65 @@
+{
+  "id": "meine.khotruyen.api",
+  "name": "KhoTruyện (API Trực Tiếp)",
+  "version": "5.44",
+  "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen.json",
+  "passwordProtected": false,
+  "design": {
+    "eyebrow": "KHOTRUYỆN PUBLIC API · JSON",
+    "tagline": "Truyện Tranh · Truyện Chữ · 18+ trực tiếp từ api.khotruyen.site",
+    "iconSymbol": "books.vertical.fill",
+    "accentHex": "#FF6740",
+    "fontStyle": "editorialSerif",
+    "cardStyle": "glass",
+    "defaultLayout": "auto"
+  },
+  "upstreams": [
+    {
+      "id": "khotruyen-manga-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Truyện Tranh (API VI)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_manga.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "manga",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Truyện Tranh (API VI)"
+      }
+    },
+    {
+      "id": "khotruyen-novel-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Truyện Chữ (API VI)",
+      "category": "Truyện chữ",
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_novel.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "novel",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Truyện Chữ (API VI)"
+      }
+    },
+    {
+      "id": "khotruyen-hentai-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Hentai 18+ (API)",
+      "category": "Truyện tranh 18+",
+      "enabled": false,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_hentai.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "manga",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Hentai 18+ (API)"
+      }
+    }
+  ],
+  "mirrors": [],
+  "catalog": []
+}

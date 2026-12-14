@@ -1,12 +1,12 @@
 {
   "id": "keiyoushi.meine.manga",
-  "name": "Keiyoushi (Truyện Tranh)",
-  "version": "5.42",
+  "name": "Keiyoushi · KhoTruyện (Truyện Tranh)",
+  "version": "5.44",
   "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json",
   "passwordProtected": false,
   "design": {
-    "eyebrow": "KEIYOUSHI MANGA · WEB TRỰC TIẾP",
-    "tagline": "Dưa Leo Truyện · Nhật Truyện · NetTruyen · TruyệnQQ (Web trực tiếp)",
+    "eyebrow": "KEIYOUSHI · KHOTRUYỆN API + WEB",
+    "tagline": "KhoTruyện API (Truyện Tranh) · Dưa Leo Truyện · Nhật Truyện · NetTruyen · TruyệnQQ · Cứu Truyện",
     "iconSymbol": "books.vertical.fill",
     "accentHex": "#FF6740",
     "fontStyle": "editorialSerif",
@@ -15,8 +15,55 @@
   },
   "upstreams": [
     {
+      "id": "khotruyen-manga-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Truyện Tranh (API VI)",
+      "category": "Truyện tranh",
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_manga.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "manga",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Truyện Tranh (API VI)"
+      }
+    },
+    {
+      "id": "khotruyen-hentai-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Hentai 18+ (API)",
+      "category": "Truyện tranh 18+",
+      "enabled": false,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_hentai.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "manga",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Hentai 18+ (API)"
+      }
+    },
+    {
+      "id": "khotruyen-novel-api",
+      "kind": "vbookJS",
+      "name": "KhoTruyện · Truyện Chữ (API VI)",
+      "category": "Truyện chữ",
+      "enabled": false,
+      "config": {
+        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_novel.zip",
+        "sourceURL": "https://api.khotruyen.site",
+        "baseURL": "https://api.khotruyen.site",
+        "defaultKind": "novel",
+        "lang": "vi",
+        "sourceName": "KhoTruyện · Truyện Chữ (API VI)"
+      }
+    },
+    {
       "id": "keiyoushi-dualeotruyen-web",
       "kind": "wpManga",
+      "name": "Dưa Leo Truyện (Web VI)",
+      "category": "Truyện tranh",
       "enabled": true,
       "config": {
         "baseURL": "https://dualeotruyenzp.com",
@@ -31,6 +78,8 @@
     {
       "id": "keiyoushi-nhattruyen-web",
       "kind": "wpManga",
+      "name": "Nhật Truyện (Web VI)",
+      "category": "Truyện tranh",
       "enabled": true,
       "config": {
         "baseURL": "https://nhattruyenqq.com",
@@ -41,6 +90,8 @@
     {
       "id": "keiyoushi-nettruyen-web",
       "kind": "wpManga",
+      "name": "NetTruyen (Web VI)",
+      "category": "Truyện tranh",
       "enabled": true,
       "config": {
         "baseURL": "https://nettruyenar.com",
@@ -54,6 +105,8 @@
     {
       "id": "keiyoushi-truyenqq-web",
       "kind": "wpManga",
+      "name": "TruyệnQQ (Web VI)",
+      "category": "Truyện tranh",
       "enabled": true,
       "config": {
         "baseURL": "https://truyenqqko.com",
@@ -67,26 +120,20 @@
     {
       "id": "keiyoushi-cotruyenday-vi",
       "kind": "wpManga",
+      "name": "CoTruyenDay (Web VI)",
+      "category": "Truyện tranh",
       "enabled": true,
       "config": {
         "baseURL": "https://cotruyenday1.com",
         "lang": "vi",
-        "sourceName": "CoTruyenDay (API/Web VI)"
-      }
-    },
-    {
-      "id": "keiyoushi-mangadex-vi",
-      "kind": "mangadex",
-      "enabled": false,
-      "config": {
-        "baseURL": "https://api.mangadex.org",
-        "lang": "vi",
-        "sourceName": "MangaDex (API VI · Tạm tắt)"
+        "sourceName": "CoTruyenDay (Web VI)"
       }
     },
     {
       "id": "keiyoushi-cuutruyen-vi",
       "kind": "cuutruyen",
+      "name": "Cứu Truyện (API VI)",
+      "category": "Truyện tranh",
       "enabled": true,
       "config": {
         "baseURL": "https://cuutruyen.net/api/v2",
@@ -98,8 +145,22 @@
       }
     },
     {
+      "id": "keiyoushi-mangadex-vi",
+      "kind": "mangadex",
+      "name": "MangaDex (API VI · Tạm tắt)",
+      "category": "Truyện tranh",
+      "enabled": false,
+      "config": {
+        "baseURL": "https://api.mangadex.org",
+        "lang": "vi",
+        "sourceName": "MangaDex (API VI · Tạm tắt)"
+      }
+    },
+    {
       "id": "keiyoushi-mangadex-en",
       "kind": "mangadex",
+      "name": "MangaDex (API EN · Tạm tắt)",
+      "category": "Truyện tranh",
       "enabled": false,
       "config": {
         "baseURL": "https://api.mangadex.org",
