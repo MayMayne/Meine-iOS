@@ -12100,7 +12100,8 @@ final class MeineLogicTests: XCTestCase {
             ("phim-ngan.json", "meine.catalog.short", .shorts),
             ("truyen-tranh.json", "meine.catalog.manga", .manga),
             ("truyen-chu.json", "meine.catalog.novel", .novel),
-            ("am-thanh.json", "meine.catalog.audio", .music),
+            ("am-thanh.json", "meine.catalog.audio", .spokenAudio),
+            ("nhac-va-lyrics.json", "meine.catalog.music", .music),
             ("iptv-truyen-hinh.json", "meine.catalog.iptv", .liveTV)
         ]
 
@@ -12213,5 +12214,33 @@ final class MeineLogicTests: XCTestCase {
             .cinema
         )
     }
-}
 
+    @MainActor
+    func testV546StreamfreePristineAndVBookEpisodeRecoveryHelpers() {
+        // Protected MSE/anti-tamper embeds must load in pristine (zero page-world footprint) mode.
+        let sf = VBookUpstreamEngine.VBookWebPlayerCandidate(
+            title: "HHPanda", url: "https://streamfree.vip/e/abc123", html: nil,
+            baseURL: "https://hhpanda.st/", headers: [:], isExplicitWebView: true
+        )
+        XCTAssertTrue(CinemaWebPlayerView.candidateIsProtectedEmbed(sf))
+        let normal = VBookUpstreamEngine.VBookWebPlayerCandidate(
+            title: "Other", url: "https://example.com/embed/1", html: nil,
+            baseURL: nil, headers: [:], isExplicitWebView: true
+        )
+        XCTAssertFalse(CinemaWebPlayerView.candidateIsProtectedEmbed(normal))
+
+        // Rendered episode pages: keep the real player iframe, drop ads/socials/captcha frames.
+        let html = """
+        <div id="player"><iframe src="//streamfree.vip/e/xyz?a=1&amp;b=2" allowfullscreen></iframe></div>
+        <iframe src="https://www.facebook.com/plugins/like.php?href=x"></iframe>
+        <iframe data-src="/player/embed.php?id=9"></iframe>
+        <iframe src="https://challenges.cloudflare.com/turnstile"></iframe>
+        """
+        let srcs = VBookUpstreamEngine.extractEpisodePlayerIframes(from: html, pageURL: URL(string: "https://hhpanda.st/phim/tap-1"))
+        XCTAssertEqual(srcs, ["https://streamfree.vip/e/xyz?a=1&b=2", "https://hhpanda.st/player/embed.php?id=9"])
+
+        XCTAssertTrue(VBookUpstreamEngine.looksLikePlayableEpisodePage(html, url: URL(string: "https://hhpanda.st/phim/tap-1")!))
+        XCTAssertFalse(VBookUpstreamEngine.looksLikePlayableEpisodePage(html, url: URL(string: "https://hhpanda.st/api/episode.json")!))
+        XCTAssertFalse(VBookUpstreamEngine.looksLikePlayableEpisodePage(nil, url: URL(string: "https://hhpanda.st/phim/tap-1")!))
+    }
+}
