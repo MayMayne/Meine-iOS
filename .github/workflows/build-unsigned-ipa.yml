@@ -51,6 +51,11 @@ jobs:
       - name: Install iOS platform
         run: |
           set -euo pipefail
+          if xcodebuild -showsdks 2>/dev/null | grep -q "iphoneos26" && xcrun simctl list runtimes available 2>/dev/null | grep -qE "iOS 26\."; then
+            echo "iOS 26 SDK and Simulator runtime already installed — skipping downloadPlatform."
+            xcrun simctl list runtimes available | grep -i "iOS" || true
+            exit 0
+          fi
           for attempt in 1 2 3; do
             echo "Install iOS platform attempt $attempt..."
             if xcodebuild -downloadPlatform iOS; then
@@ -79,6 +84,7 @@ jobs:
           import re, sys
           lines = sys.stdin.read().splitlines()
           in_available = False
+          candidates = []
           for line in lines:
               if 'Available destinations' in line:
                   in_available = True
@@ -87,10 +93,14 @@ jobs:
                   in_available = False
                   continue
               if in_available and 'platform:iOS Simulator' in line and 'iPhone' in line:
-                  m = re.search(r'id:([0-9A-F-]{36})', line)
-                  if m:
-                      print(m.group(1))
-                      sys.exit(0)
+                  m_id = re.search(r'id:([0-9A-F-]{36})', line)
+                  m_os = re.search(r'OS:([0-9]+(?:\.[0-9]+)*)', line)
+                  if m_id:
+                      ver = tuple(int(p) for p in m_os.group(1).split('.')) if m_os else (0,)
+                      candidates.append((ver, m_id.group(1), line.strip()))
+          if candidates:
+              candidates.sort(key=lambda x: x[0], reverse=True)
+              print(candidates[0][1])
           ")
           echo "Eligible Simulator UDID: $SIM_UDID"
           if [ -n "$SIM_UDID" ]; then
