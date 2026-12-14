@@ -2391,7 +2391,7 @@ enum VBookJSRuntime {
             return domRegistry.register(sibs[idx - 1])
         }
         let nativeClone: @convention(block) (Int) -> Int = { id in
-            guard let cloned = domRegistry.node(id)?.deepClone() else { return 0 }
+            guard let cloned = domRegistry.node(for: id)?.deepClone() else { return 0 }
             return domRegistry.register(cloned)
         }
         let nativeSleep: @convention(block) (Int) -> Void = { ms in
