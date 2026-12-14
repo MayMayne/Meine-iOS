@@ -9,6 +9,12 @@ on:
       - "DESIGN.md"
       - "**/*.md"
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (e.g. macos-latest, macos-15, macos-15-intel)"
+        required: false
+        default: "macos-latest"
+        type: string
 
 concurrency:
   group: ios-build-${{ github.ref }}
@@ -20,7 +26,7 @@ permissions:
 jobs:
   build:
     name: Test & Build Meine v2 Unsigned IPA
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 120
 
     steps:
@@ -29,13 +35,10 @@ jobs:
 
       - name: Select Xcode
         run: |
-          if [ -d "/Applications/Xcode_26.app" ]; then
-            sudo xcode-select -s /Applications/Xcode_26.app/Contents/Developer
-          elif [ -d "/Applications/Xcode_26.0.1.app" ]; then
-            sudo xcode-select -s /Applications/Xcode_26.0.1.app/Contents/Developer
-          elif [ -d "/Applications/Xcode_26.0.app" ]; then
-            sudo xcode-select -s /Applications/Xcode_26.0.app/Contents/Developer
-          elif [ -d "/Applications/Xcode.app" ]; then
+          XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_26" ] && [ -d "$XCODE_26/Contents/Developer" ]; then
+            sudo xcode-select -s "$XCODE_26/Contents/Developer"
+          elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
             sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           fi
           xcode-select -p
