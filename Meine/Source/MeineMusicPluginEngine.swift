@@ -779,6 +779,74 @@ enum MusicCryptoBridge {
         return result
     }
 
+    static func desCrypt(
+        encrypt: Bool,
+        input: Data,
+        key: Data,
+        iv: Data?,
+        mode: String,
+        padding: String
+    ) -> Data? {
+        var keyBytes = [UInt8](repeating: 0, count: kCCKeySizeDES)
+        for i in 0..<min(key.count, kCCKeySizeDES) {
+            keyBytes[i] = key[key.index(key.startIndex, offsetBy: i)]
+        }
+
+        let isECB = mode.lowercased() == "ecb"
+        let padLow = padding.lowercased()
+        let isNoPad = padLow == "nopadding" || padLow == "none"
+        let isZeroPad = padLow == "zeropadding" || padLow == "zero"
+
+        var processedInput = input
+        if encrypt && isZeroPad {
+            let rem = processedInput.count % kCCBlockSizeDES
+            if rem != 0 {
+                processedInput.append(Data(repeating: 0, count: kCCBlockSizeDES - rem))
+            }
+        }
+
+        var options: CCOptions = 0
+        if isECB { options |= CCOptions(kCCOptionECBMode) }
+        if !isNoPad && !isZeroPad { options |= CCOptions(kCCOptionPKCS7Padding) }
+
+        var ivBytes = [UInt8](repeating: 0, count: kCCBlockSizeDES)
+        if let iv, !iv.isEmpty {
+            for i in 0..<min(iv.count, kCCBlockSizeDES) {
+                ivBytes[i] = iv[iv.index(iv.startIndex, offsetBy: i)]
+            }
+        }
+
+        let outCapacity = processedInput.count + kCCBlockSizeDES * 2
+        var outBuf = [UInt8](repeating: 0, count: outCapacity)
+        var outLen: size_t = 0
+
+        let status: CCCryptorStatus = processedInput.withUnsafeBytes { inPtr in
+            keyBytes.withUnsafeBytes { keyPtr in
+                ivBytes.withUnsafeBytes { ivPtr in
+                    CCCrypt(
+                        encrypt ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmDES),
+                        options,
+                        keyPtr.baseAddress,
+                        kCCKeySizeDES,
+                        isECB ? nil : ivPtr.baseAddress,
+                        inPtr.baseAddress,
+                        processedInput.count,
+                        &outBuf,
+                        outCapacity,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        var result = Data(bytes: outBuf, count: outLen)
+        if !encrypt && isZeroPad {
+            while result.last == 0 { result.removeLast() }
+        }
+        return result
+    }
+
     static func htmlDecode(_ raw: String) -> String {
         MediaFolderGrouper.decodeHTMLEntities(raw)
     }
@@ -1218,6 +1286,17 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             return out.base64EncodedString()
         }
         ctx.setObject(aesBlock, forKeyedSubscript: "__nativeAES" as NSString)
+
+        let desBlock: @convention(block) (Bool, String, String, String?, String, String) -> String = { encrypt, inputB64, keyB64, ivB64, mode, padding in
+            guard let inData = Data(base64Encoded: inputB64),
+                  let keyData = Data(base64Encoded: keyB64) else { return "" }
+            let ivData = ivB64.flatMap { Data(base64Encoded: $0) }
+            guard let out = MusicCryptoBridge.desCrypt(encrypt: encrypt, input: inData, key: keyData, iv: ivData, mode: mode, padding: padding) else {
+                return ""
+            }
+            return out.base64EncodedString()
+        }
+        ctx.setObject(desBlock, forKeyedSubscript: "__nativeDES" as NSString)
 
         let htmlDecodeBlock: @convention(block) (String) -> String = { raw in
             MusicCryptoBridge.htmlDecode(raw)
@@ -1771,6 +1850,38 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                     var mode = (cfg.mode && cfg.mode._name) || 'cbc';
                     var pad = (cfg.padding && cfg.padding._name) || 'pkcs7';
                     var b64 = __nativeAES(false, bytesToB64(inBytes), bytesToB64(keyWA._bytes), ivWA ? bytesToB64(ivWA._bytes) : null, mode, pad);
+                    return new WordArray(b64ToBytes(b64));
+                }
+            },
+            DES: {
+                encrypt: function(message, key, cfg) {
+                    cfg = cfg || {};
+                    var inWA = toWordArray(message);
+                    var keyWA = toWordArray(key);
+                    var ivWA = cfg.iv ? toWordArray(cfg.iv) : null;
+                    var mode = (cfg.mode && cfg.mode._name) || 'cbc';
+                    var pad = (cfg.padding && cfg.padding._name) || 'pkcs7';
+                    var b64 = __nativeDES(true, bytesToB64(inWA._bytes), bytesToB64(keyWA._bytes), ivWA ? bytesToB64(ivWA._bytes) : null, mode, pad);
+                    var ct = new WordArray(b64ToBytes(b64));
+                    return {
+                        ciphertext: ct,
+                        toString: function(fmt) {
+                            if (fmt && fmt.stringify) return fmt.stringify(ct);
+                            return bytesToB64(ct._bytes);
+                        }
+                    };
+                },
+                decrypt: function(cipherParams, key, cfg) {
+                    cfg = cfg || {};
+                    var inBytes;
+                    if (typeof cipherParams === 'string') inBytes = b64ToBytes(cipherParams);
+                    else if (cipherParams && cipherParams.ciphertext) inBytes = toWordArray(cipherParams.ciphertext)._bytes;
+                    else inBytes = toWordArray(cipherParams)._bytes;
+                    var keyWA = toWordArray(key);
+                    var ivWA = cfg.iv ? toWordArray(cfg.iv) : null;
+                    var mode = (cfg.mode && cfg.mode._name) || 'cbc';
+                    var pad = (cfg.padding && cfg.padding._name) || 'pkcs7';
+                    var b64 = __nativeDES(false, bytesToB64(inBytes), bytesToB64(keyWA._bytes), ivWA ? bytesToB64(ivWA._bytes) : null, mode, pad);
                     return new WordArray(b64ToBytes(b64));
                 }
             }

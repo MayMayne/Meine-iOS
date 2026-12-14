@@ -1002,6 +1002,15 @@ final class HeadlessWebViewFetcher: NSObject {
                     if textLen > 80 && linkCount >= 1 && lastHTML.count > 600 {
                         break
                     }
+                    if readyState == "complete" {
+                        let lowerHTML = lastHTML.lowercased()
+                        if lowerHTML.contains("<iframe")
+                            || lowerHTML.contains("<video")
+                            || lowerHTML.contains("streamfree")
+                            || lowerHTML.contains(".m3u8") {
+                            break
+                        }
+                    }
                     if readyState == "complete" && lastHTML.count > 400 && abs(lastHTML.count - previousHTMLCount) < 32 {
                         stablePolls += 1
                     } else {

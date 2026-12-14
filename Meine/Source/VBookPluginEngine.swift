@@ -5110,8 +5110,14 @@ enum VBookUpstreamEngine {
         if isTrackScheme(detailSchemeURL) {
             return await resolveTrack(detailSchemeURL)
         }
-        guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
-              let chapFile = pkg.manifest.script["chap"] else { return nil }
+        guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL) else {
+            VaxUpstreamEngine.recordResolveDiagnostic("Không tải được gói plugin vBook")
+            return nil
+        }
+        guard let chapFile = pkg.manifest.script["chap"] else {
+            VaxUpstreamEngine.recordResolveDiagnostic("Plugin vBook thiếu tệp chap.js")
+            return nil
+        }
 
         func tracksFrom(_ res: VBookJSResult) -> [JSONValue] {
             guard res.ok else { return [] }
@@ -5120,10 +5126,8 @@ enum VBookUpstreamEngine {
             return []
         }
 
-        // v5.46 — `chap.js` of video plugins often fans out to several server APIs sequentially
-        // (HHPanda: 4× `player.php` calls). On Cloudflare-fronted hosts each 403/503 escalates to a
-        // headless WebView fetch, so the legacy 11.5s budget expired and the whole episode died
-        // ("Không thể trích xuất luồng video từ plugin vBook"). Give chap a wider budget up-front.
+        // v5.46/v5.47 — `chap.js` of video plugins often fans out to several server APIs sequentially
+        // (HHPanda: 4× `player.php` calls). Give chap a wider budget up-front.
         var chapRes = await VBookJSRuntime.executeScript(
             named: chapFile,
             in: pkg,
@@ -5136,14 +5140,26 @@ enum VBookUpstreamEngine {
         var renderedEpisodeURL: URL? = nil
         var episodeNeedsInteractiveChallenge = false
         let episodePageURL: URL? = {
-            guard let u = URL(string: chapURL),
+            let trimmed = chapURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseOrigin = URL(string: effectiveHost.isEmpty ? pkg.baseHost : effectiveHost)
+            let resolvedStr: String
+            if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+                resolvedStr = trimmed
+            } else if let baseOrigin, let abs = URL(string: trimmed, relativeTo: baseOrigin)?.absoluteURL.absoluteString {
+                resolvedStr = abs
+            } else {
+                resolvedStr = trimmed
+            }
+            let candidate = URL(string: resolvedStr)
+                ?? resolvedStr.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+            guard let u = candidate,
                   let scheme = u.scheme?.lowercased(),
                   scheme == "https" || scheme == "http",
                   u.host?.isEmpty == false else { return nil }
             return u
         }()
         let refererForEpisode: String = effectiveHost.isEmpty
-            ? chapURL
+            ? (episodePageURL?.absoluteString ?? chapURL)
             : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
 
         // Stage 2 — mirror the detail/toc recovery: warm the episode page in a headless WKWebView
@@ -5192,11 +5208,25 @@ enum VBookUpstreamEngine {
             }
         }
 
+        // Stage 3b (v5.47) — Direct HHPanda `player.php` recovery if `chap.js` timed out or returned empty.
+        if tracks.isEmpty, !Task.isCancelled, let pageURL = renderedEpisodeURL ?? episodePageURL,
+           (pageURL.host?.lowercased().contains("hhpanda") == true) {
+            let directTracks = await recoverHHPandaPlayerTracks(pageURL: pageURL, html: renderedEpisodeHTML)
+            if !directTracks.isEmpty {
+                tracks = directTracks
+            }
+        }
+
         guard !tracks.isEmpty else {
             // Stage 4 (terminal) — never dead-end a playable web episode: open the episode page itself
             // in Meine's Web player (also where the user can complete an interactive Cloudflare check).
             guard let pageURL = episodePageURL,
                   episodeNeedsInteractiveChallenge || looksLikePlayableEpisodePage(renderedEpisodeHTML, url: pageURL) else {
+                if !chapRes.ok, let err = chapRes.error, !err.isEmpty {
+                    VaxUpstreamEngine.recordResolveDiagnostic("chap.js lỗi: \(err)")
+                } else {
+                    VaxUpstreamEngine.recordResolveDiagnostic("Plugin vBook không tìm thấy nguồn phát cho tập này")
+                }
                 return nil
             }
             let hdrs: [String: String] = ["Referer": refererForEpisode]
@@ -5220,13 +5250,107 @@ enum VBookUpstreamEngine {
         }
 
         let chapSkip = chapRes.ok ? SourceSkipMarkerParser.parse(fromJSONValue: chapRes.dataJSON) : nil
-        return await resolveTracksCore(
+        let resolved = await resolveTracksCore(
             pkg: pkg,
             zipURL: zipURL,
             effectiveHost: effectiveHost,
             tracks: tracks,
             initialSkipMarkers: chapSkip
         )
+        if resolved == nil {
+            VaxUpstreamEngine.recordResolveDiagnostic("Các server trả về từ plugin vBook đều trống hoặc không hợp lệ")
+        }
+        return resolved
+    }
+
+    private static let hhpandaPostIDRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:data-post-id|data-id|post_id)\s*[:=]\s*["']?(\d{2,10})["']?"#,
+        options: []
+    )
+    private static let hhpandaTapRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(tap-[a-z0-9_-]+?)(?:-sv(\d+))?(?:\.html|/|$)"#,
+        options: []
+    )
+    private static let hhpandaStreamfreeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"https?://(?:www\.)?(?:streamfree|streamfreevip|strmfree)\.[a-z0-9.-]+/embed/(?:v|vt)/[A-Za-z0-9_-]{4,}"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Direct fallback for `hhpanda.*` episode pages when `chap.js` fails or times out: queries `player.php`
+    /// directly across `pro`, `tiktik`, `vip4kv2`, `vip4k` and returns `streamfree.vip` tracks for native resolution.
+    private static func recoverHHPandaPlayerTracks(pageURL: URL, html: String?) async -> [JSONValue] {
+        guard let host = pageURL.host, !host.isEmpty else { return [] }
+        let scheme = pageURL.scheme ?? "https"
+
+        var postID: String? = URLComponents(url: pageURL, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "pid" || $0.name == "post_id" })?
+            .value
+        if (postID?.isEmpty != false), let html, let re = hhpandaPostIDRegex {
+            let ns = html as NSString
+            if let m = re.firstMatch(in: html, range: NSRange(location: 0, length: min(ns.length, 250_000))),
+               m.numberOfRanges > 1 {
+                postID = ns.substring(with: m.range(at: 1))
+            }
+        }
+        guard let pid = postID, !pid.isEmpty else { return [] }
+
+        var chapterSt = "tap-1"
+        var sv = "1"
+        if let re = hhpandaTapRegex {
+            let path = pageURL.path
+            let ns = path as NSString
+            if let m = re.firstMatch(in: path, range: NSRange(location: 0, length: ns.length)) {
+                if m.numberOfRanges > 1 && m.range(at: 1).location != NSNotFound {
+                    chapterSt = ns.substring(with: m.range(at: 1))
+                }
+                if m.numberOfRanges > 2 && m.range(at: 2).location != NSNotFound {
+                    sv = ns.substring(with: m.range(at: 2))
+                }
+            }
+        }
+
+        let ua = WebViewCookieBridge.syncedUserAgent(forHost: host) ?? LiveMangaSourceEngine.browserUA
+        let serverTypes: [(type: String, title: String)] = [
+            ("pro", "1080P V2"),
+            ("tiktik", "1080P V1"),
+            ("vip4kv2", "4K V2"),
+            ("vip4k", "4K V1")
+        ]
+        var out: [JSONValue] = []
+        var seen = Set<String>()
+
+        for entry in serverTypes {
+            if Task.isCancelled { break }
+            let apiStr = "\(scheme)://\(host)/player/player.php?action=dox_ajax_player&post_id=\(pid)&chapter_st=\(chapterSt)&type=\(entry.type)&sv=\(sv)"
+            guard let apiURL = URL(string: apiStr) else { continue }
+            var req = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.5)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue(pageURL.absoluteString, forHTTPHeaderField: "Referer")
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let body = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                  !body.isEmpty else { continue }
+
+            if let re = hhpandaStreamfreeRegex {
+                let ns = body as NSString
+                if let m = re.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)) {
+                    let sfURL = ns.substring(with: m.range)
+                    if StreamfreeStreamEngine.isValidStreamfreeEmbedURL(sfURL), seen.insert(sfURL).inserted {
+                        out.append(.object([
+                            "title": .string(entry.title),
+                            "data": .string(sfURL),
+                            "type": .string("webview"),
+                            "headers": .object(["Referer": .string("\(scheme)://\(host)/")])
+                        ]))
+                    }
+                }
+            }
+        }
+        return out
     }
 
     private static let episodeIframeSrcRegex: NSRegularExpression? = try? NSRegularExpression(
@@ -5259,6 +5383,7 @@ enum VBookUpstreamEngine {
             guard low.hasPrefix("https://") || low.hasPrefix("http://") else { continue }
             if blockedTokens.contains(where: { low.contains($0) }) { continue }
             if low.contains("not-found") { continue }
+            if StreamfreeStreamEngine.isEmptyIDStreamfreeURL(raw) { continue }
             if !out.contains(raw) { out.append(raw) }
         }
         return out
@@ -5274,6 +5399,8 @@ enum VBookUpstreamEngine {
         let low = html.prefix(400_000).lowercased()
         return low.contains("<iframe") || low.contains("<video") || low.contains("jwplayer") || low.contains("id=\"player")
             || low.contains("class=\"player") || low.contains("artplayer") || low.contains("plyr")
+            || low.contains("halim-player") || low.contains("dox_ajax_player") || low.contains("halim-ajax-list-server")
+            || low.contains("player.php")
     }
 
     private static let rejectedVBookSubtitleKinds: Set<String> = [
@@ -5500,6 +5627,9 @@ enum VBookUpstreamEngine {
 
             let rewrittenURL = VBookDomainOverrideRegistry.rewriteString(trimmed, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
             guard rewrittenURL.hasPrefix("http://") || rewrittenURL.hasPrefix("https://") else { return }
+            if StreamfreeStreamEngine.isEmptyIDStreamfreeURL(rewrittenURL) {
+                return
+            }
 
             let pluginTypeLower = (pkg.manifest.metadata.type ?? "").lowercased()
             let isAudioPlugin = ["audio", "music", "podcast", "radio", "novel_audio"].contains(pluginTypeLower)
@@ -5668,8 +5798,8 @@ enum VBookUpstreamEngine {
         }
 
         // H1.6 Pre-WebView Native Embed Unwrapper: BEFORE `isExplicitWebView` short-circuits to `prefersWebView: true`,
-        // unwrap Google Drive `/preview`, direct `.mp4`/`.m3u8` URLs, and known embed hosts (YouTube, Abyss/Hydrax, StreamC) to native AVPlayer/VLCKit!
-        for cand in webCandidates.prefix(4) {
+        // unwrap Google Drive `/preview`, direct `.mp4`/`.m3u8` URLs, and known embed hosts (Streamfree, YouTube, Abyss/Hydrax, StreamC, OK.ru) to native AVPlayer/VLCKit!
+        for cand in webCandidates.prefix(6) {
             guard let urlString = extractCandidateInspectableURL(cand) else { continue }
             var baseHdrs = cand.headers
             if baseHdrs["Referer"] == nil && baseHdrs["referer"] == nil {

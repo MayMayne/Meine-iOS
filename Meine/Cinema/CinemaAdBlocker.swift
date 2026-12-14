@@ -1883,10 +1883,324 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     }
 }
 
+// MARK: - Streamfree Native Segment Decoder & Playlist Sanitizer (v5.47)
+
+enum StreamfreeSegmentDecoder {
+    private static let keyIDRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"KEYID="(?:0x)?([0-9a-fA-F]{16,64})""#,
+        options: [.caseInsensitive]
+    )
+
+    static func parseHex(_ hex: String) -> Data {
+        var clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.lowercased().hasPrefix("0x") {
+            clean = String(clean.dropFirst(2))
+        }
+        guard clean.count >= 2, clean.count % 2 == 0 else { return Data() }
+        var out = Data(capacity: clean.count / 2)
+        var idx = clean.startIndex
+        while idx < clean.endIndex {
+            let next = clean.index(idx, offsetBy: 2)
+            guard let byte = UInt8(clean[idx..<next], radix: 16) else { return Data() }
+            out.append(byte)
+            idx = next
+        }
+        return out
+    }
+
+    static func extractKeyIDHex(fromM3U8 m3u8: String) -> String? {
+        guard let re = keyIDRegex else { return nil }
+        let ns = m3u8 as NSString
+        guard let match = re.firstMatch(in: m3u8, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges > 1 else { return nil }
+        return ns.substring(with: match.range(at: 1)).lowercased()
+    }
+
+    /// Reverses Streamfree's disguised-PNG prefix (`0x89 50 4E 47 ... 0xBB/0xAA`) and deterministic
+    /// swap-shuffle (`_0x5ac02a` using the 16-byte `videoChecksum` key). Pure MPEG-TS segments pass through untouched.
+    static func decode(_ raw: Data, checksumKey: Data) -> Data {
+        let bytes = [UInt8](raw)
+        var prefix = 0
+        var shouldUnshuffle = false
+        if bytes.count >= 0x46,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+            if bytes.count > 0x46 && bytes[0x46] == 0xBB {
+                prefix = 0x47
+                shouldUnshuffle = true
+            } else if bytes.count > 0x46 && bytes[0x46] == 0xAA {
+                prefix = 0x47
+            } else {
+                prefix = 0x46
+            }
+        }
+        guard prefix < bytes.count else { return Data() }
+        var buf = Array(bytes[prefix...])
+        if shouldUnshuffle, !checksumKey.isEmpty, buf.count >= 2 {
+            let keyBytes = [UInt8](checksumKey)
+            let klen = keyBytes.count
+            let n = buf.count
+            let count = min(n, max(n >> 3, 4 * klen))
+            var idxA = [Int](repeating: 0, count: count)
+            var idxB = [Int](repeating: 0, count: count)
+            var a = 0
+            var b = n - 1
+            for i in 0..<count {
+                a = (a + Int(keyBytes[i % klen]) + i) % n
+                b = (b + Int(keyBytes[(i + 1) % klen]) + i + 1) % n
+                if a == b { b = (b + 1) % n }
+                idxA[i] = a
+                idxB[i] = b
+            }
+            for i in stride(from: count - 1, through: 0, by: -1) {
+                buf.swapAt(idxA[i], idxB[i])
+            }
+        }
+        return Data(buf)
+    }
+
+    static func isFakeStreamfreeKeyLine(_ trimmedLine: String) -> Bool {
+        let low = trimmedLine.lowercased()
+        guard low.hasPrefix("#ext-x-key:") else { return false }
+        return low.contains("urn:uuid:2dfa3a2e")
+            || low.contains("url.streamingkeydelivery")
+            || low.contains("method=sample-aes")
+    }
+
+    static func extractSegmentURLs(fromM3U8 rawM3U8: String) -> [String] {
+        var urls: [String] = []
+        for line in rawM3U8.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            urls.append(trimmed)
+        }
+        return urls
+    }
+
+    /// Strips Streamfree's fake `#EXT-X-KEY:METHOD=SAMPLE-AES` tag, injects `#EXT-X-MAP` when an fMP4 init segment
+    /// is present, drops decoy segment indices (e.g. 70-byte dummy PNG `seg[0]` on 4K `/embed/vt/*`), and rewrites
+    /// all segment URIs onto the local proxy.
+    static func buildSanitizedPlaylist(
+        rawM3U8: String,
+        baseURLString: String,
+        initURLString: String?,
+        segmentExtension: String,
+        dropSegmentIndices: Set<Int> = []
+    ) -> (playlist: String, segmentURLs: [String]) {
+        let lines = rawM3U8.components(separatedBy: .newlines)
+        var out: [String] = []
+        out.reserveCapacity(lines.count + 4)
+        var segmentURLs: [String] = []
+        var pendingSegmentTags: [String] = []
+        var hasVersion = false
+        var hasMediaSequence = false
+        var insertedMap = false
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let upper = trimmed.uppercased()
+
+            if isFakeStreamfreeKeyLine(trimmed) {
+                continue
+            }
+            if initURLString != nil && upper.hasPrefix("#EXT-X-MAP:") {
+                continue
+            }
+            if upper.hasPrefix("#EXT-X-VERSION:") {
+                hasVersion = true
+                if initURLString != nil {
+                    out.append("#EXT-X-VERSION:7")
+                } else {
+                    out.append(trimmed)
+                }
+                continue
+            }
+            if upper.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                hasMediaSequence = true
+                out.append(trimmed)
+                continue
+            }
+            if upper.hasPrefix("#EXTINF:")
+                || upper.hasPrefix("#EXT-X-BYTERANGE:")
+                || upper.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") {
+                pendingSegmentTags.append(trimmed)
+                continue
+            }
+            if trimmed.hasPrefix("#") {
+                if upper == "#EXTM3U" {
+                    out.append(trimmed)
+                    if initURLString != nil && !hasVersion {
+                        // Ensure version 7 for CMAF fMP4 `#EXT-X-MAP`; deduplicated below if present later.
+                    }
+                } else {
+                    if !pendingSegmentTags.isEmpty {
+                        out.append(contentsOf: pendingSegmentTags)
+                        pendingSegmentTags.removeAll(keepingCapacity: true)
+                    }
+                    out.append(trimmed)
+                }
+                continue
+            }
+
+            let segIdx = segmentURLs.count
+            segmentURLs.append(trimmed)
+            if dropSegmentIndices.contains(segIdx) {
+                pendingSegmentTags.removeAll(keepingCapacity: true)
+                continue
+            }
+            if let initURLString, !insertedMap {
+                if !hasVersion {
+                    out.append("#EXT-X-VERSION:7")
+                    hasVersion = true
+                }
+                if !hasMediaSequence {
+                    out.append("#EXT-X-MEDIA-SEQUENCE:0")
+                    hasMediaSequence = true
+                }
+                out.append("#EXT-X-MAP:URI=\"\(initURLString)\"")
+                insertedMap = true
+            }
+            if !pendingSegmentTags.isEmpty {
+                out.append(contentsOf: pendingSegmentTags)
+                pendingSegmentTags.removeAll(keepingCapacity: true)
+            }
+            out.append("\(baseURLString)/seg/\(segIdx).\(segmentExtension)")
+        }
+
+        if !pendingSegmentTags.isEmpty {
+            out.append(contentsOf: pendingSegmentTags)
+        }
+        return (out.joined(separator: "\n") + "\n", segmentURLs)
+    }
+}
+
 // MARK: - Localhost HTTP Proxy Serving Cleaned HLS Playlists to VLCKit & Fallback Callers
 
 final class LocalHLSProxyServer: @unchecked Sendable {
     static let shared = LocalHLSProxyServer()
+
+    private final class StreamfreeSession: @unchecked Sendable {
+        let id: String
+        let playlistBody: String
+        let initSegment: Data?
+        let checksumKey: Data
+        let segmentURLs: [String]
+        let userAgent: String
+        let isFMP4: Bool
+        var touchedAt: Date
+
+        private let cacheLock = NSLock()
+        private var decodedCache: [Int: (data: Data, at: Date)] = [:]
+        private var cachedBytes: Int = 0
+        private var inFlightTasks: [Int: Task<Data?, Never>] = [:]
+
+        private static let maxCachedSegments = 5
+        private static let maxCachedBytes = 28 * 1024 * 1024
+
+        static let segmentSession: URLSession = {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.timeoutIntervalForRequest = 18
+            cfg.timeoutIntervalForResource = 45
+            cfg.httpMaximumConnectionsPerHost = 8
+            cfg.waitsForConnectivity = false
+            return URLSession(configuration: cfg)
+        }()
+
+        init(
+            id: String,
+            playlistBody: String,
+            initSegment: Data?,
+            checksumKey: Data,
+            segmentURLs: [String],
+            userAgent: String,
+            isFMP4: Bool
+        ) {
+            self.id = id
+            self.playlistBody = playlistBody
+            self.initSegment = initSegment
+            self.checksumKey = checksumKey
+            self.segmentURLs = segmentURLs
+            self.userAgent = userAgent
+            self.isFMP4 = isFMP4
+            self.touchedAt = Date()
+        }
+
+        func fetchDecodedSegment(at index: Int) async -> Data? {
+            guard index >= 0 && index < segmentURLs.count else { return nil }
+            let cached: Data? = cacheLock.withLock {
+                if var entry = decodedCache[index] {
+                    entry.at = Date()
+                    decodedCache[index] = entry
+                    return entry.data
+                }
+                return nil
+            }
+            if let cached { return cached }
+
+            let task: Task<Data?, Never> = cacheLock.withLock {
+                if let existing = inFlightTasks[index] {
+                    return existing
+                }
+                let urlStr = segmentURLs[index]
+                let ua = userAgent
+                let key = checksumKey
+                let created = Task<Data?, Never> { [weak self] in
+                    let fetched = await Self.downloadAndDecode(urlString: urlStr, userAgent: ua, checksumKey: key)
+                    if let self {
+                        self.cacheLock.withLock {
+                            self.inFlightTasks.removeValue(forKey: index)
+                            if let fetched, !fetched.isEmpty {
+                                self.storeInCacheLocked(index: index, data: fetched)
+                            }
+                        }
+                    }
+                    return fetched
+                }
+                inFlightTasks[index] = created
+                return created
+            }
+            return await task.value
+        }
+
+        private func storeInCacheLocked(index: Int, data: Data) {
+            if let old = decodedCache.removeValue(forKey: index) {
+                cachedBytes -= old.data.count
+            }
+            guard data.count <= Self.maxCachedBytes else { return }
+            decodedCache[index] = (data, Date())
+            cachedBytes += data.count
+            while decodedCache.count > Self.maxCachedSegments || cachedBytes > Self.maxCachedBytes {
+                guard let oldestKey = decodedCache.min(by: { $0.value.at < $1.value.at })?.key,
+                      oldestKey != index,
+                      let removed = decodedCache.removeValue(forKey: oldestKey) else { break }
+                cachedBytes -= removed.data.count
+            }
+        }
+
+        private static func downloadAndDecode(urlString: String, userAgent: String, checksumKey: Data) async -> Data? {
+            guard let url = URL(string: urlString) else { return nil }
+            for attempt in 0..<2 {
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+                req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                req.setValue("*/*", forHTTPHeaderField: "Accept")
+                if let (raw, resp) = try? await segmentSession.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   !raw.isEmpty {
+                    let decoded = StreamfreeSegmentDecoder.decode(raw, checksumKey: checksumKey)
+                    if !decoded.isEmpty {
+                        return decoded
+                    }
+                    return nil
+                }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+            return nil
+        }
+    }
 
     private let queue = DispatchQueue(label: "app.meine.hls.proxy", qos: .userInitiated)
     private let stateLock = NSLock()
@@ -1899,6 +2213,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private var learnedSignaturesByHost: [String: Set<String>] = [:]
     private var statsByPlaylist: [String: (segments: Int, seconds: Double)] = [:]
     private var inlinePlaylists: [String: (body: String, touchedAt: Date)] = [:]
+    private var streamfreeSessions: [String: StreamfreeSession] = [:]
 
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: "meine.hls.ad.sigs") as? [String: [String]] {
@@ -2245,6 +2560,114 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return await registerInlinePlaylist(master, baseURL: videoURL, headers: headers)
     }
 
+    /// Registers a decrypted Streamfree VOD playlist (`streamfree.vip`) onto `http://127.0.0.1:<port>/sf/<sid>/index.m3u8`,
+    /// stripping its fake `SAMPLE-AES` `#EXT-X-KEY`, serving its CMAF fMP4 `init.mp4`, skipping any 70-byte fake-PNG decoy
+    /// `seg[0]`, and transparently stripping/unshuffling disguised-PNG segments on demand with full HTTP `Range` support.
+    func registerStreamfreePlaylist(
+        m3u8Text: String,
+        initSegment: Data?,
+        checksumHex: String,
+        userAgent: String
+    ) async -> URL? {
+        guard m3u8Text.contains("#EXTM3U") else { return nil }
+        let port = await ensureStarted()
+        guard port > 0 else { return nil }
+
+        let effectiveChecksumHex = checksumHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (StreamfreeSegmentDecoder.extractKeyIDHex(fromM3U8: m3u8Text) ?? "")
+            : checksumHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let checksumKey = StreamfreeSegmentDecoder.parseHex(effectiveChecksumHex)
+        let validInit: Data? = (initSegment?.isEmpty == false) ? initSegment : nil
+        let isFMP4 = validInit != nil
+        let segExt = isFMP4 ? "m4s" : "ts"
+
+        let rawSegments = StreamfreeSegmentDecoder.extractSegmentURLs(fromM3U8: m3u8Text)
+        guard !rawSegments.isEmpty else { return nil }
+
+        // Probe seg[0] on fMP4 TikTok CDN playlists (4K `/embed/vt/*` prepends a 70-byte decoy PNG that decodes to 0 bytes!).
+        var dropIndices: Set<Int> = []
+        if isFMP4, let firstSegStr = rawSegments.first, let firstSegURL = URL(string: firstSegStr) {
+            if await Self.isTinyDecoySegment(url: firstSegURL, userAgent: userAgent) {
+                dropIndices.insert(0)
+            }
+        }
+
+        let sid = String(StableHash.sha256Hex(of: "sf|\(m3u8Text.prefix(512))|\(rawSegments.count)|\(effectiveChecksumHex)").prefix(16))
+        let baseURLStr = "http://127.0.0.1:\(port)/sf/\(sid)"
+        let initURLStr: String? = isFMP4 ? "\(baseURLStr)/init.mp4" : nil
+        let built = StreamfreeSegmentDecoder.buildSanitizedPlaylist(
+            rawM3U8: m3u8Text,
+            baseURLString: baseURLStr,
+            initURLString: initURLStr,
+            segmentExtension: segExt,
+            dropSegmentIndices: dropIndices
+        )
+        guard !built.segmentURLs.isEmpty else { return nil }
+
+        let session = StreamfreeSession(
+            id: sid,
+            playlistBody: built.playlist,
+            initSegment: validInit,
+            checksumKey: checksumKey,
+            segmentURLs: built.segmentURLs,
+            userAgent: userAgent,
+            isFMP4: isFMP4
+        )
+        stateLock.lock()
+        streamfreeSessions[sid] = session
+        if streamfreeSessions.count > 8 {
+            let oldest = streamfreeSessions.sorted { $0.value.touchedAt < $1.value.touchedAt }.prefix(streamfreeSessions.count - 8)
+            for (k, _) in oldest { streamfreeSessions.removeValue(forKey: k) }
+        }
+        stateLock.unlock()
+
+        return URL(string: "\(baseURLStr)/index.m3u8")
+    }
+
+    private static func isTinyDecoySegment(url: URL, userAgent: String) async -> Bool {
+        func extractDeclaredLength(from http: HTTPURLResponse) -> Int64? {
+            if let xLen = http.value(forHTTPHeaderField: "X-Length"), let n = Int64(xLen.trimmingCharacters(in: .whitespaces)), n >= 0 {
+                return n
+            }
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.lastIndex(of: "/"),
+               let total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)),
+               total >= 0 {
+                return total
+            }
+            if let cl = http.value(forHTTPHeaderField: "Content-Length"), let n = Int64(cl.trimmingCharacters(in: .whitespaces)), n >= 0 {
+                return n
+            }
+            if http.expectedContentLength >= 0 {
+                return http.expectedContentLength
+            }
+            return nil
+        }
+
+        var headReq = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.5)
+        headReq.httpMethod = "HEAD"
+        headReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let (_, resp) = try? await StreamfreeSession.segmentSession.data(for: headReq),
+           let http = resp as? HTTPURLResponse,
+           (200..<300).contains(http.statusCode),
+           let total = extractDeclaredLength(from: http) {
+            return total <= 72
+        }
+
+        var rangeReq = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.5)
+        rangeReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        rangeReq.setValue("bytes=0-72", forHTTPHeaderField: "Range")
+        if let (data, resp) = try? await StreamfreeSession.segmentSession.data(for: rangeReq),
+           let http = resp as? HTTPURLResponse,
+           (200..<300).contains(http.statusCode) {
+            if let total = extractDeclaredLength(from: http) {
+                return total <= 72
+            }
+            return data.count <= 72
+        }
+        return false
+    }
+
     private static func unwrapSingleVaxLocalURI(_ raw: String) -> String {
         let s = raw.replacingOccurrences(of: "\\/", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
         guard s.lowercased().contains("vax.local/") else { return raw }
@@ -2497,6 +2920,11 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 return
             }
             let isHead = parts[0].uppercased() == "HEAD"
+            if comps.path.hasPrefix("/sf/") {
+                let rangeHeader = Self.extractRangeHeader(from: reqText)
+                self.handleStreamfreeRequest(path: comps.path, rangeHeader: rangeHeader, headOnly: isHead, conn: conn)
+                return
+            }
             if comps.path.contains("inline.m3u8"),
                let inlineID = comps.queryItems?.first(where: { $0.name == "id" })?.value {
                 self.stateLock.lock()
@@ -2526,6 +2954,78 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 await self.serveCleanedPlaylist(upstream: upstream, conn: conn, headOnly: isHead)
             }
         }
+    }
+
+    private static func extractRangeHeader(from reqText: String) -> String? {
+        for rawLine in reqText.components(separatedBy: .newlines).dropFirst() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { break }
+            if line.lowercased().hasPrefix("range:") {
+                let val = String(line.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return val.isEmpty ? nil : val
+            }
+        }
+        return nil
+    }
+
+    private func handleStreamfreeRequest(path: String, rangeHeader: String?, headOnly: Bool, conn: NWConnection) {
+        let comps = path.split(separator: "/").map(String.init)
+        // Expected: ["sf", "<sid>", "index.m3u8" | "init.mp4" | "seg", "<idx>.(m4s|ts)"]
+        guard comps.count >= 3, comps[0] == "sf" else {
+            sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), headOnly: headOnly)
+            return
+        }
+        let sid = comps[1]
+        let session: StreamfreeSession? = stateLock.withLock {
+            let s = streamfreeSessions[sid]
+            s?.touchedAt = Date()
+            return s
+        }
+        guard let session else {
+            sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), headOnly: headOnly)
+            return
+        }
+
+        if comps[2] == "index.m3u8" {
+            sendResponse(
+                conn: conn,
+                status: "200 OK",
+                contentType: "application/vnd.apple.mpegurl; charset=utf-8",
+                body: Data(session.playlistBody.utf8),
+                headOnly: headOnly
+            )
+            return
+        }
+        if comps[2] == "init.mp4" {
+            guard let initData = session.initSegment else {
+                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), headOnly: headOnly)
+                return
+            }
+            sendBinaryResponse(conn: conn, contentType: "video/mp4", data: initData, rangeHeader: rangeHeader, headOnly: headOnly)
+            return
+        }
+        if comps[2] == "seg", comps.count >= 4 {
+            let segFile = comps[3]
+            let idxStr = segFile.split(separator: ".").first.map(String.init) ?? ""
+            guard let segIdx = Int(idxStr), segIdx >= 0, segIdx < session.segmentURLs.count else {
+                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), headOnly: headOnly)
+                return
+            }
+            let ctype = segFile.lowercased().hasSuffix(".m4s") || session.isFMP4 ? "video/mp4" : "video/mp2t"
+            Task { [weak self] in
+                guard let self else {
+                    conn.cancel()
+                    return
+                }
+                guard let decoded = await session.fetchDecodedSegment(at: segIdx), !decoded.isEmpty else {
+                    self.sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(), headOnly: headOnly)
+                    return
+                }
+                self.sendBinaryResponse(conn: conn, contentType: ctype, data: decoded, rangeHeader: rangeHeader, headOnly: headOnly)
+            }
+            return
+        }
+        sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), headOnly: headOnly)
     }
 
     private func serveCleanedPlaylist(upstream: URL, conn: NWConnection, headOnly: Bool = false) async {
@@ -2643,6 +3143,83 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         }
         conn.send(content: payload, completion: .contentProcessed { _ in
             conn.cancel()
+        })
+    }
+
+    private func sendBinaryResponse(
+        conn: NWConnection,
+        contentType: String,
+        data: Data,
+        rangeHeader: String?,
+        headOnly: Bool
+    ) {
+        let total = data.count
+        var start = 0
+        var end = max(0, total - 1)
+        var isPartial = false
+
+        if let rawRange = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawRange.lowercased().hasPrefix("bytes="),
+           total > 0 {
+            let spec = String(rawRange.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+            let parts = spec.split(separator: "-", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2 {
+                if parts[0].isEmpty, let suffix = Int(parts[1]), suffix > 0 {
+                    start = max(0, total - suffix)
+                    end = total - 1
+                    isPartial = true
+                } else if let s = Int(parts[0]) {
+                    let e = parts[1].isEmpty ? (total - 1) : (Int(parts[1]) ?? (total - 1))
+                    if s < 0 || s >= total || e < s {
+                        let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(total)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                        return
+                    }
+                    start = s
+                    end = min(e, total - 1)
+                    isPartial = true
+                }
+            }
+        }
+
+        let length = total == 0 ? 0 : (end - start + 1)
+        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(contentType)\r\n"
+        header += "Accept-Ranges: bytes\r\n"
+        if isPartial {
+            header += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+        }
+        header += "Content-Length: \(length)\r\n"
+        header += "Cache-Control: no-store\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+
+        let headerData = Data(header.utf8)
+        if headOnly || length == 0 {
+            conn.send(content: headerData, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+        conn.send(content: headerData, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                conn.cancel()
+                return
+            }
+            self?.sendBodyChunks(conn: conn, data: data, offset: start, endExclusive: end + 1)
+        })
+    }
+
+    private func sendBodyChunks(conn: NWConnection, data: Data, offset: Int, endExclusive: Int) {
+        guard offset < endExclusive else {
+            conn.cancel()
+            return
+        }
+        let chunkSize = 262_144
+        let nextEnd = min(endExclusive, offset + chunkSize)
+        let slice = data.subdata(in: offset..<nextEnd)
+        conn.send(content: slice, completion: .contentProcessed { [weak self] err in
+            if err != nil || nextEnd >= endExclusive {
+                conn.cancel()
+                return
+            }
+            self?.sendBodyChunks(conn: conn, data: data, offset: nextEnd, endExclusive: endExclusive)
         })
     }
 }

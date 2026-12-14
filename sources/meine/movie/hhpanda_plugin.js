@@ -645,10 +645,19 @@ function parseDetailResponse(html, pageUrl, datasend) {
         });
         $dataSv.HQ = serverHQ;
 
-        // === GIAI MA STREAMFREE DIRECT LINK CHO EXOPLAYER (PORT TU CS3) ===
+        // === GIAI MA STREAMFREE DIRECT LINK CHO EXOPLAYER / AVPLAYER ===
         try {
             if (typeof httpRequest === "function") {
-                var candidateTypes = [typecurrent, "pro", "tiktik", "vip4k", "vip4kv2"];
+                var rawTypes = (typecurrent === "tiktik")
+                    ? ["pro", "tiktik", "vip4kv2", "vip4k"]
+                    : [typecurrent, "pro", "tiktik", "vip4kv2", "vip4k"];
+                var candidateTypes = [];
+                for (var ri = 0; ri < rawTypes.length; ri++) {
+                    if (rawTypes[ri] && candidateTypes.indexOf(rawTypes[ri]) === -1) {
+                        candidateTypes.push(rawTypes[ri]);
+                    }
+                }
+                var firstSfUrl = "";
                 for (var ti = 0; ti < candidateTypes.length; ti++) {
                     var curType = candidateTypes[ti];
                     var testPlayerUrl = "https://hhpanda.st/player/player.php?action=dox_ajax_player&post_id=" + currentid + "&chapter_st=" + currenttap + "&type=" + curType + "&sv=" + currentserver;
@@ -681,10 +690,12 @@ function parseDetailResponse(html, pageUrl, datasend) {
                         }
 
                         // 2. Tim link embed streamfree.vip / iframe embed
-                        var sfm = pbody.match(/(https?:\/\/(?:www\.)?streamfree\.vip\/embed\/(?:v|vt)\/[A-Za-z0-9_-]+)/i);
+                        var sfm = pbody.match(/(https?:\/\/(?:www\.)?streamfree\.vip\/embed\/(?:v|vt)\/[A-Za-z0-9_-]{4,})/i);
                         if (!sfm) sfm = pbody.match(/<iframe[^>]+src=["'](https?:\/\/[^"']+)["']/i);
                         if (sfm && sfm[1]) {
                             var sfurl = sfm[1];
+                            if (/streamfree\.vip\/embed\/(?:v|vt)\/?$/i.test(sfurl)) continue;
+                            if (!firstSfUrl) firstSfUrl = sfurl;
                             log("parseDetailResponse[streamfree-embed]: " + sfurl);
 
                             if (typeof AppCrypto === 'undefined' || (!AppCrypto.resolveStreamfree && !AppCrypto.buildStreamfreeSession)) {
@@ -718,6 +729,16 @@ function parseDetailResponse(html, pageUrl, datasend) {
                             }
                         }
                     }
+                }
+                if (firstSfUrl) {
+                    return JSON.stringify({
+                        url: firstSfUrl,
+                        isEmbed: true,
+                        headers: {
+                            "Referer": "https://hhpanda.st/"
+                        },
+                        subtitles: []
+                    });
                 }
             }
         } catch(ex) {

@@ -12243,4 +12243,157 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(VBookUpstreamEngine.looksLikePlayableEpisodePage(html, url: URL(string: "https://hhpanda.st/api/episode.json")!))
         XCTAssertFalse(VBookUpstreamEngine.looksLikePlayableEpisodePage(nil, url: URL(string: "https://hhpanda.st/phim/tap-1")!))
     }
+
+    func testV547StreamfreeNativeDecoderAndCryptoBridges() throws {
+        // 1) StreamfreeSegmentDecoder: exact inverse of 0xBB PNG swap-shuffle, 0xAA 71-byte strip, 70-byte strip, decoy PNG, and pure TS passthrough
+        let keyHex = "32970614750dee9fe69c3f79bf8876fa"
+        let keyData = StreamfreeSegmentDecoder.parseHex(keyHex)
+        XCTAssertEqual(keyData.count, 16)
+
+        // Build deterministic synthetic fMP4 payload (`styp` + `moof` + bytes) and apply forward Streamfree shuffle
+        var original = Data([0x00, 0x00, 0x00, 0x18, 0x73, 0x74, 0x79, 0x70]) // ...styp
+        for i in 0..<512 { original.append(UInt8((i * 37 + 11) & 0xFF)) }
+
+        var shuffled = [UInt8](original)
+        let keyBytes = [UInt8](keyData)
+        let n = shuffled.count
+        let count = min(n, max(n >> 3, 4 * keyBytes.count))
+        var a = 0
+        var b = n - 1
+        for i in 0..<count {
+            a = (a + Int(keyBytes[i % keyBytes.count]) + i) % n
+            b = (b + Int(keyBytes[(i + 1) % keyBytes.count]) + i + 1) % n
+            if a == b { b = (b + 1) % n }
+            shuffled.swapAt(a, b)
+        }
+        XCTAssertNotEqual(Data(shuffled), original)
+
+        // Wrap with 70-byte PNG prefix + 0xBB sentinel
+        var pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        pngHeader.append(Data(repeating: 0x00, count: 0x46 - 8))
+        var wrappedBB = pngHeader
+        wrappedBB.append(0xBB)
+        wrappedBB.append(contentsOf: shuffled)
+        XCTAssertEqual(StreamfreeSegmentDecoder.decode(wrappedBB, checksumKey: keyData), original)
+
+        // 0xAA sentinel: strip 71 bytes, NO unshuffle
+        var wrappedAA = pngHeader
+        wrappedAA.append(0xAA)
+        wrappedAA.append(original)
+        XCTAssertEqual(StreamfreeSegmentDecoder.decode(wrappedAA, checksumKey: keyData), original)
+
+        // Plain 70-byte PNG prefix (0x46 bytes)
+        var wrappedPlain = pngHeader
+        wrappedPlain.append(original)
+        XCTAssertEqual(StreamfreeSegmentDecoder.decode(wrappedPlain, checksumKey: keyData), original)
+
+        // 70-byte decoy PNG (like 4K /embed/vt seg[0]) -> empty Data
+        XCTAssertTrue(StreamfreeSegmentDecoder.decode(pngHeader, checksumKey: keyData).isEmpty)
+
+        // Pure MPEG-TS segment (starts with 0x47) passes through untouched
+        let pureTS = Data([0x47, 0x40, 0x00, 0x10] + Array(repeating: UInt8(0xAA), count: 184))
+        XCTAssertEqual(StreamfreeSegmentDecoder.decode(pureTS, checksumKey: keyData), pureTS)
+
+        // 2) Streamfree playlist sanitizer: strips fake SAMPLE-AES key, injects EXT-X-MAP, drops decoy seg[0], rewrites URIs
+        let sampleM3U8 = """
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-TARGETDURATION:19
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXT-X-KEY:IV=0xD3D4,KEYFORMAT="urn:uuid:2dfa3a2e-bb7a-447d-a7b1-3d15b81f5b62",KEYID="\(keyHex)",METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA"
+        #EXTINF:10.000,
+        https://p19.tiktokcdn.com/seg0.image
+        #EXTINF:12.500,
+        https://p16.tiktokcdn.com/seg1.image
+        #EXT-X-ENDLIST
+        """
+        XCTAssertEqual(StreamfreeSegmentDecoder.extractKeyIDHex(fromM3U8: sampleM3U8), keyHex)
+        let built = StreamfreeSegmentDecoder.buildSanitizedPlaylist(
+            rawM3U8: sampleM3U8,
+            baseURLString: "http://127.0.0.1:45678/sf/abc123",
+            initURLString: "http://127.0.0.1:45678/sf/abc123/init.mp4",
+            segmentExtension: "m4s",
+            dropSegmentIndices: [0]
+        )
+        XCTAssertFalse(built.playlist.contains("#EXT-X-KEY"))
+        XCTAssertTrue(built.playlist.contains(#"#EXT-X-MAP:URI="http://127.0.0.1:45678/sf/abc123/init.mp4""#))
+        XCTAssertFalse(built.playlist.contains("seg/0.m4s"))
+        XCTAssertTrue(built.playlist.contains("http://127.0.0.1:45678/sf/abc123/seg/1.m4s"))
+        XCTAssertEqual(built.segmentURLs.count, 2)
+
+        // 3) Streamfree URL validation & empty-ID rejection + v/vt mirror swap
+        XCTAssertTrue(StreamfreeStreamEngine.isEmptyIDStreamfreeURL("https://streamfree.vip/embed/v/"))
+        XCTAssertTrue(StreamfreeStreamEngine.isEmptyIDStreamfreeURL("https://streamfree.vip/embed/vt/"))
+        XCTAssertFalse(StreamfreeStreamEngine.isValidStreamfreeEmbedURL("https://streamfree.vip/embed/v/"))
+        XCTAssertTrue(StreamfreeStreamEngine.isValidStreamfreeEmbedURL("https://streamfree.vip/embed/vt/kSe8iXtq"))
+        XCTAssertEqual(
+            StreamfreeStreamEngine.alternateEmbedURL(for: "https://streamfree.vip/embed/vt/kSe8iXtq"),
+            "https://streamfree.vip/embed/v/kSe8iXtq"
+        )
+        XCTAssertEqual(
+            StreamfreeStreamEngine.alternateEmbedURL(for: "https://streamfree.vip/embed/v/kSe8iXtq"),
+            "https://streamfree.vip/embed/vt/kSe8iXtq"
+        )
+
+        // 4) Native OK.ru embed metadata parser (`data-options` HTML entities -> flashvars.metadata)
+        XCTAssertEqual(VaxUpstreamEngine.extractOKRuVideoID(from: "https://ok.ru/videoembed/7123456789012"), "7123456789012")
+        let okMetaInner = #"{"hlsManifestUrl":"https://vd123.okcdn.ru/hls/master.m3u8","videos":[{"name":"sd","url":"https://vd123.okcdn.ru/sd.mp4"},{"name":"full","url":"https://vd123.okcdn.ru/full.mp4"}]}"#
+        let okOuterData = try JSONSerialization.data(withJSONObject: ["flashvars": ["metadata": okMetaInner]])
+        let okOuterStr = String(data: okOuterData, encoding: .utf8)!
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+        let okHTML = #"<div data-module="OKVideo" data-options="\#(okOuterStr)"></div>"#
+        let parsedOK = try XCTUnwrap(VaxUpstreamEngine.parseOKRuEmbedMetadata(fromHTML: okHTML))
+        XCTAssertEqual(parsedOK.hlsURL, "https://vd123.okcdn.ru/hls/master.m3u8")
+        XCTAssertEqual(parsedOK.mp4URLs.first?.quality, "full")
+        XCTAssertEqual(parsedOK.mp4URLs.first?.url, "https://vd123.okcdn.ru/full.mp4")
+
+        // 5) Native CommonCrypto DES round-trip (ECB + CBC)
+        let desPlain = Data("https://aac.saavncdn.com/test_320.mp4".utf8)
+        let desKey = Data("38346591".utf8)
+        let desEnc = try XCTUnwrap(MusicCryptoBridge.desCrypt(encrypt: true, input: desPlain, key: desKey, iv: nil, mode: "ECB", padding: "Pkcs7"))
+        let desDec = try XCTUnwrap(MusicCryptoBridge.desCrypt(encrypt: false, input: desEnc, key: desKey, iv: nil, mode: "ECB", padding: "Pkcs7"))
+        XCTAssertEqual(desDec, desPlain)
+
+        // 6) VaxJSRuntime: CryptoJS.DES, CryptoJSAesDecrypt with JS object `{ ciphertext }`, crypto.getRandomValues, crypto.createDecipheriv
+        let jsTestScript = """
+        function runCryptoChecks() {
+          var key = CryptoJS.enc.Utf8.parse("38346591");
+          var enc = CryptoJS.DES.encrypt("meine-des-ok", key, { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 });
+          var dec = CryptoJS.DES.decrypt({ ciphertext: enc.ciphertext }, key, { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+
+          var aesKey = CryptoJS.enc.Hex.parse("00112233445566778899aabbccddeeff");
+          var aesIv = CryptoJS.enc.Hex.parse("0102030405060708090a0b0c0d0e0f10");
+          var aesEnc = CryptoJS.AES.encrypt("meine-node-cbc", aesKey, { iv: aesIv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 });
+          var decipher = crypto.createDecipheriv("aes-128-cbc", Buffer.from("00112233445566778899aabbccddeeff", "hex"), Buffer.from("0102030405060708090a0b0c0d0e0f10", "hex"));
+          var nodeDec = decipher.update(aesEnc.toString(), "base64", "utf8") + decipher.final("utf8");
+
+          var objPlain = CryptoJSAesDecrypt("00112233445566778899aabbccddeeff", {
+            ct: aesEnc.toString(),
+            iv: "0102030405060708090a0b0c0d0e0f10"
+          });
+
+          var rand = new Uint8Array(16);
+          crypto.getRandomValues(rand);
+          var nonZero = false;
+          for (var i = 0; i < rand.length; i++) { if (rand[i] !== 0) nonZero = true; }
+
+          return JSON.stringify({
+            des: dec,
+            nodeDec: nodeDec,
+            objPlain: objPlain,
+            nonZero: nonZero,
+            hasResolveStreamfree: typeof AppCrypto.resolveStreamfree === "function"
+          });
+        }
+        """
+        let jsOutStr = try XCTUnwrap(VaxJSRuntime.shared.evaluateSync(script: jsTestScript, fn: "runCryptoChecks"))
+        let jsOutData = try XCTUnwrap(jsOutStr.data(using: .utf8))
+        let jsObj = try XCTUnwrap((try JSONSerialization.jsonObject(with: jsOutData)) as? [String: Any])
+        XCTAssertEqual(jsObj["des"] as? String, "meine-des-ok")
+        XCTAssertEqual(jsObj["nodeDec"] as? String, "meine-node-cbc")
+        XCTAssertEqual(jsObj["objPlain"] as? String, "meine-node-cbc")
+        XCTAssertEqual(jsObj["nonZero"] as? Bool, true)
+        XCTAssertEqual(jsObj["hasResolveStreamfree"] as? Bool, true)
+    }
 }

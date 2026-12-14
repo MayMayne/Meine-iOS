@@ -1973,19 +1973,20 @@ struct CinemaWebPlayerView: UIViewRepresentable {
             let urlStr = targetURL.absoluteString
             let isVert = Self.isVerticalShortEmbed(urlStr)
             let isYT = Self.isYouTubeHost(targetURL.host ?? "")
+            let isMSEHost = Self.isMSEWebSocketEmbedHost(targetURL.host ?? "")
             let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
             let iframeHTML = Self.buildWrapperHTML(
                 innerHTML: Self.buildIframeTag(for: urlStr),
                 isVerticalShort: isVert,
                 referrerPolicy: refPolicy,
-                chromeless: chromeless
+                chromeless: chromeless && !isMSEHost
             )
             coordinator.isLoadedViaIframeWrapper = true
             coordinator.wrapperBaseURL = validHTTPSOrigin
             coordinator.allowNextWrapperMainFrameLoad = true
             webView.scrollView.contentInset = .zero
             webView.loadHTMLString(iframeHTML, baseURL: validHTTPSOrigin)
-            if !Self.isMSEWebSocketEmbedHost(targetURL.host ?? "") {
+            if !isMSEHost {
                 coordinator.armSubframeWatchdog(for: targetURL, expectedKey: key)
             }
             return
@@ -2374,12 +2375,13 @@ struct CinemaWebPlayerView: UIViewRepresentable {
                 let isVert = CinemaWebPlayerView.isVerticalShortEmbed(urlStr)
                 let isYT = CinemaWebPlayerView.isYouTubeHost(host)
                 let refPolicy = isYT ? "strict-origin-when-cross-origin" : "unsafe-url"
+                let isMSEHost = CinemaWebPlayerView.isMSEWebSocketEmbedHost(host)
                 let chromelessNow = MainActor.assumeIsolated { self.bridge?.chromelessEnabled ?? true }
                 let iframeHTML = CinemaWebPlayerView.buildWrapperHTML(
                     innerHTML: CinemaWebPlayerView.buildIframeTag(for: urlStr),
                     isVerticalShort: isVert,
                     referrerPolicy: refPolicy,
-                    chromeless: chromelessNow
+                    chromeless: chromelessNow && !isMSEHost
                 )
                 isLoadedViaIframeWrapper = true
                 wrapperBaseURL = baseURL

@@ -3,6 +3,7 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import JavaScriptCore
+import Security
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
@@ -2099,24 +2100,38 @@ final class VaxJSRuntime: @unchecked Sendable {
         guard !trimmed.isEmpty else { return "" }
         let passData = Data(passphrase.utf8)
 
-        // Format A: CryptoJS JSON (`{"ct": "...", "iv": "...", "s": "..."}`)
+        // Format A: CryptoJS JSON (`{"ct"/"ciphertext": "...", "iv"?: "...", "s"/"salt"?: "..."}`)
         if trimmed.hasPrefix("{"), let d = trimmed.data(using: .utf8),
            let obj = JSONValue.decodeFast(from: d)?.object {
             let ctStr = obj["ct"]?.string ?? obj["ciphertext"]?.string ?? ""
             let ivStr = obj["iv"]?.string ?? ""
             let saltStr = obj["s"]?.string ?? obj["salt"]?.string ?? ""
-            guard let ctData = decodeBase64Flexible(ctStr),
-                  let ivData = decodeHex(ivStr) ?? decodeBase64Flexible(ivStr),
-                  ivData.count == kCCBlockSizeAES128 else { return "" }
-            let keyData: Data
-            if let saltData = decodeHex(saltStr) ?? decodeBase64Flexible(saltStr), !saltData.isEmpty {
-                keyData = evpDerive(pass: passData, salt: saltData, totalBytes: 32)
-            } else if let direct = decodeKeyFlexible(passphrase) {
-                keyData = direct
-            } else {
-                keyData = Data(SHA256.hash(data: passData))
+            guard let ctData = decodeBase64Flexible(ctStr), !ctData.isEmpty else { return "" }
+            if !ivStr.isEmpty {
+                guard let ivData = decodeHex(ivStr) ?? decodeBase64Flexible(ivStr),
+                      ivData.count == kCCBlockSizeAES128 else { return "" }
+                let keyData: Data
+                if let saltData = decodeHex(saltStr) ?? decodeBase64Flexible(saltStr), !saltData.isEmpty {
+                    keyData = evpDerive(pass: passData, salt: saltData, totalBytes: 32)
+                } else if let direct = decodeKeyFlexible(passphrase) {
+                    keyData = direct
+                } else {
+                    keyData = Data(SHA256.hash(data: passData))
+                }
+                return aesCBCRawDecrypt(keyData: keyData, ivData: ivData, ciphertext: ctData)
             }
-            return aesCBCRawDecrypt(keyData: keyData, ivData: ivData, ciphertext: ctData)
+            if ctData.count > 16, ctData.prefix(8) == Data("Salted__".utf8) {
+                let salt = ctData.subdata(in: 8..<16)
+                let ct = ctData.subdata(in: 16..<ctData.count)
+                let keyAndIV = evpDerive(pass: passData, salt: salt, totalBytes: 48)
+                return aesCBCRawDecrypt(keyData: keyAndIV.prefix(32), ivData: keyAndIV.subdata(in: 32..<48), ciphertext: ct)
+            }
+            if let saltData = decodeHex(saltStr) ?? decodeBase64Flexible(saltStr), !saltData.isEmpty {
+                let keyAndIV = evpDerive(pass: passData, salt: saltData, totalBytes: 48)
+                return aesCBCRawDecrypt(keyData: keyAndIV.prefix(32), ivData: keyAndIV.subdata(in: 32..<48), ciphertext: ctData)
+            }
+            let keyData = decodeKeyFlexible(passphrase) ?? Data(SHA256.hash(data: passData))
+            return aesCBCRawDecrypt(keyData: keyData, ivData: Data(repeating: 0, count: kCCBlockSizeAES128), ciphertext: ctData)
         }
 
         // Format B: OpenSSL `Salted__` Base64 string
@@ -2185,6 +2200,39 @@ final class VaxJSRuntime: @unchecked Sendable {
         ctx.setObject(nativeHashBlock, forKeyedSubscript: "__vaxNativeHash" as NSString)
         ctx.setObject(nativeHMACBlock, forKeyedSubscript: "__vaxNativeHMAC" as NSString)
         ctx.setObject(nativeAESBlock, forKeyedSubscript: "__vaxNativeAES" as NSString)
+
+        let nativeDESBlock: @convention(block) (Bool, JSValue?, JSValue?, JSValue?, JSValue?, JSValue?) -> String = { encrypt, inB64Val, keyB64Val, ivB64Val, modeVal, padVal in
+            guard let input = Self.jsOptionalString(inB64Val).flatMap(Self.decodeBase64Flexible),
+                  let key = Self.jsOptionalString(keyB64Val).flatMap(Self.decodeBase64Flexible) else { return "" }
+            let iv = Self.jsOptionalString(ivB64Val).flatMap { $0.isEmpty ? nil : Self.decodeBase64Flexible($0) }
+            let mode = Self.jsOptionalString(modeVal) ?? "CBC"
+            let pad = Self.jsOptionalString(padVal) ?? "Pkcs7"
+            guard let out = MusicCryptoBridge.desCrypt(encrypt: encrypt, input: input, key: key, iv: iv, mode: mode, padding: pad) else {
+                return ""
+            }
+            return out.base64EncodedString()
+        }
+        ctx.setObject(nativeDESBlock, forKeyedSubscript: "__vaxNativeDES" as NSString)
+
+        let randomBytesB64Block: @convention(block) (Int) -> String = { count in
+            let clamped = max(0, min(count, 65_536))
+            guard clamped > 0 else { return "" }
+            var buf = [UInt8](repeating: 0, count: clamped)
+            let status = SecRandomCopyBytes(kSecRandomDefault, clamped, &buf)
+            guard status == errSecSuccess else {
+                for i in 0..<clamped { buf[i] = UInt8.random(in: 0...255) }
+                return Data(buf).base64EncodedString()
+            }
+            return Data(buf).base64EncodedString()
+        }
+        ctx.setObject(randomBytesB64Block, forKeyedSubscript: "__vaxRandomBytesB64" as NSString)
+
+        let resolveStreamfreeBlock: @convention(block) (JSValue?, JSValue?) -> String = { urlVal, refVal in
+            guard let sfURL = Self.jsOptionalString(urlVal), !sfURL.isEmpty else { return "" }
+            let pageRef = Self.jsOptionalString(refVal)
+            return StreamfreeStreamEngine.shared.resolveSyncJSON(embedURL: sfURL, referer: pageRef)
+        }
+        ctx.setObject(resolveStreamfreeBlock, forKeyedSubscript: "__vaxResolveStreamfree" as NSString)
 
         let httpReqBlock: @convention(block) (JSValue?, JSValue?) -> [String: Any] = { [weak self] urlVal, optsVal in
             guard let self else { return VaxHTTPResData.empty.jsDictionary }
@@ -2305,7 +2353,18 @@ final class VaxJSRuntime: @unchecked Sendable {
 
         let cryptoJSDecryptBlock: @convention(block) (JSValue?, JSValue?) -> String = { passVal, payloadVal in
             guard let pass = Self.jsOptionalString(passVal),
-                  let payload = Self.jsOptionalString(payloadVal) else { return "" }
+                  let payloadVal, !payloadVal.isUndefined, !payloadVal.isNull else { return "" }
+            let payload: String
+            if payloadVal.isString {
+                payload = payloadVal.toString() ?? ""
+            } else if let dict = payloadVal.toDictionary() as? [String: Any],
+                      let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+                      let jsonStr = String(data: jsonData, encoding: .utf8) {
+                payload = jsonStr
+            } else {
+                payload = payloadVal.toString() ?? ""
+            }
+            guard !payload.isEmpty else { return "" }
             return Self.cryptoJSAesDecrypt(passphrase: pass, payload: payload)
         }
         ctx.setObject(cryptoJSDecryptBlock, forKeyedSubscript: "CryptoJSAesDecrypt" as NSString)
@@ -2575,6 +2634,11 @@ final class VaxJSRuntime: @unchecked Sendable {
             return JSON.stringify(data);
           } catch (e) { return ""; }
         };
+        AppCrypto.resolveStreamfree = function(sfurl, pageUrl) {
+          try {
+            return __vaxResolveStreamfree(String(sfurl || ""), String(pageUrl || ""));
+          } catch (e) { return ""; }
+        };
         var _vaCrypto = AppCrypto;
         function getparam(url, param) {
           var s = String(url || "");
@@ -2796,6 +2860,28 @@ final class VaxJSRuntime: @unchecked Sendable {
               var pad = (cfg && cfg.padding) ? String(cfg.padding) : "Pkcs7";
               return new __vaxWordArray(__vaxNativeAES(false, cb, kb, ivb, mode, pad));
             }
+          },
+          DES: {
+            encrypt: function(msg, key, cfg) {
+              var mb = (msg && msg._isWordArray) ? msg._b64 : encodeBase64(String(msg || ""));
+              var kb = (key && key._isWordArray) ? key._b64 : encodeBase64(String(key || ""));
+              var ivb = (cfg && cfg.iv) ? (cfg.iv._isWordArray ? cfg.iv._b64 : encodeBase64(String(cfg.iv))) : "";
+              var mode = (cfg && cfg.mode) ? String(cfg.mode) : "CBC";
+              var pad = (cfg && cfg.padding) ? String(cfg.padding) : "Pkcs7";
+              var outB64 = __vaxNativeDES(true, mb, kb, ivb, mode, pad);
+              var ct = new __vaxWordArray(outB64);
+              return { ciphertext: ct, toString: function(fmt) { return fmt ? ct.toString(fmt) : outB64; } };
+            },
+            decrypt: function(cipher, key, cfg) {
+              var cb = (cipher && cipher.ciphertext && cipher.ciphertext._b64)
+                ? cipher.ciphertext._b64
+                : ((cipher && cipher._isWordArray) ? cipher._b64 : String(cipher || ""));
+              var kb = (key && key._isWordArray) ? key._b64 : encodeBase64(String(key || ""));
+              var ivb = (cfg && cfg.iv) ? (cfg.iv._isWordArray ? cfg.iv._b64 : encodeBase64(String(cfg.iv))) : "";
+              var mode = (cfg && cfg.mode) ? String(cfg.mode) : "CBC";
+              var pad = (cfg && cfg.padding) ? String(cfg.padding) : "Pkcs7";
+              return new __vaxWordArray(__vaxNativeDES(false, cb, kb, ivb, mode, pad));
+            }
           }
         };
         if (typeof Buffer === "undefined") {
@@ -2832,7 +2918,81 @@ final class VaxJSRuntime: @unchecked Sendable {
               for (var i = 0; i < Number(n || 0); i++) arr.push(v);
               return Buffer.from(arr);
             },
+            concat: function(list) {
+              var bin = "";
+              if (Array.isArray(list)) {
+                for (var i = 0; i < list.length; i++) {
+                  var b = Buffer.from(list[i]);
+                  bin += atob(b._b64 || "");
+                }
+              }
+              return Buffer.from(btoa(bin), "base64");
+            },
             isBuffer: function(o) { return !!(o && typeof o._b64 === "string"); }
+          };
+        }
+        if (typeof crypto === "undefined") {
+          var crypto = {};
+        }
+        if (typeof crypto.getRandomValues !== "function") {
+          crypto.getRandomValues = function(arr) {
+            if (!arr || typeof arr.length !== "number") return arr;
+            var byteLen = arr.byteLength || arr.length;
+            var bin = atob(__vaxRandomBytesB64(byteLen));
+            if (arr.buffer && typeof Uint8Array !== "undefined") {
+              var view = new Uint8Array(arr.buffer, arr.byteOffset || 0, byteLen);
+              for (var i = 0; i < view.length && i < bin.length; i++) view[i] = bin.charCodeAt(i) & 0xff;
+            } else {
+              for (var j = 0; j < arr.length && j < bin.length; j++) arr[j] = bin.charCodeAt(j) & 0xff;
+            }
+            return arr;
+          };
+        }
+        if (typeof crypto.createDecipheriv !== "function") {
+          crypto.createDecipheriv = function(algorithm, key, iv) {
+            var alg = String(algorithm || "").toLowerCase();
+            var keyBuf = Buffer.from(key);
+            var ivBuf = iv ? Buffer.from(iv) : Buffer.from("", "base64");
+            var chunksBin = "";
+            var authTagBin = "";
+            var autoPadding = true;
+            function formatOut(outB64, outEnc) {
+              if (!outEnc) return Buffer.from(outB64, "base64");
+              return Buffer.from(outB64, "base64").toString(outEnc);
+            }
+            return {
+              setAuthTag: function(tag) {
+                authTagBin = atob(Buffer.from(tag)._b64 || "");
+                return this;
+              },
+              setAutoPadding: function(v) {
+                autoPadding = v !== false;
+                return this;
+              },
+              update: function(data, inEnc, outEnc) {
+                var b = (typeof data === "string") ? Buffer.from(data, inEnc || "utf8") : Buffer.from(data);
+                chunksBin += atob(b._b64 || "");
+                return outEnc ? "" : Buffer.from("", "base64");
+              },
+              final: function(outEnc) {
+                var outB64 = "";
+                if (alg.indexOf("gcm") !== -1) {
+                  var combinedB64 = btoa(chunksBin + authTagBin);
+                  var plain = decryptAesGcm(__vaxB64ToHex(keyBuf._b64), ivBuf._b64, combinedB64);
+                  outB64 = encodeBase64(plain);
+                } else if (alg.indexOf("des") !== -1) {
+                  var dMode = alg.indexOf("ecb") !== -1 ? "ECB" : "CBC";
+                  var dPad = autoPadding ? "Pkcs7" : "NoPadding";
+                  outB64 = __vaxNativeDES(false, btoa(chunksBin), keyBuf._b64, ivBuf._b64, dMode, dPad);
+                } else {
+                  var aMode = alg.indexOf("ecb") !== -1 ? "ECB" : "CBC";
+                  var aPad = autoPadding ? "Pkcs7" : "NoPadding";
+                  outB64 = __vaxNativeAES(false, btoa(chunksBin), keyBuf._b64, ivBuf._b64, aMode, aPad);
+                }
+                chunksBin = "";
+                return formatOut(outB64, outEnc);
+              }
+            };
           };
         }
         function fetch(url, opts) {
@@ -5489,6 +5649,532 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         let reqKey = ObjectIdentifier(loadingRequest)
         let cancelled = stateLock.withLock { activeTasks.removeValue(forKey: reqKey)?.task }
         cancelled?.cancel()
+    }
+}
+
+// MARK: - Native Streamfree.vip Extractor & Local HLS Proxy Engine (HHPanda 1/2, YanHH3D — 1080P & 4K Native AVPlayer/VLCKit)
+
+final class StreamfreeStreamEngine: @unchecked Sendable {
+    static let shared = StreamfreeStreamEngine()
+
+    static let mobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    private static let handlerName = "meineSfExtract"
+    private static let cacheTTL: TimeInterval = 120.0
+
+    struct ResolvedStream: Sendable {
+        let streamURL: String
+        let headers: [String: String]
+        let mimeType: String
+    }
+
+    private struct ExtractedPayload: Sendable {
+        let m3u8: String
+        let initData: Data?
+        let checksumHex: String
+        let title: String
+    }
+
+    private struct CacheEntry {
+        let stream: ResolvedStream
+        let expiresAt: Date
+    }
+
+    private static let embedPathRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"/(?:embed/(v|vt)|(e))/([A-Za-z0-9_-]{3,})"#,
+        options: [.caseInsensitive]
+    )
+
+    private let lock = NSLock()
+    private var cacheByKey: [String: CacheEntry] = [:]
+    private var inFlightTasks: [String: Task<ResolvedStream?, Never>] = [:]
+
+    private init() {}
+
+    static func isStreamfreeURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return host.contains("streamfree.") || host.contains("streamfreevip.") || host.contains("strmfree.")
+    }
+
+    /// True when a Streamfree URL is a broken empty-ID stub such as `https://streamfree.vip/embed/v/` or `/embed/vt/`.
+    static func isEmptyIDStreamfreeURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isStreamfreeURL(trimmed), let url = URL(string: trimmed) else { return false }
+        let normalizedPath = url.path.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return normalizedPath.isEmpty
+            || normalizedPath == "embed"
+            || normalizedPath == "embed/v"
+            || normalizedPath == "embed/vt"
+            || normalizedPath == "e"
+    }
+
+    /// Parses `/embed/(v|vt)/<videoId>` (or `/e/<videoId>`) and strictly rejects empty IDs (e.g. `https://streamfree.vip/embed/v/`).
+    static func extractVideoID(from raw: String) -> (kind: String, id: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isStreamfreeURL(trimmed),
+              !isEmptyIDStreamfreeURL(trimmed),
+              let url = URL(string: trimmed),
+              let re = embedPathRegex else { return nil }
+        let path = url.path
+        let ns = path as NSString
+        guard let m = re.firstMatch(in: path, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 4 else { return nil }
+        let kind: String
+        if m.range(at: 1).location != NSNotFound {
+            kind = ns.substring(with: m.range(at: 1)).lowercased()
+        } else if m.range(at: 2).location != NSNotFound {
+            kind = ns.substring(with: m.range(at: 2)).lowercased()
+        } else {
+            return nil
+        }
+        let id = ns.substring(with: m.range(at: 3))
+        guard !id.isEmpty else { return nil }
+        return (kind, id)
+    }
+
+    static func isValidStreamfreeEmbedURL(_ raw: String) -> Bool {
+        extractVideoID(from: raw) != nil
+    }
+
+    /// Swaps `/embed/vt/<id>` <-> `/embed/v/<id>` so if one CDN tier fails we can automatically try the mirror.
+    static func alternateEmbedURL(for raw: String) -> String? {
+        guard let info = extractVideoID(from: raw),
+              info.kind == "v" || info.kind == "vt",
+              var comps = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        let altKind = info.kind == "vt" ? "v" : "vt"
+        comps.path = "/embed/\(altKind)/\(info.id)"
+        return comps.url?.absoluteString
+    }
+
+    private static func normalizedRefererOrigin(from referer: String?) -> URL {
+        if let raw = referer?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let u = URL(string: raw),
+           let scheme = u.scheme?.lowercased(),
+           (scheme == "https" || scheme == "http"),
+           let host = u.host, !host.isEmpty,
+           !host.lowercased().contains("streamfree"),
+           !host.lowercased().contains("strmfree") {
+            var comps = URLComponents()
+            comps.scheme = scheme
+            comps.host = host
+            comps.port = u.port
+            comps.path = "/"
+            if let origin = comps.url { return origin }
+        }
+        return URL(string: "https://hhpanda.st/")!
+    }
+
+    /// Resolves a `streamfree.vip/embed/(v|vt)/<id>` URL into a 100% native loopback HLS playlist
+    /// (`http://127.0.0.1:<port>/sf/<sid>/index.m3u8`) playable directly by `AVPlayer` and `VLCKit`.
+    func resolveStream(for rawURL: String, referer: String? = nil) async -> ResolvedStream? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let info = Self.extractVideoID(from: trimmed) else { return nil }
+        let cacheKey = "\(info.kind)|\(info.id)"
+
+        let cached: ResolvedStream? = lock.withLock {
+            let now = Date()
+            if let entry = cacheByKey[cacheKey], entry.expiresAt > now {
+                return entry.stream
+            }
+            cacheByKey.removeValue(forKey: cacheKey)
+            return nil
+        }
+        if let cached { return cached }
+
+        let task: Task<ResolvedStream?, Never> = lock.withLock {
+            if let existing = inFlightTasks[cacheKey] {
+                return existing
+            }
+            let created = Task<ResolvedStream?, Never> { [weak self] in
+                let result = await self?.performResolve(primaryURLString: trimmed, referer: referer)
+                if let self {
+                    self.lock.withLock {
+                        self.inFlightTasks.removeValue(forKey: cacheKey)
+                        if let result {
+                            self.cacheByKey[cacheKey] = CacheEntry(
+                                stream: result,
+                                expiresAt: Date().addingTimeInterval(Self.cacheTTL)
+                            )
+                            if self.cacheByKey.count > 24 {
+                                let now = Date()
+                                self.cacheByKey = self.cacheByKey.filter { $0.value.expiresAt > now }
+                            }
+                        }
+                    }
+                }
+                return result
+            }
+            inFlightTasks[cacheKey] = created
+            return created
+        }
+        return await task.value
+    }
+
+    /// Synchronous JS bridge backing `AppCrypto.resolveStreamfree(sfurl, pageUrl)` inside `VaxJSRuntime`.
+    /// Never blocks the main thread; returns `{"m3u8Url": "...", "headers": {...}}` or `""`.
+    func resolveSyncJSON(embedURL: String, referer: String?) -> String {
+        guard !Thread.isMainThread,
+              Self.isValidStreamfreeEmbedURL(embedURL) else { return "" }
+        let sem = DispatchSemaphore(value: 0)
+        final class ResultBox: @unchecked Sendable {
+            private let l = NSLock()
+            private var value: ResolvedStream?
+            func set(_ v: ResolvedStream?) { l.withLock { value = v } }
+            func get() -> ResolvedStream? { l.withLock { value } }
+        }
+        let box = ResultBox()
+        let task = Task.detached(priority: .userInitiated) {
+            let res = await StreamfreeStreamEngine.shared.resolveStream(for: embedURL, referer: referer)
+            box.set(res)
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 14.0) == .timedOut {
+            task.cancel()
+            return ""
+        }
+        guard let resolved = box.get() else { return "" }
+        let payload: [String: Any] = [
+            "m3u8Url": resolved.streamURL,
+            "headers": resolved.headers
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return "" }
+        return json
+    }
+
+    private func performResolve(primaryURLString: String, referer: String?) async -> ResolvedStream? {
+        let originURL = Self.normalizedRefererOrigin(from: referer)
+        var candidates: [String] = [primaryURLString]
+        if let alt = Self.alternateEmbedURL(for: primaryURLString), alt != primaryURLString {
+            candidates.append(alt)
+        }
+
+        for (idx, candidateStr) in candidates.enumerated() {
+            if Task.isCancelled { return nil }
+            guard let embedURL = URL(string: candidateStr) else { continue }
+            let timeout = idx == 0 ? 10.0 : 8.5
+            let session = await MainActor.run { ExtractionSession() }
+            let extracted = await session.extract(embedURL: embedURL, refererOrigin: originURL, timeoutSeconds: timeout)
+
+            guard let extracted,
+                  extracted.m3u8.contains("#EXTM3U"),
+                  !StreamfreeSegmentDecoder.extractSegmentURLs(fromM3U8: extracted.m3u8).isEmpty else {
+                continue
+            }
+
+            if let localURL = await LocalHLSProxyServer.shared.registerStreamfreePlaylist(
+                m3u8Text: extracted.m3u8,
+                initSegment: extracted.initData,
+                checksumHex: extracted.checksumHex,
+                userAgent: Self.mobileSafariUA
+            ) {
+                return ResolvedStream(
+                    streamURL: localURL.absoluteString,
+                    headers: ["User-Agent": Self.mobileSafariUA],
+                    mimeType: "application/vnd.apple.mpegurl"
+                )
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private final class ExtractionSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        private var webView: WKWebView?
+        private var continuation: CheckedContinuation<ExtractedPayload?, Never>?
+        private var didFinish = false
+        private var timeoutTask: Task<Void, Never>?
+
+        private static let hookScript: String = #"""
+        (function() {
+          try {
+            var host = (location && location.hostname || "").toLowerCase();
+            if (host.indexOf("streamfree") === -1 && host.indexOf("strmfree") === -1) return;
+            if (window.__meineSfHooked) return;
+            window.__meineSfHooked = true;
+
+            var posted = false;
+            var errTimer = 0;
+
+            function postResult(payload) {
+              if (posted) return;
+              posted = true;
+              if (errTimer) { try { clearInterval(errTimer); } catch (e) {} errTimer = 0; }
+              try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.meineSfExtract) {
+                  window.webkit.messageHandlers.meineSfExtract.postMessage(payload);
+                }
+              } catch (e) {}
+            }
+
+            function bytesToB64(u8) {
+              if (!u8 || !u8.length) return "";
+              var chunks = [];
+              for (var i = 0; i < u8.length; i += 0x8000) {
+                chunks.push(String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)));
+              }
+              return btoa(chunks.join(""));
+            }
+
+            function bytesToHex(u8) {
+              if (!u8 || !u8.length) return "";
+              var out = "";
+              for (var i = 0; i < u8.length; i++) {
+                out += ("0" + (u8[i] & 0xff).toString(16)).slice(-2);
+              }
+              return out;
+            }
+
+            function decodeDataM3U8(uri) {
+              var idx = uri.indexOf("base64,");
+              if (idx === -1) return "";
+              var b64 = uri.slice(idx + 7);
+              var bin = atob(b64);
+              if (typeof TextDecoder === "function") {
+                var u8 = new Uint8Array(bin.length);
+                for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xff;
+                return new TextDecoder("utf-8").decode(u8);
+              }
+              return bin;
+            }
+
+            async function extractFromSetup(cfg) {
+              try {
+                var pl = (cfg && Array.isArray(cfg.playlist) && cfg.playlist[0]) ? cfg.playlist[0] : null;
+                var file = (pl && pl.file)
+                  || (pl && Array.isArray(pl.sources) && pl.sources[0] && pl.sources[0].file)
+                  || (cfg && cfg.file)
+                  || "";
+                var m3u8 = "";
+                if (typeof file === "string" && file.length > 0) {
+                  if (file.indexOf("data:") === 0 && file.indexOf("base64,") !== -1) {
+                    m3u8 = decodeDataM3U8(file);
+                  } else if (file.indexOf("#EXTM3U") !== -1) {
+                    m3u8 = file;
+                  } else if (/^(?:https?:|blob:)/i.test(file)) {
+                    try {
+                      var resp = await fetch(file);
+                      m3u8 = await resp.text();
+                    } catch (fe) {}
+                  }
+                }
+
+                var fakeHls = { config: { drmSystems: { "url.streamingkeydelivery": {} } } };
+                try {
+                  if (cfg && cfg.hlsjsConfig && typeof cfg.hlsjsConfig.onHlsInit === "function") {
+                    cfg.hlsjsConfig.onHlsInit(fakeHls);
+                  }
+                } catch (ie) {}
+
+                var initU8 = fakeHls.config && fakeHls.config.initSegments && fakeHls.config.initSegments.default;
+                var initB64 = initU8 ? bytesToB64(initU8 instanceof Uint8Array ? initU8 : new Uint8Array(initU8)) : "";
+
+                try {
+                  var rini = cfg && cfg.hlsjsConfig && cfg.hlsjsConfig.drmSystems
+                    && cfg.hlsjsConfig.drmSystems["url.streamingkeydelivery"]
+                    && cfg.hlsjsConfig.drmSystems["url.streamingkeydelivery"].rini;
+                  if (typeof rini === "function") {
+                    await rini(fakeHls, { frag: { decryptdata: null }, payload: new ArrayBuffer(0) });
+                  }
+                } catch (re) {}
+
+                var cs = fakeHls.config && fakeHls.config.videoChecksum;
+                var checksumHex = cs ? bytesToHex(cs instanceof Uint8Array ? cs : new Uint8Array(cs)) : "";
+                if (!checksumHex && m3u8) {
+                  var km = m3u8.match(/KEYID="(?:0x)?([0-9a-fA-F]{16,64})"/i);
+                  if (km && km[1]) checksumHex = km[1].toLowerCase();
+                }
+
+                postResult({
+                  ok: !!(m3u8 && m3u8.indexOf("#EXTM3U") !== -1),
+                  m3u8: m3u8,
+                  initB64: initB64,
+                  checksumHex: checksumHex,
+                  title: (document && document.title) || "",
+                  embedUrl: location.href
+                });
+              } catch (ex) {
+                postResult({ ok: false, error: String(ex && ex.message || ex || "setup_extract_failed") });
+              }
+            }
+
+            var realJW = null;
+            var wrappedJW = null;
+
+            function buildWrapper(orig) {
+              var fn = function(target) {
+                var container = (typeof target === "string") ? document.getElementById(target) : (target || document.getElementById("hrm-player"));
+                var stub = {
+                  on: function() { return stub; },
+                  once: function() { return stub; },
+                  off: function() { return stub; },
+                  play: function() { return stub; },
+                  pause: function() { return stub; },
+                  stop: function() { return stub; },
+                  seek: function() { return stub; },
+                  remove: function() { return stub; },
+                  resize: function() { return stub; },
+                  setVolume: function() { return stub; },
+                  setMute: function() { return stub; },
+                  setPlaybackRate: function() { return stub; },
+                  getState: function() { return "idle"; },
+                  getPosition: function() { return 0; },
+                  getDuration: function() { return 0; },
+                  getContainer: function() { return container || document.body; },
+                  setup: function(cfg) {
+                    Promise.resolve().then(function() { extractFromSetup(cfg); });
+                    return stub;
+                  }
+                };
+                return stub;
+              };
+              try {
+                Object.defineProperties(fn, {
+                  isHlsSupported: { get: function() { return false; }, set: function() {}, configurable: true },
+                  isNativeHlsSupported: { get: function() { return true; }, set: function() {}, configurable: true },
+                  version: { get: function() { return orig && orig.version || "8.36.0"; }, configurable: true },
+                  api: { get: function() { return orig && orig.api || {}; }, configurable: true },
+                  debug: {
+                    get: function() { return !!(orig && orig.debug); },
+                    set: function(v) { try { if (orig) orig.debug = !!v; } catch (e) {} },
+                    configurable: true
+                  }
+                });
+              } catch (e) {}
+              return fn;
+            }
+
+            Object.defineProperty(window, "jwplayer", {
+              configurable: true,
+              enumerable: true,
+              get: function() { return wrappedJW || realJW; },
+              set: function(v) {
+                realJW = v;
+                wrappedJW = (typeof v === "function") ? buildWrapper(v) : v;
+              }
+            });
+
+            errTimer = setInterval(function() {
+              if (posted) return;
+              try {
+                var el = document.getElementById("hrm-player");
+                if (!el) return;
+                var st = (el.getAttribute("data-state") || "").toLowerCase();
+                if (st === "loading") return;
+                var txt = (el.textContent || "").trim();
+                if (txt.length > 0 && (/\(-[1-9]\)/.test(txt) || /not found|không tồn tại|video error|invalid video/i.test(txt))) {
+                  postResult({ ok: false, error: txt.slice(0, 160) });
+                }
+              } catch (e) {}
+            }, 900);
+          } catch (e) {}
+        })();
+        """#
+
+        private static func activeKeyWindow() -> UIWindow? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let foreground = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+            return foreground?.windows.first(where: \.isKeyWindow) ?? foreground?.windows.first
+        }
+
+        func extract(embedURL: URL, refererOrigin: URL, timeoutSeconds: Double) async -> ExtractedPayload? {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .default()
+            cfg.allowsInlineMediaPlayback = true
+            cfg.mediaTypesRequiringUserActionForPlayback = []
+            cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+            cfg.userContentController.addUserScript(
+                WKUserScript(source: Self.hookScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            )
+            cfg.userContentController.add(VaxWeakScriptMessageHandler(target: self), name: StreamfreeStreamEngine.handlerName)
+
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
+            wv.customUserAgent = StreamfreeStreamEngine.mobileSafariUA
+            wv.navigationDelegate = self
+            wv.alpha = 0.01
+            wv.isUserInteractionEnabled = false
+            wv.accessibilityElementsHidden = true
+            wv.clipsToBounds = true
+            if let win = Self.activeKeyWindow() {
+                win.insertSubview(wv, at: 0)
+            }
+            self.webView = wv
+
+            let escapedSrc = embedURL.absoluteString
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            let wrapperHTML = """
+            <!DOCTYPE html>
+            <html><head><meta charset="utf-8"><meta name="referrer" content="unsafe-url"></head>
+            <body style="margin:0;padding:0;background:#000;">
+            <iframe src="\(escapedSrc)" referrerpolicy="unsafe-url" allow="autoplay; encrypted-media; fullscreen" allowfullscreen style="width:100vw;height:100vh;border:0;"></iframe>
+            </body></html>
+            """
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    self.continuation = cont
+                    wv.loadHTMLString(wrapperHTML, baseURL: refererOrigin)
+                    self.timeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(max(2.0, timeoutSeconds) * 1_000_000_000))
+                        self?.finish(with: nil)
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.finish(with: nil)
+                }
+            }
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == StreamfreeStreamEngine.handlerName,
+                  let dict = message.body as? [String: Any] else { return }
+            let ok = (dict["ok"] as? Bool) ?? false
+            let m3u8 = (dict["m3u8"] as? String) ?? ""
+            guard ok, m3u8.contains("#EXTM3U") else {
+                finish(with: nil)
+                return
+            }
+            let initB64 = (dict["initB64"] as? String) ?? ""
+            let initData = initB64.isEmpty ? nil : Data(base64Encoded: initB64)
+            let checksumHex = (dict["checksumHex"] as? String) ?? ""
+            let title = (dict["title"] as? String) ?? ""
+            finish(with: ExtractedPayload(m3u8: m3u8, initData: initData, checksumHex: checksumHex, title: title))
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            finish(with: nil)
+        }
+
+        private func finish(with payload: ExtractedPayload?) {
+            guard !didFinish else { return }
+            didFinish = true
+            timeoutTask?.cancel()
+            timeoutTask = nil
+
+            let wv = webView
+            webView = nil
+            if let wv {
+                wv.stopLoading()
+                wv.navigationDelegate = nil
+                wv.configuration.userContentController.removeScriptMessageHandler(forName: StreamfreeStreamEngine.handlerName)
+                wv.configuration.userContentController.removeAllUserScripts()
+                wv.loadHTMLString("", baseURL: nil)
+                wv.removeFromSuperview()
+            }
+
+            let cont = continuation
+            continuation = nil
+            cont?.resume(returning: payload)
+        }
     }
 }
 
@@ -8265,12 +8951,152 @@ enum VaxUpstreamEngine {
         return nil
     }
 
+    private static let okRuIDRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:^|/)video(?:embed)?/(\d{6,20})(?:[/?#]|$)"#,
+        options: []
+    )
+    private static let okRuDataOptionsRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)data-options\s*=\s*(?:"([^"]+)"|'([^']+)')"#,
+        options: []
+    )
+
+    static func extractOKRuVideoID(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              (host == "ok.ru" || host.hasSuffix(".ok.ru") || host == "odnoklassniki.ru" || host.hasSuffix(".odnoklassniki.ru")),
+              let re = okRuIDRegex else { return nil }
+        let path = url.path
+        let ns = path as NSString
+        guard let m = re.firstMatch(in: path, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1 else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+
+    /// Parses `ok.ru/videoembed/<id>` HTML (`data-options` -> `flashvars.metadata`) into HLS / ranked MP4 streams.
+    static func parseOKRuEmbedMetadata(fromHTML html: String) -> (hlsURL: String?, mp4URLs: [(quality: String, url: String)])? {
+        guard let re = okRuDataOptionsRegex else { return nil }
+        let ns = html as NSString
+        let matches = re.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        for m in matches {
+            let captured: String?
+            if m.numberOfRanges > 1 && m.range(at: 1).location != NSNotFound {
+                captured = ns.substring(with: m.range(at: 1))
+            } else if m.numberOfRanges > 2 && m.range(at: 2).location != NSNotFound {
+                captured = ns.substring(with: m.range(at: 2))
+            } else {
+                captured = nil
+            }
+            guard let rawAttr = captured, !rawAttr.isEmpty else { continue }
+            let decodedOuter = MediaFolderGrouper.decodeHTMLEntities(rawAttr)
+            guard let outerData = decodedOuter.data(using: .utf8),
+                  let outerObj = (try? JSONSerialization.jsonObject(with: outerData)) as? [String: Any],
+                  let flashvars = outerObj["flashvars"] as? [String: Any],
+                  let metaStr = flashvars["metadata"] as? String,
+                  let metaData = metaStr.data(using: .utf8),
+                  let metaObj = (try? JSONSerialization.jsonObject(with: metaData)) as? [String: Any] else {
+                continue
+            }
+            let hlsRaw = (metaObj["hlsManifestUrl"] as? String)
+                ?? (metaObj["hlsMasterPlaylistUrl"] as? String)
+                ?? (metaObj["ondemandHls"] as? String)
+            let hls = hlsRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validHLS = (hls?.hasPrefix("http") == true) ? hls : nil
+
+            let rankOrder: [String: Int] = [
+                "ultra": 0, "quad": 1, "full": 2, "hd": 3, "sd": 4, "low": 5, "lowest": 6, "mobile": 7
+            ]
+            var mp4s: [(quality: String, url: String)] = []
+            if let videos = metaObj["videos"] as? [[String: Any]] {
+                for v in videos {
+                    guard let u = (v["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          u.hasPrefix("http") else { continue }
+                    let name = ((v["name"] as? String) ?? "").lowercased()
+                    mp4s.append((quality: name, url: u))
+                }
+                mp4s.sort { (rankOrder[$0.quality] ?? 99) < (rankOrder[$1.quality] ?? 99) }
+            }
+            if validHLS != nil || !mp4s.isEmpty {
+                return (validHLS, mp4s)
+            }
+        }
+        return nil
+    }
+
+    private static func resolveOKRuEmbedIfMatched(
+        _ rawURL: String,
+        headers: [String: String],
+        existingSubtitles: [VaxSubtitleTrack]
+    ) async -> VaxResolvedVideoStream? {
+        guard let videoID = extractOKRuVideoID(from: rawURL),
+              let embedURL = URL(string: "https://ok.ru/videoembed/\(videoID)") else { return nil }
+        let ua = headers.first(where: { $0.key.lowercased() == "user-agent" })?.value ?? LiveMangaSourceEngine.browserUA
+        var req = URLRequest(url: embedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://ok.ru/", forHTTPHeaderField: "Referer")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+              let parsed = parseOKRuEmbedMetadata(fromHTML: html) else {
+            return nil
+        }
+
+        let mediaHeaders: [String: String] = [
+            "User-Agent": ua,
+            "Referer": "https://ok.ru/",
+            "Origin": "https://ok.ru"
+        ]
+        if let hls = parsed.hlsURL {
+            if let u = URL(string: hls), let h = u.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: mediaHeaders, allowHTTP: u.scheme?.lowercased() == "http")
+            }
+            return VaxResolvedVideoStream(
+                streamURL: hls,
+                headers: mediaHeaders,
+                subtitles: existingSubtitles,
+                mimeType: "application/vnd.apple.mpegurl"
+            )
+        }
+        if let best = parsed.mp4URLs.first {
+            if let u = URL(string: best.url), let h = u.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: mediaHeaders, allowHTTP: u.scheme?.lowercased() == "http")
+            }
+            return VaxResolvedVideoStream(
+                streamURL: best.url,
+                headers: mediaHeaders,
+                subtitles: existingSubtitles,
+                mimeType: "video/mp4"
+            )
+        }
+        return nil
+    }
+
     static func resolveKnownEmbedHostIfMatched(
         _ candidateURL: String,
         headers: [String: String],
         subtitles: [VaxSubtitleTrack] = [],
         skipMarkers: SourceSkipMarkerSpan? = nil
     ) async -> VaxResolvedVideoStream? {
+        if StreamfreeStreamEngine.isStreamfreeURL(candidateURL) {
+            if let info = StreamfreeStreamEngine.extractVideoID(from: candidateURL) {
+                let ref = headers.first(where: { $0.key.lowercased() == "referer" })?.value
+                if let resolved = await StreamfreeStreamEngine.shared.resolveStream(for: candidateURL, referer: ref) {
+                    return VaxResolvedVideoStream(
+                        streamURL: resolved.streamURL,
+                        headers: resolved.headers,
+                        subtitles: subtitles,
+                        mimeType: resolved.mimeType,
+                        skipMarkers: skipMarkers
+                    )
+                }
+                recordResolveDiagnostic("Streamfree (\(info.id)) không giải mã được luồng HLS")
+            } else {
+                recordResolveDiagnostic("Streamfree trả về mã video rỗng")
+            }
+        }
         if let slug = AbyssHydraxStreamEngine.extractSlug(from: candidateURL) {
             if let resolved = await AbyssHydraxStreamEngine.shared.resolveStream(for: candidateURL, preferredHeaders: headers) {
                 return VaxResolvedVideoStream(
@@ -8303,6 +9129,13 @@ enum VaxUpstreamEngine {
                 return resolved
             }
             recordResolveDiagnostic("YouTube không trích xuất được luồng")
+        }
+        if extractOKRuVideoID(from: candidateURL) != nil {
+            if var resolved = await resolveOKRuEmbedIfMatched(candidateURL, headers: headers, existingSubtitles: subtitles) {
+                if resolved.skipMarkers == nil { resolved.skipMarkers = skipMarkers }
+                return resolved
+            }
+            recordResolveDiagnostic("OK.ru không trả về luồng video")
         }
         return nil
     }

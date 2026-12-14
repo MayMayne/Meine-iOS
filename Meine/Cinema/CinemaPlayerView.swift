@@ -10857,7 +10857,7 @@ final class CinemaPlaybackHost {
             let host = (u.host ?? "").lowercased()
             if host == "127.0.0.1" || host == "localhost" {
                 let p = u.path.lowercased()
-                if p.contains("/hls/") || p.contains("proxy.m3u8") || p.contains("inline.m3u8") || p.contains("relay.m3u8") {
+                if p.contains("/hls/") || p.contains("/sf/") || p.contains("proxy.m3u8") || p.contains("inline.m3u8") || p.contains("relay.m3u8") {
                     return true
                 }
             }
