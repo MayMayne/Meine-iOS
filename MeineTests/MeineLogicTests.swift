@@ -11852,6 +11852,7 @@ final class MeineLogicTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testV544WebViewDOMAndRuntimeUpgrades() async throws {
         // 1) `CinemaWebPlayerView` 3-tier `shouldWrapInIframe` & `isIframeBlockedByResponseHeaders`
         XCTAssertFalse(
@@ -11975,14 +11976,14 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(parsedM3U.perStreamHeaders["https://live.test.vn/tv/?id=1"]?["User-Agent"], "Mozilla/5.0 TestSafari")
 
         let fakeLargeDataImage = "data:image/jpeg;base64," + String(repeating: "A/ads/ico/banner", count: 40)
-        XCTAssertFalse(LiveMangaSourceEngine.isBannerOrPlaceholderImageURL(fakeLargeDataImage))
+        XCTAssertFalse(MangaChapterPageResolver.isBannerOrPlaceholderImageURL(fakeLargeDataImage))
         if let vbookImgURL = VBookUpstreamEngine.makeVBookImageScriptURL(
             zipURL: "https://example.com/p.zip",
             scriptName: "image.js",
             input: "https://img.test/ads/page1.bin",
             effectiveHost: "https://img.test"
         ) {
-            XCTAssertFalse(LiveMangaSourceEngine.isBannerOrPlaceholderImageURL(vbookImgURL))
+            XCTAssertFalse(MangaChapterPageResolver.isBannerOrPlaceholderImageURL(vbookImgURL))
         }
 
         // 4) `VBookJSRuntime`: `TextEncoder`/`TextDecoder`, `Graphics`, non-enumerable `__VElements`, commented `// load(...)`, strict `first() === null` on Attempt 1, and automatic 1-shot null-chaining retry
