@@ -4405,7 +4405,7 @@ enum VBookUpstreamEngine {
               let zipURL = dict["zip"], !zipURL.isEmpty,
               let scriptName = dict["script"], !scriptName.isEmpty,
               let input = dict["input"], !input.isEmpty,
-              let pkg = try? await VBookPackageLoader.shared.loadPackage(zipURLString: zipURL) else {
+              let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             return nil
         }
         let host = dict["host"] ?? ""

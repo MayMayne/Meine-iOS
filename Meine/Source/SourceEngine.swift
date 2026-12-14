@@ -16729,9 +16729,8 @@ enum LiveMangaSourceEngine {
             for altURL in alternateMirrorURLs(for: pageURL, upstreams: source.upstreams).prefix(2) {
                 if let mirrorDetail = await fetchWPMangaDetail(work: work, pageURLString: altURL, isAnime: false),
                    !mirrorDetail.episodes.isEmpty {
-                    if let origHost = URL(string: pageURL)?.host,
-                       let altU = URL(string: altURL), let altScheme = altU.scheme, let altHost = altU.host {
-                        RuntimeDomainRedirectRegistry.shared.recordRedirect(fromHost: origHost, toOrigin: "\(altScheme)://\(altHost)")
+                    if let origU = URL(string: pageURL), let altU = URL(string: altURL) {
+                        _ = RuntimeDomainRedirectRegistry.shared.recordRedirect(from: origU, to: altU)
                     }
                     return mirrorDetail
                 }
@@ -22066,9 +22065,8 @@ enum MangaChapterPageResolver {
             for altURL in LiveMangaSourceEngine.alternateMirrorURLs(for: pageURLStr, scraperConfig: scraperConfig).prefix(2) {
                 let mirrorPages = await resolveHTMLChapterPages(from: altURL)
                 if !mirrorPages.isEmpty {
-                    if let origHost = URL(string: pageURLStr)?.host,
-                       let altU = URL(string: altURL), let altScheme = altU.scheme, let altHost = altU.host {
-                        RuntimeDomainRedirectRegistry.shared.recordRedirect(fromHost: origHost, toOrigin: "\(altScheme)://\(altHost)")
+                    if let origU = URL(string: pageURLStr), let altU = URL(string: altURL) {
+                        _ = RuntimeDomainRedirectRegistry.shared.recordRedirect(from: origU, to: altU)
                     }
                     return mirrorPages
                 }

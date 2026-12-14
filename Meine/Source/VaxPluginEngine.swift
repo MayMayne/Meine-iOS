@@ -2311,8 +2311,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                 return hit
             }
             if let baseStr = metaBox.snapshot().baseOrigin,
-               let baseURL = URL(string: baseStr),
-               let synced = WebOriginStorageRegistry.shared.value(forKey: k, originURL: baseURL) {
+               let synced = WebOriginStorageRegistry.shared.value(forKey: k, originURL: baseStr) {
                 return synced
             }
             return NSNull()
