@@ -1,12 +1,12 @@
 {
   "id": "meine.catalog.iptv",
   "name": "Meine · IPTV & Truyền Hình",
-  "version": "5.46",
+  "version": "5.47",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/iptv-truyen-hinh.json",
   "passwordProtected": false,
   "design": {
     "eyebrow": "MEINE CATALOG · IPTV TRUYEN HINH",
-    "tagline": "151+ kênh truyền hình Việt Nam & Quốc tế có EPG + Trực tiếp Thể Thao",
+    "tagline": "149 kênh truyền hình Việt Nam & Quốc tế có EPG + Trực tiếp Thể Thao",
     "iconSymbol": "tv.fill",
     "accentHex": "#2563EB",
     "fontStyle": "cleanSans",
@@ -18,16 +18,16 @@
     {
       "id": "iptv.m3u.meine_iptv_m3u",
       "kind": "iptvM3U",
-      "name": "IPTV Việt Nam & Live Events (151+ Kênh + EPG)",
+      "name": "IPTV Việt Nam & Live Events (149 Kênh + EPG)",
       "category": "IPTV M3U",
       "isNSFW": false,
       "enabled": true,
       "config": {
         "url": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/iptv.m3u",
         "m3uURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/iptv.m3u",
-        "name": "IPTV Việt Nam & Live Events (151+ Kênh + EPG)",
+        "name": "IPTV Việt Nam & Live Events (149 Kênh + EPG)",
         "epgURL": "https://lichphatsong.io.vn/epg.xml",
-        "description": "151+ kênh truyền hình VTV, HTV, VTVCab, SCTV, TVB Việt Nam, LIVE EVENTS thể thao & EPG lịch phát sóng chuẩn (đã lọc link sống HTTP 200)."
+        "description": "149 kênh truyền hình VTV, HTV, VTVCab, SCTV, TVB Việt Nam, LIVE EVENTS thể thao & EPG lịch phát sóng chuẩn (đã lọc 100% link sống)."
       }
     },
     {
