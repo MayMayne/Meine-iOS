@@ -3,7 +3,7 @@
   "category": "lyrics",
   "name": "Meine Lyrics APIs (Auto-Wired)",
   "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
-  "verifiedAt": "2026-12-10",
+  "verifiedAt": "2026-12-14",
   "plugins": [
     {
       "key": "mf_lrcmux",
@@ -142,21 +142,6 @@
         "Synced LRC"
       ],
       "description": "Lời bài hát đồng bộ tự động từ Udio."
-    },
-    {
-      "key": "mf_lrc_wangyi",
-      "name": "WangYi Lyrics",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": false,
-      "origin": "MusicFree · Lyrics",
-      "version": "2025.09.14",
-      "file": "mf_lrc_wangyi.js",
-      "badges": [
-        "Synced LRC"
-      ],
-      "description": "Lời bài hát đồng bộ thời gian chuẩn NetEase Cloud Music."
     },
     {
       "key": "mf_lrc_xiaogou",
