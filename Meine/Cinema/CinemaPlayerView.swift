@@ -1000,8 +1000,8 @@ struct CinemaPlayerView: View {
             if let snap = app.progress(for: ref),
                case .cinema(let cur, let dur, let completed) = snap.payload,
                !completed {
-                let s = cur.secondsValue
-                let d = dur.secondsValue
+                let s = Double(cur.components.seconds) + Double(cur.components.attoseconds) / 1e18
+                let d = Double(dur.components.seconds) + Double(dur.components.attoseconds) / 1e18
                 if s > 3.0 && (d <= 0 || s < d - 15.0) { return s }
             }
             return nil
@@ -3355,8 +3355,8 @@ struct CinemaPlayerView: View {
                         if let authTarget = resolveSourceAuthWebTarget() {
                             Button {
                                 HapticTap.light()
-                                sourceAuthSheetTarget = authTarget
-                                activeModal = nil
+                                sourceAuthSheetTarget = (authTarget.url, activeItem.title)
+                                presentModal(.sourceAuthWeb)
                             } label: {
                                 Label("Xác thực Web nguồn", systemImage: "checkmark.shield")
                             }
