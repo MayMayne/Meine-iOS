@@ -589,6 +589,11 @@ struct CinemaPlayerView: View {
                 SourceWebViewSheet(
                     url: authTarget.0,
                     title: authTarget.1,
+                    onPlayDetectedStream: { detectedURL, detectedHeaders in
+                        activeModal = nil
+                        usingWebPlayer = true
+                        promoteWebPlayerStreamToNative(url: detectedURL, headers: detectedHeaders)
+                    },
                     onCookiesSynced: {
                         WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
                         let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
@@ -597,11 +602,6 @@ struct CinemaPlayerView: View {
                         } else {
                             boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
                         }
-                    },
-                    onPlayDetectedStream: { detectedURL, detectedHeaders in
-                        activeModal = nil
-                        usingWebPlayer = true
-                        promoteWebPlayerStreamToNative(url: detectedURL, headers: detectedHeaders)
                     }
                 )
             } else {

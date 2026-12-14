@@ -1536,8 +1536,8 @@ struct SourceWebViewSheet: View {
     var activeChapterID: String? = nil
     var sourceID: String? = nil
     var onSelectChapter: (@MainActor (CatalogItem) -> Void)? = nil
-    var onCookiesSynced: (@MainActor () -> Void)? = nil
     var onPlayDetectedStream: (@MainActor (URL, [String: String]) -> Void)? = nil
+    var onCookiesSynced: (@MainActor () -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL

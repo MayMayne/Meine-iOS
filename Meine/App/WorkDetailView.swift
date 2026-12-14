@@ -116,49 +116,7 @@ struct WorkDetailView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 } else if detailLoadFailed {
-                                    let fallbackWebURL = UpstreamRunner.webURL(forWork: work, in: source)
-                                    let authInfo = fallbackWebURL.flatMap { VaxUpstreamEngine.lastAuthChallenge(forURL: $0) }
-                                    let authTargetURL = authInfo?.loginURL ?? fallbackWebURL
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: authInfo != nil ? "lock.shield.fill" : "wifi.exclamationmark")
-                                                .font(.subheadline)
-                                                .foregroundStyle(.orange)
-                                            Text(authInfo?.requiresAccountLogin == true
-                                                ? "Nguồn này yêu cầu đăng nhập tài khoản để tải danh sách tập."
-                                                : (authInfo != nil
-                                                    ? "Nguồn đang bật xác thực chống bot / Cloudflare."
-                                                    : "Không thể tải chi tiết tập/chương từ nguồn."))
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                            Spacer(minLength: 4)
-                                        }
-                                        HStack(spacing: 10) {
-                                            Button("Thử lại") {
-                                                HapticTap.light()
-                                                WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
-                                                Task {
-                                                    await hydrateIfNeeded(force: true)
-                                                }
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(sourceAccent)
-
-                                            if let targetURL = authTargetURL {
-                                                Text("·").font(.caption).foregroundStyle(.tertiary)
-                                                Button(authInfo?.requiresAccountLogin == true ? "Đăng nhập nguồn" : "Xác thực / Mở WebView") {
-                                                    HapticTap.light()
-                                                    webViewTarget = WebSheetTarget(url: targetURL, title: work.title)
-                                                }
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                            }
-                                            Spacer(minLength: 0)
-                                        }
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 10)
-                                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+                                    detailFailedBanner(for: work)
                                 }
 
                                 episodesOrChaptersSection(work, scrollProxy: scrollProxy)
@@ -196,36 +154,7 @@ struct WorkDetailView: View {
             }
         }
         .sheet(item: $webViewTarget) { target in
-            SourceWebViewSheet(
-                url: target.url,
-                title: target.title,
-                onCookiesSynced: {
-                    WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
-                    Task { await hydrateIfNeeded(force: true) }
-                },
-                onPlayDetectedStream: (work?.kind == .cinema || work?.kind == .shortFilm) ? { detectedURL, detectedHeaders in
-                    guard let currentWork = work else { return }
-                    webViewTarget = nil
-                    if !detectedHeaders.isEmpty {
-                        if let h = detectedURL.host {
-                            CloudHTTPAuthRegistry.shared.register(
-                                host: h,
-                                headers: detectedHeaders,
-                                allowHTTP: detectedURL.scheme?.lowercased() == "http",
-                                sourceID: sourceID.rawValue
-                            )
-                        }
-                        CloudHTTPAuthRegistry.shared.register(
-                            urlPrefix: detectedURL.absoluteString,
-                            headers: detectedHeaders,
-                            sourceID: sourceID.rawValue
-                        )
-                    }
-                    var directItem = currentWork.primaryItem
-                    directItem.streamURL = detectedURL.absoluteString
-                    onOpenItem(sourceID, directItem, nil)
-                } : nil
-            )
+            sourceWebSheet(for: target)
         }
         .hidesMeineTabBar()
         .environment(\.colorScheme, scheme)
@@ -238,6 +167,108 @@ struct WorkDetailView: View {
         }
         .task(id: workID) {
             await hydrateIfNeeded(force: false)
+        }
+    }
+
+    private func detailFailedBanner(for work: CatalogWork) -> some View {
+        let fallbackWebURL = UpstreamRunner.webURL(forWork: work, in: source)
+        let authInfo = fallbackWebURL.flatMap { VaxUpstreamEngine.lastAuthChallenge(forURL: $0) }
+        let authTargetURL = authInfo?.loginURL ?? fallbackWebURL
+        let iconName: String = authInfo != nil ? "lock.shield.fill" : "wifi.exclamationmark"
+        let statusText: String = authInfo?.requiresAccountLogin == true
+            ? "Nguồn này yêu cầu đăng nhập tài khoản để tải danh sách tập."
+            : (authInfo != nil
+                ? "Nguồn đang bật xác thực chống bot / Cloudflare."
+                : "Không thể tải chi tiết tập/chương từ nguồn.")
+        let actionLabel: String = authInfo?.requiresAccountLogin == true
+            ? "Đăng nhập nguồn"
+            : "Xác thực / Mở WebView"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 10) {
+                Button("Thử lại") {
+                    HapticTap.light()
+                    WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
+                    Task {
+                        await hydrateIfNeeded(force: true)
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(sourceAccent)
+
+                if let targetURL = authTargetURL {
+                    Text("·").font(.caption).foregroundStyle(.tertiary)
+                    Button(actionLabel) {
+                        HapticTap.light()
+                        webViewTarget = WebSheetTarget(url: targetURL, title: work.title)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+    }
+
+    private func handleDetectedWebStream(url detectedURL: URL, headers detectedHeaders: [String: String]) {
+        guard let currentWork = work, !currentWork.episodes.isEmpty else { return }
+        webViewTarget = nil
+        if !detectedHeaders.isEmpty {
+            if let h = detectedURL.host {
+                CloudHTTPAuthRegistry.shared.register(
+                    host: h,
+                    headers: detectedHeaders,
+                    allowHTTP: detectedURL.scheme?.lowercased() == "http",
+                    sourceID: sourceID.rawValue
+                )
+            }
+            CloudHTTPAuthRegistry.shared.register(
+                urlPrefix: detectedURL.absoluteString,
+                headers: detectedHeaders,
+                sourceID: sourceID.rawValue
+            )
+        }
+        var directItem = currentWork.primaryItem
+        directItem.streamURL = detectedURL.absoluteString
+        onOpenItem(sourceID, directItem, nil)
+    }
+
+    @ViewBuilder
+    private func sourceWebSheet(for target: WebSheetTarget) -> some View {
+        let supportsDirectVideo = (work?.kind == .cinema || work?.kind == .shortFilm || work?.kind == .shorts)
+        if supportsDirectVideo {
+            SourceWebViewSheet(
+                url: target.url,
+                title: target.title,
+                onPlayDetectedStream: { (detectedURL: URL, detectedHeaders: [String: String]) in
+                    handleDetectedWebStream(url: detectedURL, headers: detectedHeaders)
+                },
+                onCookiesSynced: {
+                    WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
+                    Task { await hydrateIfNeeded(force: true) }
+                }
+            )
+        } else {
+            SourceWebViewSheet(
+                url: target.url,
+                title: target.title,
+                onCookiesSynced: {
+                    WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
+                    Task { await hydrateIfNeeded(force: true) }
+                }
+            )
         }
     }
 
