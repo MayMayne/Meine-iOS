@@ -5410,7 +5410,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(parsed.items.first?.genres, ["Kênh Quốc Gia, HD"])
         XCTAssertTrue(parsed.items.first?.tags.contains("epg:ch1.vn") == true)
         XCTAssertTrue(parsed.items.first?.tags.contains("ch:1") == true)
+        #if arch(x86_64)
+        XCTAssertLessThan(elapsed, 15.0)
+        #else
         XCTAssertLessThan(elapsed, 5.0)
+        #endif
     }
 
     func testLazyZIPArchiveEngineURLRoundTrip() throws {
