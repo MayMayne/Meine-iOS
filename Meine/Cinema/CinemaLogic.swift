@@ -1263,49 +1263,127 @@ enum RealSkipDetector {
 actor EpisodeStreamPrewarmCache {
     static let shared = EpisodeStreamPrewarmCache()
 
+    struct HentaiParkPrewarmedStream: Sendable {
+        let streamURL: String
+        let mirrors: [String]
+        let headers: [String: String]
+    }
+
     private let ttlSeconds: TimeInterval = 90.0
     private var cachedVax: [String: (result: VaxResolvedVideoStream, timestamp: Date)] = [:]
     private var inFlightVax: [String: Task<VaxResolvedVideoStream?, Never>] = [:]
     private var cachedVBook: [String: (result: VBookUpstreamEngine.VBookResolvedTrack, timestamp: Date)] = [:]
     private var inFlightVBook: [String: Task<VBookUpstreamEngine.VBookResolvedTrack?, Never>] = [:]
+    private var cachedHP: [String: (result: HentaiParkPrewarmedStream, timestamp: Date)] = [:]
+    private var inFlightHP: [String: Task<HentaiParkPrewarmedStream?, Never>] = [:]
 
-    /// Starts a headless-safe JS/API stream resolution (`allowWebViewSniff: false`) and prewarms `LocalMediaHeaderProxy`
-    /// for the target episode on `WorkDetailView` appear without opening any `WKWebView` sniffer.
-    func prewarm(item: CatalogItem) {
+    /// Starts a headless-safe JS/API stream resolution (`allowWebViewSniff: false`), prewarms `LocalMediaHeaderProxy`,
+    /// and optionally prewarms HLS Master/Variant/Key/Segments (`prewarmHLS == true`) before `AVPlayer` mounts.
+    func prewarm(item: CatalogItem, prewarmHLS: Bool = true) {
         LocalMediaHeaderProxy.shared.startListenerInBackground()
         let detail = (item.detailURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !detail.isEmpty else { return }
 
-        if VaxUpstreamEngine.isVideoScheme(detail) {
+        if !detail.isEmpty, VaxUpstreamEngine.isVideoScheme(detail) {
             if let hit = cachedVax[detail], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+                if prewarmHLS, !hit.result.streamURL.isEmpty, let u = MediaLocator.url(for: hit.result.streamURL), HLSAdCleaner.isHLSURL(u) {
+                    let hdrs = hit.result.headers
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: u, headers: hdrs)
+                    }
+                }
                 return
             }
             if inFlightVax[detail] != nil { return }
             let mirrors = item.mirrors
-            let task = Task<VaxResolvedVideoStream?, Never>(priority: .utility) {
-                await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+            let task = Task<VaxResolvedVideoStream?, Never>(priority: .userInitiated) {
+                let res = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
                     videoSchemeURL: detail,
                     mirrors: mirrors,
                     allowWebViewSniff: false
                 )
+                if prewarmHLS, let res, !res.streamURL.isEmpty, let u = MediaLocator.url(for: res.streamURL), HLSAdCleaner.isHLSURL(u) {
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: u, headers: res.headers)
+                    }
+                }
+                return res
             }
             inFlightVax[detail] = task
             Task {
                 let res = await task.value
                 self.finishVaxPrewarm(detail: detail, result: res)
             }
-        } else if detail.hasPrefix("vbook://chap|") {
+            return
+        }
+
+        if detail.hasPrefix("vbook://chap|") {
             if let hit = cachedVBook[detail], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+                if prewarmHLS, let raw = hit.result.streamURL, !raw.isEmpty, let u = MediaLocator.url(for: raw), HLSAdCleaner.isHLSURL(u) {
+                    let hdrs = hit.result.headers
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: u, headers: hdrs)
+                    }
+                }
                 return
             }
             if inFlightVBook[detail] != nil { return }
-            let task = Task<VBookUpstreamEngine.VBookResolvedTrack?, Never>(priority: .utility) {
-                await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail)
+            let task = Task<VBookUpstreamEngine.VBookResolvedTrack?, Never>(priority: .userInitiated) {
+                let res = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail)
+                if prewarmHLS, let res, let raw = res.streamURL, !raw.isEmpty, let u = MediaLocator.url(for: raw), HLSAdCleaner.isHLSURL(u) {
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: u, headers: res.headers)
+                    }
+                }
+                return res
             }
             inFlightVBook[detail] = task
             Task {
                 let res = await task.value
                 self.finishVBookPrewarm(detail: detail, result: res)
+            }
+            return
+        }
+
+        if detail.hasPrefix("hentaipark://video|") {
+            if let hit = cachedHP[detail], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+                if prewarmHLS, !hit.result.streamURL.isEmpty, let u = MediaLocator.url(for: hit.result.streamURL), HLSAdCleaner.isHLSURL(u) {
+                    let hdrs = hit.result.headers
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: u, headers: hdrs)
+                    }
+                }
+                return
+            }
+            if inFlightHP[detail] != nil { return }
+            let task = Task<HentaiParkPrewarmedStream?, Never>(priority: .userInitiated) {
+                guard let raw = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail) else {
+                    return nil
+                }
+                let wrapped = HentaiParkPrewarmedStream(streamURL: raw.streamURL, mirrors: raw.mirrors, headers: raw.headers)
+                if prewarmHLS, !wrapped.streamURL.isEmpty, let u = MediaLocator.url(for: wrapped.streamURL), HLSAdCleaner.isHLSURL(u) {
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: u, headers: wrapped.headers)
+                    }
+                }
+                return wrapped
+            }
+            inFlightHP[detail] = task
+            Task {
+                let res = await task.value
+                self.finishHPPrewarm(detail: detail, result: res)
+            }
+            return
+        }
+
+        if prewarmHLS,
+           let rawStream = item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStream.isEmpty,
+           let streamURL = MediaLocator.url(for: rawStream),
+           !streamURL.isFileURL,
+           HLSAdCleaner.isHLSURL(streamURL) {
+            let hdrs = item.httpHeaders ?? [:]
+            Task.detached(priority: .userInitiated) {
+                await MeineHLSResourceLoader.shared.prewarmHLSStream(url: streamURL, headers: hdrs)
             }
         }
     }
@@ -1330,6 +1408,17 @@ actor EpisodeStreamPrewarmCache {
             cachedVBook.removeAll(keepingCapacity: true)
         }
         cachedVBook[detail] = (result, Date())
+    }
+
+    private func finishHPPrewarm(detail: String, result: HentaiParkPrewarmedStream?) {
+        inFlightHP.removeValue(forKey: detail)
+        guard let result, !result.streamURL.isEmpty else {
+            return
+        }
+        if cachedHP.count > 24 {
+            cachedHP.removeAll(keepingCapacity: true)
+        }
+        cachedHP[detail] = (result, Date())
     }
 
     /// Joins an in-flight Tier-1 Vax prewarm or consumes a fresh cached result (`< 90s`).
@@ -1361,17 +1450,35 @@ actor EpisodeStreamPrewarmCache {
         return nil
     }
 
+    /// Joins an in-flight HentaiPark video stream prewarm or consumes a fresh cached result (`< 90s`).
+    func joinOrCachedHentaiPark(detailURL: String) async -> HentaiParkPrewarmedStream? {
+        if let hit = cachedHP[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+            return hit.result
+        }
+        if let task = inFlightHP[detailURL] {
+            let res = await task.value
+            if let res, !res.streamURL.isEmpty {
+                return res
+            }
+        }
+        return nil
+    }
+
     func invalidate(detailURL: String) {
         cachedVax.removeValue(forKey: detailURL)
         cachedVBook.removeValue(forKey: detailURL)
+        cachedHP.removeValue(forKey: detailURL)
     }
 
     func clearAll() {
         for (_, t) in inFlightVax { t.cancel() }
         for (_, t) in inFlightVBook { t.cancel() }
+        for (_, t) in inFlightHP { t.cancel() }
         inFlightVax.removeAll()
         inFlightVBook.removeAll()
+        inFlightHP.removeAll()
         cachedVax.removeAll()
         cachedVBook.removeAll()
+        cachedHP.removeAll()
     }
 }

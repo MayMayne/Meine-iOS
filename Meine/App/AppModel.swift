@@ -230,6 +230,7 @@ final class AppModel {
     var pendingMihonRepoURL: String? = nil
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
     @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
+    private(set) var autoFailoverGeneration: Int = 0
     var activeRootTab: Int = 0 {
         didSet { refreshActiveCanvasSourceDesign() }
     }
@@ -421,7 +422,36 @@ final class AppModel {
         if !saved.isEmpty {
             return Set(saved)
         }
+        let failed = failedBrowseUpstreamsBySource[source.id.rawValue] ?? []
+        if let healthyFirst = activeUps.first(where: { !failed.contains($0.id) }) {
+            return Set([healthyFirst.id])
+        }
         return Set([activeUps[0].id])
+    }
+
+    func markSourceHealthy(_ sourceID: SourceID, itemCount: Int? = nil, latencyMs: Int = 0) {
+        let rawKey = sourceID.rawValue
+        sourceHydrationErrors.removeValue(forKey: rawKey)
+        var rec = runtimeRecord(for: sourceID)
+        guard !rec.isPaused else { return }
+        let count = max(itemCount ?? 0, source(byID: sourceID)?.catalog.count ?? 0)
+        guard count > 0 else { return }
+        let currentHealthyCount: Int = {
+            if case .healthy(_, let c) = rec.health { return c }
+            return -1
+        }()
+        if !rec.health.isHealthy || rec.lastError != nil || count > currentHealthyCount {
+            let prevMs: Int = {
+                if case .healthy(let ms, _) = rec.health, ms > 0 { return ms }
+                return 1
+            }()
+            rec.health = .healthy(latencyMs: latencyMs > 0 ? latencyMs : prevMs, itemCount: count)
+            rec.lastError = nil
+            rec.lastUpdatedAt = Date()
+            rec.consecutiveFailures = 0
+            sourceRuntimeByID[rawKey] = rec
+            persistSoon()
+        }
     }
 
     func setSelectedUpstreamIDs(_ ids: Set<String>, for sourceID: SourceID, autoHydrate: Bool = true) {
@@ -3757,6 +3787,7 @@ final class AppModel {
                         self.hydratedUpstreamKeys.insert("\(key)::\(uid)")
                     }
                     self.sourceHydrationErrors.removeValue(forKey: key)
+                    self.markSourceHealthy(sourceID, itemCount: self.sources[idx].catalog.count)
                     self.prewarmLeadingDriveVideos(for: self.sources[idx])
                     return
                 }
@@ -3792,6 +3823,7 @@ final class AppModel {
                 let stamp = self.catalogStamp(for: updated)
                 self.workGroupCache[key] = (stamp, bundle.works, bundle.byID)
                 self.worksByUpstreamCache[key] = (stamp, bundle.byUpstream, bundle.untagged)
+                self.markSourceHealthy(sourceID, itemCount: updated.catalog.count)
                 self.persistSoon()
                 self.prefetchLeadingCovers(for: updated)
                 self.prewarmLeadingDriveVideos(for: updated)
@@ -5079,26 +5111,90 @@ final class AppModel {
         }
     }
 
+    private static let v550TemporarilyDisabledUpstreamIDs: Set<String> = [
+        "meine.music.mf_cctv", "meine.music.mf_spacedj",
+        "vbook-5569c41f64", "vbook-3b874d971f",
+        "hp.x", "hp.telegram",
+        "vbook-29ff9d1364", "vbook-a7e4f5b936", "vbook-cbdaa400ae", "vbook-d54889baae",
+        "vbook-a4ba559219", "vbook-79de9e7560", "vbook-23b9519c7d", "vbook-9ab7a826c5",
+        "vbook-f9d54e6eca", "vbook-6a75009c72", "vbook-7869535e0e", "vbook-a6e6e10d12",
+        "vbook-1f0ea03b49", "vbook-272c809d00", "vbook-f3ebcfe7bd", "vbook-83cfd820f2",
+        "hp.pica", "hp.reddit", "hp.myfans", "hp.fanbox"
+    ]
+
+    func applyV552ReenableAndHealthSelfHeal(flagKey: String = "meine.migrated.v552.restore26Enabled") {
+        var didMutate = false
+        if !UserDefaults.standard.bool(forKey: flagKey) {
+            for sIdx in sources.indices {
+                var changedSource = false
+                for uIdx in sources[sIdx].upstreams.indices {
+                    let uid = sources[sIdx].upstreams[uIdx].id
+                    if Self.v550TemporarilyDisabledUpstreamIDs.contains(uid),
+                       !sources[sIdx].upstreams[uIdx].enabled {
+                        sources[sIdx].upstreams[uIdx].enabled = true
+                        changedSource = true
+                    }
+                }
+                if changedSource {
+                    let sidRaw = sources[sIdx].id.rawValue
+                    invalidateSourceCaches(for: sources[sIdx].id, markDirty: !pendingSplitCatalogIDs.contains(sidRaw))
+                    didMutate = true
+                }
+            }
+            UserDefaults.standard.set(true, forKey: flagKey)
+        }
+
+        for src in sources {
+            var rec = runtimeRecord(for: src.id)
+            guard !rec.isPaused else { continue }
+            if src.upstreams.count > 1 && !src.catalog.isEmpty && (!rec.health.isHealthy || rec.lastError != nil) {
+                rec.health = .healthy(latencyMs: 1, itemCount: src.catalog.count)
+                rec.lastError = nil
+                rec.consecutiveFailures = 0
+                sourceRuntimeByID[src.id.rawValue] = rec
+                didMutate = true
+            }
+        }
+
+        if didMutate {
+            rebuildSourceIndex()
+            persistSoon()
+        }
+    }
+
     func refreshSourceETags(force: Bool = false) async {
-        if didCheckETags && !force { return }
+        let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "0"
+        let buildSyncKey = "meine.lastSyncedCatalogBuildVersion"
+        let buildChanged = UserDefaults.standard.string(forKey: buildSyncKey) != currentBuild
+        if didCheckETags && !force && !buildChanged { return }
         didCheckETags = true
-        if force {
+        let bypassCache = force || buildChanged
+        if bypassCache {
             VaxJSRuntime.shared.clearScriptCache()
             VaxUpstreamEngine.clearDeadHosts()
             MusicFreeJSRuntime.shared.clearScriptCache()
             VBookJSRuntime.clearFastFetchCache()
-            let allVBookZipURLs: [String] = sources.flatMap { src in
-                src.upstreams.compactMap { up -> String? in
-                    guard up.kind == .vbookJS else { return nil }
-                    return up.config["zipURL"]?.string ?? up.config["pluginURL"]?.string
+            if buildChanged {
+                await VBookPackageStore.shared.clearAll()
+            } else {
+                let allVBookZipURLs: [String] = sources.flatMap { src in
+                    src.upstreams.compactMap { up -> String? in
+                        guard up.kind == .vbookJS else { return nil }
+                        return VBookPackageStore.extractZipURL(from: up.config)
+                    }
                 }
-            }
-            for z in Set(allVBookZipURLs) {
-                await VBookPackageStore.shared.invalidate(zipURL: z)
+                for z in Set(allVBookZipURLs) {
+                    await VBookPackageStore.shared.invalidate(zipURL: z)
+                }
             }
         }
         let candidates = sources.filter { $0.updateURL != nil }
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty else {
+            if buildChanged {
+                UserDefaults.standard.set(currentBuild, forKey: buildSyncKey)
+            }
+            return
+        }
         if force {
             activeBackgroundStatus = "Kiểm tra cập nhật nguồn (ETag)…"
         }
@@ -5109,7 +5205,7 @@ final class AppModel {
         let updates: [(SourceID, SourceManifest)] = await withTaskGroup(of: (SourceID, SourceManifest)?.self) { group in
             for source in candidates {
                 group.addTask {
-                    guard let fresh = await SourceAutoUpdater.checkForUpdate(source: source) else { return nil }
+                    guard let fresh = await SourceAutoUpdater.checkForUpdate(source: source, ignoreETag: bypassCache) else { return nil }
                     return (source.id, fresh)
                 }
             }
@@ -5129,7 +5225,7 @@ final class AppModel {
                 invalidateSourceCaches(for: merged.id)
                 let changedZipURLs = (sources[idx].upstreams + merged.upstreams).compactMap { up -> String? in
                     guard up.kind == .vbookJS else { return nil }
-                    return up.config["zipURL"]?.string ?? up.config["pluginURL"]?.string
+                    return VBookPackageStore.extractZipURL(from: up.config)
                 }
                 for z in Set(changedZipURLs) {
                     await VBookPackageStore.shared.invalidate(zipURL: z)
@@ -5139,12 +5235,18 @@ final class AppModel {
                 updatedCount += 1
             }
         }
+        if !updates.isEmpty && buildChanged {
+            UserDefaults.standard.set(currentBuild, forKey: buildSyncKey)
+        }
+        applyV552ReenableAndHealthSelfHeal(flagKey: "meine.migrated.v552.restore26Enabled.postSync")
         if updatedCount > 0 {
             for sid in updatedIDs {
                 reloadActiveBrowseStatesInPlace(for: sid)
             }
             persistSoon()
-            showHUD("Đã cập nhật ngầm \(updatedCount) nguồn mới")
+            if force {
+                showHUD("Đã cập nhật \(updatedCount) nguồn mới")
+            }
         }
     }
 
@@ -5742,13 +5844,28 @@ final class AppModel {
 
         // 2) Remote manifest updateURL (ETag / Stremio manifest.json) — stage merged candidate without premature empty overwrite!
         var stagedManifestFromRemote = false
-        if current.updateURL != nil, let freshRaw = await SourceAutoUpdater.checkForUpdate(source: current) {
+        if current.updateURL != nil, let freshRaw = await SourceAutoUpdater.checkForUpdate(source: current, ignoreETag: showFeedback) {
             let liveExisting = source(byID: sourceID) ?? current
             current = mergeRemoteManifestUpdate(fresh: freshRaw, existing: liveExisting)
             stagedManifestFromRemote = true
+            let zipURLsToInvalidate = (liveExisting.upstreams + current.upstreams).compactMap { up -> String? in
+                guard up.kind == .vbookJS else { return nil }
+                return VBookPackageStore.extractZipURL(from: up.config)
+            }
+            for z in Set(zipURLsToInvalidate) {
+                await VBookPackageStore.shared.invalidate(zipURL: z)
+            }
             if current.upstreams.isEmpty, let idx = sources.firstIndex(where: { $0.id == sourceID }) {
                 invalidateSourceCaches(for: sourceID)
                 sources[idx] = current
+            }
+        } else if showFeedback {
+            let activeZipURLs = current.upstreams.compactMap { up -> String? in
+                guard up.kind == .vbookJS else { return nil }
+                return VBookPackageStore.extractZipURL(from: up.config)
+            }
+            for z in Set(activeZipURLs) {
+                await VBookPackageStore.shared.invalidate(zipURL: z)
             }
         }
 
@@ -5758,11 +5875,17 @@ final class AppModel {
         if !current.upstreams.isEmpty {
             let snapshot = current
             let includeNSFW = effectiveShowNSFW(for: sourceID)
+            let allBrowsable = snapshot.browsableUpstreams(includeNSFW: includeNSFW)
+            if showFeedback,
+               let failedCount = failedBrowseUpstreamsBySource[rawKey]?.count,
+               failedCount >= max(1, allBrowsable.count) {
+                failedBrowseUpstreamsBySource.removeValue(forKey: rawKey)
+            }
             let activeUps = effectiveUpstreamIDs(for: snapshot)
             let usesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: snapshot, includeNSFW: includeNSFW, upstreamIDs: activeUps)
-            let targetUpstreamIDs: Set<String> = usesBrowseTabs ? activeUps : []
+            var targetUpstreamIDs: Set<String> = usesBrowseTabs ? activeUps : []
 
-            let res = await Task.detached(priority: .userInitiated) { () -> (SourceManifest, String?) in
+            var res = await Task.detached(priority: .userInitiated) { () -> (SourceManifest, String?) in
                 CloudHTTPAuthRegistry.shared.registerFromManifest(snapshot)
                 let outcome = await UpstreamRunner.hydrateWithDiagnostics(
                     snapshot,
@@ -5771,6 +5894,45 @@ final class AppModel {
                 )
                 return (outcome.manifest, outcome.errorMessage)
             }.value
+
+            let primaryIncoming: [CatalogItem] = targetUpstreamIDs.isEmpty
+                ? res.0.catalog
+                : res.0.catalog.filter { item in
+                    targetUpstreamIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
+                }
+
+            if usesBrowseTabs && primaryIncoming.isEmpty {
+                for uid in targetUpstreamIDs {
+                    failedBrowseUpstreamsBySource[rawKey, default: []].insert(uid)
+                }
+                let failedSoFar = failedBrowseUpstreamsBySource[rawKey] ?? []
+                var fallbackUps = Array(allBrowsable.filter { !targetUpstreamIDs.contains($0.id) && !failedSoFar.contains($0.id) }.prefix(3))
+                if fallbackUps.isEmpty {
+                    fallbackUps = Array(allBrowsable.filter { !targetUpstreamIDs.contains($0.id) }.prefix(3))
+                }
+                if !fallbackUps.isEmpty {
+                    let fallbackIDs = Set(fallbackUps.map(\.id))
+                    let fbRes = await Task.detached(priority: .userInitiated) { () -> (SourceManifest, String?) in
+                        let outcome = await UpstreamRunner.hydrateWithDiagnostics(
+                            snapshot,
+                            includeNSFW: includeNSFW,
+                            upstreamIDs: fallbackIDs
+                        )
+                        return (outcome.manifest, outcome.errorMessage)
+                    }.value
+                    let fbIncoming = fbRes.0.catalog.filter { item in
+                        fallbackIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
+                    }
+                    if !fbIncoming.isEmpty {
+                        res = fbRes
+                        targetUpstreamIDs = fallbackIDs
+                        if (activeUpstreamIDsBySource[rawKey] ?? []).isEmpty {
+                            autoFailoverGeneration &+= 1
+                        }
+                    }
+                }
+            }
+
             anyUpstreamError = res.1
 
             if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
@@ -5785,6 +5947,9 @@ final class AppModel {
                         incomingCatalog.contains { Self.itemMatchesUpstream($0, upstreamID: uid) }
                     }
                 )
+                for uid in succeededUpstreamIDs {
+                    failedBrowseUpstreamsBySource[rawKey]?.remove(uid)
+                }
                 let failedAndEmpty = (res.1 != nil && incomingCatalog.isEmpty && !live.catalog.isEmpty)
                 if !failedAndEmpty {
                     var merged = res.0
@@ -5836,10 +6001,21 @@ final class AppModel {
         let delta = finalCount - prevCount
 
         rec.lastCheckedAt = Date()
-        if let err = anyUpstreamError {
-            rec.health = .unreachable(httpCode: nil, message: err)
-            rec.lastError = err
-            rec.consecutiveFailures += 1
+        if didReplaceCatalog && finalCount > 0 {
+            anyUpstreamError = nil
+            rec.lastUpdatedAt = Date()
+            rec.health = .healthy(latencyMs: ms, itemCount: finalCount)
+            rec.lastError = nil
+            rec.consecutiveFailures = 0
+        } else if let err = anyUpstreamError {
+            if current.upstreams.count > 1 && finalCount > 0 {
+                rec.health = .degraded(message: err)
+                rec.lastError = err
+            } else {
+                rec.health = .unreachable(httpCode: nil, message: err)
+                rec.lastError = err
+                rec.consecutiveFailures += 1
+            }
         } else if finalCount == 0 && !current.upstreams.isEmpty {
             rec.health = .degraded(message: "Chưa tải được mục nào — hãy thử mở WebView hoặc Chẩn đoán")
             rec.lastError = "0 mục trả về từ nguồn"
@@ -6908,6 +7084,13 @@ final class AppModel {
                 }
                 browseStates[key] = st
                 paintedCache = true
+                if !pendingSplitCatalogIDs.contains(sourceID.rawValue),
+                   let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+                   sources[sIdx].catalog.isEmpty {
+                    sources[sIdx].catalog = cachedItems
+                    invalidateSourceCaches(for: sourceID)
+                }
+                markSourceHealthy(sourceID, itemCount: cachedItems.count)
                 let covers = cachedItems.compactMap(\.coverURL).prefix(12)
                 CoverImagePipeline.prefetch(urls: Array(covers), maxPixelSize: 360)
                 if !cached.isStale {
@@ -7016,6 +7199,22 @@ final class AppModel {
 
         var st = browseStates[key] ?? SourceBrowseState()
         st.isLoading = false
+        if reset && chosenGenres.isEmpty && targetPage == 1 && result.items.isEmpty && !paintedCache,
+           (activeUpstreamIDsBySource[sourceID.rawValue] ?? []).isEmpty,
+           upstreamIDs.count == 1,
+           let failedID = upstreamIDs.first,
+           (failedBrowseUpstreamsBySource[sourceID.rawValue]?.count ?? 0) < 3 {
+            failedBrowseUpstreamsBySource[sourceID.rawValue, default: []].insert(failedID)
+            let nextUps = effectiveUpstreamIDs(for: src)
+            if !nextUps.isEmpty && nextUps != upstreamIDs {
+                st.errorMessage = nil
+                browseStates[key] = st
+                activeBrowseTasks.removeValue(forKey: key)
+                autoFailoverGeneration &+= 1
+                loadBrowseTab(sourceID: sourceID, upstreamIDs: nextUps, sort: chosenSort, reset: true)
+                return
+            }
+        }
         if let err = result.error, result.items.isEmpty {
             st.errorMessage = err
         } else if reset && chosenGenres.isEmpty && result.items.isEmpty && result.error == nil {
@@ -7033,6 +7232,13 @@ final class AppModel {
                 for id in upstreamIDs {
                     failedBrowseUpstreamsBySource[sourceID.rawValue]?.remove(id)
                 }
+                if !pendingSplitCatalogIDs.contains(sourceID.rawValue),
+                   let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+                   sources[sIdx].catalog.isEmpty {
+                    sources[sIdx].catalog = groupedPayload.mergedItems
+                    invalidateSourceCaches(for: sourceID)
+                }
+                markSourceHealthy(sourceID, itemCount: groupedPayload.mergedItems.count)
             }
             st.items = groupedPayload.mergedItems
             st.works = groupedPayload.works
@@ -8372,6 +8578,7 @@ final class AppModel {
                 }
                 self.pendingSplitCatalogIDs.removeAll()
                 self.loadingSplitCatalogIDs.removeAll()
+                self.applyV552ReenableAndHealthSelfHeal()
 
                 // If the user switched to an empty non-browse-tab dynamic source while Phase 2a was running, hydrate it immediately.
                 if let active = self.selectedHomeSource, active.hasDynamicUpstream {
@@ -8392,10 +8599,41 @@ final class AppModel {
                     }
                 }
                 await self.upgradeLegacyExpiringCloudSourcesIfNeeded()
+                Task(priority: .utility) { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    let emptyIDs = self.sources.filter { src in
+                        !self.runtimeRecord(for: src.id).isPaused
+                            && src.hasDynamicUpstream
+                            && src.catalog.isEmpty
+                            && src.id != self.selectedHomeSource?.id
+                    }.prefix(4).map(\.id)
+                    for sid in emptyIDs {
+                        guard !Task.isCancelled else { break }
+                        if self.source(byID: sid)?.catalog.isEmpty == true {
+                            _ = await self.updateSource(sid, showFeedback: false)
+                        }
+                    }
+                }
             }
         } else {
+            applyV552ReenableAndHealthSelfHeal()
             Task(priority: .utility) { [weak self] in
                 await self?.upgradeLegacyExpiringCloudSourcesIfNeeded()
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let emptyIDs = self.sources.filter { src in
+                    !self.runtimeRecord(for: src.id).isPaused
+                        && src.hasDynamicUpstream
+                        && src.catalog.isEmpty
+                        && src.id != self.selectedHomeSource?.id
+                }.prefix(4).map(\.id)
+                for sid in emptyIDs {
+                    guard !Task.isCancelled else { break }
+                    if self.source(byID: sid)?.catalog.isEmpty == true {
+                        _ = await self.updateSource(sid, showFeedback: false)
+                    }
+                }
             }
         }
 

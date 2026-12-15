@@ -500,8 +500,12 @@ struct LoadedVBookPackage: Sendable {
 actor VBookPackageStore {
     static let shared = VBookPackageStore()
 
+    private static let buildStampDefaultsKey = "meine.vbookPkgCache.buildVersion"
+    private static let diskFreshTTLSeconds: TimeInterval = 21_600
+
     private var memory: [String: LoadedVBookPackage] = [:]
     private var inFlight: [String: Task<LoadedVBookPackage?, Never>] = [:]
+    private var didCheckBuildStamp = false
 
     private let rootDir: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -510,6 +514,35 @@ actor VBookPackageStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
+
+    nonisolated static func extractZipURL(from config: JSONValue) -> String? {
+        for key in ["pluginZipURL", "zipURL", "pluginURL", "url", "path"] {
+            if let s = config[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !s.isEmpty {
+                return s
+            }
+        }
+        return nil
+    }
+
+    func clearAll() {
+        memory.removeAll()
+        for (_, task) in inFlight { task.cancel() }
+        inFlight.removeAll()
+        try? FileManager.default.removeItem(at: rootDir)
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+    }
+
+    private func ensureBuildVersionFresh() {
+        guard !didCheckBuildStamp else { return }
+        didCheckBuildStamp = true
+        let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "0"
+        let savedBuild = UserDefaults.standard.string(forKey: Self.buildStampDefaultsKey)
+        if savedBuild != currentBuild {
+            clearAll()
+            UserDefaults.standard.set(currentBuild, forKey: Self.buildStampDefaultsKey)
+        }
+    }
 
     func invalidate(zipURL: String) {
         let clean = VBookRepoParser.normalizeGitHubZipURL(zipURL)
@@ -523,6 +556,7 @@ actor VBookPackageStore {
     }
 
     func loadPackage(fromZipURL rawURL: String, inlineScripts: [String: String]? = nil, inlineManifest: VBookPluginManifest? = nil) async -> LoadedVBookPackage? {
+        ensureBuildVersionFresh()
         if let inlineManifest, let inlineScripts, !inlineScripts.isEmpty {
             let pid = StableHash.sha256Hex(of: inlineManifest.metadata.name + (inlineManifest.metadata.source ?? ""))
             return LoadedVBookPackage(pluginID: pid, manifest: inlineManifest, scripts: inlineScripts)
@@ -534,113 +568,133 @@ actor VBookPackageStore {
         if let existing = inFlight[key] { return await existing.value }
 
         let dir = rootDir.appendingPathComponent(key, isDirectory: true)
+        let manifestFile = dir.appendingPathComponent("plugin.json")
+        if let diskPkg = Self.readPackageFromDisk(dir: dir, pluginID: key) {
+            memory[key] = diskPkg
+            let mdate = (try? FileManager.default.attributesOfItem(atPath: manifestFile.path)[.modificationDate] as? Date) ?? .distantPast
+            if Date().timeIntervalSince(mdate) >= Self.diskFreshTTLSeconds {
+                Task.detached(priority: .utility) {
+                    if let refreshed = await Self.downloadAndExtractPackage(clean: clean, rawURL: rawURL, key: key, dir: dir) {
+                        await VBookPackageStore.shared.storeRefreshedPackage(key: key, pkg: refreshed)
+                    }
+                }
+            }
+            return diskPkg
+        }
+
         let task = Task.detached(priority: .userInitiated) { () -> LoadedVBookPackage? in
-            if let diskPkg = Self.readPackageFromDisk(dir: dir, pluginID: key) {
-                return diskPkg
-            }
-            guard let url = URL(string: clean) else { return nil }
-            if url.isFileURL {
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                    if let folderPkg = Self.readPackageFromDisk(dir: url, pluginID: key) {
-                        return folderPkg
-                    }
-                }
-            }
-            let zipData: Data
-            if url.isFileURL {
-                guard let d = try? Data(contentsOf: url) else { return nil }
-                zipData = d
-            } else {
-                var candURLs = MeineFastCDN.edgeAcceleratedURLs(for: clean, preferOrigin: false)
-                let trimmedOrig = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedOrig.isEmpty && !candURLs.contains(trimmedOrig) {
-                    candURLs.append(trimmedOrig)
-                }
-                let validURLs = candURLs.compactMap(URL.init(string:))
-                let downloaded: Data? = await withTaskGroup(of: Data?.self) { group in
-                    for (idx, candURL) in validURLs.enumerated() {
-                        group.addTask {
-                            if idx > 0 {
-                                try? await Task.sleep(nanoseconds: UInt64(idx) * 350_000_000)
-                                if Task.isCancelled { return nil }
-                            }
-                            var req = URLRequest(url: candURL)
-                            req.timeoutInterval = 6.0
-                            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                            MeineFastCDN.applyFastTransport(to: &req)
-                            if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                               d.count >= 32 {
-                                return d
-                            }
-                            return nil
-                        }
-                    }
-                    for await res in group {
-                        if let res {
-                            group.cancelAll()
-                            return res
-                        }
-                    }
-                    return nil
-                }
-                guard let downloaded else { return nil }
-                zipData = downloaded
-            }
-
-            guard let entries = try? ZIPStreamArchive.indexEntries(in: zipData) else { return nil }
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-            var rawScripts: [(normPath: String, fileName: String, data: Data)] = []
-            var manifestData: Data?
-
-            for entry in entries where !entry.isDirectory && !entry.isSystemJunk {
-                let normPath = entry.name.replacingOccurrences(of: "\\", with: "/")
-                let fileName = (normPath as NSString).lastPathComponent
-                if fileName == "plugin.json", manifestData == nil {
-                    if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData) {
-                        manifestData = d
-                        try? d.write(to: dir.appendingPathComponent("plugin.json"), options: .atomic)
-                    }
-                } else if fileName.lowercased().hasSuffix(".js") {
-                    if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData) {
-                        rawScripts.append((normPath, fileName, d))
-                    }
-                }
-            }
-
-            guard let manifestData,
-                  let manifest = try? JSONDecoder().decode(VBookPluginManifest.self, from: manifestData) else {
-                return nil
-            }
-
-            let srcURL = manifest.metadata.source ?? ""
-            let author = manifest.metadata.author ?? ""
-            let declaredEncrypt = manifest.metadata.encrypt ?? false
-            var scripts: [String: String] = [:]
-            let srcDir = dir.appendingPathComponent("src", isDirectory: true)
-            try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
-
-            for item in rawScripts {
-                let rawText = String(data: item.data, encoding: .utf8) ?? String(data: item.data, encoding: .isoLatin1) ?? ""
-                let code = Self.decryptEncryptedVBookScriptIfNeeded(rawText, source: srcURL, author: author, forceAttempt: declaredEncrypt)
-                scripts[item.fileName] = code
-                if let srcRange = item.normPath.range(of: "src/") {
-                    let rel = String(item.normPath[srcRange.lowerBound...])
-                    scripts[rel] = code
-                }
-                if let outData = code.data(using: .utf8) {
-                    try? outData.write(to: srcDir.appendingPathComponent(item.fileName), options: .atomic)
-                }
-            }
-            return LoadedVBookPackage(pluginID: key, manifest: manifest, scripts: scripts)
+            await Self.downloadAndExtractPackage(clean: clean, rawURL: rawURL, key: key, dir: dir)
         }
         inFlight[key] = task
         let result = await task.value
         inFlight.removeValue(forKey: key)
         if let result { memory[key] = result }
         return result
+    }
+
+    private func storeRefreshedPackage(key: String, pkg: LoadedVBookPackage) {
+        memory[key] = pkg
+    }
+
+    private nonisolated static func downloadAndExtractPackage(clean: String, rawURL: String, key: String, dir: URL) async -> LoadedVBookPackage? {
+        guard let url = URL(string: clean) else { return nil }
+        if url.isFileURL {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                if let folderPkg = Self.readPackageFromDisk(dir: url, pluginID: key) {
+                    return folderPkg
+                }
+            }
+        }
+        let zipData: Data
+        if url.isFileURL {
+            guard let d = try? Data(contentsOf: url) else { return nil }
+            zipData = d
+        } else {
+            let preferOrigin = clean.lowercased().contains("maymayne/meine-ios")
+            var candURLs = MeineFastCDN.edgeAcceleratedURLs(for: clean, preferOrigin: preferOrigin)
+            let trimmedOrig = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedOrig.isEmpty && !candURLs.contains(trimmedOrig) {
+                candURLs.append(trimmedOrig)
+            }
+            let validURLs = candURLs.compactMap(URL.init(string:))
+            let downloaded: Data? = await withTaskGroup(of: Data?.self) { group in
+                for (idx, candURL) in validURLs.enumerated() {
+                    group.addTask {
+                        if idx > 0 {
+                            try? await Task.sleep(nanoseconds: UInt64(idx) * 280_000_000)
+                            if Task.isCancelled { return nil }
+                        }
+                        var req = URLRequest(url: candURL)
+                        req.timeoutInterval = 6.5
+                        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                        MeineFastCDN.applyFastTransport(to: &req)
+                        if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                           (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                           d.count >= 32 {
+                            return d
+                        }
+                        return nil
+                    }
+                }
+                for await res in group {
+                    if let res {
+                        group.cancelAll()
+                        return res
+                    }
+                }
+                return nil
+            }
+            guard let downloaded else { return nil }
+            zipData = downloaded
+        }
+
+        guard let entries = try? ZIPStreamArchive.indexEntries(in: zipData) else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        var rawScripts: [(normPath: String, fileName: String, data: Data)] = []
+        var manifestData: Data?
+
+        for entry in entries where !entry.isDirectory && !entry.isSystemJunk {
+            let normPath = entry.name.replacingOccurrences(of: "\\", with: "/")
+            let fileName = (normPath as NSString).lastPathComponent
+            if fileName == "plugin.json", manifestData == nil {
+                if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData) {
+                    manifestData = d
+                    try? d.write(to: dir.appendingPathComponent("plugin.json"), options: .atomic)
+                }
+            } else if fileName.lowercased().hasSuffix(".js") {
+                if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData) {
+                    rawScripts.append((normPath, fileName, d))
+                }
+            }
+        }
+
+        guard let manifestData,
+              let manifest = try? JSONDecoder().decode(VBookPluginManifest.self, from: manifestData) else {
+            return nil
+        }
+
+        let srcURL = manifest.metadata.source ?? ""
+        let author = manifest.metadata.author ?? ""
+        let declaredEncrypt = manifest.metadata.encrypt ?? false
+        var scripts: [String: String] = [:]
+        let srcDir = dir.appendingPathComponent("src", isDirectory: true)
+        try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+
+        for item in rawScripts {
+            let rawText = String(data: item.data, encoding: .utf8) ?? String(data: item.data, encoding: .isoLatin1) ?? ""
+            let code = Self.decryptEncryptedVBookScriptIfNeeded(rawText, source: srcURL, author: author, forceAttempt: declaredEncrypt)
+            scripts[item.fileName] = code
+            if let srcRange = item.normPath.range(of: "src/") {
+                let rel = String(item.normPath[srcRange.lowerBound...])
+                scripts[rel] = code
+            }
+            if let outData = code.data(using: .utf8) {
+                try? outData.write(to: srcDir.appendingPathComponent(item.fileName), options: .atomic)
+            }
+        }
+        return LoadedVBookPackage(pluginID: key, manifest: manifest, scripts: scripts)
     }
 
     private nonisolated static func readPackageFromDisk(dir: URL, pluginID: String) -> LoadedVBookPackage? {

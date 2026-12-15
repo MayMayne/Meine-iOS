@@ -521,7 +521,7 @@ enum MeineNetwork {
         cfg.requestCachePolicy = .useProtocolCachePolicy
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.httpMaximumConnectionsPerHost = 24
         cfg.httpShouldUsePipelining = true
         cfg.allowsExpensiveNetworkAccess = true
         cfg.allowsConstrainedNetworkAccess = true
@@ -539,8 +539,8 @@ enum MeineNetwork {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 6
-        cfg.httpShouldUsePipelining = false
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpShouldUsePipelining = true
         cfg.allowsExpensiveNetworkAccess = true
         cfg.allowsConstrainedNetworkAccess = true
         cfg.timeoutIntervalForRequest = 20
@@ -556,7 +556,7 @@ enum MeineNetwork {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 14
+        cfg.httpMaximumConnectionsPerHost = 20
         cfg.httpShouldUsePipelining = true
         cfg.allowsExpensiveNetworkAccess = true
         cfg.allowsConstrainedNetworkAccess = true
@@ -9972,24 +9972,27 @@ enum ETagDecision {
 
 /// Single-RTT background source updater using conditional HTTP GET + If-None-Match (ETag) & zero-copy Data decode.
 enum SourceAutoUpdater {
-    static func checkForUpdate(source: SourceManifest) async -> SourceManifest? {
+    static func checkForUpdate(source: SourceManifest, ignoreETag: Bool = false) async -> SourceManifest? {
         guard let updateURL = source.updateURL else { return nil }
-        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: updateURL.absoluteString, preferOrigin: false)
+        let candidates = MeineFastCDN.edgeAcceleratedURLs(for: updateURL.absoluteString, preferOrigin: true)
         for cand in candidates {
             guard let url = URL(string: cand) else { continue }
             var getReq = URLRequest(url: url)
             getReq.timeoutInterval = 18
+            if ignoreETag {
+                getReq.cachePolicy = .reloadIgnoringLocalCacheData
+            }
             MeineFastCDN.applyFastTransport(to: &getReq)
-            if let etag = source.etag, !etag.isEmpty {
+            if !ignoreETag, let etag = source.etag, !etag.isEmpty {
                 getReq.setValue(etag, forHTTPHeaderField: "If-None-Match")
             }
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: getReq),
                   let http = resp as? HTTPURLResponse else {
                 continue
             }
-            if ETagDecision.isUnchanged(status: http.statusCode) { return nil }
+            if !ignoreETag, ETagDecision.isUnchanged(status: http.statusCode) { return nil }
             let serverETag = http.value(forHTTPHeaderField: "ETag")
-            if let serverETag, !serverETag.isEmpty, serverETag == source.etag { return nil }
+            if !ignoreETag, let serverETag, !serverETag.isEmpty, serverETag == source.etag { return nil }
             guard ETagDecision.shouldReplace(status: http.statusCode),
                   var fresh = try? SourceImporter.decode(data: data) else {
                 continue
@@ -11474,7 +11477,7 @@ enum UpstreamRunner {
                 let idx = nextIdx
                 let upstream = activeList[idx]
                 nextIdx += 1
-                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : 12.0
+                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 28.0 : 22.0
                 group.addTask {
                     let raced = await UpstreamRunner.withHardTimeout(
                         seconds: deadlineSeconds,

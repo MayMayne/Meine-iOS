@@ -22,12 +22,13 @@
       "category": "Truyện chữ",
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_novel.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/khotruyen/khotruyen_novel.zip",
         "sourceURL": "https://api.khotruyen.site",
         "baseURL": "https://api.khotruyen.site",
         "defaultKind": "novel",
         "lang": "vi",
-        "sourceName": "KhoTruyện · Truyện Chữ (API VI)"
+        "sourceName": "KhoTruyện · Truyện Chữ (API VI)",
+        "version": "2"
       },
       "isNSFW": false
     },

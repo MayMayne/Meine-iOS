@@ -8031,10 +8031,28 @@ enum MeineFastCDN {
         return out
     }
 
-    static func applyFastTransport(to request: inout URLRequest) {
+    nonisolated static func isHTTP3CapableHost(_ rawHost: String?) -> Bool {
+        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else { return false }
+        if host == "cdn.jsdelivr.net"
+            || host == "cdnjs.cloudflare.com"
+            || host.hasSuffix(".workers.dev")
+            || host.hasSuffix(".pages.dev")
+            || host.hasSuffix(".r2.dev")
+            || host.hasSuffix("khotruyen.site")
+            || host.hasSuffix("phimapi.com")
+            || host.hasSuffix("ophim1.com")
+            || host.hasSuffix("nguonc.com")
+            || host.hasSuffix("otruyenapi.com")
+            || host.contains("cuutruyen") {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func applyFastTransport(to request: inout URLRequest) {
         if let url = request.url, url.scheme?.lowercased() == "https",
-           let host = url.host?.lowercased(),
-           (host == "cdn.jsdelivr.net" || host == "cdnjs.cloudflare.com") {
+           isHTTP3CapableHost(url.host) {
             request.assumesHTTP3Capable = true
         }
         // IMPORTANT: Do NOT set `Accept-Encoding` manually on `URLRequest` — setting it disables

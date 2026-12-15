@@ -1307,6 +1307,15 @@ struct HomeView: View {
                     selectedUpstreamIDs.removeAll()
                 }
             }
+            .onChange(of: app.autoFailoverGeneration) { _, _ in
+                if let active = app.selectedHomeSource,
+                   (app.activeUpstreamIDsBySource[active.id.rawValue] ?? []).isEmpty {
+                    let nextUps = app.effectiveUpstreamIDs(for: active)
+                    if !nextUps.isEmpty && nextUps != selectedUpstreamIDs {
+                        selectedUpstreamIDs = nextUps
+                    }
+                }
+            }
             .onChange(of: app.pendingCrossSourceSearch, initial: true) { _, pendingQuery in
                 guard let pendingQuery = pendingQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !pendingQuery.isEmpty else { return }

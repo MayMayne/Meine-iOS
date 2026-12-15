@@ -12605,4 +12605,128 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(healthy.shortLabel, "Hoạt động")
         XCTAssertNil(healthy.detailMessage)
     }
+
+    func testV552StreamingPrewarmAndHealthFailoverAndCacheExtraction() throws {
+        // 1. MeineFastCDN HTTP/3 QUIC host detection
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("cdn.jsdelivr.net"))
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("khotruyen.site"))
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("phimapi.com"))
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("proxy.workers.dev"))
+        XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost("127.0.0.1"))
+        XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost(nil))
+
+        // 2. VBookPackageStore.extractZipURL prioritizes pluginZipURL (used by 100% of Meine catalog bundles)
+        let cfgPluginZip: JSONValue = .object([
+            "pluginZipURL": .string("https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/khotruyen/khotruyen_novel.zip"),
+            "zipURL": .string("https://old.example.com/fallback.zip")
+        ])
+        XCTAssertEqual(
+            VBookPackageStore.extractZipURL(from: cfgPluginZip),
+            "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/khotruyen/khotruyen_novel.zip"
+        )
+        let cfgLegacyZip: JSONValue = .object([
+            "zipURL": .string("  https://example.com/legacy_plugin.zip  ")
+        ])
+        XCTAssertEqual(
+            VBookPackageStore.extractZipURL(from: cfgLegacyZip),
+            "https://example.com/legacy_plugin.zip"
+        )
+        XCTAssertNil(VBookPackageStore.extractZipURL(from: .object(["pluginZipURL": .string("   ")])))
+
+        // 3. HLSPlaylistSegmentTableParser.pickInitialVideoVariant picks highest video tier <= 4.8 Mbps & skips audio-only codecs
+        let masterM3U8 = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"
+        audio_only.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.64001f,mp4a.40.2"
+        720p/index.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=3600000,CODECS="avc1.640028,mp4a.40.2"
+        1080p/index.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=8500000,CODECS="avc1.640033,mp4a.40.2"
+        4k/index.m3u8
+        """
+        let masterBase = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/master.m3u8"))
+        let chosenInitial = HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: masterM3U8, baseURL: masterBase)
+        XCTAssertEqual(chosenInitial?.absoluteString, "https://cdn.stream.example/vod/1080p/index.m3u8")
+
+        // 4. MeineHLSResourceLoader.nextSegmentURL(after:) N+1 lookahead
+        let mediaM3U8 = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:4
+        #EXTINF:4.0,
+        https://cdn.stream.example/vod/1080p/seg0.ts
+        #EXTINF:4.0,
+        https://cdn.stream.example/vod/1080p/seg1.ts
+        #EXTINF:4.0,
+        https://cdn.stream.example/vod/1080p/seg2.ts
+        #EXT-X-ENDLIST
+        """
+        let mediaURL = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/1080p/index.m3u8"))
+        let segTable = try XCTUnwrap(HLSPlaylistSegmentTableParser.buildTable(
+            cleanedPlaylist: mediaM3U8,
+            rawPreCleanPlaylist: mediaM3U8,
+            playlistURL: mediaURL,
+            baseURL: mediaURL,
+            headers: [:]
+        ))
+        MeineHLSResourceLoader.shared.recordSegmentTable(segTable)
+        let seg0 = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/1080p/seg0.ts"))
+        let seg1 = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/1080p/seg1.ts"))
+        let seg2 = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/1080p/seg2.ts"))
+        XCTAssertEqual(MeineHLSResourceLoader.shared.nextSegmentURL(after: seg0), seg1)
+        XCTAssertEqual(MeineHLSResourceLoader.shared.nextSegmentURL(after: seg1), seg2)
+        XCTAssertNil(MeineHLSResourceLoader.shared.nextSegmentURL(after: seg2))
+
+        // 5. HLSHotSegmentCache LRU cap (maxSegments == 12) + disguised PNG MPEG-TS stripping vs encrypted AES-128 preservation
+        HLSHotSegmentCache.shared.clear()
+        defer { HLSHotSegmentCache.shared.clear() }
+
+        for idx in 0..<15 {
+            let u = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_\(idx).ts"))
+            var payload = Data(repeating: 0x00, count: 188 * 4)
+            for p in 0..<4 { payload[p * 188] = 0x47 }
+            HLSHotSegmentCache.shared.storeSegmentDirect(url: u, data: payload, contentType: "video/mp2t")
+        }
+        XCTAssertEqual(HLSHotSegmentCache.shared.cachedSegmentCount, HLSHotSegmentCache.maxSegments)
+        let evictedURL = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_0.ts"))
+        let keptURL = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_14.ts"))
+        XCTAssertNil(HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: evictedURL))
+        if case .cached(let keptSeg)? = HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: keptURL) {
+            XCTAssertEqual(keptSeg.data.count, 188 * 4)
+        } else {
+            XCTFail("Expected hot_14.ts to remain cached in HLSHotSegmentCache")
+        }
+
+        // Verify PNG-disguised MPEG-TS header stripping on unencrypted cached segments & 16-byte preservation on encrypted segments
+        var fakePNGPlusTS = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52])
+        var fourTSPackets = Data(repeating: 0xAA, count: 188 * 4)
+        for p in 0..<4 { fourTSPackets[p * 188] = 0x47 }
+        fakePNGPlusTS.append(fourTSPackets)
+
+        let disguisedSeg = HLSHotSegmentCache.CachedSegment(data: fakePNGPlusTS, contentType: "image/png", fetchedAt: Date())
+        let unencPacket = LocalMediaHeaderProxy.buildCachedSegmentHTTPPacket(
+            segment: disguisedSeg,
+            upstreamURL: try XCTUnwrap(URL(string: "https://cdn.stream.example/seg0.png")),
+            isEncrypted: false,
+            isFMP4: false
+        )
+        let sep = Data("\r\n\r\n".utf8)
+        let unencSepRange = try XCTUnwrap(unencPacket.range(of: sep))
+        let unencHeader = String(data: unencPacket.subdata(in: 0..<unencSepRange.lowerBound), encoding: .utf8) ?? ""
+        let unencBody = unencPacket.subdata(in: unencSepRange.upperBound..<unencPacket.count)
+        XCTAssertTrue(unencHeader.contains("Content-Type: video/mp2t"))
+        XCTAssertEqual(unencBody.count, 188 * 4, "Fake 16-byte PNG prefix must be stripped on unencrypted TS segment")
+        XCTAssertEqual(unencBody.first, 0x47)
+
+        let encPacket = LocalMediaHeaderProxy.buildCachedSegmentHTTPPacket(
+            segment: disguisedSeg,
+            upstreamURL: try XCTUnwrap(URL(string: "https://cdn.stream.example/seg0.png")),
+            isEncrypted: true,
+            isFMP4: false
+        )
+        let encSepRange = try XCTUnwrap(encPacket.range(of: sep))
+        let encBody = encPacket.subdata(in: encSepRange.upperBound..<encPacket.count)
+        XCTAssertEqual(encBody.count, fakePNGPlusTS.count, "Encrypted AES-128 segment bytes must never be stripped")
+    }
 }

@@ -22,12 +22,13 @@
       "category": "Truyện tranh",
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_manga.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/khotruyen/khotruyen_manga.zip",
         "sourceURL": "https://api.khotruyen.site",
         "baseURL": "https://api.khotruyen.site",
         "defaultKind": "manga",
         "lang": "vi",
-        "sourceName": "KhoTruyện · Truyện Tranh (API VI)"
+        "sourceName": "KhoTruyện · Truyện Tranh (API VI)",
+        "version": "2"
       },
       "isNSFW": false
     },
@@ -809,13 +810,14 @@
       "category": "Truyện tranh 18+",
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/khotruyen/khotruyen_hentai.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/khotruyen/khotruyen_hentai.zip",
         "sourceURL": "https://api.khotruyen.site",
         "baseURL": "https://api.khotruyen.site",
         "defaultKind": "manga",
         "lang": "vi",
         "sourceName": "KhoTruyện · Hentai 18+ (API)",
-        "nsfw": true
+        "nsfw": true,
+        "version": "2"
       },
       "isNSFW": true
     },

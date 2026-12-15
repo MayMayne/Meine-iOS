@@ -322,16 +322,30 @@ struct SourceManagerView: View {
                                     .opacity(runtime.isPaused ? 0.45 : 1.0)
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Text(source.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(runtime.isPaused ? .secondary : .primary)
-                                            .lineLimit(2)
-                                            .fixedSize(horizontal: false, vertical: true)
+                                    Text(source.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(runtime.isPaused ? .secondary : .primary)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(healthColor(for: runtime))
+                                            .frame(width: 7, height: 7)
+                                        let displayCount: Int = {
+                                            if case .healthy(_, let hc) = runtime.health {
+                                                return max(source.catalog.count, hc)
+                                            }
+                                            return source.catalog.count
+                                        }()
+                                        Text(runtime.isPaused ? "Tạm dừng" : "\(displayCount) mục · \(methodLabel)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                             .layoutPriority(1)
                                         if source.hasNSFWUpstreams {
                                             Text("18+")
-                                                .font(.caption2.weight(.bold))
+                                                .font(.system(size: 10, weight: .bold))
                                                 .foregroundStyle(.red)
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
@@ -344,16 +358,6 @@ struct SourceManagerView: View {
                                                 .foregroundStyle(app.theme.warningColor)
                                                 .fixedSize()
                                         }
-                                    }
-
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .fill(healthColor(for: runtime))
-                                            .frame(width: 7, height: 7)
-                                        Text(runtime.isPaused ? "Tạm dừng" : "\(source.catalog.count) mục · \(methodLabel)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
                                     }
 
                                     if !runtime.isPaused, !runtime.health.isHealthy,

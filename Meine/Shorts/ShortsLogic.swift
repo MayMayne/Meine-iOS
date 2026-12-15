@@ -946,7 +946,8 @@ final class ShortsPlayerPool {
             let hlsHeaders = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
             if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(for: hlsInputURL, headers: hlsHeaders, cleanAds: true, assumeHLS: true) {
                 let item = AVPlayerItem(asset: hlsAsset)
-                item.preferredForwardBufferDuration = 6
+                item.preferredForwardBufferDuration = 2.0
+                item.preferredPeakBitRate = 4_800_000
                 return BuiltShortItem(
                     asset: hlsAsset,
                     item: item,
@@ -978,7 +979,7 @@ final class ShortsPlayerPool {
             )
             asset.resourceLoader.setDelegate(loader, queue: loaderQueue)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 4
+            item.preferredForwardBufferDuration = 2.0
             return BuiltShortItem(
                 asset: asset,
                 item: item,
@@ -1007,7 +1008,7 @@ final class ShortsPlayerPool {
                 if relayed.host == "127.0.0.1" {
                     let asset = AVURLAsset(url: relayed)
                     let item = AVPlayerItem(asset: asset)
-                    item.preferredForwardBufferDuration = 4
+                    item.preferredForwardBufferDuration = 2.0
                     let lockTap = baseTapLockout || Self.shouldLockOutAudioTap(url: relayed, upstreamURL: headerTarget, assetURL: relayed, mimeType: mimeType)
                     return BuiltShortItem(
                         asset: asset,
@@ -1025,7 +1026,7 @@ final class ShortsPlayerPool {
         let assetOptions = CloudHTTPAuthRegistry.shared.avAssetOptions(for: headerTarget)
         let asset = AVURLAsset(url: url, options: assetOptions.isEmpty ? nil : assetOptions)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = isHLS ? 6 : 4
+        item.preferredForwardBufferDuration = isHLS ? 2.5 : 2.0
         let lockTap = baseTapLockout || Self.shouldLockOutAudioTap(url: url, upstreamURL: headerTarget, assetURL: asset.url, mimeType: mimeType)
         return BuiltShortItem(
             asset: asset,
@@ -1328,8 +1329,11 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
     private override init() {
         super.init()
         let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 6
-        cfg.timeoutIntervalForRequest = 25
+        cfg.networkServiceType = .avStreaming
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpShouldUsePipelining = true
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 120
         self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }

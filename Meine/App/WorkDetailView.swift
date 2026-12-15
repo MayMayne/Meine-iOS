@@ -1291,11 +1291,11 @@ struct WorkDetailView: View {
         prewarmMangaTask?.cancel()
         prewarmMangaTask = nil
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
-        prewarmMangaTask = Task.detached(priority: .utility) {
+        prewarmMangaTask = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return }
             let pages = await MangaChapterPageResolver.resolvePages(for: chapter, source: source)
             guard !Task.isCancelled else { return }
-            MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
+            MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 4)
         }
     }
 
@@ -1308,11 +1308,11 @@ struct WorkDetailView: View {
         let profile: CloudMediaChunkBuffer.StreamProfile = (item.kind == .music) ? .audio : .video
         if profile == .video {
             LocalMediaHeaderProxy.shared.startListenerInBackground()
-            Task(priority: .utility) {
-                try? await Task.sleep(for: .milliseconds(120))
+            Task(priority: .userInitiated) {
+                try? await Task.sleep(for: .milliseconds(30))
                 guard !PlaybackBandwidthGate.isActive else { return }
                 await LocalMediaHeaderProxy.shared.prewarmListener()
-                await EpisodeStreamPrewarmCache.shared.prewarm(item: item)
+                await EpisodeStreamPrewarmCache.shared.prewarm(item: item, prewarmHLS: true)
             }
         }
 

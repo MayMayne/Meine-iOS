@@ -850,12 +850,12 @@ actor MangaRingBufferCache {
 
     /// Quietly downloads the first 1–2 chapter pages into `MangaPageDiskCache` via `MangaPageDownloadCoordinator`
     /// so tapping Read immediately promotes or reuses the same network request!
-    nonisolated static func prewarmLeadingPages(urls: [String], count: Int = 2) {
-        let slice = Array(urls.prefix(max(1, min(count, 4))))
+    nonisolated static func prewarmLeadingPages(urls: [String], count: Int = 4) {
+        let slice = Array(urls.prefix(max(1, min(count, 6))))
         guard !slice.isEmpty else { return }
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .userInitiated) {
             await withTaskGroup(of: Void.self) { group in
-                for rawURL in slice {
+                for (idx, rawURL) in slice.enumerated() {
                     group.addTask {
                         guard !Task.isCancelled else { return }
                         let (cleanURLString, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
@@ -866,7 +866,7 @@ actor MangaRingBufferCache {
                         if let data = await MangaPageDownloadCoordinator.shared.fetch(
                             urlString: cleanURLString,
                             url: url,
-                            highPriority: false
+                            highPriority: idx < 2
                         ) {
                             MangaPageDiskCache.write(data, for: cleanURLString)
                         }

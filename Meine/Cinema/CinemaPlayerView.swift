@@ -6651,9 +6651,19 @@ struct CinemaPlayerView: View {
                 playable = url
                 cachedResolvedPlayURLItemID = targetID
                 cachedResolvedPlayURL = url
-            } else if let detail = target.detailURL, detail.hasPrefix("hentaipark://video|"),
-                      let resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
-                      let url = MediaLocator.url(for: resolvedHP.streamURL) {
+            } else if let detail = target.detailURL, detail.hasPrefix("hentaipark://video|") {
+                var resolvedHPOpt: (streamURL: String, mirrors: [String], headers: [String: String])? = nil
+                if !forceReload, let prewarmed = await EpisodeStreamPrewarmCache.shared.joinOrCachedHentaiPark(detailURL: detail) {
+                    resolvedHPOpt = (prewarmed.streamURL, prewarmed.mirrors, prewarmed.headers)
+                }
+                if resolvedHPOpt == nil {
+                    resolvedHPOpt = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail)
+                }
+                guard let resolvedHP = resolvedHPOpt,
+                      let url = MediaLocator.url(for: resolvedHP.streamURL) else {
+                    playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này. Vui lòng thử lại."
+                    return
+                }
                 if !resolvedHP.headers.isEmpty {
                     if let hostName = url.host {
                         CloudHTTPAuthRegistry.shared.register(
@@ -7273,6 +7283,11 @@ struct CinemaPlayerView: View {
                 }
             } else if !host.usingVLC && targetIsLive {
                 await readNaturalSize()
+            }
+            if !targetIsLive, !ProcessInfo.processInfo.isLowPowerModeEnabled, let nextEp = cachedNextEpisode {
+                try? await Task.sleep(for: .seconds(3.5))
+                guard !Task.isCancelled, bootGeneration == gen else { return }
+                await EpisodeStreamPrewarmCache.shared.prewarm(item: nextEp, prewarmHLS: false)
             }
         }
     }
@@ -11199,12 +11214,12 @@ final class CinemaPlaybackHost {
             if stablePlayingSince == nil {
                 stablePlayingSince = now
             }
-            // Sync-Safe Fast-Start Ramp: after 3.0s of stable playback, ramp forward buffer to 14.0s (16.0s on Drive) & uncap peak bitrate!
+            // Sync-Safe Fast-Start Ramp: after 2.5s of stable playback, ramp forward buffer to 20.0s (22.0s on Drive) & uncap peak bitrate!
             if !loadedURLIsLive && loadedURLIsRemote && !didRampBufferForCurrentItem,
                let since = stablePlayingSince,
-               now.timeIntervalSince(since) >= 3.0 {
+               now.timeIntervalSince(since) >= 2.5 {
                 didRampBufferForCurrentItem = true
-                item.preferredForwardBufferDuration = loadedURLIsDriveStream ? 16.0 : 14.0
+                item.preferredForwardBufferDuration = loadedURLIsDriveStream ? 22.0 : 20.0
                 item.preferredPeakBitRate = 0
             }
         } else {
@@ -11637,9 +11652,9 @@ final class CinemaPlaybackHost {
             item.preferredForwardBufferDuration = liveReconnectAttempt == 0 ? 2.5 : 5.0
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         } else if !url.isFileURL {
-            // Sync-Safe Fast-Start: start at 1.5s forward buffer & 4.8 Mbps initial peak bitrate for instant first frame,
-            // then ramp smoothly to 14.0s (16.0s on Drive) & uncapped bitrate after 3.0s of stable playback!
-            item.preferredForwardBufferDuration = 1.5
+            // Sync-Safe Fast-Start: start at 1.0s forward buffer & 4.8 Mbps initial peak bitrate for instant first frame,
+            // then ramp smoothly to 20.0s (22.0s on Drive) & uncapped bitrate after 2.5s of stable playback!
+            item.preferredForwardBufferDuration = 1.0
             item.preferredPeakBitRate = 4_800_000
         }
         player.automaticallyWaitsToMinimizeStalling = !url.isFileURL

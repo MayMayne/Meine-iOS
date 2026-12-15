@@ -6675,7 +6675,7 @@ enum VaxUpstreamEngine {
             let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
             var req = URLRequest(url: url)
             req.httpMethod = effectiveMethod
-            req.timeoutInterval = isVaxWorker ? 15.0 : 12.0
+            req.timeoutInterval = isVaxWorker ? 9.5 : 7.5
             for (k, v) in mergedHeaders where !VaxHTTPReqSpec.isVaxPseudoHeader(k) {
                 if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
                    v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -6743,7 +6743,7 @@ enum VaxUpstreamEngine {
                         let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                             url: url,
                             referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
-                            timeout: 8.0
+                            timeout: 6.5
                         )
                         if case .html(let html, _) = rendered, !html.isEmpty {
                             return .ok(html)
@@ -6769,7 +6769,7 @@ enum VaxUpstreamEngine {
                     let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                         url: url,
                         referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
-                        timeout: 10.0
+                        timeout: 6.5
                     )
                     if case .html(let html, _) = rendered, !html.isEmpty {
                         SharedDeadHostCache.shared.recordHealthyHost(url.host)

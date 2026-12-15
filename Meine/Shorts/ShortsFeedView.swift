@@ -2131,41 +2131,58 @@ struct ShortsFeedView: View {
         preResolveTask = nil
         guard let index = feedEntries.firstIndex(where: { $0.id == entryID }) else { return }
 
-        // Preload 2MB disk prefix for immediate progressive neighbors
-        for offset in [index + 1, index - 1] where feedEntries.indices.contains(offset) {
+        // Preload 2MB disk prefix for progressive MP4 neighbors OR prewarm HLS Master/Variant/Key/Leading-Segments into RAM!
+        for offset in [index + 1, index + 2, index - 1] where feedEntries.indices.contains(offset) {
             let neighbor = feedEntries[offset]
             if app.downloads.isDownloaded(sourceID: neighbor.sourceID, itemID: neighbor.item.id) { continue }
             if let ready = resolvedPlayURL(for: neighbor) {
-                let key = ShortsPreloader.cacheKey(neighbor.id)
-                Task { await ShortsPreloader.preload(url: ready, key: key) }
+                let upstream = resolvedStreams[neighbor.id]?.upstream ?? ready
+                if HLSAdCleaner.isHLSURL(ready) || HLSAdCleaner.isHLSURL(upstream) || MeineHLSResourceLoader.isCustomHLSScheme(ready) {
+                    let hdrs = neighbor.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: upstream)
+                    Task.detached(priority: .userInitiated) {
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: upstream, headers: hdrs)
+                    }
+                } else {
+                    let key = ShortsPreloader.cacheKey(neighbor.id)
+                    Task(priority: .userInitiated) { await ShortsPreloader.preload(url: ready, key: key) }
+                }
             }
         }
 
         // Prewarm the NEXT Short directly into `pool.standbyPlayer` for 0-frame instant swipe transitions!
         let nextIdx = index + 1
-        guard feedEntries.indices.contains(nextIdx) else { return }
-        let nextEntry = feedEntries[nextIdx]
-
-        if let ready = resolvedPlayURL(for: nextEntry) {
-            let cached = resolvedStreams[nextEntry.id]
-            let upstream = cached?.upstream ?? ready
-            pool.prewarmNext(
-                entryID: nextEntry.id,
-                url: ready,
-                upstreamURL: upstream,
-                cacheKey: ShortsPreloader.cacheKey(nextEntry.id),
-                mimeType: cached?.mimeType
-            )
-            return
+        if feedEntries.indices.contains(nextIdx) {
+            let nextEntry = feedEntries[nextIdx]
+            if let ready = resolvedPlayURL(for: nextEntry) {
+                let cached = resolvedStreams[nextEntry.id]
+                let upstream = cached?.upstream ?? ready
+                pool.prewarmNext(
+                    entryID: nextEntry.id,
+                    url: ready,
+                    upstreamURL: upstream,
+                    cacheKey: ShortsPreloader.cacheKey(nextEntry.id),
+                    mimeType: cached?.mimeType
+                )
+            }
         }
 
-        if isResolvableShort(nextEntry.item) {
-            preResolveTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(350))
+        // Lookahead stream resolution & media prewarm for cards +1, +2, +3 (60ms debounce)
+        let lookaheadEntries = [index + 1, index + 2, index + 3]
+            .filter { feedEntries.indices.contains($0) }
+            .map { feedEntries[$0] }
+            .filter { resolvedPlayURL(for: $0) == nil && isResolvableShort($0.item) }
+        guard !lookaheadEntries.isEmpty else { return }
+        let immediateNextID: String? = feedEntries.indices.contains(nextIdx) ? feedEntries[nextIdx].id : nil
+
+        preResolveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            for candEntry in lookaheadEntries {
                 guard !Task.isCancelled else { return }
-                if let resolved = await resolveConcreteStream(for: nextEntry, updateSeriesCache: true, allowWebViewSniff: false) {
+                if resolvedPlayURL(for: candEntry) != nil { continue }
+                if let resolved = await resolveConcreteStream(for: candEntry, updateSeriesCache: true, allowWebViewSniff: false) {
                     guard !Task.isCancelled else { return }
-                    resolvedStreams[nextEntry.id] = ResolvedShortStream(
+                    resolvedStreams[candEntry.id] = ResolvedShortStream(
                         url: resolved.playable,
                         upstream: resolved.upstream,
                         expiresAt: resolved.expiresAt,
@@ -2173,17 +2190,31 @@ struct ShortsFeedView: View {
                         mimeType: resolved.mimeType
                     )
                     if !resolved.mirrors.isEmpty {
-                        resolvedMirrorsByEntry[nextEntry.id] = resolved.mirrors
+                        resolvedMirrorsByEntry[candEntry.id] = resolved.mirrors
                     }
-                    let key = ShortsPreloader.cacheKey(nextEntry.id)
-                    Task { await ShortsPreloader.preload(url: resolved.playable, key: key) }
-                    pool.prewarmNext(
-                        entryID: nextEntry.id,
-                        url: resolved.playable,
-                        upstreamURL: resolved.upstream ?? resolved.playable,
-                        cacheKey: key,
-                        mimeType: resolved.mimeType
-                    )
+                    let effUpstream = resolved.upstream ?? resolved.playable
+                    let key = ShortsPreloader.cacheKey(candEntry.id)
+                    let isHLS = HLSAdCleaner.isHLSURL(resolved.playable)
+                        || HLSAdCleaner.isHLSURL(effUpstream)
+                        || MeineHLSResourceLoader.isCustomHLSScheme(resolved.playable)
+                        || (resolved.mimeType?.lowercased().contains("mpegurl") == true)
+                    if isHLS {
+                        let hdrs = candEntry.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: effUpstream)
+                        Task.detached(priority: .userInitiated) {
+                            await MeineHLSResourceLoader.shared.prewarmHLSStream(url: effUpstream, headers: hdrs)
+                        }
+                    } else {
+                        Task(priority: .userInitiated) { await ShortsPreloader.preload(url: resolved.playable, key: key) }
+                    }
+                    if candEntry.id == immediateNextID {
+                        pool.prewarmNext(
+                            entryID: candEntry.id,
+                            url: resolved.playable,
+                            upstreamURL: effUpstream,
+                            cacheKey: key,
+                            mimeType: resolved.mimeType
+                        )
+                    }
                 }
             }
         }
