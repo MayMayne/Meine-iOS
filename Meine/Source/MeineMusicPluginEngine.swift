@@ -4267,9 +4267,11 @@ enum MeineNativeMusicEngine {
     static func stripTrackNoise(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let patterns = [
+            #"\.(?:mp3|flac|m4a|aac|wav|ogg|opus|alac|wma|aiff|ape)$"#,
+            #"^\s*\d{1,3}\s*[.\-_]\s+"#,
             #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]*[\)\]]"#,
             #"\s*[\(\[]\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+[^\)\]]*[\)\]]"#,
-            #"\s*[\(\[](official|mv|music video|lyric|lyrics|audio|hd|4k|hq|visualizer|video)[^\)\]]*[\)\]]"#,
+            #"\s*[\(\[](official|mv|music video|lyric|lyrics|audio|hd|4k|hq|visualizer|video|320\s*kbps|128\s*kbps|lossless|hi-?res|flac)[^\)\]]*[\)\]]"#,
             #"\s*(?:-\s*)?\b(?:feat\.?|ft\.?|featuring)\s+.*$"#,
             #"\s*-\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+.*$"#,
             #"\s*-\s*(official|mv|audio|lyrics).*$"#
@@ -4951,18 +4953,18 @@ enum MeineMusicUpstreamEngine {
         if includeAllStages || !hasWordSynced {
             let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
             let autoWiredLyricsAPIs: [(key: String, name: String, scriptURL: String)] = [
-                ("mf_megalobiz", "Megalobiz LRC (Quốc tế)", "\(lyricsBase)/mf_megalobiz.js"),
-                ("mf_geciwang", "GeciWang Lyrics (歌词网)", "\(lyricsBase)/mf_geciwang.js"),
-                ("mf_geciqianxun", "GeciQianXun Lyrics (歌词千寻)", "\(lyricsBase)/mf_geciqianxun.js"),
                 ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
-                ("mf_lrc_migu", "MiGu Lyrics API", "\(lyricsBase)/mf_lrc_migu.js"),
-                ("mf_lrc_qishui", "QiShui Lyrics API", "\(lyricsBase)/mf_lrc_qishui.js"),
-                ("mf_lrc_zongzi", "ZongZi Lyrics API", "\(lyricsBase)/mf_lrc_zongzi.js"),
                 ("mf_lrc_xiaogou", "XiaoGou Lyrics API", "\(lyricsBase)/mf_lrc_xiaogou.js"),
                 ("mf_lrc_xiaoyun", "XiaoYun Lyrics API", "\(lyricsBase)/mf_lrc_xiaoyun.js"),
-                ("mf_lrc_wangyi", "WangYi Lyrics API", "\(lyricsBase)/mf_lrc_wangyi.js"),
+                ("mf_lrc_migu", "MiGu Lyrics API", "\(lyricsBase)/mf_lrc_migu.js"),
+                ("mf_lrc_qishui", "QiShui Lyrics API", "\(lyricsBase)/mf_lrc_qishui.js"),
                 ("mf_lrc_streetvoice", "StreetVoice Lyrics API", "\(lyricsBase)/mf_lrc_streetvoice.js"),
-                ("mf_lrc_udio", "Udio Lyrics API", "\(lyricsBase)/mf_lrc_udio.js")
+                ("mf_lrc_zongzi", "ZongZi Lyrics API", "\(lyricsBase)/mf_lrc_zongzi.js"),
+                ("mf_lrc_wangyi", "WangYi Lyrics API", "\(lyricsBase)/mf_lrc_wangyi.js"),
+                ("mf_lrc_udio", "Udio Lyrics API", "\(lyricsBase)/mf_lrc_udio.js"),
+                ("mf_geciwang", "GeciWang Lyrics (歌词网)", "\(lyricsBase)/mf_geciwang.js"),
+                ("mf_geciqianxun", "GeciQianXun Lyrics (歌词千寻)", "\(lyricsBase)/mf_geciqianxun.js"),
+                ("mf_megalobiz", "Megalobiz LRC (Quốc tế)", "\(lyricsBase)/mf_megalobiz.js")
             ]
 
             var seenLyricsKeys: Set<String> = []
@@ -4984,9 +4986,6 @@ enum MeineMusicUpstreamEngine {
             let cappedTargets = Array(stage2Targets.prefix(includeAllStages ? 13 : 5))
 
             let stage2: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
-                group.addTask {
-                    await MeineNativeMusicEngine.fetchLRCRedTTML(title: title, artist: artist, duration: duration)
-                }
                 group.addTask {
                     await MeineNativeMusicEngine.fetchKuGouKRC(title: title, artist: artist, duration: duration)
                 }
@@ -5019,6 +5018,148 @@ enum MeineMusicUpstreamEngine {
             }
             let h = StableHash.sha256Hex(of: trimmed)
             return seen.insert(h).inserted
+        }
+        return unique.sorted { lhs, rhs in
+            if lhs.isWordSynced != rhs.isWordSynced { return lhs.isWordSynced }
+            if lhs.hasTranslation != rhs.hasTranslation { return lhs.hasTranslation }
+            return lhs.priority > rhs.priority
+        }
+    }
+
+    /// Manual custom-keyword search across the entire Kho Lyrics (LRCLIB catalog, NetEase YRC, KuGou KRC, and active MusicFree Lyrics JS plugins).
+    /// Unlike automatic track matching, this never rejects results for missing artist or different duration, so any music source can search & attach lyrics freely.
+    static func searchLyricsByCustomQuery(
+        query: String,
+        installedUpstreams: [UpstreamDescriptor],
+        trackDuration: Double? = nil
+    ) async -> [MeineResolvedLyricCandidate] {
+        let cleanQ = MeineNativeMusicEngine.stripTrackNoise(query)
+        guard !cleanQ.isEmpty else { return [] }
+
+        let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
+        var targets: [(key: String, name: String, scriptURL: String)] = [
+            ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
+            ("mf_lrc_xiaogou", "XiaoGou Lyrics API", "\(lyricsBase)/mf_lrc_xiaogou.js"),
+            ("mf_lrc_xiaoyun", "XiaoYun Lyrics API", "\(lyricsBase)/mf_lrc_xiaoyun.js"),
+            ("mf_lrc_migu", "MiGu Lyrics API", "\(lyricsBase)/mf_lrc_migu.js"),
+            ("mf_lrc_qishui", "QiShui Lyrics API", "\(lyricsBase)/mf_lrc_qishui.js")
+        ]
+        var seenKeys = Set(targets.map(\.key))
+        for u in installedUpstreams where u.enabled && u.kind == .meineMusic {
+            let eng = (u.config["engine"]?.string ?? "").lowercased()
+            let role = (u.config["role"]?.string ?? "").lowercased()
+            let sURL = u.config["scriptURL"]?.string ?? ""
+            let key = u.config["key"]?.string ?? u.id
+            if eng == "musicfree" && (role == "lyrics" || role == "hybrid") && !sURL.isEmpty && seenKeys.insert(key).inserted {
+                targets.append((key, u.name ?? u.config["name"]?.string ?? key, sURL))
+            }
+        }
+        let cappedTargets = Array(targets.prefix(8))
+
+        let rawResults: [MeineResolvedLyricCandidate] = await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
+            // 1) LRCLIB multi-hit search
+            group.addTask {
+                let hits = await LyricsAPIResolver.searchLRCLIBCatalog(query: cleanQ, limit: 8)
+                return hits.map { hit in
+                    let parsed = LyricParser.parseWithMode(hit.text)
+                    let artistTag = hit.artist.isEmpty ? "" : " — \(hit.artist)"
+                    let syncTag = parsed.syncMode == .wordSynced ? "Từng chữ" : (parsed.isSynced ? "Đồng bộ" : "Văn bản")
+                    return MeineResolvedLyricCandidate(
+                        id: "lrclib-q:\(StableHash.sha256Hex(of: hit.text).prefix(10))",
+                        provider: "LRCLIB",
+                        label: "LRCLIB · \(hit.title)\(artistTag) · \(syncTag)",
+                        formatRaw: parsed.format.rawValue,
+                        text: hit.text,
+                        isWordSynced: parsed.syncMode == .wordSynced,
+                        hasTranslation: false,
+                        priority: parsed.syncMode == .wordSynced ? 88 : (parsed.isSynced ? 64 : 20)
+                    )
+                }
+            }
+
+            // 2) NetEase YRC + translation search (top 3 songs)
+            group.addTask {
+                let hits = await MeineNativeMusicEngine.searchNetEaseRaw(query: cleanQ, limit: 3)
+                var out: [MeineResolvedLyricCandidate] = []
+                for h in hits {
+                    if var cand = await MeineNativeMusicEngine.fetchNetEaseYRCWithTranslation(songID: h.id, title: h.title, artist: h.artist, duration: nil) {
+                        let artistTag = h.artist.isEmpty ? "" : " — \(h.artist)"
+                        cand.label = "NetEase · \(h.title)\(artistTag) · \(cand.isWordSynced ? "Từng chữ" : "Đồng bộ")"
+                        out.append(cand)
+                    }
+                }
+                return out
+            }
+
+            // 3) KuGou KRC search
+            group.addTask {
+                if let cand = await MeineNativeMusicEngine.fetchKuGouKRC(title: cleanQ, artist: nil, duration: trackDuration) {
+                    return [cand]
+                }
+                return []
+            }
+
+            // 4) MusicFree Lyrics JS plugins (relaxed match for manual query)
+            for lp in cappedTargets {
+                group.addTask {
+                    guard let script = await MusicFreeJSRuntime.shared.loadScript(from: lp.scriptURL) else { return [] }
+                    let lyricSearch = await MusicFreeJSRuntime.shared.invoke(
+                        pluginKey: lp.key,
+                        script: script,
+                        method: "search",
+                        args: [.string(cleanQ), .number(1), .string("lyric")],
+                        budgetSeconds: 6.5
+                    )
+                    let searchRes: JSONValue?
+                    if let lyricSearch, !(lyricSearch["data"]?.array ?? lyricSearch.array ?? []).isEmpty {
+                        searchRes = lyricSearch
+                    } else {
+                        searchRes = await MusicFreeJSRuntime.shared.invoke(
+                            pluginKey: lp.key,
+                            script: script,
+                            method: "search",
+                            args: [.string(cleanQ), .number(1), .string("music")],
+                            budgetSeconds: 6.5
+                        )
+                    }
+                    guard let searchRes,
+                          let rows = (searchRes["data"]?.array ?? searchRes.array),
+                          let first = rows.first,
+                          let matchedObj = first.toSwiftFoundationObject(),
+                          let rawData = try? JSONSerialization.data(withJSONObject: matchedObj),
+                          let rawJSON = String(data: rawData, encoding: .utf8),
+                          var cand = await fetchMusicFreePluginLyric(
+                              pluginKey: lp.key,
+                              label: lp.name,
+                              scriptURL: lp.scriptURL,
+                              rawItemJSON: rawJSON,
+                              trackDuration: nil
+                          ) else { return [] }
+                    let rTitle = (first["title"]?.string ?? first["name"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rArtist = (first["artist"]?.string ?? first["singer"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rTitle.isEmpty {
+                        let artistTag = rArtist.isEmpty ? "" : " — \(rArtist)"
+                        cand.label = "\(lp.name) · \(rTitle)\(artistTag)"
+                    }
+                    return [cand]
+                }
+            }
+
+            var collected: [MeineResolvedLyricCandidate] = []
+            for await batch in group {
+                collected.append(contentsOf: batch)
+            }
+            return collected
+        }
+
+        var seenHashes: Set<String> = []
+        let unique = rawResults.filter { cand in
+            let trimmed = cand.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
+            let parsed = LyricParser.parseWithMode(trimmed, formatHint: hint)
+            guard !parsed.lines.isEmpty else { return false }
+            return seenHashes.insert(StableHash.sha256Hex(of: trimmed)).inserted
         }
         return unique.sorted { lhs, rhs in
             if lhs.isWordSynced != rhs.isWordSynced { return lhs.isWordSynced }

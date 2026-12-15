@@ -4784,6 +4784,40 @@ enum LyricsAPIResolver {
         await LRCLIBCache.shared.set(key, lyrics: "")
         return nil
     }
+
+    static func searchLRCLIBCatalog(
+        query: String,
+        limit: Int = 8
+    ) async -> [(title: String, artist: String, duration: Double?, text: String)] {
+        let cleanQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQ.isEmpty,
+              var searchComps = URLComponents(string: "https://lrclib.net/api/search") else {
+            return []
+        }
+        searchComps.queryItems = [URLQueryItem(name: "q", value: cleanQ)]
+        guard let sURL = searchComps.url else { return [] }
+        var req = URLRequest(url: sURL)
+        req.timeoutInterval = 8
+        req.setValue("MeineiOS/5.53 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        var out: [(title: String, artist: String, duration: Double?, text: String)] = []
+        for row in arr {
+            let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rArtist = (row["artistName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rDur = row["duration"] as? Double
+            let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let chosen = !synced.isEmpty ? synced : plain
+            guard !chosen.isEmpty else { continue }
+            out.append((title: rTitle.isEmpty ? cleanQ : rTitle, artist: rArtist, duration: rDur, text: chosen))
+            if out.count >= limit { break }
+        }
+        return out
+    }
 }
 
 

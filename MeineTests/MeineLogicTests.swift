@@ -12730,4 +12730,19 @@ final class MeineLogicTests: XCTestCase {
         let encBody = encPacket.subdata(in: encSepRange.upperBound..<encPacket.count)
         XCTAssertEqual(encBody.count, fakePNGPlusTS.count, "Encrypted AES-128 segment bytes must never be stripped")
     }
+
+    func testV553KhoLyricsFilenameSanitizationAndSearch() {
+        XCTAssertEqual(
+            MeineNativeMusicEngine.stripTrackNoise("01. Lạc Trôi [320kbps].flac"),
+            "Lạc Trôi"
+        )
+        XCTAssertEqual(
+            MeineNativeMusicEngine.stripTrackNoise("Chúng Ta Của Hiện Tại (Official MV) - Sơn Tùng M-TP.mp3"),
+            "Chúng Ta Của Hiện Tại - Sơn Tùng M-TP"
+        )
+        XCTAssertEqual(
+            MeineNativeMusicEngine.stripTrackNoise("Shape of You (feat. Someone) [Lossless].m4a"),
+            "Shape of You"
+        )
+    }
 }

@@ -109,6 +109,7 @@ struct AudioPlayerView: View {
     @State private var lyricFontScale: Double = 1.0
     @State private var lyricTimeOffset: Double = 0
     @State private var isSearchingAllLyricsAPIs = false
+    @State private var lyricsSearchQuery = ""
     @State private var userPinnedLyricOptionForTrack: Bool = false
     @State private var backdropMode: AudioBackdropMode = .blurredArtwork
 
@@ -4777,9 +4778,59 @@ struct AudioPlayerView: View {
                     app.persistSoon()
                 },
                 onSearchAllAPIs: {
-                    searchAllLyricsAPIsForCurrentTrack()
+                    let q = lyricsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    searchAllLyricsAPIsForCurrentTrack(customQuery: q.isEmpty ? nil : q)
                 }
             )
+
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "Tìm lời bài hát, ca sĩ (VD: \(MeineNativeMusicEngine.stripTrackNoise(embeddedTitle ?? current.title)))",
+                        text: $lyricsSearchQuery
+                    )
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit {
+                        let q = lyricsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        searchAllLyricsAPIsForCurrentTrack(customQuery: q.isEmpty ? nil : q)
+                    }
+                    if !lyricsSearchQuery.isEmpty {
+                        Button {
+                            lyricsSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 40)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65))
+
+                Button {
+                    HapticTap.light()
+                    let q = lyricsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    searchAllLyricsAPIsForCurrentTrack(customQuery: q.isEmpty ? nil : q)
+                } label: {
+                    Text("Tìm")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                        .background(app.theme.filledAccentColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isSearchingAllLyricsAPIs)
+            }
 
             LyricsSizePresetRow(
                 fontScale: lyricFontScale,
@@ -7749,7 +7800,7 @@ struct AudioPlayerView: View {
 
     /// Queries ALL Stage 1 & Stage 2 Lyrics APIs (Apple Music TTML, Paxsenix, Boidu, LRCMux, QQ QRC, NetEase YRC, LRCLIB, KuGou KRC, lrc.red…)
     /// so the user can pick any API result directly inside the Lyrics Settings sheet (matching IMG_5168).
-    private func searchAllLyricsAPIsForCurrentTrack() {
+    private func searchAllLyricsAPIsForCurrentTrack(customQuery: String? = nil) {
         guard !isSearchingAllLyricsAPIs else { return }
         let track = current
         let trackID = track.id
@@ -7761,19 +7812,42 @@ struct AudioPlayerView: View {
         let installedMusic = app.allInstalledMusicUpstreams()
         let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
             : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+        let trimmedCustom = (customQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         isSearchingAllLyricsAPIs = true
         Task { @MainActor in
             defer { isSearchingAllLyricsAPIs = false }
-            let candidates = await MeineMusicUpstreamEngine.resolveTrackLyrics(
-                title: resolvedTitle,
-                artist: resolvedArtist,
-                album: track.album,
-                duration: trackDuration,
-                trackURL: musicSchemeRef,
-                installedUpstreams: installedMusic,
-                includeAllStages: true
-            )
+            let candidates: [MeineResolvedLyricCandidate]
+            if !trimmedCustom.isEmpty {
+                candidates = await MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
+                    query: trimmedCustom,
+                    installedUpstreams: installedMusic,
+                    trackDuration: trackDuration
+                )
+            } else {
+                let strictHits = await MeineMusicUpstreamEngine.resolveTrackLyrics(
+                    title: resolvedTitle,
+                    artist: resolvedArtist,
+                    album: track.album,
+                    duration: trackDuration,
+                    trackURL: musicSchemeRef,
+                    installedUpstreams: installedMusic,
+                    includeAllStages: true
+                )
+                if strictHits.isEmpty {
+                    let fallbackQ = [MeineNativeMusicEngine.stripTrackNoise(resolvedTitle), resolvedArtist ?? ""]
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    candidates = await MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
+                        query: fallbackQ.isEmpty ? resolvedTitle : fallbackQ,
+                        installedUpstreams: installedMusic,
+                        trackDuration: trackDuration
+                    )
+                } else {
+                    candidates = strictHits
+                }
+            }
             guard current.id == trackID else { return }
             var added = 0
             for cand in candidates {
@@ -7838,9 +7912,10 @@ struct AudioPlayerView: View {
                 }
             }
             if candidates.isEmpty {
-                app.showHUD("Không tìm thấy thêm nguồn lời từ các API")
+                let searchedLabel = trimmedCustom.isEmpty ? MeineNativeMusicEngine.stripTrackNoise(resolvedTitle) : trimmedCustom
+                app.showHUD("Không tìm thấy lời cho \"\(searchedLabel)\"")
             } else {
-                app.showHUD("Đã tìm thấy \(availableLyricOptions.count) bản lời từ API (\(added) mới)")
+                app.showHUD("Đã tìm thấy \(availableLyricOptions.count) bản lời từ Kho Lyrics (\(added) mới)")
             }
         }
     }
