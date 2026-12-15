@@ -203,11 +203,7 @@ module.exports = {
         }
       } catch (e) {}
     }
-    try {
-      var br = await axiosRef.get("https://api.bileizhen.top/api/netease", { params: { id: String(wyId), level: "exhigh" }, headers: { "User-Agent": UA }, maxRedirects: 0, validateStatus: function () { return true; }, timeout: 6000 });
-      var loc = br.headers && (br.headers.location || br.headers.Location);
-      if (loc && /^https?:\/\//i.test(String(loc))) return { url: String(loc), headers: { "User-Agent": UA } };
-    } catch (e) {}
+    // Skipped defunct NetEase redirector fallback
     return null;
   }
   if (typeof origSearch === "function") {

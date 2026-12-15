@@ -566,8 +566,8 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             var __k = \(safeKeyJSON)[0];
             if (window.__parkLoaded[__k]) return true;
             \(scriptCode)
-            if (Park.__pending && typeof Park.commit === 'function') {
-                Park.commit(__k, \(storedJSON));
+            if (typeof Park.setup === 'function') {
+                Park.setup(__k, { settings: {}, data: \(storedJSON) }, { waitForInit: false });
             }
             window.__parkLoaded[__k] = true;
             return true;
@@ -1241,15 +1241,26 @@ enum HentaiParkUpstreamEngine {
 
         guard let resp = await host.invoke(key: key, scriptURL: scriptURL, path: "chapter", args: [workID, chapterID]),
               (resp["ok"] as? Bool) == true,
-              let val = resp["value"] as? [String: Any],
-              let rawPages = val["pages"] as? [[String: Any]] else {
+              let val = resp["value"] as? [String: Any] else {
+            return []
+        }
+
+        if let strPages = (val["pages"] as? [String]) ?? (val["images"] as? [String]), !strPages.isEmpty {
+            let valid = strPages.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            for u in valid {
+                registerHeadersIfPresent(defaultHeaders, forURL: u)
+            }
+            return valid
+        }
+
+        guard let rawPages = (val["pages"] as? [[String: Any]]) ?? (val["images"] as? [[String: Any]]) else {
             return []
         }
 
         var urls: [String] = []
         urls.reserveCapacity(rawPages.count)
         for (idx, p) in rawPages.enumerated() {
-            if let direct = p["url"] as? String, !direct.isEmpty {
+            if let direct = (p["url"] as? String) ?? (p["src"] as? String), !direct.isEmpty {
                 registerHeadersIfPresent(p["headers"] as? [String: String] ?? defaultHeaders, forURL: direct)
                 urls.append(direct)
             } else if let token = p["token"] as? String, !token.isEmpty {
@@ -1336,24 +1347,57 @@ enum HentaiParkUpstreamEngine {
         return nil
     }
 
+    static func extractNovelText(from value: Any) -> String? {
+        if let str = value as? String {
+            let clean = str.contains("<") ? VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs(str) : str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? nil : clean
+        }
+        guard let obj = value as? [String: Any] else { return nil }
+        if let paragraphs = obj["paragraphs"] as? [String] {
+            let joined = paragraphs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            if !joined.isEmpty { return joined }
+        }
+        if let rawText = (obj["text"] as? String) ?? (obj["content"] as? String) ?? (obj["html"] as? String) {
+            let clean = rawText.contains("<") ? VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs(rawText) : rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { return clean }
+        }
+        if let blocks = obj["blocks"] as? [[String: Any]] {
+            var parts: [String] = []
+            for block in blocks {
+                if let txt = (block["text"] as? String) ?? (block["content"] as? String) ?? (block["body"] as? String) ?? (block["caption"] as? String) ?? (block["title"] as? String) {
+                    let clean = txt.contains("<") ? VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs(txt) : txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { parts.append(clean) }
+                } else if let nested = block["paragraphs"] as? [String] {
+                    parts.append(contentsOf: nested.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+                }
+            }
+            if !parts.isEmpty { return parts.joined(separator: "\n\n") }
+        }
+        if let desc = obj["description"] as? String {
+            let clean = desc.contains("<") ? VBookUpstreamEngine.formatNovelHTMLPreservingParagraphs(desc) : desc.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { return clean }
+        }
+        return nil
+    }
+
     static func fetchNovelText(novelSchemeURL: String) async -> String? {
         guard let parsed = parseScheme(novelSchemeURL), parsed.kind == "novel" else { return nil }
         let host = await MainActor.run { ParkJSRuntimeHost.shared }
 
         for method in ["textChapter", "chapter"] {
             if let resp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: method, args: [parsed.workID, parsed.subID]),
-               (resp["ok"] as? Bool) == true {
-                if let obj = resp["value"] as? [String: Any] {
-                    if let paragraphs = obj["paragraphs"] as? [String], !paragraphs.isEmpty {
-                        return paragraphs.joined(separator: "\n\n")
-                    }
-                    if let text = (obj["text"] as? String) ?? (obj["content"] as? String), !text.isEmpty {
-                        return text
-                    }
-                } else if let str = resp["value"] as? String, !str.isEmpty {
-                    return str
-                }
+               (resp["ok"] as? Bool) == true,
+               let val = resp["value"],
+               let extracted = extractNovelText(from: val) {
+                return extracted
             }
+        }
+        // Feed / article plugins (`feedmrds`, `feed51cg`, `feedheiliao`) deliver rich `blocks` directly inside `detail`.
+        if let resp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: "detail", args: [parsed.workID]),
+           (resp["ok"] as? Bool) == true,
+           let val = resp["value"],
+           let extracted = extractNovelText(from: val) {
+            return extracted
         }
         return nil
     }

@@ -967,7 +967,8 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         "googleusercontent.com", "blogspot.com", "bp.blogspot.com",
         "imgur.com", "pbs.twimg.com", "cdn.discordapp.com", "media.discordapp.net",
         "gravatar.com", "hdslb.com", "wp.com", "jsdelivr.net", "wsrv.nl",
-        "wikimedia.org", "githubusercontent.com", "cloudflare.com", "gstatic.com"
+        "wikimedia.org", "githubusercontent.com", "cloudflare.com", "gstatic.com",
+        "imggo.net"
     ]
 
     static func isPublicMultiTenantImageHost(_ host: String) -> Bool {
@@ -20940,6 +20941,25 @@ enum LiveMangaSourceEngine {
         return entries.map(\.item)
     }
 
+    /// Strips a legacy trailing numeric slug suffix (e.g. `/truyen-tranh/vo-luyen-dinh-phong-3926` -> `/truyen-tranh/vo-luyen-dinh-phong`)
+    /// while preserving query parameters and avoiding pure numeric paths.
+    static func stripTrailingNumericSlugID(from rawURL: String) -> String? {
+        guard var comps = URLComponents(string: rawURL) else { return nil }
+        let hadTrailingSlash = comps.path.hasSuffix("/")
+        let trimmedPath = hadTrailingSlash ? String(comps.path.dropLast()) : comps.path
+        guard let rx = try? NSRegularExpression(pattern: #"^(.+/[a-z0-9][a-z0-9-]*)-(\d{2,})$"#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let ns = trimmedPath as NSString
+        guard let m = rx.firstMatch(in: trimmedPath, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else {
+            return nil
+        }
+        let basePath = ns.substring(with: m.range(at: 1))
+        comps.path = hadTrailingSlash ? (basePath + "/") : basePath
+        return comps.string
+    }
+
     private static func fetchWPMangaDetail(work: CatalogWork, pageURLString: String, isAnime: Bool = false) async -> CatalogWork? {
         guard let url = URL(string: pageURLString) else { return nil }
         let originBase: String? = (url.scheme != nil && url.host != nil) ? "\(url.scheme!)://\(url.host!)" : nil
@@ -20966,9 +20986,11 @@ enum LiveMangaSourceEngine {
         var html: String = ""
         var effectiveURL: URL = url
         var needsWebViewFallback = false
+        var lastHTTPStatus = 0
 
         if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            lastHTTPStatus = status
             if (200..<300).contains(status),
                let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                 if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
@@ -20982,6 +21004,24 @@ enum LiveMangaSourceEngine {
             }
         } else {
             needsWebViewFallback = true
+        }
+
+        // NhatTruyenQQ sidebar/ranking links occasionally append legacy numeric IDs (`/truyen-tranh/slug-3926`) that 404 while `/truyen-tranh/slug` returns 200.
+        if html.isEmpty && lastHTTPStatus == 404,
+           let host = url.host?.lowercased(), host.contains("nhattruyen"),
+           let stripped = Self.stripTrailingNumericSlugID(from: pageURLString),
+           stripped != pageURLString,
+           let retryURL = URL(string: stripped) {
+            var retryReq = req
+            retryReq.url = retryURL
+            if let (rData, rResp) = try? await MeineNetwork.apiSession.data(for: retryReq),
+               let rHTTP = rResp as? HTTPURLResponse,
+               (200..<300).contains(rHTTP.statusCode),
+               let decoded = String(data: rData, encoding: .utf8) ?? String(data: rData, encoding: .isoLatin1),
+               !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+                html = decoded
+                effectiveURL = rResp.url ?? retryURL
+            }
         }
 
         if needsWebViewFallback {

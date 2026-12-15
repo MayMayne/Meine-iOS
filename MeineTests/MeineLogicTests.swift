@@ -12463,4 +12463,71 @@ final class MeineLogicTests: XCTestCase {
             "https://i178.truyenvua.com/25962/0/1.jpg?r=r8645456"
         ])
     }
+
+    func testV550FullSourceAuditEngineFixes() throws {
+        // 1. HTML5 WHATWG §13.2.5.6 raw-text `<script>` scanning: regex literals `/[^'"]/` and minified `//` MUST NOT swallow `</script>` or following chapter images!
+        let obfuscatedHTML = """
+        <html><body>
+        <script>var rx = /[^'"]+/; var url = "https://cdn.example.com"; // comment right before close</script>
+        <div class="chapter_content">
+          <div class="page-chapter"><img src="https://i178.truyenvua.com/1/0/0.jpg" /></div>
+          <div class="page-chapter"><img src="https://i178.truyenvua.com/1/0/1.jpg" /></div>
+        </div>
+        </body></html>
+        """
+        let doc = HTMLParser.parse(obfuscatedHTML, baseURL: URL(string: "https://truyenqqko.com/"))
+        XCTAssertEqual(doc.select(".page-chapter img").count, 2)
+        XCTAssertEqual(doc.select(".page-chapter img").first?.attr("src"), "https://i178.truyenvua.com/1/0/0.jpg")
+
+        // 2. Public multi-tenant image host `imggo.net` (TruyenVN) MUST NOT receive a Referer header
+        XCTAssertTrue(CloudHTTPAuthRegistry.isPublicMultiTenantImageHost("imggo.net"))
+        XCTAssertTrue(CloudHTTPAuthRegistry.isPublicMultiTenantImageHost("cdn1.imggo.net"))
+        XCTAssertFalse(CloudHTTPAuthRegistry.isPublicMultiTenantImageHost("truyenvn.me"))
+
+        // 3. Rhino `java.util.Base64`, `android.util.Base64`, and `java.lang.String` interop in `VBookJSRuntime` (fixes TrichTinhLau native decode)
+        let sampleVN = "Chương 1: Trích Tinh Lâu — Nội dung tiếng Việt chuẩn UTF-8."
+        let b64VN = Data(sampleVN.utf8).base64EncodedString()
+        let jsCode = """
+        function execute(b64) {
+            var a = String(new java.lang.String(java.util.Base64.getDecoder().decode(b64), "UTF-8"));
+            var b = String(new java.lang.String(android.util.Base64.decode(b64, 0), "UTF-8"));
+            return Response.success({ a: a, b: b });
+        }
+        """
+        let jsRes = VBookJSRuntime.runSynchronously(
+            code: jsCode,
+            pluginID: "test.rhino.b64",
+            baseHost: "https://trichtinhlau.com",
+            arguments: [b64VN]
+        )
+        XCTAssertTrue(jsRes.ok, jsRes.error ?? "")
+        XCTAssertEqual(jsRes.dataJSON["a"]?.string, sampleVN)
+        XCTAssertEqual(jsRes.dataJSON["b"]?.string, sampleVN)
+
+        // 4. HentaiPark `extractNovelText` supports `detail.blocks` (`feedmrds`, `feed51cg`, `feedheiliao`), `paragraphs`, and HTML cleanup
+        let feedDetail: [String: Any] = [
+            "id": "123",
+            "title": "Demo",
+            "blocks": [
+                ["type": "text", "text": "<p>Đoạn một</p>"],
+                ["type": "text", "content": "Đoạn hai"]
+            ]
+        ]
+        XCTAssertEqual(HentaiParkUpstreamEngine.extractNovelText(from: feedDetail), "Đoạn một\n\nĐoạn hai")
+        let paraChapter: [String: Any] = ["paragraphs": ["  Line A  ", "", "Line B"]]
+        XCTAssertEqual(HentaiParkUpstreamEngine.extractNovelText(from: paraChapter), "Line A\n\nLine B")
+
+        // 5. NhatTruyenQQ legacy sidebar `-ID` 404 slug stripping
+        XCTAssertEqual(
+            LiveMangaSourceEngine.stripTrailingNumericSlugID(from: "https://nhattruyenqq.com/truyen-tranh/vo-luyen-dinh-phong-3926"),
+            "https://nhattruyenqq.com/truyen-tranh/vo-luyen-dinh-phong"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.stripTrailingNumericSlugID(from: "https://nhattruyenqq.com/truyen-tranh/vo-luyen-dinh-phong-3926/?tab=1"),
+            "https://nhattruyenqq.com/truyen-tranh/vo-luyen-dinh-phong/?tab=1"
+        )
+        XCTAssertNil(
+            LiveMangaSourceEngine.stripTrailingNumericSlugID(from: "https://nhattruyenqq.com/truyen-tranh/vo-luyen-dinh-phong")
+        )
+    }
 }

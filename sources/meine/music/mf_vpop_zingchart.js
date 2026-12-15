@@ -130,25 +130,7 @@ async function resolveNetEaseFullURL(wyId, quality) {
       }
     } catch (e) {}
   }
-
-  // 2) Bileizhen Hi-Fi API (302 -> Direct NetEase CDN FLAC / 320k MP3)
-  var bLevels = preferLossless ? ["lossless", "exhigh"] : ["exhigh", "standard"];
-  for (var j = 0; j < bLevels.length; j++) {
-    try {
-      var br = await axios.get("https://api.bileizhen.top/api/netease", {
-        params: { id: String(wyId), level: bLevels[j] },
-        headers: { "User-Agent": UA },
-        maxRedirects: 0,
-        validateStatus: function () { return true; },
-        timeout: 6500
-      });
-      var loc = br.headers && (br.headers.location || br.headers.Location);
-      if (loc && String(loc).indexOf("http") === 0) {
-        var ok = await verifyAudioSize(String(loc));
-        if (ok) return { url: String(loc), headers: { "User-Agent": UA } };
-      }
-    } catch (e) {}
-  }
+    // Skipped defunct NetEase redirector fallback
 
   return null;
 }

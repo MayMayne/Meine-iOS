@@ -173,17 +173,7 @@ module.exports = {
         if (gd && gd.url && await verifyAudio(String(gd.url))) {
           return { url: String(gd.url), headers: { "User-Agent": UA } };
         }
-        var br = await axios.get("https://api.bileizhen.top/api/netease", {
-          params: { id: String(first.id), level: "exhigh" },
-          headers: { "User-Agent": UA },
-          maxRedirects: 0,
-          validateStatus: function () { return true; },
-          timeout: 6000
-        });
-        var loc = br.headers && (br.headers.location || br.headers.Location);
-        if (loc && await verifyAudio(String(loc))) {
-          return { url: String(loc), headers: { "User-Agent": UA } };
-        }
+        // Skipped defunct NetEase redirector fallback
       }
     } catch (e) {}
 

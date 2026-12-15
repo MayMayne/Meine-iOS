@@ -2936,6 +2936,52 @@ enum VBookJSRuntime {
         encode: function(s) { return __encodeB64(String(s || "")); },
         decode: function(s, charset) { return __decodeB64(String(s || ""), charset || "utf-8"); }
     };
+    var java = {
+        lang: {
+            String: function(v, charset) {
+                var s = (v && typeof v === "object" && typeof v.__b64Bytes === "string")
+                    ? __decodeB64(v.__b64Bytes, charset || "utf-8")
+                    : String(v === undefined || v === null ? "" : v);
+                return (this instanceof java.lang.String) ? new String(s) : s;
+            }
+        },
+        util: {
+            Base64: {
+                getDecoder: function() {
+                    return {
+                        decode: function(s) { return { __b64Bytes: String(s || "") }; }
+                    };
+                },
+                getUrlDecoder: function() {
+                    return {
+                        decode: function(s) { return { __b64Bytes: String(s || "") }; }
+                    };
+                },
+                getEncoder: function() {
+                    return {
+                        encodeToString: function(v) {
+                            if (v && typeof v === "object" && typeof v.__b64Bytes === "string") return v.__b64Bytes;
+                            return __encodeB64(String(v || ""));
+                        }
+                    };
+                }
+            }
+        }
+    };
+    var android = {
+        util: {
+            Base64: {
+                DEFAULT: 0,
+                NO_WRAP: 2,
+                URL_SAFE: 8,
+                decode: function(s) { return { __b64Bytes: String(s || "") }; },
+                encodeToString: function(v) {
+                    if (v && typeof v === "object" && typeof v.__b64Bytes === "string") return v.__b64Bytes;
+                    return __encodeB64(String(v || ""));
+                }
+            }
+        }
+    };
     function sleep(ms) { __sleep(Number(ms || 0) | 0); }
 
     var Graphics = {
@@ -4745,10 +4791,12 @@ enum VBookUpstreamEngine {
                     }
 
                     var chosenURL: String? = nil
+                    var chosenRequiresNoReferer = false
                     for cand in candidateLinks {
                         if let resolved = sanitizeVBookImageURL(cand, fallbackOrigin: pageURLObj ?? origin),
                            !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) {
                             chosenURL = resolved
+                            chosenRequiresNoReferer = cand.lowercased().contains("referrerpolicy=no-referrer")
                             break
                         }
                     }
@@ -4757,14 +4805,21 @@ enum VBookUpstreamEngine {
                         finalPageURL = CuuTruyenDRMDescrambler.attachDRM(drm, to: finalPageURL)
                     }
                     out.append(finalPageURL)
-                    if let hdrs = entry["headers"]?.object, !hdrs.isEmpty,
-                       let host = URL(string: CuuTruyenDRMDescrambler.splitURLAndDRM(finalPageURL).cleanURL)?.host?.lowercased() {
-                        var hDict: [String: String] = [:]
-                        for (k, v) in hdrs {
-                            if let s = v.stringified, !s.isEmpty { hDict[k] = s }
-                        }
-                        if !hDict.isEmpty {
-                            CloudHTTPAuthRegistry.shared.register(host: host, headers: hDict)
+                    if let host = URL(string: CuuTruyenDRMDescrambler.splitURLAndDRM(finalPageURL).cleanURL)?.host?.lowercased() {
+                        if let hdrs = entry["headers"]?.object, !hdrs.isEmpty {
+                            var hDict: [String: String] = [:]
+                            for (k, v) in hdrs {
+                                if let s = v.stringified, !s.isEmpty { hDict[k] = s }
+                            }
+                            if !hDict.isEmpty {
+                                CloudHTTPAuthRegistry.shared.register(host: host, headers: hDict)
+                                explicitHeaderHosts.insert(host)
+                            }
+                        } else if chosenRequiresNoReferer {
+                            CloudHTTPAuthRegistry.shared.register(
+                                host: host,
+                                headers: ["User-Agent": LiveMangaSourceEngine.browserUA]
+                            )
                             explicitHeaderHosts.insert(host)
                         }
                     }
@@ -4873,7 +4928,7 @@ enum VBookUpstreamEngine {
         guard let chapFile = pkg.manifest.script["chap"] else {
             return (nil, nil, "Plugin \(pkg.manifest.metadata.name) không khai báo script chap.js.")
         }
-        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost)
+        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost, timeoutSeconds: 16.0)
         guard res.ok else {
             return (nil, nil, res.error ?? "Plugin trả về lỗi khi tải chương.")
         }

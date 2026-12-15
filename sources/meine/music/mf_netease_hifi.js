@@ -177,24 +177,7 @@ module.exports = {
         }
       } catch (e) {}
     }
-
-    // 2) Bileizhen Hi-Fi (FLAC / 320k MP3)
-    var bLevels = preferLossless ? ["lossless", "exhigh"] : ["exhigh", "standard"];
-    for (var j = 0; j < bLevels.length; j++) {
-      try {
-        var br = await axios.get("https://api.bileizhen.top/api/netease", {
-          params: { id: wyId, level: bLevels[j] },
-          headers: { "User-Agent": UA },
-          maxRedirects: 0,
-          validateStatus: function () { return true; },
-          timeout: 6500
-        });
-        var loc = br.headers && (br.headers.location || br.headers.Location);
-        if (loc && await verifyAudioSize(String(loc))) {
-          return { url: String(loc), headers: { "User-Agent": UA } };
-        }
-      } catch (e) {}
-    }
+    // Skipped defunct NetEase redirector fallback
 
     // 3) SoundCloud Strict Full fallback
     return await fallbackSoundCloud(musicItem.title || "", musicItem.artist || "");

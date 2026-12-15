@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.movie",
   "name": "Meine · Phim",
-  "version": "5.46",
+  "version": "5.50",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim.json",
   "passwordProtected": false,
   "design": {
@@ -1082,7 +1082,7 @@
       "name": "YOUKU",
       "category": "Phim",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/youku/plugin.zip",
         "sourceURL": "https://www.youku.tv/",
@@ -1161,8 +1161,8 @@
       "enabled": true,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/guphim.com_ok/plugin.zip",
-        "sourceURL": "https://guphim.casa",
-        "baseURL": "https://guphim.casa",
+        "sourceURL": "https://guphim.gay",
+        "baseURL": "https://guphim.gay",
         "pluginType": "video",
         "pluginName": "GuPhim",
         "locale": "vi_VN",
@@ -1652,7 +1652,7 @@
       "name": "推特（X）",
       "category": "Phim",
       "isNSFW": true,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "key": "x",
         "name": "推特（X）",
@@ -1673,7 +1673,7 @@
       "name": "电报",
       "category": "Phim",
       "isNSFW": true,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "key": "telegram",
         "name": "电报",

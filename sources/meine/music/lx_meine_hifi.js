@@ -109,20 +109,7 @@
     if (!wyId) return Promise.resolve(null);
     var levels = mapQualityToBileizhen(type);
     var idx = 0;
-    function next() {
-      if (idx >= levels.length) return Promise.resolve(null);
-      var lv = levels[idx++];
-      var apiUrl = "https://api.bileizhen.top/api/netease?id=" + encodeURIComponent(String(wyId)) + "&level=" + encodeURIComponent(lv);
-      // HEAD follows 302 to NetEase CDN and checks Content-Length >= 1.2MB without downloading audio bytes
-      return httpReq(apiUrl, { method: "HEAD", timeout: 6500, headers: { "User-Agent": UA } }).then(function (r) {
-        var cl = Number((r.headers && (r.headers["content-length"] || r.headers["Content-Length"])) || 0);
-        var ct = String((r.headers && (r.headers["content-type"] || r.headers["Content-Type"])) || "").toLowerCase();
-        if (r.status === 200 && cl >= MIN_FULL_BYTES && ct.indexOf("text/html") < 0) {
-          return apiUrl;
-        }
-        return next();
-      });
-    }
+    function next() { return Promise.resolve(null); }
     return next();
   }
 

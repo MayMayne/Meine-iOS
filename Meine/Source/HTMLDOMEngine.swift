@@ -481,53 +481,14 @@ enum HTMLParser {
                 let elem = HTMLNode(kind: .element(tag: tag), attributes: attrs, parent: parent)
                 parent.children.append(elem)
 
-                // Raw text elements (<script>, <style>) — string/template/comment/boundary-aware scan to matching close tag
+                // Raw text elements (<script>, <style>) — strict HTML5 §13.2.5.6 raw-text scan to matching close tag
+                // (Never lex JS quotes/comments/regexes in HTML tokenizer: JS regexes like `/[^'"]/` or minified `//` comments must NEVER swallow `</script>`!)
                 if (tag == "script" || tag == "style") && !selfClosing {
                     let closeNeedle = "</\(tag)"
                     let rawStart = i
                     var foundClose = false
-                    var inQuote: UnicodeScalar? = nil
-                    var inLineComment = false
-                    var inBlockComment = false
                     while i < n {
                         let c = charAt(i)
-                        if tag == "script" {
-                            if inLineComment {
-                                if c == "\n" || c == "\r" { inLineComment = false }
-                                i += 1
-                                continue
-                            }
-                            if inBlockComment {
-                                if c == "*", i + 1 < n, charAt(i + 1) == "/" {
-                                    inBlockComment = false
-                                    i += 2
-                                    continue
-                                }
-                                i += 1
-                                continue
-                            }
-                            if let q = inQuote {
-                                if c == "\\" && i + 1 < n {
-                                    i += 2
-                                    continue
-                                }
-                                if c == q || (q != "`" && (c == "\n" || c == "\r")) {
-                                    inQuote = nil
-                                }
-                                i += 1
-                                continue
-                            }
-                            if c == "/" && i + 1 < n {
-                                let nxt = charAt(i + 1)
-                                if nxt == "/" { inLineComment = true; i += 2; continue }
-                                if nxt == "*" { inBlockComment = true; i += 2; continue }
-                            }
-                            if c == "\"" || c == "'" || c == "`" {
-                                inQuote = c
-                                i += 1
-                                continue
-                            }
-                        }
                         if c == "<", i + closeNeedle.count < n,
                            slice(i, i + closeNeedle.count).lowercased() == closeNeedle {
                             let boundary = charAt(i + closeNeedle.count)

@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.music",
   "name": "Meine · Âm Nhạc & Lyrics",
-  "version": "5.48",
+  "version": "5.50",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/nhac-va-lyrics.json",
   "passwordProtected": false,
   "design": {
@@ -528,7 +528,7 @@
       "name": "CCTV Music Live (HLS)",
       "category": "Âm Nhạc",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "key": "mf_cctv",
         "name": "CCTV Music Live (HLS)",
@@ -606,7 +606,7 @@
       "name": "Space DJ Electronic",
       "category": "Âm Nhạc",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "key": "mf_spacedj",
         "name": "Space DJ Electronic",

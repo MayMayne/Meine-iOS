@@ -92,16 +92,7 @@ async function resolveViaNetEaseHiFi(title, artist, targetDur, quality) {
         }
       } catch (e) {}
     }
-    var bLevels = preferFlac ? ["lossless", "exhigh"] : ["exhigh", "standard"];
-    for (var b = 0; b < bLevels.length; b++) {
-      try {
-        var br = await axios.get("https://api.bileizhen.top/api/netease", { params: { id: wyId, level: bLevels[b] }, headers: { "User-Agent": UA }, maxRedirects: 0, validateStatus: function () { return true; }, timeout: 6000 });
-        var loc = br.headers && (br.headers.location || br.headers.Location);
-        if (loc && await verifyAudioSize(String(loc))) {
-          return { url: String(loc), headers: { "User-Agent": UA } };
-        }
-      } catch (e) {}
-    }
+    // Skipped defunct NetEase redirector fallback
   } catch (e) {}
   return null;
 }

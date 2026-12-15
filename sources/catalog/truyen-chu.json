@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.novel",
   "name": "Meine · Truyện Chữ",
-  "version": "5.46",
+  "version": "5.50",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-chu.json",
   "passwordProtected": false,
   "design": {
@@ -741,7 +741,7 @@
       "name": "Minttea Novel",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/mintteanovel/plugin.zip",
         "sourceURL": "https://mintteanovel.com/",
@@ -817,7 +817,7 @@
       "name": "SS Truyện",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/sstruyen.zip",
         "sourceURL": "https://sstruyen.top",
@@ -912,7 +912,7 @@
       "name": "Audio Truyện Full",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi-audiotruyenfull/plugin.zip",
         "sourceURL": "https://vip.audiotruyenfull.org",
@@ -1178,7 +1178,7 @@
       "name": "BL Bất Tử",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/blbattu/plugin.zip",
         "sourceURL": "https://blbattu.com/",
@@ -1596,7 +1596,7 @@
       "name": "Truyện CV (.io)",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyencv.io_ok/plugin.zip",
         "sourceURL": "https://truyencv.io",
@@ -1843,7 +1843,7 @@
       "name": "Đồng Nhân Tiểu Thuyết (QBTR)",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/Evamirion/vbook-ext@main/qbtr/plugin.zip",
         "sourceURL": "https://www.qbtr.cc",
@@ -1976,7 +1976,7 @@
       "name": "Novel Next",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_EN/novelnext/plugin.zip",
         "sourceURL": "https://www.novelnext.me",
@@ -2337,7 +2337,7 @@
       "name": "TruyenDich.AI (.store)",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/yae-miko-313/ext-vbook@main/extensions/novel/truyendich.ai/plugin.zip",
         "sourceURL": "https://truyendich.store",
@@ -2451,7 +2451,7 @@
       "name": "101Minc",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/101Minc/plugin.zip",
         "sourceURL": "https://www.101Minc.com",
@@ -2489,7 +2489,7 @@
       "name": "[APP] Zhihu Hỏi đáp",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/zhihu/plugin.zip",
         "sourceURL": "https://www.zhihu.com",
@@ -2508,7 +2508,7 @@
       "name": "YPShuo - Bình luận sách",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/Novel_Zh/ypshuo/plugin.zip",
         "sourceURL": "https://m.ypshuo.com",
@@ -2755,7 +2755,7 @@
       "name": "Xianqihaotiami APP",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/APPxianqihaotiami/plugin.zip",
         "sourceURL": "http://www.xianqihaotianmi.org/",
@@ -2831,7 +2831,7 @@
       "name": "Sáng Tác Việt Pro",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/chillguyk5/vbook_Klein@77b5a04/stv/plugin.zip",
         "sourceURL": "http://103.82.20.93",
@@ -3116,7 +3116,7 @@
       "name": "book18",
       "category": "Truyện chữ",
       "isNSFW": true,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/book18.zip",
         "sourceURL": "https://www.book18.org/",
@@ -3135,7 +3135,7 @@
       "name": "po18sm",
       "category": "Truyện chữ",
       "isNSFW": true,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/WillSun28/vbook-extensions@main/zip/po18sm.com.zip",
         "sourceURL": "https://www.po18sm.com",
