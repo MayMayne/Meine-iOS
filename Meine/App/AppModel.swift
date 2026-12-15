@@ -5188,11 +5188,11 @@ final class AppModel {
                     sources[sIdx].upstreams.append(UpstreamDescriptor(
                         id: lp.id,
                         kind: .meineMusic,
+                        config: cfg,
                         name: lp.name,
                         category: "Lyrics",
                         isNSFW: false,
-                        enabled: true,
-                        config: cfg
+                        enabled: true
                     ))
                     changedSource = true
                 }
