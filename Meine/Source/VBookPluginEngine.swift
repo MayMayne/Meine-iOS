@@ -1288,6 +1288,31 @@ enum VBookJSRuntime {
         return Data(base64Encoded: clean, options: [.ignoreUnknownCharacters])
     }
 
+    /// Detects both dot-notation (`.first().text()`) and obfuscated bracket-notation (`['first']()['text']()`)
+    /// DOM null-dereference errors so encrypted `kychi` plugins automatically retry in null-safe DOM mode.
+    static func looksLikeNullDerefError(_ rawErr: String) -> Bool {
+        let lowerErr = rawErr.lowercased()
+        let isNullDeref = lowerErr.contains("null is not an object")
+            || lowerErr.contains("undefined is not an object")
+            || lowerErr.contains("cannot read propert")
+        guard isNullDeref else { return false }
+        let domMethods = [
+            "attr", "absurl", "text", "owntext", "html", "outerhtml",
+            "select", "selectfirst", "first", "last", "get",
+            "parent", "children", "hasclass", "hasattr", "val", "data",
+            "remove", "clone", "tagname"
+        ]
+        for m in domMethods {
+            if lowerErr.contains(".\(m)")
+                || lowerErr.contains("'\(m)'")
+                || lowerErr.contains("\"\(m)\"")
+                || lowerErr.contains("reading '\(m)") {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func runSynchronouslyOnVM(
         vm: JSVirtualMachine,
         code: String,
@@ -2611,25 +2636,14 @@ enum VBookJSRuntime {
         }
 
         var didNullSafeRetry = false
-        func looksLikeNullDerefError(_ rawErr: String) -> Bool {
-            let lowerErr = rawErr.lowercased()
-            let isNullDeref = lowerErr.contains("null is not an object")
-                || lowerErr.contains("undefined is not an object")
-                || lowerErr.contains("cannot read propert")
-            let mentionsDOM = [".attr", ".text", ".owntext", ".html", ".outerhtml", ".select", ".selectfirst", ".first", ".last", ".get", ".parent", ".children", ".hasclass", ".hasattr", ".val", ".data", ".remove", ".clone", ".tagname", "reading 'select", "reading 'attr", "reading 'text"].contains {
-                lowerErr.contains($0)
-            }
-            return isNullDeref && mentionsDOM
-        }
-
         var rawReturn = executeFn.call(withArguments: activeArguments)
         if let err = capturedException,
-           looksLikeNullDerefError(err),
+           Self.looksLikeNullDerefError(err),
            !(cancelToken?.isCancelledOrExpired ?? false),
            let toggleNullSafe = ctx.objectForKeyedSubscript("__setVBookNullSafeDOM"),
            !toggleNullSafe.isUndefined {
             // Automatic 1-shot retry for encrypted official `kychi` plugins that unconditionally chain `.first().attr(...)`
-            // while keeping Attempt 1 100% compliant with `doc.select(".nope").first() === null`!
+            // or obfuscated `['first']()['text']()` while keeping Attempt 1 100% compliant with `doc.select(".nope").first() === null`!
             didNullSafeRetry = true
             capturedException = nil
             seenGETTracker.keys.removeAll()
@@ -2652,7 +2666,7 @@ enum VBookJSRuntime {
         if !didNullSafeRetry,
            parsed["__vbook_ok"]?.bool == false,
            let caughtMsg = parsed["error"]?.string,
-           looksLikeNullDerefError(caughtMsg),
+           Self.looksLikeNullDerefError(caughtMsg),
            !(cancelToken?.isCancelledOrExpired ?? false),
            let toggleNullSafe = ctx.objectForKeyedSubscript("__setVBookNullSafeDOM"),
            !toggleNullSafe.isUndefined {

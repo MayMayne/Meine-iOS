@@ -148,6 +148,20 @@ struct LiveSTTTranslationContext: Sendable {
             || base.lowercased().contains(".local")
         return !key.isEmpty || isLocal || aiConfig.provider == .antigravity
     }
+
+    /// True only when the configured AI endpoint can actually accept audio transcription payloads.
+    /// Excludes `.localOnDevice` (handled by `.localAI`), `.claude` (HTTP 415), TTS-only providers, and text-only DeepSeek endpoints.
+    var hasConfiguredCloudAudioAI: Bool {
+        if aiConfig.provider == .localOnDevice || aiConfig.provider == .claude || aiConfig.provider.isTTSOnly {
+            return false
+        }
+        let lowerBase = aiConfig.baseURL.lowercased()
+        let lowerModel = aiConfig.model.lowercased()
+        if lowerBase.contains("api.deepseek.com") || lowerModel.hasPrefix("deepseek-") {
+            return false
+        }
+        return hasConfiguredAI
+    }
 }
 
 /// Lock-guarded recent 1.8s 16kHz mono speech snapshot shared with `SubtitleTTSDriver` for on-device `voice-gender-q8` speaker matching.
@@ -1809,6 +1823,9 @@ final class LiveAudioSubtitleEngine {
     @ObservationIgnored private var windowToken: UInt64 = 0
     @ObservationIgnored private var windowStartedAt: Date = .distantPast
     @ObservationIgnored private var consecutiveErrorCount: Int = 0
+    @ObservationIgnored private var consecutiveCloudSTTFailures: Int = 0
+    @ObservationIgnored private var consecutiveSenseVoiceFailures: Int = 0
+    @ObservationIgnored private var didAttemptFallbackSpeechAuth: Bool = false
     @ObservationIgnored private var translationSeqID: UInt64 = 0
     @ObservationIgnored private var lastAppliedAISeqID: UInt64 = 0
     @ObservationIgnored private var recentTranslationHistory: [(source: String, translated: String)] = []
@@ -2165,10 +2182,31 @@ final class LiveAudioSubtitleEngine {
         }
     }
 
-    private static func isEffectiveHLSStream(_ url: URL?) -> Bool {
+    nonisolated static func isLikelyHLSStreamURL(_ url: URL?) -> Bool {
         guard let url, !url.isFileURL else { return false }
-        return HLSAdCleaner.isHLSURL(url)
-            || MeineHLSResourceLoader.isCustomHLSScheme(url)
+        if HLSAdCleaner.isHLSURL(url) || MeineHLSResourceLoader.isCustomHLSScheme(url) {
+            return true
+        }
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "meine-abyss" {
+            return true
+        }
+        let host = (url.host ?? "").lowercased()
+        if host == "127.0.0.1" || host == "localhost" {
+            let pathLower = url.path.lowercased()
+            if pathLower.contains(".m3u8")
+                || pathLower.contains("/playlist")
+                || pathLower.contains("/master")
+                || pathLower.contains("/hls/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isEffectiveHLSStream(_ url: URL?) -> Bool {
+        guard let url, !url.isFileURL else { return false }
+        return isLikelyHLSStreamURL(url)
             || MeineHLSResourceLoader.shared.segmentTable(forStreamURL: url) != nil
     }
 
@@ -2444,9 +2482,13 @@ final class LiveAudioSubtitleEngine {
         let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
         let effRec = Self.resolveEffectiveRecognitionEngine(
             preferred: recognitionEngine,
-            hasConfiguredAI: ctx.hasConfiguredAI,
+            hasConfiguredAI: ctx.hasConfiguredCloudAudioAI,
             hasLocalSenseVoice: canUseSenseVoiceForCurrentLanguage
         )
+
+        consecutiveCloudSTTFailures = 0
+        consecutiveSenseVoiceFailures = 0
+        didAttemptFallbackSpeechAuth = false
 
         if effRec == .appleSpeech {
             guard await ensureSpeechAuthorization() else {
@@ -2454,12 +2496,20 @@ final class LiveAudioSubtitleEngine {
                 return
             }
             let loc = Locale(identifier: language.localeIdentifier)
-            guard let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable else {
+            let primaryRec = SFSpeechRecognizer(locale: loc)
+            let fallbackRec = (primaryRec?.isAvailable == true) ? primaryRec : SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+            guard let rec = fallbackRec, rec.isAvailable else {
                 statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
                 return
             }
             rec.defaultTaskHint = .dictation
             recognizer = rec
+        } else if SFSpeechRecognizer.authorizationStatus() == .authorized {
+            let loc = Locale(identifier: language.localeIdentifier)
+            if let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable {
+                rec.defaultTaskHint = .dictation
+                recognizer = rec
+            }
         }
 
         mode = .streamLookahead
@@ -2476,7 +2526,7 @@ final class LiveAudioSubtitleEngine {
             case .appleSpeech, .autoBest: return "Apple Speech"
             }
         }()
-        statusMessage = "Đang tách âm thanh luồng sớm · \(engineLabel) (\(language.title))…"
+        statusMessage = "Đang nghe thoại → phụ đề · \(engineLabel) (\(language.title))…"
 
         startPlayheadSyncLoop(token: token)
         lookaheadProducerTask = Task { @MainActor [weak self] in
@@ -2768,13 +2818,13 @@ final class LiveAudioSubtitleEngine {
         let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
         let effRec = Self.resolveEffectiveRecognitionEngine(
             preferred: recognitionEngine,
-            hasConfiguredAI: ctx.hasConfiguredAI,
+            hasConfiguredAI: ctx.hasConfiguredCloudAudioAI,
             hasLocalSenseVoice: canUseSenseVoiceForCurrentLanguage
         )
         let shouldTranslateVi = autoTranslateToVietnamese && language != .vietnamese
 
         // 1) Cloud AI Multimodal / Whisper
-        if effRec == .cloudAI && ctx.hasConfiguredAI {
+        if effRec == .cloudAI && ctx.hasConfiguredCloudAudioAI && consecutiveCloudSTTFailures < 3 {
             let lowerBase = ctx.aiConfig.baseURL.lowercased()
             let isOneShotMultimodal = ctx.aiConfig.provider == .gemini
                 || ctx.aiConfig.provider == .antigravity
@@ -2786,60 +2836,72 @@ final class LiveAudioSubtitleEngine {
                 Self.buildWAVData(monoSamples: samples16k, sampleRate: 16_000)
             }.value
 
-            if let segs = try? await AIGatewayClient.shared.transcribeAudioClipSegments(
-                wavData: wav,
-                language: language.whisperCode,
-                translateToVietnamese: isOneShotMultimodal && shouldTranslateVi,
-                movieTitle: ctx.movieTitle,
-                context: ctx.storyContext,
-                using: ctx.aiConfig
-            ) {
+            do {
+                let segs = try await AIGatewayClient.shared.transcribeAudioClipSegments(
+                    wavData: wav,
+                    language: language.whisperCode,
+                    translateToVietnamese: isOneShotMultimodal && shouldTranslateVi,
+                    movieTitle: ctx.movieTitle,
+                    context: ctx.storyContext,
+                    using: ctx.aiConfig
+                )
                 guard sessionToken == token, isRunning else { return }
-                for (segIdx, seg) in segs.enumerated() {
-                    let segText = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !segText.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(segText) else { continue }
+                consecutiveCloudSTTFailures = 0
+                if !segs.isEmpty {
+                    for (segIdx, seg) in segs.enumerated() {
+                        let segText = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !segText.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(segText) else { continue }
 
-                    var rawOrig = (seg.originalText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                        ? seg.originalText!.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : segText
-                    if window.hasLeadingOverlap && segIdx == 0 {
-                        rawOrig = Self.deduplicateOverlapPrefix(previousText: lastLookaheadOriginalText, newText: rawOrig)
-                    }
-                    lastLookaheadOriginalText = rawOrig
-
-                    let absStart = max(windowStart, windowStart + max(0, seg.start))
-                    let rawEnd = absStart + max(1.1, min(windowEnd - absStart + 0.6, seg.end - seg.start))
-
-                    let alreadyTranslated = seg.isTranslatedToVietnamese
-                        && (seg.originalText != nil || Self.isLikelyVietnameseText(segText))
-                    if alreadyTranslated {
-                        isUsingAIForCurrentCaption = true
-                        _ = insertLookaheadCueWithClamp(
-                            token: token,
-                            start: absStart,
-                            end: rawEnd,
-                            originalText: rawOrig,
-                            preTranslatedVi: segText
-                        )
-                        if rawOrig != segText {
-                            recordTranslationHistory(source: rawOrig, translated: segText)
+                        var rawOrig = (seg.originalText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                            ? seg.originalText!.trimmingCharacters(in: .whitespacesAndNewlines)
+                            : segText
+                        if window.hasLeadingOverlap && segIdx == 0 {
+                            rawOrig = Self.deduplicateOverlapPrefix(previousText: lastLookaheadOriginalText, newText: rawOrig)
                         }
-                    } else {
-                        await registerAndRouteLookaheadCueTranslation(
-                            token: token,
-                            start: absStart,
-                            end: rawEnd,
-                            originalText: rawOrig
-                        )
+                        lastLookaheadOriginalText = rawOrig
+
+                        let absStart = max(windowStart, windowStart + max(0, seg.start))
+                        let rawEnd = absStart + max(1.1, min(windowEnd - absStart + 0.6, seg.end - seg.start))
+
+                        let alreadyTranslated = seg.isTranslatedToVietnamese
+                            && (seg.originalText != nil || Self.isLikelyVietnameseText(segText))
+                        if alreadyTranslated {
+                            isUsingAIForCurrentCaption = true
+                            _ = insertLookaheadCueWithClamp(
+                                token: token,
+                                start: absStart,
+                                end: rawEnd,
+                                originalText: rawOrig,
+                                preTranslatedVi: segText
+                            )
+                            if rawOrig != segText {
+                                recordTranslationHistory(source: rawOrig, translated: segText)
+                            }
+                        } else {
+                            await registerAndRouteLookaheadCueTranslation(
+                                token: token,
+                                start: absStart,
+                                end: rawEnd,
+                                originalText: rawOrig
+                            )
+                        }
                     }
+                    syncPlayhead(at: timeProvider?() ?? windowStart)
+                    return
                 }
-                syncPlayhead(at: timeProvider?() ?? windowStart)
-                return
+            } catch {
+                guard sessionToken == token, isRunning else { return }
+                consecutiveCloudSTTFailures += 1
+                if consecutiveCloudSTTFailures >= 3 {
+                    let nextLabel = canUseSenseVoiceForCurrentLanguage ? "SenseVoice AI Cục bộ" : "Apple Speech"
+                    statusMessage = "AI Đám mây không hỗ trợ nghe audio · Tự chuyển \(nextLabel) (\(language.title))"
+                }
             }
         }
 
         // 2) Local SenseVoice ONNX (`alreadyVADChecked: true` eliminates double Silero VAD!)
-        if effRec == .localAI || canUseSenseVoiceForCurrentLanguage {
+        // Respect explicit `.appleSpeech`, and ONLY return when SenseVoice actually returns text so nil falls through to Apple Speech.
+        if effRec != .appleSpeech && canUseSenseVoiceForCurrentLanguage {
             if var rawText = await LocalAIRuntimeEngine.shared.transcribeSenseVoice(
                 samples16kMono: samples16k,
                 languageCode: language.rawValue,
@@ -2849,6 +2911,7 @@ final class LiveAudioSubtitleEngine {
                !rawText.isEmpty,
                !AIGatewayClient.isLikelyHallucinatedTranscript(rawText) {
                 guard sessionToken == token, isRunning else { return }
+                consecutiveSenseVoiceFailures = 0
                 if window.hasLeadingOverlap {
                     rawText = Self.deduplicateOverlapPrefix(previousText: lastLookaheadOriginalText, newText: rawText)
                 }
@@ -2861,12 +2924,13 @@ final class LiveAudioSubtitleEngine {
                     originalText: rawText
                 )
                 syncPlayhead(at: timeProvider?() ?? windowStart)
+                return
             }
-            return
+            consecutiveSenseVoiceFailures += 1
         }
 
         // 3) Apple On-Device Speech Framework (`shouldReportPartialResults = true`, `>= 0.45s` segment pause splitting, partial rescue on timeout)
-        if let rec = recognizer ?? SFSpeechRecognizer(locale: Locale(identifier: language.localeIdentifier)), rec.isAvailable {
+        if let rec = await resolveFallbackSpeechRecognizer(token: token), rec.isAvailable {
             let recognized = await Self.recognizePCMWindowWithAppleSpeech(recognizer: rec, samples16k: samples16k)
             guard sessionToken == token, isRunning else { return }
             for (itemIdx, item) in recognized.enumerated() {
@@ -2887,6 +2951,32 @@ final class LiveAudioSubtitleEngine {
             }
             syncPlayhead(at: timeProvider?() ?? windowStart)
         }
+    }
+
+    private func resolveFallbackSpeechRecognizer(token: UInt64) async -> SFSpeechRecognizer? {
+        if let existing = recognizer, existing.isAvailable {
+            return existing
+        }
+        if SFSpeechRecognizer.authorizationStatus() != .authorized {
+            guard !didAttemptFallbackSpeechAuth else { return nil }
+            didAttemptFallbackSpeechAuth = true
+            let granted = await ensureSpeechAuthorization()
+            guard granted, sessionToken == token, isRunning else {
+                if !granted && sessionToken == token {
+                    statusMessage = "Chưa cấp quyền Nhận dạng giọng nói trong Cài đặt iOS"
+                }
+                return nil
+            }
+        }
+        let loc = Locale(identifier: language.localeIdentifier)
+        let primary = SFSpeechRecognizer(locale: loc)
+        let picked = (primary?.isAvailable == true) ? primary : SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        if let picked, picked.isAvailable {
+            picked.defaultTaskHint = .dictation
+            recognizer = picked
+            return picked
+        }
+        return nil
     }
 
     private func insertLookaheadCueWithClamp(
@@ -3370,14 +3460,18 @@ final class LiveAudioSubtitleEngine {
         let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
         let effRec = Self.resolveEffectiveRecognitionEngine(
             preferred: recognitionEngine,
-            hasConfiguredAI: ctx.hasConfiguredAI,
+            hasConfiguredAI: ctx.hasConfiguredCloudAudioAI,
             hasLocalSenseVoice: canUseSenseVoiceForCurrentLanguage
         )
 
-        if effRec == .cloudAI && ctx.hasConfiguredAI {
+        consecutiveCloudSTTFailures = 0
+        consecutiveSenseVoiceFailures = 0
+        didAttemptFallbackSpeechAuth = false
+
+        if effRec == .cloudAI && ctx.hasConfiguredCloudAudioAI {
             isRunning = true
             consecutiveErrorCount = 0
-            statusMessage = "AI Đám mây · Âm thanh nội bộ (\(language.title))…"
+            statusMessage = "AI Đám mây · Đang nghe thoại (\(language.title))…"
             sessionToken &+= 1
             let token = sessionToken
             dsp.setSpeechCaptureEnabled(true)
@@ -3388,7 +3482,7 @@ final class LiveAudioSubtitleEngine {
             return
         }
 
-        if effRec == .localAI || canUseSenseVoiceForCurrentLanguage {
+        if effRec == .localAI && canUseSenseVoiceForCurrentLanguage {
             isRunning = true
             consecutiveErrorCount = 0
             let vadTag = LocalAIModelManager.shared.installedPackIDs.contains("silero-vad-onnx") ? " + Silero VAD" : ""
@@ -3408,7 +3502,9 @@ final class LiveAudioSubtitleEngine {
             return
         }
         let loc = Locale(identifier: language.localeIdentifier)
-        guard let rec = SFSpeechRecognizer(locale: loc), rec.isAvailable else {
+        let primaryRec = SFSpeechRecognizer(locale: loc)
+        let fallbackRec = (primaryRec?.isAvailable == true) ? primaryRec : SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        guard let rec = fallbackRec, rec.isAvailable else {
             statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
             return
         }
@@ -3417,7 +3513,7 @@ final class LiveAudioSubtitleEngine {
         isRunning = true
         consecutiveErrorCount = 0
         let onDeviceTag = rec.supportsOnDeviceRecognition ? " · On-Device" : ""
-        statusMessage = "Đang nghe âm thanh gốc (\(language.title)\(onDeviceTag))…"
+        statusMessage = "Đang nghe thoại (\(language.title)\(onDeviceTag))…"
         sessionToken &+= 1
         let token = sessionToken
 
@@ -3444,10 +3540,20 @@ final class LiveAudioSubtitleEngine {
                     alreadyVADChecked: false,
                     highPriority: true
                 ), !text.isEmpty, !AIGatewayClient.isLikelyHallucinatedTranscript(text) else {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.sessionToken == token, self.isRunning, self.mode == .internalAudioTap else { return }
+                        self.consecutiveSenseVoiceFailures += 1
+                        if self.consecutiveSenseVoiceFailures >= 3 {
+                            Task { @MainActor [weak self] in
+                                await self?.fallbackInternalTapToOfflineSTT(token: token, allowSenseVoice: false, reason: "SenseVoice tạm không nhận được thoại")
+                            }
+                        }
+                    }
                     return
                 }
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionToken == token, self.isRunning else { return }
+                    self.consecutiveSenseVoiceFailures = 0
                     self.handleOrderedInternalTapUtterance(
                         seqID: seqID,
                         capturedTime: capturedTime,
@@ -3479,7 +3585,14 @@ final class LiveAudioSubtitleEngine {
                     let t = max(0, (self.timeProvider?() ?? 0) - utteranceDur * 0.7)
                     return (c, tr, t)
                 }
-                guard ctx.hasConfiguredAI else { return }
+                guard ctx.hasConfiguredCloudAudioAI else {
+                    await MainActor.run { [weak self] in
+                        Task { @MainActor [weak self] in
+                            await self?.fallbackInternalTapToOfflineSTT(token: token, allowSenseVoice: true, reason: "AI Đám mây chưa hỗ trợ nghe audio")
+                        }
+                    }
+                    return
+                }
 
                 let lowerBase = ctx.aiConfig.baseURL.lowercased()
                 let isOneShotMultimodal = ctx.aiConfig.provider == .gemini
@@ -3489,16 +3602,29 @@ final class LiveAudioSubtitleEngine {
                     || lowerBase.contains("openrouter.ai")
 
                 let wav = Self.buildWAVData(monoSamples: window, sampleRate: 16_000)
-                guard let segs = try? await AIGatewayClient.shared.transcribeAudioClipSegments(
-                    wavData: wav,
-                    language: whisperLang,
-                    translateToVietnamese: isOneShotMultimodal && shouldTrans,
-                    movieTitle: ctx.movieTitle,
-                    context: ctx.storyContext,
-                    using: ctx.aiConfig
-                ), !segs.isEmpty else {
+                let segs: [TranscribedAudioSegment]
+                do {
+                    segs = try await AIGatewayClient.shared.transcribeAudioClipSegments(
+                        wavData: wav,
+                        language: whisperLang,
+                        translateToVietnamese: isOneShotMultimodal && shouldTrans,
+                        movieTitle: ctx.movieTitle,
+                        context: ctx.storyContext,
+                        using: ctx.aiConfig
+                    )
+                } catch {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.sessionToken == token, self.isRunning, self.mode == .internalAudioTap else { return }
+                        self.consecutiveCloudSTTFailures += 1
+                        if self.consecutiveCloudSTTFailures >= 2 {
+                            Task { @MainActor [weak self] in
+                                await self?.fallbackInternalTapToOfflineSTT(token: token, allowSenseVoice: true, reason: "AI Đám mây không hỗ trợ nghe audio")
+                            }
+                        }
+                    }
                     return
                 }
+                guard !segs.isEmpty else { return }
 
                 let validSegs = segs.filter {
                     let t = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3521,6 +3647,7 @@ final class LiveAudioSubtitleEngine {
 
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionToken == token, self.isRunning else { return }
+                    self.consecutiveCloudSTTFailures = 0
                     self.handleOrderedInternalTapUtterance(
                         seqID: seqID,
                         capturedTime: nowTime,
@@ -3532,6 +3659,27 @@ final class LiveAudioSubtitleEngine {
                 }
             }
         }
+    }
+
+    private func fallbackInternalTapToOfflineSTT(token: UInt64, allowSenseVoice: Bool, reason: String) async {
+        guard sessionToken == token, isRunning, mode == .internalAudioTap else { return }
+        if allowSenseVoice && canUseSenseVoiceForCurrentLanguage {
+            feeder.setUtteranceCallback(nil)
+            consecutiveSenseVoiceFailures = 0
+            statusMessage = "\(reason) · Tự chuyển SenseVoice AI (\(language.title))…"
+            attachSenseVoiceLiveStream(token: token)
+            return
+        }
+        guard recognizer == nil else { return }
+        guard let rec = await resolveFallbackSpeechRecognizer(token: token), rec.isAvailable else {
+            return
+        }
+        guard sessionToken == token, isRunning, mode == .internalAudioTap else { return }
+        feeder.setUtteranceCallback(nil)
+        let onDeviceTag = rec.supportsOnDeviceRecognition ? " · On-Device" : ""
+        statusMessage = "\(reason) · Tự chuyển Apple Speech (\(language.title)\(onDeviceTag))…"
+        beginRecognitionWindow(token: token, gracefulClosePrevious: false)
+        startSessionRotationLoop(token: token)
     }
 
     /// Ordered `utteranceSeqID` gate for internal-tap STT:

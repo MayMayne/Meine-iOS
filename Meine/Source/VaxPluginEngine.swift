@@ -6671,9 +6671,11 @@ enum VaxUpstreamEngine {
                 lastReason = "Máy chủ \(url.host ?? "") tạm không phản hồi"
                 continue
             }
+            let hostLower = (url.host ?? "").lowercased()
+            let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
             var req = URLRequest(url: url)
             req.httpMethod = effectiveMethod
-            req.timeoutInterval = 7.0
+            req.timeoutInterval = isVaxWorker ? 15.0 : 12.0
             for (k, v) in mergedHeaders where !VaxHTTPReqSpec.isVaxPseudoHeader(k) {
                 if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
                    v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -6691,8 +6693,6 @@ enum VaxUpstreamEngine {
                     req.setValue(defaultCT, forHTTPHeaderField: "Content-Type")
                 }
             }
-            let hostLower = (url.host ?? "").lowercased()
-            let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
             if isVaxWorker {
                 req.setValue("VaxPlayer", forHTTPHeaderField: "User-Agent")
             }
@@ -6743,7 +6743,7 @@ enum VaxUpstreamEngine {
                         let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                             url: url,
                             referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
-                            timeout: 5.5
+                            timeout: 8.0
                         )
                         if case .html(let html, _) = rendered, !html.isEmpty {
                             return .ok(html)
@@ -6762,6 +6762,20 @@ enum VaxUpstreamEngine {
                     }
                 }
             } catch {
+                if let urlErr = error as? URLError,
+                   (urlErr.code == .timedOut || urlErr.code == .networkConnectionLost),
+                   effectiveMethod == "GET",
+                   candidate == candidateURLs.first {
+                    let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                        url: url,
+                        referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
+                        timeout: 10.0
+                    )
+                    if case .html(let html, _) = rendered, !html.isEmpty {
+                        SharedDeadHostCache.shared.recordHealthyHost(url.host)
+                        return .ok(html)
+                    }
+                }
                 SharedDeadHostCache.shared.recordTransportError(error, for: url)
                 lastReason = error.localizedDescription
             }

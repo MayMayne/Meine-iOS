@@ -209,6 +209,12 @@ struct ShortsFeedView: View {
                                     onOpenSubtitleSettings: {
                                         activeModal = .subtitleSettings
                                     },
+                                    onToggleLiveSTTQuick: {
+                                        let next = !liveSTT.isRunning
+                                        HapticTap.medium()
+                                        Task { await toggleLiveSTT(next) }
+                                        app.showHUD(next ? "AI đang nghe thoại → phụ đề (\(liveSTT.language.title))…" : "Đã tắt AI nghe thoại")
+                                    },
                                     onToggleVault: {
                                         app.toggleVault(sourceID: entry.sourceID, item: entry.item)
                                     },
@@ -2336,6 +2342,7 @@ private struct ShortCardView: View {
     var onOpenComments: () -> Void
     var onOpenSeriesPlaylist: () -> Void
     var onOpenSubtitleSettings: () -> Void
+    var onToggleLiveSTTQuick: () -> Void
     var onToggleVault: () -> Void
     var onDownload: () -> Void
     var onShare: () -> Void
@@ -2623,6 +2630,15 @@ private struct ShortCardView: View {
                 badge: snapshot.hasActiveSubtitles ? "ON" : nil,
                 compact: snapshot.isLandscape,
                 action: onOpenSubtitleSettings
+            )
+
+            ShortsRailButton(
+                symbol: "ear.and.waveform",
+                tint: liveSTT.isRunning ? accent : .white,
+                tooltip: liveSTT.isRunning ? "Tắt AI nghe thoại" : "AI nghe thoại thành phụ đề",
+                badge: liveSTT.isRunning ? "AI" : nil,
+                compact: snapshot.isLandscape,
+                action: onToggleLiveSTTQuick
             )
 
             ShortsRailButton(
@@ -3708,6 +3724,25 @@ private struct ShortsSubtitleOverlayView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 24)
+                .padding(.bottom, bottomReserved + screenHeight * CGFloat(verticalOffsetPercent / 100.0))
+            }
+        } else if liveSTT.isRunning {
+            VStack {
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "ear.and.waveform")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.cyan)
+                    Text(liveSTT.statusMessage ?? "AI đang nghe thoại…")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.56), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
                 .padding(.horizontal, 24)
                 .padding(.bottom, bottomReserved + screenHeight * CGFloat(verticalOffsetPercent / 100.0))
             }

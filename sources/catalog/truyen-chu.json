@@ -914,7 +914,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi-audiotruyenfull/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/audiotruyenfull.zip",
         "sourceURL": "https://vip.audiotruyenfull.org",
         "baseURL": "https://vip.audiotruyenfull.org",
         "pluginType": "novel",

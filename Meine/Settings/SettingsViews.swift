@@ -317,16 +317,18 @@ struct SourceManagerView: View {
                                 Image(systemName: iconSym)
                                     .font(.body.weight(.semibold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 38, height: 38)
+                                    .frame(width: 40, height: 40)
                                     .background(Color(hex: accentHex), in: app.theme.controlShape())
                                     .opacity(runtime.isPaused ? 0.45 : 1.0)
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                                         Text(source.name)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(runtime.isPaused ? .secondary : .primary)
-                                            .lineLimit(1)
+                                            .lineLimit(2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .layoutPriority(1)
                                         if source.hasNSFWUpstreams {
                                             Text("18+")
                                                 .font(.caption2.weight(.bold))
@@ -334,11 +336,13 @@ struct SourceManagerView: View {
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
                                                 .background(Color.red.opacity(0.14), in: Capsule())
+                                                .fixedSize()
                                         }
                                         if source.passwordProtected {
                                             Image(systemName: app.unlocked.contains(source.id.rawValue) ? "lock.open.fill" : "lock.fill")
                                                 .font(.caption2)
                                                 .foregroundStyle(app.theme.warningColor)
+                                                .fixedSize()
                                         }
                                     }
 
@@ -352,11 +356,13 @@ struct SourceManagerView: View {
                                             .lineLimit(1)
                                     }
 
-                                    if let err = runtime.lastError, !err.isEmpty, !runtime.health.isHealthy {
-                                        Text(err)
+                                    if !runtime.isPaused, !runtime.health.isHealthy,
+                                       let err = runtime.lastError ?? runtime.health.detailMessage, !err.isEmpty {
+                                        Text("\(runtime.health.shortLabel) · \(err)")
                                             .font(.caption2)
                                             .foregroundStyle(.orange)
                                             .lineLimit(1)
+                                            .truncationMode(.tail)
                                     }
                                 }
 
@@ -378,7 +384,7 @@ struct SourceManagerView: View {
                                         Image(systemName: "arrow.clockwise")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(app.theme.filledAccentColor)
-                                            .frame(width: 36, height: 36)
+                                            .frame(width: 34, height: 34)
                                             .background(app.theme.filledAccentColor.opacity(0.12), in: Circle())
                                             .frame(width: 44, height: 44)
                                             .contentShape(Rectangle())
@@ -966,30 +972,33 @@ struct SourceDetailManagementView: View {
         List {
             // 1) Clean Summary Header
             Section {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 14) {
                         Image(systemName: source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right")
                             .font(.title2.weight(.semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 48, height: 48)
+                            .frame(width: 50, height: 50)
                             .background(Color(hex: source.design?.accentHex ?? "#177A94"), in: app.theme.controlShape())
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text(source.name)
                                 .font(.headline)
                                 .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 6) {
                                 Circle().fill(healthColor).frame(width: 8, height: 8)
-                                Text(runtime.isPaused ? "Đang tạm dừng" : runtime.health.label)
+                                Text(runtime.isPaused ? "Đang tạm dừng" : runtime.health.shortLabel)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(healthColor)
+                                    .lineLimit(1)
                                 if !source.upstreams.isEmpty {
                                     Text("· \(activeCount)/\(source.upstreams.count) đang bật")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                             }
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Text("\(source.catalog.count) mục")
                                 if case .healthy(let ms, _) = runtime.health, ms > 0 {
                                     Text("· \(ms) ms")
@@ -1000,19 +1009,55 @@ struct SourceDetailManagementView: View {
                             }
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         }
                     }
 
-                    if let err = runtime.lastError, !err.isEmpty {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
+                    let displayError = (runtime.lastError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                        ? runtime.lastError
+                        : runtime.health.detailMessage
+                    if !runtime.isPaused, let err = displayError, !err.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.orange)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack {
+                                Spacer()
+                                Button {
+                                    guard !updating else { return }
+                                    HapticTap.light()
+                                    updating = true
+                                    Task {
+                                        _ = await app.updateSource(source.id)
+                                        updating = false
+                                    }
+                                } label: {
+                                    Label(updating ? "Đang thử lại…" : "Thử lại", systemImage: "arrow.clockwise")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(updating)
+                            }
                         }
-                        .padding(.vertical, 2)
+                        .padding(10)
+                        .background(
+                            Color.orange.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.75)
+                        )
                     }
                 }
                 .padding(.vertical, 4)

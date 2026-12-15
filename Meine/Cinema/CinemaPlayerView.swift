@@ -2092,11 +2092,68 @@ struct CinemaPlayerView: View {
                 IconButton(
                     systemName: "captions.bubble",
                     tooltip: "Phụ đề & AI dịch",
-                    isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0 || !activeCues.isEmpty,
+                    isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0 || !activeCues.isEmpty || hardsubOCR.isLiveRunning,
                     hierarchical: false,
                     activeColor: hudCyan
                 ) {
                     presentModal(.captions)
+                }
+
+                IconButton(
+                    systemName: "ear.and.waveform",
+                    tooltip: liveSTT.isRunning ? "Tắt AI nghe thoại" : "AI nghe thoại thành phụ đề",
+                    isActive: liveSTT.isRunning,
+                    hierarchical: false,
+                    activeColor: hudCyan
+                ) {
+                    HapticTap.medium()
+                    if liveSTT.isRunning {
+                        if !liveSTT.generatedCues.isEmpty && importedCues.isEmpty && cues.isEmpty {
+                            importedCues = liveSTT.generatedCues
+                            syncSubtitleTranslator()
+                        }
+                        liveSTT.stop(dsp: host.audioDSP)
+                        app.showHUD("Đã tắt AI nghe thoại")
+                    } else {
+                        launchZeroMicLiveSTT()
+                        app.showHUD("AI đang nghe thoại → phụ đề (\(liveSTT.language.title))…")
+                    }
+                    armHide()
+                }
+                .contextMenu {
+                    Button {
+                        captionDrawerTab = .aiVoice
+                        presentModal(.captions)
+                    } label: {
+                        Label("Tuỳ chỉnh AI nghe thoại & dịch…", systemImage: "slider.horizontal.3")
+                    }
+                    Menu("Ngôn ngữ thoại (\(liveSTT.language.title))") {
+                        ForEach(LiveSTTLanguage.allCases) { lang in
+                            Button {
+                                liveSTT.language = lang
+                                saveCinemaDefaults()
+                                if liveSTT.isRunning {
+                                    launchZeroMicLiveSTT()
+                                }
+                            } label: {
+                                if liveSTT.language == lang {
+                                    Label(lang.title, systemImage: "checkmark")
+                                } else {
+                                    Text(lang.title)
+                                }
+                            }
+                        }
+                    }
+                    Toggle(
+                        "Tự dịch sang tiếng Việt",
+                        isOn: Binding(
+                            get: { liveSTT.autoTranslateToVietnamese },
+                            set: { next in
+                                liveSTT.autoTranslateToVietnamese = next
+                                saveCinemaDefaults()
+                            }
+                        )
+                    )
                 }
 
                 IconButton(
@@ -9428,6 +9485,22 @@ private struct CinemaCaptionOverlay: View {
                     captionCard(primary: embedded.primary, secondary: embedded.secondary)
                         .padding(.horizontal, max(insets.leading, insets.trailing) + 28)
                         .padding(.bottom, resolvedBottomPad)
+                } else if liveSTT.isRunning {
+                    HStack(spacing: 6) {
+                        Image(systemName: "ear.and.waveform")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.cyan)
+                        Text(liveSTT.statusMessage ?? "AI đang nghe thoại…")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.56), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
+                    .padding(.horizontal, max(insets.leading, insets.trailing) + 24)
+                    .padding(.bottom, resolvedBottomPad)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

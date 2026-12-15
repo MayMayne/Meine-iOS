@@ -1839,6 +1839,29 @@ enum SourceHealthStatus: Codable, Equatable, Sendable {
         }
     }
 
+    var shortLabel: String {
+        switch self {
+        case .unknown: return "Chưa kiểm tra"
+        case .healthy: return "Hoạt động"
+        case .degraded: return "Cảnh báo"
+        case .cloudflareBlocked: return "Chặn Cloudflare"
+        case .authRequired(let code): return "Cần đăng nhập (\(code))"
+        case .unreachable(let code, _):
+            if let code { return "Lỗi HTTP \(code)" }
+            return "Lỗi kết nối"
+        }
+    }
+
+    var detailMessage: String? {
+        switch self {
+        case .unknown, .healthy: return nil
+        case .degraded(let msg): return msg
+        case .cloudflareBlocked: return "Trang đang yêu cầu xác minh Cloudflare. Hãy mở trong WebView để cấp quyền truy cập."
+        case .authRequired(let code): return "Nguồn yêu cầu đăng nhập tài khoản (HTTP \(code))."
+        case .unreachable(_, let msg): return msg.isEmpty ? nil : msg
+        }
+    }
+
     var isHealthy: Bool {
         if case .healthy = self { return true }
         return false

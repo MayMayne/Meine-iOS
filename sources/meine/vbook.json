@@ -227,7 +227,7 @@
     {
       "name": "HuangGuoAI",
       "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/plugin.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/huangguoai.zip",
       "version": 1,
       "source": "https://huangguoai.com",
       "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/icon.png",
@@ -1277,7 +1277,7 @@
     {
       "name": "Audio Truyện Full",
       "author": "kychi",
-      "path": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi-audiotruyenfull/plugin.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/audiotruyenfull.zip",
       "version": 2,
       "source": "https://vip.audiotruyenfull.org",
       "icon": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/novel/kychi-audiotruyenfull/icon.png",

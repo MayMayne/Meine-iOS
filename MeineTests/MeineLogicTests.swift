@@ -12530,4 +12530,79 @@ final class MeineLogicTests: XCTestCase {
             LiveMangaSourceEngine.stripTrailingNumericSlugID(from: "https://nhattruyenqq.com/truyen-tranh/vo-luyen-dinh-phong")
         )
     }
+
+    func testV551BracketNullDerefAndAISubtitleEngineAndHealthLabels() {
+        // 1. Obfuscated bracket-notation DOM null-deref detection (`Kenh Truyen Ma` / encrypted kychi plugins)
+        let kychiErr = "Lỗi chạy execute(): TypeError: null is not an object (evaluating '_0x3bce6c['select']('.ct_title')['first']()['text']')"
+        XCTAssertTrue(VBookJSRuntime.looksLikeNullDerefError(kychiErr))
+        XCTAssertTrue(VBookJSRuntime.looksLikeNullDerefError("TypeError: null is not an object (evaluating 'el.first().attr')"))
+        XCTAssertFalse(VBookJSRuntime.looksLikeNullDerefError("ReferenceError: Can't find variable: foo"))
+
+        // 2. End-to-end null-safe DOM auto-retry on obfuscated bracket-notation script
+        let bracketJS = """
+        function execute() {
+            var doc = Html.parse("<div class='item'><a href='/story/1'>Truyen Ma 1</a></div>");
+            var missingTitle = doc['select']('.ct_title')['first']()['text']();
+            var fallbackTitle = doc['select']('.item a')['first']()['text']();
+            return Response.success({ missing: missingTitle, fallback: fallbackTitle });
+        }
+        """
+        let bracketRes = VBookJSRuntime.runSynchronously(
+            code: bracketJS,
+            pluginID: "test.kychi.bracket",
+            baseHost: "https://kenhtruyenma.com",
+            arguments: []
+        )
+        XCTAssertTrue(bracketRes.ok, bracketRes.error ?? "")
+        XCTAssertEqual(bracketRes.dataJSON["missing"]?.string, "")
+        XCTAssertEqual(bracketRes.dataJSON["fallback"]?.string, "Truyen Ma 1")
+
+        // 3. AI Speech-to-Subtitle: exclude localOnDevice, Claude, and text-only DeepSeek from Cloud audio STT routing
+        let localCtx = LiveSTTTranslationContext(aiConfig: AIGatewayConfig(provider: .localOnDevice, baseURL: "", model: "qwen", apiKey: ""))
+        XCTAssertTrue(localCtx.hasConfiguredAI)
+        XCTAssertFalse(localCtx.hasConfiguredCloudAudioAI)
+
+        let claudeCtx = LiveSTTTranslationContext(aiConfig: AIGatewayConfig(provider: .claude, baseURL: "https://api.anthropic.com", model: "claude-sonnet", apiKey: "sk-ant-test"))
+        XCTAssertTrue(claudeCtx.hasConfiguredAI)
+        XCTAssertFalse(claudeCtx.hasConfiguredCloudAudioAI)
+
+        let deepseekCtx = LiveSTTTranslationContext(aiConfig: AIGatewayConfig(provider: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat", apiKey: "sk-ds"))
+        XCTAssertTrue(deepseekCtx.hasConfiguredAI)
+        XCTAssertFalse(deepseekCtx.hasConfiguredCloudAudioAI)
+
+        let geminiCtx = LiveSTTTranslationContext(aiConfig: AIGatewayConfig(provider: .gemini, baseURL: "https://generativelanguage.googleapis.com", model: "gemini-2.5-flash", apiKey: "AIzaTest"))
+        XCTAssertTrue(geminiCtx.hasConfiguredCloudAudioAI)
+
+        // Ensure .autoBest falls back to .localAI / .appleSpeech when only local/text-only AI is configured
+        XCTAssertEqual(
+            LiveAudioSubtitleEngine.resolveEffectiveRecognitionEngine(
+                preferred: .autoBest,
+                hasConfiguredAI: localCtx.hasConfiguredCloudAudioAI,
+                hasLocalSenseVoice: true
+            ),
+            .localAI
+        )
+        XCTAssertEqual(
+            LiveAudioSubtitleEngine.resolveEffectiveRecognitionEngine(
+                preferred: .autoBest,
+                hasConfiguredAI: deepseekCtx.hasConfiguredCloudAudioAI,
+                hasLocalSenseVoice: false
+            ),
+            .appleSpeech
+        )
+
+        // 4. LiveAudioSubtitleEngine HLS detection supports proxy loopback & meine-abyss while ignoring `#fragment`
+        XCTAssertTrue(LiveAudioSubtitleEngine.isLikelyHLSStreamURL(URL(string: "http://127.0.0.1:41234/sf/abc/playlist.m3u8")))
+        XCTAssertTrue(LiveAudioSubtitleEngine.isLikelyHLSStreamURL(URL(string: "meine-abyss://video/123/master.m3u8")))
+        XCTAssertFalse(LiveAudioSubtitleEngine.isLikelyHLSStreamURL(URL(string: "https://cdn.example.com/drama.mp4#.m3u8")))
+        XCTAssertFalse(LiveAudioSubtitleEngine.isLikelyHLSStreamURL(URL(fileURLWithPath: "/tmp/local.mp4")))
+
+        // 5. SourceHealthStatus concise shortLabel separated cleanly from full error message
+        let unreachable = SourceHealthStatus.unreachable(httpCode: nil, message: "The request timed out.")
+        XCTAssertEqual(unreachable.shortLabel, "Lỗi kết nối")
+        XCTAssertEqual(unreachable.detailMessage, "The request timed out.")
+        let healthy = SourceHealthStatus.healthy(latencyMs: 120, itemCount: 25)
+        XCTAssertEqual(healthy.shortLabel, "Hoạt động")
+        XCTAssertNil(healthy.detailMessage)
+    }
 }

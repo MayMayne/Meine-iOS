@@ -562,7 +562,7 @@
       "enabled": true,
       "config": {
         "key": "huangguoai",
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/huangguoai.zip",
         "pluginName": "HuangGuoAI",
         "pluginType": "short",
         "category": "short",
