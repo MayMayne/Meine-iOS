@@ -608,7 +608,7 @@
       "name": "xinyushuwu",
       "category": "Truyện chữ",
       "isNSFW": false,
-      "enabled": true,
+      "enabled": false,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/dat-bi/ext-vbook@main/extensions/xinyushuwu/plugin.zip",
         "sourceURL": "https://m.xinyushuwu2.com",
@@ -2473,8 +2473,8 @@
       "enabled": true,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/eng_novel/lunarx.to_ok/plugin.zip",
-        "sourceURL": "https://lunarx.to/novel",
-        "baseURL": "https://lunarx.to/novel",
+        "sourceURL": "https://lunarx.cz/novel",
+        "baseURL": "https://lunarx.cz/novel",
         "pluginType": "novel",
         "pluginName": "LunarX",
         "locale": "en_US",

@@ -6946,6 +6946,9 @@ final class AppModel {
                     var st = self.browseStates[key] ?? SourceBrowseState()
                     st.items = mergedPartial.0
                     st.works = mergedPartial.1
+                    if mergedPartial.0.count >= 8 {
+                        st.isLoading = false
+                    }
                     for item in partialItems {
                         self.registerTransientSearchItem(sourceID: sourceID, item: item)
                     }

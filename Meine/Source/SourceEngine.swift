@@ -12384,7 +12384,7 @@ enum UpstreamRunner {
                 return healthy + degraded
             }()
 
-            let perJobDeadline: Double = 12.0
+            let perJobDeadline: Double = browseable.count >= 6 ? 7.5 : 12.0
 
             @Sendable
             func runUpstreamWithGenre(
@@ -12542,7 +12542,7 @@ enum UpstreamRunner {
                 return (slice, overflow, effectivePage, (waveIdx + 1) < totalWaves)
             }()
 
-            let maxConcurrent = 6
+            let maxConcurrent = browseable.count >= 10 ? 8 : 6
             func executeJobBatch(_ batchJobs: [BrowseJob]) async -> [(Int, CatalogPageResult)] {
                 guard !batchJobs.isEmpty else { return [] }
                 return await withTaskGroup(of: (Int, CatalogPageResult).self) { group in
@@ -16409,7 +16409,7 @@ enum LiveMangaSourceEngine {
         if host.contains("beercloudy") || host.contains("nhattruyen") {
             return "https://nhattruyenqq.com/"
         }
-        if host.contains("nettruyen") || host.contains("kcgsbok") || host.contains("cdnntx") || host.contains("ntcdntemp") {
+        if host.contains("nettruyen") || host.contains("kcgsbok") || host.contains("cdnntx") || host.contains("ntcdntemp") || host.contains("cloud-zzz") {
             return "https://nettruyenar.com/"
         }
         if host.contains("cdnno.com") || host.contains("metruyencv") {
@@ -22243,6 +22243,22 @@ enum MangaChapterPageResolver {
         return []
     }
 
+    /// Extracts a `name=value` cookie pair from tiny inline JS shield pages (e.g. TruyenQQ / VinaHost-Shield `document.cookie = "VinaHost-Shield=...; path=/"`).
+    static func extractInlineDocumentCookieChallenge(from html: String) -> String? {
+        guard html.count < 6_000, html.contains("document.cookie") else { return nil }
+        guard let rx = try? NSRegularExpression(
+            pattern: #"document\.cookie\s*=\s*["']([^"']+)["']"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let ns = html as NSString
+        guard let match = rx.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 2 else { return nil }
+        let rawAssign = ns.substring(with: match.range(at: 1))
+        let firstPart = rawAssign.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard firstPart.contains("="), !firstPart.hasPrefix("=") else { return nil }
+        return firstPart
+    }
+
     private static func resolveHTMLChapterPages(from pageURLStr: String) async -> [String] {
         let rewrittenStr = RuntimeDomainRedirectRegistry.shared.rewriteURLString(pageURLStr)
         guard let rawURL = URL(string: rewrittenStr) else { return [] }
@@ -22289,30 +22305,60 @@ enum MangaChapterPageResolver {
         var shouldTryMadaraStyleList = false
 
         func probeChapterURL(_ candidateURL: URL) async -> (pages: [String], matchedContainer: Bool, isMadara: Bool)? {
-            var req = URLRequest(url: candidateURL)
-            req.timeoutInterval = 12
-            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-            req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-            req.setValue("vi-VN,vi;q=0.9,en-US;q=0.8", forHTTPHeaderField: "Accept-Language")
-            req.setValue(fullChapterReferer(for: candidateURL), forHTTPHeaderField: "Referer")
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
-                return nil
+            func fetchOnce(extraCookie: String? = nil) async -> (status: Int, html: String, effectiveURL: URL)? {
+                var req = URLRequest(url: candidateURL)
+                req.timeoutInterval = 12
+                req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                req.setValue("vi-VN,vi;q=0.9,en-US;q=0.8", forHTTPHeaderField: "Accept-Language")
+                req.setValue(fullChapterReferer(for: candidateURL), forHTTPHeaderField: "Referer")
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                if let extraCookie, !extraCookie.isEmpty {
+                    let existing = req.value(forHTTPHeaderField: "Cookie") ?? ""
+                    let merged = existing.isEmpty ? extraCookie : "\(existing); \(extraCookie)"
+                    req.setValue(merged, forHTTPHeaderField: "Cookie")
+                }
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+                    return nil
+                }
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 403 || status == 503 || status == 520 || status == 521 || status == 429 {
+                    sawCloudflare = true
+                    return nil
+                }
+                guard (200..<300).contains(status),
+                      let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    return nil
+                }
+                return (status, html, resp.url ?? candidateURL)
             }
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 403 || status == 503 || status == 520 || status == 521 || status == 429 {
-                sawCloudflare = true
-                return nil
+
+            guard var fetched = await fetchOnce() else { return nil }
+            if let inlineCookie = extractInlineDocumentCookieChallenge(from: fetched.html) {
+                if let host = candidateURL.host,
+                   let eq = inlineCookie.firstIndex(of: "=") {
+                    let cName = String(inlineCookie[..<eq]).trimmingCharacters(in: .whitespaces)
+                    let cVal = String(inlineCookie[inlineCookie.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    if !cName.isEmpty,
+                       let httpCookie = HTTPCookie(properties: [
+                           .domain: host,
+                           .path: "/",
+                           .name: cName,
+                           .value: cVal
+                       ]) {
+                        HTTPCookieStorage.shared.setCookie(httpCookie)
+                    }
+                }
+                if let replayed = await fetchOnce(extraCookie: inlineCookie) {
+                    fetched = replayed
+                }
             }
-            guard (200..<300).contains(status),
-                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                return nil
-            }
+            let html = fetched.html
             if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: html, title: "") {
                 sawCloudflare = true
                 return nil
             }
-            let effectiveURL = resp.url ?? candidateURL
+            let effectiveURL = fetched.effectiveURL
             effectivePageURL = effectiveURL
             let lowerHTML = html.lowercased()
             if lowerHTML.contains("<canvas")

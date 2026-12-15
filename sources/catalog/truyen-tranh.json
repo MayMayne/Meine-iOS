@@ -828,8 +828,8 @@
       "enabled": true,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/minotruyen/plugin.zip",
-        "sourceURL": "https://minotruyenv7.xyz",
-        "baseURL": "https://minotruyenv7.xyz",
+        "sourceURL": "https://minotruyenv1.com",
+        "baseURL": "https://minotruyenv1.com",
         "pluginType": "comic",
         "pluginName": "Mino Truyện",
         "locale": "vi_VN",

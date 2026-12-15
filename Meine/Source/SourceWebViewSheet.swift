@@ -1274,6 +1274,18 @@ final class HeadlessWebViewFetcher: NSObject {
         }
         _ = await slot.loadAndAwaitFinish(wv, request: req, timeoutSeconds: min(timeout, 6.5))
 
+        // If the site served a tiny inline JS cookie challenge (`document.cookie = ...; location.reload()`),
+        // give WebKit a brief window to complete the reload before walking chapter image slots.
+        let initialLen = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.innerHTML.length : 0")) as? Int ?? 0
+        if initialLen > 0 && initialLen < 5_000 {
+            let deadline = Date().addingTimeInterval(2.6)
+            while Date() < deadline && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                let curLen = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.innerHTML.length : 0")) as? Int ?? 0
+                if curLen >= 6_000 { break }
+            }
+        }
+
         // Walk reader slots in exact DOM order with adaptive quiescence (exits in <1.5s once all slots resolve, 9s hard cap)
         let scrollAndCollectJS = """
         return await new Promise((resolve) => {

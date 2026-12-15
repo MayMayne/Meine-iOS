@@ -12400,4 +12400,67 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(jsObj["nonZero"] as? Bool, true)
         XCTAssertEqual(jsObj["hasResolveStreamfree"] as? Bool, true)
     }
+
+    func testV548HHPanda2WPMangaPrefixStrippingAndMangaChapterExtractors() throws {
+        // 1. HHPanda 2 (`wpmanga://anime-ep|`) & manga (`wpmanga://chapter|`) prefix stripping
+        XCTAssertEqual(
+            VBookUpstreamEngine.stripWPMangaPrefix("wpmanga://anime-ep|https://hhpanda.st/watch-dau-la-dai-luc-tap-1.html"),
+            "https://hhpanda.st/watch-dau-la-dai-luc-tap-1.html"
+        )
+        XCTAssertEqual(
+            VBookUpstreamEngine.stripWPMangaPrefix("wpmanga://chapter|https://nettruyenar.com/truyen-tranh/foo/chapter-1/123"),
+            "https://nettruyenar.com/truyen-tranh/foo/chapter-1/123"
+        )
+        XCTAssertEqual(
+            VBookUpstreamEngine.stripWPMangaPrefix("https://hhpanda.st/watch-dau-la-dai-luc-tap-1.html"),
+            "https://hhpanda.st/watch-dau-la-dai-luc-tap-1.html"
+        )
+
+        // 2. TruyenQQ / VinaHost-Shield inline `document.cookie` challenge extraction
+        let shieldHTML = """
+        <html><head><script>document.cookie = "VinaHost-Shield=abc123def; path=/; max-age=3600"; location.reload();</script></head><body></body></html>
+        """
+        XCTAssertEqual(
+            MangaChapterPageResolver.extractInlineDocumentCookieChallenge(from: shieldHTML),
+            "VinaHost-Shield=abc123def"
+        )
+        let singleQuotedShield = "<script>document.cookie='VinaHost-Shield=xyz987; path=/';</script>"
+        XCTAssertEqual(
+            MangaChapterPageResolver.extractInlineDocumentCookieChallenge(from: singleQuotedShield),
+            "VinaHost-Shield=xyz987"
+        )
+        XCTAssertNil(
+            MangaChapterPageResolver.extractInlineDocumentCookieChallenge(from: "<html><body>" + String(repeating: "x", count: 7000) + "document.cookie=\"a=b\";</body></html>")
+        )
+
+        // 3. NetTruyenAR single-quoted `lozad` `data-src` chapter images
+        let netTruyenHTML = """
+        <html><body><div class='reading-detail box_doc'>
+          <div class='page-chapter'><img class='lozad' alt='Chương 456 ảnh số 1' data-src='https://cdn4.cloud-zzz.com/nettruyen/demo/456/0.jpg' data-sv1='https://cdn4.cloud-zzz.com/nettruyen/demo/456/0.jpg'></div>
+          <div class='page-chapter'><img class='lozad' alt='Chương 456 ảnh số 2' data-src='https://cdn4.cloud-zzz.com/nettruyen/demo/456/1.jpg' data-sv1='https://cdn4.cloud-zzz.com/nettruyen/demo/456/1.jpg'></div>
+        </div></body></html>
+        """
+        let ntURL = try XCTUnwrap(URL(string: "https://nettruyenar.com/truyen-tranh/demo/chapter-456/746644"))
+        let ntResult = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: netTruyenHTML, pageURL: ntURL)
+        XCTAssertTrue(ntResult.matchedContainer)
+        XCTAssertEqual(ntResult.pages, [
+            "https://cdn4.cloud-zzz.com/nettruyen/demo/456/0.jpg",
+            "https://cdn4.cloud-zzz.com/nettruyen/demo/456/1.jpg"
+        ])
+
+        // 4. TruyenQQKo `.chapter_content .page-chapter img` extraction
+        let truyenQQHTML = """
+        <html><body><div class="chapter_content">
+          <div id="page_0" class="page-chapter"><img class="lazy" src="https://i178.truyenvua.com/25962/0/0.jpg?r=r8645456" data-original="https://i178.truyenvua.com/25962/0/0.jpg?r=r8645456" data-cdn="https://i178.truyenvua.com/25962/0/0.jpg" /></div>
+          <div id="page_1" class="page-chapter"><img class="lazy" src="https://i178.truyenvua.com/25962/0/1.jpg?r=r8645456" data-original="https://i178.truyenvua.com/25962/0/1.jpg?r=r8645456" data-cdn="https://i178.truyenvua.com/25962/0/1.jpg" /></div>
+        </div></body></html>
+        """
+        let qqURL = try XCTUnwrap(URL(string: "https://truyenqqko.com/truyen-tranh/demo-25962-chap-0"))
+        let qqResult = MangaChapterPageResolver.extractHTMLChapterImagesDetailed(html: truyenQQHTML, pageURL: qqURL)
+        XCTAssertTrue(qqResult.matchedContainer)
+        XCTAssertEqual(qqResult.pages, [
+            "https://i178.truyenvua.com/25962/0/0.jpg?r=r8645456",
+            "https://i178.truyenvua.com/25962/0/1.jpg?r=r8645456"
+        ])
+    }
 }

@@ -1493,6 +1493,7 @@ enum VBookJSRuntime {
                 return cached
             }
 
+            let cookieAttributeKeys: Set<String> = ["path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned"]
             let mergeCookieHeader: (String, String) -> String = { base, overlay in
                 var order: [String] = []
                 var map: [String: String] = [:]
@@ -1502,7 +1503,7 @@ enum VBookJSRuntime {
                         guard let eq = trimmed.firstIndex(of: "=") else { continue }
                         let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
                         let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                        guard !k.isEmpty else { continue }
+                        guard !k.isEmpty, !cookieAttributeKeys.contains(k.lowercased()) else { continue }
                         if map[k] == nil { order.append(k) }
                         map[k] = v
                     }
@@ -1512,11 +1513,11 @@ enum VBookJSRuntime {
                 return order.compactMap { k in map[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
             }
 
-            let remainingBudget = cancelToken.map { max(1.2, $0.deadline.timeIntervalSinceNow) } ?? 11.0
+            let remainingBudget = cancelToken.map { max(1.5, $0.deadline.timeIntervalSinceNow) } ?? 16.0
             var req = URLRequest(url: finalURL)
             req.httpMethod = method
-            let requestedMs = (parsedOpts["timeout"] as? Double) ?? 5_500
-            let clampedSeconds = min(max(min(requestedMs, 7_500) / 1000.0, 2.2), min(6.5, remainingBudget))
+            let requestedMs = (parsedOpts["timeout"] as? Double) ?? 10_500
+            let clampedSeconds = min(max(min(requestedMs, 16_000) / 1000.0, 2.5), min(15.0, remainingBudget))
             req.timeoutInterval = clampedSeconds
             req.setValue("vi-VN,vi;q=0.9,zh-CN;q=0.7,en-US;q=0.6", forHTTPHeaderField: "Accept-Language")
             req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -1820,7 +1821,7 @@ enum VBookJSRuntime {
                     ?? String(data: finalData, encoding: .utf8)
                     ?? ""
                 let finalLooksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: finalBodyText, title: "")
-                if cacheableGET && !hasSetCookie && !finalLooksChallenge && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 750_000 {
+                if cacheableGET && !hasSetCookie && !finalLooksChallenge && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 2_500_000 {
                     Self.fastFetchCacheStore(cacheKey, responseJSON: s)
                 }
                 return s
@@ -4094,7 +4095,7 @@ enum VBookUpstreamEngine {
         var updated = work
         var detailSkipMarkers: SourceSkipMarkerSpan? = nil
         if let detailFile = pkg.manifest.script["detail"] {
-            let detRes = await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost)
+            let detRes = await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
             if detRes.ok, case .object(let obj) = detRes.dataJSON {
                 detailSkipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: detRes.dataJSON)
                 let detailRaw = obj["detail"]?.string
@@ -4183,7 +4184,7 @@ enum VBookUpstreamEngine {
         // Resolve TOC pages (`page.js` optional -> `toc.js`) in bounded parallel waves of 4
         var tocURLs = [bookURL]
         if let pageFile = pkg.manifest.script["page"] {
-            let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost)
+            let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
             if pageRes.ok, let arr = pageRes.dataJSON.array {
                 let urls = arr.compactMap(\.string).filter { !$0.isEmpty }.map {
                     VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
@@ -4213,7 +4214,8 @@ enum VBookUpstreamEngine {
                                 named: tocFile,
                                 in: pkg,
                                 arguments: [targetTOC],
-                                overrideBaseHost: effectiveHost
+                                overrideBaseHost: effectiveHost,
+                                timeoutSeconds: 18.0
                             )
                             return (pIdx, targetTOC, tocRes.ok, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [])
                         }
@@ -4510,9 +4512,7 @@ enum VBookUpstreamEngine {
                     if !parsed.isEmpty {
                         chapters = parsed.enumerated().compactMap { idx, item in
                             guard let rawDet = item.detailURL else { return nil }
-                            let chapTarget = rawDet.hasPrefix("wpmanga://chapter|")
-                                ? String(rawDet.dropFirst("wpmanga://chapter|".count))
-                                : rawDet
+                            let chapTarget = Self.stripWPMangaPrefix(rawDet)
                             let hash = String(StableHash.sha256Hex(of: chapTarget).prefix(10))
                             var mapped = item
                             mapped.id = "\(work.id)-vb-vidwv-\(hash)-\(idx)"
@@ -4675,7 +4675,7 @@ enum VBookUpstreamEngine {
             }
         }
 
-        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost)
+        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost, timeoutSeconds: 16.0)
         let pageURLObj = URL(string: chapURL)
         let origin = pageURLObj.flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: effectiveHost)
         let fullChapterReferer: String? = {
@@ -5960,6 +5960,16 @@ enum VBookUpstreamEngine {
         return (first, detailed.headers, detailed.mirrors)
     }
 
+    static func stripWPMangaPrefix(_ raw: String) -> String {
+        if raw.hasPrefix("wpmanga://anime-ep|") {
+            return String(raw.dropFirst("wpmanga://anime-ep|".count))
+        }
+        if raw.hasPrefix("wpmanga://chapter|") {
+            return String(raw.dropFirst("wpmanga://chapter|".count))
+        }
+        return raw
+    }
+
     private static func unpackChapScheme(_ schemeURL: String) async -> (LoadedVBookPackage, String, String, String)? {
         guard schemeURL.hasPrefix("vbook://") else { return nil }
         let stripped = String(schemeURL.dropFirst("vbook://".count))
@@ -5968,8 +5978,9 @@ enum VBookUpstreamEngine {
         let zipURL = parts[1]
         guard let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else { return nil }
         let effectiveHost = VBookDomainOverrideRegistry.shared.effectiveBaseHost(for: pkg, zipURL: zipURL)
+        let cleanedChapTarget = Self.stripWPMangaPrefix(parts[2])
         let rewrittenChapURL = VBookDomainOverrideRegistry.rewriteString(
-            parts[2],
+            cleanedChapTarget,
             originalBaseHost: pkg.baseHost,
             effectiveBaseHost: effectiveHost
         )
