@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.manga",
   "name": "Meine · Truyện Tranh",
-  "version": "5.50",
+  "version": "5.50.1",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-tranh.json",
   "passwordProtected": false,
   "design": {
@@ -844,7 +844,7 @@
       "name": "Đọc Truyện Tranh BL",
       "category": "Truyện tranh",
       "isNSFW": true,
-      "enabled": false,
+      "enabled": true,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/doctruyentranhbl/plugin.zip",
         "sourceURL": "https://truyentranhbl.com/",
@@ -1185,7 +1185,7 @@
       "name": "哔咔漫画",
       "category": "Truyện tranh",
       "isNSFW": true,
-      "enabled": false,
+      "enabled": true,
       "config": {
         "key": "pica",
         "name": "哔咔漫画",
@@ -1206,7 +1206,7 @@
       "name": "红迪",
       "category": "Truyện tranh",
       "isNSFW": true,
-      "enabled": false,
+      "enabled": true,
       "config": {
         "key": "reddit",
         "name": "红迪",
@@ -1227,7 +1227,7 @@
       "name": "myfans.jp",
       "category": "Truyện tranh",
       "isNSFW": true,
-      "enabled": false,
+      "enabled": true,
       "config": {
         "key": "myfans",
         "name": "myfans.jp",
@@ -1248,7 +1248,7 @@
       "name": "pixivFANBOX",
       "category": "Truyện tranh",
       "isNSFW": true,
-      "enabled": false,
+      "enabled": true,
       "config": {
         "key": "fanbox",
         "name": "pixivFANBOX",

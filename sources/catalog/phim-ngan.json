@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.short",
   "name": "Meine · Phim Ngắn (Shorts)",
-  "version": "5.50",
+  "version": "5.50.1",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim-ngan.json",
   "passwordProtected": false,
   "design": {
@@ -559,7 +559,7 @@
       "name": "HuangGuoAI",
       "category": "Phim ngắn",
       "isNSFW": true,
-      "enabled": false,
+      "enabled": true,
       "config": {
         "key": "huangguoai",
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/plugin.zip",
