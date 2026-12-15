@@ -5895,7 +5895,7 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             ) {
                 let hdrs = ["User-Agent": Self.mobileSafariUA]
                 Task.detached(priority: .utility) {
-                    await HLSHotSegmentCache.shared.prewarmHLSStream(url: localURL, headers: hdrs)
+                    await MeineHLSResourceLoader.shared.prewarmHLSStream(url: localURL, headers: hdrs)
                 }
                 return ResolvedStream(
                     streamURL: localURL.absoluteString,
@@ -6799,7 +6799,7 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
                 CloudHTTPAuthRegistry.shared.register(host: h, headers: playHdrs, allowHTTP: finalURL.scheme?.lowercased() == "http")
             }
             Task.detached(priority: .utility) {
-                await HLSHotSegmentCache.shared.prewarmHLSStream(url: finalURL, headers: playHdrs)
+                await MeineHLSResourceLoader.shared.prewarmHLSStream(url: finalURL, headers: playHdrs)
             }
             return UnwrappedStream(
                 streamURL: sURL,
@@ -6819,7 +6819,7 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
                 CloudHTTPAuthRegistry.shared.register(urlPrefix: extracted.streamURL, headers: playHdrs)
                 if extracted.streamURL.lowercased().contains(".m3u8") {
                     Task.detached(priority: .utility) {
-                        await HLSHotSegmentCache.shared.prewarmHLSStream(url: streamU, headers: playHdrs)
+                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: streamU, headers: playHdrs)
                     }
                 }
             }
@@ -10153,7 +10153,7 @@ enum VaxUpstreamEngine {
                 var mergedSubs = cand.subtitles
                 for sub in unwrapped.subtitles where !sub.url.isEmpty {
                     if !mergedSubs.contains(where: { $0.url == sub.url }) {
-                        mergedSubs.append(VaxSubtitleTrack(label: sub.label, url: sub.url, lang: "vi"))
+                        mergedSubs.append(VaxSubtitleTrack(url: sub.url, lang: "vi", label: sub.label))
                     }
                 }
                 let fastNativeStream = VaxResolvedVideoStream(
