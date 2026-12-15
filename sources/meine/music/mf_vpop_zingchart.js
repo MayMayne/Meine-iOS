@@ -591,7 +591,7 @@ module.exports = {
     }
     // 2) LrcMux Word-Synced ELRC
     try {
-      var lr = await axios.get("https://api.lrcmux.dev/api/lyrics", {
+      var lr = await axios.get("https://api.lrc.cx/jsonapi", {
         params: {
           title: cleanText(musicItem.title || ""),
           artist: cleanText(musicItem.artist || ""),
@@ -601,8 +601,10 @@ module.exports = {
         timeout: 6000
       });
       var ld = lr.data;
+      if (Array.isArray(ld) && ld[0] && (ld[0].lrc_ttml || ld[0].lrc)) return { rawLrc: String(ld[0].lrc_ttml || ld[0].lrc) };
+      if (typeof ld === "string" && ld.trim().length > 15) return { rawLrc: ld.trim() };
       if (ld && typeof ld === "object") {
-        var lrc = ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics || "";
+        var lrc = ld.lrc_ttml || ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics || "";
         if (lrc) return { rawLrc: String(lrc) };
       }
     } catch (e) {}

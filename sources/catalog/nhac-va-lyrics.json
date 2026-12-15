@@ -1,12 +1,12 @@
 {
   "id": "meine.catalog.music",
   "name": "Meine · Âm Nhạc & Lyrics",
-  "version": "5.50.1",
+  "version": "5.54.0",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/nhac-va-lyrics.json",
   "passwordProtected": false,
   "design": {
     "eyebrow": "MEINE CATALOG · AM NHAC & LYRICS",
-    "tagline": "25 nguồn nhạc Top 50 VN, Apple Music, Spotify, Hi-Fi FLAC + 12 API Lyrics đồng bộ từng chữ tự động",
+    "tagline": "25 nguồn nhạc Top 50 VN, Apple Music, Spotify, Hi-Fi FLAC + 19 Plugin & 7 Native API Lyrics đồng bộ từng chữ tự động",
     "iconSymbol": "music.note.list",
     "accentHex": "#EC4899",
     "fontStyle": "cleanSans",
@@ -930,6 +930,153 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "20.10.38",
         "description": "Kho lời bài hát tổng hợp đa nguồn từ ZongZi.",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_apple_ttml",
+      "kind": "meineMusic",
+      "name": "LrcApi · Apple Syllable TTML (Từng chữ)",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_apple_ttml",
+        "name": "LrcApi · Apple Syllable TTML (Từng chữ)",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_apple_ttml.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_apple_ttml.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Lời bài hát Karaoke đồng bộ từng âm tiết chuẩn Apple Music TTML & LRC cho nhạc Việt, US-UK, K-Pop, J-Pop, C-Pop.",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_vpop",
+      "kind": "meineMusic",
+      "name": "V-Pop Lyrics · Nhạc Việt (Zing & TTML)",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_vpop",
+        "name": "V-Pop Lyrics · Nhạc Việt (Zing & TTML)",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_vpop.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_vpop.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Kho lời bài hát chuyên biệt cho Nhạc Việt (#zingchart LRC chính chủ + Apple Syllable TTML tiếng Việt + LRCLIB).",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_lrclib",
+      "kind": "meineMusic",
+      "name": "LRCLIB · Synced LRC (V-Pop & Quốc tế)",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_lrclib",
+        "name": "LRCLIB · Synced LRC (V-Pop & Quốc tế)",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_lrclib.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_lrclib.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Cơ sở dữ liệu lời bài hát mã nguồn mở LRCLIB.net — khớp thông minh không dấu tiếng Việt và độ dài bài hát.",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_qqmusic",
+      "kind": "meineMusic",
+      "name": "QQ Music · Song Ngữ & LRC",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_qqmusic",
+        "name": "QQ Music · Song Ngữ & LRC",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_qqmusic.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_qqmusic.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Lời bài hát đồng bộ kèm bản dịch song ngữ trực tiếp từ QQ Music MusicU.",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_kugou_pro",
+      "kind": "meineMusic",
+      "name": "KuGou Pro · Synced LRC",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_kugou_pro",
+        "name": "KuGou Pro · Synced LRC",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_kugou_pro.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_kugou_pro.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Giải mã lời bài hát đồng bộ chính xác theo mã Hash & thời lượng từ máy chủ KuGou KRCS.",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_lyricsovh",
+      "kind": "meineMusic",
+      "name": "Lyrics.ovh · US-UK & Global",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_lyricsovh",
+        "name": "Lyrics.ovh · US-UK & Global",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_lyricsovh.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_lyricsovh.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Kho lời bài hát quốc tế US-UK, Pop & Indie từ Lyrics.ovh (tự động nâng cấp lên bản đồng bộ LRCLIB nếu có).",
+        "defaultKind": "music"
+      }
+    },
+    {
+      "id": "meine.lyrics.mf_lrc_wangyi",
+      "kind": "meineMusic",
+      "name": "WangYi Cloud Lyrics",
+      "category": "Lyrics",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mf_lrc_wangyi",
+        "name": "WangYi Cloud Lyrics",
+        "engine": "musicfree",
+        "role": "lyrics",
+        "tab": "lyrics",
+        "file": "mf_lrc_wangyi.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_wangyi.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
+        "version": "1.0.0",
+        "description": "Lời bài hát đồng bộ LRC & bản dịch từ WangYi Cloud.",
         "defaultKind": "music"
       }
     }

@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.anime",
   "name": "Meine · Hoạt Hình & Anime",
-  "version": "5.46",
+  "version": "5.54.0",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/hoat-hinh.json",
   "passwordProtected": false,
   "design": {
@@ -538,7 +538,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/hhpanda.st_ok/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/hhpanda_v2.zip",
         "sourceURL": "https://hhpanda.st",
         "baseURL": "https://hhpanda.st",
         "pluginType": "video",

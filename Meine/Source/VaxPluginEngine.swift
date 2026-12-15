@@ -5686,6 +5686,7 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cacheByKey: [String: CacheEntry] = [:]
+    private var deadVideoIDsUntil: [String: Date] = [:]
     private var inFlightTasks: [String: Task<ResolvedStream?, Never>] = [:]
 
     private init() {}
@@ -5772,17 +5773,23 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
     func resolveStream(for rawURL: String, referer: String? = nil) async -> ResolvedStream? {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let info = Self.extractVideoID(from: trimmed) else { return nil }
-        let cacheKey = "\(info.kind)|\(info.id)"
+        // Both `/embed/v/<id>` and `/embed/vt/<id>` address the exact same video ID
+        let cacheKey = info.id
 
-        let cached: ResolvedStream? = lock.withLock {
+        let quickState: (hit: ResolvedStream?, isDead: Bool) = lock.withLock {
             let now = Date()
             if let entry = cacheByKey[cacheKey], entry.expiresAt > now {
-                return entry.stream
+                return (entry.stream, false)
             }
             cacheByKey.removeValue(forKey: cacheKey)
-            return nil
+            if let deadUntil = deadVideoIDsUntil[cacheKey] {
+                if deadUntil > now { return (nil, true) }
+                deadVideoIDsUntil.removeValue(forKey: cacheKey)
+            }
+            return (nil, false)
         }
-        if let cached { return cached }
+        if let cached = quickState.hit { return cached }
+        if quickState.isDead { return nil }
 
         let task: Task<ResolvedStream?, Never> = lock.withLock {
             if let existing = inFlightTasks[cacheKey] {
@@ -5793,14 +5800,20 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
                 if let self {
                     self.lock.withLock {
                         self.inFlightTasks.removeValue(forKey: cacheKey)
+                        let now = Date()
                         if let result {
+                            self.deadVideoIDsUntil.removeValue(forKey: cacheKey)
                             self.cacheByKey[cacheKey] = CacheEntry(
                                 stream: result,
-                                expiresAt: Date().addingTimeInterval(Self.cacheTTL)
+                                expiresAt: now.addingTimeInterval(Self.cacheTTL)
                             )
-                            if self.cacheByKey.count > 24 {
-                                let now = Date()
+                            if self.cacheByKey.count > 32 {
                                 self.cacheByKey = self.cacheByKey.filter { $0.value.expiresAt > now }
+                            }
+                        } else {
+                            self.deadVideoIDsUntil[cacheKey] = now.addingTimeInterval(18.0)
+                            if self.deadVideoIDsUntil.count > 48 {
+                                self.deadVideoIDsUntil = self.deadVideoIDsUntil.filter { $0.value > now }
                             }
                         }
                     }
@@ -5813,7 +5826,7 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
         return await task.value
     }
 
-    /// Synchronous JS bridge backing `AppCrypto.resolveStreamfree(sfurl, pageUrl)` inside `VaxJSRuntime`.
+    /// Synchronous JS bridge backing `AppCrypto.resolveStreamfree(sfurl, pageUrl)` inside `VaxJSRuntime` and `VBookJSRuntime`.
     /// Never blocks the main thread; returns `{"m3u8Url": "...", "headers": {...}}` or `""`.
     func resolveSyncJSON(embedURL: String, referer: String?) -> String {
         guard !Thread.isMainThread,
@@ -5831,7 +5844,7 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             box.set(res)
             sem.signal()
         }
-        if sem.wait(timeout: .now() + 14.0) == .timedOut {
+        if sem.wait(timeout: .now() + 12.0) == .timedOut {
             task.cancel()
             return ""
         }
@@ -5847,15 +5860,24 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
 
     private func performResolve(primaryURLString: String, referer: String?) async -> ResolvedStream? {
         let originURL = Self.normalizedRefererOrigin(from: referer)
-        var candidates: [String] = [primaryURLString]
-        if let alt = Self.alternateEmbedURL(for: primaryURLString), alt != primaryURLString {
-            candidates.append(alt)
+        var candidates: [String] = []
+        // Always prioritize `/embed/v/<id>` (`pro` tier) ahead of `/embed/vt/<id>` (`tiktik` tier),
+        // because `/embed/vt/` frequently stalls in Vietnam while `/embed/v/` resolves immediately!
+        if let info = Self.extractVideoID(from: primaryURLString),
+           info.kind == "vt",
+           let vTier = Self.alternateEmbedURL(for: primaryURLString) {
+            candidates = [vTier, primaryURLString]
+        } else {
+            candidates = [primaryURLString]
+            if let alt = Self.alternateEmbedURL(for: primaryURLString), alt != primaryURLString {
+                candidates.append(alt)
+            }
         }
 
         for (idx, candidateStr) in candidates.enumerated() {
             if Task.isCancelled { return nil }
             guard let embedURL = URL(string: candidateStr) else { continue }
-            let timeout = idx == 0 ? 10.0 : 8.5
+            let timeout = idx == 0 ? 6.2 : 5.0
             let session = await MainActor.run { ExtractionSession() }
             let extracted = await session.extract(embedURL: embedURL, refererOrigin: originURL, timeoutSeconds: timeout)
 
@@ -5871,9 +5893,13 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
                 checksumHex: extracted.checksumHex,
                 userAgent: Self.mobileSafariUA
             ) {
+                let hdrs = ["User-Agent": Self.mobileSafariUA]
+                Task.detached(priority: .utility) {
+                    await HLSHotSegmentCache.shared.prewarmHLSStream(url: localURL, headers: hdrs)
+                }
                 return ResolvedStream(
                     streamURL: localURL.absoluteString,
-                    headers: ["User-Agent": Self.mobileSafariUA],
+                    headers: hdrs,
                     mimeType: "application/vnd.apple.mpegurl"
                 )
             }
@@ -5887,6 +5913,30 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
         private var continuation: CheckedContinuation<ExtractedPayload?, Never>?
         private var didFinish = false
         private var timeoutTask: Task<Void, Never>?
+
+        private static var cachedRuleList: WKContentRuleList?
+        private static var didAttemptRuleCompile = false
+        private static let fastRuleJSON = #"""
+        [
+          {"trigger":{"url-filter":"cloudflareinsights\\.com"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":".*","resource-type":["style-sheet","image","font","media"]},"action":{"type":"block"}}
+        ]
+        """#
+
+        private static func ensureFastRuleList() async -> WKContentRuleList? {
+            if let cachedRuleList { return cachedRuleList }
+            guard !didAttemptRuleCompile else { return nil }
+            didAttemptRuleCompile = true
+            return await withCheckedContinuation { cont in
+                WKContentRuleListStore.default().compileContentRuleList(
+                    forIdentifier: "meine.sf.fast.v554",
+                    encodedContentRuleList: fastRuleJSON
+                ) { list, _ in
+                    cachedRuleList = list
+                    cont.resume(returning: list)
+                }
+            }
+        }
 
         private static let hookScript: String = #"""
         (function() {
@@ -6002,7 +6052,6 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             }
 
             var realJW = null;
-            var wrappedJW = null;
 
             function buildWrapper(orig) {
               var fn = function(target) {
@@ -6047,17 +6096,19 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
               return fn;
             }
 
+            var wrappedJW = buildWrapper(null);
+
             Object.defineProperty(window, "jwplayer", {
               configurable: true,
               enumerable: true,
               get: function() { return wrappedJW || realJW; },
               set: function(v) {
                 realJW = v;
-                wrappedJW = (typeof v === "function") ? buildWrapper(v) : v;
+                wrappedJW = (typeof v === "function") ? buildWrapper(v) : wrappedJW;
               }
             });
 
-            errTimer = setInterval(function() {
+            function checkErrorNode() {
               if (posted) return;
               try {
                 var el = document.getElementById("hrm-player");
@@ -6069,7 +6120,9 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
                   postResult({ ok: false, error: txt.slice(0, 160) });
                 }
               } catch (e) {}
-            }, 900);
+            }
+
+            errTimer = setInterval(checkErrorNode, 150);
           } catch (e) {}
         })();
         """#
@@ -6086,6 +6139,9 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             cfg.allowsInlineMediaPlayback = true
             cfg.mediaTypesRequiringUserActionForPlayback = []
             cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+            if let ruleList = await Self.ensureFastRuleList() {
+                cfg.userContentController.add(ruleList)
+            }
             cfg.userContentController.addUserScript(
                 WKUserScript(source: Self.hookScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
             )
@@ -6175,6 +6231,645 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             continuation = nil
             cont?.resume(returning: payload)
         }
+    }
+}
+
+// MARK: - Universal Native Stream Decryptor (O(N) P.A.C.K.E.R, Hunter, MacCMS player_aaaa, CryptoJS AES-CBC, Direct HLS/MP4 Unwrapper)
+
+final class UniversalNativeStreamDecryptor: @unchecked Sendable {
+    static let shared = UniversalNativeStreamDecryptor()
+
+    struct UnwrappedStream: Sendable {
+        let streamURL: String
+        let headers: [String: String]
+        let subtitles: [(label: String, url: String)]
+        let mimeType: String?
+    }
+
+    private struct CacheEntry {
+        let stream: UnwrappedStream?
+        let expiresAt: Date
+    }
+
+    private let lock = NSLock()
+    private var cache: [String: CacheEntry] = [:]
+    private var inFlight: [String: Task<UnwrappedStream?, Never>] = [:]
+    private static let positiveTTL: TimeInterval = 240.0
+    private static let negativeTTL: TimeInterval = 25.0
+
+    private init() {}
+
+    /// Pure WebKit MSE/EME embed hosts that cannot be unwrapped via plain HTTP HTML inspection.
+    static func isMSEOnlyWebEmbedHost(_ rawURL: String) -> Bool {
+        let low = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mseMarkers = [
+            "vidsrc.", "2embed.", "multiembed.", "autoembed.",
+            "short.ink", "short.icu"
+        ]
+        return mseMarkers.contains { low.contains($0) }
+    }
+
+    // MARK: 1. Single-Pass O(N) Dean Edwards P.A.C.K.E.R (`eval(function(p,a,c,k,e,d)...)`) Native Unpacker (<0.1ms)
+
+    private static let packerRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)\s*\{[\s\S]*?\}\s*\(\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])((?:\\.|(?!\5)[\s\S])*)\5\s*\.split\(\s*['"]\|['"]\s*\)"#,
+        options: []
+    )
+
+    private static func unescapeJSStringLiteral(_ s: String) -> String {
+        guard s.contains("\\") else { return s }
+        var out = ""
+        out.reserveCapacity(s.count)
+        var iter = s.makeIterator()
+        while let ch = iter.next() {
+            if ch == "\\", let nxt = iter.next() {
+                switch nxt {
+                case "'": out.append("'")
+                case "\"": out.append("\"")
+                case "\\": out.append("\\")
+                case "n": out.append("\n")
+                case "r": out.append("\r")
+                case "t": out.append("\t")
+                case "/": out.append("/")
+                default:
+                    out.append("\\")
+                    out.append(nxt)
+                }
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    @inline(__always)
+    private static func decodeBase62Token(_ bytes: ArraySlice<UInt8>, radix: Int) -> Int? {
+        guard !bytes.isEmpty, radix >= 2, radix <= 62 else { return nil }
+        var value = 0
+        for b in bytes {
+            let digit: Int
+            if b >= 48 && b <= 57 {
+                digit = Int(b - 48)
+            } else if b >= 97 && b <= 122 {
+                digit = Int(b - 97) + 10
+            } else if b >= 65 && b <= 90 {
+                digit = Int(b - 65) + 36
+            } else {
+                return nil
+            }
+            guard digit < radix else { return nil }
+            let (mul, o1) = value.multipliedReportingOverflow(by: radix)
+            if o1 { return nil }
+            let (add, o2) = mul.addingReportingOverflow(digit)
+            if o2 { return nil }
+            value = add
+        }
+        return value
+    }
+
+    @inline(__always)
+    private static func isASCIIWordByte(_ b: UInt8) -> Bool {
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    }
+
+    static func unpackDeanEdwardsPacker(_ source: String) -> [String] {
+        guard source.contains("p,a,c,k,e,") || source.contains("p, a, c, k, e,"),
+              let rx = packerRegex else { return [] }
+        let ns = source as NSString
+        let matches = rx.matches(in: source, range: NSRange(location: 0, length: min(ns.length, 600_000)))
+        guard !matches.isEmpty else { return [] }
+
+        var results: [String] = []
+        results.reserveCapacity(matches.count)
+        for m in matches.prefix(8) where m.numberOfRanges >= 7 {
+            let rawPayload = unescapeJSStringLiteral(ns.substring(with: m.range(at: 2)))
+            let radix = Int(ns.substring(with: m.range(at: 3))) ?? 36
+            let count = Int(ns.substring(with: m.range(at: 4))) ?? 0
+            let rawSym = unescapeJSStringLiteral(ns.substring(with: m.range(at: 6)))
+            guard radix >= 2, radix <= 62, count > 0 else { continue }
+            let symbols = rawSym.components(separatedBy: "|")
+            let symUTF8: [[UInt8]] = symbols.map { Array($0.utf8) }
+
+            let inputBytes = Array(rawPayload.utf8)
+            var outBytes: [UInt8] = []
+            outBytes.reserveCapacity(inputBytes.count * 2)
+
+            var i = 0
+            let n = inputBytes.count
+            while i < n {
+                if isASCIIWordByte(inputBytes[i]) {
+                    let start = i
+                    while i < n && isASCIIWordByte(inputBytes[i]) { i += 1 }
+                    let slice = inputBytes[start..<i]
+                    if let idx = decodeBase62Token(slice, radix: radix),
+                       idx < count,
+                       idx < symUTF8.count,
+                       !symUTF8[idx].isEmpty {
+                        outBytes.append(contentsOf: symUTF8[idx])
+                    } else {
+                        outBytes.append(contentsOf: slice)
+                    }
+                } else {
+                    outBytes.append(inputBytes[i])
+                    i += 1
+                }
+            }
+            if let unpacked = String(bytes: outBytes, encoding: .utf8), !unpacked.isEmpty {
+                results.append(unpacked)
+            }
+        }
+        return results
+    }
+
+    // MARK: 2. Native Hunter `(function(h,u,n,t,e,r)...)` Deobfuscator (<0.15ms)
+
+    private static let hunterRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"function\s*\(\s*h\s*,\s*u\s*,\s*n\s*,\s*t\s*,\s*e\s*,\s*r\s*\)\s*\{[\s\S]*?\}\s*\(\s*["']([^"']+)["']\s*,\s*\d+\s*,\s*["']([^"']+)["']\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\d+\s*\)"#,
+        options: []
+    )
+
+    static func unpackHunterObfuscation(_ source: String) -> [String] {
+        guard (source.contains("h,u,n,t,e,r") || source.contains("h, u, n, t, e, r")),
+              let rx = hunterRegex else { return [] }
+        let ns = source as NSString
+        let matches = rx.matches(in: source, range: NSRange(location: 0, length: min(ns.length, 500_000)))
+        guard !matches.isEmpty else { return [] }
+
+        var results: [String] = []
+        for m in matches.prefix(4) where m.numberOfRanges >= 5 {
+            let encoded = ns.substring(with: m.range(at: 1))
+            let charset = Array(ns.substring(with: m.range(at: 2)))
+            let offset = Int(ns.substring(with: m.range(at: 3))) ?? 0
+            let base = Int(ns.substring(with: m.range(at: 4))) ?? 0
+            guard base >= 2, base < charset.count else { continue }
+
+            let delimiter = charset[base]
+            var digitMap: [Character: Int] = [:]
+            for idx in 0..<base {
+                digitMap[charset[idx]] = idx
+            }
+
+            var out = ""
+            out.reserveCapacity(encoded.count / 2)
+            for token in encoded.split(separator: delimiter) where !token.isEmpty {
+                var val = 0
+                var valid = true
+                for ch in token {
+                    guard let d = digitMap[ch] else { valid = false; break }
+                    val = val * base + d
+                }
+                let code = val - offset
+                if valid, code > 0, code < 0x110000, let scalar = UnicodeScalar(code) {
+                    out.append(Character(scalar))
+                }
+            }
+            if !out.isEmpty {
+                results.append(out)
+            }
+        }
+        return results
+    }
+
+    // MARK: 3. Native MacCMS `player_aaaa` / `player_data` Decryptor (`encrypt`: 0 plain, 1 unescape, 2 Base64+unescape)
+
+    private static let macCMSRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:player_aaaa|player_data)\s*=\s*(\{[^\n;<]{10,8192}\})"#,
+        options: []
+    )
+
+    private static func jsUnescape(_ raw: String) -> String {
+        var s = raw
+        if s.contains("%u") || s.contains("%U") {
+            let pattern = #"%[uU]([0-9a-fA-F]{4})"#
+            if let rx = try? NSRegularExpression(pattern: pattern) {
+                let ns = s as NSString
+                var out = ""
+                var last = 0
+                for m in rx.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                    out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+                    let hex = ns.substring(with: m.range(at: 1))
+                    if let cp = UInt32(hex, radix: 16), let sc = UnicodeScalar(cp) {
+                        out.append(Character(sc))
+                    }
+                    last = m.range.location + m.range.length
+                }
+                out += ns.substring(from: last)
+                s = out
+            }
+        }
+        return s.removingPercentEncoding ?? s
+    }
+
+    static func extractMacCMSPlayerURL(_ html: String) -> String? {
+        guard (html.contains("player_aaaa") || html.contains("player_data")),
+              let rx = macCMSRegex else { return nil }
+        let ns = html as NSString
+        guard let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: min(ns.length, 400_000))),
+              m.numberOfRanges >= 2 else { return nil }
+        let jsonStr = ns.substring(with: m.range(at: 1))
+        guard let data = jsonStr.data(using: .utf8),
+              let obj = JSONValue.decodeFast(from: data)?.object,
+              let rawURL = obj["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawURL.isEmpty else { return nil }
+        let encMode = obj["encrypt"]?.int ?? Int(obj["encrypt"]?.string ?? "0") ?? 0
+        var decoded = rawURL.replacingOccurrences(of: "\\/", with: "/")
+        if encMode == 2 {
+            if let b64 = VBookJSRuntime.decodeFlexibleBase64(decoded),
+               let str = String(data: b64, encoding: .utf8) ?? String(data: b64, encoding: .isoLatin1) {
+                decoded = jsUnescape(str)
+            }
+        } else if encMode == 1 {
+            decoded = jsUnescape(decoded)
+        }
+        decoded = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard decoded.hasPrefix("http://") || decoded.hasPrefix("https://") else { return nil }
+        return decoded
+    }
+
+    // MARK: 4. Inline CryptoJS.AES.decrypt & `atob(...)` Native Unwrappers
+
+    private static let inlineCryptoJSRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"CryptoJS\.AES\.decrypt\(\s*(['"])([^'"]{16,8192})\1\s*,\s*(['"])([^'"]{1,128})\3"#,
+        options: []
+    )
+    private static let inlineAtobRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"atob\(\s*(['"])([A-Za-z0-9+/=_-]{20,4096})\1\s*\)"#,
+        options: []
+    )
+
+    static func decryptInlinePayloads(_ source: String) -> [String] {
+        var out: [String] = []
+        let ns = source as NSString
+        let scanRange = NSRange(location: 0, length: min(ns.length, 400_000))
+        if source.contains("CryptoJS"), let rx = inlineCryptoJSRegex {
+            for m in rx.matches(in: source, range: scanRange).prefix(6) where m.numberOfRanges >= 5 {
+                let ct = ns.substring(with: m.range(at: 2))
+                let pass = ns.substring(with: m.range(at: 4))
+                let plain = VaxJSRuntime.cryptoJSAesDecrypt(passphrase: pass, payload: ct)
+                if !plain.isEmpty { out.append(plain) }
+            }
+        }
+        if source.contains("atob("), let rx = inlineAtobRegex {
+            for m in rx.matches(in: source, range: scanRange).prefix(10) where m.numberOfRanges >= 3 {
+                let b64 = ns.substring(with: m.range(at: 2))
+                if let d = VBookJSRuntime.decodeFlexibleBase64(b64),
+                   let s = String(data: d, encoding: .utf8), !s.isEmpty {
+                    out.append(s)
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: 5. Direct Playable Stream & Subtitle Extractor Across Raw + Unpacked Buffers
+
+    private static let keyedMediaURLRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:["']?(?:file|hls|m3u8Url|m3u8_url|videoUrl|video_url|streamUrl|stream_url|source|src)["']?\s*[:=]\s*["'])((?:https?:)?//[^"'<>\\\s]+)"#,
+        options: [.caseInsensitive]
+    )
+    private static let directHLSRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(https?://[^\s"'<>\\)]+?\.m3u8(?:\?[^\s"'<>\\)]*)?)"#,
+        options: [.caseInsensitive]
+    )
+    private static let directMP4Regex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(https?://[^\s"'<>\\)]+?\.mp4(?:\?[^\s"'<>\\)]*)?)"#,
+        options: [.caseInsensitive]
+    )
+    private static let subtitleURLRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(https?://[^\s"'<>\\)]+?\.(?:vtt|srt)(?:\?[^\s"'<>\\)]*)?)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func normalizeEscapedURL(_ raw: String, pageURL: URL?) -> String? {
+        var s = raw
+            .replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\u002f", with: "/")
+            .replacingOccurrences(of: "\\u002F", with: "/")
+            .replacingOccurrences(of: "\\x2f", with: "/")
+            .replacingOccurrences(of: "\\x2F", with: "/")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("//") {
+            let scheme = pageURL?.scheme ?? "https"
+            s = "\(scheme):\(s)"
+        } else if s.hasPrefix("/"), let pageURL,
+                  let abs = URL(string: s, relativeTo: pageURL)?.absoluteString {
+            s = abs
+        }
+        let low = s.lowercased()
+        guard (low.hasPrefix("http://") || low.hasPrefix("https://")),
+              URL(string: s) != nil,
+              !LiveMangaSourceEngine.isBlockedSentinelStreamURL(s) else { return nil }
+        let nonVideoExt = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".woff", ".ico", ".vtt", ".srt"]
+        let pathOnly = (URL(string: s)?.path ?? low).lowercased()
+        if nonVideoExt.contains(where: { pathOnly.hasSuffix($0) }) { return nil }
+        let adTokens = ["doubleclick.", "googlesyndication.", "vast", "preroll", "popads", "exoclick", "juicyads"]
+        if adTokens.contains(where: { low.contains($0) }) { return nil }
+        return s
+    }
+
+    static func extractPlayableStreamFromHTML(
+        _ html: String,
+        pageURL: URL? = nil
+    ) -> (streamURL: String, subtitles: [(label: String, url: String)])? {
+        guard !html.isEmpty else { return nil }
+
+        // Check MacCMS `player_aaaa` first
+        if let macURL = extractMacCMSPlayerURL(html),
+           let normMac = normalizeEscapedURL(macURL, pageURL: pageURL) {
+            let low = normMac.lowercased()
+            if low.contains(".m3u8") || low.contains(".mp4") || low.contains("/hls/") {
+                return (normMac, [])
+            }
+        }
+
+        var buffers: [String] = []
+        // Prioritize unpacked obfuscated scripts ahead of outer HTML so packed player configs win over page chrome!
+        let packed = unpackDeanEdwardsPacker(html)
+        buffers.append(contentsOf: packed)
+        let hunter = unpackHunterObfuscation(html)
+        buffers.append(contentsOf: hunter)
+        for p in packed {
+            buffers.append(contentsOf: decryptInlinePayloads(p))
+        }
+        for h in hunter {
+            buffers.append(contentsOf: decryptInlinePayloads(h))
+        }
+        buffers.append(contentsOf: decryptInlinePayloads(html))
+        buffers.append(html)
+
+        var hlsCandidates: [String] = []
+        var mp4Candidates: [String] = []
+        var subtitles: [(label: String, url: String)] = []
+        var seenURLs = Set<String>()
+        var seenSubs = Set<String>()
+
+        for buf in buffers {
+            let normalizedBuf = buf
+                .replacingOccurrences(of: "\\/", with: "/")
+                .replacingOccurrences(of: "\\u002f", with: "/")
+                .replacingOccurrences(of: "\\u002F", with: "/")
+                .replacingOccurrences(of: "\\x2f", with: "/")
+                .replacingOccurrences(of: "\\x2F", with: "/")
+            let ns = normalizedBuf as NSString
+            let range = NSRange(location: 0, length: min(ns.length, 400_000))
+
+            if let rx = directHLSRegex {
+                for m in rx.matches(in: normalizedBuf, range: range).prefix(10) where m.numberOfRanges >= 2 {
+                    if let u = normalizeEscapedURL(ns.substring(with: m.range(at: 1)), pageURL: pageURL),
+                       seenURLs.insert(u).inserted {
+                        hlsCandidates.append(u)
+                    }
+                }
+            }
+            if let rx = keyedMediaURLRegex {
+                for m in rx.matches(in: normalizedBuf, range: range).prefix(12) where m.numberOfRanges >= 2 {
+                    guard let u = normalizeEscapedURL(ns.substring(with: m.range(at: 1)), pageURL: pageURL) else { continue }
+                    let low = u.lowercased()
+                    if low.contains(".m3u8") || low.contains("/hls/") || low.contains("master.txt") || low.contains("playlist") {
+                        if seenURLs.insert(u).inserted { hlsCandidates.append(u) }
+                    } else if low.contains(".mp4") || low.contains("mime=video") || low.contains("videoplayback") {
+                        if seenURLs.insert(u).inserted { mp4Candidates.append(u) }
+                    }
+                }
+            }
+            if hlsCandidates.isEmpty, let rx = directMP4Regex {
+                for m in rx.matches(in: normalizedBuf, range: range).prefix(8) where m.numberOfRanges >= 2 {
+                    if let u = normalizeEscapedURL(ns.substring(with: m.range(at: 1)), pageURL: pageURL),
+                       seenURLs.insert(u).inserted {
+                        mp4Candidates.append(u)
+                    }
+                }
+            }
+            if let rx = subtitleURLRegex {
+                for m in rx.matches(in: normalizedBuf, range: range).prefix(6) where m.numberOfRanges >= 2 {
+                    let subRaw = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
+                    if (subRaw.hasPrefix("http://") || subRaw.hasPrefix("https://")),
+                       !subRaw.lowercased().contains("thumbnails"),
+                       !subRaw.lowercased().contains("sprites"),
+                       seenSubs.insert(subRaw).inserted {
+                        subtitles.append((label: subtitles.isEmpty ? "Vietsub" : "Phụ đề \(subtitles.count + 1)", url: subRaw))
+                    }
+                }
+            }
+        }
+
+        // Prefer master / index `.m3u8` over variant or `.mp4`
+        if let master = hlsCandidates.first(where: { $0.lowercased().contains("master") || $0.lowercased().contains("index") }) ?? hlsCandidates.first {
+            return (master, subtitles)
+        }
+        if let mp4 = mp4Candidates.first {
+            return (mp4, subtitles)
+        }
+        return nil
+    }
+
+    // MARK: 6. Fast Coalesced HTTP Embed Unwrapper (`<3.2s`, 1-Hop Iframe Follow + Instant HLS Prewarm)
+
+    func unwrapEmbedURL(_ rawURL: String, headers: [String: String] = [:]) async -> UnwrappedStream? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
+              !Self.isMSEOnlyWebEmbedHost(trimmed),
+              URL(string: trimmed) != nil else { return nil }
+
+        let referer = headers.first(where: { $0.key.lowercased() == "referer" })?.value ?? ""
+        let cacheKey = "\(trimmed)|\(referer)"
+
+        let lookup: (hit: Bool, value: UnwrappedStream?) = lock.withLock {
+            let now = Date()
+            if let entry = cache[cacheKey], entry.expiresAt > now {
+                return (true, entry.stream)
+            }
+            cache.removeValue(forKey: cacheKey)
+            return (false, nil)
+        }
+        if lookup.hit { return lookup.value }
+
+        let task: Task<UnwrappedStream?, Never> = lock.withLock {
+            if let existing = inFlight[cacheKey] { return existing }
+            let created = Task<UnwrappedStream?, Never> { [weak self] in
+                let resolved = await Self.performHTTPUnwrap(urlStr: trimmed, headers: headers, depth: 0)
+                if let self {
+                    self.lock.withLock {
+                        self.inFlight.removeValue(forKey: cacheKey)
+                        let now = Date()
+                        let ttl = (resolved != nil) ? Self.positiveTTL : Self.negativeTTL
+                        self.cache[cacheKey] = CacheEntry(stream: resolved, expiresAt: now.addingTimeInterval(ttl))
+                        if self.cache.count > 96 {
+                            self.cache = self.cache.filter { $0.value.expiresAt > now }
+                        }
+                    }
+                }
+                return resolved
+            }
+            inFlight[cacheKey] = created
+            return created
+        }
+        return await task.value
+    }
+
+    private static func performHTTPUnwrap(urlStr: String, headers: [String: String], depth: Int) async -> UnwrappedStream? {
+        if Task.isCancelled || depth > 1 { return nil }
+
+        // 0) Delegate directly to specialized native embed engines if matched (Streamfree, Abyss/Hydrax, StreamVSMov, StreamC, OK.ru)
+        if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlStr, headers: headers),
+           !known.streamURL.isEmpty,
+           !known.prefersWebView {
+            let subs = known.subtitles.map { (label: $0.label.isEmpty ? "Phụ đề" : $0.label, url: $0.url) }
+            return UnwrappedStream(
+                streamURL: known.streamURL,
+                headers: known.headers,
+                subtitles: subs,
+                mimeType: known.mimeType
+            )
+        }
+
+        guard let targetURL = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: targetURL)
+        req.timeoutInterval = 3.4
+        req.setValue("text/html,application/xhtml+xml,application/vnd.apple.mpegurl,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("vi-VN,vi;q=0.9,en-US;q=0.8", forHTTPHeaderField: "Accept-Language")
+        for (k, v) in headers where !v.isEmpty {
+            let lk = k.lowercased()
+            if lk == "accept-encoding" || VaxHTTPReqSpec.isVaxPseudoHeader(lk) { continue }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        }
+        if req.value(forHTTPHeaderField: "Referer") == nil,
+           let scheme = targetURL.scheme, let host = targetURL.host {
+            req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
+        }
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty else { return nil }
+
+        let finalURL = http.url ?? targetURL
+        let cType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let embedOrigin: String = {
+            if let s = finalURL.scheme, let h = finalURL.host {
+                if let p = finalURL.port { return "\(s)://\(h):\(p)" }
+                return "\(s)://\(h)"
+            }
+            return ""
+        }()
+
+        func buildPlaybackHeaders() -> [String: String] {
+            var out: [String: String] = [
+                "User-Agent": req.value(forHTTPHeaderField: "User-Agent") ?? LiveMangaSourceEngine.browserUA
+            ]
+            if !embedOrigin.isEmpty {
+                out["Referer"] = embedOrigin + "/"
+                out["Origin"] = embedOrigin
+            } else if let ref = req.value(forHTTPHeaderField: "Referer") {
+                out["Referer"] = ref
+            }
+            return out
+        }
+
+        // 1) Direct HLS playlist or direct video response after redirect
+        if cType.contains("mpegurl") || cType.hasPrefix("video/") {
+            let playHdrs = buildPlaybackHeaders()
+            let sURL = finalURL.absoluteString
+            if let h = finalURL.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: playHdrs, allowHTTP: finalURL.scheme?.lowercased() == "http")
+            }
+            return UnwrappedStream(
+                streamURL: sURL,
+                headers: playHdrs,
+                subtitles: [],
+                mimeType: cType.contains("mpegurl") ? "application/vnd.apple.mpegurl" : "video/mp4"
+            )
+        }
+
+        guard data.count <= 2_500_000,
+              let text = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) else {
+            return nil
+        }
+
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
+            let playHdrs = buildPlaybackHeaders()
+            let sURL = finalURL.absoluteString
+            if let h = finalURL.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: playHdrs, allowHTTP: finalURL.scheme?.lowercased() == "http")
+            }
+            Task.detached(priority: .utility) {
+                await HLSHotSegmentCache.shared.prewarmHLSStream(url: finalURL, headers: playHdrs)
+            }
+            return UnwrappedStream(
+                streamURL: sURL,
+                headers: playHdrs,
+                subtitles: [],
+                mimeType: "application/vnd.apple.mpegurl"
+            )
+        }
+
+        // 2) Run native deobfuscators (P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, `atob`, JWPlayer/Hls.js)
+        if let extracted = extractPlayableStreamFromHTML(text, pageURL: finalURL) {
+            let playHdrs = buildPlaybackHeaders()
+            if let streamU = URL(string: extracted.streamURL) {
+                if let h = streamU.host {
+                    CloudHTTPAuthRegistry.shared.register(host: h, headers: playHdrs, allowHTTP: streamU.scheme?.lowercased() == "http")
+                }
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: extracted.streamURL, headers: playHdrs)
+                if extracted.streamURL.lowercased().contains(".m3u8") {
+                    Task.detached(priority: .utility) {
+                        await HLSHotSegmentCache.shared.prewarmHLSStream(url: streamU, headers: playHdrs)
+                    }
+                }
+            }
+            return UnwrappedStream(
+                streamURL: extracted.streamURL,
+                headers: playHdrs,
+                subtitles: extracted.subtitles,
+                mimeType: extracted.streamURL.lowercased().contains(".m3u8") ? "application/vnd.apple.mpegurl" : nil
+            )
+        }
+
+        // 3) 1-hop nested `<iframe>` wrapper follow (e.g. `player.php` -> `streamfree.vip/embed/...` or inner player)
+        if depth == 0,
+           let macNested = extractMacCMSPlayerURL(text),
+           macNested != urlStr {
+            var innerHdrs = headers
+            if !embedOrigin.isEmpty { innerHdrs["Referer"] = embedOrigin + "/" }
+            if let nested = await performHTTPUnwrap(urlStr: macNested, headers: innerHdrs, depth: 1) {
+                return nested
+            }
+        }
+        if depth == 0,
+           let rx = try? NSRegularExpression(pattern: #"(?is)<iframe\b[^>]*?\b(?:data-src|src)\s*=\s*["']([^"']+)["']"#) {
+            let ns = text as NSString
+            for m in rx.matches(in: text, range: NSRange(location: 0, length: min(ns.length, 250_000))).prefix(3) where m.numberOfRanges >= 2 {
+                var rawSrc = ns.substring(with: m.range(at: 1))
+                    .replacingOccurrences(of: "\\/", with: "/")
+                    .replacingOccurrences(of: "&amp;", with: "&")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawSrc.hasPrefix("//") {
+                    rawSrc = "\(finalURL.scheme ?? "https"):\(rawSrc)"
+                } else if rawSrc.hasPrefix("/") {
+                    rawSrc = "\(embedOrigin)\(rawSrc)"
+                }
+                let low = rawSrc.lowercased()
+                guard (low.hasPrefix("http://") || low.hasPrefix("https://")),
+                      rawSrc != urlStr,
+                      !low.contains("googletagmanager"),
+                      !low.contains("doubleclick"),
+                      !low.contains("recaptcha"),
+                      !low.contains("challenges.cloudflare") else { continue }
+                var innerHdrs = headers
+                if !embedOrigin.isEmpty { innerHdrs["Referer"] = embedOrigin + "/" }
+                if let nested = await performHTTPUnwrap(urlStr: rawSrc, headers: innerHdrs, depth: 1) {
+                    return nested
+                }
+            }
+        }
+
+        return nil
     }
 }
 
@@ -9439,6 +10134,41 @@ enum VaxUpstreamEngine {
                 headers: mergedHdrs,
                 isExplicitWebView: isIframeOnlyEmbedHost(trimmedURL)
             ))
+        }
+
+        // Fast pure-Swift Universal Native Stream Decryptor (<300ms HTTP + P.A.C.K.E.R / Hunter / MacCMS / CryptoJS / JWPlayer unwrap):
+        // Converts obfuscated embeds (`filemoon`, `voe`, `dood`, `streamwish`, `vidhide`, MacCMS `player_aaaa`, Halim, etc.)
+        // directly into hardware AVPlayer `.m3u8`/`.mp4` streams BEFORE falling back to WKWebView or waiting 8.5s on WebView sniffing!
+        for entry in orderedEmbeds.prefix(2) {
+            let cand = entry.cand
+            let candStr = cand.embedURL.absoluteString
+            if UniversalNativeStreamDecryptor.isMSEOnlyWebEmbedHost(candStr)
+                || StreamfreeStreamEngine.isStreamfreeURL(candStr)
+                || AbyssHydraxStreamEngine.extractSlug(from: candStr) != nil {
+                continue
+            }
+            if let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(candStr, headers: cand.headers),
+               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
+                let mergedHdrs = mergeHeadersCI(cand.headers, unwrapped.headers)
+                var mergedSubs = cand.subtitles
+                for sub in unwrapped.subtitles where !sub.url.isEmpty {
+                    if !mergedSubs.contains(where: { $0.url == sub.url }) {
+                        mergedSubs.append(VaxSubtitleTrack(label: sub.label, url: sub.url, lang: "vi"))
+                    }
+                }
+                let fastNativeStream = VaxResolvedVideoStream(
+                    streamURL: unwrapped.streamURL,
+                    headers: mergedHdrs,
+                    subtitles: mergedSubs,
+                    mimeType: unwrapped.mimeType ?? cand.mimeType,
+                    webCandidates: editionWebCandidates,
+                    prefersWebView: false,
+                    skipMarkers: cand.skipMarkers
+                )
+                clearResolveDiagnostic()
+                ResolvedStreamCache.shared.set(videoSchemeURL, stream: fastNativeStream)
+                return fastNativeStream
+            }
         }
 
         // Fast-path for iframe-only embed hosts (`streamfree.vip`, `hydrax`, `abyss`, `ok.ru/videoembed`, `vidsrc`, `2embed`, `filemoon`, `voe.sx`, `dood`):

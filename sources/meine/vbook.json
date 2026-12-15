@@ -18,11 +18,11 @@
     {
       "name": "HHPanda",
       "author": "ivanzzz",
-      "path": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/hhpanda.st_ok/plugin.zip",
-      "version": 1,
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/hhpanda_v2.zip",
+      "version": 2,
       "source": "https://hhpanda.st",
       "icon": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/video/hhpanda.st_ok/icon.png",
-      "description": "Xem hoạt hình 3D Trung Quốc Vietsub/Thuyết minh 4K trên hhpanda.st",
+      "description": "Xem hoạt hình 3D Trung Quốc Vietsub/Thuyết minh 4K trên hhpanda.st (Native Fast HLS)",
       "type": "video",
       "locale": "vi_VN"
     },

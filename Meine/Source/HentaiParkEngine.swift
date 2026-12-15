@@ -1313,6 +1313,21 @@ enum HentaiParkUpstreamEngine {
         let validURLs = sorted.compactMap { $0["url"] as? String }.filter { !$0.isEmpty }
         guard let primary = validURLs.first else { return nil }
         let primaryHeaders = (sorted.first?["headers"] as? [String: String]) ?? defaultHeaders
+
+        let lowPrimary = primary.lowercased()
+        let isAlreadyDirect = lowPrimary.contains(".m3u8") || lowPrimary.contains(".mp4") || lowPrimary.contains("mime=video")
+        if !isAlreadyDirect,
+           let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(primary, headers: primaryHeaders),
+           !unwrapped.streamURL.isEmpty {
+            var mergedHdrs = primaryHeaders
+            for (k, v) in unwrapped.headers where !v.isEmpty { mergedHdrs[k] = v }
+            registerHeadersIfPresent(mergedHdrs, forURL: unwrapped.streamURL)
+            for m in validURLs.dropFirst() {
+                registerHeadersIfPresent(primaryHeaders, forURL: m)
+            }
+            return (unwrapped.streamURL, Array(validURLs.dropFirst()), mergedHdrs)
+        }
+
         registerHeadersIfPresent(primaryHeaders, forURL: primary)
         for m in validURLs.dropFirst() {
             registerHeadersIfPresent(primaryHeaders, forURL: m)

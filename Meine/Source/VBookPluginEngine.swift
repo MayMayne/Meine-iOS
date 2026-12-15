@@ -1211,6 +1211,28 @@ enum VBookJSRuntime {
         return false
     }
 
+    private static let preprocessedCacheLock = NSLock()
+    private static var preprocessedScriptCache: [String: String] = [:]
+
+    private static func cachedPreprocessedScript(named scriptName: String, rawCode: String, in package: LoadedVBookPackage) -> String {
+        let cacheKey = "\(package.pluginID)|\(scriptName)|\(rawCode.count)"
+        preprocessedCacheLock.lock()
+        if let hit = preprocessedScriptCache[cacheKey] {
+            preprocessedCacheLock.unlock()
+            return hit
+        }
+        preprocessedCacheLock.unlock()
+
+        let expanded = preprocessLoads(rawCode, scripts: package.scripts)
+        preprocessedCacheLock.lock()
+        if preprocessedScriptCache.count >= 256 {
+            preprocessedScriptCache.removeAll(keepingCapacity: true)
+        }
+        preprocessedScriptCache[cacheKey] = expanded
+        preprocessedCacheLock.unlock()
+        return expanded
+    }
+
     /// Executes a vBook JS script (`execute(arg1, arg2, ...)`) off-MainActor inside an isolated `JSContext`.
     static func executeScript(
         named scriptName: String,
@@ -1226,7 +1248,7 @@ enum VBookJSRuntime {
             for: package,
             explicitOverride: overrideBaseHost
         )
-        let expandedCode = preprocessLoads(rawCode, scripts: package.scripts)
+        let expandedCode = cachedPreprocessedScript(named: scriptName, rawCode: rawCode, in: package)
         let token = JSCancellationToken(timeoutSeconds: timeoutSeconds, startImmediately: false)
         let slot = nextVMSlot()
 
@@ -1439,8 +1461,19 @@ enum VBookJSRuntime {
         }
         let graphicsRegistry = GraphicsRegistry()
 
-        final class SeenGETTracker {
-            var keys = Set<String>()
+        final class SeenGETTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var keys = Set<String>()
+            func insertFirst(_ k: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return keys.insert(k).inserted
+            }
+            func clear() {
+                lock.lock()
+                keys.removeAll()
+                lock.unlock()
+            }
         }
         let seenGETTracker = SeenGETTracker()
 
@@ -1464,7 +1497,8 @@ enum VBookJSRuntime {
         let browserLeases = BrowserLeaseTracker()
 
         let nativeBridgeKeys: [NSString] = [
-            "__nativeFetch", "__nativeBrowserLaunch", "__nativeBrowserLoadHtml",
+            "__nativeFetch", "__nativeFetchAll", "__vbookResolveStreamfree", "__vbookCryptoJSAesDecrypt",
+            "__nativeBrowserLaunch", "__nativeBrowserLoadHtml",
             "__nativeBrowserEval", "__nativeBrowserGetVar", "__nativeBrowserClose",
             "__cryptoRandomBytes", "__cryptoHash", "__cryptoHMAC", "__cryptoAES",
             "__decodeB64", "__encodeB64", "__encodeB64Latin1",
@@ -1567,7 +1601,7 @@ enum VBookJSRuntime {
             let cacheableGET = (method == "GET") && !hasSensitiveCustomHeader
             let headerDigest = reqHeadersDict.keys.sorted().map { "\($0.lowercased())=\(reqHeadersDict[$0] ?? "")" }.joined(separator: "&")
             let cacheKey = headerDigest.isEmpty ? finalURL.absoluteString : "\(finalURL.absoluteString)|\(headerDigest)"
-            let isFirstAttemptInThisRun = seenGETTracker.keys.insert(cacheKey).inserted
+            let isFirstAttemptInThisRun = seenGETTracker.insertFirst(cacheKey)
             if cacheableGET && isFirstAttemptInThisRun, let cached = Self.fastFetchCacheGet(cacheKey) {
                 return cached
             }
@@ -1908,6 +1942,50 @@ enum VBookJSRuntime {
             return #"{"ok":false,"status":500,"url":"","headers":{},"bodyBase64":""}"#
         }
         ctx.setObject(nativeFetch, forKeyedSubscript: "__nativeFetch" as NSString)
+
+        // 1a-2) Parallel batch HTTP bridge: `__nativeFetchAll(urlsJSON, optionsJSON)` executes up to 8 HTTP requests concurrently!
+        let nativeFetchAll: @convention(block) (String, String) -> [String] = { urlsJSON, optsJSON in
+            guard let d = urlsJSON.data(using: .utf8),
+                  let urls = (try? JSONSerialization.jsonObject(with: d)) as? [String],
+                  !urls.isEmpty else { return [] }
+            let capped = Array(urls.prefix(8))
+            if capped.count == 1 {
+                return [nativeFetch(capped[0], optsJSON)]
+            }
+            final class BatchBox: @unchecked Sendable {
+                private let l = NSLock()
+                var slots: [String]
+                init(count: Int) {
+                    self.slots = Array(repeating: #"{"ok":false,"status":504,"url":"","headers":{},"bodyBase64":""}"#, count: count)
+                }
+                func store(_ idx: Int, _ val: String) {
+                    l.lock(); slots[idx] = val; l.unlock()
+                }
+            }
+            let box = BatchBox(count: capped.count)
+            let grp = DispatchGroup()
+            for (idx, u) in capped.enumerated() {
+                grp.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let res = nativeFetch(u, optsJSON)
+                    box.store(idx, res)
+                    grp.leave()
+                }
+            }
+            _ = grp.wait(timeout: .now() + 12.0)
+            return box.slots
+        }
+        ctx.setObject(nativeFetchAll, forKeyedSubscript: "__nativeFetchAll" as NSString)
+
+        let vbookResolveStreamfree: @convention(block) (String, String) -> String = { sfURL, refURL in
+            StreamfreeStreamEngine.shared.resolveSyncJSON(embedURL: sfURL, referer: refURL.isEmpty ? nil : refURL)
+        }
+        ctx.setObject(vbookResolveStreamfree, forKeyedSubscript: "__vbookResolveStreamfree" as NSString)
+
+        let vbookCryptoJSAesDecrypt: @convention(block) (String, String) -> String = { pass, payload in
+            VaxJSRuntime.cryptoJSAesDecrypt(passphrase: pass, payload: payload)
+        }
+        ctx.setObject(vbookCryptoJSAesDecrypt, forKeyedSubscript: "__vbookCryptoJSAesDecrypt" as NSString)
 
         // 1b) Stateful Headless WKWebView Bridge for `Engine.newBrowser()` (`launch` -> `loadHtml` -> `callJs` -> `getVariable` -> `waitUrl` -> `close`)
         let nativeBrowserLaunch: @convention(block) (String, Double, String) -> String = { rawURL, timeoutMs, customUA in
@@ -2700,7 +2778,7 @@ enum VBookJSRuntime {
             // or obfuscated `['first']()['text']()` while keeping Attempt 1 100% compliant with `doc.select(".nope").first() === null`!
             didNullSafeRetry = true
             capturedException = nil
-            seenGETTracker.keys.removeAll()
+            seenGETTracker.clear()
             _ = toggleNullSafe.call(withArguments: [true])
             rawReturn = executeFn.call(withArguments: activeArguments)
             _ = toggleNullSafe.call(withArguments: [false])
@@ -2726,7 +2804,7 @@ enum VBookJSRuntime {
            !toggleNullSafe.isUndefined {
             didNullSafeRetry = true
             capturedException = nil
-            seenGETTracker.keys.removeAll()
+            seenGETTracker.clear()
             _ = toggleNullSafe.call(withArguments: [true])
             let retryReturn = executeFn.call(withArguments: activeArguments)
             _ = toggleNullSafe.call(withArguments: [false])
@@ -3761,18 +3839,16 @@ enum VBookJSRuntime {
         }
     };
 
-    function fetch(url, options) {
-        var opts = options || {};
-        var rawJSON = __nativeFetch(String(url || ""), JSON.stringify(opts));
+    function __wrapNativeFetchResponse(rawJSON, reqUrl, opts) {
         var res = JSON.parse(rawJSON);
-        var resolvedPageUrl = res.url || String(url || "");
+        var resolvedPageUrl = res.url || String(reqUrl || "");
         return {
             ok: !!res.ok,
             status: res.status || 0,
             statusText: res.statusText || "",
             url: resolvedPageUrl,
             headers: res.headers || {},
-            request: { url: String(url || ""), headers: opts.headers || {} },
+            request: { url: String(reqUrl || ""), headers: (opts && opts.headers) || {} },
             header: function(k) {
                 var lk = String(k || "").toLowerCase();
                 return (res.headers && res.headers[lk]) ? String(res.headers[lk]) : "";
@@ -3785,6 +3861,34 @@ enum VBookJSRuntime {
             dom: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"), resolvedPageUrl); }
         };
     }
+
+    function fetch(url, options) {
+        var opts = options || {};
+        var rawJSON = __nativeFetch(String(url || ""), JSON.stringify(opts));
+        return __wrapNativeFetchResponse(rawJSON, url, opts);
+    }
+
+    function fetchAll(urls, options) {
+        if (!Array.isArray(urls) || urls.length === 0) return [];
+        var opts = options || {};
+        var cleanUrls = [];
+        for (var i = 0; i < urls.length; i++) cleanUrls.push(String(urls[i] || ""));
+        var rawList = __nativeFetchAll(JSON.stringify(cleanUrls), JSON.stringify(opts));
+        var out = [];
+        for (var j = 0; j < rawList.length; j++) {
+            out.push(__wrapNativeFetchResponse(rawList[j], cleanUrls[j], opts));
+        }
+        return out;
+    }
+
+    var AppCrypto = {
+        resolveStreamfree: function(sfurl, pageUrl) {
+            return __vbookResolveStreamfree(String(sfurl || ""), String(pageUrl || ""));
+        },
+        aesDecrypt: function(passphrase, payload) {
+            return __vbookCryptoJSAesDecrypt(String(passphrase || ""), String(payload || ""));
+        }
+    };
 
     function __HttpReq(method, url) {
         this._method = String(method || "GET").toUpperCase();
@@ -5790,27 +5894,67 @@ enum VBookUpstreamEngine {
         }
 
         let candidateTracks = Array(tracks.prefix(8))
-        for (idx, tr) in candidateTracks.enumerated() {
-            if skipMarkers == nil {
-                skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: tr)
-            }
-            if let trObj = tr.object { extractSubtitles(from: trObj) }
-            let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
-            let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
-            let trackData = serializeTrackParam(tr["data"]) ?? tr.stringified ?? directTrackURL
-            let trType = tr["type"]?.string
-            guard !trackData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+        let batchSize = 4
+        var batchStart = 0
+        while batchStart < candidateTracks.count && resolvedURLs.isEmpty {
+            let batchEnd = min(batchStart + batchSize, candidateTracks.count)
+            let batchSlice = Array(candidateTracks[batchStart..<batchEnd].enumerated())
 
-            var handledByTrackScript = false
+            // Execute `track.js` concurrently across the batch (`withTaskGroup`) while preserving deterministic server order!
+            var precomputedResults: [Int: VBookJSResult] = [:]
             if let trackFile {
-                let trRes = await VBookJSRuntime.executeScript(
-                    named: trackFile,
-                    in: pkg,
-                    arguments: [trackData],
-                    overrideBaseHost: effectiveHost
-                )
-                if trRes.ok {
+                let scriptInputs: [(offset: Int, arg: String)] = batchSlice.compactMap { offset, tr in
+                    let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
+                    let trackData = serializeTrackParam(tr["data"]) ?? tr.stringified ?? directTrackURL
+                    let trimmed = trackData.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? nil : (offset, trackData)
+                }
+                if scriptInputs.count == 1 {
+                    let only = scriptInputs[0]
+                    precomputedResults[only.offset] = await VBookJSRuntime.executeScript(
+                        named: trackFile,
+                        in: pkg,
+                        arguments: [only.arg],
+                        overrideBaseHost: effectiveHost
+                    )
+                } else if scriptInputs.count > 1 {
+                    precomputedResults = await withTaskGroup(of: (Int, VBookJSResult).self) { group in
+                        for item in scriptInputs {
+                            group.addTask {
+                                let res = await VBookJSRuntime.executeScript(
+                                    named: trackFile,
+                                    in: pkg,
+                                    arguments: [item.arg],
+                                    overrideBaseHost: effectiveHost
+                                )
+                                return (item.offset, res)
+                            }
+                        }
+                        var map: [Int: VBookJSResult] = [:]
+                        for await (off, res) in group {
+                            map[off] = res
+                        }
+                        return map
+                    }
+                }
+            }
+
+            var resolvedAtGlobalIndex: Int? = nil
+            for (offset, tr) in batchSlice {
+                let idx = batchStart + offset
+                if skipMarkers == nil {
+                    skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: tr)
+                }
+                if let trObj = tr.object { extractSubtitles(from: trObj) }
+                let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
+                let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
+                let trackData = serializeTrackParam(tr["data"]) ?? tr.stringified ?? directTrackURL
+                let trType = tr["type"]?.string
+                guard !trackData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+
+                var handledByTrackScript = false
+                if let trRes = precomputedResults[offset], trRes.ok {
                     if skipMarkers == nil {
                         skipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: trRes.dataJSON)
                     }
@@ -5854,18 +5998,26 @@ enum VBookUpstreamEngine {
                         handledByTrackScript = true
                     }
                 }
+
+                if !handledByTrackScript && !directTrackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let hdrs = tr.object.map(extractHeaders) ?? (effectiveHost.isEmpty ? [:] : ["Referer": effectiveHost + "/"])
+                    await recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
+                }
+
+                if resolvedAtGlobalIndex == nil && !resolvedURLs.isEmpty {
+                    resolvedAtGlobalIndex = idx
+                }
             }
 
-            if !handledByTrackScript && !directTrackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let hdrs = tr.object.map(extractHeaders) ?? (effectiveHost.isEmpty ? [:] : ["Referer": effectiveHost + "/"])
-                await recordResolved(rawData: directTrackURL, headers: hdrs, declaredType: trType, hostHint: tr["host"]?.string, title: serverLabel)
-            }
-
-            // Once a native stream resolves (`!resolvedURLs.isEmpty`), encode remaining tracks lazily as `vbook://track|...`.
-            // If only a webCandidate matched so far, keep checking subsequent tracks in case Server 2+ yields a native `.m3u8`/`.mp4`.
-            if !resolvedURLs.isEmpty {
-                if idx + 1 < candidateTracks.count {
-                    for remTrack in candidateTracks[(idx + 1)...] {
+            if let winIdx = resolvedAtGlobalIndex {
+                if batchEnd < candidateTracks.count {
+                    for remTrack in candidateTracks[batchEnd...] {
+                        if let lazyScheme = makeLazyTrackScheme(zipURL: zipURL, effectiveHost: effectiveHost, track: remTrack) {
+                            lazyBackupMirrors.append(lazyScheme)
+                        }
+                    }
+                } else if winIdx + 1 < batchEnd {
+                    for remTrack in candidateTracks[(winIdx + 1)..<batchEnd] {
                         if let lazyScheme = makeLazyTrackScheme(zipURL: zipURL, effectiveHost: effectiveHost, track: remTrack) {
                             lazyBackupMirrors.append(lazyScheme)
                         }
@@ -5873,6 +6025,7 @@ enum VBookUpstreamEngine {
                 }
                 break
             }
+            batchStart = batchEnd
         }
 
         // If native streams exist, return immediately (with lazy backup mirrors, webCandidates, mirrorHeaders, subtitles & skipMarkers preserved).
@@ -5921,9 +6074,16 @@ enum VBookUpstreamEngine {
         }
 
         // H1.6 Pre-WebView Native Embed Unwrapper: BEFORE `isExplicitWebView` short-circuits to `prefersWebView: true`,
-        // unwrap Google Drive `/preview`, direct `.mp4`/`.m3u8` URLs, and known embed hosts (Streamfree, YouTube, Abyss/Hydrax, StreamC, OK.ru) to native AVPlayer/VLCKit!
+        // unwrap Google Drive `/preview`, direct `.mp4`/`.m3u8` URLs, known embed hosts (Streamfree, YouTube, Abyss/Hydrax, StreamC, OK.ru),
+        // AND `UniversalNativeStreamDecryptor` (O(N) P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, JWPlayer/Hls.js & 1-hop nested iframe) to native AVPlayer!
+        var attemptedStreamfreeIDs = Set<String>()
         for cand in webCandidates.prefix(6) {
             guard let urlString = extractCandidateInspectableURL(cand) else { continue }
+            if let sfInfo = StreamfreeStreamEngine.extractVideoID(from: urlString) {
+                if !attemptedStreamfreeIDs.insert(sfInfo.id).inserted {
+                    continue
+                }
+            }
             var baseHdrs = cand.headers
             if baseHdrs["Referer"] == nil && baseHdrs["referer"] == nil {
                 if let b = cand.baseURL, !b.isEmpty {
@@ -6001,7 +6161,7 @@ enum VBookUpstreamEngine {
                 )
             }
 
-            // 3) Known native embed extractors (YouTube, Abyss/Hydrax, StreamVSMov, StreamC)
+            // 3) Known native embed extractors (Streamfree, YouTube, Abyss/Hydrax, StreamVSMov, StreamC, OK.ru)
             if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlString, headers: baseHdrs, skipMarkers: skipMarkers),
                !known.streamURL.isEmpty,
                !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
@@ -6024,6 +6184,34 @@ enum VBookUpstreamEngine {
                     webCandidates: webCandidates,
                     prefersWebView: false,
                     skipMarkers: known.skipMarkers ?? skipMarkers
+                )
+            }
+
+            // 4) Universal Native Stream Decryptor (<300ms HTTP + P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, JWPlayer/Hls.js, 1-hop nested iframe)
+            if !StreamfreeStreamEngine.isStreamfreeURL(urlString),
+               AbyssHydraxStreamEngine.extractSlug(from: urlString) == nil,
+               let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(urlString, headers: baseHdrs),
+               !unwrapped.streamURL.isEmpty,
+               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
+                var mergedHdrs = baseHdrs
+                for (k, v) in unwrapped.headers where !v.isEmpty {
+                    mergedHdrs[k] = v
+                }
+                for sub in unwrapped.subtitles where !sub.url.isEmpty {
+                    if !subtitles.contains(where: { $0.url == sub.url }) {
+                        subtitles.append((label: sub.label.isEmpty ? "Phụ đề" : sub.label, url: sub.url))
+                    }
+                }
+                registerHeaders(mergedHdrs, for: unwrapped.streamURL)
+                return VBookResolvedTrack(
+                    streamURL: unwrapped.streamURL,
+                    headers: mergedHdrs,
+                    mirrors: mergeWithLazyMirrors([], excluding: unwrapped.streamURL),
+                    mirrorHeaders: mirrorHeaders,
+                    subtitles: subtitles,
+                    webCandidates: webCandidates,
+                    prefersWebView: false,
+                    skipMarkers: skipMarkers
                 )
             }
         }

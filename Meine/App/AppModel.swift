@@ -5144,6 +5144,64 @@ final class AppModel {
             UserDefaults.standard.set(true, forKey: flagKey)
         }
 
+        // v5.54 additive sync: immediately upgrade saved `vbook-297f168939` (HHPanda 2) to `hhpanda_v2.zip`
+        // and inject the 7 new live-verified Kho Lyrics plugins into `meine.catalog.music` for upgrading users!
+        let newHHPanda2Zip = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/hhpanda_v2.zip"
+        let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
+        let v554NewLyricsPlugins: [(id: String, key: String, name: String, file: String, desc: String)] = [
+            ("meine.lyrics.mf_lrc_apple_ttml", "mf_lrc_apple_ttml", "LrcApi · Apple Syllable TTML (Từng chữ)", "mf_lrc_apple_ttml.js", "Lời bài hát Karaoke đồng bộ từng âm tiết chuẩn Apple Music TTML & LRC cho nhạc Việt, US-UK, K-Pop, J-Pop, C-Pop."),
+            ("meine.lyrics.mf_lrc_vpop", "mf_lrc_vpop", "V-Pop Lyrics · Nhạc Việt (Zing & TTML)", "mf_lrc_vpop.js", "Kho lời bài hát chuyên biệt cho Nhạc Việt (#zingchart LRC chính chủ + Apple Syllable TTML tiếng Việt + LRCLIB)."),
+            ("meine.lyrics.mf_lrc_lrclib", "mf_lrc_lrclib", "LRCLIB · Synced LRC (V-Pop & Quốc tế)", "mf_lrc_lrclib.js", "Cơ sở dữ liệu lời bài hát mã nguồn mở LRCLIB.net — khớp thông minh không dấu tiếng Việt và độ dài bài hát."),
+            ("meine.lyrics.mf_lrc_qqmusic", "mf_lrc_qqmusic", "QQ Music · Song Ngữ & LRC", "mf_lrc_qqmusic.js", "Lời bài hát đồng bộ kèm bản dịch song ngữ trực tiếp từ QQ Music MusicU."),
+            ("meine.lyrics.mf_lrc_kugou_pro", "mf_lrc_kugou_pro", "KuGou Pro · Synced LRC", "mf_lrc_kugou_pro.js", "Giải mã lời bài hát đồng bộ chính xác theo mã Hash & thời lượng từ máy chủ KuGou KRCS."),
+            ("meine.lyrics.mf_lrc_lyricsovh", "mf_lrc_lyricsovh", "Lyrics.ovh · US-UK & Global", "mf_lrc_lyricsovh.js", "Kho lời bài hát quốc tế US-UK, Pop & Indie từ Lyrics.ovh (tự động nâng cấp lên bản đồng bộ LRCLIB nếu có)."),
+            ("meine.lyrics.mf_lrc_wangyi", "mf_lrc_wangyi", "WangYi Cloud Lyrics", "mf_lrc_wangyi.js", "Lời bài hát đồng bộ LRC & bản dịch từ WangYi Cloud.")
+        ]
+
+        for sIdx in sources.indices {
+            var changedSource = false
+            for uIdx in sources[sIdx].upstreams.indices where sources[sIdx].upstreams[uIdx].id == "vbook-297f168939" {
+                if var cfgObj = sources[sIdx].upstreams[uIdx].config.object,
+                   let oldZip = cfgObj["pluginZipURL"]?.string,
+                   oldZip != newHHPanda2Zip {
+                    cfgObj["pluginZipURL"] = .string(newHHPanda2Zip)
+                    sources[sIdx].upstreams[uIdx].config = .object(cfgObj)
+                    changedSource = true
+                }
+            }
+            if sources[sIdx].id.rawValue == "meine.catalog.music" {
+                let existingIDs = Set(sources[sIdx].upstreams.map(\.id))
+                for lp in v554NewLyricsPlugins where !existingIDs.contains(lp.id) {
+                    let cfg: JSONValue = .object([
+                        "key": .string(lp.key),
+                        "name": .string(lp.name),
+                        "engine": .string("musicfree"),
+                        "role": .string("lyrics"),
+                        "tab": .string("lyrics"),
+                        "file": .string(lp.file),
+                        "scriptURL": .string("\(lyricsBase)/\(lp.file)"),
+                        "repoRawBase": .string(lyricsBase),
+                        "version": .string("1.0.0"),
+                        "description": .string(lp.desc),
+                        "defaultKind": .string("music")
+                    ])
+                    sources[sIdx].upstreams.append(UpstreamDescriptor(
+                        id: lp.id,
+                        kind: .meineMusic,
+                        name: lp.name,
+                        category: "Lyrics",
+                        isNSFW: false,
+                        enabled: true,
+                        config: cfg
+                    ))
+                    changedSource = true
+                }
+            }
+            if changedSource {
+                didMutate = true
+            }
+        }
+
         for src in sources {
             var rec = runtimeRecord(for: src.id)
             guard !rec.isPaused else { continue }

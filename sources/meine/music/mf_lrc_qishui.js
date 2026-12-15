@@ -106,19 +106,19 @@
       var t = String(musicItem.title || musicItem.name || "");
       var a = String(musicItem.artist || "");
       try {
-        var lm = await axiosRef.get("https://api.lrcmux.dev/api/lyrics", {
+        var lm = await axiosRef.get("https://api.lrc.cx/jsonapi", {
           params: { title: t, artist: a },
           headers: { "User-Agent": UA },
           timeout: 6000
         });
         var ld = lm.data;
-        var lt = (ld && (ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics)) || "";
+        var lt = (Array.isArray(ld) && ld[0] && (ld[0].lrc_ttml || ld[0].lrc)) || (typeof ld === "string" ? ld : (ld && (ld.lrc_ttml || ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics))) || "";
         if (lt && String(lt).length > 15) return { rawLrc: String(lt) };
       } catch (e2) {}
       try {
-        var lm2 = await axiosRef.get("https://api.lrcmux.dev/api/lyrics", { params: { title: t }, headers: { "User-Agent": UA }, timeout: 6000 });
+        var lm2 = await axiosRef.get("https://api.lrc.cx/jsonapi", { params: { title: t }, headers: { "User-Agent": UA }, timeout: 6000 });
         var ld2 = lm2.data;
-        var lt2 = (ld2 && (ld2.ttml || ld2.richSyncedLyrics || ld2.yrc || ld2.krc || ld2.qrc || ld2.elrc || ld2.syncedLyrics || ld2.lrc || ld2.plainLyrics)) || "";
+        var lt2 = (Array.isArray(ld2) && ld2[0] && (ld2[0].lrc_ttml || ld2[0].lrc)) || (typeof ld2 === "string" ? ld2 : (ld2 && (ld2.lrc_ttml || ld2.ttml || ld2.richSyncedLyrics || ld2.yrc || ld2.krc || ld2.qrc || ld2.elrc || ld2.syncedLyrics || ld2.lrc || ld2.plainLyrics))) || "";
         if (lt2 && String(lt2).length > 15) return { rawLrc: String(lt2) };
       } catch (e2b) {}
       var fb = await searchNetEaseFallback(t + " " + a);

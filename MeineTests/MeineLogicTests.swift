@@ -12745,4 +12745,74 @@ final class MeineLogicTests: XCTestCase {
             "Shape of You"
         )
     }
+
+    func testV554KhoLyricsCircuitBreakerAndUniversalNativeStreamDecryptor() throws {
+        // 1) Fast LyricsEndpointCircuitBreaker 0ms dead-API skip
+        let cb = MeineNativeMusicEngine.LyricsEndpointCircuitBreaker()
+        let t0 = Date()
+        XCTAssertTrue(cb.shouldAllow("test_ep", now: t0))
+        cb.recordHTTPStatus(401, for: "test_ep", now: t0)
+        XCTAssertFalse(cb.shouldAllow("test_ep", now: t0.addingTimeInterval(5)), "401 must open circuit immediately")
+        XCTAssertTrue(cb.shouldAllow("test_ep", now: t0.addingTimeInterval(1805)), "Circuit must close after cooldown")
+        cb.recordHTTPStatus(503, for: "soft_ep", now: t0)
+        XCTAssertTrue(cb.shouldAllow("soft_ep", now: t0), "Single 503 allows 1 retry")
+        cb.recordHTTPStatus(503, for: "soft_ep", now: t0)
+        XCTAssertFalse(cb.shouldAllow("soft_ep", now: t0.addingTimeInterval(10)), "Second 503 trips circuit")
+        cb.recordHTTPStatus(200, for: "soft_ep", now: t0.addingTimeInterval(20))
+        XCTAssertTrue(cb.shouldAllow("soft_ep", now: t0.addingTimeInterval(21)), "200 resets circuit")
+
+        // 2) Single-pass O(N) Dean Edwards P.A.C.K.E.R native unpacker + stream extraction
+        let packedHTML = """
+        <html><body><script>
+        eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c.toString(a)+'\\\\b','g'),k[c]);return p}('0("1").2({3:[{4:"5://6.7/8/9.a"}],b:[{4:"5://6.7/c/d.e"}]});',15,15,'jwplayer|vplayer|setup|sources|file|https|cdn|example|hls|master|m3u8|tracks|subs|vi|vtt'.split('|'),0,{}))
+        </script></body></html>
+        """
+        let unpacked = UniversalNativeStreamDecryptor.unpackDeanEdwardsPacker(packedHTML)
+        XCTAssertEqual(unpacked.count, 1)
+        XCTAssertTrue(unpacked[0].contains("https://cdn.example/hls/master.m3u8"))
+
+        let extractedPacked = try XCTUnwrap(
+            UniversalNativeStreamDecryptor.extractPlayableStreamFromHTML(
+                packedHTML,
+                pageURL: URL(string: "https://embed.example/e/123")
+            )
+        )
+        XCTAssertEqual(extractedPacked.streamURL, "https://cdn.example/hls/master.m3u8")
+        XCTAssertEqual(extractedPacked.subtitles.first?.url, "https://cdn.example/subs/vi.vtt")
+
+        // 3) Native MacCMS `player_aaaa` (`encrypt: 2` Base64 + unescape) decryptor
+        let rawMacM3U8 = "https://vod.example.com/20261215/index.m3u8"
+        let b64Mac = Data(rawMacM3U8.utf8).base64EncodedString()
+        let macHTML = """
+        <script type="text/javascript">var player_aaaa={"flag":"play","encrypt":2,"trysee":0,"url":"\(b64Mac)","url_next":""}</script>
+        """
+        XCTAssertEqual(UniversalNativeStreamDecryptor.extractMacCMSPlayerURL(macHTML), rawMacM3U8)
+        let extractedMac = try XCTUnwrap(UniversalNativeStreamDecryptor.extractPlayableStreamFromHTML(macHTML))
+        XCTAssertEqual(extractedMac.streamURL, rawMacM3U8)
+
+        // 4) Inline `atob(...)` obfuscation unwrap
+        let atobPayload = Data(#"{"file":"https://fast.example.org/stream/index.m3u8"}"#.utf8).base64EncodedString()
+        let atobHTML = "<script>const cfg = JSON.parse(atob('\(atobPayload)'));</script>"
+        let extractedAtob = try XCTUnwrap(UniversalNativeStreamDecryptor.extractPlayableStreamFromHTML(atobHTML))
+        XCTAssertEqual(extractedAtob.streamURL, "https://fast.example.org/stream/index.m3u8")
+
+        // 5) VBookJSRuntime `fetchAll` and `AppCrypto` availability
+        let jsCheck = VBookJSRuntime.runSynchronously(
+            code: """
+            function execute() {
+                return Response.success({
+                    hasFetchAll: typeof fetchAll === "function",
+                    hasResolveSf: typeof AppCrypto === "object" && typeof AppCrypto.resolveStreamfree === "function",
+                    hasAes: typeof AppCrypto === "object" && typeof AppCrypto.aesDecrypt === "function"
+                });
+            }
+            """,
+            pluginID: "test.v554.bridges",
+            baseHost: "https://hhpanda.st"
+        )
+        XCTAssertTrue(jsCheck.ok)
+        XCTAssertEqual(jsCheck.dataJSON["hasFetchAll"]?.bool, true)
+        XCTAssertEqual(jsCheck.dataJSON["hasResolveSf"]?.bool, true)
+        XCTAssertEqual(jsCheck.dataJSON["hasAes"]?.bool, true)
+    }
 }
