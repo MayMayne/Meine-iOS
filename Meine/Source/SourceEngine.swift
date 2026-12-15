@@ -16040,7 +16040,7 @@ actor WPMangaGenreCache {
                 return URL(string: replaced)
             }
         }
-        if (key.contains("truyenqq") || key.contains("truyengg")) && raw.hasSuffix(".html") {
+        if ((key.contains("truyenqq") && !key.contains("nhattruyen")) || key.contains("truyengg")) && raw.hasSuffix(".html") {
             let stem = String(raw.dropLast(5))
             return URL(string: "\(stem)/trang-\(safePage).html")
         }
@@ -16403,11 +16403,11 @@ enum LiveMangaSourceEngine {
         if host.contains("cuutruyen") || host.contains("hetcuutruyen") {
             return "https://cuutruyen.net/"
         }
-        if host.contains("truyenvua") || host.contains("hinhhinh") || host.contains("truyenqq") || host.contains("qcdn") || host.contains("tintruyen") {
-            return "https://truyenqqko.com/"
-        }
         if host.contains("beercloudy") || host.contains("nhattruyen") {
             return "https://nhattruyenqq.com/"
+        }
+        if host.contains("truyenvua") || host.contains("hinhhinh") || host.contains("truyenqq") || host.contains("qcdn") || host.contains("tintruyen") {
+            return "https://truyenqqko.com/"
         }
         if host.contains("nettruyen") || host.contains("kcgsbok") || host.contains("cdnntx") || host.contains("ntcdntemp") || host.contains("cloud-zzz") {
             return "https://nettruyenar.com/"
@@ -20064,8 +20064,8 @@ enum LiveMangaSourceEngine {
 
         // Dedicated TruyệnQQ live search endpoint: `POST /frontend/search/search` (`search=<query>`)
         // (GET search returns 0 bytes on TruyệnQQ!)
-        if !trimmedQuery.isEmpty && bases.contains(where: { $0.lowercased().contains("truyenqq") }) {
-            for rawBase in bases.prefix(3) where rawBase.lowercased().contains("truyenqq") {
+        if !trimmedQuery.isEmpty && bases.contains(where: { let l = $0.lowercased(); return l.contains("truyenqq") && !l.contains("nhattruyen") }) {
+            for rawBase in bases.prefix(3) where rawBase.lowercased().contains("truyenqq") && !rawBase.lowercased().contains("nhattruyen") {
                 guard let postURL = URL(string: "\(rawBase)/frontend/search/search") else { continue }
                 var req = URLRequest(url: postURL)
                 req.httpMethod = "POST"
@@ -20153,14 +20153,6 @@ enum LiveMangaSourceEngine {
                         safePage == 1 ? originURL : URL(string: "\(rawBase)/?page=\(safePage)")
                     ].compactMap { $0 }
                 }
-                if lowerBase.contains("truyenqq") || lowerBase.contains("truyengg") {
-                    let path = sort == .popular ? "top-thang" : "truyen-moi-cap-nhat"
-                    return [
-                        safePage == 1 ? URL(string: "\(rawBase)/\(path)") : URL(string: "\(rawBase)/\(path)/trang-\(safePage)"),
-                        safePage == 1 ? URL(string: "\(rawBase)/doc-truyen") : URL(string: "\(rawBase)/doc-truyen/trang-\(safePage).html"),
-                        safePage == 1 ? URL(string: "\(rawBase)/\(path).html") : URL(string: "\(rawBase)/\(path)/trang-\(safePage).html")
-                    ].compactMap { $0 }
-                }
                 if lowerBase.contains("nettruyen") || lowerBase.contains("nhattruyen") {
                     if sort == .popular {
                         return [
@@ -20174,6 +20166,14 @@ enum LiveMangaSourceEngine {
                             URL(string: "\(rawBase)/truyen-tranh-moi?page=\(safePage)")
                         ].compactMap { $0 }
                     }
+                }
+                if lowerBase.contains("truyenqq") || lowerBase.contains("truyengg") {
+                    let path = sort == .popular ? "top-thang" : "truyen-moi-cap-nhat"
+                    return [
+                        safePage == 1 ? URL(string: "\(rawBase)/\(path)") : URL(string: "\(rawBase)/\(path)/trang-\(safePage)"),
+                        safePage == 1 ? URL(string: "\(rawBase)/doc-truyen") : URL(string: "\(rawBase)/doc-truyen/trang-\(safePage).html"),
+                        safePage == 1 ? URL(string: "\(rawBase)/\(path).html") : URL(string: "\(rawBase)/\(path)/trang-\(safePage).html")
+                    ].compactMap { $0 }
                 }
                 if lowerBase.contains("vihentai") || lowerBase.contains("vi-hentai") || lowerBase.contains("lxmanga") || lowerBase.contains("lxhentai") {
                     let sortParam = sort == .popular ? "-views" : "-updated_at"
