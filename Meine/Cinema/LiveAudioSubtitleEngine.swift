@@ -3602,7 +3602,7 @@ final class LiveAudioSubtitleEngine {
                     || lowerBase.contains("openrouter.ai")
 
                 let wav = Self.buildWAVData(monoSamples: window, sampleRate: 16_000)
-                let segs: [TranscribedAudioSegment]
+                let segs: [AIGatewayClient.TranscribedAudioSegment]
                 do {
                     segs = try await AIGatewayClient.shared.transcribeAudioClipSegments(
                         wavData: wav,
