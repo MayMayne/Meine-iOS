@@ -12607,11 +12607,12 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV552StreamingPrewarmAndHealthFailoverAndCacheExtraction() throws {
-        // 1. MeineFastCDN HTTP/3 QUIC host detection
+        // 1. MeineFastCDN HTTP/3 QUIC host detection (strictly pure Anycast developer CDNs; never force UDP QUIC on ISP-filtered media hosts)
         XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("cdn.jsdelivr.net"))
-        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("khotruyen.site"))
-        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("phimapi.com"))
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("cdnjs.cloudflare.com"))
         XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("proxy.workers.dev"))
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("assets.r2.dev"))
+        XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost("phimapi.com"))
         XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost("127.0.0.1"))
         XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost(nil))
 

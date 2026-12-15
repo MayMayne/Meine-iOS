@@ -8038,13 +8038,7 @@ enum MeineFastCDN {
             || host == "cdnjs.cloudflare.com"
             || host.hasSuffix(".workers.dev")
             || host.hasSuffix(".pages.dev")
-            || host.hasSuffix(".r2.dev")
-            || host.hasSuffix("khotruyen.site")
-            || host.hasSuffix("phimapi.com")
-            || host.hasSuffix("ophim1.com")
-            || host.hasSuffix("nguonc.com")
-            || host.hasSuffix("otruyenapi.com")
-            || host.contains("cuutruyen") {
+            || host.hasSuffix(".r2.dev") {
             return true
         }
         return false
