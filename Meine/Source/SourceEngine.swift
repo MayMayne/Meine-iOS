@@ -15363,7 +15363,7 @@ actor WorkDetailPrefetchCoordinator {
     private let cooldown: TimeInterval = 5 * 60
 
     nonisolated func preflightOnTouchDown(source: SourceManifest, work: CatalogWork) {
-        guard ThermalGovernor.shared.tier < .serious else { return }
+        guard ThermalGovernor.currentTier < .throttled else { return }
         let key = UpstreamRunner.workDetailCacheKey(sourceID: source.id, work: work)
         if let cached = WorkDetailCache.shared.peekSync(key), !cached.isStale {
             return
@@ -15374,12 +15374,12 @@ actor WorkDetailPrefetchCoordinator {
     }
 
     nonisolated func preflightIdleTopWorks(source: SourceManifest, works: [CatalogWork], limit: Int = 4) {
-        guard ThermalGovernor.shared.tier == .nominal else { return }
+        guard ThermalGovernor.currentTier == .nominal else { return }
         let slice = Array(works.prefix(max(1, min(limit, 4))))
         guard !slice.isEmpty else { return }
         Task(priority: .utility) {
             for w in slice {
-                guard ThermalGovernor.shared.tier == .nominal else { break }
+                guard ThermalGovernor.currentTier == .nominal else { break }
                 let key = UpstreamRunner.workDetailCacheKey(sourceID: source.id, work: w)
                 if WorkDetailCache.shared.peekSync(key) != nil { continue }
                 await self.runPrefetch(source: source, work: w, key: key, maxConcurrency: 2)

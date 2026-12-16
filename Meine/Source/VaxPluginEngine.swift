@@ -1353,7 +1353,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         ) { [weak self] _ in
             self?.evictAllPooledContexts()
         }
-        ThermalGovernor.shared.registerReliefHandler { [weak self] _ in
+        ThermalGovernor.registerReliefHandler { [weak self] _, _ in
             self?.evictAllPooledContexts()
         }
     }
