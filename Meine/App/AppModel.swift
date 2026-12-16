@@ -9660,6 +9660,13 @@ final class AppModel {
     /// Silently reconciles already-installed Meine vBook (`vbook.*`, `meine.audio.bundle`) and Meine JS/Vax (`vax.meine.*`)
     /// bundles against the live curated repo indexes on launch — migrating fixed `pluginZipURL`/`scriptURL`/`baseURL` entries
     /// automatically while strictly preserving user-added sources, `enabled` toggles, and manual `"Đổi link"` overrides.
+    private nonisolated static func vbookNameKindKey(name: String, kindRaw: String) -> String {
+        let normName = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+        return "\(normName)|\(kindRaw.lowercased())"
+    }
+
     func reconcileInstalledMeineRepoBundles() async {
         await performV540TaxonomyAndDomainMigrationIfNeeded()
         let userOverrides = Self.loadPersistedDomainOverrides()
@@ -9701,13 +9708,6 @@ final class AppModel {
                 var byNameAndKind: [String: VBookRepoEntry]
             }
 
-            func vbookNameKindKey(name: String, kindRaw: String) -> String {
-                let normName = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                    .joined()
-                return "\(normName)|\(kindRaw.lowercased())"
-            }
-
             let fetchedByRepo: [String: IndexedVBookRepo] = await Task.detached(priority: .utility) {
                 var out: [String: IndexedVBookRepo] = [:]
                 for repoURL in neededRepos {
@@ -9719,7 +9719,7 @@ final class AppModel {
                     for entry in idx.entries {
                         let key = VBookRepoParser.normalizeGitHubZipURL(entry.path).lowercased()
                         if !key.isEmpty { byZip[key] = entry }
-                        let nk = vbookNameKindKey(name: entry.name, kindRaw: entry.mediaKind.rawValue)
+                        let nk = Self.vbookNameKindKey(name: entry.name, kindRaw: entry.mediaKind.rawValue)
                         if !nk.hasPrefix("|") { byNameKind[nk] = entry }
                     }
                     if !byZip.isEmpty {
@@ -9758,7 +9758,7 @@ final class AppModel {
                         let canonicalZipKey = VBookRepoParser.normalizeGitHubZipURL(VBookPackageStore.canonicalFixedMeineZipURL(for: rawZip)).lowercased()
                         let upName = up.name ?? up.config["pluginName"]?.string ?? ""
                         let upKind = up.config["defaultKind"]?.string ?? ""
-                        let nk = vbookNameKindKey(name: upName, kindRaw: upKind)
+                        let nk = Self.vbookNameKindKey(name: upName, kindRaw: upKind)
 
                         let matchedEntry: VBookRepoEntry? =
                             repoIndexed.byZip[zipKey]
@@ -9824,14 +9824,11 @@ final class AppModel {
                         for entry in repoIndexed.entries {
                             let eZipKey = VBookRepoParser.normalizeGitHubZipURL(entry.path).lowercased()
                             guard !eZipKey.isEmpty, !matchedLiveZipKeys.contains(eZipKey) else { continue }
-                            var newUp = entry.makeUpstreamDescriptor(repoURL: explicitRepo)
-                            if var cfg = newUp.config.object {
-                                cfg["repoURL"] = .string(explicitRepo)
-                                newUp.config = .object(cfg)
+                            if let newUp = VBookRepoParser.makeManifest(from: entry, repoURL: explicitRepo).upstreams.first {
+                                keptUpstreams.append(newUp)
+                                matchedLiveZipKeys.insert(eZipKey)
+                                sourceChanged = true
                             }
-                            keptUpstreams.append(newUp)
-                            matchedLiveZipKeys.insert(eZipKey)
-                            sourceChanged = true
                         }
                     }
 

@@ -1785,6 +1785,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                spec.method == "GET",
                !isVaxWorker,
                (snap.statusCode == 403 || snap.statusCode == 503),
+               let cfURL = URL(string: candidate),
                HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: snap.body, title: "") {
                 let cfSem = DispatchSemaphore(value: 0)
                 final class CFResBox: @unchecked Sendable {
@@ -1794,9 +1795,9 @@ final class VaxJSRuntime: @unchecked Sendable {
                 let cfBox = CFResBox()
                 let refHdr = req.value(forHTTPHeaderField: "Referer")
                 let cfTask = Task.detached(priority: .userInitiated) {
-                    await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: candidate.host)
+                    await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: cfURL.host)
                     if case .html(let rendered, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
-                        url: candidate,
+                        url: cfURL,
                         referer: refHdr,
                         timeout: 4.8
                     ), !rendered.isEmpty,
@@ -1810,7 +1811,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                     cfTask.cancel()
                 }
                 if let cfHTML = cfBox.html, !cfHTML.isEmpty {
-                    SharedDeadHostCache.shared.recordHealthyHost(candidate.host)
+                    SharedDeadHostCache.shared.recordHealthyHost(cfURL.host)
                     VaxUpstreamEngine.clearAuthChallenges()
                     snap = VaxHTTPResData(
                         isSuccessful: true,
