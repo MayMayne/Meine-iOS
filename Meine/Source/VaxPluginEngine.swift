@@ -9149,6 +9149,16 @@ enum VaxUpstreamEngine {
 
     // MARK: - Movie / Anime / Short Stream, Mirror Failover & Subtitle Resolution
 
+    private static let base64HTMLDirectRegexes: [NSRegularExpression] = [
+        #"(?i)\bmainSrc\s*=\s*["'](https?://[^"']+)["']"#,
+        #"(?i)\bbackupSrc\s*=\s*["'](https?://[^"']+)["']"#,
+        #"(https?://[^"'<>\s]+\.m3u8[^"'<>\s]*)"#,
+        #"(https?://[^"'<>\s]+\.mp4[^"'<>\s]*)"#,
+        #"(?i)<iframe[^>]+src\s*=\s*["']([^"']+)["']"#,
+        #"(?i)<source[^>]+src\s*=\s*["']([^"']+)["']"#,
+        #"(?i)<video[^>]+src\s*=\s*["']([^"']+)["']"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     static func extractURLFromBase64DataHTML(_ raw: String) -> String? {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased().contains("base64html."),
@@ -9173,21 +9183,12 @@ enum VaxUpstreamEngine {
         } else {
             html = payload.removingPercentEncoding ?? payload
         }
-        let directPatterns = [
-            #"(?i)\bmainSrc\s*=\s*["'](https?://[^"']+)["']"#,
-            #"(?i)\bbackupSrc\s*=\s*["'](https?://[^"']+)["']"#,
-            #"(https?://[^"'<>\s]+\.m3u8[^"'<>\s]*)"#,
-            #"(https?://[^"'<>\s]+\.mp4[^"'<>\s]*)"#,
-            #"(?i)<iframe[^>]+src\s*=\s*["']([^"']+)["']"#,
-            #"(?i)<source[^>]+src\s*=\s*["']([^"']+)["']"#,
-            #"(?i)<video[^>]+src\s*=\s*["']([^"']+)["']"#
-        ]
-        for pat in directPatterns {
-            if let rx = try? NSRegularExpression(pattern: pat),
-               let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-               let r = Range(m.range(at: 1), in: html) {
-                var u = String(html[r])
-                    .replacingOccurrences(of: "\\/", with: "/")
+        let normalizedHTML = html.contains("\\/") ? html.replacingOccurrences(of: "\\/", with: "/") : html
+        let scanRange = NSRange(normalizedHTML.startIndex..., in: normalizedHTML)
+        for rx in Self.base64HTMLDirectRegexes {
+            if let m = rx.firstMatch(in: normalizedHTML, range: scanRange),
+               let r = Range(m.range(at: 1), in: normalizedHTML) {
+                var u = String(normalizedHTML[r])
                     .replacingOccurrences(of: "&amp;", with: "&")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if u.hasPrefix("//") { u = "https:\(u)" }
