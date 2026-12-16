@@ -2193,6 +2193,7 @@ final class OfflineDownloadManager {
         }
         struct SegmentSpec: Sendable {
             var index: Int
+            var rawMediaSequence: UInt64
             var url: URL
             var duration: Double
             var byteRange: (offset: Int64, length: Int64)?
@@ -2200,6 +2201,7 @@ final class OfflineDownloadManager {
             var discontinuity: Bool
         }
 
+        var rawSeqQueues = HLSPlaylistSegmentTableParser.mapRawMediaSequences(in: loaded.text, baseURL: loaded.baseURL)
         var targetDuration = 6
         var mediaSequence: UInt64 = 0
         var activeKey: KeySpec? = nil
@@ -2236,12 +2238,12 @@ final class OfflineDownloadManager {
                 let attrs = parseHLSAttributes(String(line.dropFirst("#EXT-X-MAP:".count)))
                 if let uri = attrs["URI"], let mapURL = resolveHLSReference(uri, baseURL: loaded.baseURL) {
                     var mapRolling: Int64 = 0
-                    let mapRange = attrs["BYTERANGE"].flatMap { HLSAdCleaner.parseByteRangeSpec($0, rollingNextOffset: &mapRolling) }
+                    let mapRange = attrs["BYTERANGE"].flatMap { HLSPlaylistSegmentTableParser.parseByteRangeSpec($0, rollingNextOffset: &mapRolling) }
                     initMap = (mapURL, mapRange)
                 }
             } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
                 let spec = String(line.dropFirst("#EXT-X-BYTERANGE:".count)).trimmingCharacters(in: .whitespaces)
-                pendingByteRange = HLSAdCleaner.parseByteRangeSpec(spec, rollingNextOffset: &rollingOffset)
+                pendingByteRange = HLSPlaylistSegmentTableParser.parseByteRangeSpec(spec, rollingNextOffset: &rollingOffset)
             } else if line == "#EXT-X-DISCONTINUITY" {
                 pendingDiscontinuity = true
             } else if line.hasPrefix("#EXTINF:") {
@@ -2252,8 +2254,16 @@ final class OfflineDownloadManager {
                 }
             } else if !line.hasPrefix("#") {
                 if let segURL = resolveHLSReference(line, baseURL: loaded.baseURL) {
+                    let rawSeq: UInt64
+                    if var q = rawSeqQueues[segURL.absoluteString], !q.isEmpty {
+                        rawSeq = q.removeFirst()
+                        rawSeqQueues[segURL.absoluteString] = q
+                    } else {
+                        rawSeq = mediaSequence + UInt64(segments.count)
+                    }
                     segments.append(SegmentSpec(
                         index: segments.count,
+                        rawMediaSequence: rawSeq,
                         url: segURL,
                         duration: pendingDuration,
                         byteRange: pendingByteRange,
@@ -2352,7 +2362,7 @@ final class OfflineDownloadManager {
                         }
                         var payload = fetched.data
                         if let k = seg.key, k.method == "AES-128", let kURL = k.uri, let kData = keySnapshot[kURL] {
-                            let iv = k.iv ?? sequenceIV(mediaSequence + UInt64(seg.index))
+                            let iv = k.iv ?? sequenceIV(seg.rawMediaSequence)
                             guard let decrypted = decryptAES128CBC(data: payload, key: kData, iv: iv), !decrypted.isEmpty else {
                                 return (seg.index, nil)
                             }
