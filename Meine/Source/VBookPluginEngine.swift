@@ -5779,7 +5779,7 @@ enum VBookUpstreamEngine {
     }
 
     static func unwrapDoubleM3U8ProxyAndPlayerURL(_ input: String) -> String {
-        var s = input
+        var s = input.trimmingCharacters(in: .whitespacesAndNewlines)
         // 1) Unwrap 2048AI duplicate `/api/v1/m3u8/proxy?path=api%2Fv1%2Fm3u8%2Fproxy%3Fpath%3D...`
         for _ in 0..<2 {
             if let r = s.range(of: "/m3u8/proxy?path=", options: .caseInsensitive) {
@@ -5793,17 +5793,38 @@ enum VBookUpstreamEngine {
             }
             break
         }
-        // 2) Unwrap HTML player wrapper `https://player.phimapi.com/player/?url=https://.../index.m3u8`
-        if let u = URL(string: s) {
+        // 2) Iteratively unwrap M3U8 proxy wrappers (`proxy.*`, `/m3u8?url=`, `/m3u8-proxy?url=`) and HTML player wrappers (`player.*`, `/player/?url=`)
+        for _ in 0..<4 {
+            guard let u = URL(string: s),
+                  let comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else {
+                break
+            }
             let hostLow = (u.host ?? "").lowercased()
             let pathLow = u.path.lowercased()
-            if (hostLow.hasPrefix("player.") || pathLow.contains("/player")),
-               let comps = URLComponents(url: u, resolvingAgainstBaseURL: false),
-               let inner = comps.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
-               (inner.lowercased().hasPrefix("https://") || inner.lowercased().hasPrefix("http://")),
-               inner.lowercased().contains(".m3u8") {
-                return inner
+            let isProxyOrPlayerWrapper = hostLow.hasPrefix("player.")
+                || hostLow.hasPrefix("proxy.")
+                || pathLow.contains("/player")
+                || pathLow == "/m3u8"
+                || pathLow.hasSuffix("/m3u8")
+                || pathLow.contains("/m3u8-proxy")
+                || pathLow.contains("/m3u8/proxy")
+            guard isProxyOrPlayerWrapper,
+                  let rawInner = comps.queryItems?.first(where: { ["url", "src", "path"].contains($0.name.lowercased()) })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawInner.isEmpty else {
+                break
             }
+            let inner = (rawInner.lowercased().hasPrefix("http%3a") || rawInner.lowercased().hasPrefix("https%3a"))
+                ? (rawInner.removingPercentEncoding ?? rawInner)
+                : rawInner
+            let innerLow = inner.lowercased()
+            guard innerLow.hasPrefix("https://") || innerLow.hasPrefix("http://") else {
+                break
+            }
+            if innerLow.contains(".m3u8") || innerLow.contains("/player") || innerLow.contains("/m3u8") {
+                s = inner
+                continue
+            }
+            break
         }
         return s
     }

@@ -4751,12 +4751,12 @@ enum LyricsAPIResolver {
             return nil
         }
 
-        if !rawText.hasPrefix("{") && !rawText.hasPrefix("[") {
+        if !rawText.hasPrefix("{") && !(rawText.hasPrefix("[") && rawText.hasSuffix("]")) {
             return rawText
         }
 
         guard let jsonObj = try? JSONSerialization.jsonObject(with: data) else {
-            return nil
+            return rawText.hasPrefix("{") ? nil : rawText
         }
 
         func cleanNonEmpty(_ value: Any?) -> String? {

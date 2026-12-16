@@ -8098,7 +8098,6 @@ enum MeineFastCDN {
     static func edgeAcceleratedURLs(for rawURL: String, preferOrigin: Bool = false) -> [String] {
         let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return [] }
-        let effectivePreferOrigin = preferOrigin || clean.lowercased().contains("maymayne/meine-ios")
 
         var canonicalBases: [String] = []
         if clean.contains("/sources/vax/") {
@@ -8118,7 +8117,7 @@ enum MeineFastCDN {
 
         for base in canonicalBases {
             if let cdn = jsDelivrURL(fromGitHubRaw: base) {
-                if effectivePreferOrigin {
+                if preferOrigin {
                     appendUnique(base)
                     appendUnique(cdn)
                 } else {
@@ -8126,7 +8125,7 @@ enum MeineFastCDN {
                     appendUnique(base)
                 }
             } else if let origin = gitHubRawURL(fromJSDelivr: base) {
-                if effectivePreferOrigin {
+                if preferOrigin {
                     appendUnique(origin)
                     appendUnique(base)
                 } else {
