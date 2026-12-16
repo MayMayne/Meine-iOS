@@ -7017,7 +7017,7 @@ final class AppModel {
         HentaiParkUpstreamEngine.clearTransientCaches()
         VBookJSRuntime.clearFastFetchCache()
         VaxJSRuntime.shared.clearHTTPAndContextCaches()
-        CoverImageCoordinator.shared.clearNegativeCache()
+        CoverImagePipeline.clearNegativeCache()
         if let sid = sourceID {
             failedBrowseUpstreamsBySource.removeValue(forKey: sid.rawValue)
             sourceHydrationErrors.removeValue(forKey: sid.rawValue)

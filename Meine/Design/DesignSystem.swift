@@ -6821,6 +6821,12 @@ enum CoverImagePipeline {
         memoryCache.removeAllObjects()
     }
 
+    static func clearNegativeCache() {
+        Task {
+            await CoverImageCoordinator.shared.clearNegativeCache()
+        }
+    }
+
     static func cacheKey(urlString: String, maxPixelSize: Int) -> (key: String, bucket: Int) {
         let bucket = ThumbnailDiskCache.bucketSize(for: CGFloat(maxPixelSize))
         return ("\(bucket):\(urlString)", bucket)

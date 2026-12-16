@@ -6681,10 +6681,22 @@ struct CinemaPlayerView: View {
                     return
                 }
                 if !resolvedHP.webCandidates.isEmpty {
-                    webPlayerCandidates = resolvedHP.webCandidates
+                    webPlayerCandidates = resolvedHP.webCandidates.enumerated().map { idx, rawWebURL in
+                        VBookUpstreamEngine.VBookWebPlayerCandidate(
+                            title: idx == 0 ? "Web Player" : "Web Player \(idx + 1)",
+                            url: rawWebURL,
+                            html: nil,
+                            baseURL: nil,
+                            headers: resolvedHP.headers,
+                            isExplicitWebView: resolvedHP.prefersWebView
+                        )
+                    }
                     activeWebCandidateIndex = 0
                 }
-                if (resolvedHP.prefersWebView || resolvedHP.streamURL == nil), !resolvedHP.webCandidates.isEmpty {
+                runtimeExtraMirrors = resolvedHP.mirrors.filter {
+                    !$0.isEmpty && $0 != resolvedHP.streamURL && !target.mirrors.contains($0)
+                }
+                if (resolvedHP.prefersWebView || resolvedHP.streamURL == nil), !webPlayerCandidates.isEmpty {
                     activateWebPlayerFallback()
                     return
                 }
@@ -6692,14 +6704,6 @@ struct CinemaPlayerView: View {
                       let url = MediaLocator.url(for: rawStream) else {
                     playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này. Vui lòng thử lại."
                     return
-                }
-                if !resolvedHP.mirrors.isEmpty {
-                    var combinedMirrors = [rawStream]
-                    for m in resolvedHP.mirrors where !m.isEmpty && !combinedMirrors.contains(m) {
-                        combinedMirrors.append(m)
-                    }
-                    vodMirrors = combinedMirrors
-                    activeMirrorIndex = 0
                 }
                 if !resolvedHP.headers.isEmpty {
                     if let hostName = url.host {
