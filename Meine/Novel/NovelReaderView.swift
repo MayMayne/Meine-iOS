@@ -235,9 +235,9 @@ struct NovelReaderView: View {
             switch drawer {
             case .webView:
                 if let url = activeWebViewURL {
-                    SourceWebViewSheet(url: url, title: item.title) {
+                    SourceWebViewSheet(url: url, title: item.title, onCookiesSynced: {
                         retryRemoteNovelLoad()
-                    }
+                    })
                 }
             case .chapters:
                 chapterDrawer
@@ -744,53 +744,12 @@ struct NovelReaderView: View {
                                 }
                             } else {
                                 ForEach(Array(chapParagraphs.enumerated()), id: \.offset) { pIdx, paragraph in
-                                    let anchor = NovelParagraphAnchor(chapterIndex: chapIdx, paragraphIndex: pIdx)
-                                    let isSpeakingNow = ttsDriver.isSpeaking
-                                        && ttsDriver.activeChapterIndex == chapIdx
-                                        && ttsDriver.activeParagraph == pIdx
-                                    Group {
-                                        if paragraph.hasPrefix("[MEINE_IMG]") {
-                                            let imgURL = String(paragraph.dropFirst("[MEINE_IMG]".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                                            CachedCoverImage(
-                                                urlString: imgURL,
-                                                title: chap.title,
-                                                symbol: "photo",
-                                                accent: app.theme.filledAccentColor,
-                                                contentMode: .fit,
-                                                maxPixelDimension: 1200
-                                            )
-                                            .frame(maxWidth: .infinity)
-                                            .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                                        } else {
-                                            Text(paragraph)
-                                                .font(effectiveFont)
-                                                .lineSpacing(lineSpacing)
-                                                .foregroundStyle(effectiveInk)
-                                                .opacity(paragraphOpacities[anchor] ?? 1.0)
-                                                .padding(.horizontal, isSpeakingNow ? 10 : 0)
-                                                .padding(.vertical, isSpeakingNow ? 6 : 0)
-                                                .background(
-                                                    isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
-                                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                                )
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
-                                    }
-                                    .id(anchor.domID)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        chapterIndex = chapIdx
-                                        paragraphIndex = pIdx
-                                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                            chromeVisible.toggle()
-                                        }
-                                    }
-                                    .onAppear {
-                                        handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
-                                    }
-                                    .onDisappear {
-                                        scrollBox.visibleAnchors.remove(anchor)
-                                    }
+                                    renderNovelParagraph(
+                                        paragraph,
+                                        chapIdx: chapIdx,
+                                        pIdx: pIdx,
+                                        totalParagraphs: chapParagraphs.count
+                                    )
                                 }
                             }
 
@@ -867,6 +826,60 @@ struct NovelReaderView: View {
                 }
                 pendingScrollAnchor = nil
             }
+        }
+    }
+
+    @ViewBuilder
+    private func renderNovelParagraph(
+        _ paragraph: String,
+        chapIdx: Int,
+        pIdx: Int,
+        totalParagraphs: Int
+    ) -> some View {
+        let anchor = NovelParagraphAnchor(chapterIndex: chapIdx, paragraphIndex: pIdx)
+        let isSpeakingNow = ttsDriver.isSpeaking
+            && ttsDriver.activeChapterIndex == chapIdx
+            && ttsDriver.activeParagraph == pIdx
+        Group {
+            if paragraph.hasPrefix("[MEINE_IMG]") {
+                let imgURL = String(paragraph.dropFirst("[MEINE_IMG]".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                CachedCoverImage(
+                    urlString: imgURL,
+                    fallbackSymbol: "photo",
+                    contentMode: .fit,
+                    maxPixelSize: 1200
+                )
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+            } else {
+                Text(paragraph)
+                    .font(effectiveFont)
+                    .lineSpacing(lineSpacing)
+                    .foregroundStyle(effectiveInk)
+                    .opacity(paragraphOpacities[anchor] ?? 1.0)
+                    .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                    .padding(.vertical, isSpeakingNow ? 6 : 0)
+                    .background(
+                        isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .id(anchor.domID)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            chapterIndex = chapIdx
+            paragraphIndex = pIdx
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                chromeVisible.toggle()
+            }
+        }
+        .onAppear {
+            handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: totalParagraphs)
+        }
+        .onDisappear {
+            scrollBox.visibleAnchors.remove(anchor)
         }
     }
 
