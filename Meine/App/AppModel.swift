@@ -181,6 +181,7 @@ final class AppModel {
     var persistentErrorBanner: String?
     var activeBackgroundStatus: String?
     var pendingClipboard: SourceManifest?
+    var activeDownloadPickerTarget: WorkDownloadPickerTarget? = nil
     /// Cross-modal trigger (e.g., from Reverse Image Search "Tìm trong Meine") to switch to Home and expand live search.
     var pendingCrossSourceSearch: String? = nil
     var aiConfig = AIGatewayConfig.empty
@@ -1993,9 +1994,12 @@ final class AppModel {
         syncHomeScreenWidgets(forceImmediate: true)
 
         backgroundAdvanceTask = Task {
+            let offlineHLS = downloads.localHLSPlaylistURL(sourceID: sid, itemID: trackID)
             let offlineURL = downloads.localMediaURL(sourceID: sid, itemID: trackID)
             let cachedLocal: URL?
-            if let offlineURL {
+            if let offlineHLS, let loopback = await LocalMediaHeaderProxy.shared.offlineHLSURL(forLocalPlaylist: offlineHLS) {
+                cachedLocal = loopback
+            } else if let offlineURL {
                 cachedLocal = offlineURL
             } else {
                 cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
@@ -2244,6 +2248,9 @@ final class AppModel {
         }
         downloads.sourceLookup = { [weak self] sid in
             self?.source(byID: sid)
+        }
+        downloads.allMusicUpstreamsProvider = { [weak self] in
+            self?.allInstalledMusicUpstreams() ?? []
         }
         // Load persisted library Phase 1 (<15ms) before Frame 1 renders so the user never sees a SampleCatalog flash.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
@@ -2648,7 +2655,128 @@ final class AppModel {
         if let hit = transientSearchItems["\(sidRaw)::\(cleanID)"] ?? transientSearchItems["\(sidRaw)::\(itemID)"] {
             return hit
         }
-        return pinnedItemSnapshots["\(sidRaw)::\(cleanID)"] ?? pinnedItemSnapshots["\(sidRaw)::\(itemID)"]
+        if let pinned = pinnedItemSnapshots["\(sidRaw)::\(cleanID)"] ?? pinnedItemSnapshots["\(sidRaw)::\(itemID)"] {
+            return pinned
+        }
+        if let downloadedRec = downloads.record(forKey: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: cleanID))
+            ?? downloads.record(forKey: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: itemID)) {
+            return downloads.synthesizeCatalogItem(from: downloadedRec)
+        }
+        return nil
+    }
+
+    /// Universal entry point for long-press `"Tải từ nguồn về"` on any work card across Home, Search, Genre, Merged Hub, and Vault.
+    /// Single-item works start downloading immediately; multi-episode/multi-chapter works hydrate if needed and present `WorkDownloadPickerSheet`.
+    func triggerSourceDownload(sourceID: SourceID, work: CatalogWork) {
+        if work.primaryItem.isLiveChannel {
+            showHUD("Kênh truyền hình trực tiếp không hỗ trợ tải offline")
+            return
+        }
+        let src = source(byID: sourceID)
+        let cacheKey = UpstreamRunner.workDetailCacheKey(sourceID: sourceID, work: work)
+        let cachedWork = WorkDetailCache.shared.peekSync(cacheKey)?.work
+        let effectiveWork = cachedWork ?? work
+
+        if effectiveWork.episodes.count > 1 {
+            activeDownloadPickerTarget = WorkDownloadPickerTarget(sourceID: sourceID, source: src, work: effectiveWork)
+            return
+        }
+
+        let primary = effectiveWork.primaryItem
+        let needsDetailHydration: Bool = {
+            guard cachedWork == nil, let d = effectiveWork.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty else {
+                return false
+            }
+            if primary.streamURL == nil && primary.pageURLs.isEmpty && primary.chapters.isEmpty {
+                return true
+            }
+            let lower = d.lowercased()
+            return VaxUpstreamEngine.isDetailScheme(d)
+                || lower.hasPrefix("vbook://detail|")
+                || lower.hasPrefix("hentaipark://detail|")
+                || effectiveWork.shouldOpenDetailView
+        }()
+
+        if needsDetailHydration, let src {
+            showHUD("Đang lấy danh sách từ nguồn…")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let hydrated = await UpstreamRunner.fetchWorkDetail(source: src, work: effectiveWork), !hydrated.episodes.isEmpty {
+                    self.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                    if hydrated.episodes.count > 1 {
+                        self.activeDownloadPickerTarget = WorkDownloadPickerTarget(sourceID: sourceID, source: src, work: hydrated)
+                    } else if let only = hydrated.episodes.first {
+                        self.downloads.download(sourceID: sourceID, item: only, source: src) { [weak self] msg in
+                            self?.showHUD(msg)
+                        }
+                        if self.downloads.status(sourceID: sourceID, itemID: only.id).isDownloading {
+                            self.showHUD("Đang tải \(only.title) từ nguồn về")
+                        }
+                    }
+                } else {
+                    self.downloads.download(sourceID: sourceID, item: primary, source: src) { [weak self] msg in
+                        self?.showHUD(msg)
+                    }
+                }
+            }
+            return
+        }
+
+        downloads.download(sourceID: sourceID, item: primary, source: src) { [weak self] msg in
+            self?.showHUD(msg)
+        }
+        if downloads.status(sourceID: sourceID, itemID: primary.id).isDownloading {
+            showHUD("Đang tải \(primary.title) từ nguồn về")
+        }
+    }
+
+    /// Universal entry point for long-press `"Tải từ nguồn về"` on any single `CatalogItem` (episode, chapter, song, short, or search result).
+    func triggerSourceDownload(sourceID: SourceID, item: CatalogItem) {
+        if item.isLiveChannel {
+            showHUD("Kênh truyền hình trực tiếp không hỗ trợ tải offline")
+            return
+        }
+        if let d = item.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !d.isEmpty,
+           item.streamURL == nil,
+           item.pageURLs.isEmpty,
+           item.chapters.isEmpty,
+           (VaxUpstreamEngine.isDetailScheme(d) || d.hasPrefix("vbook://detail|") || d.hasPrefix("hentaipark://detail|")) {
+            let work = CatalogWorkGrouper.buildWork(from: [item], sourceID: sourceID)
+            triggerSourceDownload(sourceID: sourceID, work: work)
+            return
+        }
+        let src = source(byID: sourceID)
+        downloads.download(sourceID: sourceID, item: item, source: src) { [weak self] msg in
+            self?.showHUD(msg)
+        }
+        if downloads.status(sourceID: sourceID, itemID: item.id).isDownloading {
+            showHUD("Đang tải \(item.title) từ nguồn về")
+        }
+    }
+
+    /// Enqueues every undownloaded episode/chapter of `work` directly from its source.
+    func downloadAllEpisodesFromWork(sourceID: SourceID, work: CatalogWork) {
+        let src = source(byID: sourceID)
+        let cacheKey = UpstreamRunner.workDetailCacheKey(sourceID: sourceID, work: work)
+        let effectiveWork = WorkDetailCache.shared.peekSync(cacheKey)?.work ?? work
+        let eligible = effectiveWork.episodes.filter { ep in
+            downloads.isDownloadable(ep)
+                && !downloads.isDownloaded(sourceID: sourceID, itemID: ep.id)
+                && !downloads.status(sourceID: sourceID, itemID: ep.id).isDownloading
+        }
+        guard !eligible.isEmpty else {
+            showHUD("Tất cả mục hỗ trợ đã được tải hoặc đang tải")
+            return
+        }
+        for ep in eligible {
+            downloads.download(sourceID: sourceID, item: ep, source: src) { [weak self] msg in
+                if eligible.count == 1 { self?.showHUD(msg) }
+            }
+        }
+        if eligible.count > 1 {
+            showHUD("Đang tải \(eligible.count) mục từ nguồn về")
+        }
     }
 
     func registerHydratedEpisodes(_ episodes: [CatalogItem], sourceID: SourceID, workID: String) {

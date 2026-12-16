@@ -3334,6 +3334,9 @@ struct AudioPlayerView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            SourceDownloadContextMenuItems(sourceID: entry.sourceID, item: track)
+                        }
                         .id(idx)
                     }
                 }
@@ -8285,10 +8288,13 @@ struct AudioPlayerView: View {
         }
 
         playTask = Task {
+            let offlineHLS = app.downloads.localHLSPlaylistURL(sourceID: sid, itemID: trackID)
             let offlineLocal = app.downloads.localMediaURL(sourceID: sid, itemID: trackID)
             let preferredQ = app.preferredMusicQuality
             let cachedLocal: URL?
-            if let offlineLocal {
+            if let offlineHLS, let loopback = await LocalMediaHeaderProxy.shared.offlineHLSURL(forLocalPlaylist: offlineHLS) {
+                cachedLocal = loopback
+            } else if let offlineLocal {
                 cachedLocal = offlineLocal
             } else {
                 cachedLocal = await AudioStreamCache.shared.cachedURL(for: track, qualityTag: preferredQ.rawValue)

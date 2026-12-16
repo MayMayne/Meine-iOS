@@ -771,6 +771,9 @@ struct WorkDetailView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        SourceDownloadContextMenuItems(sourceID: sourceID, item: work.primaryItem, work: work)
+                    }
                     .id("novel-ch-\(idx)")
                 }
             }
@@ -1210,6 +1213,25 @@ struct WorkDetailView: View {
             cornerRadius: app.theme.controlCornerRadius,
             border: isActiveProgress ? sourceAccent.opacity(0.65) : app.theme.chipBorderColor
         )
+        .contextMenu {
+            Button {
+                HapticTap.light()
+                cancelPrewarms()
+                onOpenItem(sourceID, ep, nil)
+            } label: {
+                Label("Mở ngay", systemImage: "play.circle")
+            }
+            SourceDownloadContextMenuItems(sourceID: sourceID, item: ep)
+            if work.episodes.count > 1 {
+                Divider()
+                Button {
+                    HapticTap.light()
+                    app.triggerSourceDownload(sourceID: sourceID, work: work)
+                } label: {
+                    Label("Chọn nhiều tập/chương để tải…", systemImage: "checklist")
+                }
+            }
+        }
     }
 
     // MARK: - Helpers

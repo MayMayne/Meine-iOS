@@ -2633,6 +2633,8 @@ struct SourceEditorialComposerView: View {
         } label: {
             Label(work.shouldOpenDetailView ? "Xem chi tiết" : "Mở ngay", systemImage: "play.circle")
         }
+        SourceDownloadContextMenuItems(sourceID: source.id, work: work)
+        Divider()
         Button {
             app.toggleVault(sourceID: source.id, item: item)
         } label: {

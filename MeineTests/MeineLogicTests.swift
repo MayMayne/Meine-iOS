@@ -1,3 +1,4 @@
+import CommonCrypto
 import CoreMedia
 import CoreText
 import CryptoKit
@@ -13107,6 +13108,163 @@ final class MeineLogicTests: XCTestCase {
         )
         await WorkDetailCache.shared.clear(sourceID: testSourceRaw)
     }
+
+    @MainActor
+    func testV557UniversalSourceDownloadHLSOfflineAndLoopback() async throws {
+        // 1) Universal source downloadability across ALL real source kinds (rejecting only live TV & local archives)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v557-dl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let manager = OfflineDownloadManager(directory: tmpDir)
+
+        let hlsMovie = CatalogItem(id: "m1", title: "Phim HLS", subtitle: "HD", kind: .cinema, symbol: "film", streamURL: "https://cdn.example.com/movie/index.m3u8")
+        let vaxAnime = CatalogItem(id: "a1", title: "Anime Vax", subtitle: "Ep 1", kind: .cinema, symbol: "sparkles.tv", detailURL: "vax://video|plugin|https://anime.example.com/ep1")
+        let vbookMovie = CatalogItem(id: "vb1", title: "Phim vBook", subtitle: "Tập 1", kind: .cinema, symbol: "film", detailURL: "vbook://chap|https://cdn.example.com/p.zip|https://site.example.com/ep1")
+        let hpVideo = CatalogItem(id: "hp1", title: "Clip HP", subtitle: "HD", kind: .cinema, symbol: "film", detailURL: "hentaipark://video|src|https://cdn.example.com/s.js|w1|v1")
+        let hpAudio = CatalogItem(id: "hpa1", title: "Audio HP", subtitle: "ASMR", kind: .music, symbol: "waveform", detailURL: "hentaipark://audio|src|https://cdn.example.com/s.js|w1|a1")
+        let remoteNovel = CatalogItem(id: "n1", title: "Chương 1", subtitle: "Truyện chữ", kind: .novel, symbol: "book.closed", detailURL: "vbook://chap|https://cdn.example.com/novel.zip|https://novel.example.com/ch1")
+        let remoteManga = CatalogItem(id: "mg1", title: "Chap 1", subtitle: "Truyện tranh", kind: .manga, symbol: "book.pages", detailURL: "https://khotruyen.site/chap-1")
+        let musicTrack = CatalogItem(id: "mu1", title: "Bài hát", subtitle: "Artist", kind: .music, symbol: "music.note", streamURL: "meine-music://track|apple|12345")
+        let liveTV = CatalogItem(id: "tv1", title: "VTV1", subtitle: "LIVE", kind: .cinema, symbol: "tv", streamURL: "https://iptv.example.com/live/vtv1.m3u8", badge: "LIVE", tags: ["IPTV"])
+        let localArchive = CatalogItem(id: "loc1", title: "Local CBZ", subtitle: "Offline", kind: .manga, symbol: "book.pages", localArchivePath: "/tmp/local.cbz")
+
+        XCTAssertTrue(manager.isDownloadable(hlsMovie))
+        XCTAssertTrue(manager.isDownloadable(vaxAnime))
+        XCTAssertTrue(manager.isDownloadable(vbookMovie))
+        XCTAssertTrue(manager.isDownloadable(hpVideo))
+        XCTAssertTrue(manager.isDownloadable(hpAudio))
+        XCTAssertTrue(manager.isDownloadable(remoteNovel))
+        XCTAssertTrue(manager.isDownloadable(remoteManga))
+        XCTAssertTrue(manager.isDownloadable(musicTrack))
+        XCTAssertFalse(manager.isDownloadable(liveTV), "Live IPTV channels must not offer VOD download")
+        XCTAssertFalse(manager.isDownloadable(localArchive), "Already local archives must not offer download")
+
+        let sid = SourceID(rawValue: "test.v557.source")
+        let multiWork = CatalogWorkGrouper.buildWork(from: [vaxAnime, vbookMovie], sourceID: sid)
+        XCTAssertTrue(manager.isDownloadableWork(multiWork))
+        let liveWork = CatalogWorkGrouper.buildWork(from: [liveTV], sourceID: sid)
+        XCTAssertFalse(manager.isDownloadableWork(liveWork))
+
+        // 2) AES-128-CBC HLS segment decryption round-trip
+        let key = Data((0..<16).map { UInt8($0 + 1) })
+        let iv = Data((0..<16).map { UInt8(0xA0 + $0) })
+        let plainTS = Data([0x47, 0x40, 0x00, 0x10]) + Data(repeating: 0x5A, count: 184)
+        var encrypted = Data(count: plainTS.count + kCCBlockSizeAES128)
+        var encryptedLen: size_t = 0
+        let encCount = encrypted.count
+        let encStatus: CCCryptorStatus = encrypted.withUnsafeMutableBytes { outBuf in
+            plainTS.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    iv.withUnsafeBytes { ivBuf in
+                        CCCrypt(
+                            CCOperation(kCCEncrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyBuf.baseAddress, kCCKeySizeAES128,
+                            ivBuf.baseAddress,
+                            inBuf.baseAddress, plainTS.count,
+                            outBuf.baseAddress, encCount,
+                            &encryptedLen
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(encStatus, kCCSuccess)
+        encrypted.count = encryptedLen
+        let decrypted = OfflineDownloadManager.decryptAES128CBC(data: encrypted, key: key, iv: iv)
+        XCTAssertEqual(decrypted, plainTS, "AES-128-CBC decryption must reproduce exact plaintext TS segment")
+
+        // 3) Offline byte-range playlist synthesis for both MPEG-TS (v4) and fMP4 (v7 + #EXT-X-MAP)
+        let tsManifest = OfflineDownloadManager.synthesizeOfflineByteRangePlaylist(
+            mediaFileName: "abc123.ts",
+            targetDuration: 6,
+            initMapLength: nil,
+            segments: [
+                .init(duration: 4.0, offset: 0, length: 1880, discontinuity: false),
+                .init(duration: 5.5, offset: 1880, length: 3760, discontinuity: true)
+            ]
+        )
+        XCTAssertTrue(tsManifest.contains("#EXT-X-VERSION:4"))
+        XCTAssertTrue(tsManifest.contains("#EXT-X-BYTERANGE:1880@0"))
+        XCTAssertTrue(tsManifest.contains("#EXT-X-DISCONTINUITY"))
+        XCTAssertTrue(tsManifest.contains("#EXT-X-BYTERANGE:3760@1880"))
+        XCTAssertTrue(tsManifest.contains("#EXT-X-ENDLIST"))
+
+        let fmp4Manifest = OfflineDownloadManager.synthesizeOfflineByteRangePlaylist(
+            mediaFileName: "abc123.mp4",
+            targetDuration: 4,
+            initMapLength: 742,
+            segments: [.init(duration: 4.0, offset: 742, length: 8192, discontinuity: false)]
+        )
+        XCTAssertTrue(fmp4Manifest.contains("#EXT-X-VERSION:7"))
+        XCTAssertTrue(fmp4Manifest.contains(#"#EXT-X-MAP:URI="abc123.mp4",BYTERANGE="742@0""#))
+        XCTAssertTrue(fmp4Manifest.contains("#EXT-X-BYTERANGE:8192@742"))
+
+        // 4) LocalMediaHeaderProxy /offline-hls/ loopback server: 200 OK playlist, 206 Partial Content Range, and 403 traversal block
+        let hlsDir = tmpDir.appendingPathComponent("files", isDirectory: true)
+        try FileManager.default.createDirectory(at: hlsDir, withIntermediateDirectories: true)
+        let localTSFile = hlsDir.appendingPathComponent("sample_off.ts")
+        let localM3U8File = hlsDir.appendingPathComponent("sample_off.m3u8")
+        let sampleMediaBytes = Data("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
+        try sampleMediaBytes.write(to: localTSFile)
+        try Data(tsManifest.utf8).write(to: localM3U8File)
+
+        let loopbackPlaylistURL = await LocalMediaHeaderProxy.shared.offlineHLSURL(forLocalPlaylist: localM3U8File)
+        XCTAssertNotNil(loopbackPlaylistURL)
+        if let playlistURL = loopbackPlaylistURL {
+            XCTAssertTrue(LocalMediaHeaderProxy.isOfflineHLSURL(playlistURL))
+            let (plData, plResp) = try await URLSession.shared.data(from: playlistURL)
+            let plHTTP = try XCTUnwrap(plResp as? HTTPURLResponse)
+            XCTAssertEqual(plHTTP.statusCode, 200)
+            XCTAssertTrue((plHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("mpegurl"))
+            XCTAssertEqual(String(data: plData, encoding: .utf8), tsManifest)
+
+            let tsLoopbackURL = playlistURL.deletingLastPathComponent().appendingPathComponent("sample_off.ts")
+            var rangeReq = URLRequest(url: tsLoopbackURL)
+            rangeReq.setValue("bytes=4-11", forHTTPHeaderField: "Range")
+            let (rangeData, rangeResp) = try await URLSession.shared.data(for: rangeReq)
+            let rangeHTTP = try XCTUnwrap(rangeResp as? HTTPURLResponse)
+            XCTAssertEqual(rangeHTTP.statusCode, 206)
+            XCTAssertEqual(String(data: rangeData, encoding: .utf8), "456789AB")
+
+            let traversalURL = URL(string: playlistURL.deletingLastPathComponent().absoluteString + "..%2Findex.json")!
+            let (_, travResp) = try await URLSession.shared.data(from: traversalURL)
+            let travHTTP = try XCTUnwrap(travResp as? HTTPURLResponse)
+            XCTAssertTrue(travHTTP.statusCode == 403 || travHTTP.statusCode == 404, "Path traversal must be blocked (got \(travHTTP.statusCode))")
+        }
+
+        // 5) Offline cold-launch item recovery & full companion cleanup on delete(key:)
+        let compFile = hlsDir.appendingPathComponent("sample_off_aud.m4a")
+        try Data("AUDIO".utf8).write(to: compFile)
+        let recKey = OfflineDownloadManager.makeKey(sourceID: sid, itemID: "ep-offline-1")
+        let rec = DownloadedMediaRecord(
+            key: recKey,
+            sourceID: sid,
+            itemID: "ep-offline-1",
+            title: "Tập 1 Offline",
+            subtitle: "1080p",
+            kind: .cinema,
+            symbol: "film",
+            localMediaFile: "sample_off.ts",
+            localHLSPlaylistFile: "sample_off.m3u8",
+            companionFiles: ["sample_off_aud.m4a"],
+            fileSizeBytes: Int64(sampleMediaBytes.count),
+            downloadedAt: Date()
+        )
+        manager.registerDownloadedRecord(rec)
+        XCTAssertEqual(manager.localHLSPlaylistURL(sourceID: sid, itemID: "ep-offline-1")?.lastPathComponent, "sample_off.m3u8")
+
+        let synthesized = manager.synthesizeCatalogItem(from: rec)
+        XCTAssertEqual(synthesized.id, "ep-offline-1")
+        XCTAssertEqual(synthesized.title, "Tập 1 Offline")
+        XCTAssertTrue(synthesized.streamURL?.hasSuffix("sample_off.ts") == true)
+
+        manager.delete(key: recKey)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: localTSFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: localM3U8File.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: compFile.path))
+    }
 }
+
 
 

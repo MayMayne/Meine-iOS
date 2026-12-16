@@ -3295,7 +3295,7 @@ struct CinemaPlayerView: View {
                 }
                 .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
-                if activeItem.streamURL != nil && !usingWebPlayer {
+                if app.downloads.isDownloadable(activeItem) && !usingWebPlayer {
                     Button {
                         HapticTap.light()
                         switch dlStatus {
@@ -3305,7 +3305,7 @@ struct CinemaPlayerView: View {
                             app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: activeItem.id))
                             app.showHUD("Đã hủy tải")
                         case .idle, .failed:
-                            app.downloads.download(sourceID: sourceID, item: activeItem) { app.showHUD($0) }
+                            app.downloads.download(sourceID: sourceID, item: activeItem, source: app.source(byID: sourceID)) { app.showHUD($0) }
                         }
                     } label: {
                         HStack(spacing: 8) {
@@ -3318,7 +3318,7 @@ struct CinemaPlayerView: View {
                                 Text("Đã tải offline")
                             case .idle, .failed:
                                 Image(systemName: "arrow.down.circle")
-                                Text("Tải xem offline")
+                                Text("Tải từ nguồn về")
                             }
                         }
                     }
@@ -6424,9 +6424,16 @@ struct CinemaPlayerView: View {
 
             var playable: URL
             var isTorrStream = false
+            var isOfflineDownloadedMedia = false
             var resolvedMimeTypeHint: String? = nil
-            if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
+            if let offlineHLS = app.downloads.localHLSPlaylistURL(sourceID: sourceID, itemID: target.id),
+               let loopback = await LocalMediaHeaderProxy.shared.offlineHLSURL(forLocalPlaylist: offlineHLS) {
+                playable = loopback
+                isOfflineDownloadedMedia = true
+                resolvedMimeTypeHint = "application/vnd.apple.mpegurl"
+            } else if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
                 playable = offline
+                isOfflineDownloadedMedia = true
             } else if let linkedDeferred = linkedDeferredCandidate {
                 playable = linkedDeferred
             } else if let raw = target.streamURL, raw.hasPrefix(TorrServerEngine.syntheticSchemePrefix) {
@@ -7050,7 +7057,7 @@ struct CinemaPlayerView: View {
                 cachedResolvedPlayURL = playable
             }
 
-            let isDriveSource = !playable.isFileURL && (
+            let isDriveSource = !isOfflineDownloadedMedia && !playable.isFileURL && (
                 DrivePublicResolver.isGoogleDriveDownloadURL(playable)
                     || CloudMediaTypeSniffer.isCloudHost(playable)
                     || CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(playable)
@@ -7060,7 +7067,7 @@ struct CinemaPlayerView: View {
             // zero 24h `/download` quota walls) — Option A: Default to Fast Stream + hardware AVPlayer for ALL Drive
             // videos (MP4 & MKV), with 1-tap series-remembered "Bản gốc (Raw · VLC)" for embedded MKV ASS/multi-audio!
             var driveContentType: String? = resolvedMimeTypeHint
-            var usingDriveFastStream = CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(playable)
+            var usingDriveFastStream = !isOfflineDownloadedMedia && CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(playable)
             let origDriveURL = target.streamURL.flatMap(MediaLocator.url)
             let linkedGoogleDriveFileID: String? = {
                 for candidate in [deferredBeforeResolve, linkedDeferredCandidate, origDriveURL].compactMap({ $0 }) {
@@ -7095,7 +7102,7 @@ struct CinemaPlayerView: View {
                 lastKnownDriveIdentity = (itemID: target.id, fileID: driveFileID, resourceKey: driveResourceKey)
             }
 
-            let isGoogleDriveCandidate = !playable.isFileURL && !targetIsLive && (
+            let isGoogleDriveCandidate = !isOfflineDownloadedMedia && !playable.isFileURL && !targetIsLive && (
                 DrivePublicResolver.isGoogleDriveDownloadURL(playable)
                     || usingDriveFastStream
                     || extractedDriveFileID != nil
@@ -7258,7 +7265,7 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            PlaybackBandwidthGate.setActive(!playable.isFileURL)
+            PlaybackBandwidthGate.setActive(!isOfflineDownloadedMedia && !playable.isFileURL)
 
             // Tier 1: AVPlayer VOD HLS uses zero-socket in-process `MeineHLSResourceLoader` (background-PiP-proof!).
             // VLCKit uses `LocalHLSProxyServer` (bridging `meine-hls-inline://` and `meine-hlss://`/`meine-hls://` if needed) + `LocalMediaHeaderProxy` with Referer support.
@@ -7288,7 +7295,8 @@ struct CinemaPlayerView: View {
                     isAudio: false,
                     useChunkBuffer: false
                 )
-            } else if !isAbyssStream
+            } else if !isOfflineDownloadedMedia
+                && !isAbyssStream
                 && !usingDriveFastStream
                 && !MeineHLSResourceLoader.isCustomHLSScheme(playable)
                 && !isHLS
@@ -7313,7 +7321,7 @@ struct CinemaPlayerView: View {
                 contentType: driveContentType,
                 isDriveStream: isDriveSource,
                 startTime: nil,
-                cleanHLSAds: app.cinemaHLSAdBlockEnabled
+                cleanHLSAds: isOfflineDownloadedMedia ? false : app.cinemaHLSAdBlockEnabled
             )
             host.setRate(targetIsLive ? 1.0 : playbackRate)
             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)

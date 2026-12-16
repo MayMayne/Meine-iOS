@@ -1,3 +1,4 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
 import Observation
@@ -15,6 +16,8 @@ struct DownloadedMediaRecord: Codable, Hashable, Identifiable, Sendable {
     var symbol: String
     var badge: String?
     var localMediaFile: String
+    var localHLSPlaylistFile: String?
+    var companionFiles: [String]?
     var localLyricFile: String?
     var localLyricExt: String?
     var localCoverFile: String?
@@ -41,6 +44,8 @@ struct DownloadedMediaRecord: Codable, Hashable, Identifiable, Sendable {
         symbol: String,
         badge: String? = nil,
         localMediaFile: String,
+        localHLSPlaylistFile: String? = nil,
+        companionFiles: [String]? = nil,
         localLyricFile: String? = nil,
         localLyricExt: String? = nil,
         localCoverFile: String? = nil,
@@ -62,6 +67,8 @@ struct DownloadedMediaRecord: Codable, Hashable, Identifiable, Sendable {
         self.symbol = symbol
         self.badge = badge
         self.localMediaFile = localMediaFile
+        self.localHLSPlaylistFile = localHLSPlaylistFile
+        self.companionFiles = companionFiles
         self.localLyricFile = localLyricFile
         self.localLyricExt = localLyricExt
         self.localCoverFile = localCoverFile
@@ -86,6 +93,8 @@ struct DownloadedMediaRecord: Codable, Hashable, Identifiable, Sendable {
         symbol = try c.decode(String.self, forKey: .symbol)
         badge = try c.decodeIfPresent(String.self, forKey: .badge)
         localMediaFile = try c.decode(String.self, forKey: .localMediaFile)
+        localHLSPlaylistFile = try c.decodeIfPresent(String.self, forKey: .localHLSPlaylistFile)
+        companionFiles = try c.decodeIfPresent([String].self, forKey: .companionFiles)
         localLyricFile = try c.decodeIfPresent(String.self, forKey: .localLyricFile)
         localLyricExt = try c.decodeIfPresent(String.self, forKey: .localLyricExt)
         localCoverFile = try c.decodeIfPresent(String.self, forKey: .localCoverFile)
@@ -288,6 +297,7 @@ final class OfflineDownloadManager {
     @ObservationIgnored var linkedProfileLookup: ((String) -> LinkedStorageProfile?)?
     @ObservationIgnored var sourceNameLookup: ((SourceID) -> String)?
     @ObservationIgnored var sourceLookup: ((SourceID) -> SourceManifest?)?
+    @ObservationIgnored var allMusicUpstreamsProvider: (() -> [UpstreamDescriptor])?
 
     @ObservationIgnored private var activeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeTokens: [String: UUID] = [:]
@@ -422,6 +432,44 @@ final class OfflineDownloadManager {
         return filesDirectory.appendingPathComponent(rec.localMediaFile)
     }
 
+    func localHLSPlaylistURL(sourceID: SourceID, itemID: String) -> URL? {
+        let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
+        guard let rec = recordByKey[key], let file = rec.localHLSPlaylistFile, !file.isEmpty else { return nil }
+        let url = filesDirectory.appendingPathComponent(file)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    /// Synthesizes a playable/readable `CatalogItem` directly from a persisted `DownloadedMediaRecord`,
+    /// guaranteeing 100% offline launch from `Thư viện → Tải về` even after cold restart or source removal.
+    func synthesizeCatalogItem(from record: DownloadedMediaRecord) -> CatalogItem {
+        let localMedia = localMediaURL(sourceID: record.sourceID, itemID: record.itemID)
+        let localCover = localCoverURL(sourceID: record.sourceID, itemID: record.itemID)
+        let localSub = localSubtitleURL(sourceID: record.sourceID, itemID: record.itemID)
+        let localLyric = localLyricURL(sourceID: record.sourceID, itemID: record.itemID)
+        let linkedDeferred = linkedPlaybackDeferredURL(sourceID: record.sourceID, itemID: record.itemID)
+
+        let archivePath: String? = (record.kind == .manga || record.kind == .novel) ? localMedia?.path : nil
+        let streamURLStr: String? = (record.kind == .manga || record.kind == .novel)
+            ? linkedDeferred?.absoluteString
+            : (localMedia?.absoluteString ?? linkedDeferred?.absoluteString)
+
+        return CatalogItem(
+            id: record.itemID,
+            title: record.title,
+            subtitle: record.subtitle,
+            kind: record.kind,
+            symbol: record.symbol,
+            streamURL: streamURLStr,
+            coverURL: localCover?.absoluteString,
+            badge: record.badge,
+            localArchivePath: archivePath,
+            lyricsURL: localLyric?.url.absoluteString,
+            subtitleURL: localSub?.absoluteString,
+            artist: record.artist
+        )
+    }
+
     /// Returns a deferred `meine-cloud://linked?...` URL when an item was synced in `.linkedOnly` mode (local file reclaimed).
     func linkedPlaybackDeferredURL(sourceID: SourceID, itemID: String) -> URL? {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
@@ -460,7 +508,22 @@ final class OfflineDownloadManager {
         return filesDirectory.appendingPathComponent(file)
     }
 
+    private nonisolated static func hasResolvableRemoteURL(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("file://") { return false }
+        if lower.hasPrefix("vax://") || lower.hasPrefix("meine://")
+            || lower.hasPrefix("vbook://") || lower.hasPrefix("hentaipark://")
+            || lower.hasPrefix("meine-music://") || lower.hasPrefix("meine-cloud://")
+            || lower.hasPrefix("meine-hls-inline://") || lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return true
+        }
+        if let url = MediaLocator.url(for: trimmed), !url.isFileURL { return true }
+        return false
+    }
+
     func isDownloadable(_ item: CatalogItem) -> Bool {
+        if item.isLiveChannel { return false }
         switch item.kind {
         case .manga:
             if let localPath = item.localArchivePath, !localPath.isEmpty { return false }
@@ -471,18 +534,27 @@ final class OfflineDownloadManager {
                     return lower.hasPrefix("http://") || lower.hasPrefix("https://")
                 }
             }
-            if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL { return true }
-            return false
+            return Self.hasResolvableRemoteURL(item.streamURL)
         case .novel:
             if let localPath = item.localArchivePath, !localPath.isEmpty { return false }
             if !item.chapters.isEmpty { return true }
-            if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL { return true }
-            return false
+            if let d = item.detailURL, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            return Self.hasResolvableRemoteURL(item.streamURL)
         default:
-            if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) { return true }
-            guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return false }
-            return url.pathExtension.lowercased() != "m3u8"
+            if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(item.detailURL) {
+                return true
+            }
+            if Self.hasResolvableRemoteURL(item.streamURL) { return true }
+            if Self.hasResolvableRemoteURL(item.detailURL) { return true }
+            return false
         }
+    }
+
+    func isDownloadableWork(_ work: CatalogWork) -> Bool {
+        if work.primaryItem.isLiveChannel { return false }
+        if isDownloadable(work.primaryItem) { return true }
+        if let d = work.detailURL, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return work.episodes.contains { isDownloadable($0) }
     }
 
     func download(sourceID: SourceID, item: CatalogItem, source: SourceManifest? = nil, onNotice: ((String) -> Void)? = nil) {
@@ -493,10 +565,10 @@ final class OfflineDownloadManager {
             return
         }
         guard isDownloadable(item) else {
-            if let raw = item.streamURL, let url = MediaLocator.url(for: raw), url.pathExtension.lowercased() == "m3u8" {
-                onNotice?("Luồng HLS trực tiếp chưa hỗ trợ lưu tệp đơn")
+            if item.isLiveChannel {
+                onNotice?("Kênh truyền hình trực tiếp không hỗ trợ tải offline")
             } else {
-                onNotice?("Mục này chưa có tệp để tải")
+                onNotice?("Mục này chưa có tệp từ nguồn để tải")
             }
             return
         }
@@ -532,6 +604,50 @@ final class OfflineDownloadManager {
         }
     }
 
+    private struct ResolvedDownloadCandidate: Sendable {
+        var url: URL
+        var headers: [String: String] = [:]
+    }
+
+    private struct HLSDownloadOutcome: Sendable {
+        var mediaFileName: String
+        var playlistFileName: String
+        var companionFiles: [String]
+        var totalBytes: Int64
+    }
+
+    private nonisolated static func isWorkLevelDetailScheme(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return false }
+        return VaxUpstreamEngine.isDetailScheme(trimmed)
+            || trimmed.hasPrefix("vbook://detail|")
+            || trimmed.hasPrefix("hentaipark://detail|")
+    }
+
+    private nonisolated static func isNovelScheme(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return false }
+        return trimmed.hasPrefix("vbook://chap|")
+            || trimmed.hasPrefix("vax://novel|")
+            || trimmed.hasPrefix("meine://novel|")
+            || trimmed.hasPrefix("hentaipark://novel|")
+    }
+
+    private nonisolated static func registerResolvedHeaders(_ headers: [String: String], for url: URL, sourceIDRaw: String) {
+        guard !headers.isEmpty else { return }
+        if let h = url.host, !h.isEmpty {
+            CloudHTTPAuthRegistry.shared.register(
+                host: h,
+                headers: headers,
+                allowHTTP: url.scheme?.lowercased() == "http",
+                sourceID: sourceIDRaw
+            )
+        }
+        CloudHTTPAuthRegistry.shared.register(
+            urlPrefix: url.absoluteString,
+            headers: headers,
+            sourceID: sourceIDRaw
+        )
+    }
+
     private func startDownloadWorker(
         key: String,
         sourceID: SourceID,
@@ -543,44 +659,12 @@ final class OfflineDownloadManager {
         activeTokens[key] = jobToken
 
         let effectiveSource = source ?? sourceLookup?(sourceID)
+        let allMusicUpstreams = allMusicUpstreamsProvider?() ?? effectiveSource?.upstreams ?? []
+        let preferredMusicQuality = MeineMusicQuality(
+            rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? ""
+        ) ?? .high320
         let hash = Self.safeHash(key)
         let filesDir = filesDirectory
-        let primaryURL = item.streamURL.flatMap { MediaLocator.url(for: $0) }
-
-        let isDirectArchive = primaryURL.map { ["cbz", "zip"].contains($0.pathExtension.lowercased()) } ?? false
-        let isMangaPagesMode = item.kind == .manga && !isDirectArchive
-        let isInlineNovelMode = item.kind == .novel && primaryURL == nil && !item.chapters.isEmpty
-
-        let preferredExt: String = {
-            if isMangaPagesMode { return "cbz" }
-            if isInlineNovelMode { return "txt" }
-            if let primaryURL {
-                if item.kind == .music {
-                    return AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: primaryURL)
-                }
-                let pathExt = primaryURL.pathExtension.lowercased()
-                if !pathExt.isEmpty && pathExt.count <= 5 { return pathExt }
-            }
-            let titleExt = (item.title as NSString).pathExtension.lowercased()
-            if !titleExt.isEmpty && titleExt.count <= 5 {
-                let allowedExts: Set<String> = ["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts", "flv", "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "cbz", "zip", "epub", "txt"]
-                if allowedExts.contains(titleExt) { return titleExt }
-            }
-            switch item.kind {
-            case .cinema, .shortFilm, .shorts: return "mp4"
-            case .manga: return "cbz"
-            case .novel: return "txt"
-            case .music: return "mp3"
-            }
-        }()
-
-        let lyricURLString = item.lyricOptions.first(where: { $0.url != nil })?.url ?? item.lyricsURL
-        let lyricFormatExt = item.lyricOptions.first(where: { $0.url != nil })?.formatRaw
-            ?? lyricURLString.flatMap(LyricParser.formatFromFilename)?.rawValue
-            ?? "lrc"
-        let coverURLString = item.coverURL
-        let subtitleURLString = item.subtitleURL
-        let inlineSubtitles = item.subtitles
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -593,16 +677,86 @@ final class OfflineDownloadManager {
                 self.pumpQueue()
             }
 
-            let mediaFileName = "\(hash).\(preferredExt)"
-            let mediaDest = filesDir.appendingPathComponent(mediaFileName)
+            func reportProgress(_ ratio: Double) {
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTokens[key] == jobToken else { return }
+                    self.activeJobs[key]?.progress = min(max(ratio, 0.02), 0.99)
+                }
+            }
+
+            // Step 0: If caller passed an un-hydrated work-level detail scheme (e.g. from a Home/Search card),
+            // hydrate once to obtain the concrete episode/chapter to download.
+            var workingItem = item
+            if Self.isWorkLevelDetailScheme(workingItem.detailURL),
+               workingItem.streamURL == nil,
+               workingItem.pageURLs.isEmpty,
+               workingItem.chapters.isEmpty,
+               let src = effectiveSource {
+                reportProgress(0.04)
+                let tempWork = CatalogWorkGrouper.buildWork(from: [workingItem], sourceID: sourceID)
+                if let hydrated = await UpstreamRunner.fetchWorkDetail(source: src, work: tempWork),
+                   let firstEp = hydrated.episodes.first {
+                    workingItem = firstEp
+                }
+            }
+            guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
+
+            let primaryURL = workingItem.streamURL.flatMap { MediaLocator.url(for: $0) }
+            let isDirectArchive = primaryURL.map { ["cbz", "zip"].contains($0.pathExtension.lowercased()) } ?? false
+            let isMangaPagesMode = workingItem.kind == .manga && !isDirectArchive
+            let isNovelMode = workingItem.kind == .novel
+
+            let preferredExt: String = {
+                if isMangaPagesMode { return "cbz" }
+                if isNovelMode {
+                    if let primaryURL {
+                        let pe = primaryURL.pathExtension.lowercased()
+                        if ["epub", "txt", "pdf", "fb2"].contains(pe) { return pe }
+                    }
+                    return "txt"
+                }
+                if let primaryURL {
+                    if workingItem.kind == .music {
+                        return AudioFormatSupport.preferredFileExtension(forBadge: workingItem.badge, url: primaryURL)
+                    }
+                    let pathExt = primaryURL.pathExtension.lowercased()
+                    if !pathExt.isEmpty && pathExt.count <= 5 && pathExt != "m3u8" && pathExt != "m3u" { return pathExt }
+                }
+                let titleExt = (workingItem.title as NSString).pathExtension.lowercased()
+                if !titleExt.isEmpty && titleExt.count <= 5 {
+                    let allowedExts: Set<String> = ["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts", "flv", "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "cbz", "zip", "epub", "txt"]
+                    if allowedExts.contains(titleExt) { return titleExt }
+                }
+                switch workingItem.kind {
+                case .cinema, .shortFilm, .shorts: return "mp4"
+                case .manga: return "cbz"
+                case .novel: return "txt"
+                case .music: return "mp3"
+                }
+            }()
+
+            var mediaFileName = "\(hash).\(preferredExt)"
+            var mediaDest = filesDir.appendingPathComponent(mediaFileName)
+            var savedHLSPlaylistFile: String? = nil
+            var savedCompanionFiles: [String] = []
+            var discoveredSubtitleURL: String? = nil
+            var discoveredInlineSubtitle: String? = nil
             var downloadedBytes: Int64 = 0
             var succeeded = false
 
+            let lyricURLString = workingItem.lyricOptions.first(where: { $0.url != nil })?.url ?? workingItem.lyricsURL ?? item.lyricsURL
+            let lyricFormatExt = workingItem.lyricOptions.first(where: { $0.url != nil })?.formatRaw
+                ?? lyricURLString.flatMap(LyricParser.formatFromFilename)?.rawValue
+                ?? "lrc"
+            let coverURLString = workingItem.coverURL ?? item.coverURL
+            let initialSubtitleURLString = workingItem.subtitleURL ?? item.subtitleURL
+            let initialInlineSubtitles = workingItem.subtitles ?? item.subtitles
+
             if isMangaPagesMode {
                 // Manga Chapter -> resolve pages -> 4-way concurrent fetch + DRM unscramble -> pack standard .cbz
-                let resolvedPages = item.pageURLs.isEmpty
-                    ? await MangaChapterPageResolver.resolvePages(for: item, source: effectiveSource)
-                    : item.pageURLs
+                let resolvedPages = workingItem.pageURLs.isEmpty
+                    ? await MangaChapterPageResolver.resolvePages(for: workingItem, source: effectiveSource)
+                    : workingItem.pageURLs
                 let rawPages = resolvedPages.filter {
                     MediaLocator.url(for: CuuTruyenDRMDescrambler.splitURLAndDRM($0).0) != nil
                 }
@@ -615,208 +769,398 @@ final class OfflineDownloadManager {
                 let packResult: Int64? = await Self.downloadMangaPagesToCBZ(
                     rawPages: rawPages,
                     destination: mediaDest
-                ) { [weak self] ratio in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeTokens[key] == jobToken else { return }
-                        self.activeJobs[key]?.progress = ratio
-                    }
+                ) { ratio in
+                    reportProgress(ratio)
                 }
                 if let bytes = packResult, bytes > 0 {
                     downloadedBytes = bytes
                     succeeded = true
                 }
-            } else if isInlineNovelMode {
-                // Inline Novel Chapters -> UTF-8 .txt archive
-                let chapters = item.chapters
-                let wroteBytes: Int64? = await Task.detached(priority: .utility) {
-                    var lines: [String] = []
-                    lines.reserveCapacity(chapters.count * 3)
-                    for (idx, ch) in chapters.enumerated() {
-                        lines.append("# \(ch.title.isEmpty ? "Chương \(idx + 1)" : ch.title)")
-                        lines.append("")
-                        lines.append(ch.body)
-                        lines.append("")
-                    }
-                    guard let data = lines.joined(separator: "\n").data(using: .utf8), !data.isEmpty else {
-                        return nil
-                    }
-                    try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
-                    do {
-                        try data.write(to: mediaDest, options: .atomic)
-                        return Int64(data.count)
-                    } catch {
-                        return nil
-                    }
-                }.value
-                if let wroteBytes, wroteBytes > 0 {
-                    downloadedBytes = wroteBytes
-                    succeeded = true
-                }
-            } else if let primaryURL {
-                let candidates: [URL] = {
-                    var list: [URL] = [primaryURL]
-                    for mirror in item.mirrors {
-                        if let mURL = MediaLocator.url(for: mirror), !list.contains(mURL) {
-                            list.append(mURL)
-                        }
-                    }
-                    if let fileID = DrivePublicResolver.extractFileID(from: primaryURL) {
-                        if let alt1 = DrivePublicResolver.directDownload(fileID: fileID), !list.contains(alt1) {
-                            list.append(alt1)
-                        }
-                        if let alt2 = DrivePublicResolver.legacyFallbackDownload(fileID: fileID), !list.contains(alt2) {
-                            list.append(alt2)
-                        }
-                    }
-                    return list
-                }()
-
-                if primaryURL.isFileURL {
-                    let copied: Int64? = await Task.detached(priority: .userInitiated) {
-                        let accessed = primaryURL.startAccessingSecurityScopedResource()
-                        defer { if accessed { primaryURL.stopAccessingSecurityScopedResource() } }
-                        try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
-                        try? FileManager.default.removeItem(at: mediaDest)
-                        do {
-                            try FileManager.default.copyItem(at: primaryURL, to: mediaDest)
-                            let attrs = try? FileManager.default.attributesOfItem(atPath: mediaDest.path)
-                            let size = (attrs?[.size] as? Int64) ?? 0
-                            if size <= 0 {
-                                try? FileManager.default.removeItem(at: mediaDest)
-                                return nil
-                            }
-                            return size
-                        } catch {
-                            try? FileManager.default.removeItem(at: mediaDest)
-                            return nil
-                        }
+            } else if isNovelMode {
+                // Novel: inline chapters, vBook/Vax/HentaiPark schemes, CSS web scraper, or RemoteNovelTextLoader (TXT/EPUB)
+                if !workingItem.chapters.isEmpty && primaryURL == nil {
+                    let chapters = workingItem.chapters
+                    let wroteBytes: Int64? = await Task.detached(priority: .utility) {
+                        Self.writeTextChapters(chapters, to: mediaDest, filesDir: filesDir)
                     }.value
-                    if let copied, copied > 0 {
-                        downloadedBytes = copied
+                    if let wroteBytes, wroteBytes > 0 {
+                        downloadedBytes = wroteBytes
                         succeeded = true
                     }
                 } else {
-                    for candidate in candidates {
-                        guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
-                        var effectiveCandidate = candidate
-                        if MeineMusicUpstreamEngine.isTrackScheme(effectiveCandidate.absoluteString) {
-                            let quality = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
-                            let ups = source?.upstreams ?? []
-                            guard let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
-                                trackURL: effectiveCandidate.absoluteString,
-                                preferredQuality: quality,
-                                installedUpstreams: ups,
-                                forceRefresh: true
-                            ), let directURL = MediaLocator.url(for: resolvedMusic.streamURL) else {
-                                self.failedMessages[key] = "Không lấy được đường dẫn tải cho bài hát này."
-                                continue
-                            }
-                            if HLSAdCleaner.isHLSURL(directURL) {
-                                self.failedMessages[key] = "Nguồn này phát qua luồng HLS (.m3u8) chưa hỗ trợ tải tệp đơn."
-                                continue
-                            }
-                            if !resolvedMusic.headers.isEmpty {
-                                if let h = directURL.host {
-                                    CloudHTTPAuthRegistry.shared.register(
-                                        host: h,
-                                        headers: resolvedMusic.headers,
-                                        allowHTTP: directURL.scheme?.lowercased() == "http",
-                                        sourceID: sourceID.rawValue
-                                    )
-                                }
-                                CloudHTTPAuthRegistry.shared.register(
-                                    urlPrefix: resolvedMusic.streamURL,
-                                    headers: resolvedMusic.headers,
-                                    sourceID: sourceID.rawValue
-                                )
-                            }
-                            effectiveCandidate = directURL
+                    let novelDetail = workingItem.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var resolvedNovelTitle: String? = nil
+                    var resolvedNovelBody: String? = nil
+                    var resolvedChapters: [TextChapter] = []
+
+                    reportProgress(0.15)
+                    if let novelDetail, novelDetail.hasPrefix("vbook://chap|") {
+                        let res = await VBookUpstreamEngine.resolveNovelChapterDetailed(detailSchemeURL: novelDetail)
+                        resolvedNovelTitle = res.title
+                        resolvedNovelBody = res.body
+                        if let err = res.error, (res.body ?? "").isEmpty {
+                            self.failedMessages[key] = err
                         }
-                        if CloudDriveResolver.isDeferredCloudURL(effectiveCandidate) {
-                            let resolvedDeferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
-                                effectiveCandidate,
-                                sourceIDKey: sourceID.rawValue
+                    } else if let novelDetail, (novelDetail.hasPrefix("vax://novel|") || novelDetail.hasPrefix("meine://novel|")) {
+                        resolvedNovelBody = await VaxUpstreamEngine.fetchNovelText(novelSchemeURL: novelDetail)
+                    } else if let novelDetail, novelDetail.hasPrefix("hentaipark://novel|") {
+                        resolvedNovelBody = await HentaiParkUpstreamEngine.fetchNovelText(novelSchemeURL: novelDetail)
+                    } else if let remoteStr = (workingItem.streamURL ?? novelDetail),
+                              let remoteURL = MediaLocator.url(for: remoteStr),
+                              !remoteURL.isFileURL {
+                        if let cfg = effectiveSource?.upstreams.first(where: { $0.kind == .scraper })?.config,
+                           let scraped = await CSSWebScraperEngine.fetchWebChapterText(url: remoteURL, config: cfg),
+                           !scraped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            resolvedNovelBody = scraped
+                        } else {
+                            let loaded = await RemoteNovelTextLoader.load(from: remoteURL, fallbackTitle: workingItem.title)
+                            if let epubPath = loaded.cachedEPUBPath, !epubPath.isEmpty {
+                                mediaFileName = "\(hash).epub"
+                                mediaDest = filesDir.appendingPathComponent(mediaFileName)
+                                let copied: Int64? = await Task.detached(priority: .utility) {
+                                    let srcURL = URL(fileURLWithPath: epubPath)
+                                    try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+                                    try? FileManager.default.removeItem(at: mediaDest)
+                                    do {
+                                        try FileManager.default.copyItem(at: srcURL, to: mediaDest)
+                                        let attrs = try? FileManager.default.attributesOfItem(atPath: mediaDest.path)
+                                        return (attrs?[.size] as? Int64) ?? 0
+                                    } catch {
+                                        return nil
+                                    }
+                                }.value
+                                if let copied, copied > 0 {
+                                    downloadedBytes = copied
+                                    succeeded = true
+                                }
+                            } else {
+                                resolvedChapters = loaded.chapters
+                            }
+                        }
+                    }
+
+                    if !succeeded {
+                        if let body = resolvedNovelBody?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
+                            let ch = TextChapter(
+                                id: workingItem.id,
+                                title: (resolvedNovelTitle?.isEmpty == false ? resolvedNovelTitle! : workingItem.title),
+                                body: body
                             )
-                            guard resolvedDeferred.errorMessage == nil else {
-                                self.failedMessages[key] = resolvedDeferred.errorMessage
-                                continue
-                            }
-                            effectiveCandidate = resolvedDeferred.url
+                            resolvedChapters = [ch]
                         }
-                        if DrivePublicResolver.isGoogleDriveDownloadURL(effectiveCandidate) {
-                            let resolvedDrive = await DrivePublicResolver.resolveDirectPlayableURL(
-                                for: effectiveCandidate,
-                                filenameHint: item.title,
-                                badgeHint: item.badge
-                            )
-                            guard resolvedDrive.errorMessage == nil else {
-                                self.failedMessages[key] = resolvedDrive.errorMessage
-                                continue
-                            }
-                            effectiveCandidate = resolvedDrive.url
-                        }
-                        guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
-                        var req = URLRequest(url: effectiveCandidate)
-                        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                        CloudHTTPAuthRegistry.shared.apply(to: &req)
-                        let delegate = DownloadProgressDelegate { [weak self] progress in
-                            Task { @MainActor [weak self] in
-                                guard let self, self.activeTokens[key] == jobToken else { return }
-                                self.activeJobs[key]?.progress = progress
-                            }
-                        }
-                        let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: effectiveCandidate)
-                        do {
-                            let (tmpURL, resp) = try await delegate.perform(request: req, useSignedInDriveSession: useSignedInDrive)
-                            if useSignedInDrive {
-                                GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
-                            }
-                            guard !Task.isCancelled, self.activeTokens[key] == jobToken else {
-                                try? FileManager.default.removeItem(at: tmpURL)
-                                return
-                            }
-                            if let http = resp as? HTTPURLResponse {
-                                guard (200..<300).contains(http.statusCode) else {
-                                    try? FileManager.default.removeItem(at: tmpURL)
-                                    continue
-                                }
-                                if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(), ct.contains("text/html") {
-                                    try? FileManager.default.removeItem(at: tmpURL)
-                                    continue
-                                }
-                            }
-                            let moveResult: (ok: Bool, bytes: Int64) = await Task.detached(priority: .utility) {
-                                defer { try? FileManager.default.removeItem(at: tmpURL) }
-                                if Self.looksLikeHTMLFile(at: tmpURL) { return (false, 0) }
-                                let tmpAttrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path)
-                                let tmpSize = (tmpAttrs?[.size] as? Int64) ?? 0
-                                guard tmpSize > 512 else { return (false, 0) }
-                                try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
-                                try? FileManager.default.removeItem(at: mediaDest)
-                                do {
-                                    try FileManager.default.moveItem(at: tmpURL, to: mediaDest)
-                                    return (true, tmpSize)
-                                } catch {
-                                    return (false, 0)
-                                }
+                        if !resolvedChapters.isEmpty {
+                            reportProgress(0.85)
+                            let chapsCopy = resolvedChapters
+                            let wroteBytes: Int64? = await Task.detached(priority: .utility) {
+                                Self.writeTextChapters(chapsCopy, to: mediaDest, filesDir: filesDir)
                             }.value
-                            guard moveResult.ok else { continue }
-                            downloadedBytes = moveResult.bytes
+                            if let wroteBytes, wroteBytes > 0 {
+                                downloadedBytes = wroteBytes
+                                succeeded = true
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Cinema / Anime / Short / 18+ / Music / Audio:
+                // 1) Resolve all plugin & track schemes into concrete playable URL candidates + headers
+                var resolvedCandidates: [ResolvedDownloadCandidate] = []
+                func appendCandidate(_ raw: String, headers: [String: String] = [:]) {
+                    guard let u = MediaLocator.url(for: raw) else { return }
+                    if !headers.isEmpty {
+                        Self.registerResolvedHeaders(headers, for: u, sourceIDRaw: sourceID.rawValue)
+                    }
+                    if !resolvedCandidates.contains(where: { $0.url == u }) {
+                        resolvedCandidates.append(ResolvedDownloadCandidate(url: u, headers: headers))
+                    }
+                }
+
+                let itemHeaders = workingItem.httpHeaders ?? [:]
+                let rawMusicScheme: String? = MeineMusicUpstreamEngine.isTrackScheme(workingItem.streamURL)
+                    ? workingItem.streamURL
+                    : (MeineMusicUpstreamEngine.isTrackScheme(workingItem.detailURL) ? workingItem.detailURL : nil)
+                let rawDetail = workingItem.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawStream = workingItem.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                reportProgress(0.05)
+                if let musicScheme = rawMusicScheme {
+                    if let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
+                        trackURL: musicScheme,
+                        preferredQuality: preferredMusicQuality,
+                        installedUpstreams: allMusicUpstreams,
+                        forceRefresh: true
+                    ) {
+                        appendCandidate(resolvedMusic.streamURL, headers: resolvedMusic.headers)
+                    } else {
+                        self.failedMessages[key] = "Không lấy được đường dẫn tải cho bài hát này."
+                    }
+                } else if let hpAudio = (rawStream?.hasPrefix("hentaipark://audio|") == true ? rawStream : (rawDetail?.hasPrefix("hentaipark://audio|") == true ? rawDetail : nil)) {
+                    if let resolvedAudio = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: hpAudio) {
+                        appendCandidate(resolvedAudio.streamURL, headers: resolvedAudio.headers)
+                    }
+                } else if let hpVideo = (rawDetail?.hasPrefix("hentaipark://video|") == true ? rawDetail : (rawStream?.hasPrefix("hentaipark://video|") == true ? rawStream : nil)) {
+                    if let resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStreamDetailed(videoSchemeURL: hpVideo) {
+                        if let s = resolvedHP.streamURL, !s.isEmpty {
+                            appendCandidate(s, headers: resolvedHP.headers)
+                        }
+                        for m in resolvedHP.mirrors {
+                            appendCandidate(m, headers: resolvedHP.headers)
+                        }
+                    }
+                } else if let vbookRaw = (rawDetail?.hasPrefix("vbook://chap|") == true || VBookUpstreamEngine.isTrackScheme(rawDetail ?? "") ? rawDetail : (rawStream?.hasPrefix("vbook://chap|") == true || VBookUpstreamEngine.isTrackScheme(rawStream ?? "") ? rawStream : nil)) {
+                    if let resolvedVB = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: vbookRaw) {
+                        if let s = resolvedVB.streamURL, !s.isEmpty {
+                            appendCandidate(s, headers: resolvedVB.headers)
+                        }
+                        for m in resolvedVB.mirrors {
+                            if m.hasPrefix("vbook://") {
+                                if let mirrorResolved = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: m),
+                                   let ms = mirrorResolved.streamURL, !ms.isEmpty {
+                                    appendCandidate(ms, headers: mirrorResolved.headers)
+                                }
+                            } else {
+                                appendCandidate(m, headers: resolvedVB.mirrorHeaders[m] ?? resolvedVB.headers)
+                            }
+                        }
+                        if discoveredSubtitleURL == nil, let firstSub = resolvedVB.subtitles.first?.url, !firstSub.isEmpty {
+                            discoveredSubtitleURL = firstSub
+                        }
+                    }
+                } else if let vaxVideo = (VaxUpstreamEngine.isVideoScheme(rawDetail) ? rawDetail : (VaxUpstreamEngine.isVideoScheme(rawStream) ? rawStream : nil)) {
+                    if let resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                        videoSchemeURL: vaxVideo,
+                        mirrors: workingItem.mirrors,
+                        allowWebViewSniff: true
+                    ) {
+                        if !resolvedVax.streamURL.isEmpty && !resolvedVax.prefersWebView {
+                            appendCandidate(resolvedVax.streamURL, headers: resolvedVax.headers)
+                        }
+                        if discoveredSubtitleURL == nil && discoveredInlineSubtitle == nil,
+                           let firstSub = resolvedVax.subtitles.first {
+                            if let inline = firstSub.inlineContent, !inline.isEmpty {
+                                discoveredInlineSubtitle = inline
+                            } else if !firstSub.url.isEmpty {
+                                discoveredSubtitleURL = firstSub.url
+                            }
+                        }
+                    }
+                }
+
+                // Always include direct streamURL, mirrors, and Google Drive fallbacks
+                if let primaryURL, !MeineMusicUpstreamEngine.isTrackScheme(primaryURL.absoluteString),
+                   !(primaryURL.scheme?.lowercased() == "vbook"),
+                   !(primaryURL.scheme?.lowercased() == "vax"),
+                   !(primaryURL.scheme?.lowercased() == "meine"),
+                   !(primaryURL.scheme?.lowercased() == "hentaipark") {
+                    appendCandidate(primaryURL.absoluteString, headers: itemHeaders)
+                    if let fileID = DrivePublicResolver.extractFileID(from: primaryURL) {
+                        if let alt1 = DrivePublicResolver.directDownload(fileID: fileID) {
+                            appendCandidate(alt1.absoluteString, headers: itemHeaders)
+                        }
+                        if let alt2 = DrivePublicResolver.legacyFallbackDownload(fileID: fileID) {
+                            appendCandidate(alt2.absoluteString, headers: itemHeaders)
+                        }
+                    }
+                }
+                for mirror in workingItem.mirrors {
+                    if !mirror.hasPrefix("vbook://") && !mirror.hasPrefix("vax://") && !mirror.hasPrefix("meine://") && !mirror.hasPrefix("hentaipark://") {
+                        appendCandidate(mirror, headers: itemHeaders)
+                    }
+                }
+
+                // 2) Try each resolved candidate (local file copy, HLS VOD download, or direct HTTP file download)
+                for cand in resolvedCandidates {
+                    guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
+                    var effectiveCandidate = cand.url
+                    let candHeaders = cand.headers
+
+                    if effectiveCandidate.isFileURL {
+                        let copied: Int64? = await Task.detached(priority: .userInitiated) {
+                            let accessed = effectiveCandidate.startAccessingSecurityScopedResource()
+                            defer { if accessed { effectiveCandidate.stopAccessingSecurityScopedResource() } }
+                            try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+                            try? FileManager.default.removeItem(at: mediaDest)
+                            do {
+                                try FileManager.default.copyItem(at: effectiveCandidate, to: mediaDest)
+                                let attrs = try? FileManager.default.attributesOfItem(atPath: mediaDest.path)
+                                let size = (attrs?[.size] as? Int64) ?? 0
+                                if size <= 0 {
+                                    try? FileManager.default.removeItem(at: mediaDest)
+                                    return nil
+                                }
+                                return size
+                            } catch {
+                                try? FileManager.default.removeItem(at: mediaDest)
+                                return nil
+                            }
+                        }.value
+                        if let copied, copied > 0 {
+                            downloadedBytes = copied
                             succeeded = true
                             break
-                        } catch {
+                        }
+                        continue
+                    }
+
+                    if CloudDriveResolver.isDeferredCloudURL(effectiveCandidate) {
+                        let resolvedDeferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                            effectiveCandidate,
+                            sourceIDKey: sourceID.rawValue
+                        )
+                        guard resolvedDeferred.errorMessage == nil else {
+                            self.failedMessages[key] = resolvedDeferred.errorMessage
                             continue
                         }
+                        effectiveCandidate = resolvedDeferred.url
+                    }
+                    if DrivePublicResolver.isGoogleDriveDownloadURL(effectiveCandidate) {
+                        let resolvedDrive = await DrivePublicResolver.resolveDirectPlayableURL(
+                            for: effectiveCandidate,
+                            filenameHint: workingItem.title,
+                            badgeHint: workingItem.badge
+                        )
+                        guard resolvedDrive.errorMessage == nil else {
+                            self.failedMessages[key] = resolvedDrive.errorMessage
+                            continue
+                        }
+                        effectiveCandidate = resolvedDrive.url
+                    }
+                    guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
+
+                    let schemeLow = effectiveCandidate.scheme?.lowercased() ?? ""
+                    let isInlineHLS = (schemeLow == "meine-hls-inline" || schemeLow == "meine-hls-inline-scrub")
+                    if isInlineHLS || HLSAdCleaner.isHLSURL(effectiveCandidate) {
+                        let hlsResult = await Self.downloadHLSVODToLocal(
+                            playlistURL: effectiveCandidate,
+                            preloadedPlaylistText: nil,
+                            hash: hash,
+                            filesDir: filesDir,
+                            extraHeaders: candHeaders
+                        ) { progress in
+                            reportProgress(progress)
+                        }
+                        switch hlsResult {
+                        case .success(let outcome):
+                            mediaFileName = outcome.mediaFileName
+                            mediaDest = filesDir.appendingPathComponent(mediaFileName)
+                            savedHLSPlaylistFile = outcome.playlistFileName
+                            savedCompanionFiles = outcome.companionFiles
+                            downloadedBytes = outcome.totalBytes
+                            succeeded = true
+                        case .failure(let err):
+                            self.failedMessages[key] = err.localizedDescription
+                        }
+                        if succeeded { break }
+                        continue
+                    }
+
+                    // Direct HTTP/HTTPS download (with automatic promotion to HLS VOD if response turns out to be extensionless #EXTM3U!)
+                    var req = URLRequest(url: effectiveCandidate)
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                    for (hk, hv) in candHeaders where !hv.isEmpty {
+                        req.setValue(hv, forHTTPHeaderField: hk)
+                    }
+                    CloudHTTPAuthRegistry.shared.apply(to: &req)
+                    let delegate = DownloadProgressDelegate { progress in
+                        reportProgress(progress)
+                    }
+                    let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: effectiveCandidate)
+                    do {
+                        let (tmpURL, resp) = try await delegate.perform(request: req, useSignedInDriveSession: useSignedInDrive)
+                        if useSignedInDrive {
+                            GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+                        }
+                        guard !Task.isCancelled, self.activeTokens[key] == jobToken else {
+                            try? FileManager.default.removeItem(at: tmpURL)
+                            return
+                        }
+                        var respCT = ""
+                        var finalRespURL = effectiveCandidate
+                        if let http = resp as? HTTPURLResponse {
+                            finalRespURL = http.url ?? effectiveCandidate
+                            respCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                            guard (200..<300).contains(http.statusCode) else {
+                                try? FileManager.default.removeItem(at: tmpURL)
+                                continue
+                            }
+                            if respCT.contains("text/html") {
+                                try? FileManager.default.removeItem(at: tmpURL)
+                                continue
+                            }
+                        }
+
+                        // Detect extensionless HLS playlists (e.g. Youku / FreeReels / 2048AI returning #EXTM3U from /play or /proxy)
+                        let sniffedM3U8: String? = await Task.detached(priority: .utility) {
+                            let attrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path)
+                            let size = (attrs?[.size] as? Int64) ?? 0
+                            guard size > 0 && size < 2_500_000 else { return nil }
+                            if respCT.contains("mpegurl") || Self.looksLikeM3U8File(at: tmpURL) {
+                                return try? String(contentsOf: tmpURL, encoding: .utf8)
+                            }
+                            return nil
+                        }.value
+
+                        if let m3u8Text = sniffedM3U8 {
+                            try? FileManager.default.removeItem(at: tmpURL)
+                            let hlsResult = await Self.downloadHLSVODToLocal(
+                                playlistURL: finalRespURL,
+                                preloadedPlaylistText: m3u8Text,
+                                hash: hash,
+                                filesDir: filesDir,
+                                extraHeaders: candHeaders
+                            ) { progress in
+                                reportProgress(progress)
+                            }
+                            switch hlsResult {
+                            case .success(let outcome):
+                                mediaFileName = outcome.mediaFileName
+                                mediaDest = filesDir.appendingPathComponent(mediaFileName)
+                                savedHLSPlaylistFile = outcome.playlistFileName
+                                savedCompanionFiles = outcome.companionFiles
+                                downloadedBytes = outcome.totalBytes
+                                succeeded = true
+                            case .failure(let err):
+                                self.failedMessages[key] = err.localizedDescription
+                            }
+                            if succeeded { break }
+                            continue
+                        }
+
+                        let moveResult: (ok: Bool, bytes: Int64) = await Task.detached(priority: .utility) {
+                            defer { try? FileManager.default.removeItem(at: tmpURL) }
+                            if Self.looksLikeHTMLFile(at: tmpURL) { return (false, 0) }
+                            let tmpAttrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path)
+                            let tmpSize = (tmpAttrs?[.size] as? Int64) ?? 0
+                            guard tmpSize > 512 else { return (false, 0) }
+                            try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+                            try? FileManager.default.removeItem(at: mediaDest)
+                            do {
+                                try FileManager.default.moveItem(at: tmpURL, to: mediaDest)
+                                return (true, tmpSize)
+                            } catch {
+                                return (false, 0)
+                            }
+                        }.value
+                        guard moveResult.ok else { continue }
+                        downloadedBytes = moveResult.bytes
+                        succeeded = true
+                        break
+                    } catch {
+                        continue
                     }
                 }
             }
 
             guard !Task.isCancelled, self.activeTokens[key] == jobToken else {
-                await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: mediaDest) }.value
+                let cleanupList = [mediaFileName] + (savedHLSPlaylistFile.map { [$0] } ?? []) + savedCompanionFiles
+                await Task.detached(priority: .utility) {
+                    for f in cleanupList { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(f)) }
+                }.value
                 return
             }
             guard succeeded else {
-                self.failedMessages[key] = "Không tải được tệp"
+                let errMsg = self.failedMessages[key] ?? "Không tải được tệp từ nguồn"
+                self.failedMessages[key] = errMsg
                 onNotice?("Không tải được \(item.title)")
                 return
             }
@@ -824,7 +1168,7 @@ final class OfflineDownloadManager {
             // Companion synced lyric, subtitle sidecar & cover writes performed completely off MainActor
             var savedLyricFile: String?
             var savedLyricExt: String?
-            if let inline = item.lyrics, !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let inline = (workingItem.lyrics ?? item.lyrics), !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let lName = "\(hash).\(lyricFormatExt)"
                 let lDest = filesDir.appendingPathComponent(lName)
                 let wrote = await Task.detached(priority: .utility) { () -> Bool in
@@ -852,15 +1196,17 @@ final class OfflineDownloadManager {
 
             // Companion Cinema subtitle sidecar (.srt / .vtt / .ass)
             var savedSubtitleFile: String?
-            if let inlineSubtitles, !inlineSubtitles.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let finalInlineSub = initialInlineSubtitles ?? discoveredInlineSubtitle
+            let finalSubtitleURL = initialSubtitleURLString ?? discoveredSubtitleURL
+            if let finalInlineSub, !finalInlineSub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let sName = "\(hash).srt"
                 let sDest = filesDir.appendingPathComponent(sName)
                 let wrote = await Task.detached(priority: .utility) { () -> Bool in
-                    guard let data = inlineSubtitles.data(using: .utf8) else { return false }
+                    guard let data = finalInlineSub.data(using: .utf8) else { return false }
                     return (try? data.write(to: sDest, options: .atomic)) != nil
                 }.value
                 if wrote { savedSubtitleFile = sName }
-            } else if let subtitleURLString, let sURL = MediaLocator.url(for: subtitleURLString) {
+            } else if let finalSubtitleURL, let sURL = MediaLocator.url(for: finalSubtitleURL) {
                 if let data = await Self.fetchAuxiliaryData(from: sURL, sourceIDKey: sourceID.rawValue), !data.isEmpty {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     let rawExt = sURL.pathExtension.lowercased()
@@ -897,10 +1243,12 @@ final class OfflineDownloadManager {
                 let lyricToClean = savedLyricFile
                 let coverToClean = savedCoverFile
                 let subToClean = savedSubtitleFile
+                let extraToClean = (savedHLSPlaylistFile.map { [$0] } ?? []) + savedCompanionFiles
                 await Task.detached(priority: .utility) {
                     if let lyricToClean { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(lyricToClean)) }
                     if let coverToClean { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(coverToClean)) }
                     if let subToClean { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(subToClean)) }
+                    for f in extraToClean { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(f)) }
                 }.value
                 return
             }
@@ -919,6 +1267,8 @@ final class OfflineDownloadManager {
                 symbol: item.symbol,
                 badge: item.badge,
                 localMediaFile: mediaFileName,
+                localHLSPlaylistFile: savedHLSPlaylistFile,
+                companionFiles: savedCompanionFiles.isEmpty ? nil : savedCompanionFiles,
                 localLyricFile: savedLyricFile,
                 localLyricExt: savedLyricExt,
                 localCoverFile: savedCoverFile,
@@ -1052,10 +1402,14 @@ final class OfflineDownloadManager {
                 if cleanedLocal {
                     let subToRemove = localSubURL
                     let lyricToRemove = rec.localLyricFile.flatMap { $0.isEmpty ? nil : self.filesDirectory.appendingPathComponent($0) }
+                    let hlsToRemove = rec.localHLSPlaylistFile.flatMap { $0.isEmpty ? nil : self.filesDirectory.appendingPathComponent($0) }
+                    let compToRemove = (rec.companionFiles ?? []).filter { !$0.isEmpty }.map { self.filesDirectory.appendingPathComponent($0) }
                     await Task.detached(priority: .utility) {
                         try? FileManager.default.removeItem(at: localMediaURL)
                         if let subToRemove { try? FileManager.default.removeItem(at: subToRemove) }
                         if let lyricToRemove { try? FileManager.default.removeItem(at: lyricToRemove) }
+                        if let hlsToRemove { try? FileManager.default.removeItem(at: hlsToRemove) }
+                        for u in compToRemove { try? FileManager.default.removeItem(at: u) }
                     }.value
                 }
                 self.updateRecord(key: key) { r in
@@ -1065,6 +1419,8 @@ final class OfflineDownloadManager {
                     r.linkedSyncError = nil
                     if cleanedLocal {
                         r.localMediaFile = ""
+                        r.localHLSPlaylistFile = nil
+                        r.companionFiles = nil
                         r.fileSizeBytes = 0
                         r.localSubtitleFileName = nil
                         r.localLyricFile = nil
@@ -1288,7 +1644,17 @@ final class OfflineDownloadManager {
     func delete(key: String) {
         cancel(key: key)
         if let rec = records.first(where: { $0.key == key }) {
-            let files = [rec.localMediaFile, rec.localLyricFile, rec.localCoverFile, rec.localSubtitleFileName]
+            var rawFiles: [String?] = [
+                rec.localMediaFile,
+                rec.localHLSPlaylistFile,
+                rec.localLyricFile,
+                rec.localCoverFile,
+                rec.localSubtitleFileName
+            ]
+            if let companions = rec.companionFiles {
+                rawFiles.append(contentsOf: companions.map(Optional.some))
+            }
+            let files = rawFiles
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }
             for f in files {
@@ -1363,6 +1729,27 @@ final class OfflineDownloadManager {
         }
     }
 
+    private nonisolated static func writeTextChapters(_ chapters: [TextChapter], to mediaDest: URL, filesDir: URL) -> Int64? {
+        var lines: [String] = []
+        lines.reserveCapacity(chapters.count * 4)
+        for (idx, ch) in chapters.enumerated() {
+            lines.append("# \(ch.title.isEmpty ? "Chương \(idx + 1)" : ch.title)")
+            lines.append("")
+            lines.append(ch.body)
+            lines.append("")
+        }
+        guard let data = lines.joined(separator: "\n").data(using: .utf8), !data.isEmpty else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+        do {
+            try data.write(to: mediaDest, options: .atomic)
+            return Int64(data.count)
+        } catch {
+            return nil
+        }
+    }
+
     private nonisolated static func looksLikeHTMLFile(at url: URL) -> Bool {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? fh.close() }
@@ -1371,6 +1758,679 @@ final class OfflineDownloadManager {
             return false
         }
         return text.hasPrefix("<!doctype html") || text.hasPrefix("<html")
+    }
+
+    private nonisolated static func looksLikeM3U8File(at url: URL) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        let head = (try? fh.read(upToCount: 64)) ?? Data()
+        let bomTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+        guard let text = String(data: head, encoding: .utf8)?.trimmingCharacters(in: bomTrim) else {
+            return false
+        }
+        return text.hasPrefix("#EXTM3U")
+    }
+
+    // MARK: - Offline HLS VOD Downloader (AES-128, fMP4, MPEG-TS, Demuxed Audio+Video, Ad-Cleaned Byte-Range)
+
+    private struct HLSDownloadError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    struct OfflineHLSSegmentRecord: Sendable {
+        var duration: Double
+        var offset: Int64
+        var length: Int64
+        var discontinuity: Bool
+    }
+
+    /// Decrypts AES-128-CBC (PKCS7 padded) HLS segment payloads using CommonCrypto.
+    nonisolated static func decryptAES128CBC(data: Data, key: Data, iv: Data) -> Data? {
+        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128, !data.isEmpty else { return nil }
+        var outBytes = Data(count: data.count + kCCBlockSizeAES128)
+        var numBytesDecrypted: size_t = 0
+        let outCount = outBytes.count
+        let status: CCCryptorStatus = outBytes.withUnsafeMutableBytes { outBuf in
+            data.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    iv.withUnsafeBytes { ivBuf in
+                        CCCrypt(
+                            CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyBuf.baseAddress, kCCKeySizeAES128,
+                            ivBuf.baseAddress,
+                            inBuf.baseAddress, data.count,
+                            outBuf.baseAddress, outCount,
+                            &numBytesDecrypted
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        outBytes.count = numBytesDecrypted
+        return outBytes
+    }
+
+    /// Synthesizes a clean offline `#EXT-X-BYTERANGE` VOD playlist referencing a single local `.ts` or `.mp4` container file.
+    nonisolated static func synthesizeOfflineByteRangePlaylist(
+        mediaFileName: String,
+        targetDuration: Int,
+        initMapLength: Int64?,
+        segments: [OfflineHLSSegmentRecord]
+    ) -> String {
+        let isFMP4 = (initMapLength ?? 0) > 0
+        let version = isFMP4 ? 7 : 4
+        var out: [String] = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:\(version)",
+            "#EXT-X-TARGETDURATION:\(max(1, targetDuration))",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD"
+        ]
+        if let initLen = initMapLength, initLen > 0 {
+            out.append("#EXT-X-MAP:URI=\"\(mediaFileName)\",BYTERANGE=\"\(initLen)@0\"")
+        }
+        for seg in segments {
+            if seg.discontinuity {
+                out.append("#EXT-X-DISCONTINUITY")
+            }
+            out.append(String(format: "#EXTINF:%.3f,", max(0.1, seg.duration)))
+            out.append("#EXT-X-BYTERANGE:\(seg.length)@\(seg.offset)")
+            out.append(mediaFileName)
+        }
+        out.append("#EXT-X-ENDLIST")
+        return out.joined(separator: "\n") + "\n"
+    }
+
+    private nonisolated static func parseHLSAttributes(_ raw: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            while i < raw.endIndex && (raw[i] == " " || raw[i] == ",") { i = raw.index(after: i) }
+            guard i < raw.endIndex else { break }
+            let keyStart = i
+            while i < raw.endIndex && raw[i] != "=" && raw[i] != "," { i = raw.index(after: i) }
+            guard i < raw.endIndex, raw[i] == "=" else { break }
+            let key = String(raw[keyStart..<i]).trimmingCharacters(in: .whitespaces).uppercased()
+            i = raw.index(after: i)
+            guard i < raw.endIndex else { break }
+            let val: String
+            if raw[i] == "\"" {
+                i = raw.index(after: i)
+                let valStart = i
+                while i < raw.endIndex && raw[i] != "\"" { i = raw.index(after: i) }
+                val = String(raw[valStart..<i])
+                if i < raw.endIndex { i = raw.index(after: i) }
+            } else {
+                let valStart = i
+                while i < raw.endIndex && raw[i] != "," { i = raw.index(after: i) }
+                val = String(raw[valStart..<i]).trimmingCharacters(in: .whitespaces)
+            }
+            if !key.isEmpty { result[key] = val }
+        }
+        return result
+    }
+
+    private nonisolated static func parseHexIV(_ raw: String) -> Data? {
+        var hex = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hex.lowercased().hasPrefix("0x") { hex = String(hex.dropFirst(2)) }
+        if hex.count < 32 {
+            hex = String(repeating: "0", count: 32 - hex.count) + hex
+        }
+        guard hex.count == 32 else { return nil }
+        var bytes = Data(capacity: 16)
+        var idx = hex.startIndex
+        for _ in 0..<16 {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let b = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            bytes.append(b)
+            idx = next
+        }
+        return bytes
+    }
+
+    private nonisolated static func sequenceIV(_ sequence: UInt64) -> Data {
+        var data = Data(count: 16)
+        var be = sequence.bigEndian
+        withUnsafeBytes(of: &be) { raw in
+            data.replaceSubrange(8..<16, with: raw)
+        }
+        return data
+    }
+
+    private nonisolated static func resolveHLSReference(_ ref: String, baseURL: URL) -> URL? {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("meine-hls-inline://") || trimmed.hasPrefix("meine-hls-inline-scrub://") {
+            return URL(string: trimmed)
+        }
+        if let abs = URL(string: trimmed), let sc = abs.scheme?.lowercased(), sc == "http" || sc == "https" {
+            return abs
+        }
+        return URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
+    }
+
+    private nonisolated static func fetchHLSPayload(
+        url: URL,
+        headers: [String: String],
+        byteRange: (offset: Int64, length: Int64)? = nil,
+        timeout: TimeInterval = 20
+    ) async -> (data: Data, finalURL: URL)? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        for (hk, hv) in headers where !hv.isEmpty {
+            let lk = hk.lowercased()
+            if lk == "custom-js" || lk == "sniffer" || lk == "host" || lk == "content-length" { continue }
+            req.setValue(hv, forHTTPHeaderField: hk)
+        }
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if let byteRange, byteRange.length > 0 {
+            let endInclusive = byteRange.offset + byteRange.length - 1
+            req.setValue("bytes=\(byteRange.offset)-\(endInclusive)", forHTTPHeaderField: "Range")
+        }
+        for attempt in 0..<2 {
+            guard !Task.isCancelled else { return nil }
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    guard (200..<300).contains(http.statusCode), !data.isEmpty else {
+                        if attempt == 0 && (http.statusCode >= 500 || http.statusCode == 429) {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            continue
+                        }
+                        return nil
+                    }
+                    return (data, http.url ?? url)
+                }
+                if !data.isEmpty { return (data, url) }
+            } catch {
+                if attempt == 0 && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func loadHLSPlaylistText(
+        url: URL,
+        preloadedText: String?,
+        extraHeaders: [String: String]
+    ) async -> (text: String, baseURL: URL, headers: [String: String])? {
+        if let preloadedText, !preloadedText.isEmpty {
+            return (preloadedText, url, extraHeaders)
+        }
+        let schemeLow = url.scheme?.lowercased() ?? ""
+        if schemeLow == "meine-hls-inline" || schemeLow == "meine-hls-inline-scrub" {
+            guard let entry = MeineHLSResourceLoader.shared.rawInlinePlaylistEntry(for: url) else { return nil }
+            var merged = entry.headers
+            for (k, v) in extraHeaders { merged[k] = v }
+            return (entry.body, entry.baseURL ?? url, merged)
+        }
+        guard let fetched = await fetchHLSPayload(url: url, headers: extraHeaders),
+              let text = String(data: fetched.data, encoding: .utf8) ?? String(data: fetched.data, encoding: .isoLatin1),
+              text.contains("#EXTM3U") else {
+            return nil
+        }
+        return (text, fetched.finalURL, extraHeaders)
+    }
+
+    private nonisolated static func downloadHLSVODToLocal(
+        playlistURL: URL,
+        preloadedPlaylistText: String?,
+        hash: String,
+        filesDir: URL,
+        extraHeaders: [String: String],
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async -> Result<HLSDownloadOutcome, Error> {
+        guard let loaded = await loadHLSPlaylistText(url: playlistURL, preloadedText: preloadedPlaylistText, extraHeaders: extraHeaders) else {
+            return .failure(HLSDownloadError(message: "Không đọc được danh sách phát HLS (.m3u8)"))
+        }
+        let activeHeaders = loaded.headers
+        var videoPlaylistURL = loaded.baseURL
+        var videoPreloadedText: String? = loaded.text
+        var audioPlaylistURL: URL? = nil
+
+        if HLSAdCleaner.isMasterPlaylist(loaded.text) {
+            let lines = loaded.text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+
+            // Collect external audio groups
+            var audioURIByGroup: [String: (url: URL, isDefault: Bool)] = [:]
+            struct VariantChoice {
+                var url: URL
+                var bandwidth: Int
+                var height: Int
+                var audioGroup: String?
+                var isAudioOnly: Bool
+            }
+            var variants: [VariantChoice] = []
+
+            var idx = 0
+            while idx < lines.count {
+                let line = lines[idx]
+                if line.hasPrefix("#EXT-X-MEDIA:") {
+                    let attrs = parseHLSAttributes(String(line.dropFirst("#EXT-X-MEDIA:".count)))
+                    if attrs["TYPE"]?.uppercased() == "AUDIO",
+                       let group = attrs["GROUP-ID"], !group.isEmpty,
+                       let uri = attrs["URI"], !uri.isEmpty,
+                       let resolved = resolveHLSReference(uri, baseURL: loaded.baseURL) {
+                        let isDef = (attrs["DEFAULT"]?.uppercased() == "YES")
+                        if audioURIByGroup[group] == nil || isDef {
+                            audioURIByGroup[group] = (resolved, isDef)
+                        }
+                    }
+                } else if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                    let attrs = parseHLSAttributes(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
+                    let bw = Int(attrs["BANDWIDTH"] ?? "") ?? 0
+                    let height: Int = {
+                        guard let res = attrs["RESOLUTION"] else { return 0 }
+                        let parts = res.lowercased().split(separator: "x")
+                        return parts.count == 2 ? (Int(parts[1]) ?? 0) : 0
+                    }()
+                    let codecs = (attrs["CODECS"] ?? "").lowercased()
+                    let isAudioOnly = !codecs.isEmpty && !codecs.contains("avc") && !codecs.contains("hvc") && !codecs.contains("hev") && !codecs.contains("vp0") && !codecs.contains("av0") && height == 0
+                    var nextIdx = idx + 1
+                    while nextIdx < lines.count && (lines[nextIdx].isEmpty || lines[nextIdx].hasPrefix("#")) {
+                        nextIdx += 1
+                    }
+                    if nextIdx < lines.count,
+                       let varURL = resolveHLSReference(lines[nextIdx], baseURL: loaded.baseURL) {
+                        variants.append(VariantChoice(
+                            url: varURL,
+                            bandwidth: bw,
+                            height: height,
+                            audioGroup: attrs["AUDIO"],
+                            isAudioOnly: isAudioOnly
+                        ))
+                        idx = nextIdx
+                    }
+                }
+                idx += 1
+            }
+
+            let videoVariants = variants.filter { !$0.isAudioOnly }
+            let pool = videoVariants.isEmpty ? variants : videoVariants
+            let capped = pool.filter { $0.height == 0 || $0.height <= 1080 }
+            let preferredPool = capped.isEmpty ? pool : capped
+            guard let chosen = preferredPool.max(by: { lhs, rhs in
+                if lhs.height != rhs.height && lhs.height > 0 && rhs.height > 0 { return lhs.height < rhs.height }
+                return lhs.bandwidth < rhs.bandwidth
+            }) else {
+                return .failure(HLSDownloadError(message: "Không tìm thấy luồng video khả dụng trong HLS"))
+            }
+            videoPlaylistURL = chosen.url
+            videoPreloadedText = nil
+            if let grp = chosen.audioGroup, let aud = audioURIByGroup[grp] {
+                audioPlaylistURL = aud.url
+            }
+        }
+
+        if let audioURL = audioPlaylistURL {
+            // Demuxed audio + video HLS (e.g., Youku / FreeReels)
+            let vidMediaBase = "\(hash)"
+            let vidPlName = "\(hash)_vid.m3u8"
+            let audMediaBase = "\(hash)_aud"
+            let audPlName = "\(hash)_aud.m3u8"
+            let masterPlName = "\(hash).m3u8"
+
+            let vidTrack = await downloadSingleHLSTrack(
+                playlistURL: videoPlaylistURL,
+                preloadedText: videoPreloadedText,
+                mediaBaseName: vidMediaBase,
+                playlistFileName: vidPlName,
+                filesDir: filesDir,
+                headers: activeHeaders,
+                progressStart: 0.06,
+                progressSpan: 0.72,
+                onProgress: onProgress
+            )
+            let vidInfo: (mediaFileName: String, bytes: Int64)
+            switch vidTrack {
+            case .success(let ok): vidInfo = ok
+            case .failure(let err): return .failure(err)
+            }
+
+            let audTrack = await downloadSingleHLSTrack(
+                playlistURL: audioURL,
+                preloadedText: nil,
+                mediaBaseName: audMediaBase,
+                playlistFileName: audPlName,
+                filesDir: filesDir,
+                headers: activeHeaders,
+                progressStart: 0.78,
+                progressSpan: 0.18,
+                onProgress: onProgress
+            )
+            let audInfo: (mediaFileName: String, bytes: Int64)
+            switch audTrack {
+            case .success(let ok): audInfo = ok
+            case .failure(let err):
+                try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(vidInfo.mediaFileName))
+                try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(vidPlName))
+                return .failure(err)
+            }
+
+            let masterText = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default",DEFAULT=YES,AUTOSELECT=YES,URI="\(audPlName)"
+            #EXT-X-STREAM-INF:BANDWIDTH=3500000,AUDIO="aud"
+            \(vidPlName)
+            """
+            let masterDest = filesDir.appendingPathComponent(masterPlName)
+            do {
+                try Data(masterText.utf8).write(to: masterDest, options: .atomic)
+            } catch {
+                return .failure(error)
+            }
+            onProgress(0.98)
+            return .success(HLSDownloadOutcome(
+                mediaFileName: vidInfo.mediaFileName,
+                playlistFileName: masterPlName,
+                companionFiles: [audInfo.mediaFileName, vidPlName, audPlName],
+                totalBytes: vidInfo.bytes + audInfo.bytes
+            ))
+        } else {
+            let track = await downloadSingleHLSTrack(
+                playlistURL: videoPlaylistURL,
+                preloadedText: videoPreloadedText,
+                mediaBaseName: hash,
+                playlistFileName: "\(hash).m3u8",
+                filesDir: filesDir,
+                headers: activeHeaders,
+                progressStart: 0.06,
+                progressSpan: 0.90,
+                onProgress: onProgress
+            )
+            switch track {
+            case .success(let ok):
+                return .success(HLSDownloadOutcome(
+                    mediaFileName: ok.mediaFileName,
+                    playlistFileName: "\(hash).m3u8",
+                    companionFiles: [],
+                    totalBytes: ok.bytes
+                ))
+            case .failure(let err):
+                return .failure(err)
+            }
+        }
+    }
+
+    private nonisolated static func downloadSingleHLSTrack(
+        playlistURL: URL,
+        preloadedText: String?,
+        mediaBaseName: String,
+        playlistFileName: String,
+        filesDir: URL,
+        headers: [String: String],
+        progressStart: Double,
+        progressSpan: Double,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async -> Result<(mediaFileName: String, bytes: Int64), Error> {
+        guard let loaded = await loadHLSPlaylistText(url: playlistURL, preloadedText: preloadedText, extraHeaders: headers) else {
+            return .failure(HLSDownloadError(message: "Không tải được danh sách phân đoạn HLS"))
+        }
+        let cleaned = HLSAdCleaner.cleanMediaPlaylist(loaded.text, baseURL: loaded.baseURL).cleanedPlaylist
+        let lines = cleaned
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+
+        struct KeySpec: Sendable {
+            var method: String
+            var uri: URL?
+            var iv: Data?
+        }
+        struct SegmentSpec: Sendable {
+            var index: Int
+            var url: URL
+            var duration: Double
+            var byteRange: (offset: Int64, length: Int64)?
+            var key: KeySpec?
+            var discontinuity: Bool
+        }
+
+        var targetDuration = 6
+        var mediaSequence: UInt64 = 0
+        var activeKey: KeySpec? = nil
+        var initMap: (url: URL, byteRange: (offset: Int64, length: Int64)?)? = nil
+        var rollingOffset: Int64 = 0
+        var pendingByteRange: (offset: Int64, length: Int64)? = nil
+        var pendingDuration: Double = 6.0
+        var pendingDiscontinuity = false
+        var segments: [SegmentSpec] = []
+
+        for line in lines {
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-TARGETDURATION:") {
+                if let d = Double(line.dropFirst("#EXT-X-TARGETDURATION:".count).trimmingCharacters(in: .whitespaces)), d > 0 {
+                    targetDuration = Int(ceil(d))
+                }
+            } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                if let seq = UInt64(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count).trimmingCharacters(in: .whitespaces)) {
+                    mediaSequence = seq
+                }
+            } else if line.hasPrefix("#EXT-X-KEY:") {
+                let attrs = parseHLSAttributes(String(line.dropFirst("#EXT-X-KEY:".count)))
+                let method = (attrs["METHOD"] ?? "NONE").uppercased()
+                if method == "NONE" {
+                    activeKey = nil
+                } else if method == "AES-128" {
+                    let keyURL = attrs["URI"].flatMap { resolveHLSReference($0, baseURL: loaded.baseURL) }
+                    let ivData = attrs["IV"].flatMap { parseHexIV($0) }
+                    activeKey = KeySpec(method: method, uri: keyURL, iv: ivData)
+                } else {
+                    return .failure(HLSDownloadError(message: "Luồng HLS này có mã hoá DRM (\(method)) không hỗ trợ tải offline."))
+                }
+            } else if line.hasPrefix("#EXT-X-MAP:") {
+                let attrs = parseHLSAttributes(String(line.dropFirst("#EXT-X-MAP:".count)))
+                if let uri = attrs["URI"], let mapURL = resolveHLSReference(uri, baseURL: loaded.baseURL) {
+                    var mapRolling: Int64 = 0
+                    let mapRange = attrs["BYTERANGE"].flatMap { HLSAdCleaner.parseByteRangeSpec($0, rollingNextOffset: &mapRolling) }
+                    initMap = (mapURL, mapRange)
+                }
+            } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                let spec = String(line.dropFirst("#EXT-X-BYTERANGE:".count)).trimmingCharacters(in: .whitespaces)
+                pendingByteRange = HLSAdCleaner.parseByteRangeSpec(spec, rollingNextOffset: &rollingOffset)
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                pendingDiscontinuity = true
+            } else if line.hasPrefix("#EXTINF:") {
+                let rest = line.dropFirst("#EXTINF:".count)
+                let numStr = rest.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                if let d = Double(numStr.trimmingCharacters(in: .whitespaces)), d > 0 {
+                    pendingDuration = d
+                }
+            } else if !line.hasPrefix("#") {
+                if let segURL = resolveHLSReference(line, baseURL: loaded.baseURL) {
+                    segments.append(SegmentSpec(
+                        index: segments.count,
+                        url: segURL,
+                        duration: pendingDuration,
+                        byteRange: pendingByteRange,
+                        key: activeKey,
+                        discontinuity: pendingDiscontinuity
+                    ))
+                    pendingByteRange = nil
+                    pendingDiscontinuity = false
+                }
+            }
+        }
+
+        guard !segments.isEmpty else {
+            return .failure(HLSDownloadError(message: "Danh sách HLS không có phân đoạn video để tải"))
+        }
+
+        // Pre-fetch unique AES-128 keys once
+        var keyCache: [URL: Data] = [:]
+        let uniqueKeyURLs = Set(segments.compactMap { $0.key?.uri })
+        for keyURL in uniqueKeyURLs {
+            guard !Task.isCancelled else { return .failure(CancellationError()) }
+            guard let fetched = await fetchHLSPayload(url: keyURL, headers: loaded.headers), fetched.data.count == 16 else {
+                return .failure(HLSDownloadError(message: "Không lấy được khoá giải mã AES-128 của nguồn"))
+            }
+            keyCache[keyURL] = fetched.data
+        }
+
+        let isFMP4 = initMap != nil
+        let mediaExt = isFMP4 ? "mp4" : "ts"
+        let mediaFileName = "\(mediaBaseName).\(mediaExt)"
+        let mediaDest = filesDir.appendingPathComponent(mediaFileName)
+        let playlistDest = filesDir.appendingPathComponent(playlistFileName)
+
+        try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: mediaDest)
+        try? FileManager.default.removeItem(at: playlistDest)
+        FileManager.default.createFile(atPath: mediaDest.path, contents: nil)
+
+        guard let fh = try? FileHandle(forWritingTo: mediaDest) else {
+            return .failure(HLSDownloadError(message: "Không tạo được tệp lưu trữ ngoại tuyến"))
+        }
+        var closedFH = false
+        func cleanupOnFailure() {
+            if !closedFH {
+                try? fh.close()
+                closedFH = true
+            }
+            try? FileManager.default.removeItem(at: mediaDest)
+            try? FileManager.default.removeItem(at: playlistDest)
+        }
+
+        var currentOffset: Int64 = 0
+        var initLen: Int64? = nil
+
+        if let initMap {
+            guard !Task.isCancelled else { cleanupOnFailure(); return .failure(CancellationError()) }
+            guard let initFetched = await fetchHLSPayload(url: initMap.url, headers: loaded.headers, byteRange: initMap.byteRange),
+                  !initFetched.data.isEmpty else {
+                cleanupOnFailure()
+                return .failure(HLSDownloadError(message: "Không tải được phân đoạn khởi tạo fMP4"))
+            }
+            do {
+                try fh.write(contentsOf: initFetched.data)
+                initLen = Int64(initFetched.data.count)
+                currentOffset = Int64(initFetched.data.count)
+            } catch {
+                cleanupOnFailure()
+                return .failure(error)
+            }
+        }
+
+        var writtenRecords: [OfflineHLSSegmentRecord] = []
+        writtenRecords.reserveCapacity(segments.count)
+        let batchSize = 8
+        let totalCount = segments.count
+        var processedCount = 0
+        let keySnapshot = keyCache
+        let reqHeaders = loaded.headers
+
+        for batchStart in stride(from: 0, to: totalCount, by: batchSize) {
+            guard !Task.isCancelled else { cleanupOnFailure(); return .failure(CancellationError()) }
+            let batchEnd = min(batchStart + batchSize, totalCount)
+            let batch = Array(segments[batchStart..<batchEnd])
+
+            let batchResults: [Int: Data] = await withTaskGroup(of: (Int, Data?).self) { group in
+                var out: [Int: Data] = [:]
+                var nextIdx = 0
+                let concurrency = min(4, batch.count)
+
+                func enqueue(_ localIdx: Int, into group: inout TaskGroup<(Int, Data?)>) {
+                    let seg = batch[localIdx]
+                    group.addTask {
+                        guard !Task.isCancelled else { return (seg.index, nil) }
+                        guard let fetched = await fetchHLSPayload(url: seg.url, headers: reqHeaders, byteRange: seg.byteRange) else {
+                            return (seg.index, nil)
+                        }
+                        var payload = fetched.data
+                        if let k = seg.key, k.method == "AES-128", let kURL = k.uri, let kData = keySnapshot[kURL] {
+                            let iv = k.iv ?? sequenceIV(mediaSequence + UInt64(seg.index))
+                            guard let decrypted = decryptAES128CBC(data: payload, key: kData, iv: iv), !decrypted.isEmpty else {
+                                return (seg.index, nil)
+                            }
+                            payload = decrypted
+                        }
+                        if !isFMP4, let slice = LocalMediaHeaderProxy.detectDisguisedMPEGTSSlice(in: payload) {
+                            if slice.offset > 0 && slice.offset < payload.count {
+                                payload = payload.subdata(in: slice.offset..<payload.count)
+                            }
+                            if let exactLen = slice.length, exactLen > 0 && payload.count > exactLen {
+                                payload = payload.prefix(exactLen)
+                            }
+                        }
+                        guard !payload.isEmpty else { return (seg.index, nil) }
+                        return (seg.index, payload)
+                    }
+                }
+
+                while nextIdx < concurrency {
+                    enqueue(nextIdx, into: &group)
+                    nextIdx += 1
+                }
+                for await (segIdx, segData) in group {
+                    if let segData { out[segIdx] = segData }
+                    if nextIdx < batch.count && !Task.isCancelled {
+                        enqueue(nextIdx, into: &group)
+                        nextIdx += 1
+                    }
+                }
+                return out
+            }
+
+            guard !Task.isCancelled else { cleanupOnFailure(); return .failure(CancellationError()) }
+
+            for seg in batch {
+                processedCount += 1
+                guard let segData = batchResults[seg.index], !segData.isEmpty else { continue }
+                do {
+                    try fh.write(contentsOf: segData)
+                    let segLen = Int64(segData.count)
+                    writtenRecords.append(OfflineHLSSegmentRecord(
+                        duration: seg.duration,
+                        offset: currentOffset,
+                        length: segLen,
+                        discontinuity: seg.discontinuity
+                    ))
+                    currentOffset += segLen
+                } catch {
+                    cleanupOnFailure()
+                    return .failure(error)
+                }
+            }
+            let ratio = progressStart + (Double(processedCount) / Double(totalCount)) * progressSpan
+            onProgress(ratio)
+        }
+
+        try? fh.close()
+        closedFH = true
+
+        let minRequired = max(1, Int(Double(totalCount) * 0.85))
+        guard writtenRecords.count >= minRequired, currentOffset > 0 else {
+            cleanupOnFailure()
+            return .failure(HLSDownloadError(message: "Một số phân đoạn video từ nguồn không phản hồi (\(writtenRecords.count)/\(totalCount))"))
+        }
+
+        let manifest = synthesizeOfflineByteRangePlaylist(
+            mediaFileName: mediaFileName,
+            targetDuration: targetDuration,
+            initMapLength: initLen,
+            segments: writtenRecords
+        )
+        do {
+            try Data(manifest.utf8).write(to: playlistDest, options: .atomic)
+        } catch {
+            cleanupOnFailure()
+            return .failure(error)
+        }
+        return .success((mediaFileName, currentOffset))
     }
 
     private nonisolated static func fetchAuxiliaryData(from url: URL, sourceIDKey: String? = nil) async -> Data? {
@@ -1696,3 +2756,388 @@ struct DownloadsManagerSectionView: View {
         }
     }
 }
+
+// MARK: - Universal Long-Press "Tải từ nguồn về" Context Menu & Multi-Episode Picker Sheet
+
+struct WorkDownloadPickerTarget: Identifiable {
+    let id = UUID()
+    let sourceID: SourceID
+    let source: SourceManifest?
+    let work: CatalogWork
+}
+
+/// Reusable `.contextMenu` action group offering status-aware `"Tải từ nguồn về"` on any card, track, episode, chapter, or short.
+struct SourceDownloadContextMenuItems: View {
+    @Environment(AppModel.self) private var app
+    var sourceID: SourceID
+    var item: CatalogItem
+    var work: CatalogWork?
+
+    init(sourceID: SourceID, item: CatalogItem, work: CatalogWork? = nil) {
+        self.sourceID = sourceID
+        self.item = item
+        self.work = work
+    }
+
+    init(sourceID: SourceID, work: CatalogWork) {
+        self.sourceID = sourceID
+        self.item = work.primaryItem
+        self.work = work
+    }
+
+    var body: some View {
+        let targetItem = work?.primaryItem ?? item
+        if !targetItem.isLiveChannel {
+            let isMultiEpisode = (work?.episodes.count ?? 0) > 1
+            if isMultiEpisode, let work {
+                Button {
+                    HapticTap.light()
+                    app.triggerSourceDownload(sourceID: sourceID, work: work)
+                } label: {
+                    Label("Tải từ nguồn về…", systemImage: "arrow.down.circle")
+                }
+                Button {
+                    HapticTap.light()
+                    app.downloadAllEpisodesFromWork(sourceID: sourceID, work: work)
+                } label: {
+                    Label("Tải tất cả (\(work.episodes.count))", systemImage: "arrow.down.circle.fill")
+                }
+            } else {
+                let dlStatus = app.downloads.status(sourceID: sourceID, itemID: targetItem.id)
+                let dlKey = OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: targetItem.id)
+                switch dlStatus {
+                case .downloading(let progress):
+                    let pct = Int((progress * 100).rounded())
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        app.downloads.cancel(key: dlKey)
+                        app.showHUD("Đã huỷ tải \(targetItem.title)")
+                    } label: {
+                        Label("Huỷ tải (\(pct)%)", systemImage: "xmark.circle")
+                    }
+                case .completed:
+                    Button {
+                        HapticTap.light()
+                        app.showHUD("Đã lưu trong Thư viện › Tải về")
+                    } label: {
+                        Label("Đã tải offline", systemImage: "checkmark.circle.fill")
+                    }
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        app.downloads.delete(key: dlKey)
+                        app.showHUD("Đã xoá bản tải về")
+                    } label: {
+                        Label("Xoá bản tải về", systemImage: "trash")
+                    }
+                case .idle, .failed:
+                    let canDownload = app.downloads.isDownloadable(targetItem)
+                        || (work.map { app.downloads.isDownloadableWork($0) } ?? false)
+                    if canDownload {
+                        Button {
+                            HapticTap.light()
+                            if let work {
+                                app.triggerSourceDownload(sourceID: sourceID, work: work)
+                            } else {
+                                app.triggerSourceDownload(sourceID: sourceID, item: targetItem)
+                            }
+                        } label: {
+                            Label("Tải từ nguồn về", systemImage: "arrow.down.circle")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Native sheet presented when long-pressing a multi-episode/multi-chapter work to pick episodes/chapters to download from the source.
+struct WorkDownloadPickerSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    let target: WorkDownloadPickerTarget
+    @State private var selectedIDs: Set<String> = []
+    @State private var searchQuery: String = ""
+
+    private var allEpisodes: [CatalogItem] {
+        target.work.episodes.isEmpty ? [target.work.primaryItem] : target.work.episodes
+    }
+
+    private var filteredEpisodes: [CatalogItem] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return allEpisodes }
+        return allEpisodes.filter { ep in
+            ep.title.lowercased().contains(q)
+                || ep.subtitle.lowercased().contains(q)
+                || (ep.edition?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    private var unitLabel: String {
+        switch target.work.kind {
+        case .manga, .novel: return "chương"
+        case .music: return "bài"
+        default: return "tập"
+        }
+    }
+
+    private var downloadedCount: Int {
+        allEpisodes.filter { app.downloads.isDownloaded(sourceID: target.sourceID, itemID: $0.id) }.count
+    }
+
+    private var undownloadedEligible: [CatalogItem] {
+        allEpisodes.filter { ep in
+            app.downloads.isDownloadable(ep)
+                && !app.downloads.isDownloaded(sourceID: target.sourceID, itemID: ep.id)
+                && !app.downloads.status(sourceID: target.sourceID, itemID: ep.id).isDownloading
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    headerCard
+                    quickActionChips
+                }
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+
+                Section("Danh sách \(unitLabel) (\(filteredEpisodes.count))") {
+                    ForEach(filteredEpisodes) { ep in
+                        episodePickerRow(ep)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Tải từ nguồn về")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                bottomActionBar
+            }
+            .modifier(ConditionalSearchableModifier(enabled: allEpisodes.count >= 12, text: $searchQuery, prompt: "Tìm \(unitLabel)…"))
+        }
+        .presentationDetents([.medium, .large])
+        .onAppear {
+            if selectedIDs.isEmpty {
+                for ep in undownloadedEligible.prefix(1) {
+                    selectedIDs.insert(ep.id)
+                }
+            }
+        }
+    }
+
+    private var headerCard: some View {
+        HStack(spacing: 12) {
+            CachedCoverImage(urlString: target.work.coverURL, fallbackSymbol: target.work.primaryItem.symbol, maxPixelSize: 160)
+                .frame(width: 52, height: 68)
+                .background(app.theme.filledAccentColor.opacity(0.16))
+                .meineMediaFrame(cornerRadius: 10)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(target.work.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Text("\(allEpisodes.count) \(unitLabel) · Đã tải \(downloadedCount)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var quickActionChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.medium()
+                    enqueueItems(undownloadedEligible)
+                } label: {
+                    Label("Tải tất cả chưa tải (\(undownloadedEligible.count))", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .background(app.theme.filledAccentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(undownloadedEligible.isEmpty)
+
+                if undownloadedEligible.count > 10 {
+                    Button {
+                        HapticTap.selection()
+                        selectedIDs = Set(undownloadedEligible.prefix(10).map(\.id))
+                    } label: {
+                        Text("10 \(unitLabel) đầu")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    HapticTap.selection()
+                    if selectedIDs.count == undownloadedEligible.count {
+                        selectedIDs.removeAll()
+                    } else {
+                        selectedIDs = Set(undownloadedEligible.map(\.id))
+                    }
+                } label: {
+                    Text(selectedIDs.count == undownloadedEligible.count && !undownloadedEligible.isEmpty ? "Bỏ chọn" : "Chọn hết")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(undownloadedEligible.isEmpty)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func episodePickerRow(_ ep: CatalogItem) -> some View {
+        let status = app.downloads.status(sourceID: target.sourceID, itemID: ep.id)
+        let isSelected = selectedIDs.contains(ep.id)
+        Button {
+            switch status {
+            case .completed:
+                HapticTap.light()
+                app.showHUD("\(ep.title) đã có sẵn offline")
+            case .downloading:
+                HapticTap.light()
+                app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: target.sourceID, itemID: ep.id))
+                app.showHUD("Đã huỷ tải \(ep.title)")
+            case .idle, .failed:
+                HapticTap.selection()
+                if isSelected {
+                    selectedIDs.remove(ep.id)
+                } else {
+                    selectedIDs.insert(ep.id)
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                switch status {
+                case .completed:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                case .downloading(let p):
+                    DownloadProgressRing(progress: p, tint: app.theme.filledAccentColor, size: 22, lineWidth: 2.2)
+                case .idle, .failed:
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? app.theme.filledAccentColor : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ep.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let ed = ep.edition, !ed.isEmpty {
+                        Text(ed)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if !ep.subtitle.isEmpty && ep.subtitle != ep.title {
+                        Text(ep.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                switch status {
+                case .completed:
+                    Text("Đã tải")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                case .downloading(let p):
+                    Text("\(Int((p * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                case .failed:
+                    Text("Thử lại")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                case .idle:
+                    EmptyView()
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var bottomActionBar: some View {
+        let chosen = allEpisodes.filter { selectedIDs.contains($0.id) }
+        return VStack(spacing: 0) {
+            Divider()
+            Button {
+                HapticTap.medium()
+                enqueueItems(chosen)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                    Text(chosen.isEmpty ? "Chọn \(unitLabel) để tải" : "Tải \(chosen.count) \(unitLabel) từ nguồn về")
+                }
+            }
+            .buttonStyle(MeineButtonStyle(.primary, fullWidth: true))
+            .disabled(chosen.isEmpty)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.ultraThinMaterial)
+        }
+    }
+
+    private func enqueueItems(_ items: [CatalogItem]) {
+        let eligible = items.filter { ep in
+            app.downloads.isDownloadable(ep)
+                && !app.downloads.isDownloaded(sourceID: target.sourceID, itemID: ep.id)
+                && !app.downloads.status(sourceID: target.sourceID, itemID: ep.id).isDownloading
+        }
+        guard !eligible.isEmpty else {
+            app.showHUD("Các mục chọn đã có sẵn trên máy")
+            return
+        }
+        for ep in eligible {
+            app.downloads.download(sourceID: target.sourceID, item: ep, source: target.source) { msg in
+                if eligible.count == 1 { app.showHUD(msg) }
+            }
+        }
+        if eligible.count > 1 {
+            app.showHUD("Đang tải \(eligible.count) \(unitLabel) từ nguồn về")
+        }
+        dismiss()
+    }
+}
+
+private struct ConditionalSearchableModifier: ViewModifier {
+    var enabled: Bool
+    @Binding var text: String
+    var prompt: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: prompt)
+        } else {
+            content
+        }
+    }
+}
+

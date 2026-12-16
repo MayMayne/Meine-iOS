@@ -1738,6 +1738,32 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         return registerInlinePlaylist(master, baseURL: videoURL, headers: headers, wrapAsMasterRoot: false)
     }
 
+    /// Reads an in-process `meine-hls-inline://` playlist entry for offline HLS downloading (unwrapping synthetic single-variant wrappers and reverting custom schemes).
+    func rawInlinePlaylistEntry(for url: URL) -> (body: String, baseURL: URL?, headers: [String: String])? {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "meine-hls-inline" || scheme == "meine-hls-inline-scrub" else { return nil }
+        let id = url.deletingPathExtension().lastPathComponent
+        guard let entry = stateLock.withLock({ inlinePlaylists[id] }) else { return nil }
+        if entry.isSyntheticSingleVariantWrapper,
+           let childID = entry.wrappedChildInlineID,
+           let childURL = URL(string: "meine-hls-inline://local/\(childID).m3u8"),
+           let unwrapped = rawInlinePlaylistEntry(for: childURL) {
+            return unwrapped
+        }
+        let cleaned = entry.body
+            .replacingOccurrences(of: "meine-hlss-scrub-var://", with: "https://")
+            .replacingOccurrences(of: "meine-hls-scrub-var://", with: "http://")
+            .replacingOccurrences(of: "meine-hlss-scrub://", with: "https://")
+            .replacingOccurrences(of: "meine-hls-scrub://", with: "http://")
+            .replacingOccurrences(of: "meine-hlss-var://", with: "https://")
+            .replacingOccurrences(of: "meine-hls-var://", with: "http://")
+            .replacingOccurrences(of: "meine-hlss://", with: "https://")
+            .replacingOccurrences(of: "meine-hls://", with: "http://")
+            .replacingOccurrences(of: "meine-keys://", with: "https://")
+            .replacingOccurrences(of: "meine-key://", with: "http://")
+        return (cleaned, entry.baseURL, entry.headers)
+    }
+
     /// Bridges an in-process `meine-hls-inline://` playlist back to `LocalHLSProxyServer` (`http://127.0.0.1:<port>/inline.m3u8`)
     /// when a stream falls back to VLCKit (which cannot use `AVAssetResourceLoaderDelegate`).
     func bridgeInlineURLForVLC(_ url: URL) async -> URL {
@@ -4934,6 +4960,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private var hotCDNCache: [String: (url: URL, expiresAt: Date)] = [:]
     private var nextPullBoxID: UInt64 = 1
     private var activePullBoxes: [UInt64: PullChunkConnectionBox] = [:]
+    private var offlineDirectories: [String: URL] = [:]
+    private let offlineFileQueue = DispatchQueue(label: "app.meine.media.proxy.offline-hls", qos: .userInitiated, attributes: .concurrent)
     private let relayDelegate: RelaySessionDelegate
     private let relaySession: URLSession
 
@@ -5038,6 +5066,28 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
     func currentListeningPort() -> UInt16 {
         stateLock.withLock { listeningPort }
+    }
+
+    /// Registers `playlistURL`'s parent folder and returns a local loopback URL (`http://127.0.0.1:<port>/offline-hls/<token>/<file>`)
+    /// so `AVPlayer` can play downloaded HLS VOD `.m3u8` + `.ts`/`.mp4` byte-range files 100% offline with hardware decoding.
+    func offlineHLSURL(forLocalPlaylist playlistURL: URL) async -> URL? {
+        guard playlistURL.isFileURL else { return nil }
+        let standardizedFile = playlistURL.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: standardizedFile.path) else { return nil }
+        let port = await ensureStarted()
+        guard port > 0 else { return nil }
+        let dir = standardizedFile.deletingLastPathComponent().standardizedFileURL
+        let token = String(StableHash.sha256Hex(of: dir.path).prefix(16))
+        stateLock.withLock {
+            offlineDirectories[token] = dir
+        }
+        let fileName = standardizedFile.lastPathComponent
+        let encodedName = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
+        return URL(string: "http://127.0.0.1:\(port)/offline-hls/\(token)/\(encodedName)")
+    }
+
+    static func isOfflineHLSURL(_ url: URL) -> Bool {
+        (url.host == "127.0.0.1" || url.host == "localhost") && url.path.hasPrefix("/offline-hls/")
     }
 
     fileprivate func recordHotCDN(_ finalURL: URL, for upstream: URL) {
@@ -5805,8 +5855,35 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 ? rawTarget
                 : "http://127.0.0.1\(rawTarget.hasPrefix("/") ? rawTarget : "/\(rawTarget)")"
             guard method == "GET" || method == "HEAD",
-                  let comps = URLComponents(string: targetURLStr),
-                  let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
+                  let comps = URLComponents(string: targetURLStr) else {
+                Self.sendSimple(conn: conn, status: "400 Bad Request")
+                return
+            }
+
+            var clientRange: String?
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let colon = line.firstIndex(of: ":") {
+                    let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if name == "range" {
+                        clientRange = val
+                    }
+                }
+            }
+
+            if comps.path.hasPrefix("/offline-hls/") {
+                self.serveOfflineHLSFile(
+                    rawTarget: rawTarget,
+                    decodedPath: comps.path,
+                    method: method,
+                    rangeHeader: clientRange,
+                    conn: conn
+                )
+                return
+            }
+
+            guard let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
                   let upstream = Self.decodeBase64URL(encoded) else {
                 Self.sendSimple(conn: conn, status: "400 Bad Request")
                 return
@@ -5825,18 +5902,6 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let isSegRelay = segFlag || reqPathLow.hasSuffix("/relay.ts") || reqPathLow.hasSuffix("/relay.m4s")
             let isKRelay = reqPathLow.hasSuffix("/relay.key")
             let profile: CloudMediaChunkBuffer.StreamProfile = (mpFlag == "a") ? .audio : .video
-
-            var clientRange: String?
-            for line in lines.dropFirst() {
-                if line.isEmpty { break }
-                if let colon = line.firstIndex(of: ":") {
-                    let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    if name == "range" {
-                        clientRange = val
-                    }
-                }
-            }
 
             let isHLSUpstream = HLSAdCleaner.isHLSURL(upstream)
             let isDriveOrCloudVOD = !isHLSUpstream
@@ -6680,6 +6745,205 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             watchClientDisconnect(conn: conn, sessionBox: sessionBox)
         }
         task.resume()
+    }
+
+    private func serveOfflineHLSFile(
+        rawTarget: String,
+        decodedPath: String,
+        method: String,
+        rangeHeader: String?,
+        conn: NWConnection
+    ) {
+        // Reject raw traversal tokens before and after percent-decoding
+        let rawLow = rawTarget.lowercased()
+        if rawLow.contains("..") || rawLow.contains("%2e") || rawLow.contains("%2f") || rawLow.contains("%5c") || rawLow.contains("\\") {
+            Self.sendSimple(conn: conn, status: "403 Forbidden")
+            return
+        }
+        let prefix = "/offline-hls/"
+        guard decodedPath.hasPrefix(prefix) else {
+            Self.sendSimple(conn: conn, status: "404 Not Found")
+            return
+        }
+        let remainder = String(decodedPath.dropFirst(prefix.count))
+        let segments = remainder.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard segments.count == 2 else {
+            Self.sendSimple(conn: conn, status: "403 Forbidden")
+            return
+        }
+        let token = segments[0]
+        let fileName = segments[1]
+        guard !token.isEmpty,
+              !fileName.isEmpty,
+              fileName != ".",
+              fileName != "..",
+              !fileName.contains(".."),
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              !fileName.contains("\0") else {
+            Self.sendSimple(conn: conn, status: "403 Forbidden")
+            return
+        }
+        guard let baseDir = stateLock.withLock({ offlineDirectories[token] }) else {
+            Self.sendSimple(conn: conn, status: "404 Not Found")
+            return
+        }
+        let targetURL = baseDir.appendingPathComponent(fileName).standardizedFileURL
+        let basePrefix = baseDir.standardizedFileURL.path.hasSuffix("/")
+            ? baseDir.standardizedFileURL.path
+            : baseDir.standardizedFileURL.path + "/"
+        guard targetURL.path.hasPrefix(basePrefix) else {
+            Self.sendSimple(conn: conn, status: "403 Forbidden")
+            return
+        }
+
+        offlineFileQueue.async {
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: targetURL.path, isDirectory: &isDir), !isDir.boolValue,
+                  let attrs = try? fm.attributesOfItem(atPath: targetURL.path),
+                  let fileSize = (attrs[.size] as? NSNumber)?.int64Value, fileSize >= 0 else {
+                Self.sendSimple(conn: conn, status: "404 Not Found")
+                return
+            }
+
+            let ext = targetURL.pathExtension.lowercased()
+            let contentType: String = {
+                switch ext {
+                case "m3u8": return "application/vnd.apple.mpegurl; charset=utf-8"
+                case "ts": return "video/mp2t"
+                case "mp4", "m4s", "m4v": return "video/mp4"
+                case "m4a": return "audio/mp4"
+                case "aac": return "audio/aac"
+                case "mp3": return "audio/mpeg"
+                case "vtt": return "text/vtt; charset=utf-8"
+                default: return "application/octet-stream"
+                }
+            }()
+
+            var start: Int64 = 0
+            var endExclusive: Int64 = fileSize
+            var isPartial = false
+            if let rangeHeader, !rangeHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let parsed = Self.parseByteRange(rangeHeader) else {
+                    Self.sendSimple(conn: conn, status: "416 Range Not Satisfiable")
+                    return
+                }
+                guard parsed.start < fileSize else {
+                    let payload = Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                    return
+                }
+                start = parsed.start
+                endExclusive = min(parsed.endExclusive ?? fileSize, fileSize)
+                isPartial = true
+            }
+            let contentLength = max(0, endExclusive - start)
+
+            var headerText = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            headerText += "Content-Type: \(contentType)\r\n"
+            headerText += "Accept-Ranges: bytes\r\n"
+            if isPartial {
+                headerText += "Content-Range: bytes \(start)-\(max(start, endExclusive - 1))/\(fileSize)\r\n"
+            }
+            headerText += "Content-Length: \(contentLength)\r\n"
+            headerText += "Cache-Control: no-store\r\n"
+            headerText += "Connection: close\r\n\r\n"
+            let headerData = Data(headerText.utf8)
+
+            if method == "HEAD" || contentLength == 0 {
+                conn.send(content: headerData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+
+            guard let fh = try? FileHandle(forReadingFrom: targetURL) else {
+                Self.sendSimple(conn: conn, status: "500 Internal Server Error")
+                return
+            }
+            do {
+                if start > 0 {
+                    try fh.seek(toOffset: UInt64(start))
+                }
+            } catch {
+                try? fh.close()
+                Self.sendSimple(conn: conn, status: "500 Internal Server Error")
+                return
+            }
+
+            let pumpQueue = DispatchQueue(label: "app.meine.media.proxy.offline-pump", qos: .userInitiated)
+            final class PumpState: @unchecked Sendable {
+                let fh: FileHandle
+                var remaining: Int64
+                var closed = false
+                init(fh: FileHandle, remaining: Int64) {
+                    self.fh = fh
+                    self.remaining = remaining
+                }
+                func closeOnce() {
+                    guard !closed else { return }
+                    closed = true
+                    try? fh.close()
+                }
+            }
+            let state = PumpState(fh: fh, remaining: contentLength)
+
+            func pumpNext() {
+                pumpQueue.async {
+                    guard !state.closed else { return }
+                    if state.remaining <= 0 {
+                        state.closeOnce()
+                        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                        return
+                    }
+                    let chunkCount = Int(min(state.remaining, 262_144))
+                    let chunk: Data
+                    do {
+                        chunk = (try state.fh.read(upToCount: chunkCount)) ?? Data()
+                    } catch {
+                        state.closeOnce()
+                        conn.cancel()
+                        return
+                    }
+                    if chunk.isEmpty {
+                        state.closeOnce()
+                        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                        return
+                    }
+                    state.remaining -= Int64(chunk.count)
+                    let isLast = state.remaining <= 0
+                    conn.send(
+                        content: chunk,
+                        contentContext: isLast ? .finalMessage : .defaultMessage,
+                        isComplete: isLast,
+                        completion: .contentProcessed { sendErr in
+                            if sendErr != nil || isLast {
+                                state.closeOnce()
+                                conn.cancel()
+                            } else {
+                                pumpNext()
+                            }
+                        }
+                    )
+                }
+            }
+
+            conn.send(content: headerData, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { sendErr in
+                if sendErr != nil {
+                    state.closeOnce()
+                    conn.cancel()
+                } else {
+                    pumpNext()
+                }
+            })
+        }
     }
 
     fileprivate static func sendSimple(conn: NWConnection, status: String) {

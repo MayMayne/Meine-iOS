@@ -1186,7 +1186,7 @@ struct ShortsFeedView: View {
                             }
                             .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true, fill: Color.white.opacity(0.11), ink: Color(hex: app.theme.darkFilledAccentHex)))
 
-                            if episodes.contains(where: { $0.streamURL != nil }) {
+                            if episodes.contains(where: { app.downloads.isDownloadable($0) }) {
                                 Button {
                                     HapticTap.light()
                                     let entries = episodes.map { (sourceID: activeSrcID, item: $0) }
@@ -1284,6 +1284,9 @@ struct ShortsFeedView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu {
+                                    SourceDownloadContextMenuItems(sourceID: activeSrcID, item: row)
+                                }
                                 .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                                 .listRowSeparator(.hidden)
                                 .listRowBackground(Color.clear)
@@ -1641,6 +1644,9 @@ struct ShortsFeedView: View {
     }
 
     private func resolvedPlayURL(for entry: ShortFeedEntry) -> URL? {
+        if app.downloads.localHLSPlaylistURL(sourceID: entry.sourceID, itemID: entry.item.id) != nil {
+            return resolvedStreams[entry.id]?.url
+        }
         if let local = app.downloads.localMediaURL(sourceID: entry.sourceID, itemID: entry.item.id) {
             return local
         }
@@ -1913,6 +1919,10 @@ struct ShortsFeedView: View {
         updateSeriesCache: Bool,
         allowWebViewSniff: Bool = true
     ) async -> (playable: URL, upstream: URL?, expiresAt: Date?, subtitles: [VaxSubtitleTrack], mimeType: String?, mirrors: [String])? {
+        if let offlineHLS = app.downloads.localHLSPlaylistURL(sourceID: entry.sourceID, itemID: entry.item.id),
+           let loopback = await LocalMediaHeaderProxy.shared.offlineHLSURL(forLocalPlaylist: offlineHLS) {
+            return (loopback, loopback, nil, [], "application/vnd.apple.mpegurl", [])
+        }
         if let local = app.downloads.localMediaURL(sourceID: entry.sourceID, itemID: entry.item.id) {
             return (local, local, nil, [], nil, [])
         }

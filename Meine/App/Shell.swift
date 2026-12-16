@@ -305,6 +305,9 @@ struct RootTabView: View {
                 pikpakVerifier.finish(succeeded: ok)
             }
         }
+        .sheet(item: $app.activeDownloadPickerTarget) { target in
+            WorkDownloadPickerSheet(target: target)
+        }
     }
 }
 
@@ -2198,7 +2201,7 @@ struct HomeView: View {
                                                     }
                                                 })
                                                 .contextMenu {
-                                                    trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                                    trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
                                                 }
                                             }
                                         }
@@ -2222,7 +2225,7 @@ struct HomeView: View {
                                                         }
                                                     })
                                                     .contextMenu {
-                                                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                                        trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
                                                     }
                                                 }
                                             }
@@ -2992,23 +2995,8 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private func trackContextMenu(sourceID: SourceID, item: CatalogItem) -> some View {
-        let isDownloaded = app.downloads.isDownloaded(sourceID: sourceID, itemID: item.id)
-        if item.streamURL != nil {
-            Button {
-                if isDownloaded {
-                    app.downloads.delete(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: item.id))
-                    app.showHUD("Đã xoá tệp offline")
-                } else {
-                    app.downloads.download(sourceID: sourceID, item: item) { app.showHUD($0) }
-                }
-            } label: {
-                Label(
-                    isDownloaded ? "Xoá bản tải về" : "Tải về offline",
-                    systemImage: isDownloaded ? "trash" : "arrow.down.circle"
-                )
-            }
-        }
+    private func trackContextMenu(sourceID: SourceID, item: CatalogItem, work: CatalogWork? = nil) -> some View {
+        SourceDownloadContextMenuItems(sourceID: sourceID, item: item, work: work)
         if item.kind == .music {
             Button {
                 activeSheet = .addToPlaylist(sourceID, item)
@@ -3097,6 +3085,9 @@ struct HomeView: View {
                             .meineMediaFrame(cornerRadius: app.theme.cardCornerRadius)
                         }
                         .buttonStyle(TactileCardButtonStyle())
+                        .contextMenu {
+                            trackContextMenu(sourceID: source.id, item: clip)
+                        }
                     }
                 }
                 .padding(.vertical, 5)
@@ -3360,7 +3351,7 @@ struct HomeView: View {
         }
         .buttonStyle(TactileCardButtonStyle())
         .contextMenu {
-            trackContextMenu(sourceID: source.id, item: item)
+            trackContextMenu(sourceID: source.id, item: item, work: work)
         }
     }
 
@@ -3470,7 +3461,7 @@ struct HomeView: View {
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                     .contextMenu {
-                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                        trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
                     }
                     .onAppear {
                         if let onPrefetchIndex {
@@ -3491,7 +3482,7 @@ struct HomeView: View {
                     }
                     .buttonStyle(TactileCardButtonStyle())
                     .contextMenu {
-                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                        trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
                     }
                     .onAppear {
                         if idx % 8 == 0 {
@@ -3645,6 +3636,9 @@ struct HomeView: View {
                                                 .frame(width: 162)
                                         }
                                         .buttonStyle(TactileCardButtonStyle())
+                                        .contextMenu {
+                                            trackContextMenu(sourceID: src.id, item: work.primaryItem, work: work)
+                                        }
                                     }
                                 }
                             }
@@ -3669,6 +3663,9 @@ struct HomeView: View {
                         )
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                    .contextMenu {
+                        trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
+                    }
                     .catalogReveal(index: entry.idx, aboveFold: 6)
                     .padding(.bottom, 9)
                 }
@@ -3681,6 +3678,9 @@ struct HomeView: View {
                         MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
                     }
                     .buttonStyle(TactileCardButtonStyle())
+                    .contextMenu {
+                        trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
+                    }
                     .catalogReveal(index: entry.idx, aboveFold: 6)
                 }
             }
@@ -3721,6 +3721,9 @@ struct HomeView: View {
                                             )
                                         }
                                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                        .contextMenu {
+                                            trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
+                                        }
                                     }
                                 }
                             } else {
@@ -3730,6 +3733,9 @@ struct HomeView: View {
                                             MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
                                         }
                                         .buttonStyle(TactileCardButtonStyle())
+                                        .contextMenu {
+                                            trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
+                                        }
                                     }
                                 }
                             }
@@ -3900,7 +3906,8 @@ struct HomeView: View {
     private func routeDestination(_ route: Route) -> some View {
         switch route {
         case .item(let source, let item, let chapterIdx):
-            if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id,
+            let sid = SourceID(rawValue: source)
+            if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: item)),
                let found = app.item(sourceID: sid, itemID: item) {
                 PlayerHost(sourceID: sid, item: found, initialChapterIndex: chapterIdx)
             } else {
@@ -4172,6 +4179,17 @@ struct GenreExploreView: View {
                                 )
                             }
                             .buttonStyle(TactileCardButtonStyle())
+                            .contextMenu {
+                                SourceDownloadContextMenuItems(sourceID: hit.sourceID, work: hit.work)
+                                Button {
+                                    app.toggleVault(sourceID: hit.sourceID, item: hit.work.primaryItem)
+                                } label: {
+                                    Label(
+                                        app.inVault(sourceID: hit.sourceID, item: hit.work.primaryItem) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                        systemImage: app.inVault(sourceID: hit.sourceID, item: hit.work.primaryItem) ? "bookmark.slash" : "bookmark"
+                                    )
+                                }
+                            }
                             .onAppear {
                                 if hasNextPage, !loadingMore, idx >= onlineOnly.count - 3 {
                                     Task { await loadGenrePage(reset: false) }
@@ -4199,6 +4217,17 @@ struct GenreExploreView: View {
                                 )
                             }
                             .buttonStyle(TactileCardButtonStyle())
+                            .contextMenu {
+                                SourceDownloadContextMenuItems(sourceID: hit.sourceID, work: hit.work)
+                                Button {
+                                    app.toggleVault(sourceID: hit.sourceID, item: hit.work.primaryItem)
+                                } label: {
+                                    Label(
+                                        app.inVault(sourceID: hit.sourceID, item: hit.work.primaryItem) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                        systemImage: app.inVault(sourceID: hit.sourceID, item: hit.work.primaryItem) ? "bookmark.slash" : "bookmark"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -4319,6 +4348,17 @@ private struct ContinueRibbonSection: View {
                                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                             }
                             .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
+                            .contextMenu {
+                                SourceDownloadContextMenuItems(sourceID: entry.sourceID, item: entry.item)
+                                Button {
+                                    app.toggleVault(sourceID: entry.sourceID, item: entry.item)
+                                } label: {
+                                    Label(
+                                        app.inVault(sourceID: entry.sourceID, item: entry.item) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                        systemImage: app.inVault(sourceID: entry.sourceID, item: entry.item) ? "bookmark.slash" : "bookmark"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -4790,6 +4830,17 @@ private struct SourceSearchOverlayView: View {
                                     )
                                 }
                                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                .contextMenu {
+                                    SourceDownloadContextMenuItems(sourceID: entry.sourceID, work: entry.work)
+                                    Button {
+                                        app.toggleVault(sourceID: entry.sourceID, item: entry.work.primaryItem)
+                                    } label: {
+                                        Label(
+                                            app.inVault(sourceID: entry.sourceID, item: entry.work.primaryItem) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                            systemImage: app.inVault(sourceID: entry.sourceID, item: entry.work.primaryItem) ? "bookmark.slash" : "bookmark"
+                                        )
+                                    }
+                                }
                             }
 
                             if !stableRemote.isEmpty {
@@ -4809,6 +4860,17 @@ private struct SourceSearchOverlayView: View {
                                         )
                                     }
                                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                    .contextMenu {
+                                        SourceDownloadContextMenuItems(sourceID: entry.sourceID, work: entry.work)
+                                        Button {
+                                            app.toggleVault(sourceID: entry.sourceID, item: entry.item)
+                                        } label: {
+                                            Label(
+                                                app.inVault(sourceID: entry.sourceID, item: entry.item) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                                systemImage: app.inVault(sourceID: entry.sourceID, item: entry.item) ? "bookmark.slash" : "bookmark"
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5232,6 +5294,17 @@ struct XyrisCardDeck: View {
                         .modifier(ConditionalGlassCard(enabled: !isAccentSurface, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor))
                     }
                     .buttonStyle(TactileCardButtonStyle())
+                    .contextMenu {
+                        SourceDownloadContextMenuItems(sourceID: src.id, item: item, work: work)
+                        Button {
+                            app.toggleVault(sourceID: src.id, item: item)
+                        } label: {
+                            Label(
+                                app.inVault(sourceID: src.id, item: item) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                systemImage: app.inVault(sourceID: src.id, item: item) ? "bookmark.slash" : "bookmark"
+                            )
+                        }
+                    }
                 }
             }
             .padding(.vertical, 6)
@@ -5717,7 +5790,7 @@ private struct SDUIBlock: View {
                     MediaCard(sourceID: source.id, item: item, design: source.design, workOverride: work)
                 }
                 .buttonStyle(TactileCardButtonStyle())
-                .contextMenu { sduiContextMenu(for: item) }
+                .contextMenu { sduiContextMenu(for: item, work: work) }
             }
         case .hero(let itemIDs, let aspectRatio):
             let ratio = max(1.1, min(2.4, aspectRatio ?? 1.72))
@@ -5736,6 +5809,7 @@ private struct SDUIBlock: View {
                                 SDUIHero(item: item, aspectRatio: ratio, workOverride: work)
                             }
                             .buttonStyle(TactileCardButtonStyle())
+                            .contextMenu { sduiContextMenu(for: item, work: work) }
                         }
                     }
                 }
@@ -5821,10 +5895,12 @@ private struct SDUIBlock: View {
             bannerCardView(title: title, subtitle: subtitle, imageURL: imageURL, badge: nil, accentHex: accentHex, itemID: actionItemID)
         case .parallaxBanner(let itemID, let height):
             if let item = app.itemByID(for: source)[itemID], matchesActiveFilter(item) {
+                let work = app.work(forWorkID: item.id, in: source)
                 NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
                     SDUIParallaxBanner(item: item, height: CGFloat(height ?? 126))
                 }
                 .buttonStyle(TactileCardButtonStyle())
+                .contextMenu { sduiContextMenu(for: item, work: work) }
             }
         case .segmentedPills(let categories):
             let pillShape = app.theme.pillShape()
@@ -5915,6 +5991,7 @@ private struct SDUIBlock: View {
                                         .frame(width: 158)
                                 }
                                 .buttonStyle(TactileCardButtonStyle())
+                                .contextMenu { sduiContextMenu(for: work.primaryItem, work: work) }
                             }
                         }
                     }
@@ -5935,6 +6012,7 @@ private struct SDUIBlock: View {
                             MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
                         }
                         .buttonStyle(TactileCardButtonStyle())
+                        .contextMenu { sduiContextMenu(for: work.primaryItem, work: work) }
                         .onAppear {
                             if idx % 8 == 0 {
                                 let end = min(works.count, idx + 14)
@@ -6324,23 +6402,8 @@ private struct SDUIBlock: View {
     }
 
     @ViewBuilder
-    private func sduiContextMenu(for item: CatalogItem) -> some View {
-        let isDownloaded = app.downloads.isDownloaded(sourceID: source.id, itemID: item.id)
-        if item.streamURL != nil {
-            Button {
-                if isDownloaded {
-                    app.downloads.delete(key: OfflineDownloadManager.makeKey(sourceID: source.id, itemID: item.id))
-                    app.showHUD("Đã xoá tệp offline")
-                } else {
-                    app.downloads.download(sourceID: source.id, item: item) { app.showHUD($0) }
-                }
-            } label: {
-                Label(
-                    isDownloaded ? "Xoá bản tải về" : "Tải về offline",
-                    systemImage: isDownloaded ? "trash" : "arrow.down.circle"
-                )
-            }
-        }
+    private func sduiContextMenu(for item: CatalogItem, work: CatalogWork? = nil) -> some View {
+        SourceDownloadContextMenuItems(sourceID: source.id, item: item, work: work)
         if item.kind == .music, let onAddToPlaylist {
             Button {
                 onAddToPlaylist(source.id, item)
@@ -6698,7 +6761,7 @@ struct VaultView: View {
                 switch route {
                 case .item(let source, let id, let chapterIdx):
                     let sid = SourceID(rawValue: source)
-                    if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID),
+                    if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: id)),
                        let item = app.item(sourceID: sid, itemID: id) {
                         PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
                     } else {
@@ -7104,6 +7167,19 @@ struct VaultView: View {
                         .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                    .contextMenu {
+                        if let resolvedItem {
+                            let resolvedWork = resolvedSource.flatMap { app.work(forWorkID: resolvedItem.id, in: $0) }
+                            SourceDownloadContextMenuItems(sourceID: record.sourceID, item: resolvedItem, work: resolvedWork)
+                        }
+                        Button(role: .destructive) {
+                            if let resolvedItem {
+                                app.toggleVault(sourceID: record.sourceID, item: resolvedItem)
+                            }
+                        } label: {
+                            Label("Bỏ lưu khỏi Thư viện", systemImage: "bookmark.slash")
+                        }
+                    }
                 }
             }
         }
@@ -7252,7 +7328,7 @@ struct CollectionDetailView: View {
                                         case .downloading:
                                             app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: ref.sourceID, itemID: item.id))
                                         case .idle, .failed:
-                                            app.downloads.download(sourceID: ref.sourceID, item: item) { app.showHUD($0) }
+                                            app.downloads.download(sourceID: ref.sourceID, item: item, source: app.source(byID: ref.sourceID)) { app.showHUD($0) }
                                         }
                                     } label: {
                                         Group {
@@ -7273,6 +7349,9 @@ struct CollectionDetailView: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(dlStatus == .completed ? "Đã tải offline" : "Tải \(item.title) offline")
                                 }
+                                .contextMenu {
+                                    SourceDownloadContextMenuItems(sourceID: ref.sourceID, item: item)
+                                }
                             } else {
                                 NavigationLink(value: Route.item(ref.sourceID.rawValue, item.id)) {
                                     HStack(spacing: 12) {
@@ -7284,6 +7363,10 @@ struct CollectionDetailView: View {
                                             Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         }
                                     }
+                                }
+                                .contextMenu {
+                                    let resolvedWork = app.source(byID: ref.sourceID).flatMap { app.work(forWorkID: item.id, in: $0) }
+                                    SourceDownloadContextMenuItems(sourceID: ref.sourceID, item: item, work: resolvedWork)
                                 }
                             }
                         } else {
@@ -7609,6 +7692,14 @@ struct RecentsView: View {
                             .padding(.horizontal, 12)
                             .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                         }
+                        .contextMenu {
+                            SourceDownloadContextMenuItems(sourceID: snapshot.ref.sourceID, item: item)
+                            Button(role: .destructive) {
+                                app.removeProgress(for: snapshot.ref)
+                            } label: {
+                                Label("Xoá khỏi Tiến trình", systemImage: "trash")
+                            }
+                        }
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
@@ -7650,7 +7741,7 @@ struct RecentsView: View {
                 switch route {
                 case .item(let source, let id, let chapterIdx):
                     let sid = SourceID(rawValue: source)
-                    if app.source(byID: sid) != nil,
+                    if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: id)),
                        let item = app.item(sourceID: sid, itemID: id) {
                         PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
                     } else {

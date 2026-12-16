@@ -199,6 +199,16 @@ struct MusicPlaylistShelfView: View {
                                     }
                                 }
                                 .buttonStyle(TactileCardButtonStyle())
+                                .contextMenu {
+                                    if !resolved.isEmpty {
+                                        Button {
+                                            HapticTap.light()
+                                            app.downloads.downloadPlaylist(entries: resolved) { app.showHUD($0) }
+                                        } label: {
+                                            Label("Tải toàn bộ Playlist từ nguồn về", systemImage: "arrow.down.circle")
+                                        }
+                                    }
+                                }
 
                                 Text(col.title)
                                     .font(.subheadline.weight(.semibold))
