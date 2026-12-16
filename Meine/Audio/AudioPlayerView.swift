@@ -42,6 +42,44 @@ private enum LyricsSettingsSubSheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// Lock-backed O(1) precomputed `LyricSyncMode` side-table keyed by `LyricTrackOption` identity & payload length,
+/// eliminating repeated full LRC/TTML/YRC parses on `@MainActor` during option sorting.
+private final class LyricOptionSyncModeCache: @unchecked Sendable {
+    static let shared = LyricOptionSyncModeCache()
+
+    private let lock = NSLock()
+    private var modes: [String: LyricSyncMode] = [:]
+
+    private static func key(for opt: LyricTrackOption) -> String {
+        "\(opt.id)|\(opt.formatRaw)|\(opt.isWordSynced ? 1 : 0)|\(opt.inlineText?.utf8.count ?? -1)|\(opt.url?.utf8.count ?? -1)"
+    }
+
+    func store(_ syncMode: LyricSyncMode, for opt: LyricTrackOption) {
+        let k = Self.key(for: opt)
+        lock.lock()
+        if modes.count > 512 {
+            modes.removeAll(keepingCapacity: true)
+        }
+        modes[k] = syncMode
+        lock.unlock()
+    }
+
+    func syncMode(for opt: LyricTrackOption) -> LyricSyncMode? {
+        let k = Self.key(for: opt)
+        lock.lock()
+        let val = modes[k]
+        lock.unlock()
+        return val
+    }
+}
+
+private struct ParsedLyricBatchCandidate: Sendable {
+    var option: LyricTrackOption
+    var lines: [LyricLine]
+    var format: LyricFormat
+    var syncMode: LyricSyncMode
+}
+
 struct AudioPlayerView: View {
     var sourceID: SourceID
     var item: CatalogItem
@@ -6367,6 +6405,10 @@ struct AudioPlayerView: View {
             queueIndex = 0
         }
         rebuildOrder()
+        let appModel = app
+        engine.installedMusicUpstreamsProvider = { [weak appModel] in
+            appModel?.allInstalledMusicUpstreams() ?? []
+        }
         configureRemoteCommands()
 
         let shouldForceResume = app.forceResumeOnPlayerOpen
@@ -6795,6 +6837,7 @@ struct AudioPlayerView: View {
                 hasTranslation: hasTrans,
                 previewLine: preview
             )
+            LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
             added.append(opt)
         }
         guard !added.isEmpty else {
@@ -6872,9 +6915,7 @@ struct AudioPlayerView: View {
         excludingOptionID: String?
     ) -> [LyricLine]? {
         guard !ttmlLines.isEmpty else { return nil }
-        let sortedPeers = availableLyricOptions
-            .filter { $0.id != excludingOptionID }
-            .sorted { optionSyncRank($0) > optionSyncRank($1) }
+        let sortedPeers = sortedLyricOptions(availableLyricOptions.filter { $0.id != excludingOptionID })
         for peer in sortedPeers {
             let peerFmt = LyricFormat(rawValue: peer.formatRaw.lowercased())
             let rawText: String?
@@ -6899,6 +6940,7 @@ struct AudioPlayerView: View {
         optionID: String,
         format: LyricFormat,
         isWordSynced: Bool,
+        syncMode: LyricSyncMode? = nil,
         inlineText: String? = nil,
         hasTranslation: Bool? = nil,
         previewLine: String? = nil
@@ -6916,8 +6958,13 @@ struct AudioPlayerView: View {
         if let previewLine, (updated.previewLine?.isEmpty ?? true) {
             updated.previewLine = previewLine
         }
+        if let syncMode {
+            LyricOptionSyncModeCache.shared.store(syncMode, for: updated)
+        } else if isWordSynced {
+            LyricOptionSyncModeCache.shared.store(.wordSynced, for: updated)
+        }
         availableLyricOptions[idx] = updated
-        availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+        sortLyricOptions(&availableLyricOptions)
     }
 
     private func performLiveHotUpgrade(
@@ -6985,6 +7032,7 @@ struct AudioPlayerView: View {
                 optionID: opt.id,
                 format: finalFormat,
                 isWordSynced: finalSyncMode == .wordSynced,
+                syncMode: finalSyncMode,
                 hasTranslation: finalLines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) },
                 previewLine: finalLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
             )
@@ -7018,6 +7066,7 @@ struct AudioPlayerView: View {
                     optionID: opt.id,
                     format: finalFormat,
                     isWordSynced: finalSyncMode == .wordSynced,
+                    syncMode: finalSyncMode,
                     inlineText: text,
                     hasTranslation: finalLines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) },
                     previewLine: finalLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
@@ -7069,6 +7118,7 @@ struct AudioPlayerView: View {
                                 optionID: opt.id,
                                 format: finalFormat,
                                 isWordSynced: finalSyncMode == .wordSynced,
+                                syncMode: finalSyncMode,
                                 inlineText: decodedHydratedText,
                                 hasTranslation: finalLines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) },
                                 previewLine: finalLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
@@ -7299,9 +7349,17 @@ struct AudioPlayerView: View {
         let fmt = LyricFormat(rawValue: opt.formatRaw.lowercased()) ?? .lrc
         let formatBonus = fmt.syncPriority * 6
         let syncTier: Int = {
+            if opt.isWordSynced { return 200 }
+            if let cachedMode = LyricOptionSyncModeCache.shared.syncMode(for: opt) {
+                switch cachedMode {
+                case .wordSynced: return 200
+                case .lineSynced: return 100
+                case .unsynced: return 0
+                }
+            }
             if let inline = opt.inlineText, !inline.isEmpty {
-                if opt.isWordSynced { return 200 }
                 let parsed = LyricParser.parseWithMode(inline, formatHint: fmt)
+                LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
                 switch parsed.syncMode {
                 case .wordSynced: return 200
                 case .lineSynced: return 100
@@ -7309,16 +7367,16 @@ struct AudioPlayerView: View {
                 }
             }
             if let rawURL = opt.url, rawURL.hasPrefix("inline-lyrics:") {
-                if opt.isWordSynced { return 200 }
                 let text = String(rawURL.dropFirst("inline-lyrics:".count))
                 let parsed = LyricParser.parseWithMode(text, formatHint: fmt)
+                LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
                 switch parsed.syncMode {
                 case .wordSynced: return 200
                 case .lineSynced: return 100
                 case .unsynced: return 0
                 }
             }
-            if opt.isWordSynced || fmt == .krc || fmt == .qrc || fmt == .yrc {
+            if fmt == .krc || fmt == .qrc || fmt == .yrc {
                 return 200
             }
             let lowLabel = opt.label.lowercased()
@@ -7335,6 +7393,18 @@ struct AudioPlayerView: View {
         }()
         let base = syncTier + formatBonus + translationBonus
         return opt.isEmbedded ? max(0, base - 2) : base + 4
+    }
+
+    private func sortedLyricOptions(_ list: [LyricTrackOption]) -> [LyricTrackOption] {
+        guard list.count > 1 else { return list }
+        return list.map { ($0, optionSyncRank($0)) }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+    }
+
+    private func sortLyricOptions(_ list: inout [LyricTrackOption]) {
+        guard list.count > 1 else { return }
+        list = sortedLyricOptions(list)
     }
 
     /// Sub-50ms Offline + Local Sidecar + Remote Drive + 1ms Binary Embedded Lyrics Discovery + Two-Stage Word-Synced Waterfall.
@@ -7412,7 +7482,7 @@ struct AudioPlayerView: View {
             let parsed = LyricParser.parseWithMode(inline, formatHint: tagFormatHint)
             let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
             let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
-            addOption(LyricTrackOption(
+            let inlineOpt = LyricTrackOption(
                 id: "inline:\(track.id)",
                 label: "\(parsed.format.badge) · Có sẵn",
                 formatRaw: parsed.format.rawValue,
@@ -7422,11 +7492,13 @@ struct AudioPlayerView: View {
                 isWordSynced: parsed.syncMode == .wordSynced,
                 hasTranslation: hasTrans,
                 previewLine: preview
-            ))
+            )
+            LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: inlineOpt)
+            addOption(inlineOpt)
         }
 
         // Always sort Word-Synced > Unverified TTML/ELRC URL > Line-Synced > Plain Text!
-        collected.sort { optionSyncRank($0) > optionSyncRank($1) }
+        sortLyricOptions(&collected)
         availableLyricOptions = collected
         if let first = collected.first {
             selectLyricOption(first)
@@ -7458,7 +7530,7 @@ struct AudioPlayerView: View {
                         : TextEncodingDecoder.decode(data)
                     let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
                     let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
-                    return LyricTrackOption(
+                    let opt = LyricTrackOption(
                         id: "offline:\(trackID)",
                         label: "\(parsed.format.badge) · Offline",
                         formatRaw: parsed.format.rawValue,
@@ -7469,11 +7541,13 @@ struct AudioPlayerView: View {
                         hasTranslation: hasTrans,
                         previewLine: preview
                     )
+                    LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
+                    return opt
                 }.value
                 if let offlineOpt, !Task.isCancelled, current.id == trackID {
                     if !availableLyricOptions.contains(where: { $0.id == offlineOpt.id }) {
                         availableLyricOptions.append(offlineOpt)
-                        availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+                        sortLyricOptions(&availableLyricOptions)
                     }
                     let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID })
                     let isImportPinned = currentSelected?.id.hasPrefix("import:") ?? false
@@ -7505,9 +7579,10 @@ struct AudioPlayerView: View {
                     hasTranslation: hasTrans,
                     previewLine: preview
                 )
+                LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: embOpt)
                 if !availableLyricOptions.contains(where: { $0.isEmbedded }) {
                     availableLyricOptions.append(embOpt)
-                    availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+                    sortLyricOptions(&availableLyricOptions)
                 }
                 let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
                 guard !userPinnedLyricOptionForTrack, !isImportPinned else { return }
@@ -7517,7 +7592,7 @@ struct AudioPlayerView: View {
                     if lyricFormat == .ttml,
                        let activeID = selectedLyricOptionID,
                        let fused = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: parsed.lines) {
-                        markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true)
+                        markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true, syncMode: .wordSynced)
                         performLiveHotUpgrade(
                             optionID: activeID,
                             upgradedLines: fused,
@@ -7547,7 +7622,7 @@ struct AudioPlayerView: View {
                         availableLyricOptions.append(diskOpt)
                     }
                 }
-                availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+                sortLyricOptions(&availableLyricOptions)
                 if !userPinnedLyricOptionForTrack,
                    (selectedLyricOptionID == nil || !lyricsAreSynced),
                    let firstDisk = localSidecars.first {
@@ -7668,7 +7743,59 @@ struct AudioPlayerView: View {
                 let resolvedArtist = embeddedArtist ?? track.artist
                 let trackDuration: Double? = (track.duration ?? 0) > 10
                     ? track.duration
-                    : (engine.duration > 10 ? engine.duration : nil)
+                    : ((engine.loadedItemID == track.id && engine.duration > 10) ? engine.duration : nil)
+
+                @MainActor
+                func applyCandidateSelectionIfEligible(
+                    option opt: LyricTrackOption,
+                    lines effectiveLines: [LyricLine],
+                    format parsedFormat: LyricFormat,
+                    syncMode effectiveSyncMode: LyricSyncMode
+                ) -> Bool {
+                    let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
+                    guard !userPinnedLyricOptionForTrack, !isImportPinned else {
+                        return effectiveSyncMode == .wordSynced
+                    }
+
+                    let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID })
+                    if parsedLines.isEmpty || currentSelected == nil || (!lyricsAreSynced && effectiveSyncMode != .unsynced) {
+                        selectLyricOption(opt)
+                        return effectiveSyncMode == .wordSynced
+                    }
+
+                    // Live mid-song hot-upgrade: Stage-2 `.wordSynced` arrives while current active is `.lineSynced`
+                    if lyricSyncMode == .lineSynced && effectiveSyncMode == .wordSynced {
+                        if lyricFormat == .ttml,
+                           let activeID = selectedLyricOptionID,
+                           let fusedActive = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: effectiveLines) {
+                            markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true, syncMode: .wordSynced)
+                            performLiveHotUpgrade(
+                                optionID: activeID,
+                                upgradedLines: fusedActive,
+                                upgradedFormat: .ttml,
+                                upgradedSyncMode: .wordSynced
+                            )
+                        } else {
+                            performLiveHotUpgrade(
+                                optionID: opt.id,
+                                upgradedLines: effectiveLines,
+                                upgradedFormat: parsedFormat,
+                                upgradedSyncMode: .wordSynced
+                            )
+                        }
+                        return true
+                    }
+
+                    if let currentSelected, optionSyncRank(opt) > optionSyncRank(currentSelected) {
+                        performLiveHotUpgrade(
+                            optionID: opt.id,
+                            upgradedLines: effectiveLines,
+                            upgradedFormat: parsedFormat,
+                            upgradedSyncMode: effectiveSyncMode
+                        )
+                    }
+                    return effectiveSyncMode == .wordSynced
+                }
 
                 @MainActor
                 func registerAPILyrics(_ rawText: String, idPrefix: String, sourceLabel: String, explicitFormat: String? = nil) -> Bool {
@@ -7702,56 +7829,19 @@ struct AudioPlayerView: View {
                         hasTranslation: hasTrans,
                         previewLine: preview
                     )
+                    LyricOptionSyncModeCache.shared.store(effectiveSyncMode, for: opt)
                     if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == opt.id }) {
                         availableLyricOptions[existingIdx] = opt
                     } else {
                         availableLyricOptions.append(opt)
                     }
-                    availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
-
-                    let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
-                    guard !userPinnedLyricOptionForTrack, !isImportPinned else {
-                        return effectiveSyncMode == .wordSynced
-                    }
-
-                    let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID })
-                    if parsedLines.isEmpty || currentSelected == nil || (!lyricsAreSynced && effectiveSyncMode != .unsynced) {
-                        selectLyricOption(opt)
-                        return effectiveSyncMode == .wordSynced
-                    }
-
-                    // Live mid-song hot-upgrade: Stage-2 `.wordSynced` arrives while current active is `.lineSynced`
-                    if lyricSyncMode == .lineSynced && effectiveSyncMode == .wordSynced {
-                        if lyricFormat == .ttml,
-                           let activeID = selectedLyricOptionID,
-                           let fusedActive = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: effectiveLines) {
-                            markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true)
-                            performLiveHotUpgrade(
-                                optionID: activeID,
-                                upgradedLines: fusedActive,
-                                upgradedFormat: .ttml,
-                                upgradedSyncMode: .wordSynced
-                            )
-                        } else {
-                            performLiveHotUpgrade(
-                                optionID: opt.id,
-                                upgradedLines: effectiveLines,
-                                upgradedFormat: parsed.format,
-                                upgradedSyncMode: .wordSynced
-                            )
-                        }
-                        return true
-                    }
-
-                    if let currentSelected, optionSyncRank(opt) > optionSyncRank(currentSelected) {
-                        performLiveHotUpgrade(
-                            optionID: opt.id,
-                            upgradedLines: effectiveLines,
-                            upgradedFormat: parsed.format,
-                            upgradedSyncMode: effectiveSyncMode
-                        )
-                    }
-                    return effectiveSyncMode == .wordSynced
+                    sortLyricOptions(&availableLyricOptions)
+                    return applyCandidateSelectionIfEligible(
+                        option: opt,
+                        lines: effectiveLines,
+                        format: parsed.format,
+                        syncMode: effectiveSyncMode
+                    )
                 }
 
                 if track.lyricsURL == nil,
@@ -7789,9 +7879,72 @@ struct AudioPlayerView: View {
                         trackURL: musicSchemeRef,
                         installedUpstreams: installedMusic
                     )
-                    guard !Task.isCancelled, current.id == trackID else { return }
-                    for cand in candidates {
-                        _ = registerAPILyrics(cand.text, idPrefix: cand.id, sourceLabel: cand.label, explicitFormat: cand.formatRaw)
+                    guard !Task.isCancelled, current.id == trackID, !candidates.isEmpty else { return }
+
+                    // Parse & validate all lyric candidates off `@MainActor`, then batch-insert & sort ONCE!
+                    let parsedBatch: [ParsedLyricBatchCandidate] = await Task.detached(priority: .userInitiated) {
+                        var batch: [ParsedLyricBatchCandidate] = []
+                        batch.reserveCapacity(candidates.count)
+                        for cand in candidates {
+                            let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
+                            let parsed = LyricParser.parseWithMode(cand.text, formatHint: hint)
+                            guard !parsed.lines.isEmpty,
+                                  LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: trackDuration) else {
+                                continue
+                            }
+                            let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                            let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
+                            let opt = LyricTrackOption(
+                                id: "\(cand.id):\(trackID)",
+                                label: cand.label,
+                                formatRaw: parsed.format.rawValue,
+                                url: nil,
+                                inlineText: cand.text,
+                                isEmbedded: false,
+                                providerName: cand.label,
+                                isWordSynced: parsed.syncMode == .wordSynced,
+                                hasTranslation: hasTrans,
+                                previewLine: preview
+                            )
+                            LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
+                            batch.append(ParsedLyricBatchCandidate(option: opt, lines: parsed.lines, format: parsed.format, syncMode: parsed.syncMode))
+                        }
+                        return batch
+                    }.value
+                    guard !Task.isCancelled, current.id == trackID, !parsedBatch.isEmpty else { return }
+
+                    // Batch-insert all candidates before running cross-provider fusion & single O(N) sort!
+                    for entry in parsedBatch {
+                        if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == entry.option.id }) {
+                            availableLyricOptions[existingIdx] = entry.option
+                        } else {
+                            availableLyricOptions.append(entry.option)
+                        }
+                    }
+
+                    var finalBatch = parsedBatch
+                    for i in finalBatch.indices {
+                        if finalBatch[i].format == .ttml && finalBatch[i].syncMode == .lineSynced,
+                           let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: finalBatch[i].lines, excludingOptionID: finalBatch[i].option.id) {
+                            finalBatch[i].lines = fused
+                            finalBatch[i].syncMode = .wordSynced
+                            finalBatch[i].option.isWordSynced = true
+                            LyricOptionSyncModeCache.shared.store(.wordSynced, for: finalBatch[i].option)
+                            if let idx = availableLyricOptions.firstIndex(where: { $0.id == finalBatch[i].option.id }) {
+                                availableLyricOptions[idx] = finalBatch[i].option
+                            }
+                        }
+                    }
+
+                    sortLyricOptions(&availableLyricOptions)
+
+                    if let winner = finalBatch.max(by: { optionSyncRank($0.option) < optionSyncRank($1.option) }) {
+                        _ = applyCandidateSelectionIfEligible(
+                            option: winner.option,
+                            lines: winner.lines,
+                            format: winner.format,
+                            syncMode: winner.syncMode
+                        )
                     }
                 }
             }
@@ -7808,7 +7961,7 @@ struct AudioPlayerView: View {
         let resolvedArtist = embeddedArtist ?? track.artist
         let trackDuration: Double? = (track.duration ?? 0) > 10
             ? track.duration
-            : (engine.duration > 10 ? engine.duration : nil)
+            : ((engine.loadedItemID == track.id && engine.duration > 10) ? engine.duration : nil)
         let installedMusic = app.allInstalledMusicUpstreams()
         let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
             : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
@@ -7849,41 +8002,54 @@ struct AudioPlayerView: View {
                 }
             }
             guard current.id == trackID else { return }
-            var added = 0
-            for cand in candidates {
-                let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
-                let parsed = LyricParser.parseWithMode(cand.text, formatHint: hint)
-                guard !parsed.lines.isEmpty else { continue }
-                let optionID = "\(cand.id):\(trackID)"
-                var effectiveLines = parsed.lines
-                var effectiveSyncMode = parsed.syncMode
-                if parsed.format == .ttml && parsed.syncMode == .lineSynced,
-                   let fused = attemptCrossProviderTTMLWordFusion(ttmlLines: parsed.lines, excludingOptionID: optionID) {
-                    effectiveLines = fused
-                    effectiveSyncMode = .wordSynced
+
+            let parsedSearchBatch: [ParsedLyricBatchCandidate] = await Task.detached(priority: .userInitiated) {
+                var out: [ParsedLyricBatchCandidate] = []
+                out.reserveCapacity(candidates.count)
+                for cand in candidates {
+                    let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
+                    let parsed = LyricParser.parseWithMode(cand.text, formatHint: hint)
+                    guard !parsed.lines.isEmpty else { continue }
+                    let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                    let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
+                    let opt = LyricTrackOption(
+                        id: "\(cand.id):\(trackID)",
+                        label: cand.label,
+                        formatRaw: parsed.format.rawValue,
+                        url: nil,
+                        inlineText: cand.text,
+                        isEmbedded: false,
+                        providerName: cand.label,
+                        isWordSynced: parsed.syncMode == .wordSynced,
+                        hasTranslation: hasTrans,
+                        previewLine: preview
+                    )
+                    LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
+                    out.append(ParsedLyricBatchCandidate(option: opt, lines: parsed.lines, format: parsed.format, syncMode: parsed.syncMode))
                 }
-                let preview = effectiveLines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
-                let hasTrans = effectiveLines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
-                let opt = LyricTrackOption(
-                    id: optionID,
-                    label: cand.label,
-                    formatRaw: parsed.format.rawValue,
-                    url: nil,
-                    inlineText: cand.text,
-                    isEmbedded: false,
-                    providerName: cand.label,
-                    isWordSynced: effectiveSyncMode == .wordSynced,
-                    hasTranslation: hasTrans,
-                    previewLine: preview
-                )
-                if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == opt.id }) {
-                    availableLyricOptions[existingIdx] = opt
+                return out
+            }.value
+            guard current.id == trackID else { return }
+
+            var added = 0
+            for item in parsedSearchBatch {
+                if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == item.option.id }) {
+                    availableLyricOptions[existingIdx] = item.option
                 } else {
-                    availableLyricOptions.append(opt)
+                    availableLyricOptions.append(item.option)
                     added += 1
                 }
             }
-            availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+            for item in parsedSearchBatch where item.format == .ttml && item.syncMode == .lineSynced {
+                if let _ = attemptCrossProviderTTMLWordFusion(ttmlLines: item.lines, excludingOptionID: item.option.id),
+                   let idx = availableLyricOptions.firstIndex(where: { $0.id == item.option.id }) {
+                    var upgraded = availableLyricOptions[idx]
+                    upgraded.isWordSynced = true
+                    LyricOptionSyncModeCache.shared.store(.wordSynced, for: upgraded)
+                    availableLyricOptions[idx] = upgraded
+                }
+            }
+            sortLyricOptions(&availableLyricOptions)
             let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
             if parsedLines.isEmpty, let first = availableLyricOptions.first {
                 selectLyricOption(first)
@@ -7895,7 +8061,7 @@ struct AudioPlayerView: View {
                 if lyricFormat == .ttml,
                    let activeID = selectedLyricOptionID,
                    let fused = LyricParser.fuseWordTimingsIntoLineTTML(ttmlLines: parsedLines, wordLines: bestParsed.lines) {
-                    markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true)
+                    markOptionHydratedSyncState(optionID: activeID, format: .ttml, isWordSynced: true, syncMode: .wordSynced)
                     performLiveHotUpgrade(
                         optionID: activeID,
                         upgradedLines: fused,
@@ -7988,6 +8154,24 @@ struct AudioPlayerView: View {
         var title: String?
     }
 
+    nonisolated private static func downsampleEmbeddedArtwork(_ data: Data, maxPixelSize: Int = 1024) -> UIImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                let ui = UIImage(cgImage: cg)
+                return ui.preparingForDisplay() ?? ui
+            }
+        }
+        guard let fallback = UIImage(data: data) else { return nil }
+        return fallback.preparingForDisplay() ?? fallback
+    }
+
     private static func extractEmbeddedMetadata(from asset: AVURLAsset) async -> EmbeddedTrackMetadata {
         var lyrics: String? = (try? await asset.load(.lyrics))
         if let l = lyrics, l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -8003,8 +8187,10 @@ struct AudioPlayerView: View {
                 guard let key = item.commonKey else { continue }
                 switch key {
                 case .commonKeyArtwork:
-                    if artwork == nil, let data = try? await item.load(.dataValue), let img = UIImage(data: data) {
-                        artwork = img
+                    if artwork == nil, let data = try? await item.load(.dataValue), !data.isEmpty {
+                        artwork = await Task.detached(priority: .userInitiated) {
+                            Self.downsampleEmbeddedArtwork(data, maxPixelSize: 1024)
+                        }.value
                     }
                 case .commonKeyArtist:
                     if artist == nil { artist = try? await item.load(.stringValue) }
@@ -8057,6 +8243,10 @@ struct AudioPlayerView: View {
         userPinnedLyricOptionForTrack = false
         app.activeAutomixNextIndex = nil
         engine.cancelAutomix()
+        let appModel = app
+        engine.installedMusicUpstreamsProvider = { [weak appModel] in
+            appModel?.allInstalledMusicUpstreams() ?? []
+        }
 
         let track = current
         let trackID = track.id
@@ -8082,9 +8272,17 @@ struct AudioPlayerView: View {
             }
         }
 
-        // Start artwork immediately (separate image cache/session), while lyrics/metadata run right AFTER `engine.play`
-        // so Phase 4 reuses the NEW track's active streaming `AVURLAsset` instead of racing a 2nd Drive connection!
+        // Start artwork immediately (separate image cache/session).
+        // For `meine-music://` tracks, start `loadLyricsAndMetadata` CONCURRENTLY with `resolveTrackStream`
+        // (Phase 3/4 skip AVURLAsset probing for plugin tracks) so lyrics appear the instant audio begins!
+        // For cloud/local tracks, run lyrics right AFTER `engine.play` so Phase 4 reuses the active streaming `AVURLAsset`.
         loadArtworkAndColors(for: track)
+        let musicSchemeRawEarly: String? = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL)
+            ? track.streamURL
+            : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+        if musicSchemeRawEarly != nil {
+            loadLyricsAndMetadata(for: track)
+        }
 
         playTask = Task {
             let offlineLocal = app.downloads.localMediaURL(sourceID: sid, itemID: trackID)
@@ -8098,9 +8296,8 @@ struct AudioPlayerView: View {
             guard !Task.isCancelled, current.id == trackID else { return }
             var playableItem = track
             var rawDeferredOrigin: URL? = nil
-            let musicSchemeRaw: String? = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL)
-                ? track.streamURL
-                : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+            let musicSchemeRaw = musicSchemeRawEarly
+            let installedMusicSnapshot = app.allInstalledMusicUpstreams()
 
             if let cachedLocal {
                 playableItem.streamURL = cachedLocal.absoluteString
@@ -8338,14 +8535,16 @@ struct AudioPlayerView: View {
                 replayGain: spoken ? false : replayGainEnabled,
                 sourceIDKey: sid.rawValue,
                 alreadyResolved: true,
-                deferredOriginURL: rawDeferredOrigin
+                deferredOriginURL: rawDeferredOrigin,
+                installedMusicUpstreams: installedMusicSnapshot
             ) { msg in
                 app.showHUD(msg)
             }
             updateNowPlaying()
-            // Preserve `meine-music://track` reference for Phase 5 owning-plugin lyrics resolution!
-            let lyricsTarget: CatalogItem = musicSchemeRaw != nil ? track : playableItem
-            loadLyricsAndMetadata(for: lyricsTarget)
+            // `meine-music://` tracks already started `loadLyricsAndMetadata(for: track)` concurrently with `resolveTrackStream`!
+            if musicSchemeRaw == nil {
+                loadLyricsAndMetadata(for: playableItem)
+            }
             scheduleBackgroundCacheAndPrefetch(currentTrack: playableItem, sourceIDKey: sid.rawValue)
         }
     }
@@ -10233,6 +10432,8 @@ final class AudioPlaybackEngine {
     @ObservationIgnored var onTrackDidFinish: (() -> Void)?
     @ObservationIgnored var onHUDMessage: ((String) -> Void)?
     @ObservationIgnored var onRefreshExpiredCloudItem: ((_ sourceIDKey: String, _ itemID: String, _ titleHint: String?) async -> CatalogItem?)?
+    @ObservationIgnored var installedMusicUpstreamsProvider: (() -> [UpstreamDescriptor])?
+    @ObservationIgnored private var lastInstalledMusicUpstreams: [UpstreamDescriptor] = []
     @ObservationIgnored private var activeDSPProcessor = MeineAudioDSPProcessor()
 
     @ObservationIgnored private var player: AVPlayer?
@@ -10911,12 +11112,16 @@ final class AudioPlaybackEngine {
         sourceIDKey: String? = nil,
         alreadyResolved: Bool = false,
         deferredOriginURL: URL? = nil,
+        installedMusicUpstreams: [UpstreamDescriptor]? = nil,
         hud: (String) -> Void
     ) {
         let preserveKey: String? = alreadyResolved
             ? item.streamURL.flatMap(MediaLocator.url).map { CloudMediaChunkBuffer.canonicalKey(for: $0) }
             : nil
         stop(preservingStreamKey: preserveKey)
+        if let installedMusicUpstreams {
+            self.lastInstalledMusicUpstreams = installedMusicUpstreams
+        }
         self.lastPlaybackErrorMessage = nil
         self.didAttemptDeferredRefresh = false
         self.didAttemptSourceRefresh = false
@@ -11076,54 +11281,46 @@ final class AudioPlaybackEngine {
             return
         }
 
-        do {
-            let localURL = try previewURL(for: item)
-            let gen = engineGeneration
-            let proc = makeFreshDSPProcessor(forEngine: true)
-            let rate = effectiveVarispeedRate
-            isBuffering = true
-            localEngineStartTask = Task { [weak self] in
-                guard let self else { return }
+        let gen = engineGeneration
+        let proc = makeFreshDSPProcessor(forEngine: true)
+        let rate = effectiveVarispeedRate
+        isBuffering = true
+        localEngineStartTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let localURL = try await self.resolveLocalOrPreviewURL(for: item)
+                guard !Task.isCancelled, self.engineGeneration == gen else { return }
                 if localURL.isFileURL {
                     _ = await LocalFileAccessHelper.ensureLocalReady(localURL, timeoutSeconds: 15)
                     guard !Task.isCancelled, self.engineGeneration == gen else { return }
                 }
-                do {
-                    let prepared = try await prepareRingEngineAsync(
-                        url: localURL,
-                        seek: seek,
-                        replayGain: replayGain,
-                        processor: proc,
-                        rate: rate
-                    )
-                    guard !Task.isCancelled, self.engineGeneration == gen else {
-                        prepared.core.close()
-                        return
-                    }
-                    try self.commitPreparedRingEngine(prepared, url: localURL, seek: seek, autoPlay: true)
-                } catch {
-                    guard !Task.isCancelled, self.engineGeneration == gen else { return }
-                    self.isBuffering = false
-                    self.log("ENGINE_ERR", "RingEngine open failed: \(error.localizedDescription)")
-                    #if canImport(VLCKitSPM)
-                    if let url {
-                        self.startVLC(url: url, seek: seek, bands: bands, bass: bass)
-                        return
-                    }
-                    #endif
-                    self.playing = false
-                    let msg = "Không phát được tệp âm thanh: \(error.localizedDescription)"
-                    self.lastPlaybackErrorMessage = msg
-                    self.onHUDMessage?(msg)
+                let prepared = try await prepareRingEngineAsync(
+                    url: localURL,
+                    seek: seek,
+                    replayGain: replayGain,
+                    processor: proc,
+                    rate: rate
+                )
+                guard !Task.isCancelled, self.engineGeneration == gen else {
+                    prepared.core.close()
+                    return
                 }
+                try self.commitPreparedRingEngine(prepared, url: localURL, seek: seek, autoPlay: true)
+            } catch {
+                guard !Task.isCancelled, self.engineGeneration == gen else { return }
+                self.isBuffering = false
+                self.log("ENGINE_ERR", "RingEngine open failed: \(error.localizedDescription)")
+                #if canImport(VLCKitSPM)
+                if let url {
+                    self.startVLC(url: url, seek: seek, bands: bands, bass: bass)
+                    return
+                }
+                #endif
+                self.playing = false
+                let msg = "Không phát được tệp âm thanh: \(error.localizedDescription)"
+                self.lastPlaybackErrorMessage = msg
+                self.onHUDMessage?(msg)
             }
-        } catch {
-            isBuffering = false
-            playing = false
-            let msg = "Không mở được tệp âm thanh: \(error.localizedDescription)"
-            lastPlaybackErrorMessage = msg
-            log("ENGINE_ERR", "Local audio open failed: \(error.localizedDescription)")
-            hud(msg)
         }
     }
 
@@ -11543,10 +11740,11 @@ final class AudioPlaybackEngine {
                 self.didAttemptDeferredRefresh = true
                 self.log("FAILOVER", "Refreshing expired meine-music:// track stream")
                 let preferredQ = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
+                let installedMusic = self.installedMusicUpstreamsProvider?() ?? self.lastInstalledMusicUpstreams
                 if let refreshed = await MeineMusicUpstreamEngine.resolveTrackStream(
                     trackURL: deferredURL.absoluteString,
                     preferredQuality: preferredQ,
-                    installedUpstreams: [],
+                    installedUpstreams: installedMusic,
                     forceRefresh: true
                 ), let freshURL = MediaLocator.url(for: refreshed.streamURL) {
                     guard !Task.isCancelled, self.streamGeneration == generation else { return }
@@ -12482,17 +12680,20 @@ final class AudioPlaybackEngine {
         return (max(rms, 0.001), max(peak, 0.001))
     }
 
-    private func previewURL(for item: CatalogItem) throws -> URL {
+    private func resolveLocalOrPreviewURL(for item: CatalogItem) async throws -> URL {
         if let string = item.streamURL, let url = MediaLocator.url(for: string), url.isFileURL {
             return url
         }
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let url = caches.appendingPathComponent("meine-tone-v2-\(item.id).wav")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            try ToneSynth.writePreviewWAV(to: url)
-        }
-        return url
+        let itemID = item.id
+        return try await Task.detached(priority: .userInitiated) {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            let url = caches.appendingPathComponent("meine-tone-v2-\(itemID).wav")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try ToneSynth.writePreviewWAV(to: url)
+            }
+            return url
+        }.value
     }
 
     private func fallbackPlayer(seek: Double) {

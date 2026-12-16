@@ -3405,8 +3405,26 @@ struct HomeView: View {
                         let prefetchStart = lastIdx + 1
                         let prefetchEnd = min(works.count, prefetchStart + 10)
                         if prefetchStart < prefetchEnd {
-                            let nextCovers = works[prefetchStart..<prefetchEnd].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
-                            CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 380)
+                            var heroCovers: [String] = []
+                            var regularCovers: [String] = []
+                            for idx in prefetchStart..<prefetchEnd {
+                                guard let cover = works[idx].coverURL ?? works[idx].primaryItem.coverURL, !cover.isEmpty else { continue }
+                                let chunkStart = (idx / 5) * 5
+                                let chunkLen = min(5, works.count - chunkStart)
+                                let posInChunk = idx - chunkStart
+                                let isHeroTile = (posInChunk == 0 && (chunkLen == 1 || chunkLen >= 3)) || (posInChunk == 3 && chunkLen == 4)
+                                if isHeroTile {
+                                    heroCovers.append(cover)
+                                } else {
+                                    regularCovers.append(cover)
+                                }
+                            }
+                            if !heroCovers.isEmpty {
+                                CoverImagePipeline.prefetch(urls: heroCovers, maxPixelSize: 520)
+                            }
+                            if !regularCovers.isEmpty {
+                                CoverImagePipeline.prefetch(urls: regularCovers, maxPixelSize: 340)
+                            }
                         }
                         if let onPrefetchIndex {
                             onPrefetchIndex(lastIdx, works.count)
@@ -7181,7 +7199,7 @@ struct CollectionDetailView: View {
                                         }
                                     } label: {
                                         HStack(spacing: 12) {
-                                            CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
+                                            CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol, maxPixelSize: 144)
                                                 .frame(width: 40, height: 40)
                                                 .background(app.theme.chipUnselectedFill)
                                                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))

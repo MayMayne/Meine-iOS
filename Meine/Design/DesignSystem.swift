@@ -6339,6 +6339,14 @@ private actor CoverImageCoordinator {
         }
     }
 
+    private func recordTransportNegativeFailure(urlString: String) {
+        negativeCache[urlString] = Date().addingTimeInterval(30) // 30s transport-error backoff so dead hosts don't stall scrolling
+        if negativeCache.count > 512 {
+            let now = Date()
+            negativeCache = negativeCache.filter { $0.value > now }
+        }
+    }
+
     private func canAcquire(isPrefetch: Bool, isDrive: Bool) -> Bool {
         if isDrive && driveActiveSlots >= maxDriveConcurrent { return false }
         if isPrefetch {
@@ -6550,8 +6558,8 @@ private actor CoverImageCoordinator {
                 if let loaded {
                     CoverImagePipeline.storeMemory(loaded, for: memKey)
                     Task.detached(priority: .utility) {
-                        if let jpg = loaded.jpegData(compressionQuality: 0.84) {
-                            ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
+                        if let encoded = CoverImagePipeline.encodeForDiskCache(loaded) {
+                            ThumbnailDiskCache.write(encoded, urlString: urlString, bucket: bucket)
                         }
                     }
                     return .loaded(loaded)
@@ -6570,8 +6578,8 @@ private actor CoverImageCoordinator {
                 if let loaded {
                     CoverImagePipeline.storeMemory(loaded, for: memKey)
                     Task.detached(priority: .utility) {
-                        if let jpg = loaded.jpegData(compressionQuality: 0.84) {
-                            ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
+                        if let encoded = CoverImagePipeline.encodeForDiskCache(loaded) {
+                            ThumbnailDiskCache.write(encoded, urlString: urlString, bucket: bucket)
                         }
                     }
                     return .loaded(loaded)
@@ -6591,7 +6599,7 @@ private actor CoverImageCoordinator {
                 return .permanentFailure
             }
             func makeCoverRequest(for target: URL) -> URLRequest {
-                var req = URLRequest(url: target, timeoutInterval: 20)
+                var req = URLRequest(url: target, timeoutInterval: 12)
                 req.cachePolicy = .returnCacheDataElseLoad
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
@@ -6601,12 +6609,34 @@ private actor CoverImageCoordinator {
                    let inferredRef = LiveMangaSourceEngine.inferredCDNReferer(for: target) {
                     req.setValue(inferredRef, forHTTPHeaderField: "Referer")
                 }
+                MeineFastCDN.applyFastTransport(to: &req)
                 return req
             }
 
             var req = makeCoverRequest(for: effectiveURL)
-            guard var (data, resp) = try? await MeineNetwork.imageSession.data(for: req),
-                  var httpResp = resp as? HTTPURLResponse else {
+            var data: Data
+            var httpResp: HTTPURLResponse
+            do {
+                let (d, r) = try await MeineNetwork.imageSession.data(for: req)
+                guard let h = r as? HTTPURLResponse else {
+                    return .cancelledOrDeferred
+                }
+                data = d
+                httpResp = h
+                SharedDeadHostCache.shared.recordHealthyHost(effectiveURL.host)
+            } catch {
+                if !Task.isCancelled {
+                    let nsErr = error as NSError
+                    let isCancelOrOffline = nsErr.domain == NSURLErrorDomain && (
+                        nsErr.code == NSURLErrorCancelled
+                        || nsErr.code == NSURLErrorNotConnectedToInternet
+                        || nsErr.code == NSURLErrorDataNotAllowed
+                    )
+                    if !isCancelOrOffline {
+                        await self.recordTransportNegativeFailure(urlString: urlString)
+                        SharedDeadHostCache.shared.recordTransportError(error, for: effectiveURL)
+                    }
+                }
                 return .cancelledOrDeferred
             }
             if isDeferredCloud && (httpResp.statusCode == 401 || httpResp.statusCode == 403 || httpResp.statusCode == 410),
@@ -6642,8 +6672,8 @@ private actor CoverImageCoordinator {
             if let decoded {
                 CoverImagePipeline.storeMemory(decoded, for: memKey)
                 Task.detached(priority: .utility) {
-                    if let jpg = decoded.jpegData(compressionQuality: 0.84) {
-                        ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
+                    if let encoded = CoverImagePipeline.encodeForDiskCache(decoded) {
+                        ThumbnailDiskCache.write(encoded, urlString: urlString, bucket: bucket)
                     }
                 }
                 return .loaded(decoded)
@@ -6762,6 +6792,21 @@ enum CoverImagePipeline {
     static func storeMemory(_ image: UIImage, for key: String) {
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         memoryCache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+
+    /// Encodes thumbnails as JPEG when opaque and preserves lossless PNG alpha channel when transparent.
+    static func encodeForDiskCache(_ image: UIImage) -> Data? {
+        if let cg = image.cgImage {
+            switch cg.alphaInfo {
+            case .none, .noneSkipLast, .noneSkipFirst:
+                return image.jpegData(compressionQuality: 0.84)
+            case .premultipliedFirst, .premultipliedLast, .first, .last, .alphaOnly:
+                return image.pngData() ?? image.jpegData(compressionQuality: 0.84)
+            @unknown default:
+                return image.jpegData(compressionQuality: 0.84)
+            }
+        }
+        return image.jpegData(compressionQuality: 0.84)
     }
 
     static func downsample(data: Data, maxPixelSize: Int = 512) -> UIImage? {

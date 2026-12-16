@@ -214,6 +214,7 @@ enum IPTVExtendedParser {
         var epgURLs: [String] = []
         var seenEPGURLs = Set<String>()
         var perStreamHeaders: [String: [String: String]] = [:]
+        var defaultHeaderOrigins = Set<String>()
 
         var pendingTitle: String?
         var pendingLogo: String?
@@ -342,15 +343,30 @@ enum IPTVExtendedParser {
 
             guard let resolved = resolvedURL, !resolved.isEmpty else { return }
 
-            var mergedHdrs = defaultHeaders
-            for (k, v) in pendingHeaders { mergedHdrs[k] = v }
-            for (k, v) in pipeHdrs { mergedHdrs[k] = v }
-            if !mergedHdrs.isEmpty {
+            let parsedURL = URL(string: resolved)
+            let hasPerChannelHeaders = !pendingHeaders.isEmpty || !pipeHdrs.isEmpty
+            let mergedHdrs: [String: String]
+            if hasPerChannelHeaders {
+                var combined = defaultHeaders
+                for (k, v) in pendingHeaders { combined[k] = v }
+                for (k, v) in pipeHdrs { combined[k] = v }
+                mergedHdrs = combined
                 perStreamHeaders[resolved] = mergedHdrs
                 registerStreamHeaders(mergedHdrs, forStreamURL: resolved)
+            } else if !defaultHeaders.isEmpty {
+                mergedHdrs = defaultHeaders
+                perStreamHeaders[resolved] = defaultHeaders
+                if let u = parsedURL,
+                   let scheme = u.scheme?.lowercased(),
+                   (scheme == "http" || scheme == "https"),
+                   let host = u.host?.lowercased(), !host.isEmpty {
+                    let portSuffix = u.port.map { ":\($0)" } ?? ""
+                    defaultHeaderOrigins.insert("\(scheme)://\(host)\(portSuffix)")
+                }
+            } else {
+                mergedHdrs = [:]
             }
 
-            let parsedURL = URL(string: resolved)
             let title = (pendingTitle?.isEmpty == false)
                 ? pendingTitle!
                 : (parsedURL?.lastPathComponent ?? "Kênh \(items.count + 1)")
@@ -435,6 +451,19 @@ enum IPTVExtendedParser {
             if items.count >= maxItems {
                 stopParsing = true
                 stop = true
+            }
+        }
+
+        if !defaultHeaders.isEmpty {
+            if let origin,
+               let scheme = origin.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               let host = origin.host?.lowercased(), !host.isEmpty {
+                let portSuffix = origin.port.map { ":\($0)" } ?? ""
+                defaultHeaderOrigins.insert("\(scheme)://\(host)\(portSuffix)")
+            }
+            for originPrefix in defaultHeaderOrigins {
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: originPrefix, headers: defaultHeaders)
             }
         }
 
@@ -793,6 +822,34 @@ enum XtreamCodesEngine {
         )
     }
 
+    private actor CatalogCache {
+        static let shared = CatalogCache()
+        private let ttl: TimeInterval = 5 * 60
+        private var entries: [String: (items: [CatalogItem], fetchedAt: Date)] = [:]
+
+        func get(_ key: String) -> [CatalogItem]? {
+            guard let entry = entries[key] else { return nil }
+            if Date().timeIntervalSince(entry.fetchedAt) < ttl {
+                return entry.items
+            }
+            entries.removeValue(forKey: key)
+            return nil
+        }
+
+        func set(_ items: [CatalogItem], forKey key: String) {
+            guard !items.isEmpty else { return }
+            let now = Date()
+            if entries.count >= 12 {
+                entries = entries.filter { now.timeIntervalSince($0.value.fetchedAt) < ttl }
+                if entries.count >= 12,
+                   let oldestKey = entries.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+                    entries.removeValue(forKey: oldestKey)
+                }
+            }
+            entries[key] = (items, now)
+        }
+    }
+
     static func fetchCatalog(upstreamID: String, config: JSONValue, sourceIDKey: String = "") async -> (items: [CatalogItem], error: String?) {
         guard let rawServer = config["serverURL"]?.string ?? config["url"]?.string, !rawServer.isEmpty else {
             return ([], "Thiếu địa chỉ máy chủ Xtream Codes.")
@@ -838,6 +895,16 @@ enum XtreamCodesEngine {
         let encPass = percentEncodePathComponent(pass)
         let includeVOD = config["includeVOD"]?.bool ?? true
         let includeSeries = config["includeSeries"]?.bool ?? true
+
+        let passSig = String(StableHash.sha256Hex(of: pass).prefix(8))
+        let cacheKey = "\(upstreamID)|\(server)|\(user)|\(passSig)|\(includeVOD)|\(includeSeries)|\(sourceIDKey)"
+        if let cachedItems = await CatalogCache.shared.get(cacheKey), !cachedItems.isEmpty {
+            let epgURL = buildEPGURL(server: server, user: user, pass: pass)
+            Task.detached(priority: .utility) {
+                await IPTVEPGStore.shared.loadIfNeeded(epgURLString: epgURL)
+            }
+            return (cachedItems, nil)
+        }
 
         // Fetch Live + VOD + Series categories & streams concurrently as Sendable Data? for Swift 6 safety!
         async let liveCatsData = fetchRawData(server: server, user: user, pass: pass, action: "get_live_categories")
@@ -949,6 +1016,7 @@ enum XtreamCodesEngine {
         if items.isEmpty {
             return ([], "Không lấy được kênh từ Xtream Codes (kiểm tra Server / Username / Password).")
         }
+        await CatalogCache.shared.set(items, forKey: cacheKey)
         return (items, nil)
     }
 
@@ -982,6 +1050,7 @@ enum XtreamCodesEngine {
         req.timeoutInterval = 22
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         CloudHTTPAuthRegistry.shared.apply(to: &req)
+        MeineFastCDN.applyFastTransport(to: &req)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
@@ -1067,6 +1136,7 @@ enum XtreamCodesEngine {
         req.timeoutInterval = 12
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         CloudHTTPAuthRegistry.shared.apply(to: &req)
+        MeineFastCDN.applyFastTransport(to: &req)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
             return nil
@@ -1087,9 +1157,11 @@ actor IPTVEPGStore {
 
     private var programsByChannel: [String: [IPTVEPGProgram]] = [:]
     private var loadedAtByURL: [String: Date] = [:]
+    private var failedAtByURL: [String: Date] = [:]
     private var inFlight: [String: Task<Void, Never>] = [:]
+    private static let negativeFailureTTL: TimeInterval = 10 * 60
 
-    private static func diskCacheURL(for urlString: String) -> URL? {
+    nonisolated private static func diskCacheURL(for urlString: String) -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
@@ -1102,8 +1174,33 @@ actor IPTVEPGStore {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        for clean in rawEntries {
-            await loadSingleIfNeeded(clean)
+        var seen = Set<String>()
+        let uniqueEntries = rawEntries.filter { seen.insert($0).inserted }
+        guard !uniqueEntries.isEmpty else { return }
+        if uniqueEntries.count == 1 {
+            await loadSingleIfNeeded(uniqueEntries[0])
+            return
+        }
+        let maxConcurrent = 3
+        await withTaskGroup(of: Void.self) { group in
+            var nextIdx = 0
+            let initialCount = min(maxConcurrent, uniqueEntries.count)
+            while nextIdx < initialCount {
+                let entry = uniqueEntries[nextIdx]
+                nextIdx += 1
+                group.addTask {
+                    await self.loadSingleIfNeeded(entry)
+                }
+            }
+            while await group.next() != nil {
+                if nextIdx < uniqueEntries.count {
+                    let entry = uniqueEntries[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        await self.loadSingleIfNeeded(entry)
+                    }
+                }
+            }
         }
     }
 
@@ -1112,34 +1209,61 @@ actor IPTVEPGStore {
         if let last = loadedAtByURL[clean], Date().timeIntervalSince(last) < 2 * 3600 {
             return
         }
-        // Check 2-hour warm disk cache first so cold restarts display EPG instantly with 0 network RTT!
-        if let cacheFile = Self.diskCacheURL(for: clean),
-           let cachedData = try? Data(contentsOf: cacheFile),
-           let cached = try? JSONDecoder().decode(DiskEPGCache.self, from: cachedData),
-           Date().timeIntervalSince(cached.savedAt) < 2 * 3600,
-           !cached.programsByChannel.isEmpty {
-            merge(cached.programsByChannel, forURL: clean)
-            return
+        if let failedAt = failedAtByURL[clean] {
+            if Date().timeIntervalSince(failedAt) < Self.negativeFailureTTL {
+                return
+            }
+            failedAtByURL.removeValue(forKey: clean)
         }
         if let existing = inFlight[clean] {
             await existing.value
             return
         }
-        let task = Task<Void, Never> {
+        let cacheFile = Self.diskCacheURL(for: clean)
+        // Offload ALL disk read/decode, network, 48 MB gunzip, XMLTV parse, and disk write off the actor executor
+        // so `nowAndNext` / `nowAndNextBatch` lookups never stall during EPG refreshes!
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // 1) Check 2-hour warm disk cache off-actor so cold restarts display EPG instantly with 0 network RTT!
+            if let cacheFile,
+               let cachedData = try? Data(contentsOf: cacheFile),
+               let cached = try? JSONDecoder().decode(DiskEPGCache.self, from: cachedData),
+               Date().timeIntervalSince(cached.savedAt) < 2 * 3600,
+               !cached.programsByChannel.isEmpty {
+                await self.merge(cached.programsByChannel, forURL: clean)
+                return
+            }
+
             var fetchedData: Data? = nil
+            var shouldTryWebViewFallback = false
             var req = URLRequest(url: url)
             req.timeoutInterval = 22
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            if let (d, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               let status = (resp as? HTTPURLResponse)?.statusCode,
-               (200..<300).contains(status),
-               d.count <= 28 * 1024 * 1024 {
-                let prefix = String(decoding: d.prefix(2048), as: UTF8.self)
-                if !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: prefix, title: "") {
-                    fetchedData = d
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            MeineFastCDN.applyFastTransport(to: &req)
+
+            do {
+                let (d, resp) = try await MeineNetwork.apiSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    let status = http.statusCode
+                    if (200..<300).contains(status), d.count <= 28 * 1024 * 1024 {
+                        let prefix = String(decoding: d.prefix(2048), as: UTF8.self)
+                        if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: prefix, title: "") {
+                            shouldTryWebViewFallback = true
+                        } else {
+                            fetchedData = d
+                        }
+                    } else if status == 403 || status == 503 || http.value(forHTTPHeaderField: "cf-mitigated") != nil {
+                        shouldTryWebViewFallback = true
+                    }
                 }
+            } catch {
+                // Never escalate generic timeouts / DNS errors / dead hosts to HeadlessWebViewFetcher!
+                shouldTryWebViewFallback = false
             }
-            if fetchedData == nil {
+
+            // Strictly gate WebView fallback to HTTP 403/503/Cloudflare challenges (NEVER 404s or timeouts!)
+            if fetchedData == nil && shouldTryWebViewFallback && !Task.isCancelled {
                 if let cfData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: url, timeout: 14.0),
                    cfData.count <= 28 * 1024 * 1024 {
                     fetchedData = cfData
@@ -1149,14 +1273,26 @@ actor IPTVEPGStore {
                     fetchedData = d
                 }
             }
-            guard let rawData = fetchedData, rawData.count <= 28 * 1024 * 1024 else { return }
+
+            guard !Task.isCancelled else { return }
+            guard let rawData = fetchedData, rawData.count <= 28 * 1024 * 1024 else {
+                await self.recordFailure(forURL: clean)
+                return
+            }
+
             let decompressed = IPTVExtendedParser.gunzipIfNeeded(rawData, maxOutputBytes: 48 * 1024 * 1024)
             let rawText = String(data: decompressed, encoding: .utf8) ?? String(data: decompressed, encoding: .isoLatin1) ?? ""
-            guard rawText.contains("<programme") else { return }
+            guard rawText.range(of: "<programme", options: .caseInsensitive) != nil else {
+                await self.recordFailure(forURL: clean)
+                return
+            }
             let parsed = Self.parseXMLTVWindow(rawText)
-            guard !parsed.isEmpty else { return }
-            self.merge(parsed, forURL: clean)
-            if let cacheFile = Self.diskCacheURL(for: clean),
+            guard !parsed.isEmpty else {
+                await self.recordFailure(forURL: clean)
+                return
+            }
+            await self.merge(parsed, forURL: clean)
+            if let cacheFile,
                let encoded = try? JSONEncoder().encode(DiskEPGCache(savedAt: Date(), programsByChannel: parsed)) {
                 try? encoded.write(to: cacheFile, options: .atomic)
             }
@@ -1166,11 +1302,20 @@ actor IPTVEPGStore {
         inFlight.removeValue(forKey: clean)
     }
 
+    private func recordFailure(forURL url: String) {
+        let now = Date()
+        if failedAtByURL.count > 256 {
+            failedAtByURL = failedAtByURL.filter { now.timeIntervalSince($0.value) < Self.negativeFailureTTL }
+        }
+        failedAtByURL[url] = now
+    }
+
     private func merge(_ map: [String: [IPTVEPGProgram]], forURL url: String) {
         for (ch, list) in map {
             programsByChannel[ch] = list
         }
         loadedAtByURL[url] = Date()
+        failedAtByURL.removeValue(forKey: url)
     }
 
     func nowAndNext(tvgID: String?, channelName: String, at now: Date = Date()) -> (current: IPTVEPGProgram?, next: IPTVEPGProgram?) {
@@ -1203,54 +1348,219 @@ actor IPTVEPGStore {
         return out
     }
 
-    /// Parses XMLTV `<programme>` entries overlapping `[now - 1h, now + 6h]` for fast, low-RAM live EPG lookup.
+    /// Fast single-pass UTF-8 `<programme` scanner overlapping `[now - 1h, now + 6h]` with zero backtracking regexes.
+    /// Validates `start`/`stop` timestamps directly on raw bytes and skips out-of-window programmes before ever scanning `<title>`/`<desc>`.
     nonisolated static func parseXMLTVWindow(_ xml: String, referenceDate now: Date = Date()) -> [String: [IPTVEPGProgram]] {
-        guard let progRx = try? NSRegularExpression(
-            pattern: #"(?is)<programme\s+([^>]+)>(.*?)</programme>"#
-        ),
-              let titleRx = try? NSRegularExpression(pattern: #"(?is)<title\b[^>]*>(.*?)</title>"#),
-              let descRx = try? NSRegularExpression(pattern: #"(?is)<desc\b[^>]*>(.*?)</desc>"#),
-              let attrRx = try? NSRegularExpression(pattern: #"([a-zA-Z0-9_-]+)=["']([^"']+)["']"#) else {
-            return [:]
-        }
-
+        guard !xml.isEmpty else { return [:] }
         let windowStart = now.addingTimeInterval(-3600)
         let windowEnd = now.addingTimeInterval(6 * 3600)
-        let ns = xml as NSString
-        let matches = progRx.matches(in: xml, range: NSRange(location: 0, length: ns.length))
-        var result: [String: [IPTVEPGProgram]] = [:]
 
-        for m in matches where m.numberOfRanges >= 3 {
-            let attrStr = ns.substring(with: m.range(at: 1))
-            let aNS = attrStr as NSString
-            var startStr = "", stopStr = "", channel = ""
-            for am in attrRx.matches(in: attrStr, range: NSRange(location: 0, length: aNS.length)) where am.numberOfRanges >= 3 {
-                let k = aNS.substring(with: am.range(at: 1)).lowercased()
-                let v = aNS.substring(with: am.range(at: 2))
-                if k == "start" { startStr = v }
-                else if k == "stop" { stopStr = v }
-                else if k == "channel" { channel = v.lowercased() }
-            }
-            guard !channel.isEmpty,
-                  let startDate = parseXMLTVDate(startStr),
-                  let stopDate = parseXMLTVDate(stopStr),
-                  stopDate >= windowStart && startDate <= windowEnd else { continue }
+        var mutableXML = xml
+        var result: [String: [IPTVEPGProgram]] = mutableXML.withUTF8 { buf in
+            let count = buf.count
+            guard count >= 20 else { return [:] }
 
-            let body = ns.substring(with: m.range(at: 2))
-            let bNS = body as NSString
-            guard let tm = titleRx.firstMatch(in: body, range: NSRange(location: 0, length: bNS.length)), tm.numberOfRanges >= 2 else {
-                continue
-            }
-            let title = HTMLParser.decodeEntities(bNS.substring(with: tm.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { continue }
-
-            var desc: String? = nil
-            if let dm = descRx.firstMatch(in: body, range: NSRange(location: 0, length: bNS.length)), dm.numberOfRanges >= 2 {
-                let rawD = HTMLParser.decodeEntities(bNS.substring(with: dm.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !rawD.isEmpty { desc = rawD }
+            @inline(__always)
+            func asciiLower(_ b: UInt8) -> UInt8 {
+                (b >= 65 && b <= 90) ? (b &+ 32) : b
             }
 
-            result[channel, default: []].append(IPTVEPGProgram(channelID: channel, title: title, description: desc, start: startDate, stop: stopDate))
+            @inline(__always)
+            func isWS(_ b: UInt8) -> Bool {
+                b == 32 || b == 9 || b == 10 || b == 13
+            }
+
+            @inline(__always)
+            func matchesLiteralCI(_ pos: Int, _ lit: StaticString) -> Bool {
+                let litLen = lit.utf8CodeUnitCount
+                guard pos + litLen <= count else { return false }
+                let litPtr = lit.utf8Start
+                for k in 0..<litLen {
+                    if asciiLower(buf[pos + k]) != litPtr[k] { return false }
+                }
+                return true
+            }
+
+            @inline(__always)
+            func matchesSliceCI(_ start: Int, _ end: Int, _ lit: StaticString) -> Bool {
+                let litLen = lit.utf8CodeUnitCount
+                guard end - start == litLen else { return false }
+                let litPtr = lit.utf8Start
+                for k in 0..<litLen {
+                    if asciiLower(buf[start + k]) != litPtr[k] { return false }
+                }
+                return true
+            }
+
+            func findTagEnd(from start: Int, limit: Int) -> Int? {
+                var i = start
+                var quote: UInt8 = 0
+                while i < limit {
+                    let b = buf[i]
+                    if quote != 0 {
+                        if b == quote { quote = 0 }
+                    } else if b == 34 || b == 39 { // '"' or '\''
+                        quote = b
+                    } else if b == 62 { // '>'
+                        return i
+                    }
+                    i += 1
+                }
+                return nil
+            }
+
+            func findClosingTag(_ tag: StaticString, from start: Int, limit: Int) -> (tagStart: Int, afterTag: Int)? {
+                let tagLen = tag.utf8CodeUnitCount
+                var i = start
+                while i + tagLen + 3 <= limit {
+                    if buf[i] == 60 && buf[i + 1] == 47 && matchesLiteralCI(i + 2, tag) {
+                        var j = i + 2 + tagLen
+                        while j < limit && isWS(buf[j]) { j += 1 }
+                        if j < limit && buf[j] == 62 {
+                            return (i, j + 1)
+                        }
+                    }
+                    i += 1
+                }
+                return nil
+            }
+
+            func extractElementText(_ tag: StaticString, in bodyStart: Int, _ bodyEnd: Int) -> String? {
+                let tagLen = tag.utf8CodeUnitCount
+                var j = bodyStart
+                while j + tagLen + 2 < bodyEnd {
+                    if buf[j] == 60 && matchesLiteralCI(j + 1, tag) {
+                        let nextPos = j + 1 + tagLen
+                        guard nextPos < bodyEnd else { break }
+                        let nb = buf[nextPos]
+                        if nb == 62 || nb == 47 || isWS(nb) {
+                            guard let openEnd = findTagEnd(from: nextPos, limit: bodyEnd) else { return nil }
+                            if openEnd > j && buf[openEnd - 1] == 47 {
+                                j = openEnd + 1
+                                continue
+                            }
+                            guard let close = findClosingTag(tag, from: openEnd + 1, limit: bodyEnd) else { return nil }
+                            var innerStart = openEnd + 1
+                            var innerEnd = close.tagStart
+                            while innerStart < innerEnd && isWS(buf[innerStart]) { innerStart += 1 }
+                            while innerEnd > innerStart && isWS(buf[innerEnd - 1]) { innerEnd -= 1 }
+                            var isCDATA = false
+                            if innerEnd - innerStart >= 12,
+                               matchesLiteralCI(innerStart, "<![cdata["),
+                               buf[innerEnd - 3] == 93 && buf[innerEnd - 2] == 93 && buf[innerEnd - 1] == 62 {
+                                innerStart += 9
+                                innerEnd -= 3
+                                isCDATA = true
+                            }
+                            if innerEnd > innerStart {
+                                let raw = String(decoding: buf[innerStart..<innerEnd], as: UTF8.self)
+                                let decoded = isCDATA ? raw : HTMLParser.decodeEntities(raw)
+                                let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    return trimmed
+                                }
+                            }
+                            j = close.afterTag
+                            continue
+                        }
+                    }
+                    j += 1
+                }
+                return nil
+            }
+
+            var out: [String: [IPTVEPGProgram]] = [:]
+            var cursor = 0
+
+            while cursor + 12 < count {
+                // Fast-forward to next '<'
+                if buf[cursor] != 60 {
+                    cursor += 1
+                    continue
+                }
+                guard matchesLiteralCI(cursor + 1, "programme"),
+                      cursor + 10 < count,
+                      isWS(buf[cursor + 10]) else {
+                    cursor += 1
+                    continue
+                }
+
+                let attrStart = cursor + 11
+                guard let openTagEnd = findTagEnd(from: attrStart, limit: count) else { break }
+                if openTagEnd > attrStart && buf[openTagEnd - 1] == 47 {
+                    cursor = openTagEnd + 1
+                    continue
+                }
+
+                // Parse `start`, `stop`, and `channel` attributes directly from raw UTF-8 bytes
+                var startSpan: (Int, Int)? = nil
+                var stopSpan: (Int, Int)? = nil
+                var channelSpan: (Int, Int)? = nil
+
+                var a = attrStart
+                while a < openTagEnd {
+                    while a < openTagEnd && (isWS(buf[a]) || buf[a] == 47) { a += 1 }
+                    guard a < openTagEnd else { break }
+                    let kStart = a
+                    while a < openTagEnd && !isWS(buf[a]) && buf[a] != 61 && buf[a] != 47 { a += 1 }
+                    let kEnd = a
+                    while a < openTagEnd && isWS(buf[a]) { a += 1 }
+                    guard a < openTagEnd, buf[a] == 61 else { continue }
+                    a += 1
+                    while a < openTagEnd && isWS(buf[a]) { a += 1 }
+                    guard a < openTagEnd else { break }
+                    let q = buf[a]
+                    if q == 34 || q == 39 {
+                        a += 1
+                        let vStart = a
+                        while a < openTagEnd && buf[a] != q { a += 1 }
+                        let vEnd = a
+                        if a < openTagEnd { a += 1 }
+                        if matchesSliceCI(kStart, kEnd, "start") {
+                            startSpan = (vStart, vEnd)
+                        } else if matchesSliceCI(kStart, kEnd, "stop") {
+                            stopSpan = (vStart, vEnd)
+                        } else if matchesSliceCI(kStart, kEnd, "channel") {
+                            channelSpan = (vStart, vEnd)
+                        }
+                    } else {
+                        while a < openTagEnd && !isWS(buf[a]) { a += 1 }
+                    }
+                }
+
+                // Check `start` / `stop` timestamps FIRST and immediately skip out-of-window programmes!
+                guard let chS = channelSpan, chS.1 > chS.0,
+                      let sS = startSpan,
+                      let eS = stopSpan,
+                      let startDate = Self.parseXMLTVDateBytes(buf, start: sS.0, end: sS.1),
+                      let stopDate = Self.parseXMLTVDateBytes(buf, start: eS.0, end: eS.1),
+                      stopDate >= windowStart && startDate <= windowEnd else {
+                    if let close = findClosingTag("programme", from: openTagEnd + 1, limit: count) {
+                        cursor = close.afterTag
+                    } else {
+                        cursor = openTagEnd + 1
+                    }
+                    continue
+                }
+
+                guard let close = findClosingTag("programme", from: openTagEnd + 1, limit: count) else { break }
+                let bodyStart = openTagEnd + 1
+                let bodyEnd = close.tagStart
+                cursor = close.afterTag
+
+                guard let title = extractElementText("title", in: bodyStart, bodyEnd) else { continue }
+                let desc = extractElementText("desc", in: bodyStart, bodyEnd)
+                let rawChannel = String(decoding: buf[chS.0..<chS.1], as: UTF8.self)
+                let decodedChannel = rawChannel.contains("&") ? HTMLParser.decodeEntities(rawChannel) : rawChannel
+                let channel = decodedChannel.lowercased()
+                guard !channel.isEmpty else { continue }
+
+                out[channel, default: []].append(
+                    IPTVEPGProgram(channelID: channel, title: title, description: desc, start: startDate, stop: stopDate)
+                )
+            }
+
+            return out
         }
 
         for key in result.keys {
@@ -1262,11 +1572,17 @@ actor IPTVEPGStore {
     /// Zero-allocation ASCII parser for XMLTV timestamps (`YYYYMMDDHHMMSS [+0700|-0500|Z]`).
     /// Eliminates 100,000+ `DateFormatter` allocations per XMLTV guide parse (~100× faster!).
     nonisolated static func parseXMLTVDate(_ raw: String) -> Date? {
-        let bytes = Array(raw.utf8)
-        var i = 0
-        var end = bytes.count
-        while i < end && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13) { i += 1 }
-        while end > i && (bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 10 || bytes[end - 1] == 13) { end -= 1 }
+        var copy = raw
+        return copy.withUTF8 { buf in
+            parseXMLTVDateBytes(buf, start: 0, end: buf.count)
+        }
+    }
+
+    nonisolated private static func parseXMLTVDateBytes(_ buf: UnsafeBufferPointer<UInt8>, start rawStart: Int, end rawEnd: Int) -> Date? {
+        var i = rawStart
+        var end = rawEnd
+        while i < end && (buf[i] == 32 || buf[i] == 9 || buf[i] == 10 || buf[i] == 13) { i += 1 }
+        while end > i && (buf[end - 1] == 32 || buf[end - 1] == 9 || buf[end - 1] == 10 || buf[end - 1] == 13) { end -= 1 }
         let len = end - i
         guard len >= 14 else { return nil }
 
@@ -1274,7 +1590,7 @@ actor IPTVEPGStore {
         func parseDigits(_ start: Int, _ count: Int) -> Int? {
             var val = 0
             for k in 0..<count {
-                let b = bytes[start + k]
+                let b = buf[start + k]
                 guard b >= 48 && b <= 57 else { return nil }
                 val = val * 10 + Int(b - 48)
             }
@@ -1301,9 +1617,9 @@ actor IPTVEPGStore {
         var epochSeconds = daysSinceEpoch * 86_400 + Int64(hour) * 3600 + Int64(minute) * 60 + Int64(second)
 
         var tzIdx = i + 14
-        while tzIdx < end && (bytes[tzIdx] == 32 || bytes[tzIdx] == 9) { tzIdx += 1 }
-        if tzIdx + 5 <= end && (bytes[tzIdx] == 43 || bytes[tzIdx] == 45) { // '+' or '-'
-            let sign: Int64 = bytes[tzIdx] == 43 ? 1 : -1
+        while tzIdx < end && (buf[tzIdx] == 32 || buf[tzIdx] == 9) { tzIdx += 1 }
+        if tzIdx + 5 <= end && (buf[tzIdx] == 43 || buf[tzIdx] == 45) { // '+' or '-'
+            let sign: Int64 = buf[tzIdx] == 43 ? 1 : -1
             if let tzH = parseDigits(tzIdx + 1, 2), let tzM = parseDigits(tzIdx + 3, 2) {
                 epochSeconds -= sign * Int64(tzH * 3600 + tzM * 60)
             }

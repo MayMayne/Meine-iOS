@@ -10,9 +10,18 @@ enum HeuristicChapterSplitter {
     static let volumePattern = #"^(Quyển|Tập|Phần|Book|Volume)\s+([0-9IVXLCDM]+|[一二三四五六七八九十]+)[\s:：\-\.]?(.*)$"#
     static let chapterPattern = #"^(Chương|Hồi|Tiết|Thứ|Chapter|Chap)\s+([0-9IVXLCDM]+)[\s:：\-\.]?(.*)$"#
 
+    private static let volumeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: volumePattern,
+        options: [.anchorsMatchLines, .caseInsensitive]
+    )
+    private static let chapterRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: chapterPattern,
+        options: [.anchorsMatchLines, .caseInsensitive]
+    )
+
     static func split(_ text: String) -> [TextChapter] {
-        guard let volRegex = try? NSRegularExpression(pattern: volumePattern, options: [.anchorsMatchLines, .caseInsensitive]),
-              let chapRegex = try? NSRegularExpression(pattern: chapterPattern, options: [.anchorsMatchLines, .caseInsensitive]) else {
+        guard let volRegex = volumeRegex,
+              let chapRegex = chapterRegex else {
             return [TextChapter(id: "toan-van", title: "Toàn văn", body: text)]
         }
 
@@ -225,9 +234,30 @@ enum EPUBTOCParser {
         return parseNestedNav(xml)
     }
 
+    private static let manifestItemRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<item\b[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let spineItemRefRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<itemref\b[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let ncxTokenRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(<navPoint\b[^>]*>|</navPoint>|<text\b[^>]*>[\s\S]*?</text>|<content\b[^>]*>)"#,
+        options: [.caseInsensitive]
+    )
+    private static let navLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#,
+        options: [.caseInsensitive]
+    )
+    private static let navVolumeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: HeuristicChapterSplitter.volumePattern,
+        options: [.caseInsensitive]
+    )
+
     private static func parseManifest(_ opf: String) -> [String: String] {
         var map: [String: String] = [:]
-        guard let regex = try? NSRegularExpression(pattern: #"<item\b[^>]*>"#, options: [.caseInsensitive]) else { return map }
+        guard let regex = manifestItemRegex else { return map }
         let ns = opf as NSString
         regex.enumerateMatches(in: opf, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match else { return }
@@ -239,7 +269,7 @@ enum EPUBTOCParser {
     }
 
     private static func parseSpine(_ opf: String, manifest: [String: String]) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"<itemref\b[^>]*>"#, options: [.caseInsensitive]) else { return [] }
+        guard let regex = spineItemRefRegex else { return [] }
         let ns = opf as NSString
         var hrefs: [String] = []
         regex.enumerateMatches(in: opf, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
@@ -253,8 +283,7 @@ enum EPUBTOCParser {
 
     /// Parses nested EPUB 2 `<navPoint>` hierarchy, promoting parent nodes to `volume` titles.
     private static func parseNestedNCX(_ xml: String) -> [(href: String, title: String, volume: String?)] {
-        let tokenPattern = #"(<navPoint\b[^>]*>|</navPoint>|<text\b[^>]*>[\s\S]*?</text>|<content\b[^>]*>)"#
-        guard let regex = try? NSRegularExpression(pattern: tokenPattern, options: [.caseInsensitive]) else { return [] }
+        guard let regex = ncxTokenRegex else { return [] }
         let ns = xml as NSString
         let matches = regex.matches(in: xml, range: NSRange(location: 0, length: ns.length))
 
@@ -296,12 +325,11 @@ enum EPUBTOCParser {
 
     /// Parses nested EPUB 3 `<ol>/<li>` navigation trees, capturing parent `<li>` labels as volume titles.
     private static func parseNestedNav(_ xml: String) -> [(href: String, title: String, volume: String?)] {
-        let pattern = #"<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        guard let regex = navLinkRegex else { return [] }
         let ns = xml as NSString
         var rows: [(href: String, title: String, volume: String?)] = []
         var activeVolume: String?
-        let volRegex = try? NSRegularExpression(pattern: HeuristicChapterSplitter.volumePattern, options: [.caseInsensitive])
+        let volRegex = navVolumeRegex
 
         regex.enumerateMatches(in: xml, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match, match.numberOfRanges >= 3 else { return }
@@ -404,6 +432,14 @@ enum CharacterAnchorLock {
         style.lineSpacing = lineSpacing
         style.paragraphSpacing = 14
         let font = UIFont.systemFont(ofSize: fontSize)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style]
+
+        let contentStorage = NSTextContentStorage()
+        let layoutManager = NSTextLayoutManager()
+        contentStorage.addTextLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: usableWidth, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layoutManager.textContainer = container
 
         var pages: [TextKitPage] = []
         var bucket: [String] = []
@@ -416,9 +452,10 @@ enum CharacterAnchorLock {
         for (index, paragraph) in paragraphs.enumerated() {
             let measured = measureTextHeight(
                 paragraph,
-                width: usableWidth,
                 font: font,
-                style: style
+                attributes: attributes,
+                contentStorage: contentStorage,
+                layoutManager: layoutManager
             )
             let delta = measured + (bucket.isEmpty ? 0 : 14)
 
@@ -476,26 +513,27 @@ enum CharacterAnchorLock {
     @MainActor
     private static func measureTextHeight(
         _ text: String,
-        width: CGFloat,
         font: UIFont,
-        style: NSParagraphStyle
+        attributes: [NSAttributedString.Key: Any],
+        contentStorage: NSTextContentStorage,
+        layoutManager: NSTextLayoutManager
     ) -> CGFloat {
-        let attributed = NSAttributedString(
-            string: text,
-            attributes: [.font: font, .paragraphStyle: style]
-        )
-        let contentStorage = NSTextContentStorage()
-        contentStorage.attributedString = attributed
-        let layoutManager = NSTextLayoutManager()
-        contentStorage.addTextLayoutManager(layoutManager)
-        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        layoutManager.textContainer = container
-        layoutManager.ensureLayout(for: contentStorage.documentRange)
+        guard !text.isEmpty else { return font.lineHeight }
+        let attributed = NSAttributedString(string: text, attributes: attributes)
+        if let textStorage = contentStorage.textStorage {
+            contentStorage.performEditingTransaction {
+                textStorage.setAttributedString(attributed)
+            }
+        } else {
+            contentStorage.attributedString = attributed
+        }
+        let docRange = contentStorage.documentRange
+        layoutManager.invalidateLayout(for: docRange)
+        layoutManager.ensureLayout(for: docRange)
 
         var maxY: CGFloat = 0
         layoutManager.enumerateTextLayoutFragments(
-            from: contentStorage.documentRange.location,
+            from: docRange.location,
             options: [.ensuresLayout]
         ) { fragment in
             maxY = max(maxY, fragment.layoutFragmentFrame.maxY)
@@ -554,10 +592,14 @@ struct TTSSegment: Equatable, Sendable {
 }
 
 enum SSMLDialogueParser {
+    private static let dialogueQuoteRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"([“"«「][^”"»」]+[”"»」])"#
+    )
+    private static let quoteTrimCharacters = CharacterSet(charactersIn: "“”\"«»「」 ").union(.whitespacesAndNewlines)
+
     static func parse(_ paragraph: String, phoneticRules: [PhoneticRule] = []) -> [TTSSegment] {
         let rewritten = PhoneticMiddleware.rewrite(paragraph, customRules: phoneticRules)
-        let pattern = #"([“"«「][^”"»」]+[”"»」])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let regex = dialogueQuoteRegex else {
             return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)]
         }
 
@@ -578,7 +620,7 @@ enum SSMLDialogueParser {
                 }
             }
             let quote = ns.substring(with: match.range)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "“”\"«»「」 ").union(.whitespacesAndNewlines))
+                .trimmingCharacters(in: quoteTrimCharacters)
             if !quote.isEmpty {
                 segments.append(TTSSegment(text: quote, isDialogue: true, pitchMultiplier: 1.12, rateMultiplier: 0.90, postDelay: 0.32))
             }
@@ -642,9 +684,45 @@ private enum NovelPath {
 }
 
 private enum NovelXML {
+    private final class AttrRegexCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var store: [String: NSRegularExpression] = {
+            var map: [String: NSRegularExpression] = [:]
+            for name in ["full-path", "href", "id", "idref", "src"] {
+                if let rx = try? NSRegularExpression(
+                    pattern: NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*["']([^"']+)["']"#,
+                    options: [.caseInsensitive]
+                ) {
+                    map[name] = rx
+                }
+            }
+            return map
+        }()
+
+        func regex(for name: String) -> NSRegularExpression? {
+            let key = name.lowercased()
+            lock.lock()
+            if let hit = store[key] {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
+            guard let compiled = try? NSRegularExpression(
+                pattern: NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*["']([^"']+)["']"#,
+                options: [.caseInsensitive]
+            ) else { return nil }
+            lock.lock()
+            if store.count >= 64 { store.removeAll(keepingCapacity: true) }
+            store[key] = compiled
+            lock.unlock()
+            return compiled
+        }
+    }
+
+    private static let attrRegexCache = AttrRegexCache()
+
     static func attr(_ name: String, in xml: String) -> String? {
-        let pattern = name + #"\s*=\s*["']([^"']+)["']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        guard let regex = attrRegexCache.regex(for: name) else { return nil }
         let ns = xml as NSString
         let range = NSRange(location: 0, length: ns.length)
         guard let match = regex.firstMatch(in: xml, range: range), match.numberOfRanges >= 2 else { return nil }
@@ -661,16 +739,46 @@ private enum NovelXML {
 }
 
 private enum NovelHTMLText {
+    private static let brRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<br\s*/?>"#,
+        options: [.caseInsensitive]
+    )
+    private static let closePRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"</p>"#,
+        options: [.caseInsensitive]
+    )
+    private static let closeBlockRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"</(?:div|h[1-6]|li)>"#,
+        options: [.caseInsensitive]
+    )
+    private static let stripTagsRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<[^>]+>"#,
+        options: []
+    )
+    private static let namedEntities: [(String, String)] = [
+        ("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+        ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'")
+    ]
+
+    private static func replace(_ regex: NSRegularExpression?, in text: String, with template: String) -> String {
+        guard let regex else { return text }
+        let ns = text as NSString
+        return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: template)
+    }
+
     static func strip(_ raw: String) -> String {
-        var text = raw.replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: "(?i)</p>", with: "\n\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: "(?i)</(div|h[1-6]|li)>", with: "\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-        let named: [String: String] = [
-            "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
-            "&quot;": "\"", "&#39;": "'", "&apos;": "'"
-        ]
-        for (key, value) in named { text = text.replacingOccurrences(of: key, with: value) }
+        var text = raw
+        if text.contains("<") {
+            text = replace(brRegex, in: text, with: "\n")
+            text = replace(closePRegex, in: text, with: "\n\n")
+            text = replace(closeBlockRegex, in: text, with: "\n")
+            text = replace(stripTagsRegex, in: text, with: "")
+        }
+        if text.contains("&") {
+            for (key, value) in namedEntities {
+                text = text.replacingOccurrences(of: key, with: value)
+            }
+        }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

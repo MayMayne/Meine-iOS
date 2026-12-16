@@ -23,6 +23,7 @@ struct WorkDetailView: View {
     @State private var webViewTarget: WebSheetTarget?
     @State private var prewarmCloudTask: Task<Void, Never>?
     @State private var prewarmMangaTask: Task<Void, Never>?
+    @State private var prewarmNovelTask: Task<Void, Never>?
 
     private struct WebSheetTarget: Identifiable {
         let id = UUID()
@@ -160,10 +161,10 @@ struct WorkDetailView: View {
         .environment(\.colorScheme, scheme)
         .onDisappear {
             ScrollMotionGate.shared.isScrolling = false
-            prewarmCloudTask?.cancel()
-            prewarmCloudTask = nil
-            prewarmMangaTask?.cancel()
-            prewarmMangaTask = nil
+            cancelPrewarms()
+        }
+        .onChange(of: workID) { _, _ in
+            cancelPrewarms()
         }
         .task(id: workID) {
             await hydrateIfNeeded(force: false)
@@ -437,10 +438,7 @@ struct WorkDetailView: View {
                     }
                     return
                 }
-                prewarmCloudTask?.cancel()
-                prewarmCloudTask = nil
-                prewarmMangaTask?.cancel()
-                prewarmMangaTask = nil
+                cancelPrewarms()
                 onOpenItem(sourceID, resumeTarget.item, resumeTarget.chapterIndex)
             } label: {
                 HStack(spacing: 8) {
@@ -1260,10 +1258,13 @@ struct WorkDetailView: View {
                         selectedEdition = latestEd ?? editions.first
                     }
                 }
-                // Warm the resume/first manga chapter OR Cloud/Drive cinema stream in background so opening Reader/Player is instant!
+                // Warm the resume/first manga chapter, novel chapter, OR Cloud/Drive cinema stream in background so opening Reader/Player is instant!
                 if enriched.kind == .manga {
                     let targetChapter = resolveResumeTarget(for: enriched).item
                     prewarmMangaIfNeeded(chapter: targetChapter, source: src)
+                } else if enriched.kind == .novel {
+                    let targetChapter = resolveResumeTarget(for: enriched).item
+                    prewarmNovelIfNeeded(chapter: targetChapter, source: src)
                 } else if enriched.kind == .cinema || enriched.kind == .shortFilm || enriched.kind == .music {
                     let targetEp = resolveResumeTarget(for: enriched).item
                     prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
@@ -1274,6 +1275,9 @@ struct WorkDetailView: View {
         } else if current.kind == .manga {
             let targetChapter = resolveResumeTarget(for: current).item
             prewarmMangaIfNeeded(chapter: targetChapter, source: src)
+        } else if current.kind == .novel {
+            let targetChapter = resolveResumeTarget(for: current).item
+            prewarmNovelIfNeeded(chapter: targetChapter, source: src)
         } else if current.kind == .cinema || current.kind == .shortFilm || current.kind == .music {
             let targetEp = resolveResumeTarget(for: current).item
             prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
@@ -1285,6 +1289,8 @@ struct WorkDetailView: View {
         prewarmCloudTask = nil
         prewarmMangaTask?.cancel()
         prewarmMangaTask = nil
+        prewarmNovelTask?.cancel()
+        prewarmNovelTask = nil
     }
 
     private func prewarmMangaIfNeeded(chapter: CatalogItem, source: SourceManifest) {
@@ -1299,6 +1305,48 @@ struct WorkDetailView: View {
         }
     }
 
+    private func prewarmNovelIfNeeded(chapter: CatalogItem, source: SourceManifest) {
+        prewarmNovelTask?.cancel()
+        prewarmNovelTask = nil
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              !PlaybackBandwidthGate.isActive else { return }
+        guard chapter.chapters.isEmpty,
+              app.downloads.localMediaURL(sourceID: sourceID, itemID: chapter.id) == nil else { return }
+
+        let detail = chapter.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stream = chapter.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let scraperConfig = source.upstreams.first(where: { $0.kind == .scraper })?.config
+        let fallbackTitle = chapter.title
+
+        prewarmNovelTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+
+            if detail.hasPrefix("vbook://chap|") {
+                _ = await VBookUpstreamEngine.resolveNovelChapterDetailed(detailSchemeURL: detail)
+            } else if detail.hasPrefix("hentaipark://novel|") {
+                _ = await HentaiParkUpstreamEngine.fetchNovelText(novelSchemeURL: detail)
+            } else if VaxUpstreamEngine.isNovelScheme(detail) {
+                _ = await VaxUpstreamEngine.fetchNovelText(novelSchemeURL: detail)
+            } else if LazyZIPArchiveEngine.isLazyZIPURL(stream) {
+                _ = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: stream)
+            } else if let remoteStr = (!stream.isEmpty ? stream : (!detail.isEmpty ? detail : nil)),
+                      let url = MediaLocator.url(for: remoteStr),
+                      !url.isFileURL,
+                      (url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https") {
+                // Never fire speculative multi-MB downloads against Google Drive before user taps Read!
+                if DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isGoogleHTTPSHost(url) {
+                    return
+                }
+                if let cfg = scraperConfig {
+                    _ = await CSSWebScraperEngine.fetchWebChapterText(url: url, config: cfg)
+                } else {
+                    _ = await RemoteNovelTextLoader.load(from: url, fallbackTitle: fallbackTitle)
+                }
+            }
+        }
+    }
+
     private func prewarmCloudMediaIfNeeded(item: CatalogItem, sourceIDKey: String) {
         prewarmCloudTask?.cancel()
         prewarmCloudTask = nil
@@ -1308,47 +1356,62 @@ struct WorkDetailView: View {
         let profile: CloudMediaChunkBuffer.StreamProfile = (item.kind == .music) ? .audio : .video
         if profile == .video {
             LocalMediaHeaderProxy.shared.startListenerInBackground()
-            Task(priority: .userInitiated) {
-                try? await Task.sleep(for: .milliseconds(30))
-                guard !PlaybackBandwidthGate.isActive else { return }
-                await LocalMediaHeaderProxy.shared.prewarmListener()
-                await EpisodeStreamPrewarmCache.shared.prewarm(item: item, prewarmHLS: true)
-            }
         }
 
-        guard let raw = item.streamURL,
-              let url = MediaLocator.url(for: raw),
-              !url.isFileURL else { return }
+        let remoteStreamURL: URL? = {
+            guard let raw = item.streamURL,
+                  let url = MediaLocator.url(for: raw),
+                  !url.isFileURL else { return nil }
+            return url
+        }()
+        guard profile == .video || remoteStreamURL != nil else { return }
+
         let titleHint = item.title
         let badgeHint = item.badge
         prewarmCloudTask = Task(priority: .utility) {
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
-            if profile == .video {
-                await LocalMediaHeaderProxy.shared.prewarmListener()
-            }
-            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
-            // Never fire speculative multi-MB Range + `moov`/`Cues` fetches against Google Drive before user taps Play!
-            if DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isGoogleHTTPSHost(url) {
-                return
-            }
-            var candidate = url
-            if CloudDriveResolver.isDeferredCloudURL(candidate) {
-                let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
-                guard !Task.isCancelled, !PlaybackBandwidthGate.isActive, deferred.errorMessage == nil else { return }
-                candidate = deferred.url
-            }
-            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
-            if !DrivePublicResolver.isGoogleDriveDownloadURL(candidate),
-               !CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate),
-               CloudMediaTypeSniffer.isCloudHost(candidate) {
-                await CloudMediaChunkBuffer.shared.prewarmHead(
-                    url: candidate,
-                    targetBytes: 524_288,
-                    filenameHint: titleHint,
-                    badgeHint: badgeHint,
-                    profile: profile
-                )
+            await withTaskGroup(of: Void.self) { group in
+                if profile == .video {
+                    group.addTask(priority: .userInitiated) {
+                        try? await Task.sleep(for: .milliseconds(30))
+                        guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+                        await LocalMediaHeaderProxy.shared.prewarmListener()
+                        guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+                        await EpisodeStreamPrewarmCache.shared.prewarm(item: item, prewarmHLS: true)
+                    }
+                }
+
+                if let url = remoteStreamURL {
+                    group.addTask(priority: .utility) {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+                        if profile == .video {
+                            await LocalMediaHeaderProxy.shared.prewarmListener()
+                        }
+                        guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+                        // Never fire speculative multi-MB Range + `moov`/`Cues` fetches against Google Drive before user taps Play!
+                        if DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isGoogleHTTPSHost(url) {
+                            return
+                        }
+                        var candidate = url
+                        if CloudDriveResolver.isDeferredCloudURL(candidate) {
+                            let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
+                            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive, deferred.errorMessage == nil else { return }
+                            candidate = deferred.url
+                        }
+                        guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+                        if !DrivePublicResolver.isGoogleDriveDownloadURL(candidate),
+                           !CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate),
+                           CloudMediaTypeSniffer.isCloudHost(candidate) {
+                            await CloudMediaChunkBuffer.shared.prewarmHead(
+                                url: candidate,
+                                targetBytes: 524_288,
+                                filenameHint: titleHint,
+                                badgeHint: badgeHint,
+                                profile: profile
+                            )
+                        }
+                    }
+                }
             }
         }
     }

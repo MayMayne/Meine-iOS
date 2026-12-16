@@ -675,9 +675,36 @@ enum CSSSelectorEngine {
         case lt(Int)
     }
 
+    private final class RegexCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let capacity = 64
+        private var store: [String: NSRegularExpression] = [:]
+
+        func regex(for pattern: String) -> NSRegularExpression? {
+            lock.lock()
+            if let hit = store[pattern] {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
+            guard let compiled = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+                return nil
+            }
+            lock.lock()
+            if store.count >= capacity {
+                store.removeAll(keepingCapacity: true)
+            }
+            store[pattern] = compiled
+            lock.unlock()
+            return compiled
+        }
+    }
+
+    private static let regexCache = RegexCache()
+
     private static func regexMatches(_ pattern: String, in target: String) -> Bool {
         guard !pattern.isEmpty else { return true }
-        if let rx = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) {
+        if let rx = regexCache.regex(for: pattern) {
             let range = NSRange(target.startIndex..<target.endIndex, in: target)
             return rx.firstMatch(in: target, options: [], range: range) != nil
         }
@@ -834,15 +861,63 @@ enum CSSSelectorEngine {
         }
     }
 
-    static func matchesAny(node: HTMLNode, rawSelector: String) -> Bool {
-        guard node.isElement else { return false }
+    private struct CachedSelectorList {
+        let groups: [ComplexSelector]
+        let hasComplexFilters: Bool
+    }
+
+    private final class SelectorCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let capacity = 256
+        private var entries: [String: (value: CachedSelectorList, stamp: UInt64)] = [:]
+        private var clock: UInt64 = 0
+
+        func get(_ key: String) -> CachedSelectorList? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard var entry = entries[key] else { return nil }
+            clock &+= 1
+            entry.stamp = clock
+            entries[key] = entry
+            return entry.value
+        }
+
+        func set(_ value: CachedSelectorList, for key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            clock &+= 1
+            if entries[key] == nil && entries.count >= capacity,
+               let lruKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key {
+                entries.removeValue(forKey: lruKey)
+            }
+            entries[key] = (value, clock)
+        }
+    }
+
+    private static let selectorCache = SelectorCache()
+
+    private static func cachedParsedGroups(for rawSelector: String) -> CachedSelectorList? {
         let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        var docRoot = node
-        while let p = docRoot.parent { docRoot = p }
+        guard !trimmed.isEmpty else { return nil }
+        if let hit = selectorCache.get(trimmed) {
+            return hit
+        }
         let groups = splitTopLevel(trimmed, by: ",")
         let parsedGroups = groups.compactMap { parseComplexSelector($0) }
-        for sel in parsedGroups {
+        let hasComplex = parsedGroups.contains { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }
+        let list = CachedSelectorList(groups: parsedGroups, hasComplexFilters: hasComplex)
+        if trimmed.count <= 512 {
+            selectorCache.set(list, for: trimmed)
+        }
+        return list
+    }
+
+    static func matchesAny(node: HTMLNode, rawSelector: String) -> Bool {
+        guard node.isElement else { return false }
+        guard let cached = cachedParsedGroups(for: rawSelector), !cached.groups.isEmpty else { return false }
+        var docRoot = node
+        while let p = docRoot.parent { docRoot = p }
+        for sel in cached.groups {
             if matchesComplex(node, selector: sel, stopAt: docRoot) {
                 return true
             }
@@ -932,12 +1007,9 @@ enum CSSSelectorEngine {
     }
 
     private static func selectDescendantsOnlyFirst(_ rawSelector: String, in root: HTMLNode) -> HTMLNode? {
-        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let groups = splitTopLevel(trimmed, by: ",")
-        let parsedGroups = groups.compactMap { parseComplexSelector($0) }
-        guard !parsedGroups.isEmpty else { return nil }
-        if parsedGroups.contains(where: { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }) {
+        guard let cached = cachedParsedGroups(for: rawSelector), !cached.groups.isEmpty else { return nil }
+        let parsedGroups = cached.groups
+        if cached.hasComplexFilters {
             return select(rawSelector, in: root).first { $0 !== root }
         }
         func visitFirst(_ node: HTMLNode) -> HTMLNode? {
@@ -957,13 +1029,10 @@ enum CSSSelectorEngine {
     }
 
     static func selectFirst(_ rawSelector: String, in root: HTMLNode) -> HTMLNode? {
-        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let groups = splitTopLevel(trimmed, by: ",")
-        let parsedGroups = groups.compactMap { parseComplexSelector($0) }
-        guard !parsedGroups.isEmpty else { return nil }
+        guard let cached = cachedParsedGroups(for: rawSelector), !cached.groups.isEmpty else { return nil }
+        let parsedGroups = cached.groups
 
-        if parsedGroups.contains(where: { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }) {
+        if cached.hasComplexFilters {
             return select(rawSelector, in: root).first
         }
 
@@ -992,13 +1061,10 @@ enum CSSSelectorEngine {
     }
 
     static func select(_ rawSelector: String, in root: HTMLNode) -> [HTMLNode] {
-        let trimmed = rawSelector.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        let groups = splitTopLevel(trimmed, by: ",")
-        let parsedGroups = groups.compactMap { parseComplexSelector($0) }
-        guard !parsedGroups.isEmpty else { return [] }
+        guard let cached = cachedParsedGroups(for: rawSelector), !cached.groups.isEmpty else { return [] }
+        let parsedGroups = cached.groups
 
-        if parsedGroups.contains(where: { $0.hasResultFilters || $0.hasLeadingSiblingCombinator }) {
+        if cached.hasComplexFilters {
             var results: [HTMLNode] = []
             var seenIDs = Set<ObjectIdentifier>()
             for sel in parsedGroups {

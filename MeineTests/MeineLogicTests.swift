@@ -12815,4 +12815,153 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(jsCheck.dataJSON["hasResolveSf"]?.bool, true)
         XCTAssertEqual(jsCheck.dataJSON["hasAes"]?.bool, true)
     }
+
+    func testV555TurboDecryptionAndMiniPreviewPipeline() throws {
+        // 1) Scrub-isolated HLS scheme, zero-regex parseAttribute, O(1) nextSegmentByURL & Range 206 cached binary packet
+        let upstreamHLS = try XCTUnwrap(URL(string: "https://vod.example.org/ep1/index.m3u8"))
+        let scrubURL = try XCTUnwrap(MeineHLSResourceLoader.customPlaylistURL(for: upstreamHLS, isScrub: true))
+        XCTAssertEqual(scrubURL.scheme, "meine-hlss-scrub")
+        XCTAssertTrue(HLSAdCleaner.isHLSURL(scrubURL))
+        XCTAssertTrue(MeineHLSResourceLoader.isCustomHLSScheme(scrubURL))
+        XCTAssertEqual(MeineHLSResourceLoader.decodeOriginalURL(from: scrubURL), upstreamHLS)
+
+        let keyTag = #"#EXT-X-KEY:METHOD=AES-128,KEYFORMAT="identity",URI="https://vod.example.org/key.bin",IV=0x0000000000000001"#
+        XCTAssertEqual(HLSPlaylistSegmentTableParser.parseAttribute("METHOD", in: keyTag), "AES-128")
+        XCTAssertEqual(HLSPlaylistSegmentTableParser.parseAttribute("URI", in: keyTag), "https://vod.example.org/key.bin")
+        XCTAssertEqual(HLSPlaylistSegmentTableParser.parseAttribute("IV", in: keyTag), "0x0000000000000001")
+        XCTAssertNil(HLSPlaylistSegmentTableParser.parseAttribute("FORMAT", in: keyTag), "Attribute boundary must prevent KEYFORMAT matching FORMAT")
+
+        let mediaM3U8 = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:4
+        #EXTINF:4.0,
+        https://vod.example.org/ep1/seg0.ts
+        #EXTINF:4.0,
+        https://vod.example.org/ep1/seg1.ts
+        #EXTINF:4.0,
+        https://vod.example.org/ep1/seg2.ts
+        #EXT-X-ENDLIST
+        """
+        let table = try XCTUnwrap(
+            HLSPlaylistSegmentTableParser.buildTable(
+                cleanedPlaylist: mediaM3U8,
+                rawPreCleanPlaylist: mediaM3U8,
+                playlistURL: upstreamHLS,
+                baseURL: upstreamHLS,
+                headers: [:]
+            )
+        )
+        XCTAssertEqual(table.nextSegmentByURL["https://vod.example.org/ep1/seg0.ts"]?.absoluteString, "https://vod.example.org/ep1/seg1.ts")
+        XCTAssertEqual(table.nextSegmentByURL["https://vod.example.org/ep1/seg1.ts"]?.absoluteString, "https://vod.example.org/ep1/seg2.ts")
+        XCTAssertNil(table.nextSegmentByURL["https://vod.example.org/ep1/seg2.ts"])
+
+        let payload20 = Data((0..<20).map { UInt8($0) })
+        let rangePkt = LocalMediaHeaderProxy.buildCachedBinaryHTTPPacket(
+            bodyData: payload20,
+            mime: "video/mp2t",
+            rangeHeader: "bytes=4-11"
+        )
+        let sep = Data("\r\n\r\n".utf8)
+        let rRange = try XCTUnwrap(rangePkt.range(of: sep))
+        let rHeader = String(data: rangePkt.subdata(in: 0..<rRange.lowerBound), encoding: .utf8) ?? ""
+        let rBody = rangePkt.subdata(in: rRange.upperBound..<rangePkt.count)
+        XCTAssertTrue(rHeader.contains("HTTP/1.1 206 Partial Content"))
+        XCTAssertTrue(rHeader.contains("Content-Range: bytes 4-11/20"))
+        XCTAssertEqual(rBody, Data((4..<12).map { UInt8($0) }))
+
+        // 2) Vax CryptoKit AES-GCM with ViCDN base64 passphrase (`vicdn_cc_key` -> SHA256) & UTF-8-corrupted Latin-1 IV
+        let vicdnPass = "vicdn_cc_key"
+        let vicdnKeyB64 = Data(vicdnPass.utf8).base64EncodedString() // "dmljZG5fY2Nfa2V5" (16 ASCII bytes!)
+        let sha256Key = SymmetricKey(data: Data(SHA256.hash(data: Data(vicdnPass.utf8))))
+        let rawIVBytes: [UInt8] = [0xF1, 0x82, 0xA3, 0x10, 0xC4, 0x99, 0x7F, 0x80, 0xFE, 0x22, 0xB5, 0x01]
+        let rawIVData = Data(rawIVBytes)
+        // Replicate JS `vicdnHexBase64`: Latin-1 string UTF-8 encoded then Base64 encoded
+        let latin1Str = try XCTUnwrap(String(data: rawIVData, encoding: .isoLatin1))
+        let corruptedIVB64 = Data(latin1Str.utf8).base64EncodedString()
+        let plainM3U8 = "#EXTM3U\n#EXTINF:4.0,\nhttps://cdn.vicdn.example/seg0.ts\n#EXT-X-ENDLIST"
+        let sealed = try AES.GCM.seal(Data(plainM3U8.utf8), using: sha256Key, nonce: try AES.GCM.Nonce(data: rawIVData))
+        let combinedB64 = (sealed.ciphertext + sealed.tag).base64EncodedString()
+        XCTAssertEqual(
+            VaxJSRuntime.aesGCMDecrypt(arg1: vicdnKeyB64, arg2: corruptedIVB64, arg3: combinedB64),
+            plainM3U8
+        )
+
+        // 3) Onflix `enc_` hex XOR native decryptor & Nartodrama base64 HTML `mainSrc` instant unwrap
+        let onflixTarget = "https://stream.onflix.example/hls/master.m3u8"
+        let xorKeyBytes = Array("onflix_secure_stream_v2_2026".utf8)
+        let encHex = Array(onflixTarget.utf8).enumerated().map { idx, b in
+            String(format: "%02x", b ^ xorKeyBytes[idx % xorKeyBytes.count])
+        }.joined()
+        XCTAssertEqual(UniversalNativeStreamDecryptor.onflixDecodeEnc("enc_" + encHex), onflixTarget)
+
+        let nartoHTML = #"<script>var countdown=10;var mainSrc="https:\/\/fast.narto.example\/play\/index.m3u8?t=1&amp;k=2";</script>"#
+        let nartoDataURL = "data:text/html;base64," + Data(nartoHTML.utf8).base64EncodedString()
+        XCTAssertEqual(
+            VaxUpstreamEngine.extractURLFromBase64DataHTML(nartoDataURL),
+            "https://fast.narto.example/play/index.m3u8?t=1&k=2"
+        )
+
+        // 4) VBook lazy CryptoJS + native CryptoKit/CommonCrypto acceleration
+        let vbookCryptoCheck = VBookJSRuntime.runSynchronously(
+            code: """
+            function execute() {
+                var md5 = CryptoJS.MD5("meine").toString();
+                var sha = CryptoJS.SHA256("meine").toString();
+                var hmac = CryptoJS.HmacSHA256("payload", "secret").toString();
+                var key = CryptoJS.enc.Utf8.parse("1234567890123456");
+                var iv = CryptoJS.enc.Utf8.parse("abcdef1234567890");
+                var enc = CryptoJS.AES.encrypt("hello-v555", key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString();
+                var dec = CryptoJS.AES.decrypt(enc, key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+                return Response.success({ md5: md5, sha: sha, hmac: hmac, dec: dec });
+            }
+            """,
+            pluginID: "test.v555.nativecrypto",
+            baseHost: "https://example.com"
+        )
+        XCTAssertTrue(vbookCryptoCheck.ok)
+        XCTAssertEqual(vbookCryptoCheck.dataJSON["md5"]?.string?.count, 32)
+        XCTAssertEqual(vbookCryptoCheck.dataJSON["sha"]?.string?.count, 64)
+        XCTAssertEqual(vbookCryptoCheck.dataJSON["hmac"]?.string?.count, 64)
+        XCTAssertEqual(vbookCryptoCheck.dataJSON["dec"]?.string, "hello-v555")
+
+        // 5) HTMLDOMEngine cached CSS selector AST consistency
+        let sampleHTML = #"<div id="list"><article class="item" data-id="1"><a>Alpha</a></article><article class="item" data-id="2"><a>Beta</a></article></div>"#
+        let parsedDoc = HTMLParser.parse(sampleHTML)
+        let firstPass = CSSSelectorEngine.select("#list > article.item a", in: parsedDoc).map { $0.text() }
+        let secondPass = CSSSelectorEngine.select("#list > article.item a", in: parsedDoc).map { $0.text() }
+        XCTAssertEqual(firstPass, ["Alpha", "Beta"])
+        XCTAssertEqual(secondPass, ["Alpha", "Beta"])
+
+        // 6) IPTV single-pass XMLTV window parser & Vietnam ISP Anycast-only HTTP/3 invariant
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyyMMddHHmmss Z"
+        let refDate = try XCTUnwrap(fmt.date(from: "20261216020000 +0000"))
+        let xmltv = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <programme start="20261201010000 +0000" stop="20261201020000 +0000" channel="vtv1.vn">
+            <title>Old Expired Show</title>
+          </programme>
+          <programme start="20261216013000 +0000" stop="20261216030000 +0000" channel="vtv1.vn">
+            <title>Thời Sự &amp; Tin Mới</title>
+            <desc>Bản tin trực tiếp</desc>
+          </programme>
+          <programme start="20261230010000 +0000" stop="20261230020000 +0000" channel="vtv1.vn">
+            <title>Far Future Show</title>
+          </programme>
+        </tv>
+        """
+        let epgMap = IPTVEPGStore.parseXMLTVWindow(xmltv, referenceDate: refDate)
+        let vtv1 = epgMap["vtv1.vn"] ?? []
+        XCTAssertEqual(vtv1.count, 1)
+        XCTAssertEqual(vtv1.first?.title, "Thời Sự & Tin Mới")
+        XCTAssertEqual(vtv1.first?.description, "Bản tin trực tiếp")
+
+        XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("cdn.jsdelivr.net"))
+        XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost("phimapi.com"))
+    }
 }
+

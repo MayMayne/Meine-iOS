@@ -873,7 +873,7 @@ enum OpenSubtitlesService {
         var req = URLRequest(url: url)
         req.timeoutInterval = 12
         req.setValue("MeineiOS v2.0", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
+        guard let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
               let json = try? JSONDecoder().decode(JSONValue.self, from: data),
               case .array(let rows) = json else {
@@ -912,7 +912,7 @@ enum OpenSubtitlesService {
         }
 
         var fetchedData: Data? = nil
-        if let (data, resp) = try? await URLSession.shared.data(for: req) {
+        if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
             if (200..<300).contains(code), !data.isEmpty {
                 fetchedData = data
@@ -920,7 +920,7 @@ enum OpenSubtitlesService {
                 var retryReq = req
                 retryReq.setValue(nil, forHTTPHeaderField: "Referer")
                 retryReq.setValue(nil, forHTTPHeaderField: "Origin")
-                if let (retryData, retryResp) = try? await URLSession.shared.data(for: retryReq),
+                if let (retryData, retryResp) = try? await MeineNetwork.apiSession.data(for: retryReq),
                    (200..<300).contains((retryResp as? HTTPURLResponse)?.statusCode ?? 0),
                    !retryData.isEmpty {
                     fetchedData = retryData
@@ -1200,7 +1200,7 @@ enum RealSkipDetector {
             var req = URLRequest(url: searchURL)
             req.timeoutInterval = 6
             let foundID: Int = await {
-                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                       let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let list = root["data"] as? [[String: Any]],
@@ -1226,7 +1226,7 @@ enum RealSkipDetector {
         var sReq = URLRequest(url: skipURL)
         sReq.timeoutInterval = 6
         let parsed: SeriesSkipMarkers? = await {
-            guard let (data, resp) = try? await URLSession.shared.data(for: sReq),
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: sReq),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
                 return nil
             }
@@ -1393,6 +1393,10 @@ actor EpisodeStreamPrewarmCache {
         guard let result, (!result.streamURL.isEmpty || !result.webCandidates.isEmpty) else {
             return
         }
+        // Never poison prewarm cache with a `prefersWebView` fallback when candidates are sniffable (not explicit iframe-only)!
+        if result.prefersWebView && result.webCandidates.contains(where: { !$0.isExplicitWebView }) {
+            return
+        }
         if cachedVax.count > 24 {
             cachedVax.removeAll(keepingCapacity: true)
         }
@@ -1425,11 +1429,17 @@ actor EpisodeStreamPrewarmCache {
     /// Returns `nil` if the plugin requires Tier-2 `WKWebView` sniffing so `CinemaPlayerView` falls through seamlessly.
     func joinOrCachedVax(detailURL: String) async -> VaxResolvedVideoStream? {
         if let hit = cachedVax[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+            if hit.result.prefersWebView && hit.result.webCandidates.contains(where: { !$0.isExplicitWebView }) {
+                return nil
+            }
             return hit.result
         }
         if let task = inFlightVax[detailURL] {
             let res = await task.value
             if let res, (!res.streamURL.isEmpty || !res.webCandidates.isEmpty) {
+                if res.prefersWebView && res.webCandidates.contains(where: { !$0.isExplicitWebView }) {
+                    return nil
+                }
                 return res
             }
         }

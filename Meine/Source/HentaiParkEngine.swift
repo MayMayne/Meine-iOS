@@ -402,8 +402,12 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var bootContinuations: [CheckedContinuation<Bool, Never>] = []
     private var isBooting = false
     private var loadedSourceKeys: Set<String> = []
+    private var manifestCache: [String: [String: Any]] = [:]
     private var cookieJarBySource: [String: [String: [String: String]]] = [:] // sourceKey -> host -> name:value
     private var pendingInvocations: [String: CheckedContinuation<[String: Any]?, Never>] = [:]
+    private var pendingTimeoutTasks: [String: Task<Void, Never>] = [:]
+    private var getResponseCache: [String: (value: [String: Any], expiresAt: Date)] = [:]
+    private static let getResponseCacheTTL: TimeInterval = 30.0
     private var invocationGeneration: UInt64 = 0
 
     private let pluginCacheDir: URL = {
@@ -429,6 +433,10 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     // MARK: - Lifecycle & Crash Recovery
 
     private func recycleWebView() {
+        for (_, task) in pendingTimeoutTasks {
+            task.cancel()
+        }
+        pendingTimeoutTasks.removeAll()
         let pending = pendingInvocations
         pendingInvocations.removeAll()
         for (_, cont) in pending {
@@ -449,6 +457,25 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         webView = nil
         isBooted = false
         loadedSourceKeys.removeAll()
+        manifestCache.removeAll()
+        getResponseCache.removeAll()
+    }
+
+    private func isJSThreadResponsive(timeoutSeconds: Double = 1.5) async -> Bool {
+        guard let wv = webView else { return false }
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask { @MainActor in
+                let probe = try? await wv.evaluateJavaScript("1 + 1") as? Int
+                return probe == 2
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
     }
 
     private func ensureBooted() async -> Bool {
@@ -601,6 +628,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard let url = URL(string: scriptURL) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 10.0)
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        MeineFastCDN.applyFastTransport(to: &req)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let text = String(data: data, encoding: .utf8),
@@ -617,10 +645,16 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return text
     }
 
-    // MARK: - Method Invocation (12s Timeout + Auto-Recycle)
+    // MARK: - Method Invocation (12s Timeout + Heartbeat-Guarded Auto-Recycle)
 
     func manifest(key: String, scriptURL: String) async -> [String: Any]? {
+        if let cached = manifestCache[key] {
+            return cached
+        }
         guard await ensurePluginLoaded(key: key, scriptURL: scriptURL), let wv = webView else { return nil }
+        if let cached = manifestCache[key] {
+            return cached
+        }
         let safeKeyJSON = (try? String(data: JSONSerialization.data(withJSONObject: [key]), encoding: .utf8)) ?? "[\"\(key)\"]"
         let js = "JSON.stringify(Park.manifest(\(safeKeyJSON)[0]) || null)"
         guard let raw = try? await wv.evaluateJavaScript(js) as? String,
@@ -628,7 +662,31 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
+        manifestCache[key] = obj
         return obj
+    }
+
+    /// Swift 6 Sendable wrapper for parallel comic page token resolution.
+    func resolveImageToken(
+        key: String,
+        scriptURL: String,
+        workID: String,
+        chapterID: String,
+        index: Int,
+        token: String
+    ) async -> (url: String, headers: [String: String]?)? {
+        guard let rResp = await invoke(
+            key: key,
+            scriptURL: scriptURL,
+            path: "resolveImage",
+            args: [["id": workID, "chapterId": chapterID, "index": index, "token": token, "retry": 0]]
+        ),
+              (rResp["ok"] as? Bool) == true,
+              let rVal = rResp["value"] as? [String: Any],
+              let resolvedURL = rVal["url"] as? String, !resolvedURL.isEmpty else {
+            return nil
+        }
+        return (resolvedURL, rVal["headers"] as? [String: String])
     }
 
     func invoke(key: String, scriptURL: String, path: String, args: [Any] = []) async -> [String: Any]? {
@@ -658,14 +716,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             let timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(Self.invokeTimeoutSeconds * 1_000_000_000))
                 guard let self, let timedOut = self.pendingInvocations.removeValue(forKey: invID) else { return }
+                self.pendingTimeoutTasks.removeValue(forKey: invID)
                 timedOut.resume(returning: nil)
-                // Recycle WebView if a plugin script wedged the JS thread
-                self.recycleWebView()
+                // Heartbeat-check the JS thread before recycling so one slow network page never nukes healthy concurrent plugins
+                let responsive = await self.isJSThreadResponsive(timeoutSeconds: 1.5)
+                if !responsive {
+                    self.recycleWebView()
+                }
             }
+            pendingTimeoutTasks[invID] = timeoutTask
             wv.evaluateJavaScript(js) { [weak self] _, err in
                 if err != nil {
                     timeoutTask.cancel()
                     Task { @MainActor [weak self] in
+                        self?.pendingTimeoutTasks.removeValue(forKey: invID)
                         if let c = self?.pendingInvocations.removeValue(forKey: invID) {
                             c.resume(returning: nil)
                         }
@@ -682,6 +746,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         if message.name == "parkResult" {
             guard let invID = dict["invID"] as? String,
                   let cont = pendingInvocations.removeValue(forKey: invID) else { return }
+            pendingTimeoutTasks.removeValue(forKey: invID)?.cancel()
             if let jsonStr = dict["json"] as? String,
                let data = jsonStr.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -781,6 +846,26 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return str
     }
 
+    private func cachedGETResponse(for key: String) -> [String: Any]? {
+        guard let hit = getResponseCache[key] else { return nil }
+        if Date() >= hit.expiresAt {
+            getResponseCache.removeValue(forKey: key)
+            return nil
+        }
+        return hit.value
+    }
+
+    private func storeGETResponse(_ value: [String: Any], for key: String) {
+        let now = Date()
+        if getResponseCache.count >= 64 {
+            getResponseCache = getResponseCache.filter { $0.value.expiresAt > now }
+            if getResponseCache.count >= 64 {
+                getResponseCache.removeAll(keepingCapacity: true)
+            }
+        }
+        getResponseCache[key] = (value, now.addingTimeInterval(Self.getResponseCacheTTL))
+    }
+
     private func handleNetworkRequest(payload: [String: Any]) async -> (ok: Bool, value: Any) {
         guard let urlStr = payload["url"] as? String,
               let url = URL(string: urlStr),
@@ -796,30 +881,73 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         let bodyStr = payload["body"] as? String
         let referer = headers["Referer"] ?? headers["referer"] ?? (url.scheme.map { "\($0)://\(url.host ?? "")/" })
 
-        // Browser mode or direct GET fallback on Cloudflare 403/503 escalates to HeadlessWebViewFetcher
+        let hasSensitiveHeader = headers.keys.contains { k in
+            let lk = k.lowercased()
+            return lk == "authorization" || lk == "cookie"
+        }
+        let cacheableGET = (method == "GET") && !hasSensitiveHeader
+        let cacheKey = "\(sourceKey)|\(mode)|\(url.absoluteString)"
+        if cacheableGET, let cached = cachedGETResponse(for: cacheKey) {
+            return (true, cached)
+        }
+
+        if SharedDeadHostCache.shared.isDeadHost(url.host) {
+            return (false, "Host temporarily unreachable")
+        }
+
+        // Strict `mode == "browser"` path: NEVER fall through to native + second HeadlessWebViewFetcher waterfall!
         if mode == "browser" && method == "GET" {
             let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 9.5)
-            if case .html(let rendered, let finalURL) = wvRes {
-                return (true, [
+            switch wvRes {
+            case .html(let rendered, let finalURL) where !rendered.isEmpty:
+                SharedDeadHostCache.shared.recordHealthyHost(finalURL.host ?? url.host)
+                let resDict: [String: Any] = [
                     "status": 200,
                     "headers": ["content-type": "text/html; charset=utf-8"],
                     "body": rendered,
                     "url": finalURL.absoluteString
+                ]
+                if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
+                    storeGETResponse(resDict, for: cacheKey)
+                }
+                return (true, resDict)
+            case .needsInteractiveChallenge(let challengeURL):
+                return (true, [
+                    "status": 403,
+                    "headers": ["content-type": "text/html; charset=utf-8"],
+                    "body": "",
+                    "url": challengeURL.absoluteString
                 ])
+            default:
+                return (false, "Headless browser fetch failed")
             }
         }
 
         var req = URLRequest(url: url, timeoutInterval: 11.0)
         req.httpMethod = method
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        MeineFastCDN.applyFastTransport(to: &req)
+        let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: url.host)
+        req.setValue(syncedUA ?? LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers {
+            if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
+               v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+                continue
+            }
             req.setValue(v, forHTTPHeaderField: k)
         }
-        // Attach domain-scoped cookies from both our per-source jar and WebViewCookieBridge
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if let syncedUA, !syncedUA.isEmpty {
+            req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
+        }
+        // Attach domain-scoped cookies from CloudHTTPAuthRegistry, HTTPCookieStorage.shared, and per-source jar
         if let host = url.host?.lowercased() {
             var cookiePairs: [String] = []
             if let existing = req.value(forHTTPHeaderField: "Cookie"), !existing.isEmpty {
                 cookiePairs.append(existing)
+            }
+            if let sharedCookies = HTTPCookieStorage.shared.cookies(for: url), !sharedCookies.isEmpty,
+               let sharedHeader = HTTPCookie.requestHeaderFields(with: sharedCookies)["Cookie"], !sharedHeader.isEmpty {
+                cookiePairs.append(sharedHeader)
             }
             if let srcCookies = cookieJarBySource[sourceKey]?[host], !srcCookies.isEmpty {
                 cookiePairs.append(srcCookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
@@ -828,7 +956,6 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 req.setValue(cookiePairs.joined(separator: "; "), forHTTPHeaderField: "Cookie")
             }
         }
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
         if let bodyStr, method != "GET", method != "HEAD" {
             req.httpBody = Data(bodyStr.utf8)
         }
@@ -836,6 +963,9 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         do {
             let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
             let http = resp as? HTTPURLResponse
+            if let http {
+                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? url.host)
+            }
             let status = http?.statusCode ?? 200
             let finalURL = http?.url?.absoluteString ?? url.absoluteString
 
@@ -856,16 +986,25 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 ?? String(data: data, encoding: .isoLatin1)
                 ?? data.base64EncodedString()
 
-            // Escalate GET 403/503 Cloudflare responses cleanly to HeadlessWebViewFetcher
-            if method == "GET", (status == 403 || status == 503 || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: "")) {
+            let looksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: "")
+
+            // Strictly honor `mode == "native"` (never launch WebView when native mode requested);
+            // escalate GET 403/503/CF challenges at most once when `mode != "native"`.
+            if mode != "native", method == "GET", (status == 403 || status == 503 || looksChallenge) {
+                await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: url.host)
                 let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 9.5)
                 if case .html(let rendered, let wvFinal) = wvRes, !rendered.isEmpty {
-                    return (true, [
+                    SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
+                    let resDict: [String: Any] = [
                         "status": 200,
                         "headers": ["content-type": "text/html; charset=utf-8"],
                         "body": rendered,
                         "url": wvFinal.absoluteString
-                    ])
+                    ]
+                    if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
+                        storeGETResponse(resDict, for: cacheKey)
+                    }
+                    return (true, resDict)
                 }
             }
 
@@ -875,13 +1014,18 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                     respHeaders[String(describing: k).lowercased()] = String(describing: v)
                 }
             }
-            return (true, [
+            let resultDict: [String: Any] = [
                 "status": status,
                 "headers": respHeaders,
                 "body": responseBody,
                 "url": finalURL
-            ])
+            ]
+            if cacheableGET && (200..<300).contains(status) && !looksChallenge && respHeaders["set-cookie"] == nil && data.count <= 2_500_000 {
+                storeGETResponse(resultDict, for: cacheKey)
+            }
+            return (true, resultDict)
         } catch {
+            SharedDeadHostCache.shared.recordTransportError(error, for: url)
             return (false, error.localizedDescription)
         }
     }
@@ -1257,28 +1401,73 @@ enum HentaiParkUpstreamEngine {
             return []
         }
 
-        var urls: [String] = []
-        urls.reserveCapacity(rawPages.count)
+        struct RawPageDescriptor: Sendable {
+            let index: Int
+            let directURL: String?
+            let headers: [String: String]?
+            let token: String?
+        }
+
+        var orderedSlots = Array<String?>(repeating: nil, count: rawPages.count)
+        var tokenDescriptors: [RawPageDescriptor] = []
         for (idx, p) in rawPages.enumerated() {
-            if let direct = (p["url"] as? String) ?? (p["src"] as? String), !direct.isEmpty {
+            let direct = ((p["url"] as? String) ?? (p["src"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let direct, !direct.isEmpty {
                 registerHeadersIfPresent(p["headers"] as? [String: String] ?? defaultHeaders, forURL: direct)
-                urls.append(direct)
+                orderedSlots[idx] = direct
             } else if let token = p["token"] as? String, !token.isEmpty {
-                if let rResp = await host.invoke(
-                    key: key,
-                    scriptURL: scriptURL,
-                    path: "resolveImage",
-                    args: [["id": workID, "chapterId": chapterID, "index": idx, "token": token, "retry": 0]]
-                ),
-                   (rResp["ok"] as? Bool) == true,
-                   let rVal = rResp["value"] as? [String: Any],
-                   let resolvedURL = rVal["url"] as? String, !resolvedURL.isEmpty {
-                    registerHeadersIfPresent(rVal["headers"] as? [String: String] ?? defaultHeaders, forURL: resolvedURL)
-                    urls.append(resolvedURL)
-                }
+                tokenDescriptors.append(RawPageDescriptor(
+                    index: idx,
+                    directURL: nil,
+                    headers: p["headers"] as? [String: String],
+                    token: token
+                ))
             }
         }
-        return urls
+
+        if !tokenDescriptors.isEmpty {
+            let resolvedTokens: [(Int, String, [String: String]?)] = await withTaskGroup(of: (Int, String, [String: String]?)?.self) { group in
+                let maxConcurrent = 6
+                var nextPos = 0
+                func enqueueNext() {
+                    guard nextPos < tokenDescriptors.count else { return }
+                    let desc = tokenDescriptors[nextPos]
+                    nextPos += 1
+                    guard let tok = desc.token else { return }
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        if let resolved = await host.resolveImageToken(
+                            key: key,
+                            scriptURL: scriptURL,
+                            workID: workID,
+                            chapterID: chapterID,
+                            index: desc.index,
+                            token: tok
+                        ) {
+                            return (desc.index, resolved.url, resolved.headers ?? desc.headers)
+                        }
+                        return nil
+                    }
+                }
+                for _ in 0..<min(maxConcurrent, tokenDescriptors.count) {
+                    enqueueNext()
+                }
+                var collected: [(Int, String, [String: String]?)] = []
+                collected.reserveCapacity(tokenDescriptors.count)
+                for await item in group {
+                    if let item { collected.append(item) }
+                    enqueueNext()
+                }
+                return collected
+            }
+
+            for (idx, resolvedURL, hdrs) in resolvedTokens where orderedSlots.indices.contains(idx) {
+                registerHeadersIfPresent(hdrs ?? defaultHeaders, forURL: resolvedURL)
+                orderedSlots[idx] = resolvedURL
+            }
+        }
+
+        return orderedSlots.compactMap { $0 }
     }
 
     static func resolveVideoStream(videoSchemeURL: String) async -> (streamURL: String, mirrors: [String], headers: [String: String])? {
@@ -1310,29 +1499,55 @@ enum HentaiParkUpstreamEngine {
             return qA > qB
         }
 
-        let validURLs = sorted.compactMap { $0["url"] as? String }.filter { !$0.isEmpty }
-        guard let primary = validURLs.first else { return nil }
-        let primaryHeaders = (sorted.first?["headers"] as? [String: String]) ?? defaultHeaders
-
-        let lowPrimary = primary.lowercased()
-        let isAlreadyDirect = lowPrimary.contains(".m3u8") || lowPrimary.contains(".mp4") || lowPrimary.contains("mime=video")
-        if !isAlreadyDirect,
-           let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(primary, headers: primaryHeaders),
-           !unwrapped.streamURL.isEmpty {
-            var mergedHdrs = primaryHeaders
-            for (k, v) in unwrapped.headers where !v.isEmpty { mergedHdrs[k] = v }
-            registerHeadersIfPresent(mergedHdrs, forURL: unwrapped.streamURL)
-            for m in validURLs.dropFirst() {
-                registerHeadersIfPresent(primaryHeaders, forURL: m)
+        let candidates: [(url: String, headers: [String: String])] = sorted.compactMap { entry in
+            guard let u = (entry["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else {
+                return nil
             }
-            return (unwrapped.streamURL, Array(validURLs.dropFirst()), mergedHdrs)
+            return (u, (entry["headers"] as? [String: String]) ?? defaultHeaders)
+        }
+        guard let firstCand = candidates.first else { return nil }
+        let validURLs = candidates.map(\.url)
+
+        for cand in candidates.prefix(5) {
+            let otherMirrors = validURLs.filter { $0 != cand.url }
+            let lowCand = cand.url.lowercased()
+            let isAlreadyDirect = lowCand.contains(".m3u8") || lowCand.contains(".mp4") || lowCand.contains("mime=video")
+            if isAlreadyDirect && !LiveMangaSourceEngine.isBlockedSentinelStreamURL(cand.url) {
+                registerHeadersIfPresent(cand.headers, forURL: cand.url)
+                for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                return (cand.url, otherMirrors, cand.headers)
+            }
+
+            // 1) Specialized native embed host extractors (Streamfree, Abyss/Hydrax, StreamVSMov, StreamC, YouTube, OK.ru)
+            if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(cand.url, headers: cand.headers),
+               !known.streamURL.isEmpty,
+               !known.prefersWebView,
+               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
+                var mergedHdrs = cand.headers
+                for (k, v) in known.headers where !v.isEmpty { mergedHdrs[k] = v }
+                registerHeadersIfPresent(mergedHdrs, forURL: known.streamURL)
+                for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                return (known.streamURL, otherMirrors, mergedHdrs)
+            }
+
+            // 2) Universal native stream decryptor (skip pure MSE-only web embeds)
+            if !UniversalNativeStreamDecryptor.isMSEOnlyWebEmbedHost(cand.url),
+               let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(cand.url, headers: cand.headers),
+               !unwrapped.streamURL.isEmpty,
+               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
+                var mergedHdrs = cand.headers
+                for (k, v) in unwrapped.headers where !v.isEmpty { mergedHdrs[k] = v }
+                registerHeadersIfPresent(mergedHdrs, forURL: unwrapped.streamURL)
+                for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                return (unwrapped.streamURL, otherMirrors, mergedHdrs)
+            }
         }
 
-        registerHeadersIfPresent(primaryHeaders, forURL: primary)
+        registerHeadersIfPresent(firstCand.headers, forURL: firstCand.url)
         for m in validURLs.dropFirst() {
-            registerHeadersIfPresent(primaryHeaders, forURL: m)
+            registerHeadersIfPresent(defaultHeaders, forURL: m)
         }
-        return (primary, Array(validURLs.dropFirst()), primaryHeaders)
+        return (firstCand.url, Array(validURLs.dropFirst()), firstCand.headers)
     }
 
     static func resolveAudioStream(audioSchemeURL: String) async -> (streamURL: String, headers: [String: String])? {

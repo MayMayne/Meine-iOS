@@ -2011,7 +2011,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             name: "app.meine.cloud.publicdrive.net",
             delegate: dAdapter,
             ephemeral: true,
-            maxConnections: 2,
+            maxConnections: 4,
             requestTimeout: 60
         )
         self.signedInDriveSession = Self.makeSession(
@@ -2019,7 +2019,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
             delegate: sAdapter,
             ephemeral: true,
             cookieStorage: GoogleDriveAuthSession.shared.cookieStorage,
-            maxConnections: 2,
+            maxConnections: 4,
             requestTimeout: 60
         )
         pAdapter.owner = self
@@ -2449,7 +2449,7 @@ final class CloudMediaChunkBuffer: @unchecked Sendable {
                 }
                 state.turboFetch = nil
             }
-            if state.readers.isEmpty, let primary = state.primaryFetch {
+            if let primary = state.primaryFetch {
                 if !primary.isHTML && (200..<300).contains(primary.responseStatus) {
                     flushFetchBuffersLocked(fetch: primary, state: state, flushIndex: true, diskWrites: &diskWrites)
                 }

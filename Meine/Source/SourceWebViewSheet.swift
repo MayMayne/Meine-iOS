@@ -183,16 +183,9 @@ enum WebViewCookieBridge {
             return expires > now
         }
         guard !cookies.isEmpty else { return }
-        let shared = HTTPCookieStorage.shared
-        for cookie in cookies {
-            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            guard !domain.isEmpty else { continue }
-            if !shouldSkipStaticRegistry(forHost: domain) {
-                shared.setCookie(cookie)
-            }
-        }
 
-        // Scope CloudHTTPAuthRegistry updates to the requested hosts (+ their registrable roots) so unrelated CDN Referers are never clobbered
+        // Scope BOTH `HTTPCookieStorage.shared` and `CloudHTTPAuthRegistry` updates to the requested hosts (+ their registrable roots)
+        // so unrelated domains never trigger redundant cookie writes or clobber CDN Referers.
         var targetHosts = Set<String>()
         for raw in hosts {
             let h = WebOriginStorageRegistry.normalizeHost(raw)
@@ -202,6 +195,20 @@ enum WebViewCookieBridge {
             if !root.isEmpty, !shouldSkipStaticRegistry(forHost: root) {
                 targetHosts.insert(root)
             }
+        }
+
+        let scopeToTargets = !hosts.isEmpty
+        let shared = HTTPCookieStorage.shared
+        for cookie in cookies {
+            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            guard !domain.isEmpty, !shouldSkipStaticRegistry(forHost: domain) else { continue }
+            if scopeToTargets {
+                let matchesTarget = targetHosts.contains { t in
+                    t == domain || t.hasSuffix(".\(domain)") || domain.hasSuffix(".\(t)")
+                }
+                guard matchesTarget else { continue }
+            }
+            shared.setCookie(cookie)
         }
 
         for targetHost in targetHosts where !shouldSkipStaticRegistry(forHost: targetHost) {
@@ -276,21 +283,54 @@ enum WebViewCookieBridge {
         }
     }
 
-    /// Removes stale Cloudflare clearance cookies for `host` from `HTTPCookieStorage.shared` before a fresh
-    /// headless WebView CF retry so `seedWebView` never re-injects an expired or UA-mismatched `cf_clearance`.
-    nonisolated static func purgeClearanceCookies(forHost rawHost: String?) {
-        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !host.isEmpty else { return }
-        let clearanceNames: Set<String> = ["cf_clearance", "__cf_bm", "cf_chl_2", "cf_chl_rc_ni"]
+    private nonisolated static let clearanceCookieNames: Set<String> = [
+        "cf_clearance", "__cf_bm", "cf_chl_2", "cf_chl_rc_ni"
+    ]
+
+    private nonisolated static func purgeSharedClearanceCookies(forNormalizedHost host: String) {
         for cookie in HTTPCookieStorage.shared.cookies ?? [] {
             let nameLow = cookie.name.lowercased()
-            guard clearanceNames.contains(nameLow) else { continue }
+            guard clearanceCookieNames.contains(nameLow) else { continue }
             let dom = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             guard !dom.isEmpty else { continue }
             if host == dom || host.hasSuffix("." + dom) || dom.hasSuffix("." + host) {
                 HTTPCookieStorage.shared.deleteCookie(cookie)
             }
         }
+    }
+
+    private static func purgeWebKitClearanceCookies(forNormalizedHost host: String) async {
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        let wkCookies = await cookieStore.allCookies()
+        for cookie in wkCookies {
+            let nameLow = cookie.name.lowercased()
+            guard clearanceCookieNames.contains(nameLow) else { continue }
+            let dom = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !dom.isEmpty else { continue }
+            if host == dom || host.hasSuffix("." + dom) || dom.hasSuffix("." + host) {
+                await cookieStore.deleteCookie(cookie)
+            }
+        }
+    }
+
+    /// Removes stale Cloudflare clearance cookies for `host` from both `HTTPCookieStorage.shared` and
+    /// `WKWebsiteDataStore.default().httpCookieStore` before a fresh headless WebView CF retry.
+    nonisolated static func purgeClearanceCookies(forHost rawHost: String?) {
+        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else { return }
+        purgeSharedClearanceCookies(forNormalizedHost: host)
+        Task { @MainActor in
+            await purgeWebKitClearanceCookies(forNormalizedHost: host)
+        }
+    }
+
+    /// Async variant awaiting both `HTTPCookieStorage.shared` and `WKWebsiteDataStore.default().httpCookieStore` purges
+    /// before launching a headless WebView challenge retry.
+    static func purgeClearanceCookiesAsync(forHost rawHost: String?) async {
+        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else { return }
+        purgeSharedClearanceCookies(forNormalizedHost: host)
+        await purgeWebKitClearanceCookies(forNormalizedHost: host)
     }
 
     /// Ultra-fast cold-launch cookie hydration reading ONLY `HTTPCookieStorage.shared` (0ms, zero WebKit daemon boot!).
@@ -580,8 +620,11 @@ final class HeadlessWebViewFetcher: NSObject {
     private lazy var canvasSlot = WebViewSlot(index: 99, isCanvasSlot: true)
     private var waiters: [SlotWaiter] = []
     private var inFlightHTMLByKey: [String: Task<HeadlessHTMLResult, Never>] = [:]
+    private var inFlightJSONByKey: [String: Task<Data?, Never>] = [:]
     private var mediaAdBlockRuleList: WKContentRuleList?
     private var didCompileBlockRules = false
+    private var scrapeBlockRuleList: WKContentRuleList?
+    private var didCompileScrapeBlockRules = false
     private var memoryObserver: NSObjectProtocol?
 
     private override init() {
@@ -712,6 +755,28 @@ final class HeadlessWebViewFetcher: NSObject {
         return mediaAdBlockRuleList
     }
 
+    /// Aggressive subresource blocker for non-canvas HTML/JSON headless scrapes: blocks external images, stylesheets,
+    /// fonts, media, and ad trackers (while keeping Cloudflare/CAPTCHA challenge domains untouched).
+    private func ensureScrapeBlockRuleList() async -> WKContentRuleList? {
+        if didCompileScrapeBlockRules { return scrapeBlockRuleList }
+        didCompileScrapeBlockRules = true
+        let rulesJSON = """
+        [
+          {"trigger":{"url-filter":"^https?://.*","resource-type":["image","style-sheet","font","media"],"unless-domain":["*cloudflare.com","*hcaptcha.com","*recaptcha.net","*gstatic.com"]},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://([^/]*\\\\.)?(googlesyndication|doubleclick|google-analytics|googletagmanager|facebook\\\\.net|connect\\\\.facebook|adsrvr|adnxs|popads|popcash|exoclick|juicyads|trafficjunky|mgid|taboola|outbrain|yandex\\\\.ru|mc\\\\.yandex|disqus\\\\.com|disquscdn\\\\.com|histats|onesignal|clarity\\\\.ms)/"},"action":{"type":"block"}}
+        ]
+        """
+        scrapeBlockRuleList = await withCheckedContinuation { cont in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "meine.headless.scrape.fastblock.v1",
+                encodedContentRuleList: rulesJSON
+            ) { list, _ in
+                cont.resume(returning: list)
+            }
+        }
+        return scrapeBlockRuleList
+    }
+
     private func ensureWebView(for slot: WebViewSlot, attachBlockRules: Bool = false) async -> WKWebView {
         if let existing = slot.webView {
             existing.navigationDelegate = slot
@@ -721,8 +786,13 @@ final class HeadlessWebViewFetcher: NSObject {
         cfg.websiteDataStore = .default()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = .all
-        if attachBlockRules, let rules = await ensureMediaAdBlockRuleList() {
-            cfg.userContentController.add(rules)
+        if attachBlockRules {
+            let rules = slot.isCanvasSlot
+                ? await ensureMediaAdBlockRuleList()
+                : await ensureScrapeBlockRuleList()
+            if let rules {
+                cfg.userContentController.add(rules)
+            }
         }
 
         if slot.isCanvasSlot {
@@ -917,7 +987,7 @@ final class HeadlessWebViewFetcher: NSObject {
         defer { releaseSlot(slot) }
 
         let overallDeadline = Date().addingTimeInterval(max(3.5, timeout))
-        let wv = await ensureWebView(for: slot, attachBlockRules: false)
+        let wv = await ensureWebView(for: slot, attachBlockRules: true)
         defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: url)
         if Task.isCancelled { return .failed("Đã huỷ yêu cầu tải trang.") }
@@ -952,71 +1022,74 @@ final class HeadlessWebViewFetcher: NSObject {
         overallDeadline: Date,
         allowMinimalDocument: Bool = false
     ) async -> BrowserSnapshot {
-        var lastHTML = ""
-        var lastTitle = ""
-        var finalURL = wv.url ?? fallbackURL
-        var captured: [String] = []
         let pollStart = Date()
-        var previousHTMLCount = -1
+        var previousElemCount = -1
+        var previousTextLen = -1
         var stablePolls = 0
 
-        let probeJS = """
+        // Lightweight readiness check: avoids serializing multi-hundred-KB `outerHTML` over WebKit XPC on every poll tick!
+        let readinessJS = """
         (function(){
           var body = document.body;
-          var textLen = body && body.innerText ? body.innerText.trim().length : 0;
+          var rawText = body && body.innerText ? body.innerText.trim() : '';
+          var textLen = rawText.length;
           var linkCount = body ? body.querySelectorAll('a[href]').length : 0;
-          var medias = Array.isArray(window.__meineNetUrls) ? window.__meineNetUrls.slice(0, 120) : [];
-          try {
-            document.querySelectorAll('video[src], video source[src], audio[src], iframe[src]').forEach(function(el){
-              var s = el.currentSrc || el.src || el.getAttribute('src');
-              if (s && /^https?:/i.test(s) && medias.indexOf(s) === -1) medias.push(s);
-            });
-          } catch(e) {}
+          var elemCount = document.getElementsByTagName('*').length;
+          var hasMedia = !!document.querySelector('iframe, video');
+          var hasChallengeDOM = !!document.querySelector('.cf-turnstile, .g-recaptcha, .h-captcha, #cf-wrapper, #challenge-running, #challenge-stage, script[src*="challenges.cloudflare.com"], script[src*="challenge-platform"], iframe[src*="challenges.cloudflare.com"], script[src*="ddos-guard"]');
+          var hasInlineStream = false;
+          if (!hasMedia && document.readyState === 'complete' && textLen <= 80) {
+            try {
+              var scripts = document.scripts;
+              for (var i = 0; i < scripts.length && i < 24; i++) {
+                var sc = scripts[i].textContent || '';
+                if (sc.indexOf('.m3u8') !== -1 || sc.indexOf('streamfree') !== -1) { hasInlineStream = true; break; }
+              }
+            } catch(e) {}
+          }
           return [
             document.readyState || '',
             document.title || '',
             textLen,
             linkCount,
-            document.documentElement ? document.documentElement.outerHTML : '',
-            medias
+            elemCount,
+            hasMedia || hasInlineStream,
+            hasChallengeDOM,
+            rawText.slice(0, 4096)
           ];
         })();
         """
 
         while Date() < overallDeadline {
             if Task.isCancelled { break }
-            if let arr = try? await wv.evaluateJavaScript(probeJS) as? [Any], arr.count >= 6 {
+            if let arr = try? await wv.evaluateJavaScript(readinessJS) as? [Any], arr.count >= 8 {
                 let readyState = (arr[0] as? String) ?? ""
-                lastTitle = (arr[1] as? String) ?? ""
+                let title = (arr[1] as? String) ?? ""
                 let textLen = (arr[2] as? NSNumber)?.intValue ?? 0
                 let linkCount = (arr[3] as? NSNumber)?.intValue ?? 0
-                lastHTML = (arr[4] as? String) ?? ""
-                captured = (arr[5] as? [String]) ?? captured
-                finalURL = wv.url ?? fallbackURL
+                let elemCount = (arr[4] as? NSNumber)?.intValue ?? 0
+                let hasMediaOrStream = (arr[5] as? NSNumber)?.boolValue ?? false
+                let hasChallengeDOM = (arr[6] as? NSNumber)?.boolValue ?? false
+                let textSample = (arr[7] as? String) ?? ""
 
-                let challenge = Self.looksLikeInteractiveChallenge(html: lastHTML, title: lastTitle)
+                let challenge = hasChallengeDOM || Self.looksLikeInteractiveChallenge(html: textSample, title: title)
                 if !challenge && (readyState == "complete" || readyState == "interactive") {
                     if allowMinimalDocument && readyState == "complete" {
                         break
                     }
-                    if textLen > 80 && linkCount >= 1 && lastHTML.count > 600 {
+                    if textLen > 80 && linkCount >= 1 && elemCount >= 12 {
                         break
                     }
-                    if readyState == "complete" {
-                        let lowerHTML = lastHTML.lowercased()
-                        if lowerHTML.contains("<iframe")
-                            || lowerHTML.contains("<video")
-                            || lowerHTML.contains("streamfree")
-                            || lowerHTML.contains(".m3u8") {
-                            break
-                        }
+                    if readyState == "complete" && hasMediaOrStream {
+                        break
                     }
-                    if readyState == "complete" && lastHTML.count > 400 && abs(lastHTML.count - previousHTMLCount) < 32 {
+                    if readyState == "complete" && elemCount >= 8 && abs(elemCount - previousElemCount) <= 2 && abs(textLen - previousTextLen) < 32 {
                         stablePolls += 1
                     } else {
                         stablePolls = 0
                     }
-                    previousHTMLCount = lastHTML.count
+                    previousElemCount = elemCount
+                    previousTextLen = textLen
                     if stablePolls >= 2 && Date().timeIntervalSince(pollStart) >= 0.85 {
                         break
                     }
@@ -1027,6 +1100,35 @@ final class HeadlessWebViewFetcher: NSObject {
             try? await Task.sleep(nanoseconds: UInt64(min(0.28, remaining) * 1_000_000_000))
         }
 
+        // Single final snapshot capture: serialize full `outerHTML` + discovered media URLs ONCE!
+        let captureJS = """
+        (function(){
+          var medias = Array.isArray(window.__meineNetUrls) ? window.__meineNetUrls.slice(0, 120) : [];
+          try {
+            document.querySelectorAll('video[src], video source[src], audio[src], iframe[src]').forEach(function(el){
+              var s = el.currentSrc || el.src || el.getAttribute('src');
+              if (s && /^https?:/i.test(s) && medias.indexOf(s) === -1) medias.push(s);
+            });
+          } catch(e) {}
+          return [
+            document.title || '',
+            document.documentElement ? document.documentElement.outerHTML : '',
+            medias
+          ];
+        })();
+        """
+
+        var lastTitle = ""
+        var lastHTML = ""
+        var captured: [String] = []
+        if !Task.isCancelled,
+           let finalArr = try? await wv.evaluateJavaScript(captureJS) as? [Any],
+           finalArr.count >= 3 {
+            lastTitle = (finalArr[0] as? String) ?? ""
+            lastHTML = (finalArr[1] as? String) ?? ""
+            captured = (finalArr[2] as? [String]) ?? []
+        }
+        let finalURL = wv.url ?? fallbackURL
         let challenge = Self.looksLikeInteractiveChallenge(html: lastHTML, title: lastTitle)
         return BrowserSnapshot(
             html: lastHTML,
@@ -1057,7 +1159,7 @@ final class HeadlessWebViewFetcher: NSObject {
         guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
         slot.leaseSessionID = sessionID
         let overallDeadline = Date().addingTimeInterval(max(2.5, timeout))
-        let wv = await ensureWebView(for: slot, attachBlockRules: false)
+        let wv = await ensureWebView(for: slot, attachBlockRules: true)
         if let ua = userAgent, !ua.isEmpty {
             wv.customUserAgent = ua
         } else if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: url.host) {
@@ -1102,7 +1204,7 @@ final class HeadlessWebViewFetcher: NSObject {
             return URL(string: "https://example.com/")!
         }()
         let overallDeadline = Date().addingTimeInterval(max(1.2, timeout))
-        let wv = await ensureWebView(for: slot, attachBlockRules: false)
+        let wv = await ensureWebView(for: slot, attachBlockRules: true)
         if let ua = userAgent, !ua.isEmpty {
             wv.customUserAgent = ua
         } else if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: validBase.host) {
@@ -1206,12 +1308,26 @@ final class HeadlessWebViewFetcher: NSObject {
         return "\"\""
     }
 
-    /// Fetches a JSON endpoint through WebKit (`fetch(url, { credentials: 'include' })`) from its same-origin context
+    /// Coalesces identical concurrent JSON fetches through WebKit (`fetch(url, { credentials: 'include' })`) from their same-origin context.
     func fetchJSONViaWebView(url: URL, origin: URL, timeout: Double = 8.0) async -> Data? {
+        let coalesceKey = "\(url.absoluteString)|\(origin.absoluteString)"
+        if let existing = inFlightJSONByKey[coalesceKey] {
+            return await existing.value
+        }
+        let task = Task<Data?, Never> { @MainActor in
+            await self.performFetchJSONViaWebView(url: url, origin: origin, timeout: timeout)
+        }
+        inFlightJSONByKey[coalesceKey] = task
+        let result = await task.value
+        inFlightJSONByKey.removeValue(forKey: coalesceKey)
+        return result
+    }
+
+    private func performFetchJSONViaWebView(url: URL, origin: URL, timeout: Double) async -> Data? {
         guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
         defer { releaseSlot(slot) }
 
-        let wv = await ensureWebView(for: slot, attachBlockRules: false)
+        let wv = await ensureWebView(for: slot, attachBlockRules: true)
         defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: origin)
         if Task.isCancelled { return nil }
@@ -1221,14 +1337,19 @@ final class HeadlessWebViewFetcher: NSObject {
             originReq.timeoutInterval = min(timeout, 6.0)
             _ = await slot.loadAndAwaitFinish(wv, request: originReq, timeoutSeconds: min(timeout, 6.0))
             let deadline = Date().addingTimeInterval(3.5)
+            let singlePollJS = "[document.title || '', document.documentElement ? document.documentElement.outerHTML.slice(0, 8000) : '']"
             while Date() < deadline {
                 if Task.isCancelled { return nil }
-                let title = (try? await wv.evaluateJavaScript("document.title || ''") as? String) ?? ""
-                let html = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML.slice(0, 8000) : ''") as? String) ?? ""
-                if !Self.looksLikeInteractiveChallenge(html: html, title: title) && !html.isEmpty {
-                    break
+                if let pair = try? await wv.evaluateJavaScript(singlePollJS) as? [Any], pair.count >= 2 {
+                    let title = (pair[0] as? String) ?? ""
+                    let html = (pair[1] as? String) ?? ""
+                    if !Self.looksLikeInteractiveChallenge(html: html, title: title) && !html.isEmpty {
+                        break
+                    }
                 }
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0.08 { break }
+                try? await Task.sleep(nanoseconds: UInt64(min(0.28, remaining) * 1_000_000_000))
             }
             if let host = origin.host {
                 await WebViewCookieBridge.syncFromWebView(for: host, activeUserAgent: wv.customUserAgent)

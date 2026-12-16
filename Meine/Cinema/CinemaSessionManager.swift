@@ -923,8 +923,23 @@ final class CinemaSessionManager {
               currentBufferedAhead >= 12.0,
               let nextItem,
               prewarmedNextItemID != nextItem.id,
-              !ProcessInfo.processInfo.isLowPowerModeEnabled,
-              let raw = nextItem.streamURL,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            return
+        }
+        let nextDetail = (nextItem.detailURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPluginEpisode = VaxUpstreamEngine.isVideoScheme(nextDetail)
+            || nextDetail.hasPrefix("vbook://chap|")
+            || nextDetail.hasPrefix("hentaipark://video|")
+        if isPluginEpisode {
+            prewarmedNextItemID = nextItem.id
+            prewarmTask?.cancel()
+            let itemCopy = nextItem
+            prewarmTask = Task(priority: .utility) {
+                await EpisodeStreamPrewarmCache.shared.prewarm(item: itemCopy, prewarmHLS: true)
+            }
+            return
+        }
+        guard let raw = nextItem.streamURL,
               let url = MediaLocator.url(for: raw),
               !url.isFileURL else {
             return
@@ -934,6 +949,7 @@ final class CinemaSessionManager {
         let srcKey = sourceID.rawValue
         let titleHint = nextItem.title
         let badgeHint = nextItem.badge
+        let itemHeaders = nextItem.httpHeaders ?? [:]
         prewarmTask = Task(priority: .utility) {
             var candidate = url
             if CloudDriveResolver.isDeferredCloudURL(candidate) {
@@ -942,7 +958,9 @@ final class CinemaSessionManager {
                 candidate = deferred.url
             }
             guard !Task.isCancelled else { return }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate) {
+            if HLSAdCleaner.isHLSURL(candidate) {
+                await MeineHLSResourceLoader.shared.prewarmHLSStream(url: candidate, headers: itemHeaders)
+            } else if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate) {
                 await CloudMediaChunkBuffer.shared.prewarm(
                     url: candidate,
                     filenameHint: titleHint,

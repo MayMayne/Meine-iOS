@@ -413,14 +413,14 @@ enum MeineMusicRepoParser {
 
         let filename = URL(string: scriptURL)?.deletingPathExtension().lastPathComponent ?? "custom_music"
         var pluginName = filename
-        if let nameMatch = firstCapture(in: script, pattern: #"@name\s+([^\r\n]+)"#)
-            ?? firstCapture(in: script, pattern: #"platform\s*:\s*['"]([^'"]+)['"]"#) {
+        if let nameMatch = firstCapture(in: script, regex: Self.pluginNameCommentRegex)
+            ?? firstCapture(in: script, regex: Self.pluginPlatformFieldRegex) {
             pluginName = nameMatch.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let version = firstCapture(in: script, pattern: #"@version\s+([^\r\n]+)"#)
-            ?? firstCapture(in: script, pattern: #"version\s*:\s*['"]([^'"]+)['"]"#)
+        let version = firstCapture(in: script, regex: Self.pluginVersionCommentRegex)
+            ?? firstCapture(in: script, regex: Self.pluginVersionFieldRegex)
             ?? "1.0"
-        let desc = firstCapture(in: script, pattern: #"@description\s+([^\r\n]+)"#)
+        let desc = firstCapture(in: script, regex: Self.pluginDescriptionCommentRegex)
             ?? (isLX ? "Nguồn giải mã âm thanh LX Music" : "Plugin nguồn nhạc MusicFree")
 
         let key = sanitizeKey(pluginName) + "_" + String(StableHash.sha256Hex(of: scriptURL).prefix(6))
@@ -510,16 +510,28 @@ enum MeineMusicRepoParser {
         throw lastError
     }
 
+    private static let underscoreCollapseRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "_+", options: [])
+    private static let pluginNameCommentRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"@name\s+([^\r\n]+)"#, options: [])
+    private static let pluginPlatformFieldRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"platform\s*:\s*['"]([^'"]+)['"]"#, options: [])
+    private static let pluginVersionCommentRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"@version\s+([^\r\n]+)"#, options: [])
+    private static let pluginVersionFieldRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"version\s*:\s*['"]([^'"]+)['"]"#, options: [])
+    private static let pluginDescriptionCommentRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"@description\s+([^\r\n]+)"#, options: [])
+
     static func sanitizeKey(_ raw: String) -> String {
         let lowered = raw.lowercased()
-        let mapped = lowered.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" }
-        let collapsed = String(mapped).replacingOccurrences(of: "_+", with: "_", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let mapped = String(lowered.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" })
+        let collapsed: String
+        if let rx = underscoreCollapseRegex {
+            collapsed = rx.stringByReplacingMatches(in: mapped, range: NSRange(location: 0, length: (mapped as NSString).length), withTemplate: "_")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        } else {
+            collapsed = mapped.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        }
         return collapsed.isEmpty ? "plugin" : String(collapsed.prefix(36))
     }
 
-    private static func firstCapture(in text: String, pattern: String) -> String? {
-        guard let rx = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+    private static func firstCapture(in text: String, regex: NSRegularExpression?) -> String? {
+        guard let rx = regex else { return nil }
         let ns = text as NSString
         guard let m = rx.firstMatch(in: text, range: NSRange(location: 0, length: min(ns.length, 4096))),
               m.numberOfRanges >= 2, m.range(at: 1).location != NSNotFound else { return nil }
@@ -572,9 +584,11 @@ private enum MusicPluginHTTPBridge {
         cfg.httpShouldSetCookies = false
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 16
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     static let noRedirectSession: URLSession = {
@@ -582,6 +596,8 @@ private enum MusicPluginHTTPBridge {
         cfg.httpShouldSetCookies = false
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 16
         return URLSession(configuration: cfg, delegate: MusicNoRedirectDelegate.shared, delegateQueue: nil)
@@ -618,6 +634,7 @@ private enum MusicPluginHTTPBridge {
         if let bodyData, !bodyData.isEmpty, req.httpMethod != "GET", req.httpMethod != "HEAD" {
             req.httpBody = bodyData
         }
+        MeineFastCDN.applyFastTransport(to: &req)
 
         let session = followRedirects ? defaultSession : noRedirectSession
         let box = MusicHTTPResponseBox()
@@ -866,6 +883,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         let ctx: JSContext
         let domStore: CheerioDOMStore
         var lastUsed: Date
+        var callCount: Int = 0
 
         init(key: String, scriptHash: String, weight: Int, queue: DispatchQueue, vm: JSVirtualMachine, ctx: JSContext, domStore: CheerioDOMStore) {
             self.key = key
@@ -909,10 +927,12 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         }
     }
 
+    private static let cheerioEqRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #":eq\((\d+)\)\s*$"#)
+
     private let lock = NSLock()
-    private let maxPoolWeight = 4
+    private let maxPoolWeight = 12
     private var pool: [String: PooledContext] = [:]
-    private var scriptCache: [String: (script: String, fetchedAt: Date)] = [:]
+    private var scriptCache: [String: (script: String, sha256Hash: String, fetchedAt: Date)] = [:]
     private let initQueue = DispatchQueue(label: "meine.musicfree.init", qos: .userInitiated)
     private var lifecycleObservers: [NSObjectProtocol] = []
 
@@ -967,7 +987,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         }
     }
 
-    private func fetchScriptFromNetwork(normalized: String, preferOrigin: Bool) async -> String? {
+    private func fetchScriptFromNetwork(normalized: String, preferOrigin: Bool) async -> (script: String, sha256Hash: String)? {
         let candidates = MeineFastCDN.edgeAcceleratedURLs(for: normalized, preferOrigin: preferOrigin)
         for cand in candidates {
             guard let url = URL(string: cand) else { continue }
@@ -978,18 +998,19 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let script = String(data: data, encoding: .utf8),
                !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let hash = StableHash.sha256Hex(of: script)
                 try? script.write(to: diskPath(for: normalized), atomically: true, encoding: .utf8)
                 lock.lock()
                 if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
-                scriptCache[normalized] = (script, Date())
+                scriptCache[normalized] = (script, hash, Date())
                 lock.unlock()
-                return script
+                return (script, hash)
             }
         }
         return nil
     }
 
-    func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
+    func loadScriptWithHash(from rawURL: String, forceRefresh: Bool = false) async -> (script: String, sha256Hash: String)? {
         let normalized = MeineMusicRepoParser.normalizedIndexURL(from: rawURL)
         guard !normalized.isEmpty else { return nil }
         let now = Date()
@@ -1003,13 +1024,13 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             if let memHit {
                 let age = now.timeIntervalSince(memHit.fetchedAt)
                 if age < freshTTL {
-                    return memHit.script
+                    return (memHit.script, memHit.sha256Hash)
                 }
                 if age < staleTTL {
                     Task.detached(priority: .utility) { [weak self] in
                         _ = await self?.fetchScriptFromNetwork(normalized: normalized, preferOrigin: false)
                     }
-                    return memHit.script
+                    return (memHit.script, memHit.sha256Hash)
                 }
             }
 
@@ -1020,18 +1041,19 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                let cachedStr = try? String(contentsOf: localFile, encoding: .utf8),
                !cachedStr.isEmpty {
                 let age = now.timeIntervalSince(mdate)
+                let hash = StableHash.sha256Hex(of: cachedStr)
                 lock.lock()
                 if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
-                scriptCache[normalized] = (cachedStr, mdate)
+                scriptCache[normalized] = (cachedStr, hash, mdate)
                 lock.unlock()
                 if age < freshTTL {
-                    return cachedStr
+                    return (cachedStr, hash)
                 }
                 if age < staleTTL {
                     Task.detached(priority: .utility) { [weak self] in
                         _ = await self?.fetchScriptFromNetwork(normalized: normalized, preferOrigin: false)
                     }
-                    return cachedStr
+                    return (cachedStr, hash)
                 }
             }
         }
@@ -1040,14 +1062,24 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             return fresh
         }
         if let stale = try? String(contentsOf: diskPath(for: normalized), encoding: .utf8), !stale.isEmpty {
-            return stale
+            let hash = StableHash.sha256Hex(of: stale)
+            lock.lock()
+            if scriptCache.count > 48 { scriptCache.removeAll(keepingCapacity: true) }
+            scriptCache[normalized] = (stale, hash, Date.distantPast)
+            lock.unlock()
+            return (stale, hash)
         }
         return nil
+    }
+
+    func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
+        await loadScriptWithHash(from: rawURL, forceRefresh: forceRefresh)?.script
     }
 
     func invoke(
         pluginKey: String,
         script: String,
+        scriptHash: String? = nil,
         method: String,
         args: [JSONValue],
         budgetSeconds: TimeInterval = 9.0
@@ -1058,7 +1090,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                guard let entry = self.acquireContext(pluginKey: pluginKey, script: script) else {
+                guard let entry = self.acquireContext(pluginKey: pluginKey, script: script, scriptHash: scriptHash) else {
                     continuation.resume(returning: nil)
                     return
                 }
@@ -1069,7 +1101,8 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                         args: args,
                         budgetSeconds: budgetSeconds
                     )
-                    if let jsRef = entry.ctx.jsGlobalContextRef {
+                    entry.callCount &+= 1
+                    if entry.callCount % 16 == 0, let jsRef = entry.ctx.jsGlobalContextRef {
                         JSGarbageCollect(jsRef)
                     }
                     continuation.resume(returning: result)
@@ -1110,9 +1143,29 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         }
     }
 
-    private func acquireContext(pluginKey: String, script: String) -> PooledContext? {
-        let hash = StableHash.sha256Hex(of: script)
+    private func cachedHashLocked(forScript script: String) -> String? {
+        let byteLen = script.utf8.count
+        for entry in scriptCache.values where entry.script.utf8.count == byteLen {
+            if entry.script == script {
+                return entry.sha256Hash
+            }
+        }
+        return nil
+    }
+
+    private func acquireContext(pluginKey: String, script: String, scriptHash: String? = nil) -> PooledContext? {
         let weight = script.utf8.count > 200_000 ? 2 : 1
+
+        lock.lock()
+        let resolvedHash = scriptHash ?? cachedHashLocked(forScript: script)
+        if let hash = resolvedHash, let existing = pool[pluginKey], existing.scriptHash == hash {
+            existing.lastUsed = Date()
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let hash = resolvedHash ?? StableHash.sha256Hex(of: script)
 
         lock.lock()
         if let existing = pool[pluginKey], existing.scriptHash == hash {
@@ -1326,7 +1379,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             // Support `:eq(N)` suffix on selector
             var cleanSel = selector.trimmingCharacters(in: .whitespacesAndNewlines)
             var eqIndex: Int?
-            if let rx = try? NSRegularExpression(pattern: #":eq\((\d+)\)\s*$"#),
+            if let rx = Self.cheerioEqRegex,
                let m = rx.firstMatch(in: cleanSel, range: NSRange(cleanSel.startIndex..., in: cleanSel)),
                let fullR = Range(m.range, in: cleanSel),
                let idxR = Range(m.range(at: 1), in: cleanSel) {
@@ -2206,6 +2259,7 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         let ctx: JSContext
         let supportedSources: [String: [String]] // e.g. ["wy": ["128k","320k","flac"]]
         var lastUsed: Date
+        var callCount: Int = 0
 
         init(key: String, scriptHash: String, queue: DispatchQueue, vm: JSVirtualMachine, ctx: JSContext, supportedSources: [String: [String]]) {
             self.key = key
@@ -2243,10 +2297,10 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         lock.unlock()
     }
 
-    func supportedSources(key: String, script: String) async -> [String: [String]] {
+    func supportedSources(key: String, script: String, scriptHash: String? = nil) async -> [String: [String]] {
         await withCheckedContinuation { continuation in
             initQueue.async { [weak self] in
-                guard let self, let entry = self.acquire(key: key, script: script) else {
+                guard let self, let entry = self.acquire(key: key, script: script, scriptHash: scriptHash) else {
                     continuation.resume(returning: [:])
                     return
                 }
@@ -2258,6 +2312,7 @@ final class LXMusicJSRuntime: @unchecked Sendable {
     func resolveMusicURL(
         key: String,
         script: String,
+        scriptHash: String? = nil,
         source: String,
         musicInfo: [String: String],
         quality: String
@@ -2265,13 +2320,14 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         let boxedInfo = (try? JSONSerialization.data(withJSONObject: musicInfo)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return await withCheckedContinuation { continuation in
             initQueue.async { [weak self] in
-                guard let self, let entry = self.acquire(key: key, script: script) else {
+                guard let self, let entry = self.acquire(key: key, script: script, scriptHash: scriptHash) else {
                     continuation.resume(returning: nil)
                     return
                 }
                 entry.queue.async {
                     let result = self.invokeMusicURLSync(entry: entry, source: source, musicInfoJSON: boxedInfo, quality: quality)
-                    if let jsRef = entry.ctx.jsGlobalContextRef {
+                    entry.callCount &+= 1
+                    if entry.callCount % 16 == 0, let jsRef = entry.ctx.jsGlobalContextRef {
                         JSGarbageCollect(jsRef)
                     }
                     continuation.resume(returning: result)
@@ -2280,8 +2336,8 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         }
     }
 
-    private func acquire(key: String, script: String) -> LXContextEntry? {
-        let hash = StableHash.sha256Hex(of: script)
+    private func acquire(key: String, script: String, scriptHash: String? = nil) -> LXContextEntry? {
+        let hash = scriptHash ?? StableHash.sha256Hex(of: script)
         lock.lock()
         if let existing = pool[key], existing.scriptHash == hash {
             existing.lastUsed = Date()
@@ -2650,11 +2706,11 @@ actor LXAudioResolverPool {
         for resolver in sorted.prefix(4) {
             let hKey = "\(resolver.key)|\(plat)"
             if let rec = health[hKey], rec.deadUntil > Date() { continue }
-            guard let script = await MusicFreeJSRuntime.shared.loadScript(from: resolver.scriptURL) else {
+            guard let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: resolver.scriptURL) else {
                 markFailed(hKey)
                 continue
             }
-            let supported = await LXMusicJSRuntime.shared.supportedSources(key: resolver.key, script: script)
+            let supported = await LXMusicJSRuntime.shared.supportedSources(key: resolver.key, script: loaded.script, scriptHash: loaded.sha256Hash)
             if !supported.isEmpty && supported[plat] == nil {
                 continue
             }
@@ -2666,7 +2722,8 @@ actor LXAudioResolverPool {
             for q in tryQualities {
                 if let urlStr = await LXMusicJSRuntime.shared.resolveMusicURL(
                     key: resolver.key,
-                    script: script,
+                    script: loaded.script,
+                    scriptHash: loaded.sha256Hash,
                     source: plat,
                     musicInfo: musicInfo,
                     quality: q
@@ -2722,6 +2779,8 @@ enum MeineNativeMusicEngine {
         private let udKey = "meine.soundcloud.client_id.v1"
         private let udTimeKey = "meine.soundcloud.client_id.ts.v1"
         private static let chromeUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private static let assetScriptRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^\s"']+\.js"#)
+        private static let clientIDRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']"#)
         private var cachedID: String?
         private var cachedAt: Date = .distantPast
         private var inFlightTask: Task<String?, Never>?
@@ -2765,29 +2824,44 @@ enum MeineNativeMusicEngine {
             var req = URLRequest(url: homeURL)
             req.timeoutInterval = 10
             req.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
             guard let (htmlData, _) = try? await MeineNetwork.apiSession.data(for: req),
                   let html = String(data: htmlData, encoding: .utf8) else { return nil }
 
-            let rx = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^\s"']+\.js"#)
-            let matches = rx?.matches(in: html, range: NSRange(html.startIndex..., in: html)) ?? []
+            let matches = Self.assetScriptRegex?.matches(in: html, range: NSRange(html.startIndex..., in: html)) ?? []
             let scriptURLs = matches.compactMap { m -> String? in
                 Range(m.range, in: html).map { String(html[$0]) }
             }
-            let cidRx = try? NSRegularExpression(pattern: #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']"#)
-            for jsURLStr in scriptURLs.reversed().prefix(10) {
-                guard let u = URL(string: jsURLStr) else { continue }
-                var jReq = URLRequest(url: u)
-                jReq.timeoutInterval = 8
-                jReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
-                guard let (jData, _) = try? await MeineNetwork.apiSession.data(for: jReq),
-                      let js = String(data: jData, encoding: .utf8) else { continue }
-                if let m = cidRx?.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
-                   m.numberOfRanges >= 2,
-                   let r = Range(m.range(at: 1), in: js) {
-                    return String(js[r])
+            let candidates = Array(scriptURLs.reversed().prefix(10))
+            guard !candidates.isEmpty else { return nil }
+
+            return await withTaskGroup(of: String?.self) { group in
+                for jsURLStr in candidates {
+                    group.addTask {
+                        guard let u = URL(string: jsURLStr) else { return nil }
+                        var jReq = URLRequest(url: u)
+                        jReq.timeoutInterval = 8
+                        jReq.setValue(Self.chromeUA, forHTTPHeaderField: "User-Agent")
+                        MeineFastCDN.applyFastTransport(to: &jReq)
+                        guard let (jData, _) = try? await MeineNetwork.apiSession.data(for: jReq),
+                              !Task.isCancelled,
+                              let js = String(data: jData, encoding: .utf8) else { return nil }
+                        if let m = Self.clientIDRegex?.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
+                           m.numberOfRanges >= 2,
+                           let r = Range(m.range(at: 1), in: js) {
+                            return String(js[r])
+                        }
+                        return nil
+                    }
                 }
+                while let hit = await group.next() {
+                    if let cid = hit, !cid.isEmpty {
+                        group.cancelAll()
+                        return cid
+                    }
+                }
+                return nil
             }
-            return nil
         }
     }
 
@@ -3146,49 +3220,106 @@ enum MeineNativeMusicEngine {
         installedUpstreams: [UpstreamDescriptor]
     ) async -> MeineResolvedAudioStream? {
         let q = "\(payload.title) \(payload.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-        // 1) Cross-match via NetEase + LX Resolver (high hit-rate for global pop/V-Pop/K-Pop/C-Pop with duration check ±6s)
-        let neCandidates = await searchNetEaseRaw(query: q, limit: 6)
-        if let matched = bestDurationMatch(candidates: neCandidates.map { ($0.title, $0.artist, $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration) {
-            if let resolved = await LXAudioResolverPool.shared.resolve(
-                platform: "wy",
-                musicInfo: ["songmid": matched.id, "id": matched.id, "name": matched.title, "singer": matched.artist],
-                preferredQuality: preferredQuality,
-                installedUpstreams: installedUpstreams
-            ) {
-                return resolved
-            }
-        }
-        // 1b) Cross-match via QQ Music / KuGou LX metadata search
         let cleanQ = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanQ.isEmpty {
-            for lxPlat in ["tx", "kg"] {
-                if let resolved = await LXAudioResolverPool.shared.resolve(
-                    platform: lxPlat,
-                    musicInfo: ["songmid": cleanQ, "id": cleanQ, "name": payload.title, "singer": payload.artist],
+
+        return await withTaskGroup(of: (priority: Int, stream: MeineResolvedAudioStream?).self) { group in
+            // 1) Cross-match via NetEase + LX Resolver (highest hit-rate & lossless/320k fidelity with duration check ±6s)
+            group.addTask {
+                let neCandidates = await searchNetEaseRaw(query: q, limit: 6)
+                guard !Task.isCancelled,
+                      let matched = bestDurationMatch(
+                          candidates: neCandidates.map { ($0.title, $0.artist, $0.duration, $0) },
+                          targetTitle: payload.title,
+                          targetArtist: payload.artist,
+                          targetDuration: payload.duration
+                      ) else { return (100, nil) }
+                let resolved = await LXAudioResolverPool.shared.resolve(
+                    platform: "wy",
+                    musicInfo: ["songmid": matched.id, "id": matched.id, "name": matched.title, "singer": matched.artist],
                     preferredQuality: preferredQuality,
                     installedUpstreams: installedUpstreams
-                ) {
-                    return resolved
+                )
+                return (100, resolved)
+            }
+
+            // 1b) Cross-match via QQ Music / KuGou LX metadata search in parallel
+            var remainingHighPriority = 1
+            if !cleanQ.isEmpty {
+                remainingHighPriority += 2
+                for (lxPlat, prio) in [("tx", 90), ("kg", 85)] {
+                    group.addTask {
+                        let resolved = await LXAudioResolverPool.shared.resolve(
+                            platform: lxPlat,
+                            musicInfo: ["songmid": cleanQ, "id": cleanQ, "name": payload.title, "singer": payload.artist],
+                            preferredQuality: preferredQuality,
+                            installedUpstreams: installedUpstreams
+                        )
+                        return (prio, resolved)
+                    }
                 }
             }
+
+            // 2) Cross-match via Audius 320k
+            group.addTask {
+                let audiusTracks = await fetchAudiusCatalog(page: 1, query: q)
+                guard !Task.isCancelled,
+                      let hit = bestDurationMatch(
+                          candidates: audiusTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) },
+                          targetTitle: payload.title,
+                          targetArtist: payload.artist,
+                          targetDuration: payload.duration
+                      ),
+                      let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
+                      let direct = parsed.extraURL, !direct.isEmpty else { return (70, nil) }
+                return (70, MeineResolvedAudioStream(
+                    streamURL: direct,
+                    headers: [:],
+                    actualQuality: .high320,
+                    mimeHint: "audio/mpeg",
+                    lyrics: nil,
+                    isPreview: false,
+                    providerName: "Audius Cross-Match"
+                ))
+            }
+
+            // 3) Cross-match via SoundCloud (strict full-track only, never 30s previews)
+            group.addTask {
+                let scTracks = await fetchSoundCloudCatalog(page: 1, query: q)
+                guard !Task.isCancelled,
+                      let hit = bestDurationMatch(
+                          candidates: scTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) },
+                          targetTitle: payload.title,
+                          targetArtist: payload.artist,
+                          targetDuration: payload.duration
+                      ),
+                      let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
+                      let transcode = parsed.extraURL,
+                      let scStream = await resolveSoundCloudStream(transcodeURL: transcode) else { return (60, nil) }
+                return (60, scStream)
+            }
+
+            var best: (priority: Int, stream: MeineResolvedAudioStream)? = nil
+            while let result = await group.next() {
+                if result.priority >= 85 {
+                    remainingHighPriority -= 1
+                }
+                if let stream = result.stream {
+                    if best == nil || result.priority > best!.priority {
+                        best = (result.priority, stream)
+                    }
+                    // NetEase + LX win immediately; otherwise return as soon as all high-priority LX legs have settled
+                    if result.priority == 100 || remainingHighPriority <= 0 {
+                        group.cancelAll()
+                        return best?.stream
+                    }
+                } else if remainingHighPriority <= 0, let existingBest = best {
+                    group.cancelAll()
+                    return existingBest.stream
+                }
+            }
+            // Never fall back to 30s Deezer preview clips — only full-length tracks are allowed.
+            return best?.stream
         }
-        // 2) Cross-match via Audius 320k
-        let audiusTracks = await fetchAudiusCatalog(page: 1, query: q)
-        if let hit = bestDurationMatch(candidates: audiusTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration),
-           let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
-           let direct = parsed.extraURL, !direct.isEmpty {
-            return MeineResolvedAudioStream(streamURL: direct, headers: [:], actualQuality: .high320, mimeHint: "audio/mpeg", lyrics: nil, isPreview: false, providerName: "Audius Cross-Match")
-        }
-        // 3) Cross-match via SoundCloud (strict full-track only, never 30s previews)
-        let scTracks = await fetchSoundCloudCatalog(page: 1, query: q)
-        if let hit = bestDurationMatch(candidates: scTracks.map { ($0.title, $0.artist ?? "", $0.duration, $0) }, targetTitle: payload.title, targetArtist: payload.artist, targetDuration: payload.duration),
-           let parsed = MeineMusicUpstreamEngine.parseTrackURL(hit.streamURL ?? ""),
-           let transcode = parsed.extraURL,
-           let scStream = await resolveSoundCloudStream(transcodeURL: transcode) {
-            return scStream
-        }
-        // Never fall back to 30s Deezer preview clips — only full-length tracks are allowed.
-        return nil
     }
 
     // MARK: NetEase Native (Search + Hot Chart + LX 320k/FLAC + Bilingual YRC+tlyric TTML)
@@ -4109,6 +4240,27 @@ enum MeineNativeMusicEngine {
         guard !cleanTitle.isEmpty else { return nil }
         let keyword = !cleanArtist.isEmpty ? "\(cleanTitle) \(cleanArtist)" : cleanTitle
 
+        func kugouData(for url: URL) async -> Data? {
+            guard !SharedDeadHostCache.shared.isDeadHost(url.host) else { return nil }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.5
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { return nil }
+                SharedDeadHostCache.shared.recordHealthyHost(url.host)
+                LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "kugou")
+                guard (200..<300).contains(http.statusCode) else { return nil }
+                return data
+            } catch {
+                if !Task.isCancelled {
+                    LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "kugou")
+                    SharedDeadHostCache.shared.recordTransportError(error, for: url)
+                }
+                return nil
+            }
+        }
+
         func queryKRCS(kw: String, durSec: Double?, hash: String?) async -> [JSONValue] {
             guard var comps = URLComponents(string: "https://krcs.kugou.com/search") else { return [] }
             var q = [
@@ -4125,10 +4277,7 @@ enum MeineNativeMusicEngine {
             }
             comps.queryItems = q
             guard let sURL = comps.url,
-                  let (sData, sResp) = try? await MeineNetwork.apiSession.data(from: sURL),
-                  let http = sResp as? HTTPURLResponse else { return [] }
-            LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "kugou")
-            guard (200..<300).contains(http.statusCode) else { return [] }
+                  let sData = await kugouData(for: sURL) else { return [] }
             return JSONValue.decodeFast(from: sData)?["candidates"]?.array ?? []
         }
 
@@ -4138,6 +4287,7 @@ enum MeineNativeMusicEngine {
         }
         // Automatic 2-step `mobilecdn.kugou.com` song hash + exact duration lookup when `duration` is unknown or direct KRCS returned 0 hits
         if candidates.isEmpty,
+           LyricsEndpointCircuitBreaker.shared.shouldAllow("kugou"),
            var mComps = URLComponents(string: "http://mobilecdn.kugou.com/api/v3/search/song") {
             mComps.queryItems = [
                 URLQueryItem(name: "format", value: "json"),
@@ -4147,8 +4297,7 @@ enum MeineNativeMusicEngine {
                 URLQueryItem(name: "showtype", value: "1")
             ]
             if let mURL = mComps.url,
-               let (mData, mResp) = try? await MeineNetwork.apiSession.data(from: mURL),
-               (200..<300).contains((mResp as? HTTPURLResponse)?.statusCode ?? 0),
+               let mData = await kugouData(for: mURL),
                let infos = JSONValue.decodeFast(from: mData)?["data"]?["info"]?.array {
                 for info in infos.prefix(2) {
                     let sHash = info["hash"]?.string ?? ""
@@ -4184,8 +4333,7 @@ enum MeineNativeMusicEngine {
               let accesskey = winner["accesskey"]?.string, !accesskey.isEmpty else { return nil }
 
         guard let dlURL = URL(string: "https://lyrics.kugou.com/download?ver=1&client=pc&id=\(id)&accesskey=\(accesskey)&fmt=krc&charset=utf8"),
-              let (dData, dResp) = try? await MeineNetwork.apiSession.data(from: dlURL),
-              (200..<300).contains((dResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let dData = await kugouData(for: dlURL),
               let b64 = JSONValue.decodeFast(from: dData)?["content"]?.string,
               let rawKRC = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
 
@@ -4344,7 +4492,284 @@ enum MeineNativeMusicEngine {
         return nil
     }
 
+    private static let qqContentTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<content[^>]*>([^<]+)</content>"#, options: [.caseInsensitive])
+    private static let qqHTMLTagStripRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: [])
+    private static let qqLRCTagStripRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[[^\]]+\]"#, options: [])
+    private static let featuredArtistRegexes: [NSRegularExpression] = [
+        #"[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^\)\]]+)[\)\]]"#,
+        #"(?:\s+-\s+|\s+)\b(?:feat\.?|ft\.?|featuring)\s+([^\(\[\-\r\n]+)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    private static let stripTrackNoiseRegexes: [NSRegularExpression] = [
+        #"\.(?:mp3|flac|m4a|aac|wav|ogg|opus|alac|wma|aiff|ape)$"#,
+        #"^\s*\d{1,3}\s*[.\-_]\s+"#,
+        #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]*[\)\]]"#,
+        #"\s*[\(\[]\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+[^\)\]]*[\)\]]"#,
+        #"\s*[\(\[](official|mv|music video|lyric|lyrics|audio|hd|4k|hq|visualizer|video|320\s*kbps|128\s*kbps|lossless|hi-?res|flac)[^\)\]]*[\)\]]"#,
+        #"\s*(?:-\s*)?\b(?:feat\.?|ft\.?|featuring)\s+.*$"#,
+        #"\s*-\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+.*$"#,
+        #"\s*-\s*(official|mv|audio|lyrics).*$"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    private static let trackNoiseWordRegexes: [NSRegularExpression] = [
+        "live", "remix", "karaoke", "instrumental", "sped up", "slowed", "vinahouse", "jerk drill", "cover"
+    ].compactMap { noise in
+        try? NSRegularExpression(pattern: "\\b" + NSRegularExpression.escapedPattern(for: noise) + "\\b", options: [])
+    }
+
     // MARK: QQ Music Native QRC / Bilingual LRC Resolver (Smart Search + `nobook/qqmusic` / `lyric_download.fcg` / `fcg_query_lyric_new.fcg`, 4.5s Timeout)
+    private struct QQSongCandidate: Sendable {
+        var songID: String
+        var songMid: String
+        var title: String
+        var artist: String
+        var duration: Double?
+    }
+
+    private static func qqData(for request: URLRequest) async -> Data? {
+        guard !SharedDeadHostCache.shared.isDeadHost(request.url?.host) else { return nil }
+        var req = request
+        req.timeoutInterval = 4.5
+        MeineFastCDN.applyFastTransport(to: &req)
+        do {
+            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            SharedDeadHostCache.shared.recordHealthyHost(req.url?.host)
+            LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "qqmusic")
+            guard (200..<300).contains(http.statusCode) else { return nil }
+            return data
+        } catch {
+            if !Task.isCancelled {
+                LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "qqmusic")
+                SharedDeadHostCache.shared.recordTransportError(error, for: req.url)
+            }
+            return nil
+        }
+    }
+
+    private static func parseQQSongCandidates(from list: [JSONValue]) -> [(title: String, artist: String, duration: Double?, value: QQSongCandidate)] {
+        list.compactMap { row in
+            let sid = row["id"]?.stringified ?? row["songid"]?.stringified ?? ""
+            let mid = row["mid"]?.string ?? row["songmid"]?.string ?? ""
+            let rTitle = row["name"]?.string ?? row["title"]?.string ?? row["songname"]?.string ?? ""
+            guard (!sid.isEmpty || !mid.isEmpty), !rTitle.isEmpty else { return nil }
+            let singers = (row["singer"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
+            let interval = row["interval"]?.double ?? 0
+            let cand = QQSongCandidate(songID: sid, songMid: mid, title: rTitle, artist: singers, duration: interval > 0 ? interval : nil)
+            return (rTitle, singers, cand.duration, cand)
+        }
+    }
+
+    private static func decodeQQLyricEntities(_ s: String) -> String {
+        s.replacingOccurrences(of: "&#58;", with: ":")
+            .replacingOccurrences(of: "&#46;", with: ".")
+            .replacingOccurrences(of: "&#10;", with: "\n")
+            .replacingOccurrences(of: "&#13;", with: "\r")
+            .replacingOccurrences(of: "&#32;", with: " ")
+            .replacingOccurrences(of: "&#38;", with: "&")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#40;", with: "(")
+            .replacingOccurrences(of: "&#41;", with: ")")
+            .replacingOccurrences(of: "&#45;", with: "-")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    private static func searchQQMusicU(keyword: String, title: String, cleanArtist: String, durationSec: Double?) async -> QQSongCandidate? {
+        guard let searchURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
+        var sReq = URLRequest(url: searchURL)
+        sReq.httpMethod = "POST"
+        sReq.timeoutInterval = 4.5
+        sReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        sReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        sReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        let bodyObj: [String: Any] = [
+            "comm": [
+                "ct": "19",
+                "cv": "1859",
+                "uin": "0"
+            ],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": [
+                    "grp": 1,
+                    "query": keyword,
+                    "num_per_page": 8,
+                    "page_num": 1,
+                    "search_type": 0
+                ]
+            ]
+        ]
+        sReq.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
+        guard let sData = await qqData(for: sReq),
+              let list = JSONValue.decodeFast(from: sData)?["req"]?["data"]?["body"]?["song"]?["list"]?.array else {
+            return nil
+        }
+        let scored = parseQQSongCandidates(from: list)
+        if !cleanArtist.isEmpty || durationSec != nil {
+            return bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec) ?? scored.first?.value
+        }
+        return scored.first?.value
+    }
+
+    private static func searchQQClientCP(keyword: String, title: String, cleanArtist: String, durationSec: Double?) async -> QQSongCandidate? {
+        guard var fallbackComps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp") else { return nil }
+        fallbackComps.queryItems = [
+            URLQueryItem(name: "ct", value: "24"),
+            URLQueryItem(name: "qqmusic_ver", value: "1298"),
+            URLQueryItem(name: "new_json", value: "1"),
+            URLQueryItem(name: "t", value: "0"),
+            URLQueryItem(name: "p", value: "1"),
+            URLQueryItem(name: "n", value: "8"),
+            URLQueryItem(name: "w", value: keyword),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let fURL = fallbackComps.url else { return nil }
+        var fReq = URLRequest(url: fURL)
+        fReq.timeoutInterval = 4.5
+        fReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        fReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let fData = await qqData(for: fReq),
+              let list = JSONValue.decodeFast(from: fData)?["data"]?["song"]?["list"]?.array else {
+            return nil
+        }
+        let scored = parseQQSongCandidates(from: list)
+        return bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec)
+    }
+
+    private static func fetchQQQRCXML(songID: String, durationSec: Double?) async -> MeineResolvedLyricCandidate? {
+        guard !songID.isEmpty,
+              var qrcComps = URLComponents(string: "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg") else { return nil }
+        qrcComps.queryItems = [
+            URLQueryItem(name: "version", value: "15"),
+            URLQueryItem(name: "miniversion", value: "82"),
+            URLQueryItem(name: "lrctype", value: "4"),
+            URLQueryItem(name: "musicid", value: songID)
+        ]
+        guard let qURL = qrcComps.url else { return nil }
+        var qReq = URLRequest(url: qURL)
+        qReq.timeoutInterval = 4.5
+        qReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        qReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let qData = await qqData(for: qReq),
+              let rawXML = TextEncodingDecoder.decode(qData)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawXML.isEmpty else { return nil }
+        let unwrapped = rawXML
+            .replacingOccurrences(of: "<!--", with: "")
+            .replacingOccurrences(of: "-->", with: "")
+            .replacingOccurrences(of: "<![CDATA[", with: "")
+            .replacingOccurrences(of: "]]>", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidatePayloads: [String] = [unwrapped]
+        let uNS = unwrapped as NSString
+        if let cm = Self.qqContentTagRegex?.firstMatch(in: unwrapped, range: NSRange(location: 0, length: uNS.length)) {
+            let rawMatched = uNS.substring(with: cm.range)
+            let stripped: String
+            if let stripRx = Self.qqHTMLTagStripRegex {
+                let rNS = rawMatched as NSString
+                stripped = stripRx.stringByReplacingMatches(in: rawMatched, range: NSRange(location: 0, length: rNS.length), withTemplate: "")
+            } else {
+                stripped = rawMatched
+            }
+            let inner = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let b64Data = Data(base64Encoded: inner, options: .ignoreUnknownCharacters),
+               let dec = TextEncodingDecoder.decode(b64Data) {
+                candidatePayloads.insert(decodeQQLyricEntities(dec), at: 0)
+            } else if !inner.isEmpty {
+                candidatePayloads.insert(decodeQQLyricEntities(inner), at: 0)
+            }
+        }
+        for payload in candidatePayloads {
+            let parsed = LyricParser.parseWithMode(payload, formatHint: payload.contains("LyricContent=") ? .qrc : nil)
+            if parsed.syncMode != .unsynced,
+               LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
+                let wordSynced = parsed.syncMode == .wordSynced
+                let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
+                return MeineResolvedLyricCandidate(
+                    id: "qq-qrc:\(songID)",
+                    provider: "QQ Music",
+                    label: wordSynced ? "QQ Music · Từng chữ (\(parsed.format.badge))" : "QQ Music · Đồng bộ (\(parsed.format.badge))",
+                    formatRaw: parsed.format.rawValue,
+                    text: payload,
+                    isWordSynced: wordSynced,
+                    hasTranslation: hasTrans,
+                    priority: wordSynced ? 94 : 64
+                )
+            }
+        }
+        return nil
+    }
+
+    private static func fetchQQBilingualLRC(songMid: String, durationSec: Double?) async -> MeineResolvedLyricCandidate? {
+        guard !songMid.isEmpty,
+              var lrcComps = URLComponents(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg") else { return nil }
+        lrcComps.queryItems = [
+            URLQueryItem(name: "songmid", value: songMid),
+            URLQueryItem(name: "g_tk", value: "5381"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "nobase64", value: "0")
+        ]
+        guard let lURL = lrcComps.url else { return nil }
+        var lReq = URLRequest(url: lURL)
+        lReq.timeoutInterval = 4.5
+        lReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let lData = await qqData(for: lReq),
+              let obj = JSONValue.decodeFast(from: lData)?.object else { return nil }
+        let rawLyricField = obj["lyric"]?.string ?? ""
+        let rawTransField = obj["trans"]?.string ?? ""
+        let decodedLyric: String = {
+            if let b64 = Data(base64Encoded: rawLyricField, options: .ignoreUnknownCharacters),
+               let str = TextEncodingDecoder.decode(b64) {
+                return decodeQQLyricEntities(str)
+            }
+            return decodeQQLyricEntities(rawLyricField)
+        }().trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let decodedTrans: String = {
+            guard !rawTransField.isEmpty else { return "" }
+            let str: String
+            if let b64 = Data(base64Encoded: rawTransField, options: .ignoreUnknownCharacters),
+               let dec = TextEncodingDecoder.decode(b64) {
+                str = decodeQQLyricEntities(dec)
+            } else {
+                str = decodeQQLyricEntities(rawTransField)
+            }
+            let cleanedLines = str.components(separatedBy: .newlines).filter { line in
+                let stripped: String
+                if let rx = Self.qqLRCTagStripRegex {
+                    let lNS = line as NSString
+                    stripped = rx.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: lNS.length), withTemplate: "")
+                } else {
+                    stripped = line
+                }
+                let afterTag = stripped.trimmingCharacters(in: .whitespaces)
+                return !afterTag.isEmpty && afterTag != "//"
+            }
+            return cleanedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+
+        guard !decodedLyric.isEmpty else { return nil }
+        let combined = decodedTrans.isEmpty ? decodedLyric : "\(decodedLyric)\n\(decodedTrans)"
+        let parsed = LyricParser.parseWithMode(combined)
+        guard parsed.syncMode != .unsynced,
+              LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) else {
+            return nil
+        }
+        let wordSynced = parsed.syncMode == .wordSynced
+        let hasTrans = !decodedTrans.isEmpty || parsed.lines.contains { ($0.translation?.isEmpty == false) }
+        return MeineResolvedLyricCandidate(
+            id: "qq-lrc:\(songMid)",
+            provider: "QQ Music",
+            label: wordSynced ? "QQ Music · Từng chữ (\(parsed.format.badge))" : (hasTrans ? "QQ Music · Song ngữ (LRC)" : "QQ Music · Đồng bộ (LRC)"),
+            formatRaw: parsed.format.rawValue,
+            text: combined,
+            isWordSynced: wordSynced,
+            hasTranslation: hasTrans,
+            priority: wordSynced ? 94 : (hasTrans ? 67 : 63)
+        )
+    }
+
     static func fetchQQMusicQRC(title: String, artist: String?, durationSec: Double? = nil) async -> MeineResolvedLyricCandidate? {
         guard LyricsEndpointCircuitBreaker.shared.shouldAllow("qqmusic") else { return nil }
         let cleanTitle = stripTrackNoise(title)
@@ -4352,255 +4777,31 @@ enum MeineNativeMusicEngine {
         guard !cleanTitle.isEmpty else { return nil }
         let keyword = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
 
-        struct QQSongCandidate: Sendable {
-            var songID: String
-            var songMid: String
-            var title: String
-            var artist: String
-            var duration: Double?
+        // 1) Parallelize independent QQ Music metadata searches (`musicu.fcg` + `client_search_cp`, 4.5s timeout each)
+        async let primarySearch = searchQQMusicU(keyword: keyword, title: title, cleanArtist: cleanArtist, durationSec: durationSec)
+        async let fallbackSearch = searchQQClientCP(keyword: keyword, title: title, cleanArtist: cleanArtist, durationSec: durationSec)
+        let (primaryHit, fallbackHit) = await (primarySearch, fallbackSearch)
+        guard let winner = primaryHit ?? fallbackHit else { return nil }
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("qqmusic") else { return nil }
+
+        // 2) Parallelize QRC XML and Bilingual LRC downloads via `async let`!
+        async let qrcCandidate = fetchQQQRCXML(songID: winner.songID, durationSec: durationSec)
+        async let lrcCandidate = fetchQQBilingualLRC(songMid: winner.songMid, durationSec: durationSec)
+        let (qrcRes, lrcRes) = await (qrcCandidate, lrcCandidate)
+        if let q = qrcRes, let l = lrcRes {
+            return q.priority >= l.priority ? q : l
         }
-
-        // 1) QQ Music Desktop/Web MusicU Search (`4.5s` timeout, requires `comm: {ct: "19", cv: "1859", uin: "0"}` to avoid `code: 2001`!)
-        var matchedSong: QQSongCandidate? = nil
-        if let searchURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") {
-            var sReq = URLRequest(url: searchURL)
-            sReq.httpMethod = "POST"
-            sReq.timeoutInterval = 4.5
-            sReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            sReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-            sReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            let bodyObj: [String: Any] = [
-                "comm": [
-                    "ct": "19",
-                    "cv": "1859",
-                    "uin": "0"
-                ],
-                "req": [
-                    "module": "music.search.SearchCgiService",
-                    "method": "DoSearchForQQMusicDesktop",
-                    "param": [
-                        "grp": 1,
-                        "query": keyword,
-                        "num_per_page": 8,
-                        "page_num": 1,
-                        "search_type": 0
-                    ]
-                ]
-            ]
-            sReq.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
-            if let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
-               (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0),
-               let list = JSONValue.decodeFast(from: sData)?["req"]?["data"]?["body"]?["song"]?["list"]?.array {
-                let scored: [(title: String, artist: String, duration: Double?, value: QQSongCandidate)] = list.compactMap { row in
-                    let sid = row["id"]?.stringified ?? row["songid"]?.stringified ?? ""
-                    let mid = row["mid"]?.string ?? row["songmid"]?.string ?? ""
-                    let rTitle = row["name"]?.string ?? row["title"]?.string ?? row["songname"]?.string ?? ""
-                    guard (!sid.isEmpty || !mid.isEmpty), !rTitle.isEmpty else { return nil }
-                    let singers = (row["singer"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
-                    let interval = row["interval"]?.double ?? 0
-                    let cand = QQSongCandidate(songID: sid, songMid: mid, title: rTitle, artist: singers, duration: interval > 0 ? interval : nil)
-                    return (rTitle, singers, cand.duration, cand)
-                }
-                if !cleanArtist.isEmpty || durationSec != nil {
-                    matchedSong = bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec) ?? scored.first?.value
-                } else {
-                    matchedSong = scored.first?.value
-                }
-            }
-        }
-
-        if matchedSong == nil, var fallbackComps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp") {
-            fallbackComps.queryItems = [
-                URLQueryItem(name: "ct", value: "24"),
-                URLQueryItem(name: "qqmusic_ver", value: "1298"),
-                URLQueryItem(name: "new_json", value: "1"),
-                URLQueryItem(name: "t", value: "0"),
-                URLQueryItem(name: "p", value: "1"),
-                URLQueryItem(name: "n", value: "8"),
-                URLQueryItem(name: "w", value: keyword),
-                URLQueryItem(name: "format", value: "json")
-            ]
-            if let fURL = fallbackComps.url {
-                var fReq = URLRequest(url: fURL)
-                fReq.timeoutInterval = 4.0
-                fReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-                fReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                if let (fData, fResp) = try? await MeineNetwork.apiSession.data(for: fReq),
-                   (200..<300).contains((fResp as? HTTPURLResponse)?.statusCode ?? 0),
-                   let list = JSONValue.decodeFast(from: fData)?["data"]?["song"]?["list"]?.array {
-                    let scored: [(title: String, artist: String, duration: Double?, value: QQSongCandidate)] = list.compactMap { row in
-                        let sid = row["id"]?.stringified ?? row["songid"]?.stringified ?? ""
-                        let mid = row["mid"]?.string ?? row["songmid"]?.string ?? ""
-                        let rTitle = row["name"]?.string ?? row["title"]?.string ?? row["songname"]?.string ?? ""
-                        guard (!sid.isEmpty || !mid.isEmpty), !rTitle.isEmpty else { return nil }
-                        let singers = (row["singer"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
-                        let interval = row["interval"]?.double ?? 0
-                        let cand = QQSongCandidate(songID: sid, songMid: mid, title: rTitle, artist: singers, duration: interval > 0 ? interval : nil)
-                        return (rTitle, singers, cand.duration, cand)
-                    }
-                    matchedSong = bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec)
-                }
-            }
-        }
-
-        guard let winner = matchedSong else { return nil }
-
-        func decodeQQLyricEntities(_ s: String) -> String {
-            s.replacingOccurrences(of: "&#58;", with: ":")
-                .replacingOccurrences(of: "&#46;", with: ".")
-                .replacingOccurrences(of: "&#10;", with: "\n")
-                .replacingOccurrences(of: "&#13;", with: "\r")
-                .replacingOccurrences(of: "&#32;", with: " ")
-                .replacingOccurrences(of: "&#38;", with: "&")
-                .replacingOccurrences(of: "&#39;", with: "'")
-                .replacingOccurrences(of: "&#40;", with: "(")
-                .replacingOccurrences(of: "&#41;", with: ")")
-                .replacingOccurrences(of: "&#45;", with: "-")
-                .replacingOccurrences(of: "&apos;", with: "'")
-                .replacingOccurrences(of: "&quot;", with: "\"")
-                .replacingOccurrences(of: "&amp;", with: "&")
-        }
-
-        // 2a) Attempt QRC XML / nobook QQMusic QRC endpoint (`lyric_download.fcg`, `4.5s` timeout)
-        if !winner.songID.isEmpty,
-           var qrcComps = URLComponents(string: "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg") {
-            qrcComps.queryItems = [
-                URLQueryItem(name: "version", value: "15"),
-                URLQueryItem(name: "miniversion", value: "82"),
-                URLQueryItem(name: "lrctype", value: "4"),
-                URLQueryItem(name: "musicid", value: winner.songID)
-            ]
-            if let qURL = qrcComps.url {
-                var qReq = URLRequest(url: qURL)
-                qReq.timeoutInterval = 4.5
-                qReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-                qReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                if let (qData, qResp) = try? await MeineNetwork.apiSession.data(for: qReq),
-                   (200..<300).contains((qResp as? HTTPURLResponse)?.statusCode ?? 0),
-                   let rawXML = TextEncodingDecoder.decode(qData)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !rawXML.isEmpty {
-                    let unwrapped = rawXML
-                        .replacingOccurrences(of: "<!--", with: "")
-                        .replacingOccurrences(of: "-->", with: "")
-                        .replacingOccurrences(of: "<![CDATA[", with: "")
-                        .replacingOccurrences(of: "]]>", with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    var candidatePayloads: [String] = [unwrapped]
-                    if let contentRange = unwrapped.range(of: #"<content[^>]*>([^<]+)</content>"#, options: .regularExpression) {
-                        let inner = String(unwrapped[contentRange])
-                            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let b64Data = Data(base64Encoded: inner, options: .ignoreUnknownCharacters),
-                           let dec = TextEncodingDecoder.decode(b64Data) {
-                            candidatePayloads.insert(decodeQQLyricEntities(dec), at: 0)
-                        } else if !inner.isEmpty {
-                            candidatePayloads.insert(decodeQQLyricEntities(inner), at: 0)
-                        }
-                    }
-                    for payload in candidatePayloads {
-                        let parsed = LyricParser.parseWithMode(payload, formatHint: payload.contains("LyricContent=") ? .qrc : nil)
-                        if parsed.syncMode != .unsynced,
-                           LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
-                            let wordSynced = parsed.syncMode == .wordSynced
-                            let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
-                            return MeineResolvedLyricCandidate(
-                                id: "qq-qrc:\(winner.songID)",
-                                provider: "QQ Music",
-                                label: wordSynced ? "QQ Music · Từng chữ (\(parsed.format.badge))" : "QQ Music · Đồng bộ (\(parsed.format.badge))",
-                                formatRaw: parsed.format.rawValue,
-                                text: payload,
-                                isWordSynced: wordSynced,
-                                hasTranslation: hasTrans,
-                                priority: wordSynced ? 94 : 64
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2b) Official QQ Music JSON Lyric + Bilingual Translation Fallback (`fcg_query_lyric_new.fcg`, `4.5s` timeout)
-        if !winner.songMid.isEmpty,
-           var lrcComps = URLComponents(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg") {
-            lrcComps.queryItems = [
-                URLQueryItem(name: "songmid", value: winner.songMid),
-                URLQueryItem(name: "g_tk", value: "5381"),
-                URLQueryItem(name: "format", value: "json"),
-                URLQueryItem(name: "nobase64", value: "0")
-            ]
-            if let lURL = lrcComps.url {
-                var lReq = URLRequest(url: lURL)
-                lReq.timeoutInterval = 4.5
-                lReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-                lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                if let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
-                   (200..<300).contains((lResp as? HTTPURLResponse)?.statusCode ?? 0),
-                   let obj = JSONValue.decodeFast(from: lData)?.object {
-                    let rawLyricField = obj["lyric"]?.string ?? ""
-                    let rawTransField = obj["trans"]?.string ?? ""
-                    let decodedLyric: String = {
-                        if let b64 = Data(base64Encoded: rawLyricField, options: .ignoreUnknownCharacters),
-                           let str = TextEncodingDecoder.decode(b64) {
-                            return decodeQQLyricEntities(str)
-                        }
-                        return decodeQQLyricEntities(rawLyricField)
-                    }().trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    let decodedTrans: String = {
-                        guard !rawTransField.isEmpty else { return "" }
-                        let str: String
-                        if let b64 = Data(base64Encoded: rawTransField, options: .ignoreUnknownCharacters),
-                           let dec = TextEncodingDecoder.decode(b64) {
-                            str = decodeQQLyricEntities(dec)
-                        } else {
-                            str = decodeQQLyricEntities(rawTransField)
-                        }
-                        let cleanedLines = str.components(separatedBy: .newlines).filter { line in
-                            let afterTag = line.replacingOccurrences(of: #"\[[^\]]+\]"#, with: "", options: .regularExpression)
-                                .trimmingCharacters(in: .whitespaces)
-                            return !afterTag.isEmpty && afterTag != "//"
-                        }
-                        return cleanedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    }()
-
-                    if !decodedLyric.isEmpty {
-                        let combined = decodedTrans.isEmpty ? decodedLyric : "\(decodedLyric)\n\(decodedTrans)"
-                        let parsed = LyricParser.parseWithMode(combined)
-                        if parsed.syncMode != .unsynced,
-                           LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
-                            let wordSynced = parsed.syncMode == .wordSynced
-                            let hasTrans = !decodedTrans.isEmpty || parsed.lines.contains { ($0.translation?.isEmpty == false) }
-                            return MeineResolvedLyricCandidate(
-                                id: "qq-lrc:\(winner.songMid)",
-                                provider: "QQ Music",
-                                label: wordSynced ? "QQ Music · Từng chữ (\(parsed.format.badge))" : (hasTrans ? "QQ Music · Song ngữ (LRC)" : "QQ Music · Đồng bộ (LRC)"),
-                                formatRaw: parsed.format.rawValue,
-                                text: combined,
-                                isWordSynced: wordSynced,
-                                hasTranslation: hasTrans,
-                                priority: wordSynced ? 94 : (hasTrans ? 67 : 63)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        return nil
+        return qrcRes ?? lrcRes
     }
 
     // MARK: Utilities (Strict Multi-Artist + Featured Artist Extraction + Title + Duration Matching)
     static func extractFeaturedArtists(from title: String) -> [String] {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let patterns = [
-            #"[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^\)\]]+)[\)\]]"#,
-            #"(?:\s+-\s+|\s+)\b(?:feat\.?|ft\.?|featuring)\s+([^\(\[\-\r\n]+)"#
-        ]
         var results: [String] = []
         let ns = trimmed as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        for pat in patterns {
-            guard let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
+        for rx in Self.featuredArtistRegexes {
             for m in rx.matches(in: trimmed, range: fullRange) where m.numberOfRanges >= 2 {
                 let captured = ns.substring(with: m.range(at: 1))
                 let parts = captured
@@ -4621,20 +4822,8 @@ enum MeineNativeMusicEngine {
 
     static func stripTrackNoise(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let patterns = [
-            #"\.(?:mp3|flac|m4a|aac|wav|ogg|opus|alac|wma|aiff|ape)$"#,
-            #"^\s*\d{1,3}\s*[.\-_]\s+"#,
-            #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]*[\)\]]"#,
-            #"\s*[\(\[]\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+[^\)\]]*[\)\]]"#,
-            #"\s*[\(\[](official|mv|music video|lyric|lyrics|audio|hd|4k|hq|visualizer|video|320\s*kbps|128\s*kbps|lossless|hi-?res|flac)[^\)\]]*[\)\]]"#,
-            #"\s*(?:-\s*)?\b(?:feat\.?|ft\.?|featuring)\s+.*$"#,
-            #"\s*-\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+.*$"#,
-            #"\s*-\s*(official|mv|audio|lyrics).*$"#
-        ]
-        for pat in patterns {
-            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
-                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
-            }
+        for rx in Self.stripTrackNoiseRegexes {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -4797,11 +4986,11 @@ enum MeineNativeMusicEngine {
 
         let qLower = (targetTitle + " " + unionedTargetArtists).lowercased()
         let rLow = candidateTitle.lowercased()
-        let noiseWords = ["live", "remix", "karaoke", "instrumental", "sped up", "slowed", "vinahouse", "jerk drill", "cover"]
-        for noise in noiseWords {
-            let pat = "\\b" + NSRegularExpression.escapedPattern(for: noise) + "\\b"
-            if rLow.range(of: pat, options: .regularExpression) != nil &&
-               qLower.range(of: pat, options: .regularExpression) == nil {
+        let rRange = NSRange(location: 0, length: (rLow as NSString).length)
+        let qRange = NSRange(location: 0, length: (qLower as NSString).length)
+        for rx in Self.trackNoiseWordRegexes {
+            if rx.firstMatch(in: rLow, range: rRange) != nil &&
+               rx.firstMatch(in: qLower, range: qRange) == nil {
                 score -= 26.0
             }
         }
@@ -5002,17 +5191,17 @@ enum MeineMusicUpstreamEngine {
 
         guard engine == .musicfree,
               let scriptURL = config["scriptURL"]?.string, !scriptURL.isEmpty,
-              let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL) else {
+              let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: scriptURL) else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được mã nguồn plugin nhạc \(siteName).")
         }
 
         // Try getTopLists -> getTopListDetail first (only on page 1 when no genre filter is active), fallback to search(genre/top, page, "music")
         var collected: [CatalogItem] = []
         if page == 1, genre == nil,
-           let topGroups = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: script, method: "getTopLists", args: [], budgetSeconds: 8.0)?.array {
+           let topGroups = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: loaded.script, scriptHash: loaded.sha256Hash, method: "getTopLists", args: [], budgetSeconds: 8.0)?.array {
             for grp in topGroups {
                 if let firstChart = grp["data"]?.array?.first {
-                    if let detail = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: script, method: "getTopListDetail", args: [firstChart], budgetSeconds: 9.0),
+                    if let detail = await MusicFreeJSRuntime.shared.invoke(pluginKey: key, script: loaded.script, scriptHash: loaded.sha256Hash, method: "getTopListDetail", args: [firstChart], budgetSeconds: 9.0),
                        let list = detail["musicList"]?.array ?? detail.array {
                         collected = list.compactMap { mapMusicFreeTrack($0, pluginKey: key, siteName: siteName, scriptURL: scriptURL) }
                         if !collected.isEmpty { break }
@@ -5063,13 +5252,14 @@ enum MeineMusicUpstreamEngine {
 
         guard engine == .musicfree,
               let scriptURL = config["scriptURL"]?.string, !scriptURL.isEmpty,
-              let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL) else {
+              let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: scriptURL) else {
             return ([], "Không tải được plugin nhạc \(siteName).")
         }
 
         guard let res = await MusicFreeJSRuntime.shared.invoke(
             pluginKey: key,
-            script: script,
+            script: loaded.script,
+            scriptHash: loaded.sha256Hash,
             method: "search",
             args: [.string(trimmed), .number(Double(page)), .string("music")],
             budgetSeconds: 9.0
@@ -5084,7 +5274,7 @@ enum MeineMusicUpstreamEngine {
     // MARK: Album / Playlist Detail Hydration
     static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
         guard let parsed = parseCollectionURL(detailSchemeURL),
-              let script = await MusicFreeJSRuntime.shared.loadScript(from: parsed.scriptURL),
+              let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: parsed.scriptURL),
               let rawData = parsed.rawItemJSON.data(using: .utf8),
               let rawVal = JSONValue.decodeFast(from: rawData) else {
             return nil
@@ -5092,7 +5282,8 @@ enum MeineMusicUpstreamEngine {
         let method = parsed.kind == "album" ? "getAlbumInfo" : "getMusicSheetInfo"
         guard let res = await MusicFreeJSRuntime.shared.invoke(
             pluginKey: parsed.pluginKey,
-            script: script,
+            script: loaded.script,
+            scriptHash: loaded.sha256Hash,
             method: method,
             args: [rawVal, .number(1)],
             budgetSeconds: 9.0
@@ -5152,14 +5343,15 @@ enum MeineMusicUpstreamEngine {
         case .musicfree:
             var mfResult: MeineResolvedAudioStream?
             if let scriptURL = payload.scriptURL,
-               let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL),
+               let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: scriptURL),
                let rawJSON = payload.rawItemJSON,
                let rawData = rawJSON.data(using: .utf8),
                let musicItemVal = JSONValue.decodeFast(from: rawData) {
                 for q in preferredQuality.musicFreeFallbackChain {
                     if let res = await MusicFreeJSRuntime.shared.invoke(
                         pluginKey: payload.pluginKey,
-                        script: script,
+                        script: loaded.script,
+                        scriptHash: loaded.sha256Hash,
                         method: "getMediaSource",
                         args: [musicItemVal, .string(q)],
                         budgetSeconds: 11.0
@@ -5486,10 +5678,11 @@ enum MeineMusicUpstreamEngine {
             // 4) MusicFree Lyrics JS plugins (relaxed match for manual query)
             for lp in cappedTargets {
                 group.addTask {
-                    guard let script = await MusicFreeJSRuntime.shared.loadScript(from: lp.scriptURL) else { return [] }
+                    guard let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: lp.scriptURL) else { return [] }
                     let lyricSearch = await MusicFreeJSRuntime.shared.invoke(
                         pluginKey: lp.key,
-                        script: script,
+                        script: loaded.script,
+                        scriptHash: loaded.sha256Hash,
                         method: "search",
                         args: [.string(cleanQ), .number(1), .string("lyric")],
                         budgetSeconds: 6.5
@@ -5500,7 +5693,8 @@ enum MeineMusicUpstreamEngine {
                     } else {
                         searchRes = await MusicFreeJSRuntime.shared.invoke(
                             pluginKey: lp.key,
-                            script: script,
+                            script: loaded.script,
+                            scriptHash: loaded.sha256Hash,
                             method: "search",
                             args: [.string(cleanQ), .number(1), .string("music")],
                             budgetSeconds: 6.5
@@ -5559,10 +5753,10 @@ enum MeineMusicUpstreamEngine {
         rawItemJSON: String,
         trackDuration: Double? = nil
     ) async -> MeineResolvedLyricCandidate? {
-        guard let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL),
+        guard let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: scriptURL),
               let data = rawItemJSON.data(using: .utf8),
               let itemVal = JSONValue.decodeFast(from: data),
-              let res = await MusicFreeJSRuntime.shared.invoke(pluginKey: pluginKey, script: script, method: "getLyric", args: [itemVal], budgetSeconds: 7.0) else {
+              let res = await MusicFreeJSRuntime.shared.invoke(pluginKey: pluginKey, script: loaded.script, scriptHash: loaded.sha256Hash, method: "getLyric", args: [itemVal], budgetSeconds: 7.0) else {
             return nil
         }
         let rawLrc = (res["rawLrc"]?.string ?? res["lyric"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5593,14 +5787,15 @@ enum MeineMusicUpstreamEngine {
         artist: String?,
         duration: Double? = nil
     ) async -> MeineResolvedLyricCandidate? {
-        guard let script = await MusicFreeJSRuntime.shared.loadScript(from: scriptURL) else { return nil }
+        guard let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: scriptURL) else { return nil }
         let cleanTitle = MeineNativeMusicEngine.stripTrackNoise(title)
         let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let q = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
         guard !q.isEmpty else { return nil }
         let lyricSearch = await MusicFreeJSRuntime.shared.invoke(
             pluginKey: pluginKey,
-            script: script,
+            script: loaded.script,
+            scriptHash: loaded.sha256Hash,
             method: "search",
             args: [.string(q), .number(1), .string("lyric")],
             budgetSeconds: 6.5
@@ -5611,7 +5806,8 @@ enum MeineMusicUpstreamEngine {
         } else {
             searchRes = await MusicFreeJSRuntime.shared.invoke(
                 pluginKey: pluginKey,
-                script: script,
+                script: loaded.script,
+                scriptHash: loaded.sha256Hash,
                 method: "search",
                 args: [.string(q), .number(1), .string("music")],
                 budgetSeconds: 6.5

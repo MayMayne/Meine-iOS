@@ -58,7 +58,11 @@ enum HLSAdCleaner {
 
     static func isHLSURL(_ url: URL) -> Bool {
         let scheme = (url.scheme ?? "").lowercased()
-        if scheme == "meine-hls" || scheme == "meine-hlss" || scheme == "meine-hls-var" || scheme == "meine-hlss-var" || scheme == "meine-hls-inline" {
+        if scheme == "meine-hls" || scheme == "meine-hlss"
+            || scheme == "meine-hls-var" || scheme == "meine-hlss-var"
+            || scheme == "meine-hls-scrub" || scheme == "meine-hlss-scrub"
+            || scheme == "meine-hls-scrub-var" || scheme == "meine-hlss-scrub-var"
+            || scheme == "meine-hls-inline" || scheme == "meine-hls-inline-scrub" {
             return true
         }
         let ext = url.pathExtension.lowercased()
@@ -591,13 +595,15 @@ enum HLSAdCleaner {
         )
     }
 
+    private static let uriAttrRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"URI="([^"]+)""#)
+
     private static func resolveEmbeddedURIs(
         in line: String,
         baseURL: URL,
         proxySubPlaylists: Bool,
         proxyURLBuilder: (URL) -> URL
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#) else { return line }
+        guard let regex = Self.uriAttrRegex else { return line }
         let ns = line as NSString
         let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
@@ -648,6 +654,7 @@ struct ResolvedHLSSegmentTable: Sendable {
     var isAudioOnly: Bool
     var isSingleHighBitrateMuxed: Bool
     var updatedAt: Date
+    var nextSegmentByURL: [String: URL] = [:]
 }
 
 enum HLSPlaylistSegmentTableParser {
@@ -670,17 +677,34 @@ enum HLSPlaylistSegmentTableParser {
     }
 
     static func parseAttribute(_ name: String, in tagLine: String) -> String? {
-        let patternQuoted = #"\#(name)="([^"]*)""#
-        if let rx = try? NSRegularExpression(pattern: patternQuoted, options: [.caseInsensitive]),
-           let m = rx.firstMatch(in: tagLine, range: NSRange(tagLine.startIndex..., in: tagLine)),
-           let r = Range(m.range(at: 1), in: tagLine) {
-            return String(tagLine[r])
-        }
-        let patternBare = #"\#(name)=([^,\s]+)"#
-        if let rx = try? NSRegularExpression(pattern: patternBare, options: [.caseInsensitive]),
-           let m = rx.firstMatch(in: tagLine, range: NSRange(tagLine.startIndex..., in: tagLine)),
-           let r = Range(m.range(at: 1), in: tagLine) {
-            return String(tagLine[r])
+        let needle = name + "="
+        var searchStart = tagLine.startIndex
+        while let range = tagLine.range(of: needle, options: [.caseInsensitive], range: searchStart..<tagLine.endIndex) {
+            // Ensure attribute boundary (preceded by `:`, `,`, whitespace, or start)
+            if range.lowerBound > tagLine.startIndex {
+                let prev = tagLine[tagLine.index(before: range.lowerBound)]
+                if prev != ":" && prev != "," && prev != " " && prev != "\t" {
+                    searchStart = range.upperBound
+                    continue
+                }
+            }
+            let valStart = range.upperBound
+            guard valStart < tagLine.endIndex else { return nil }
+            if tagLine[valStart] == "\"" {
+                let innerStart = tagLine.index(after: valStart)
+                if let closeQuote = tagLine[innerStart...].firstIndex(of: "\"") {
+                    return String(tagLine[innerStart..<closeQuote])
+                }
+                return nil
+            } else {
+                var end = valStart
+                while end < tagLine.endIndex {
+                    let ch = tagLine[end]
+                    if ch == "," || ch == " " || ch == "\t" || ch == "\r" || ch == "\n" { break }
+                    end = tagLine.index(after: end)
+                }
+                return end > valStart ? String(tagLine[valStart..<end]) : nil
+            }
         }
         return nil
     }
@@ -862,6 +886,19 @@ enum HLSPlaylistSegmentTableParser {
         }
 
         guard !segments.isEmpty else { return nil }
+        var nextMap: [String: URL] = [:]
+        nextMap.reserveCapacity(segments.count)
+        if segments.count > 1 {
+            for idx in 0..<(segments.count - 1) {
+                let nextSeg = segments[idx + 1]
+                if nextSeg.byteRangeLength == nil {
+                    let curKey = segments[idx].url.absoluteString
+                    if nextMap[curKey] == nil {
+                        nextMap[curKey] = nextSeg.url
+                    }
+                }
+            }
+        }
         return ResolvedHLSSegmentTable(
             playlistURL: playlistURL,
             segments: segments,
@@ -869,7 +906,8 @@ enum HLSPlaylistSegmentTableParser {
             isVOD: hasEndList,
             isAudioOnly: isAudioOnly,
             isSingleHighBitrateMuxed: isSingleHighBitrateMuxed,
-            updatedAt: Date()
+            updatedAt: Date(),
+            nextSegmentByURL: nextMap
         )
     }
 
@@ -1269,6 +1307,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var inlinePlaylists: [String: InlinePlaylistEntry] = [:]
     private var prefetchedRootMediaPlaylists: [String: (rawText: String, effectiveBase: URL, fetchedAt: Date)] = [:]
+    private var vodManifestCache: [String: (rawText: String, effectiveBase: URL, fetchedAt: Date)] = [:]
+    private var inFlightPlaylistFetches: [String: Task<(rawText: String, effectiveBase: URL)?, Never>] = [:]
     private var cleanAdsPreferenceByURL: [String: Bool] = [:]
     private var learnedSignaturesByHost: [String: Set<String>] = [:]
     private var statsByPlaylist: [String: (segments: Int, seconds: Double)] = [:]
@@ -1405,23 +1445,33 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         guard let scheme = url.scheme?.lowercased() else { return false }
         return scheme == "meine-hls" || scheme == "meine-hlss"
             || scheme == "meine-hls-var" || scheme == "meine-hlss-var"
-            || scheme == "meine-hls-inline"
+            || scheme == "meine-hls-scrub" || scheme == "meine-hlss-scrub"
+            || scheme == "meine-hls-scrub-var" || scheme == "meine-hlss-scrub-var"
+            || scheme == "meine-hls-inline" || scheme == "meine-hls-inline-scrub"
             || scheme == "meine-key" || scheme == "meine-keys"
     }
 
-    static func customPlaylistURL(for upstream: URL) -> URL? {
+    static func customPlaylistURL(for upstream: URL, isScrub: Bool = false) -> URL? {
         guard let scheme = upstream.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return nil }
         var comps = URLComponents(url: upstream, resolvingAgainstBaseURL: false)
-        comps?.scheme = (scheme == "https") ? "meine-hlss" : "meine-hls"
+        if isScrub {
+            comps?.scheme = (scheme == "https") ? "meine-hlss-scrub" : "meine-hls-scrub"
+        } else {
+            comps?.scheme = (scheme == "https") ? "meine-hlss" : "meine-hls"
+        }
         return comps?.url
     }
 
-    static func customVariantPlaylistURL(for upstream: URL) -> URL? {
+    static func customVariantPlaylistURL(for upstream: URL, isScrub: Bool = false) -> URL? {
         guard let scheme = upstream.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return nil }
         var comps = URLComponents(url: upstream, resolvingAgainstBaseURL: false)
-        comps?.scheme = (scheme == "https") ? "meine-hlss-var" : "meine-hls-var"
+        if isScrub {
+            comps?.scheme = (scheme == "https") ? "meine-hlss-scrub-var" : "meine-hls-scrub-var"
+        } else {
+            comps?.scheme = (scheme == "https") ? "meine-hlss-var" : "meine-hls-var"
+        }
         return comps?.url
     }
 
@@ -1437,8 +1487,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         guard let scheme = customURL.scheme?.lowercased() else { return nil }
         let targetScheme: String
         switch scheme {
-        case "meine-hls", "meine-hls-var", "meine-key": targetScheme = "http"
-        case "meine-hlss", "meine-hlss-var", "meine-keys": targetScheme = "https"
+        case "meine-hls", "meine-hls-var", "meine-hls-scrub", "meine-hls-scrub-var", "meine-key": targetScheme = "http"
+        case "meine-hlss", "meine-hlss-var", "meine-hlss-scrub", "meine-hlss-scrub-var", "meine-keys": targetScheme = "https"
         default: return nil
         }
         var comps = URLComponents(url: customURL, resolvingAgainstBaseURL: false)
@@ -1702,9 +1752,9 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
 
     /// Builds an `AVURLAsset` wired with `MeineHLSResourceLoader.shared` for HLS URLs (`http`/`https` `.m3u8`, MIME-detected HLS via `assumeHLS`, or `meine-hls-inline://`).
     /// Segments remain real `https://` URLs with segment-safe headers & cookies so background PiP survives socket suspension cleanly.
-    func makeAVURLAsset(for upstreamURL: URL, headers: [String: String], cleanAds: Bool, assumeHLS: Bool = false) -> AVURLAsset? {
+    func makeAVURLAsset(for upstreamURL: URL, headers: [String: String], cleanAds: Bool, assumeHLS: Bool = false, isScrub: Bool = false) -> AVURLAsset? {
         let rawScheme = (upstreamURL.scheme ?? "").lowercased()
-        let isInline = (rawScheme == "meine-hls-inline")
+        let isInline = (rawScheme == "meine-hls-inline" || rawScheme == "meine-hls-inline-scrub")
         let normalizedURL = isInline ? upstreamURL : (Self.decodeOriginalURL(from: upstreamURL) ?? upstreamURL)
         let scheme = (normalizedURL.scheme ?? "").lowercased()
         let isRemoteHLS = (scheme == "http" || scheme == "https")
@@ -1727,15 +1777,22 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
 
         let targetAssetURL: URL
         if isInline {
-            targetAssetURL = normalizedURL
+            if isScrub, var comps = URLComponents(url: normalizedURL, resolvingAgainstBaseURL: false) {
+                comps.scheme = "meine-hls-inline-scrub"
+                targetAssetURL = comps.url ?? normalizedURL
+            } else {
+                targetAssetURL = normalizedURL
+            }
         } else {
-            guard let wrapped = Self.customPlaylistURL(for: normalizedURL) else { return nil }
+            guard let wrapped = Self.customPlaylistURL(for: normalizedURL, isScrub: isScrub) else { return nil }
             targetAssetURL = wrapped
-            stateLock.withLock {
-                cleanAdsPreferenceByURL[normalizedURL.absoluteString] = cleanAds
-                if cleanAdsPreferenceByURL.count > 64 {
-                    cleanAdsPreferenceByURL.removeAll(keepingCapacity: true)
+            if !isScrub {
+                stateLock.withLock {
                     cleanAdsPreferenceByURL[normalizedURL.absoluteString] = cleanAds
+                    if cleanAdsPreferenceByURL.count > 64 {
+                        cleanAdsPreferenceByURL.removeAll(keepingCapacity: true)
+                        cleanAdsPreferenceByURL[normalizedURL.absoluteString] = cleanAds
+                    }
                 }
             }
         }
@@ -1792,10 +1849,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             return false
         }
         let scheme = (url.scheme ?? "").lowercased()
+        let isScrubRequest = scheme.contains("-scrub")
         let reqID = ObjectIdentifier(loadingRequest)
         let box = LoadingRequestBox(loadingRequest)
 
-        if scheme == "meine-hls-inline" {
+        if scheme == "meine-hls-inline" || scheme == "meine-hls-inline-scrub" {
             let id = url.deletingPathExtension().lastPathComponent
             let hitEntry: InlinePlaylistEntry? = stateLock.withLock {
                 guard var entry = inlinePlaylists[id] else { return nil }
@@ -1807,8 +1865,13 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 if HLSAdCleaner.isMasterPlaylist(entry.body) {
                     let outBody: String
                     if let base = entry.baseURL {
-                        outBody = HLSAdCleaner.rewriteMasterPlaylist(entry.body, baseURL: base, proxySubtitles: true) { variantURL in
+                        outBody = HLSAdCleaner.rewriteMasterPlaylist(entry.body, baseURL: base, proxySubtitles: !isScrubRequest) { variantURL in
                             let vScheme = (variantURL.scheme ?? "").lowercased()
+                            if vScheme == "meine-hls-inline" && isScrubRequest,
+                               var comps = URLComponents(url: variantURL, resolvingAgainstBaseURL: false) {
+                                comps.scheme = "meine-hls-inline-scrub"
+                                return comps.url ?? variantURL
+                            }
                             if vScheme.hasPrefix("meine-hls") { return variantURL }
                             if !entry.headers.isEmpty, let vh = variantURL.host?.lowercased() {
                                 var variantHdrs = Self.segmentSafeHeaders(from: entry.headers, for: variantURL)
@@ -1817,8 +1880,10 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                                 }
                                 CloudHTTPAuthRegistry.shared.register(host: vh, headers: variantHdrs, allowHTTP: vScheme == "http")
                             }
-                            return Self.customVariantPlaylistURL(for: variantURL) ?? variantURL
+                            return Self.customVariantPlaylistURL(for: variantURL, isScrub: isScrubRequest) ?? variantURL
                         }
+                    } else if isScrubRequest {
+                        outBody = entry.body.replacingOccurrences(of: "meine-hls-inline://", with: "meine-hls-inline-scrub://")
                     } else {
                         outBody = entry.body
                     }
@@ -1836,7 +1901,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                                     entry.body,
                                     baseURL: base,
                                     port: port,
-                                    registerHeaders: entry.headers
+                                    registerHeaders: entry.headers,
+                                    isScrub: isScrubRequest
                                 )
                             } else {
                                 outBody = entry.body
@@ -1868,7 +1934,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             if isKeyRequest {
                 await self.handleKeyRequest(originalURL: originalURL, box: box)
             } else {
-                await self.handlePlaylistRequest(originalURL: originalURL, requestScheme: scheme, box: box)
+                await self.handlePlaylistRequest(originalURL: originalURL, requestScheme: scheme, isScrub: isScrubRequest, box: box)
             }
         }
         stateLock.withLock { activeTasks[reqID] = task }
@@ -1943,18 +2009,100 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         }
     }
 
-    private func handlePlaylistRequest(originalURL: URL, requestScheme: String, box: LoadingRequestBox) async {
-        if Task.isCancelled { return }
-        let isVariantRequest = (requestScheme == "meine-hls-var" || requestScheme == "meine-hlss-var")
-
-        // Consume-once prefetched root or variant playlist (15s TTL; removeValue ensures live IPTV continues polling fresh after startup!).
-        let prefetched: (rawText: String, effectiveBase: URL)? = stateLock.withLock {
-            guard let hit = prefetchedRootMediaPlaylists.removeValue(forKey: originalURL.absoluteString),
-                  Date().timeIntervalSince(hit.fetchedAt) <= 15.0 else {
-                return nil
+    private func fetchRemotePlaylistCoalesced(
+        url: URL,
+        timeout: TimeInterval = 15
+    ) async -> (rawText: String, effectiveBase: URL)? {
+        let key = url.absoluteString
+        let task: Task<(rawText: String, effectiveBase: URL)?, Never> = stateLock.withLock {
+            if let existing = inFlightPlaylistFetches[key] {
+                return existing
             }
-            return (hit.rawText, hit.effectiveBase)
+            let created = Task<(rawText: String, effectiveBase: URL)?, Never> { [weak self] in
+                defer {
+                    self?.stateLock.withLock {
+                        _ = self?.inFlightPlaylistFetches.removeValue(forKey: key)
+                    }
+                }
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.timeoutInterval = timeout
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                MeineFastCDN.applyFastTransport(to: &req)
+                if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+                }
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      let http = resp as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode),
+                      let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                      decoded.contains("#EXTM3U") else {
+                    return nil
+                }
+                let effectiveBase = resp.url ?? url
+                self?.storeManifestInCachesIfReusable(url: url, rawText: decoded, effectiveBase: effectiveBase)
+                return (decoded, effectiveBase)
+            }
+            inFlightPlaylistFetches[key] = created
+            return created
         }
+        return await task.value
+    }
+
+    private func storeManifestInCachesIfReusable(url: URL, rawText: String, effectiveBase: URL) {
+        let isImmutableVODOrMaster = HLSAdCleaner.isMasterPlaylist(rawText)
+            || rawText.uppercased().contains("#EXT-X-ENDLIST")
+        guard isImmutableVODOrMaster else { return }
+        let now = Date()
+        stateLock.withLock {
+            vodManifestCache[url.absoluteString] = (rawText, effectiveBase, now)
+            if effectiveBase.absoluteString != url.absoluteString {
+                vodManifestCache[effectiveBase.absoluteString] = (rawText, effectiveBase, now)
+            }
+            if vodManifestCache.count > 24 {
+                let cutoff = now.addingTimeInterval(-300)
+                vodManifestCache = vodManifestCache.filter { $0.value.fetchedAt > cutoff }
+                if vodManifestCache.count > 24 {
+                    let oldest = vodManifestCache.sorted { $0.value.fetchedAt < $1.value.fetchedAt }.prefix(vodManifestCache.count - 16)
+                    for (k, _) in oldest { vodManifestCache.removeValue(forKey: k) }
+                }
+            }
+        }
+    }
+
+    private func lookupReusableVODManifest(for url: URL) -> (rawText: String, effectiveBase: URL)? {
+        let key = url.absoluteString
+        let now = Date()
+        return stateLock.withLock {
+            if let hit = vodManifestCache[key] {
+                if now.timeIntervalSince(hit.fetchedAt) <= 300.0 {
+                    return (hit.rawText, hit.effectiveBase)
+                }
+                vodManifestCache.removeValue(forKey: key)
+            }
+            return nil
+        }
+    }
+
+    private func handlePlaylistRequest(originalURL: URL, requestScheme: String, isScrub: Bool = false, box: LoadingRequestBox) async {
+        if Task.isCancelled { return }
+        let isVariantRequest = (requestScheme == "meine-hls-var" || requestScheme == "meine-hlss-var"
+            || requestScheme == "meine-hls-scrub-var" || requestScheme == "meine-hlss-scrub-var")
+
+        // 1) 0ms immutable VOD/Master manifest cache (keeps scrubPlayer, OCR lookahead & ABR switches instant!)
+        // 2) Fallback to consume-once prefetched playlist (ensures live IPTV continues polling fresh after startup!).
+        let prefetched: (rawText: String, effectiveBase: URL)? = {
+            if let vodHit = lookupReusableVODManifest(for: originalURL) {
+                return vodHit
+            }
+            return stateLock.withLock {
+                guard let hit = prefetchedRootMediaPlaylists.removeValue(forKey: originalURL.absoluteString),
+                      Date().timeIntervalSince(hit.fetchedAt) <= 15.0 else {
+                    return nil
+                }
+                return (hit.rawText, hit.effectiveBase)
+            }
+        }()
 
         do {
             let rawText: String
@@ -1963,25 +2111,14 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 rawText = prefetched.rawText
                 effectiveBase = prefetched.effectiveBase
             } else {
-                var req = URLRequest(url: originalURL)
-                req.cachePolicy = .reloadIgnoringLocalCacheData
-                req.timeoutInterval = 15
-                CloudHTTPAuthRegistry.shared.apply(to: &req)
-                MeineFastCDN.applyFastTransport(to: &req)
-                if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-                }
-                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
-                if Task.isCancelled { return }
-                guard let http = resp as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
-                      let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-                      decoded.contains("#EXTM3U") else {
+                guard let fetched = await fetchRemotePlaylistCoalesced(url: originalURL, timeout: 15) else {
+                    if Task.isCancelled { return }
                     finishError(box: box, error: URLError(.cannotParseResponse))
                     return
                 }
-                rawText = decoded
-                effectiveBase = resp.url ?? originalURL
+                if Task.isCancelled { return }
+                rawText = fetched.rawText
+                effectiveBase = fetched.effectiveBase
             }
 
             let inherited = CloudHTTPAuthRegistry.shared.headers(for: originalURL)
@@ -2004,21 +2141,23 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             let unwrappedVax = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
             let san = LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist(unwrappedVax)
             let unwrapped = san.playlist
-            var skipAliases = [originalURL.absoluteString]
-            if let customRoot = Self.customPlaylistURL(for: originalURL)?.absoluteString { skipAliases.append(customRoot) }
-            if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { skipAliases.append(customVar) }
-            recordHLSSkipMarkers(from: unwrapped, primaryURL: effectiveBase, aliasKeys: skipAliases)
+            if !isScrub {
+                var skipAliases = [originalURL.absoluteString]
+                if let customRoot = Self.customPlaylistURL(for: originalURL)?.absoluteString { skipAliases.append(customRoot) }
+                if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { skipAliases.append(customVar) }
+                recordHLSSkipMarkers(from: unwrapped, primaryURL: effectiveBase, aliasKeys: skipAliases)
+            }
 
             let finalPlaylist: String
             if HLSAdCleaner.isMasterPlaylist(unwrapped) {
-                if let choice = HLSPlaylistSegmentTableParser.pickLookaheadVariant(fromMaster: unwrapped, baseURL: effectiveBase) {
+                if !isScrub, let choice = HLSPlaylistSegmentTableParser.pickLookaheadVariant(fromMaster: unwrapped, baseURL: effectiveBase) {
                     recordMasterLookaheadChoice(
                         masterURL: effectiveBase,
                         choice: choice,
                         aliasKeys: [originalURL.absoluteString]
                     )
                 }
-                finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: effectiveBase, proxySubtitles: true) { variantURL in
+                finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: effectiveBase, proxySubtitles: !isScrub) { variantURL in
                     self.stateLock.withLock {
                         self.cleanAdsPreferenceByURL[variantURL.absoluteString] = shouldCleanAds
                     }
@@ -2030,17 +2169,17 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         }
                         CloudHTTPAuthRegistry.shared.register(host: vh, headers: variantHdrs, allowHTTP: variantURL.scheme?.lowercased() == "http")
                     }
-                    return Self.customVariantPlaylistURL(for: variantURL) ?? variantURL
+                    return Self.customVariantPlaylistURL(for: variantURL, isScrub: isScrub) ?? variantURL
                 }
-                if let initialVar = HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: unwrapped, baseURL: effectiveBase) {
-                    let alreadyPrefetched: Bool = stateLock.withLock {
+                if !isScrub, let initialVar = HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: unwrapped, baseURL: effectiveBase) {
+                    let alreadyWarm = lookupReusableVODManifest(for: initialVar) != nil || stateLock.withLock {
                         if let hit = prefetchedRootMediaPlaylists[initialVar.absoluteString],
                            Date().timeIntervalSince(hit.fetchedAt) <= 15.0 {
                             return true
                         }
-                        return false
+                        return inFlightPlaylistFetches[initialVar.absoluteString] != nil
                     }
-                    if !alreadyPrefetched {
+                    if !alreadyWarm {
                         Task.detached(priority: .userInitiated) { [weak self] in
                             await self?.prefetchVariantAndLeadingSegments(
                                 variantURL: initialVar,
@@ -2050,14 +2189,14 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         }
                     }
                 }
-            } else if !isVariantRequest, let variantCustomURL = Self.customVariantPlaylistURL(for: effectiveBase) {
+            } else if !isVariantRequest, let variantCustomURL = Self.customVariantPlaylistURL(for: effectiveBase, isScrub: isScrub) {
                 // Root URL returned a bare Media Playlist (e.g. YanHH3D `#Thuyết Minh`):
                 // iOS `AVAssetResourceLoaderDelegate` throws `CoreMediaErrorDomain -12642` unless the root response is a Master Playlist!
-                // Wrap dynamically in a 1-variant Master pointing to `meine-hlss-var://` (caching `rawText` consume-once so VOD has zero double fetch, while live IPTV keeps polling!).
                 stateLock.withLock {
                     cleanAdsPreferenceByURL[effectiveBase.absoluteString] = shouldCleanAds
                 }
                 storePrefetchedPlaylist(url: effectiveBase, rawText: rawText, effectiveBase: effectiveBase)
+                storeManifestInCachesIfReusable(url: effectiveBase, rawText: rawText, effectiveBase: effectiveBase)
                 finalPlaylist = """
                 #EXTM3U
                 #EXT-X-VERSION:3
@@ -2070,7 +2209,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 if shouldCleanAds && !isSubtitlePlaylist {
                     let cleaned = HLSAdCleaner.cleanMediaPlaylist(unwrapped, baseURL: effectiveBase, knownAdSignatures: knownSigs)
                     resolvedMedia = cleaned.cleanedPlaylist
-                    if cleaned.removedSegments > 0 || !cleaned.learnedSignatures.isEmpty {
+                    if !isScrub && (cleaned.removedSegments > 0 || !cleaned.learnedSignatures.isEmpty) {
                         stateLock.lock()
                         statsByPlaylist[effectiveBase.absoluteString] = (cleaned.removedSegments, cleaned.removedSeconds)
                         var sigs = learnedSignaturesByHost[hostKey] ?? []
@@ -2079,7 +2218,9 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         learnedSignaturesByHost[hostKey] = sigs
                         let snapshot = learnedSignaturesByHost.mapValues { Array($0) }
                         stateLock.unlock()
-                        UserDefaults.standard.set(snapshot, forKey: "meine.hls.ad.sigs")
+                        DispatchQueue.global(qos: .utility).async {
+                            UserDefaults.standard.set(snapshot, forKey: "meine.hls.ad.sigs")
+                        }
                     }
                 } else {
                     resolvedMedia = LocalHLSProxyServer.resolveRelativeHLSURIs(unwrapped, baseURL: effectiveBase)
@@ -2090,8 +2231,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     || san.unwrappedWorkerProxy
                     || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited)
 
-                // Record post-ad-strip timeline table (using direct HTTP(S) segment URLs BEFORE LocalMediaHeaderProxy rewrite!)
-                if !isSubtitlePlaylist,
+                // Record post-ad-strip timeline table (only for primary player, never clobber from scrub player!)
+                if !isScrub, !isSubtitlePlaylist,
                    let table = HLSPlaylistSegmentTableParser.buildTable(
                     cleanedPlaylist: resolvedMedia,
                     rawPreCleanPlaylist: unwrapped,
@@ -2116,7 +2257,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                             resolvedMedia,
                             baseURL: effectiveBase,
                             port: port,
-                            registerHeaders: inherited
+                            registerHeaders: inherited,
+                            isScrub: isScrub
                         )
                     } else {
                         finalPlaylist = Self.rewriteKeyURIsInMediaPlaylist(resolvedMedia, baseURL: effectiveBase)
@@ -2136,29 +2278,19 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         }
     }
 
-    /// Looks up segment `N + 1` in the active post-ad-strip `ResolvedHLSSegmentTable` so `LocalMediaHeaderProxy`
+    /// O(1) lookup of segment `N + 1` in the active post-ad-strip `ResolvedHLSSegmentTable` so `LocalMediaHeaderProxy`
     /// can prefetch the next segment in parallel while streaming segment `N`.
     func nextSegmentURL(after segmentURL: URL) -> URL? {
         let targetStr = segmentURL.absoluteString
         return stateLock.withLock {
             if let latestKey = latestSegmentTableKey,
                let latestTable = segmentTablesByURL[latestKey],
-               let idx = latestTable.segments.firstIndex(where: { $0.url.absoluteString == targetStr }) {
-                let nextIdx = idx + 1
-                if nextIdx < latestTable.segments.count,
-                   latestTable.segments[nextIdx].byteRangeLength == nil {
-                    return latestTable.segments[nextIdx].url
-                }
-                return nil
+               let next = latestTable.nextSegmentByURL[targetStr] {
+                return next
             }
             for table in segmentTablesByURL.values {
-                if let idx = table.segments.firstIndex(where: { $0.url.absoluteString == targetStr }) {
-                    let nextIdx = idx + 1
-                    if nextIdx < table.segments.count,
-                       table.segments[nextIdx].byteRangeLength == nil {
-                        return table.segments[nextIdx].url
-                    }
-                    return nil
+                if let next = table.nextSegmentByURL[targetStr] {
+                    return next
                 }
             }
             return nil
@@ -2201,7 +2333,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         inheritedHeaders: [String: String],
         shouldCleanAds: Bool
     ) async {
-        let alreadyFresh: Bool = stateLock.withLock {
+        let alreadyFresh: Bool = lookupReusableVODManifest(for: variantURL) != nil || stateLock.withLock {
             if let hit = prefetchedRootMediaPlaylists[variantURL.absoluteString],
                Date().timeIntervalSince(hit.fetchedAt) <= 12.0 {
                 return true
@@ -2218,22 +2350,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             CloudHTTPAuthRegistry.shared.register(host: vh, headers: variantHdrs, allowHTTP: variantURL.scheme?.lowercased() == "http")
         }
 
-        var req = URLRequest(url: variantURL)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 8
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
-        MeineFastCDN.applyFastTransport(to: &req)
-        if req.value(forHTTPHeaderField: "User-Agent") == nil {
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        }
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let rawText = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-              rawText.contains("#EXTM3U") else {
+        guard let fetched = await fetchRemotePlaylistCoalesced(url: variantURL, timeout: 8) else {
             return
         }
-        let effectiveBase = resp.url ?? variantURL
+        let rawText = fetched.rawText
+        let effectiveBase = fetched.effectiveBase
         storePrefetchedPlaylist(url: variantURL, rawText: rawText, effectiveBase: effectiveBase)
 
         let hadVaxLocal = rawText.lowercased().contains("vax.local/")
@@ -2283,7 +2404,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         if !headers.isEmpty, let host = targetURL.host?.lowercased() {
             CloudHTTPAuthRegistry.shared.register(host: host, headers: headers, allowHTTP: scheme == "http")
         }
-        let alreadyWarm: Bool = stateLock.withLock {
+        let alreadyWarm: Bool = lookupReusableVODManifest(for: targetURL) != nil || stateLock.withLock {
             if let hit = prefetchedRootMediaPlaylists[targetURL.absoluteString],
                Date().timeIntervalSince(hit.fetchedAt) <= 12.0 {
                 return true
@@ -2292,22 +2413,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         }
         if alreadyWarm { return }
 
-        var req = URLRequest(url: targetURL)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 8
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
-        MeineFastCDN.applyFastTransport(to: &req)
-        if req.value(forHTTPHeaderField: "User-Agent") == nil {
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        }
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let rawText = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-              rawText.contains("#EXTM3U") else {
+        guard let fetched = await fetchRemotePlaylistCoalesced(url: targetURL, timeout: 8) else {
             return
         }
-        let effectiveBase = resp.url ?? targetURL
+        let rawText = fetched.rawText
+        let effectiveBase = fetched.effectiveBase
         let effHeaders = headers.isEmpty ? CloudHTTPAuthRegistry.shared.headers(for: targetURL) : headers
         if !effHeaders.isEmpty,
            let effHost = effectiveBase.host?.lowercased(),
@@ -3219,7 +3329,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             return nil
         }
 
-        var headReq = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.5)
+        var headReq = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.1)
         headReq.httpMethod = "HEAD"
         headReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let (_, resp) = try? await StreamfreeSession.segmentSession.data(for: headReq),
@@ -3229,7 +3339,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             return total <= 72
         }
 
-        var rangeReq = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.5)
+        var rangeReq = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.1)
         rangeReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         rangeReq.setValue("bytes=0-72", forHTTPHeaderField: "Range")
         if let (data, resp) = try? await StreamfreeSession.segmentSession.data(for: rangeReq),
@@ -4737,11 +4847,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
         cfg.networkServiceType = .avStreaming
-        cfg.httpMaximumConnectionsPerHost = 12
-        cfg.timeoutIntervalForRequest = 25
+        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.timeoutIntervalForRequest = 14
         // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
         cfg.timeoutIntervalForResource = 86_400
-        cfg.waitsForConnectivity = true
+        cfg.waitsForConnectivity = false
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
         // CRITICAL: Serial delegate queue guarantees strictly in-order callbacks per task, while NWConnection writes
@@ -5064,13 +5174,16 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         return fallback
     }
 
+    private static let uriAttrRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"URI="([^"]+)""#)
+
     /// Rewrites relative & absolute variant/segment/key URIs in a relayed HLS playlist back through `LocalMediaHeaderProxy`,
     /// propagating channel auth/Referer/Cookie headers onto any cross-host CDN segments so header-gated IPTV & PNG-disguised streams work cleanly.
     static func rewriteRelayedHLSPlaylist(
         _ raw: String,
         baseURL: URL,
         port: UInt16,
-        registerHeaders: [String: String] = [:]
+        registerHeaders: [String: String] = [:],
+        isScrub: Bool = false
     ) -> String {
         guard port > 0 else { return raw }
         let isSubtitlePlaylist = HLSAdCleaner.isSubtitleMediaPlaylist(raw, playlistURL: baseURL)
@@ -5113,10 +5226,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if isSegment { query += "&seg=1" }
             if isEncrypted { query += "&enc=1" }
             if isFMP4 { query += "&fmp4=1" }
+            if isScrub && isSegment { query += "&scrub=1" }
             return URL(string: "http://127.0.0.1:\(port)/relay.\(ext)?\(query)") ?? target
         }
 
-        let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#)
+        let uriRegex = Self.uriAttrRegex
         let lines = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -5543,6 +5657,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let segFlag = comps.queryItems?.first(where: { $0.name == "seg" })?.value == "1"
             let encFlag = comps.queryItems?.first(where: { $0.name == "enc" })?.value == "1"
             let fmp4Flag = comps.queryItems?.first(where: { $0.name == "fmp4" })?.value == "1"
+            let scrubFlag = comps.queryItems?.first(where: { $0.name == "scrub" })?.value == "1"
             let reqPathLow = comps.path.lowercased()
             let isSegRelay = segFlag || reqPathLow.hasSuffix("/relay.ts") || reqPathLow.hasSuffix("/relay.m4s")
             let isKRelay = reqPathLow.hasSuffix("/relay.key")
@@ -5578,33 +5693,40 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
 
-            if method == "GET" && isKRelay && clientRange == nil,
+            if method == "GET" && isKRelay,
                let keyData = HLSHotSegmentCache.shared.cachedKeySync(for: upstream),
                !keyData.isEmpty {
-                var packet = Data("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(keyData.count)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".utf8)
-                packet.append(keyData)
+                let packet = Self.buildCachedBinaryHTTPPacket(
+                    bodyData: keyData,
+                    mime: "application/octet-stream",
+                    rangeHeader: clientRange
+                )
                 conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                     conn.cancel()
                 })
                 return
             }
 
-            if method == "GET" && isSegRelay && clientRange == nil {
-                if let nextSegURL = MeineHLSResourceLoader.shared.nextSegmentURL(after: upstream) {
+            if method == "GET" && isSegRelay {
+                // Scrub preview requests MUST NOT fire N+1 prewarm or evict main playback hot segments!
+                if !scrubFlag, let nextSegURL = MeineHLSResourceLoader.shared.nextSegmentURL(after: upstream) {
                     HLSHotSegmentCache.shared.prewarmSegment(url: nextSegURL)
                 }
                 if let lookup = HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: upstream) {
                     switch lookup {
                     case .cached(let seg):
-                        let packet = Self.buildCachedSegmentHTTPPacket(
-                            segment: seg,
-                            upstreamURL: upstream,
-                            isEncrypted: encFlag,
-                            isFMP4: fmp4Flag
-                        )
-                        conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                            conn.cancel()
-                        })
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let packet = Self.buildCachedSegmentHTTPPacket(
+                                segment: seg,
+                                upstreamURL: upstream,
+                                isEncrypted: encFlag,
+                                isFMP4: fmp4Flag,
+                                rangeHeader: clientRange
+                            )
+                            conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                                conn.cancel()
+                            })
+                        }
                         return
                     case .inFlight(let task):
                         Task.detached(priority: .userInitiated) { [weak self] in
@@ -5613,7 +5735,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                                     segment: seg,
                                     upstreamURL: upstream,
                                     isEncrypted: encFlag,
-                                    isFMP4: fmp4Flag
+                                    isFMP4: fmp4Flag,
+                                    rangeHeader: clientRange
                                 )
                                 conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                                     conn.cancel()
@@ -5629,7 +5752,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                                     cacheKeyURL: upstream,
                                     method: method,
                                     rangeHeader: clientRange,
-                                    originalRequestedStart: 0,
+                                    originalRequestedStart: Self.parseByteRange(clientRange)?.start ?? 0,
                                     filenameHint: fnHint,
                                     badgeHint: bgHint,
                                     isSegmentRelay: isSegRelay,
@@ -5676,11 +5799,40 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
     }
 
+    static func buildCachedBinaryHTTPPacket(
+        bodyData: Data,
+        mime: String,
+        rangeHeader: String?
+    ) -> Data {
+        let total = bodyData.count
+        if let parsed = parseByteRange(rangeHeader), total > 0 {
+            let start = max(0, min(Int(parsed.start), total - 1))
+            let endExclusive: Int
+            if let reqEnd = parsed.endExclusive {
+                endExclusive = max(start + 1, min(Int(reqEnd), total))
+            } else {
+                endExclusive = total
+            }
+            let slice = (start == 0 && endExclusive == total) ? bodyData : bodyData.subdata(in: start..<endExclusive)
+            let header = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(endExclusive - 1)/\(total)\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            var packet = Data(header.utf8)
+            packet.reserveCapacity(packet.count + slice.count)
+            packet.append(slice)
+            return packet
+        }
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nContent-Length: \(total)\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        var packet = Data(header.utf8)
+        packet.reserveCapacity(packet.count + total)
+        packet.append(bodyData)
+        return packet
+    }
+
     static func buildCachedSegmentHTTPPacket(
         segment: HLSHotSegmentCache.CachedSegment,
         upstreamURL: URL,
         isEncrypted: Bool,
-        isFMP4: Bool
+        isFMP4: Bool,
+        rangeHeader: String? = nil
     ) -> Data {
         var bodyData = segment.data
         var sniffedMime: String? = nil
@@ -5699,11 +5851,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             isFMP4: isFMP4,
             sniffedMimeType: sniffedMime
         )
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nContent-Length: \(bodyData.count)\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-        var packet = Data(header.utf8)
-        packet.reserveCapacity(packet.count + bodyData.count)
-        packet.append(bodyData)
-        return packet
+        return buildCachedBinaryHTTPPacket(bodyData: bodyData, mime: mime, rangeHeader: rangeHeader)
     }
 
     private func watchPullClientDisconnect(conn: NWConnection, box: PullChunkConnectionBox) {
@@ -6302,9 +6450,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     ) {
         var req = URLRequest(url: upstream)
         req.httpMethod = method
-        req.timeoutInterval = 25
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.timeoutInterval = (isSegmentRelay || isKeyRelay) ? 14 : 25
+        let isTextPlaylist = !isSegmentRelay && !isKeyRelay && HLSAdCleaner.isHLSURL(upstream)
+        if !isTextPlaylist {
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         CloudHTTPAuthRegistry.shared.apply(to: &req)
+        MeineFastCDN.applyFastTransport(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         }

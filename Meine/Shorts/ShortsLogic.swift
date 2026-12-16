@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import CoreImage
 import Foundation
 import MediaPlayer
 import Observation
@@ -164,6 +165,12 @@ final class ShortsPlayerPool {
     @ObservationIgnored private var previewGeneratorAsset: AVAsset?
     @ObservationIgnored private var previewCache: [Int: UIImage] = [:]
     @ObservationIgnored private var previewCacheOrder: [Int] = []
+    @ObservationIgnored private var shortsScrubPlayer: AVPlayer?
+    @ObservationIgnored private var shortsScrubLayer: AVPlayerLayer?
+    @ObservationIgnored private var shortsScrubOutput: AVPlayerItemVideoOutput?
+    @ObservationIgnored private var shortsScrubAssetURL: URL?
+    @ObservationIgnored private var shortsScrubIdleTask: Task<Void, Never>?
+    @ObservationIgnored private static let shortsScrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     @ObservationIgnored var autoLoop: Bool = true
     @ObservationIgnored var onPlayToEnd: (@MainActor () -> Void)?
     @ObservationIgnored var onAutoLoopSeek: (@MainActor () -> Void)?
@@ -660,14 +667,183 @@ final class ShortsPlayerPool {
         }
     }
 
+    private func teardownShortsScrubPlayer() {
+        shortsScrubIdleTask?.cancel()
+        shortsScrubIdleTask = nil
+        shortsScrubLayer?.player = nil
+        shortsScrubLayer = nil
+        shortsScrubPlayer?.pause()
+        shortsScrubPlayer?.replaceCurrentItem(with: nil)
+        shortsScrubPlayer = nil
+        shortsScrubOutput = nil
+        shortsScrubAssetURL = nil
+    }
+
+    private func armShortsScrubIdleTeardown() {
+        shortsScrubIdleTask?.cancel()
+        shortsScrubIdleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.teardownShortsScrubPlayer()
+        }
+    }
+
+    private func ensureShortsHLSScrubPlayer(for asset: AVURLAsset) -> (player: AVPlayer, item: AVPlayerItem, output: AVPlayerItemVideoOutput)? {
+        let playURL = asset.url
+        if let sp = shortsScrubPlayer,
+           let item = sp.currentItem,
+           item.status != .failed,
+           let out = shortsScrubOutput,
+           shortsScrubAssetURL == playURL {
+            return (sp, item, out)
+        }
+        teardownShortsScrubPlayer()
+        let rawScheme = (playURL.scheme ?? "").lowercased()
+        let lookupURL = (rawScheme == "meine-hls-inline")
+            ? playURL
+            : (MeineHLSResourceLoader.decodeOriginalURL(from: playURL)
+                ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: playURL)
+                ?? playURL)
+        let hdrs = CloudHTTPAuthRegistry.shared.headers(for: lookupURL)
+        let scrubAsset: AVURLAsset
+        if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(
+            for: lookupURL,
+            headers: hdrs,
+            cleanAds: true,
+            assumeHLS: true,
+            isScrub: true
+        ) {
+            scrubAsset = hlsAsset
+        } else {
+            let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: lookupURL)
+            scrubAsset = AVURLAsset(url: playURL, options: opts.isEmpty ? nil : opts)
+        }
+        let scrubItem = AVPlayerItem(asset: scrubAsset)
+        scrubItem.preferredPeakBitRate = 650_000
+        scrubItem.preferredMaximumResolution = CGSize(width: 480, height: 640)
+        scrubItem.preferredForwardBufferDuration = 1.0
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        ])
+        output.suppressesPlayerRendering = false
+        scrubItem.add(output)
+
+        let sp = AVPlayer(playerItem: scrubItem)
+        sp.isMuted = true
+        sp.volume = 0
+        sp.allowsExternalPlayback = false
+        sp.usesExternalPlaybackWhileExternalScreenIsActive = false
+        sp.preventsDisplaySleepDuringVideoPlayback = false
+        sp.automaticallyWaitsToMinimizeStalling = false
+        sp.pause()
+
+        let layer = AVPlayerLayer(player: sp)
+        layer.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+        shortsScrubPlayer = sp
+        shortsScrubLayer = layer
+        shortsScrubOutput = output
+        shortsScrubAssetURL = playURL
+        return (sp, scrubItem, output)
+    }
+
+    private func generateHLSShortsPreviewFrame(at seconds: Double, expectedAsset: AVURLAsset) async -> UIImage? {
+        guard let (sp, scrubItem, output) = ensureShortsHLSScrubPlayer(for: expectedAsset) else { return nil }
+        let expectedURL = shortsScrubAssetURL
+        if scrubItem.status == .unknown {
+            for _ in 0..<100 {
+                if Task.isCancelled || previewGeneratorAsset !== expectedAsset || shortsScrubAssetURL != expectedURL { return nil }
+                if scrubItem.status != .unknown { break }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+        }
+        guard !Task.isCancelled,
+              previewGeneratorAsset === expectedAsset,
+              shortsScrubAssetURL == expectedURL,
+              scrubItem.status == .readyToPlay else {
+            return nil
+        }
+        for track in scrubItem.tracks where track.assetTrack?.mediaType == .audio && track.isEnabled {
+            track.isEnabled = false
+        }
+
+        let targetTime = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+        let tolerance = CMTime(seconds: 2.0, preferredTimescale: 600)
+        let seekOK: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                final class OnceFlag: @unchecked Sendable {
+                    private let l = NSLock()
+                    private var done = false
+                    func claim() -> Bool {
+                        l.lock()
+                        defer { l.unlock() }
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                }
+                let once = OnceFlag()
+                let watchdog = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                    if once.claim() {
+                        sp.currentItem?.cancelPendingSeeks()
+                        cont.resume(returning: false)
+                    }
+                }
+                sp.seek(to: targetTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
+                    watchdog.cancel()
+                    if once.claim() {
+                        cont.resume(returning: finished)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                sp.currentItem?.cancelPendingSeeks()
+            }
+        }
+        guard seekOK, !Task.isCancelled, previewGeneratorAsset === expectedAsset, shortsScrubAssetURL == expectedURL else {
+            return nil
+        }
+
+        var captured: CVPixelBuffer? = nil
+        for attempt in 0..<14 {
+            if Task.isCancelled || previewGeneratorAsset !== expectedAsset || shortsScrubAssetURL != expectedURL { return nil }
+            let t = scrubItem.currentTime()
+            if t.isValid && !t.isIndefinite {
+                if output.hasNewPixelBuffer(forItemTime: t) || attempt >= 2 {
+                    if let pb = output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
+                        captured = pb
+                        break
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard let pixelBuffer = captured else { return nil }
+        let ciCtx = Self.shortsScrubCIContext
+        return await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            let ci = CIImage(cvPixelBuffer: pixelBuffer)
+            let ext = ci.extent
+            guard ext.width > 2, ext.height > 2 else { return nil }
+            let scale = min(1.0, min(288.0 / ext.width, 288.0 / ext.height))
+            let scaled = scale < 0.99 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+            guard let cg = ciCtx.createCGImage(scaled, from: scaled.extent) else { return nil }
+            let raw = UIImage(cgImage: cg)
+            return raw.preparingForDisplay() ?? raw
+        }.value
+    }
+
     private func resetPreviewGenerator(for asset: AVAsset?) {
         previewGenerator?.cancelAllCGImageGeneration()
         previewGenerator = nil
+        teardownShortsScrubPlayer()
         previewGeneratorAsset = asset
         previewCache.removeAll()
         previewCacheOrder.removeAll()
         previewDecodeInFlight = false
-        guard let asset else { return }
+        // Skip doomed `AVAssetImageGenerator` on HLS assets — HLS Shorts use `ensureShortsHLSScrubPlayer`!
+        guard let asset, !activeLoadedIsHLS else { return }
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 216, height: 288)
@@ -691,7 +867,7 @@ final class ShortsPlayerPool {
     }
 
     /// Generates and pre-decodes (`preparingForDisplay()`) a quantized scrub-preview thumbnail off-MainActor
-    /// without cancelling in-flight decodes mid-swipe.
+    /// supporting BOTH progressive MP4 (`AVAssetImageGenerator`) and HLS Shorts (scrub-isolated `AVPlayer` + NV12).
     func generatePreviewFrame(at seconds: Double) async -> UIImage? {
         guard seconds.isFinite, seconds >= 0, let asset = activePlayer.currentItem?.asset else { return nil }
         if previewGeneratorAsset !== asset {
@@ -701,23 +877,57 @@ final class ShortsPlayerPool {
         if let hit = previewCache[bucket] {
             return hit
         }
-        guard !previewDecodeInFlight, let gen = previewGenerator else {
+        guard !previewDecodeInFlight else {
             return cachedPreviewFrame(near: seconds)
         }
         previewDecodeInFlight = true
         defer { previewDecodeInFlight = false }
 
-        let targetTime = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
-        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-            let cgImage: CGImage? = await withCheckedContinuation { continuation in
-                gen.generateCGImageAsynchronously(for: targetTime) { cg, _, _ in
-                    continuation.resume(returning: cg)
-                }
+        let decoded: UIImage?
+        if activeLoadedIsHLS, let urlAsset = asset as? AVURLAsset {
+            armShortsScrubIdleTeardown()
+            decoded = await generateHLSShortsPreviewFrame(at: seconds, expectedAsset: urlAsset)
+        } else if let gen = previewGenerator {
+            let targetTime = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
+            decoded = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                    let cgImage: CGImage? = await withCheckedContinuation { continuation in
+                        final class OnceFlag: @unchecked Sendable {
+                            private let l = NSLock()
+                            private var done = false
+                            func claim() -> Bool {
+                                l.lock()
+                                defer { l.unlock() }
+                                if done { return false }
+                                done = true
+                                return true
+                            }
+                        }
+                        let once = OnceFlag()
+                        let watchdog = Task.detached {
+                            try? await Task.sleep(nanoseconds: 2_200_000_000)
+                            if once.claim() {
+                                gen.cancelAllCGImageGeneration()
+                                continuation.resume(returning: nil)
+                            }
+                        }
+                        gen.generateCGImageAsynchronously(for: targetTime) { cg, _, _ in
+                            watchdog.cancel()
+                            if once.claim() {
+                                continuation.resume(returning: cg)
+                            }
+                        }
+                    }
+                    guard let cgImage else { return nil }
+                    let raw = UIImage(cgImage: cgImage)
+                    return raw.preparingForDisplay() ?? raw
+                }.value
+            } onCancel: {
+                gen.cancelAllCGImageGeneration()
             }
-            guard let cgImage else { return nil }
-            let raw = UIImage(cgImage: cgImage)
-            return raw.preparingForDisplay() ?? raw
-        }.value
+        } else {
+            decoded = nil
+        }
 
         guard let decoded, previewGeneratorAsset === asset else { return nil }
         previewCache[bucket] = decoded
@@ -882,7 +1092,7 @@ final class ShortsPlayerPool {
         let candidates: [URL] = [url, upstreamURL, assetURL].compactMap { $0 }
         for u in candidates {
             let scheme = (u.scheme ?? "").lowercased()
-            if scheme.hasPrefix("meine-hls") || scheme == "meine-abyss" || scheme == "meine-cloud" {
+            if scheme.hasPrefix("meine-hls") || scheme == "meine-abyss" || scheme == CloudStreamResourceLoader.customScheme || scheme == "meine-cloud" {
                 return true
             }
             if HLSAdCleaner.isHLSURL(u) {
@@ -947,7 +1157,7 @@ final class ShortsPlayerPool {
             if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(for: hlsInputURL, headers: hlsHeaders, cleanAds: true, assumeHLS: true) {
                 let item = AVPlayerItem(asset: hlsAsset)
                 item.preferredForwardBufferDuration = 2.0
-                item.preferredPeakBitRate = 4_800_000
+                item.preferredPeakBitRate = 0
                 return BuiltShortItem(
                     asset: hlsAsset,
                     item: item,
@@ -975,7 +1185,8 @@ final class ShortsPlayerPool {
             let loader = ShortsCachingResourceLoader(
                 originalURL: url,
                 cachedPrefix: cached.prefix,
-                totalLength: cached.totalLength
+                totalLength: cached.totalLength,
+                callbackQueue: loaderQueue
             )
             asset.resourceLoader.setDelegate(loader, queue: loaderQueue)
             let item = AVPlayerItem(asset: asset)
@@ -1144,7 +1355,9 @@ final class ShortsPlayerPool {
 
     func seek(_ seconds: Double) {
         let safe = seconds.isFinite ? max(0, seconds) : 0
-        activePlayer.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let isLocal = (activePlayer.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true
+        let tol: CMTime = isLocal ? .zero : CMTime(seconds: 0.45, preferredTimescale: 600)
+        activePlayer.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
         updateNowPlayingInfo()
     }
 
@@ -1273,45 +1486,113 @@ enum ShortsPreloader {
         var request = URLRequest(url: url)
         request.setValue("bytes=0-\(byteBudget - 1)", forHTTPHeaderField: "Range")
         CloudHTTPAuthRegistry.shared.apply(to: &request)
-        request.timeoutInterval = 15
-        do {
-            let (bytes, response) = try await MeineNetwork.apiSession.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { return }
-            let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            // Skip HLS / HTML error responses from progressive MP4 byte-prefix cache
-            if ctype.contains("mpegurl") || ctype.contains("text/html") { return }
+        MeineFastCDN.applyFastTransport(to: &request)
+        request.timeoutInterval = 12
 
-            var validTotalLength: Int64?
-            if http.statusCode == 206,
-               let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
-               let slash = rangeHeader.split(separator: "/").last,
-               let parsedTotal = Int64(slash), parsedTotal > 0 {
-                validTotalLength = parsedTotal
-            } else if http.statusCode == 200,
-                      http.expectedContentLength > 0,
-                      http.expectedContentLength <= Int64(byteBudget) {
-                validTotalLength = http.expectedContentLength
-            }
-            guard let totalLength = validTotalLength, totalLength > 0 else { return }
-
-            var clipped = Data()
-            clipped.reserveCapacity(min(byteBudget, Int(min(totalLength, Int64(byteBudget)))))
-            for try await b in bytes {
-                clipped.append(b)
-                if clipped.count >= byteBudget { break }
-            }
-            guard !clipped.isEmpty else { return }
-            if http.statusCode == 200 && Int64(clipped.count) != totalLength {
-                return
-            }
-            await Task.detached(priority: .utility) {
-                try? clipped.write(to: dest, options: .atomic)
-                try? "\(totalLength)".write(to: meta, atomically: true, encoding: .utf8)
-                enforceDiskCacheCap()
-            }.value
-        } catch {
-            return
+        final class PrefixState: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+            var totalLength: Int64 = 0
+            var statusCode: Int = 0
+            var taskID: Int = 0
+            var done = false
         }
+        let state = PrefixState()
+        state.data.reserveCapacity(min(byteBudget, 524_288))
+
+        let result: (data: Data, totalLength: Int64)? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                func finishOnce(_ val: (Data, Int64)?) {
+                    let shouldResume: Bool = state.lock.withLock {
+                        if state.done { return false }
+                        state.done = true
+                        return true
+                    }
+                    if shouldResume { cont.resume(returning: val) }
+                }
+
+                let tid = ShortsResourceLoaderSession.shared.start(
+                    request: request,
+                    onCreated: { id in
+                        state.lock.withLock { state.taskID = id }
+                    },
+                    onResponse: { http in
+                        let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                        if ctype.contains("mpegurl") || ctype.contains("text/html") {
+                            finishOnce(nil)
+                            return false
+                        }
+                        var validTotalLength: Int64?
+                        if http.statusCode == 206,
+                           let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                           let slash = rangeHeader.split(separator: "/").last,
+                           let parsedTotal = Int64(slash), parsedTotal > 0 {
+                            validTotalLength = parsedTotal
+                        } else if http.statusCode == 200,
+                                  http.expectedContentLength > 0,
+                                  http.expectedContentLength <= Int64(byteBudget) {
+                            validTotalLength = http.expectedContentLength
+                        }
+                        guard let total = validTotalLength, total > 0 else {
+                            finishOnce(nil)
+                            return false
+                        }
+                        state.lock.withLock {
+                            state.totalLength = total
+                            state.statusCode = http.statusCode
+                        }
+                        return true
+                    },
+                    onData: { id, chunk in
+                        let reachedBudget: (Bool, Data, Int64) = state.lock.withLock {
+                            guard !state.done else { return (false, Data(), 0) }
+                            let remaining = byteBudget - state.data.count
+                            if remaining > 0 {
+                                if chunk.count <= remaining {
+                                    state.data.append(chunk)
+                                } else {
+                                    state.data.append(chunk.prefix(remaining))
+                                }
+                            }
+                            if state.data.count >= byteBudget {
+                                return (true, state.data, state.totalLength)
+                            }
+                            return (false, Data(), 0)
+                        }
+                        if reachedBudget.0 {
+                            ShortsResourceLoaderSession.shared.cancel(taskID: id)
+                            finishOnce((reachedBudget.1, reachedBudget.2))
+                        }
+                    },
+                    onComplete: { _, err in
+                        let snap: (Data, Int64, Int) = state.lock.withLock {
+                            (state.data, state.totalLength, state.statusCode)
+                        }
+                        if err == nil, !snap.0.isEmpty, snap.1 > 0,
+                           (snap.2 != 200 || Int64(snap.0.count) == snap.1) {
+                            finishOnce((snap.0, snap.1))
+                        } else {
+                            finishOnce(nil)
+                        }
+                    }
+                )
+                state.lock.withLock { state.taskID = tid }
+            }
+        } onCancel: {
+            let tid = state.lock.withLock { state.taskID }
+            if tid != 0 {
+                ShortsResourceLoaderSession.shared.cancel(taskID: tid)
+            }
+        }
+
+        guard let result, !result.data.isEmpty, result.totalLength > 0 else { return }
+        let clipped = result.data
+        let totalLength = result.totalLength
+        await Task.detached(priority: .utility) {
+            try? clipped.write(to: dest, options: .atomic)
+            try? "\(totalLength)".write(to: meta, atomically: true, encoding: .utf8)
+            enforceDiskCacheCap()
+        }.value
     }
 }
 
@@ -1321,7 +1602,7 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
     static let shared = ShortsResourceLoaderSession()
 
     private let lock = NSLock()
-    private var handlers: [Int: (onData: (Int, Data) -> Void, onComplete: (Int, Error?) -> Void)] = [:]
+    private var handlers: [Int: (onResponse: ((HTTPURLResponse) -> Bool)?, onData: (Int, Data) -> Void, onComplete: (Int, Error?) -> Void)] = [:]
     private var tasks: [Int: URLSessionDataTask] = [:]
     private var preservedHeaders: [Int: [String: String]] = [:]
     private var session: URLSession!
@@ -1342,6 +1623,7 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
     func start(
         request: URLRequest,
         onCreated: (Int) -> Void,
+        onResponse: ((HTTPURLResponse) -> Bool)? = nil,
         onData: @escaping (Int, Data) -> Void,
         onComplete: @escaping (Int, Error?) -> Void
     ) -> Int {
@@ -1349,7 +1631,7 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
         let id = task.taskIdentifier
         let hdrs = request.allHTTPHeaderFields ?? [:]
         lock.lock()
-        handlers[id] = (onData, onComplete)
+        handlers[id] = (onResponse, onData, onComplete)
         tasks[id] = task
         preservedHeaders[id] = hdrs
         lock.unlock()
@@ -1393,6 +1675,33 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
         completionHandler(forwarded)
     }
 
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let id = dataTask.taskIdentifier
+        let (reqRange, respCb): (String?, ((HTTPURLResponse) -> Bool)?) = lock.withLock {
+            (preservedHeaders[id]?["Range"], handlers[id]?.onResponse)
+        }
+        if let http = response as? HTTPURLResponse {
+            if let respCb {
+                completionHandler(respCb(http) ? .allow : .cancel)
+                return
+            }
+            if let reqRange, !reqRange.hasPrefix("bytes=0-"), http.statusCode == 200 {
+                completionHandler(.cancel)
+                return
+            }
+            if !(200..<300).contains(http.statusCode) {
+                completionHandler(.cancel)
+                return
+            }
+        }
+        completionHandler(.allow)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let id = dataTask.taskIdentifier
         lock.lock()
@@ -1418,13 +1727,20 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     private let originalURL: URL
     private let cachedPrefix: Data
     private let totalLength: Int64
+    private let callbackQueue: DispatchQueue
     private var activeTasks: [Int: AVAssetResourceLoadingRequest] = [:]
     private let lock = NSLock()
 
-    init(originalURL: URL, cachedPrefix: Data, totalLength: Int64) {
+    init(
+        originalURL: URL,
+        cachedPrefix: Data,
+        totalLength: Int64,
+        callbackQueue: DispatchQueue = DispatchQueue(label: "app.meine.shorts.loader")
+    ) {
         self.originalURL = originalURL
         self.cachedPrefix = cachedPrefix
         self.totalLength = totalLength
+        self.callbackQueue = callbackQueue
         super.init()
     }
 
@@ -1435,8 +1751,10 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         lock.unlock()
         for (taskID, req) in pairs {
             ShortsResourceLoaderSession.shared.cancel(taskID: taskID)
-            if !req.isFinished && !req.isCancelled {
-                req.finishLoading()
+            callbackQueue.async {
+                if !req.isFinished && !req.isCancelled {
+                    req.finishLoading()
+                }
             }
         }
     }
@@ -1509,6 +1827,7 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         var req = URLRequest(url: originalURL)
         req.setValue("bytes=\(netStart64)-\(netEnd64)", forHTTPHeaderField: "Range")
         CloudHTTPAuthRegistry.shared.apply(to: &req)
+        MeineFastCDN.applyFastTransport(to: &req)
 
         ShortsResourceLoaderSession.shared.start(
             request: req,
@@ -1520,21 +1839,28 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
             },
             onData: { [weak self] taskID, data in
                 guard let self else { return }
-                self.lock.lock()
-                let active = self.activeTasks[taskID]
-                self.lock.unlock()
-                active?.dataRequest?.respond(with: data)
+                self.callbackQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let active = self.activeTasks[taskID]
+                    self.lock.unlock()
+                    guard let active, !active.isFinished && !active.isCancelled else { return }
+                    active.dataRequest?.respond(with: data)
+                }
             },
             onComplete: { [weak self] taskID, error in
                 guard let self else { return }
-                self.lock.lock()
-                let active = self.activeTasks.removeValue(forKey: taskID)
-                self.lock.unlock()
-                guard let active, !active.isFinished && !active.isCancelled else { return }
-                if let error {
-                    active.finishLoading(with: error)
-                } else {
-                    active.finishLoading()
+                self.callbackQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let active = self.activeTasks.removeValue(forKey: taskID)
+                    self.lock.unlock()
+                    guard let active, !active.isFinished && !active.isCancelled else { return }
+                    if let error {
+                        active.finishLoading(with: error)
+                    } else {
+                        active.finishLoading()
+                    }
                 }
             }
         )

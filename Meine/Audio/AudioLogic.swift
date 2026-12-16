@@ -1846,6 +1846,40 @@ struct LyricParseResult: Equatable, Sendable {
 /// - Line-synced (`theo câu`): `.lrc`, `.srt`, line-only `.ttml`, plain `.ass` (NEVER fabricates fake word timings!)
 /// - Word-synced (`từng chữ` karaoke): `.elrc` (`<mm:ss.xx>`), word-span `.ttml`, NetEase `.yrc`, Kugou `.krc` (plaintext & binary `krc1`), QQ Music `.qrc`, and `.ass` `{\k}`/`{\kf}`/`{\ko}` karaoke.
 enum LyricParser {
+    private static let ttmlDetectTTRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?tt\b"#, options: [.caseInsensitive])
+    private static let ttmlDetectPRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?p\b"#, options: [.caseInsensitive])
+    private static let krcDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[\d+,\d+\]\s*<\d+,\d+,\d+>"#, options: [])
+    private static let yrcDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[\d+,\d+\]\s*\(\d+,\d+,\d+\)"#, options: [])
+    private static let qrcDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[\d+,\d+\][^\(\r\n]+\(\d+,\d+(?:,\d+)?\)"#, options: [])
+    private static let lrcOffsetRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"^\[offset\s*:\s*([+-]?\d+)\s*\]$"#, options: [.caseInsensitive])
+    private static let lrcLineRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#, options: [])
+    private static let lrcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)"#, options: [])
+    private static let msLineRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#, options: [])
+    private static let yrcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\((\d+),(\d+),\d+\)([^\(\r\n]*)"#, options: [])
+    private static let krcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(\d+),(\d+),\d+>([^<\r\n]*)"#, options: [])
+    private static let krcLangRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"^\[language:([A-Za-z0-9+/=]+)\]$"#, options: [.caseInsensitive])
+    private static let qrcXMLContentRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"LyricContent\s*=\s*"([^"]*)""#, options: [.dotMatchesLineSeparators])
+    private static let qrcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"([^\(\r\n]+)\((\d+),(\d+)(?:,\d+)?\)"#, options: [])
+    private static let assKaraokeRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\{[^}]*\\[kK][fo]?(\d+)[^}]*\}([^{]*)"#, options: [])
+    private static let assNonKaraokeTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\{(?![^}]*\\[kK][fo]?\d+)[^}]*\}"#, options: [])
+    private static let assAllTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\{[^}]*\}"#, options: [])
+    private static let ttmlTTOpenRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?tt\b([^>]*)"#, options: [.caseInsensitive])
+    private static let ttmlAgentRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?agent\b([^>]*)/?>"#, options: [.caseInsensitive])
+    private static let ttmlParagraphRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?p\b([^>]*)>(.*?)</(?:[A-Za-z0-9_]+:)?p>"#, options: [.dotMatchesLineSeparators, .caseInsensitive])
+    private static let ttmlSpanRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?span\b([^>]*)>(.*?)</(?:[A-Za-z0-9_]+:)?span>"#, options: [.dotMatchesLineSeparators, .caseInsensitive])
+    private static let stripTagsRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: [])
+    private static let xmlAttrRegexByKey: [String: NSRegularExpression] = {
+        let keys = ["framerate", "tickrate", "timing", "id", "type", "begin", "end", "dur", "agent", "role"]
+        var map: [String: NSRegularExpression] = [:]
+        for key in keys {
+            let pattern = #"(?:^|\s)(?:[A-Za-z0-9_]+:)?"# + NSRegularExpression.escapedPattern(for: key) + #"\s*=\s*["']([^"']+)["']"#
+            if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                map[key] = rx
+            }
+        }
+        return map
+    }()
+
     static func parse(_ raw: String) -> [LyricLine] {
         parseWithMode(raw).lines
     }
@@ -1889,7 +1923,7 @@ enum LyricParser {
             || headLower.contains("<tt\n")
             || headLower.contains("<tt\r")
             || headLower.contains("http://www.w3.org/ns/ttml")
-            || headPrefix.range(of: #"<(?:[A-Za-z0-9_]+:)?tt\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            || (ttmlDetectTTRegex?.firstMatch(in: headPrefix, range: NSRange(location: 0, length: (headPrefix as NSString).length)) != nil)
         if !isTTMLDocument && (headLower.contains("<!doctype html") || headLower.contains("<html") || headLower.contains("<head>")) {
             return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
         }
@@ -1912,7 +1946,7 @@ enum LyricParser {
             || trimmed.contains("<tt")
             || trimmed.contains("<p ")
             || trimmed.contains("<p>")
-            || trimmed.range(of: #"<(?:[A-Za-z0-9_]+:)?p\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            || (ttmlDetectPRegex?.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)) != nil) {
             let ttml = parseTTML(trimmed)
             if !ttml.isEmpty {
                 let mode: LyricSyncMode = hasRealAdvancingTimestamps(ttml)
@@ -2073,15 +2107,15 @@ enum LyricParser {
     // MARK: - Format Heuristics
 
     private static func looksLikeKRC(_ raw: String) -> Bool {
-        raw.range(of: #"\[\d+,\d+\]\s*<\d+,\d+,\d+>"#, options: .regularExpression) != nil
+        krcDetectRegex?.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) != nil
     }
 
     private static func looksLikeYRC(_ raw: String) -> Bool {
-        raw.range(of: #"\[\d+,\d+\]\s*\(\d+,\d+,\d+\)"#, options: .regularExpression) != nil
+        yrcDetectRegex?.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) != nil
     }
 
     private static func looksLikeQRC(_ raw: String) -> Bool {
-        raw.range(of: #"\[\d+,\d+\][^\(\r\n]+\(\d+,\d+(?:,\d+)?\)"#, options: .regularExpression) != nil
+        qrcDetectRegex?.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) != nil
     }
 
     // MARK: - Plain Unsynced Lyrics
@@ -2103,11 +2137,9 @@ enum LyricParser {
         var lines: [LyricLine] = []
         var offsetSeconds: Double = 0.0
         var hasWordTags = false
-        let offsetRegex = try? NSRegularExpression(pattern: #"^\[offset\s*:\s*([+-]?\d+)\s*\]$"#, options: [.caseInsensitive])
-        let linePattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
-        let wordPattern = #"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)"#
-        let lineRegex = try? NSRegularExpression(pattern: linePattern)
-        let wordRegex = try? NSRegularExpression(pattern: wordPattern)
+        let offsetRegex = lrcOffsetRegex
+        let lineRegex = lrcLineRegex
+        let wordRegex = lrcWordRegex
 
         for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
@@ -2180,8 +2212,8 @@ enum LyricParser {
 
     private static func parseYRC(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
-        let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
-        let wordRegex = try? NSRegularExpression(pattern: #"\((\d+),(\d+),\d+\)([^\(\r\n]*)"#)
+        let lineRegex = msLineRegex
+        let wordRegex = yrcWordRegex
 
         for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
@@ -2226,9 +2258,9 @@ enum LyricParser {
     private static func parseKRC(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
         var translations: [String] = []
-        let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
-        let wordRegex = try? NSRegularExpression(pattern: #"<(\d+),(\d+),\d+>([^<\r\n]*)"#)
-        let langRegex = try? NSRegularExpression(pattern: #"^\[language:([A-Za-z0-9+/=]+)\]$"#, options: [.caseInsensitive])
+        let lineRegex = msLineRegex
+        let wordRegex = krcWordRegex
+        let langRegex = krcLangRegex
         let rawLines = raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline)
 
         // Pass 1: Scan anywhere (header OR footer) for `[language:<base64>]` translation block.
@@ -2299,8 +2331,7 @@ enum LyricParser {
     // MARK: - QQ Music QRC (`[startMs,durMs]word(wordStartMs,wordDurMs)` & XML wrapper)
 
     private static func extractQRCXMLContent(_ raw: String) -> String? {
-        let pattern = #"LyricContent\s*=\s*"([^"]*)""#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+        guard let regex = qrcXMLContentRegex else {
             return nil
         }
         let ns = raw as NSString
@@ -2318,8 +2349,8 @@ enum LyricParser {
 
     private static func parseQRC(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
-        let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
-        let wordRegex = try? NSRegularExpression(pattern: #"([^\(\r\n]+)\((\d+),(\d+)(?:,\d+)?\)"#)
+        let lineRegex = msLineRegex
+        let wordRegex = qrcWordRegex
 
         for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
@@ -2367,8 +2398,8 @@ enum LyricParser {
 
     private static func parseASS(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
-        let karaokeRegex = try? NSRegularExpression(pattern: #"\{[^}]*\\[kK][fo]?(\d+)[^}]*\}([^{]*)"#)
-        let nonKaraokeTagRegex = try? NSRegularExpression(pattern: #"\{(?![^}]*\\[kK][fo]?\d+)[^}]*\}"#)
+        let karaokeRegex = assKaraokeRegex
+        let nonKaraokeTagRegex = assNonKaraokeTagRegex
 
         for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
@@ -2409,9 +2440,18 @@ enum LyricParser {
                 }
             }
 
-            let cleaned = normalizedText
-                .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let strippedAll: String
+            if let allTagRx = assAllTagRegex {
+                let normNS = normalizedText as NSString
+                strippedAll = allTagRx.stringByReplacingMatches(
+                    in: normalizedText,
+                    range: NSRange(location: 0, length: normNS.length),
+                    withTemplate: ""
+                )
+            } else {
+                strippedAll = normalizedText
+            }
+            let cleaned = strippedAll.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
             lines.append(LyricLine(id: lines.count, time: start, endTime: end > start ? end : nil, text: cleaned, words: words))
         }
@@ -3334,7 +3374,7 @@ enum LyricParser {
         var frameRate: Double = 30.0
         var tickRate: Double = 10_000_000.0
         var isWordTiming = false
-        if let ttRx = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?tt\b([^>]*)"#, options: [.caseInsensitive]),
+        if let ttRx = ttmlTTOpenRegex,
            let ttMatch = ttRx.firstMatch(in: raw, range: fullRange), ttMatch.numberOfRanges >= 2 {
             let ttAttrs = ns.substring(with: ttMatch.range(at: 1))
             if let frStr = xmlAttr("frameRate", in: ttAttrs), let fr = Double(frStr), fr > 0 { frameRate = fr }
@@ -3346,7 +3386,7 @@ enum LyricParser {
 
         var declaredAgents: [String: LyricAgentRole] = [:]
         var personCount = 0
-        if let agRx = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?agent\b([^>]*)/?>"#, options: [.caseInsensitive]) {
+        if let agRx = ttmlAgentRegex {
             for am in agRx.matches(in: raw, range: fullRange) where am.numberOfRanges >= 2 {
                 let aAttrs = ns.substring(with: am.range(at: 1))
                 guard let id = xmlAttr("id", in: aAttrs)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { continue }
@@ -3386,15 +3426,11 @@ enum LyricParser {
             clockTime(s, frameRate: frameRate, tickRate: tickRate)
         }
 
-        let pattern = #"<(?:[A-Za-z0-9_]+:)?p\b([^>]*)>(.*?)</(?:[A-Za-z0-9_]+:)?p>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+        guard let regex = ttmlParagraphRegex else {
             return []
         }
         let matches = regex.matches(in: raw, range: fullRange)
-        let wordRegex = try? NSRegularExpression(
-            pattern: #"<(?:[A-Za-z0-9_]+:)?span\b([^>]*)>(.*?)</(?:[A-Za-z0-9_]+:)?span>"#,
-            options: [.dotMatchesLineSeparators, .caseInsensitive]
-        )
+        let wordRegex = ttmlSpanRegex
 
         for match in matches where match.numberOfRanges >= 3 {
             let attrs = ns.substring(with: match.range(at: 1))
@@ -3876,9 +3912,15 @@ enum LyricParser {
     }
 
     private static func xmlAttr(_ name: String, in text: String) -> String? {
-        let localKey = name.split(separator: ":").last.map(String.init) ?? name
-        let pattern = #"(?:^|\s)(?:[A-Za-z0-9_]+:)?"# + NSRegularExpression.escapedPattern(for: localKey) + #"\s*=\s*["']([^"']+)["']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let localKey = (name.split(separator: ":").last.map(String.init) ?? name).lowercased()
+        let regex: NSRegularExpression?
+        if let cached = xmlAttrRegexByKey[localKey] {
+            regex = cached
+        } else {
+            let pattern = #"(?:^|\s)(?:[A-Za-z0-9_]+:)?"# + NSRegularExpression.escapedPattern(for: localKey) + #"\s*=\s*["']([^"']+)["']"#
+            regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        }
+        guard let regex else { return nil }
         let ns = text as NSString
         guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 else { return nil }
         return ns.substring(with: m.range(at: 1))
@@ -3927,7 +3969,14 @@ enum LyricParser {
     }
 
     private static func stripTags(_ raw: String) -> String {
-        raw.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        let stripped: String
+        if let rx = stripTagsRegex {
+            let ns = raw as NSString
+            stripped = rx.stringByReplacingMatches(in: raw, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        } else {
+            stripped = raw
+        }
+        return stripped
             .replacingOccurrences(of: "&nbsp;", with: " ", options: .caseInsensitive)
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
@@ -4565,12 +4614,42 @@ enum PlayerCustomArtStore {
 
 actor LRCLIBCache {
     static let shared = LRCLIBCache()
-    private var cache: [String: String] = [:] // key -> lyrics text (empty string = negative cache)
 
-    func get(_ key: String) -> String? { cache[key] }
+    private struct Entry {
+        var lyrics: String
+        var expiresAt: Date? // nil = positive hit; non-nil = 404 negative cache TTL
+    }
+
+    private var cache: [String: Entry] = [:] // key -> lyrics text (empty string = 404 negative cache)
+    private static let negativeTTL: TimeInterval = 120
+
+    func get(_ key: String) -> String? {
+        guard let entry = cache[key] else { return nil }
+        if let exp = entry.expiresAt, Date() >= exp {
+            cache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.lyrics
+    }
+
     func set(_ key: String, lyrics: String) {
-        if cache.count > 200 { cache.removeAll(keepingCapacity: true) }
-        cache[key] = lyrics
+        pruneIfNeeded()
+        let expires: Date? = lyrics.isEmpty ? Date().addingTimeInterval(Self.negativeTTL) : nil
+        cache[key] = Entry(lyrics: lyrics, expiresAt: expires)
+    }
+
+    func setNotFound(_ key: String, ttl: TimeInterval = 120) {
+        pruneIfNeeded()
+        cache[key] = Entry(lyrics: "", expiresAt: Date().addingTimeInterval(ttl))
+    }
+
+    private func pruneIfNeeded() {
+        guard cache.count > 200 else { return }
+        let now = Date()
+        cache = cache.filter { $0.value.expiresAt.map { $0 > now } ?? true }
+        if cache.count > 200 {
+            cache.removeAll(keepingCapacity: true)
+        }
     }
 }
 
@@ -4703,17 +4782,8 @@ enum LyricsAPIResolver {
             return cached.isEmpty ? nil : cached
         }
 
-        func request(_ comps: URLComponents?) async -> String? {
-            guard let url = comps?.url else { return nil }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 8
-            req.setValue("MeineiOS/5.8 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
-                return nil
-            }
-            return extractLyrics(from: data)
-        }
+        var saw404 = false
+        var sawTransientError = false
 
         // 1) Exact match via /api/get when artist exists
         if !cleanArtist.isEmpty {
@@ -4729,9 +4799,30 @@ enum LyricsAPIResolver {
                 q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))"))
             }
             comps?.queryItems = q
-            if let found = await request(comps) {
-                await LRCLIBCache.shared.set(key, lyrics: found)
-                return found
+            if let url = comps?.url {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 8
+                req.setValue("MeineiOS/5.8 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+                MeineFastCDN.applyFastTransport(to: &req)
+                do {
+                    let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                    if let http = resp as? HTTPURLResponse {
+                        if (200..<300).contains(http.statusCode) {
+                            if let found = extractLyrics(from: data) {
+                                await LRCLIBCache.shared.set(key, lyrics: found)
+                                return found
+                            }
+                        } else if http.statusCode == 404 {
+                            saw404 = true
+                        } else {
+                            sawTransientError = true
+                        }
+                    } else {
+                        sawTransientError = true
+                    }
+                } catch {
+                    sawTransientError = true
+                }
             }
         }
 
@@ -4743,45 +4834,61 @@ enum LyricsAPIResolver {
             var req = URLRequest(url: sURL)
             req.timeoutInterval = 8
             req.setValue("MeineiOS/5.35 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-               !arr.isEmpty {
-                var bestSynced: (score: Double, text: String)?
-                var bestPlain: (score: Double, text: String)?
-                for row in arr {
-                    let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let rArtist = (row["artistName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let rDur = row["duration"] as? Double
-                    guard let score = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
-                        targetTitle: cleanTitle,
-                        targetArtist: cleanArtist,
-                        targetDuration: duration,
-                        candidateTitle: rTitle,
-                        candidateArtist: rArtist,
-                        candidateDuration: rDur
-                    ) else { continue }
-                    if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !synced.isEmpty {
-                        let parsed = LyricParser.parseWithMode(synced)
-                        if LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration),
-                           bestSynced == nil || score > bestSynced!.score {
-                            bestSynced = (score, synced)
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    if (200..<300).contains(http.statusCode) {
+                        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], !arr.isEmpty {
+                            var bestSynced: (score: Double, text: String)?
+                            var bestPlain: (score: Double, text: String)?
+                            for row in arr {
+                                let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                let rArtist = (row["artistName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                let rDur = row["duration"] as? Double
+                                guard let score = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+                                    targetTitle: cleanTitle,
+                                    targetArtist: cleanArtist,
+                                    targetDuration: duration,
+                                    candidateTitle: rTitle,
+                                    candidateArtist: rArtist,
+                                    candidateDuration: rDur
+                                ) else { continue }
+                                if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !synced.isEmpty {
+                                    let parsed = LyricParser.parseWithMode(synced)
+                                    if LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration),
+                                       bestSynced == nil || score > bestSynced!.score {
+                                        bestSynced = (score, synced)
+                                    }
+                                } else if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          !plain.isEmpty,
+                                          bestPlain == nil || score > bestPlain!.score {
+                                    bestPlain = (score, plain)
+                                }
+                            }
+                            if let picked = bestSynced?.text ?? bestPlain?.text {
+                                await LRCLIBCache.shared.set(key, lyrics: picked)
+                                return picked
+                            }
                         }
-                    } else if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !plain.isEmpty,
-                              bestPlain == nil || score > bestPlain!.score {
-                        bestPlain = (score, plain)
+                    } else if http.statusCode == 404 {
+                        saw404 = true
+                    } else {
+                        sawTransientError = true
                     }
+                } else {
+                    sawTransientError = true
                 }
-                if let picked = bestSynced?.text ?? bestPlain?.text {
-                    await LRCLIBCache.shared.set(key, lyrics: picked)
-                    return picked
-                }
+            } catch {
+                sawTransientError = true
             }
         }
 
-        await LRCLIBCache.shared.set(key, lyrics: "")
+        // Only cache explicit 404 misses with a 120s TTL — NEVER poison LRCLIBCache on timeouts or 5xx responses!
+        if saw404 && !sawTransientError {
+            await LRCLIBCache.shared.setNotFound(key, ttl: 120)
+        }
         return nil
     }
 
@@ -4799,7 +4906,8 @@ enum LyricsAPIResolver {
         var req = URLRequest(url: sURL)
         req.timeoutInterval = 8
         req.setValue("MeineiOS/5.53 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        MeineFastCDN.applyFastTransport(to: &req)
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return []

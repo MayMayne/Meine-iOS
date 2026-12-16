@@ -365,7 +365,7 @@ struct CinemaPlayerView: View {
 
                         gestureCatcher(in: fullSize)
 
-                        CinemaScrubPreviewLeaf(state: scrubOverlay)
+                        CinemaScrubPreviewLeaf(state: scrubOverlay, fallbackPosterURL: activeItem.backdropURL ?? activeItem.coverURL)
                         if let gestureMeter {
                             meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
                         }
@@ -399,7 +399,7 @@ struct CinemaPlayerView: View {
 
                     gestureCatcher(in: fullSize)
 
-                    CinemaScrubPreviewLeaf(state: scrubOverlay)
+                    CinemaScrubPreviewLeaf(state: scrubOverlay, fallbackPosterURL: activeItem.backdropURL ?? activeItem.coverURL)
                     if let gestureMeter {
                         meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
                     }
@@ -2032,6 +2032,7 @@ struct CinemaPlayerView: View {
                     clock: clock,
                     hudCyan: hudCyan,
                     skipMarkers: activeSkipMarkers,
+                    episodeID: activeItem.id,
                     fallbackPosterURL: activeItem.backdropURL ?? activeItem.coverURL,
                     wideLayout: wideChrome,
                     onCachedPreviewFrame: usingWebPlayer ? nil : { sec in
@@ -4946,12 +4947,22 @@ struct CinemaPlayerView: View {
         if let warm = host.cachedThumbnail(near: targetSeconds, duration: clock.length) {
             scrubOverlay.thumbnail = warm
         }
-        guard abs(targetSeconds - scrubOverlay.lastThumbRequestSecond) >= 1.5 else { return }
-        scrubOverlay.lastThumbRequestSecond = targetSeconds
-        Task {
-            if let img = await host.generateThumbnail(at: targetSeconds, duration: clock.length),
-               scrubOverlay.label != nil {
-                scrubOverlay.thumbnail = img
+        guard abs(targetSeconds - scrubOverlay.lastThumbRequestSecond) >= 1.5 || scrubOverlay.thumbnail == nil else { return }
+        scrubOverlay.pendingSeconds = targetSeconds
+        guard scrubOverlay.pumpTask == nil else { return }
+        scrubOverlay.pumpTask = Task { @MainActor in
+            defer { scrubOverlay.pumpTask = nil }
+            while !Task.isCancelled, let sec = scrubOverlay.pendingSeconds, scrubOverlay.label != nil {
+                scrubOverlay.pendingSeconds = nil
+                scrubOverlay.lastThumbRequestSecond = sec
+                if let img = await host.generateThumbnail(at: sec, duration: clock.length),
+                   !Task.isCancelled,
+                   scrubOverlay.label != nil {
+                    scrubOverlay.thumbnail = img
+                }
+                if scrubOverlay.pendingSeconds != nil {
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                }
             }
         }
     }
@@ -7231,6 +7242,22 @@ struct CinemaPlayerView: View {
                     return
                 }
                 effectiveURL = vlcPrep.url
+            } else if targetIsLive
+                && !isAbyssStream
+                && !usingDriveFastStream
+                && !MeineHLSResourceLoader.isCustomHLSScheme(playable)
+                && LocalMediaHeaderProxy.needsRelay(
+                    for: playable,
+                    headers: CloudHTTPAuthRegistry.shared.headers(for: playable),
+                    includeReferer: true
+                ) {
+                effectiveURL = await LocalMediaHeaderProxy.shared.relayedURL(
+                    for: playable,
+                    filenameHint: activeItem.title,
+                    badgeHint: activeItem.badge,
+                    isAudio: false,
+                    useChunkBuffer: false
+                )
             } else if !isAbyssStream
                 && !usingDriveFastStream
                 && !MeineHLSResourceLoader.isCustomHLSScheme(playable)
@@ -9357,8 +9384,14 @@ private final class CinemaScrubOverlayState {
     var thumbnail: UIImage? = nil
     @ObservationIgnored var target: Double? = nil
     @ObservationIgnored var lastThumbRequestSecond: Double = -10
+    @ObservationIgnored var pendingSeconds: Double? = nil
+    @ObservationIgnored var pumpTask: Task<Void, Never>? = nil
 
     func clear() {
+        pumpTask?.cancel()
+        pumpTask = nil
+        pendingSeconds = nil
+        lastThumbRequestSecond = -10
         label = nil
         target = nil
         thumbnail = nil
@@ -9379,21 +9412,32 @@ private final class CinemaTickCounters {
 
 private struct CinemaScrubPreviewLeaf: View {
     var state: CinemaScrubOverlayState
+    var fallbackPosterURL: String? = nil
 
     var body: some View {
         if let label = state.label {
             VStack(spacing: 8) {
-                if let thumb = state.thumbnail {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .aspectRatio(16 / 9, contentMode: .fill)
-                        .frame(width: 176, height: 100)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            MeineLiquidGlassRimOverlay(cornerRadius: 14, isDark: true, intensity: 1.0, pressGlow: 0.0)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        )
+                ZStack {
+                    Color.black.opacity(0.84)
+                    if let thumb = state.thumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .aspectRatio(16 / 9, contentMode: .fill)
+                    } else if let poster = fallbackPosterURL, !poster.isEmpty {
+                        CachedCoverImage(urlString: poster, fallbackSymbol: "film", maxPixelSize: 360)
+                            .opacity(0.75)
+                    } else {
+                        Image(systemName: "film")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
                 }
+                .frame(width: 176, height: 100)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    MeineLiquidGlassRimOverlay(cornerRadius: 14, isDark: true, intensity: 1.0, pressGlow: 0.0)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                )
                 Text(label)
                     .font(.title3.monospacedDigit().weight(.bold))
                     .foregroundStyle(.white)
@@ -9884,6 +9928,7 @@ private struct CinemaTimelineScrubber: View {
     var clock: CinemaPlaybackClock
     var hudCyan: Color
     var skipMarkers: SeriesSkipMarkers? = nil
+    var episodeID: String = ""
     var fallbackPosterURL: String? = nil
     var wideLayout: Bool = false
     var onCachedPreviewFrame: ((Double) -> UIImage?)? = nil
@@ -9934,7 +9979,7 @@ private struct CinemaTimelineScrubber: View {
         pendingPreviewSeconds = seconds
 
         // 2) Single coalesced decode pump: streams smooth frames continuously as the user drags
-        //    and retries once if the secondary HLS scrub decoder was still warming up on cold touch.
+        //    and retries while the secondary HLS scrub decoder finishes cold warmup.
         guard framePumpTask == nil else { return }
         framePumpTask = Task { @MainActor in
             defer { framePumpTask = nil }
@@ -9949,7 +9994,7 @@ private struct CinemaTimelineScrubber: View {
                     lastRequestedBucket = targetBucket
                     previewFrame = img
                     emptyRetries = 0
-                } else if !Task.isCancelled && isScrubbing && pendingPreviewSeconds == nil && previewFrame == nil && emptyRetries < 2 {
+                } else if !Task.isCancelled && isScrubbing && pendingPreviewSeconds == nil && emptyRetries < 4 {
                     emptyRetries += 1
                     try? await Task.sleep(nanoseconds: 140_000_000)
                     if !Task.isCancelled && isScrubbing && pendingPreviewSeconds == nil {
@@ -10162,6 +10207,10 @@ private struct CinemaTimelineScrubber: View {
                 if !active && isScrubbing {
                     cancelActiveScrubWithoutSeek()
                 }
+            }
+            .onChange(of: episodeID) { _, _ in
+                previewFrame = nil
+                lastRequestedBucket = -1
             }
             .onChange(of: fallbackPosterURL) { _, _ in
                 previewFrame = nil
@@ -10835,10 +10884,12 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var loadedUseInProcessHLSLoader: Bool = false
     @ObservationIgnored private var hlsImageGeneratorUnsupported: Bool = false
     @ObservationIgnored private var scrubPlayer: AVPlayer?
+    @ObservationIgnored private var scrubPlayerLayer: AVPlayerLayer?
     @ObservationIgnored private var scrubVideoOutput: AVPlayerItemVideoOutput?
     @ObservationIgnored private var scrubAssetURL: URL?
     @ObservationIgnored private var scrubAudioDisabledForCurrentItem: Bool = false
     @ObservationIgnored private var scrubIdleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored private var scrubWarmupTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private static let scrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
@@ -10933,7 +10984,7 @@ final class CinemaPlaybackHost {
         let candidates: [URL] = [url, upstreamURL, assetURL].compactMap { $0 }
         for u in candidates {
             let scheme = (u.scheme ?? "").lowercased()
-            if scheme.hasPrefix("meine-hls") || scheme == "meine-abyss" || scheme == "meine-cloud" {
+            if scheme.hasPrefix("meine-hls") || scheme == "meine-abyss" || scheme == CloudStreamResourceLoader.customScheme || scheme == "meine-cloud" {
                 return true
             }
             if HLSAdCleaner.isHLSURL(u) {
@@ -11221,6 +11272,7 @@ final class CinemaPlaybackHost {
                 didRampBufferForCurrentItem = true
                 item.preferredForwardBufferDuration = loadedURLIsDriveStream ? 22.0 : 20.0
                 item.preferredPeakBitRate = 0
+                warmScrubPreviewPlayerIfNeeded()
             }
         } else {
             stablePlayingSince = nil
@@ -11610,7 +11662,7 @@ final class CinemaPlaybackHost {
         thumbnailCacheOrder.removeAll()
         thumbnailDecodeInFlight = false
 
-        if !isLive {
+        if !isLive && !loadedURLIsHLS {
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 288, height: 162)
@@ -11621,8 +11673,8 @@ final class CinemaPlaybackHost {
             imageGenerator = nil
         }
 
-        // Suppress background OCR frame-grabber on Drive/Cloud streams to prevent random-access Range seek storms
-        if !isLive && !isDriveStream && !isResourceLoaderStream {
+        // Suppress background OCR frame-grabber on HLS/Drive/Cloud streams to prevent failing/random-access Range seek storms
+        if !isLive && !loadedURLIsHLS && !isDriveStream && !isResourceLoaderStream {
             let ocrGen = AVAssetImageGenerator(asset: asset)
             ocrGen.appliesPreferredTrackTransform = true
             ocrGen.maximumSize = CGSize(width: 640, height: 360)
@@ -11980,8 +12032,12 @@ final class CinemaPlaybackHost {
     }
 
     func teardownScrubPreviewPlayer() {
+        scrubWarmupTask?.cancel()
+        scrubWarmupTask = nil
         scrubIdleTeardownTask?.cancel()
         scrubIdleTeardownTask = nil
+        scrubPlayerLayer?.player = nil
+        scrubPlayerLayer = nil
         scrubPlayer?.pause()
         scrubPlayer?.replaceCurrentItem(with: nil)
         scrubPlayer = nil
@@ -12110,7 +12166,8 @@ final class CinemaPlaybackHost {
         lastSeekInitiatedAt = Date()
         stablePlayingSince = nil
         if loadedURLIsDriveStream && !loadedURLIsLive {
-            // 3.0s post-seek target on Drive keeps resume snappy while avoiding immediate micro-re-stalls!
+            // 3.0s post-seek target on Drive keeps resume snappy while resetting ramp flag so buffer recovers back to 22.0s!
+            didRampBufferForCurrentItem = false
             player.currentItem?.preferredForwardBufferDuration = 3.0
         }
         let defaultTol = loadedURLIsDriveStream ? CMTime(seconds: 3.0, preferredTimescale: 600) : (loadedURLIsRemote ? CMTime(seconds: 2.5, preferredTimescale: 600) : .zero)
@@ -12144,6 +12201,7 @@ final class CinemaPlaybackHost {
         lastSeekInitiatedAt = Date()
         stablePlayingSince = nil
         if loadedURLIsDriveStream && !loadedURLIsLive {
+            didRampBufferForCurrentItem = false
             player.currentItem?.preferredForwardBufferDuration = 3.0
         }
         let tolBefore: CMTime
@@ -12561,25 +12619,46 @@ final class CinemaPlaybackHost {
                       for: lookupURL,
                       headers: loadedCustomHeaders,
                       cleanAds: loadedCleanHLSAds,
-                      assumeHLS: true
+                      assumeHLS: true,
+                      isScrub: true
                   ) {
             scrubAsset = hlsAsset
         } else {
             let customUA = loadedCustomHeaders.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
-            let baseOpts: [String: Any] = [
+            var baseOpts: [String: Any] = [
                 AVURLAssetHTTPUserAgentKey: customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             ]
+            var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: lookupURL) ?? []
+            if let rawCookie = loadedCustomHeaders.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,
+               !rawCookie.isEmpty,
+               let host = lookupURL.host, !host.isEmpty {
+                for pair in rawCookie.split(separator: ";") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    guard kv.count == 2 else { continue }
+                    let cName = String(kv[0]).trimmingCharacters(in: .whitespaces)
+                    let cVal = String(kv[1]).trimmingCharacters(in: .whitespaces)
+                    guard !cName.isEmpty else { continue }
+                    var props: [HTTPCookiePropertyKey: Any] = [.domain: host, .path: "/", .name: cName, .value: cVal]
+                    if lookupURL.scheme?.lowercased() == "https" { props[.secure] = "TRUE" }
+                    if let c = HTTPCookie(properties: props) { collectedCookies.append(c) }
+                }
+            }
+            if !collectedCookies.isEmpty {
+                baseOpts[AVURLAssetHTTPCookiesKey] = collectedCookies
+            }
             let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: lookupURL, base: baseOpts)
             scrubAsset = AVURLAsset(url: playURL, options: opts.isEmpty ? nil : opts)
         }
         let scrubItem = AVPlayerItem(asset: scrubAsset)
-        scrubItem.preferredPeakBitRate = 450_000
+        // Prefer low-bitrate rendition when multi-variant ABR exists; single-variant playlists ignore this cleanly.
+        scrubItem.preferredPeakBitRate = 650_000
         scrubItem.preferredMaximumResolution = CGSize(width: 640, height: 360)
         scrubItem.preferredForwardBufferDuration = 1.0
+        // Hardware-native NV12 (420YpCbCr8BiPlanarFullRange) works reliably across H.264, 10-bit HEVC, and HDR streams!
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
         ])
-        output.suppressesPlayerRendering = true
+        output.suppressesPlayerRendering = false
         scrubItem.add(output)
 
         let sp = AVPlayer(playerItem: scrubItem)
@@ -12591,18 +12670,44 @@ final class CinemaPlaybackHost {
         sp.automaticallyWaitsToMinimizeStalling = false
         sp.pause()
 
+        // Attaching an offscreen 1x1 AVPlayerLayer ensures CoreMedia decodes paused seek keyframes immediately!
+        let layer = AVPlayerLayer(player: sp)
+        layer.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+
         scrubPlayer = sp
+        scrubPlayerLayer = layer
         scrubVideoOutput = output
         scrubAssetURL = playURL
         scrubAudioDisabledForCurrentItem = false
         return (sp, scrubItem, output)
     }
 
+    /// Lazily pre-warms the secondary HLS scrub decoder after primary playback stabilizes so the very first scrub touch is instant (~0ms manifest hit via VOD cache).
+    func warmScrubPreviewPlayerIfNeeded() {
+        guard !usingVLC, !usingWebPlayer, !loadedURLIsLive, loadedURLIsHLS,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              scrubPlayer == nil,
+              scrubWarmupTask == nil,
+              let playURL = loadedPlayableURL,
+              !AbyssHydraxStreamEngine.isAbyssScheme(playURL),
+              playURL.scheme?.lowercased() != CloudStreamResourceLoader.customScheme else {
+            return
+        }
+        let targetAsset = activeAsset
+        scrubWarmupTask = Task { @MainActor [weak self] in
+            defer { self?.scrubWarmupTask = nil }
+            guard let self, self.activeAsset === targetAsset, self.scrubPlayer == nil else { return }
+            _ = self.ensureSecondaryScrubPlayer()
+            self.armScrubIdleTeardown()
+        }
+    }
+
     private func generateHLSThumbnailViaScrubPlayer(at seconds: Double, expectedAsset: AVURLAsset?) async -> UIImage? {
         guard let (sp, scrubItem, output) = ensureSecondaryScrubPlayer() else { return nil }
         let expectedURL = scrubAssetURL
         if scrubItem.status == .unknown {
-            for _ in 0..<24 {
+            // Up to 3.2s cancellation-aware wait on cold start (with 0ms VOD manifest cache, usually ready in <150ms!)
+            for _ in 0..<106 {
                 if Task.isCancelled || activeAsset !== expectedAsset || scrubAssetURL != expectedURL { return nil }
                 if scrubItem.status != .unknown { break }
                 try? await Task.sleep(nanoseconds: 30_000_000)
@@ -12622,10 +12727,38 @@ final class CinemaPlaybackHost {
         }
 
         let targetTime = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
-        let tolerance = CMTime(seconds: 2.0, preferredTimescale: 600)
-        let seekFinished = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            sp.seek(to: targetTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
-                cont.resume(returning: finished)
+        let tolerance = CMTime(seconds: 2.5, preferredTimescale: 600)
+        let seekFinished: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                final class OnceFlag: @unchecked Sendable {
+                    private let l = NSLock()
+                    private var done = false
+                    func claim() -> Bool {
+                        l.lock()
+                        defer { l.unlock() }
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                }
+                let once = OnceFlag()
+                let watchdog = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                    if once.claim() {
+                        sp.currentItem?.cancelPendingSeeks()
+                        cont.resume(returning: false)
+                    }
+                }
+                sp.seek(to: targetTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
+                    watchdog.cancel()
+                    if once.claim() {
+                        cont.resume(returning: finished)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                sp.currentItem?.cancelPendingSeeks()
             }
         }
         guard seekFinished, !Task.isCancelled, activeAsset === expectedAsset, scrubAssetURL == expectedURL else {
@@ -12633,11 +12766,11 @@ final class CinemaPlaybackHost {
         }
 
         var capturedBuffer: CVPixelBuffer? = nil
-        for attempt in 0..<10 {
+        for attempt in 0..<14 {
             if Task.isCancelled || activeAsset !== expectedAsset || scrubAssetURL != expectedURL { return nil }
             let itemTime = scrubItem.currentTime()
             if itemTime.isValid && !itemTime.isIndefinite {
-                if output.hasNewPixelBuffer(forItemTime: itemTime) || attempt >= 3 {
+                if output.hasNewPixelBuffer(forItemTime: itemTime) || attempt >= 2 {
                     if let pb = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
                         capturedBuffer = pb
                         break
@@ -12648,7 +12781,7 @@ final class CinemaPlaybackHost {
         }
         guard let pixelBuffer = capturedBuffer else { return nil }
         let ciCtx = Self.scrubCIContext
-        return await Task.detached(priority: .userInitiated) {
+        return await Task.detached(priority: .userInitiated) { () -> UIImage? in
             let ci = CIImage(cvPixelBuffer: pixelBuffer)
             let ext = ci.extent
             guard ext.width > 2, ext.height > 2 else { return nil }
@@ -12675,33 +12808,58 @@ final class CinemaPlaybackHost {
 
         let targetAsset = activeAsset
         if loadedURLIsDriveStream && !loadedURLIsHLS {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: 100_000_000)
             guard !Task.isCancelled, activeAsset === targetAsset else { return nil }
         }
 
-        if let gen = imageGenerator, (!loadedURLIsHLS || !hlsImageGeneratorUnsupported) {
+        // Skip doomed `AVAssetImageGenerator` immediately on HLS assets (unsupported by CoreMedia on iOS)!
+        if !loadedURLIsHLS, let gen = imageGenerator {
             let time = CMTime(seconds: max(0.05, seconds), preferredTimescale: 600)
-            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                let cgImage: CGImage? = await withCheckedContinuation { cont in
-                    gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
-                        cont.resume(returning: cg)
+            let decoded: UIImage? = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                    let cgImage: CGImage? = await withCheckedContinuation { cont in
+                        final class OnceFlag: @unchecked Sendable {
+                            private let l = NSLock()
+                            private var done = false
+                            func claim() -> Bool {
+                                l.lock()
+                                defer { l.unlock() }
+                                if done { return false }
+                                done = true
+                                return true
+                            }
+                        }
+                        let once = OnceFlag()
+                        let watchdog = Task.detached {
+                            try? await Task.sleep(nanoseconds: 2_400_000_000)
+                            if once.claim() {
+                                gen.cancelAllCGImageGeneration()
+                                cont.resume(returning: nil)
+                            }
+                        }
+                        gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
+                            watchdog.cancel()
+                            if once.claim() {
+                                cont.resume(returning: cg)
+                            }
+                        }
                     }
-                }
-                guard let cgImage else { return nil }
-                let raw = UIImage(cgImage: cgImage)
-                return raw.preparingForDisplay() ?? raw
-            }.value
+                    guard let cgImage else { return nil }
+                    let raw = UIImage(cgImage: cgImage)
+                    return raw.preparingForDisplay() ?? raw
+                }.value
+            } onCancel: {
+                gen.cancelAllCGImageGeneration()
+            }
 
             if let decoded, activeAsset === targetAsset {
                 storeCachedThumbnail(decoded, forBucket: bucket)
                 return decoded
             }
-            if loadedURLIsHLS {
-                hlsImageGeneratorUnsupported = true
-            }
         }
 
-        guard activeAsset === targetAsset, !loadedURLIsDriveStream else { return nil }
+        // Allow secondary HLS scrub decoder for all VOD HLS streams (including Drive HLS)!
+        guard activeAsset === targetAsset, (!loadedURLIsDriveStream || loadedURLIsHLS) else { return nil }
         if let hlsDecoded = await generateHLSThumbnailViaScrubPlayer(at: seconds, expectedAsset: targetAsset),
            activeAsset === targetAsset {
             storeCachedThumbnail(hlsDecoded, forBucket: bucket)

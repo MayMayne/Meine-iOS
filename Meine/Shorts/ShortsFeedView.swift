@@ -80,6 +80,7 @@ struct ShortsFeedView: View {
     @State private var resolvedMirrorsByEntry: [String: [String]] = [:]
     @State private var resolveTask: Task<Void, Never>?
     @State private var preResolveTask: Task<Void, Never>?
+    @State private var neighborPreloadTask: Task<Void, Never>?
     @State private var discoveryTask: Task<Void, Never>?
     @State private var resolveGen: UInt64 = 0
     @State private var selectedSeriesEdition: String? = nil
@@ -190,6 +191,9 @@ struct ShortsFeedView: View {
                                     },
                                     onOpenActionMenu: {
                                         openLongPressActionMenu()
+                                    },
+                                    onCachedPreviewFrame: { sec in
+                                        pool.cachedPreviewFrame(near: sec)
                                     },
                                     onRequestPreviewFrame: { sec in
                                         await pool.generatePreviewFrame(at: sec)
@@ -307,6 +311,7 @@ struct ShortsFeedView: View {
             singleTapTask?.cancel()
             resolveTask?.cancel()
             preResolveTask?.cancel()
+            neighborPreloadTask?.cancel()
             discoveryTask?.cancel()
             subtitleFetchTask?.cancel()
             PlaybackBandwidthGate.setActive(false)
@@ -2129,31 +2134,24 @@ struct ShortsFeedView: View {
     private func preloadNeighbors(of entryID: String) {
         preResolveTask?.cancel()
         preResolveTask = nil
+        neighborPreloadTask?.cancel()
+        neighborPreloadTask = nil
         guard let index = feedEntries.firstIndex(where: { $0.id == entryID }) else { return }
 
-        // Preload 2MB disk prefix for progressive MP4 neighbors OR prewarm HLS Master/Variant/Key/Leading-Segments into RAM!
-        for offset in [index + 1, index + 2, index - 1] where feedEntries.indices.contains(offset) {
-            let neighbor = feedEntries[offset]
-            if app.downloads.isDownloaded(sourceID: neighbor.sourceID, itemID: neighbor.item.id) { continue }
-            if let ready = resolvedPlayURL(for: neighbor) {
-                let upstream = resolvedStreams[neighbor.id]?.upstream ?? ready
-                if HLSAdCleaner.isHLSURL(ready) || HLSAdCleaner.isHLSURL(upstream) || MeineHLSResourceLoader.isCustomHLSScheme(ready) {
-                    let hdrs = neighbor.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: upstream)
-                    Task.detached(priority: .userInitiated) {
-                        await MeineHLSResourceLoader.shared.prewarmHLSStream(url: upstream, headers: hdrs)
-                    }
-                } else {
-                    let key = ShortsPreloader.cacheKey(neighbor.id)
-                    Task(priority: .userInitiated) { await ShortsPreloader.preload(url: ready, key: key) }
-                }
-            }
-        }
-
-        // Prewarm the NEXT Short directly into `pool.standbyPlayer` for 0-frame instant swipe transitions!
+        // Debounce heavy neighbor media preloading (350ms) so the active Short gets 100% of
+        // startup bandwidth for its first video frame and rapid swipes cancel stale fetches.
+        let neighborEntries: [ShortFeedEntry] = [index + 1, index + 2, index - 1]
+            .filter { feedEntries.indices.contains($0) }
+            .map { feedEntries[$0] }
         let nextIdx = index + 1
-        if feedEntries.indices.contains(nextIdx) {
-            let nextEntry = feedEntries[nextIdx]
-            if let ready = resolvedPlayURL(for: nextEntry) {
+        let immediateNextEntry: ShortFeedEntry? = feedEntries.indices.contains(nextIdx) ? feedEntries[nextIdx] : nil
+
+        neighborPreloadTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+
+            // Prewarm the NEXT Short directly into `pool.standbyPlayer` for 0-frame instant swipe transitions!
+            if let nextEntry = immediateNextEntry, let ready = resolvedPlayURL(for: nextEntry) {
                 let cached = resolvedStreams[nextEntry.id]
                 let upstream = cached?.upstream ?? ready
                 pool.prewarmNext(
@@ -2164,18 +2162,36 @@ struct ShortsFeedView: View {
                     mimeType: cached?.mimeType
                 )
             }
+
+            // Preload 2MB disk prefix for progressive MP4 neighbors OR prewarm HLS Master/Variant/Key/Leading-Segments into RAM!
+            for neighbor in neighborEntries {
+                guard !Task.isCancelled else { return }
+                if app.downloads.isDownloaded(sourceID: neighbor.sourceID, itemID: neighbor.item.id) { continue }
+                if let ready = resolvedPlayURL(for: neighbor) {
+                    let upstream = resolvedStreams[neighbor.id]?.upstream ?? ready
+                    if HLSAdCleaner.isHLSURL(ready) || HLSAdCleaner.isHLSURL(upstream) || MeineHLSResourceLoader.isCustomHLSScheme(ready) {
+                        let hdrs = neighbor.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: upstream)
+                        Task.detached(priority: .utility) {
+                            await MeineHLSResourceLoader.shared.prewarmHLSStream(url: upstream, headers: hdrs)
+                        }
+                    } else {
+                        let key = ShortsPreloader.cacheKey(neighbor.id)
+                        Task(priority: .utility) { await ShortsPreloader.preload(url: ready, key: key) }
+                    }
+                }
+            }
         }
 
-        // Lookahead stream resolution & media prewarm for cards +1, +2, +3 (60ms debounce)
+        // Lookahead stream resolution & media prewarm for cards +1, +2, +3 (280ms debounce)
         let lookaheadEntries = [index + 1, index + 2, index + 3]
             .filter { feedEntries.indices.contains($0) }
             .map { feedEntries[$0] }
             .filter { resolvedPlayURL(for: $0) == nil && isResolvableShort($0.item) }
         guard !lookaheadEntries.isEmpty else { return }
-        let immediateNextID: String? = feedEntries.indices.contains(nextIdx) ? feedEntries[nextIdx].id : nil
+        let immediateNextID: String? = immediateNextEntry?.id
 
         preResolveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(280))
             guard !Task.isCancelled else { return }
             for candEntry in lookaheadEntries {
                 guard !Task.isCancelled else { return }
@@ -2200,11 +2216,11 @@ struct ShortsFeedView: View {
                         || (resolved.mimeType?.lowercased().contains("mpegurl") == true)
                     if isHLS {
                         let hdrs = candEntry.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: effUpstream)
-                        Task.detached(priority: .userInitiated) {
+                        Task.detached(priority: .utility) {
                             await MeineHLSResourceLoader.shared.prewarmHLSStream(url: effUpstream, headers: hdrs)
                         }
                     } else {
-                        Task(priority: .userInitiated) { await ShortsPreloader.preload(url: resolved.playable, key: key) }
+                        Task(priority: .utility) { await ShortsPreloader.preload(url: resolved.playable, key: key) }
                     }
                     if candEntry.id == immediateNextID {
                         pool.prewarmNext(
@@ -2367,6 +2383,7 @@ private struct ShortCardView: View {
     var onHold2xChanged: (Bool) -> Void
     var onSetCleanMode: (Bool) -> Void
     var onOpenActionMenu: () -> Void
+    var onCachedPreviewFrame: (Double) -> UIImage?
     var onRequestPreviewFrame: (Double) async -> UIImage?
     var onRetryResolve: () -> Void
     var onToggleLike: () -> Void
@@ -2534,6 +2551,7 @@ private struct ShortCardView: View {
                         isLandscape: snapshot.isLandscape,
                         fallbackPosterURL: item.coverURL,
                         reduceMotion: reduceMotion,
+                        onCachedPreviewFrame: onCachedPreviewFrame,
                         onRequestPreviewFrame: onRequestPreviewFrame,
                         onCommitSeek: onCommitSeek
                     )
@@ -3841,6 +3859,7 @@ private struct ShortsBottomScrubBar: View {
     var isLandscape: Bool = false
     var fallbackPosterURL: String? = nil
     var reduceMotion: Bool
+    var onCachedPreviewFrame: ((Double) -> UIImage?)? = nil
     var onRequestPreviewFrame: ((Double) async -> UIImage?)? = nil
     var onCommitSeek: (Double) -> Void
 
@@ -3855,6 +3874,9 @@ private struct ShortsBottomScrubBar: View {
     }
 
     private func schedulePreviewFrame(for seconds: Double) {
+        if let warm = onCachedPreviewFrame?(seconds) {
+            previewFrame = warm
+        }
         guard let onRequestPreviewFrame else { return }
         let bucket = max(0, Int((seconds / 1.5).rounded()))
         if bucket == lastFrameBucket && previewFrame != nil && framePumpTask == nil { return }
@@ -3862,13 +3884,22 @@ private struct ShortsBottomScrubBar: View {
         guard framePumpTask == nil else { return }
         framePumpTask = Task { @MainActor in
             defer { framePumpTask = nil }
+            var emptyRetries = 0
             while !Task.isCancelled, let target = pendingPreviewSeconds {
                 pendingPreviewSeconds = nil
                 let targetBucket = max(0, Int((target / 1.5).rounded()))
                 if targetBucket == lastFrameBucket && previewFrame != nil { continue }
-                lastFrameBucket = targetBucket
                 if let img = await onRequestPreviewFrame(target), !Task.isCancelled {
+                    lastFrameBucket = targetBucket
                     previewFrame = img
+                    emptyRetries = 0
+                } else if !Task.isCancelled && activeScrub && pendingPreviewSeconds == nil && emptyRetries < 3 {
+                    emptyRetries += 1
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    if !Task.isCancelled && activeScrub && pendingPreviewSeconds == nil {
+                        pendingPreviewSeconds = target
+                    }
+                    continue
                 }
                 if pendingPreviewSeconds != nil {
                     try? await Task.sleep(nanoseconds: 16_000_000)
@@ -3987,6 +4018,15 @@ private struct ShortsBottomScrubBar: View {
                     }
             )
             Color.clear.frame(height: max(safeBottom, 6))
+        }
+        .onChange(of: isCurrent) { _, nowCurrent in
+            if !nowCurrent {
+                pendingPreviewSeconds = nil
+                framePumpTask?.cancel()
+                framePumpTask = nil
+                previewFrame = nil
+                lastFrameBucket = -1
+            }
         }
         .onChange(of: scrubGestureActive) { _, active in
             if !active && isCurrent {

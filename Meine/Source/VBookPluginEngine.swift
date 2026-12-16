@@ -1034,12 +1034,12 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         let orig = LoadedVBookPackage.sanitizeSourceURL(originalBaseHost)
         let eff = LoadedVBookPackage.sanitizeSourceURL(effectiveBaseHost)
         var out = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowPrefix = out.lowercased()
-        if lowPrefix.hasPrefix("tps://") {
+        let headLower = out.prefix(7).lowercased()
+        if headLower.hasPrefix("tps://") {
             out = "https://" + String(out.dropFirst(6))
-        } else if lowPrefix.hasPrefix("ttps://") {
+        } else if headLower.hasPrefix("ttps://") {
             out = "https://" + String(out.dropFirst(7))
-        } else if lowPrefix.hasPrefix("tp://") {
+        } else if headLower.hasPrefix("tp://") {
             out = "http://" + String(out.dropFirst(5))
         }
         if !orig.isEmpty, !eff.isEmpty, orig.caseInsensitiveCompare(eff) != .orderedSame {
@@ -1169,6 +1169,7 @@ enum VBookJSRuntime {
         let key: DispatchSpecificKey<Int>
         let index: Int
         var vm: JSVirtualMachine?
+        var inFlightCount: Int = 0
 
         init(index: Int) {
             self.index = index
@@ -1196,12 +1197,31 @@ enum VBookJSRuntime {
     private static let vmSlotLock = NSLock()
     private static var vmSlotCursor: Int = 0
 
-    private static func nextVMSlot() -> VMPoolSlot {
+    /// Picks the least-busy VM slot (tie-breaking round-robin) so slow HTTP/CF fetches never stall idle VM slots.
+    private static func acquireLeastBusyVMSlot() -> VMPoolSlot {
         vmSlotLock.lock()
-        let idx = vmSlotCursor % vmSlots.count
-        vmSlotCursor = (vmSlotCursor &+ 1) % vmSlots.count
+        let count = vmSlots.count
+        let start = vmSlotCursor % count
+        var bestSlot = vmSlots[start]
+        var bestLoad = bestSlot.inFlightCount
+        for offset in 1..<count {
+            let cand = vmSlots[(start + offset) % count]
+            if cand.inFlightCount < bestLoad {
+                bestSlot = cand
+                bestLoad = cand.inFlightCount
+                if bestLoad == 0 { break }
+            }
+        }
+        bestSlot.inFlightCount += 1
+        vmSlotCursor = (bestSlot.index &+ 1) % count
         vmSlotLock.unlock()
-        return vmSlots[idx]
+        return bestSlot
+    }
+
+    private static func releaseVMSlot(_ slot: VMPoolSlot) {
+        vmSlotLock.lock()
+        slot.inFlightCount = max(0, slot.inFlightCount - 1)
+        vmSlotLock.unlock()
     }
 
     private static func isCurrentlyOnAnyVMSlotQueue() -> Bool {
@@ -1250,11 +1270,12 @@ enum VBookJSRuntime {
         )
         let expandedCode = cachedPreprocessedScript(named: scriptName, rawCode: rawCode, in: package)
         let token = JSCancellationToken(timeoutSeconds: timeoutSeconds, startImmediately: false)
-        let slot = nextVMSlot()
+        let slot = acquireLeastBusyVMSlot()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 slot.queue.async {
+                    defer { releaseVMSlot(slot) }
                     token.armOnExecutionStart()
                     if token.isCancelledOrExpired {
                         cont.resume(returning: VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Đã huỷ hoặc hết thời gian tải nguồn."))
@@ -1321,7 +1342,8 @@ enum VBookJSRuntime {
                 )
             }
         }
-        let slot = nextVMSlot()
+        let slot = acquireLeastBusyVMSlot()
+        defer { releaseVMSlot(slot) }
         return slot.queue.sync {
             autoreleasepool {
                 let vm: JSVirtualMachine
@@ -1500,7 +1522,7 @@ enum VBookJSRuntime {
             "__nativeFetch", "__nativeFetchAll", "__vbookResolveStreamfree", "__vbookCryptoJSAesDecrypt",
             "__nativeBrowserLaunch", "__nativeBrowserLoadHtml",
             "__nativeBrowserEval", "__nativeBrowserGetVar", "__nativeBrowserClose",
-            "__cryptoRandomBytes", "__cryptoHash", "__cryptoHMAC", "__cryptoAES",
+            "__cryptoRandomBytes", "__cryptoHash", "__cryptoHMAC", "__cryptoAES", "__ensureFullCryptoJS",
             "__decodeB64", "__encodeB64", "__encodeB64Latin1",
             "__graphicsDecodeImage", "__graphicsRenderCanvas",
             "__htmlParse", "__htmlSelect", "__htmlText", "__htmlData", "__htmlInner", "__htmlOuter",
@@ -1819,20 +1841,27 @@ enum VBookJSRuntime {
                 }
             }
 
-            let rawText = TextEncodingDecoder.decode(finalData)
-                ?? String(data: finalData, encoding: .utf8)
-                ?? ""
+            let respContentTypeLow = (respHeaders["content-type"] ?? "").lowercased()
+            let isBinaryResp = respContentTypeLow.hasPrefix("image/")
+                || respContentTypeLow.hasPrefix("video/")
+                || respContentTypeLow.hasPrefix("audio/")
+                || respContentTypeLow.contains("application/octet-stream")
+            var finalLooksChallenge = false
+            if !isBinaryResp && !finalData.isEmpty {
+                let rawText = TextEncodingDecoder.decode(finalData)
+                    ?? String(data: finalData, encoding: .utf8)
+                    ?? ""
+                finalLooksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rawText, title: "")
+            }
             let cfMitigated = (respHeaders["cf-mitigated"] ?? "").lowercased().contains("challenge")
-            let looksCF = (status == 403 || status == 503 || cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rawText, title: ""))
+            let looksCF = (status == 403 || status == 503 || cfMitigated || finalLooksChallenge)
             let cfRemaining = cancelToken.map { $0.deadline.timeIntervalSinceNow } ?? 6.0
             if looksCF, method == "GET", !(cancelToken?.isCancelledOrExpired ?? false), cfRemaining > 1.8 {
-                // Purge expired/UA-mismatched clearance cookies before headless WebView retry so `seedWebView` doesn't loop.
-                WebViewCookieBridge.purgeClearanceCookies(forHost: finalURL.host)
                 let cfBudget = min(5.5, max(2.2, cfRemaining - 0.3))
                 let explicitAcceptLow = (explicitScriptAccept ?? "").lowercased()
                 let isXHR = (req.value(forHTTPHeaderField: "X-Requested-With") ?? "").lowercased().contains("xmlhttprequest")
                 let lowerPath = finalURL.path.lowercased()
-                let wantsJSON = (respHeaders["content-type"] ?? "").lowercased().contains("json")
+                let wantsJSON = respContentTypeLow.contains("json")
                     || (explicitAcceptLow.contains("json") && !explicitAcceptLow.contains("text/html"))
                     || isXHR
                     || lowerPath.contains("/api/")
@@ -1847,6 +1876,8 @@ enum VBookJSRuntime {
                 }
                 let cfBox = CFBox()
                 let cfTask = Task.detached(priority: .userInitiated) {
+                    // Purge expired/UA-mismatched clearance cookies from BOTH HTTPCookieStorage & WKHTTPCookieStore before headless retry.
+                    await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: finalURL.host)
                     if wantsJSON,
                        let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(
                            url: finalURL,
@@ -1897,9 +1928,10 @@ enum VBookJSRuntime {
                         ?? ""
                     if !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: cfText, title: "") {
                         SharedDeadHostCache.shared.recordHealthyHost(finalURL.host)
-                        Self.clearFastFetchCache()
+                        Self.clearFastFetchCache(forHost: finalURL.host)
                         status = cfStatus
                         finalData = cfData
+                        finalLooksChallenge = false
                         resolvedURLString = cfBox.url ?? resolvedURLString
                         if wantsJSON {
                             respHeaders["content-type"] = "application/json; charset=utf-8"
@@ -1930,10 +1962,6 @@ enum VBookJSRuntime {
             ]
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
                 let hasSetCookie = respHeaders["set-cookie"] != nil
-                let finalBodyText = TextEncodingDecoder.decode(finalData)
-                    ?? String(data: finalData, encoding: .utf8)
-                    ?? ""
-                let finalLooksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: finalBodyText, title: "")
                 if cacheableGET && !hasSetCookie && !finalLooksChallenge && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 2_500_000 {
                     Self.fastFetchCacheStore(cacheKey, responseJSON: s)
                 }
@@ -1943,14 +1971,13 @@ enum VBookJSRuntime {
         }
         ctx.setObject(nativeFetch, forKeyedSubscript: "__nativeFetch" as NSString)
 
-        // 1a-2) Parallel batch HTTP bridge: `__nativeFetchAll(urlsJSON, optionsJSON)` executes up to 8 HTTP requests concurrently!
+        // 1a-2) Parallel batch HTTP bridge: `__nativeFetchAll(urlsJSON, optionsJSON)` executes ALL URLs in concurrent waves of 8!
         let nativeFetchAll: @convention(block) (String, String) -> [String] = { urlsJSON, optsJSON in
             guard let d = urlsJSON.data(using: .utf8),
                   let urls = (try? JSONSerialization.jsonObject(with: d)) as? [String],
                   !urls.isEmpty else { return [] }
-            let capped = Array(urls.prefix(8))
-            if capped.count == 1 {
-                return [nativeFetch(capped[0], optsJSON)]
+            if urls.count == 1 {
+                return [nativeFetch(urls[0], optsJSON)]
             }
             final class BatchBox: @unchecked Sendable {
                 private let l = NSLock()
@@ -1962,17 +1989,26 @@ enum VBookJSRuntime {
                     l.lock(); slots[idx] = val; l.unlock()
                 }
             }
-            let box = BatchBox(count: capped.count)
-            let grp = DispatchGroup()
-            for (idx, u) in capped.enumerated() {
-                grp.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let res = nativeFetch(u, optsJSON)
-                    box.store(idx, res)
-                    grp.leave()
+            let box = BatchBox(count: urls.count)
+            let waveSize = 8
+            var waveStart = 0
+            while waveStart < urls.count {
+                if cancelToken?.isCancelledOrExpired == true { break }
+                let waveEnd = min(waveStart + waveSize, urls.count)
+                let grp = DispatchGroup()
+                for idx in waveStart..<waveEnd {
+                    let targetURL = urls[idx]
+                    grp.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let res = nativeFetch(targetURL, optsJSON)
+                        box.store(idx, res)
+                        grp.leave()
+                    }
                 }
+                let waveBudget = cancelToken.map { max(1.0, min(12.0, $0.deadline.timeIntervalSinceNow)) } ?? 12.0
+                _ = grp.wait(timeout: .now() + waveBudget)
+                waveStart = waveEnd
             }
-            _ = grp.wait(timeout: .now() + 12.0)
             return box.slots
         }
         ctx.setObject(nativeFetchAll, forKeyedSubscript: "__nativeFetchAll" as NSString)
@@ -2273,6 +2309,10 @@ enum VBookJSRuntime {
                 return Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
             case "sha1":
                 return Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            case "sha512":
+                return SHA512.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            case "sha384":
+                return SHA384.hash(data: data).map { String(format: "%02x", $0) }.joined()
             default:
                 return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             }
@@ -2285,6 +2325,10 @@ enum VBookJSRuntime {
                 return HMAC<Insecure.SHA1>.authenticationCode(for: data, using: key).map { String(format: "%02x", $0) }.joined()
             case "md5":
                 return HMAC<Insecure.MD5>.authenticationCode(for: data, using: key).map { String(format: "%02x", $0) }.joined()
+            case "sha512":
+                return HMAC<SHA512>.authenticationCode(for: data, using: key).map { String(format: "%02x", $0) }.joined()
+            case "sha384":
+                return HMAC<SHA384>.authenticationCode(for: data, using: key).map { String(format: "%02x", $0) }.joined()
             default:
                 return HMAC<SHA256>.authenticationCode(for: data, using: key).map { String(format: "%02x", $0) }.joined()
             }
@@ -2321,10 +2365,16 @@ enum VBookJSRuntime {
             guard status == kCCSuccess else { return "" }
             return out.prefix(outLen).base64EncodedString()
         }
+        let ensureFullCryptoJS: @convention(block) () -> Void = { [weak ctx] in
+            guard let ctx else { return }
+            ctx.evaluateScript(VBookCryptoJSScript.source)
+            ctx.evaluateScript(Self.cryptoJSNativePatchJS)
+        }
         ctx.setObject(nativeCryptoRandomBytes, forKeyedSubscript: "__cryptoRandomBytes" as NSString)
         ctx.setObject(nativeCryptoHash, forKeyedSubscript: "__cryptoHash" as NSString)
         ctx.setObject(nativeCryptoHMAC, forKeyedSubscript: "__cryptoHMAC" as NSString)
         ctx.setObject(nativeCryptoAES, forKeyedSubscript: "__cryptoAES" as NSString)
+        ctx.setObject(ensureFullCryptoJS, forKeyedSubscript: "__ensureFullCryptoJS" as NSString)
 
         // 2) Flexible Base64 <-> Multi-Charset (UTF-8 / GBK / GB18030 / Big5 / Shift_JIS / EUC-KR / Latin1) decode & encode bridge
         let nativeDecodeBase64: @convention(block) (String, String) -> String = { b64, charset in
@@ -2413,7 +2463,19 @@ enum VBookJSRuntime {
                   let ops = (try? JSONSerialization.jsonObject(with: opsData)) as? [[Double]] else {
                 return ""
             }
+            var allSourcesOpaque = !ops.isEmpty
+            for op in ops where op.count >= 9 {
+                guard let src = graphicsRegistry.images[Int(op[0])] else { continue }
+                let ai = src.alphaInfo
+                if ai != .none && ai != .noneSkipFirst && ai != .noneSkipLast {
+                    allSourcesOpaque = false
+                    break
+                }
+            }
             let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo: UInt32 = allSourcesOpaque
+                ? CGImageAlphaInfo.noneSkipLast.rawValue
+                : CGImageAlphaInfo.premultipliedLast.rawValue
             guard let cgCtx = CGContext(
                 data: nil,
                 width: outW,
@@ -2421,7 +2483,7 @@ enum VBookJSRuntime {
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
                 space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                bitmapInfo: bitmapInfo
             ) else {
                 return ""
             }
@@ -2441,10 +2503,14 @@ enum VBookJSRuntime {
             }
             guard let outImage = cgCtx.makeImage() else { return "" }
             let outData = NSMutableData()
-            guard let dest = CGImageDestinationCreateWithData(outData as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            let targetUTType = allSourcesOpaque ? UTType.jpeg.identifier : UTType.png.identifier
+            guard let dest = CGImageDestinationCreateWithData(outData as CFMutableData, targetUTType as CFString, 1, nil) else {
                 return ""
             }
-            CGImageDestinationAddImage(dest, outImage, nil)
+            let encodeProps: CFDictionary? = allSourcesOpaque
+                ? ([kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+                : nil
+            CGImageDestinationAddImage(dest, outImage, encodeProps)
             guard CGImageDestinationFinalize(dest), outData.length > 0 else { return "" }
             let b64 = (outData as Data).base64EncodedString()
             _ = graphicsRegistry.register(outImage, b64: b64)
@@ -2713,23 +2779,20 @@ enum VBookJSRuntime {
         )
         ctx.setObject(effectiveBaseHost, forKeyedSubscript: "__baseHost" as NSString)
 
-        // 5) Inject vBook JS Standard Library Prelude + full CryptoJS 4.x (`CipherParams`, `WordArray`, `OpenSSL`, `AES`, `PBKDF2`)
+        // 5) Inject vBook JS Standard Library Prelude + lazy native-accelerated CryptoJS 4.x
+        // Non-CryptoJS scripts skip parsing/evaluating the 48 KB CryptoJS bundle completely while keeping a lazy globalThis getter for dynamic access.
         ctx.evaluateScript(Self.vbookPreludeJS)
         let hasLexicalDecl: (String) -> Bool = { ident in
             let escaped = NSRegularExpression.escapedPattern(for: ident)
             return activeCode.range(of: #"(?:^|[\r\n;{])\s*(?:let|const)\s+"# + escaped + #"\b"#, options: .regularExpression) != nil
         }
         if !hasLexicalDecl("CryptoJS") {
-            ctx.evaluateScript(VBookCryptoJSScript.source)
-            ctx.evaluateScript("""
-            if (typeof CryptoJS !== "undefined" && CryptoJS.enc && CryptoJS.enc.Base64) {
-                var __origB64Parse = CryptoJS.enc.Base64.parse;
-                CryptoJS.enc.Base64.parse = function(s) {
-                    var clean = String(s || "").replace(/[\\s\\r\\n]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-                    return __origB64Parse.call(CryptoJS.enc.Base64, clean);
-                };
+            if activeCode.contains("CryptoJS") {
+                ctx.evaluateScript(VBookCryptoJSScript.source)
+                ctx.evaluateScript(Self.cryptoJSNativePatchJS)
+            } else {
+                ctx.evaluateScript(Self.cryptoJSLazyGetterJS)
             }
-            """)
         }
         capturedException = nil
 
@@ -2843,6 +2906,23 @@ enum VBookJSRuntime {
         fastFetchCacheLock.unlock()
     }
 
+    static func clearFastFetchCache(forHost rawHost: String?) {
+        guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            clearFastFetchCache()
+            return
+        }
+        let bare = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        fastFetchCacheLock.lock()
+        fastFetchCache = fastFetchCache.filter { key, _ in
+            let urlPart = key.split(separator: "|", maxSplits: 1).first.map(String.init) ?? key
+            guard let keyHost = URL(string: urlPart)?.host?.lowercased() else { return true }
+            let keyBare = keyHost.hasPrefix("www.") ? String(keyHost.dropFirst(4)) : keyHost
+            return keyBare != bare && !keyBare.hasSuffix("." + bare) && !bare.hasSuffix("." + keyBare)
+        }
+        fastFetchCacheLock.unlock()
+    }
+
     private static func fastFetchCacheGet(_ key: String) -> String? {
         fastFetchCacheLock.lock()
         defer { fastFetchCacheLock.unlock() }
@@ -2864,6 +2944,168 @@ enum VBookJSRuntime {
         }
         fastFetchCache[key] = (responseJSON, Date().addingTimeInterval(45))
     }
+
+    private static let embeddedMediaURLRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"https?:\\?/\\?/[^\s"'<>\\)]+(?:\.m3u8|\.mp4|\.mpd|/hls/|/api/|/embed/|/player)[^\s"'<>\\)]*"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let cryptoJSLazyGetterJS: String = #"""
+    (function() {
+        if (typeof globalThis.CryptoJS !== "undefined") return;
+        Object.defineProperty(globalThis, "CryptoJS", {
+            configurable: true,
+            enumerable: true,
+            get: function() {
+                delete globalThis.CryptoJS;
+                if (typeof __ensureFullCryptoJS === "function") {
+                    __ensureFullCryptoJS();
+                }
+                return globalThis.CryptoJS;
+            },
+            set: function(v) {
+                delete globalThis.CryptoJS;
+                globalThis.CryptoJS = v;
+            }
+        });
+    })();
+    """#
+
+    /// Monkey-patches `CryptoJS` onto native CryptoKit (`__cryptoHash` / `__cryptoHMAC`) and CommonCrypto (`__cryptoAES`)
+    /// bridges while preserving 100% `WordArray` / `CipherParams` / `OpenSSL` compatibility.
+    private static let cryptoJSNativePatchJS: String = #"""
+    (function() {
+        if (typeof CryptoJS === "undefined" || CryptoJS.__meineNativePatched) return;
+        CryptoJS.__meineNativePatched = true;
+        if (CryptoJS.enc && CryptoJS.enc.Base64) {
+            var __origB64Parse = CryptoJS.enc.Base64.parse;
+            CryptoJS.enc.Base64.parse = function(s) {
+                var clean = String(s || "").replace(/[\s\r\n]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+                return __origB64Parse.call(CryptoJS.enc.Base64, clean);
+            };
+        }
+        if (typeof __cryptoHash === "function" && CryptoJS.enc && CryptoJS.enc.Hex) {
+            var __wrapHash = function(alg, orig) {
+                if (typeof orig !== "function") return orig;
+                return function(message, cfg) {
+                    if (typeof message === "string" && !cfg) {
+                        var hex = __cryptoHash(alg, message);
+                        if (hex) return CryptoJS.enc.Hex.parse(hex);
+                    }
+                    return orig.apply(this, arguments);
+                };
+            };
+            CryptoJS.MD5 = __wrapHash("md5", CryptoJS.MD5);
+            CryptoJS.SHA1 = __wrapHash("sha1", CryptoJS.SHA1);
+            CryptoJS.SHA256 = __wrapHash("sha256", CryptoJS.SHA256);
+            CryptoJS.SHA512 = __wrapHash("sha512", CryptoJS.SHA512);
+        }
+        if (typeof __cryptoHMAC === "function" && CryptoJS.enc && CryptoJS.enc.Hex) {
+            var __wrapHmac = function(alg, orig) {
+                if (typeof orig !== "function") return orig;
+                return function(message, key) {
+                    if (typeof message === "string" && typeof key === "string") {
+                        var hex = __cryptoHMAC(alg, message, key);
+                        if (hex) return CryptoJS.enc.Hex.parse(hex);
+                    }
+                    return orig.apply(this, arguments);
+                };
+            };
+            CryptoJS.HmacMD5 = __wrapHmac("md5", CryptoJS.HmacMD5);
+            CryptoJS.HmacSHA1 = __wrapHmac("sha1", CryptoJS.HmacSHA1);
+            CryptoJS.HmacSHA256 = __wrapHmac("sha256", CryptoJS.HmacSHA256);
+            CryptoJS.HmacSHA512 = __wrapHmac("sha512", CryptoJS.HmacSHA512);
+        }
+        if (typeof __cryptoAES === "function" && CryptoJS.AES && CryptoJS.enc && CryptoJS.enc.Base64 && CryptoJS.enc.Utf8 && CryptoJS.lib && CryptoJS.lib.CipherParams) {
+            var __origAesEncrypt = CryptoJS.AES.encrypt;
+            var __origAesDecrypt = CryptoJS.AES.decrypt;
+            CryptoJS.AES.encrypt = function(message, key, cfg) {
+                try {
+                    if (key && typeof key !== "string" && typeof key.sigBytes === "number" && (key.sigBytes === 16 || key.sigBytes === 24 || key.sigBytes === 32)) {
+                        var modeObj = (cfg && cfg.mode) || CryptoJS.mode.CBC;
+                        var padObj = (cfg && cfg.padding) || CryptoJS.pad.Pkcs7;
+                        var isCBC = (modeObj === CryptoJS.mode.CBC);
+                        var isECB = (modeObj === CryptoJS.mode.ECB);
+                        var isPkcs7 = (padObj === CryptoJS.pad.Pkcs7);
+                        var isNoPad = (padObj === CryptoJS.pad.NoPadding);
+                        if ((isCBC || isECB) && (isPkcs7 || isNoPad)) {
+                            var ivWA = cfg && cfg.iv;
+                            if (isECB || (ivWA && typeof ivWA.sigBytes === "number" && ivWA.sigBytes === 16)) {
+                                var plainWA = (typeof message === "string") ? CryptoJS.enc.Utf8.parse(message) : message;
+                                if (plainWA && typeof plainWA.sigBytes === "number" && (!isNoPad || (plainWA.sigBytes % 16 === 0))) {
+                                    var plainB64 = CryptoJS.enc.Base64.stringify(plainWA);
+                                    var keyB64 = CryptoJS.enc.Base64.stringify(key);
+                                    var ivB64 = isECB ? "" : CryptoJS.enc.Base64.stringify(ivWA);
+                                    var ctB64 = __cryptoAES("encrypt", plainB64, keyB64, ivB64, isECB ? "ecb" : "cbc", isPkcs7);
+                                    if (ctB64) {
+                                        var ctWA = CryptoJS.enc.Base64.parse(ctB64);
+                                        return CryptoJS.lib.CipherParams.create({
+                                            ciphertext: ctWA,
+                                            key: key,
+                                            iv: ivWA,
+                                            algorithm: CryptoJS.algo.AES,
+                                            mode: modeObj,
+                                            padding: padObj,
+                                            blockSize: 4,
+                                            formatter: (cfg && cfg.format) || CryptoJS.format.OpenSSL
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e) {}
+                return __origAesEncrypt.apply(CryptoJS.AES, arguments);
+            };
+            CryptoJS.AES.decrypt = function(ciphertext, key, cfg) {
+                try {
+                    if (typeof ciphertext === "string" && typeof key === "string" && (!cfg || (!cfg.iv && !cfg.mode && !cfg.padding && !cfg.format)) && ciphertext.indexOf("U2FsdGVkX1") === 0 && typeof __vbookCryptoJSAesDecrypt === "function") {
+                        var openSSLPlain = __vbookCryptoJSAesDecrypt(key, ciphertext);
+                        if (openSSLPlain) return CryptoJS.enc.Utf8.parse(openSSLPlain);
+                    }
+                    if (key && typeof key !== "string" && typeof key.sigBytes === "number" && (key.sigBytes === 16 || key.sigBytes === 24 || key.sigBytes === 32)) {
+                        var modeObj = (cfg && cfg.mode) || CryptoJS.mode.CBC;
+                        var padObj = (cfg && cfg.padding) || CryptoJS.pad.Pkcs7;
+                        var isCBC = (modeObj === CryptoJS.mode.CBC);
+                        var isECB = (modeObj === CryptoJS.mode.ECB);
+                        var isPkcs7 = (padObj === CryptoJS.pad.Pkcs7);
+                        var isNoPad = (padObj === CryptoJS.pad.NoPadding);
+                        var isZeroPad = !!(CryptoJS.pad.ZeroPadding && padObj === CryptoJS.pad.ZeroPadding);
+                        var fmtObj = (cfg && cfg.format) || CryptoJS.format.OpenSSL;
+                        if ((isCBC || isECB) && (isPkcs7 || isNoPad || isZeroPad)) {
+                            var ivWA = cfg && cfg.iv;
+                            if (isECB || (ivWA && typeof ivWA.sigBytes === "number" && ivWA.sigBytes === 16)) {
+                                var ctB64 = "";
+                                if (typeof ciphertext === "string") {
+                                    if (fmtObj === CryptoJS.format.Hex && CryptoJS.enc.Hex) {
+                                        ctB64 = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Hex.parse(ciphertext));
+                                    } else if (fmtObj === CryptoJS.format.OpenSSL && ciphertext.indexOf("U2FsdGVkX1") !== 0) {
+                                        ctB64 = ciphertext.replace(/[\s\r\n]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+                                    }
+                                } else if (ciphertext && ciphertext.ciphertext && typeof ciphertext.ciphertext.sigBytes === "number") {
+                                    ctB64 = CryptoJS.enc.Base64.stringify(ciphertext.ciphertext);
+                                }
+                                if (ctB64) {
+                                    var keyB64 = CryptoJS.enc.Base64.stringify(key);
+                                    var ivB64 = isECB ? "" : CryptoJS.enc.Base64.stringify(ivWA);
+                                    var outB64 = __cryptoAES("decrypt", ctB64, keyB64, ivB64, isECB ? "ecb" : "cbc", isPkcs7);
+                                    if (outB64) {
+                                        var outWA = CryptoJS.enc.Base64.parse(outB64);
+                                        if (isZeroPad && CryptoJS.pad.ZeroPadding && typeof CryptoJS.pad.ZeroPadding.unpad === "function") {
+                                            CryptoJS.pad.ZeroPadding.unpad(outWA);
+                                        }
+                                        return outWA;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e) {}
+                return __origAesDecrypt.apply(CryptoJS.AES, arguments);
+            };
+        }
+    })();
+    """#
 
     /// Extracts media/stream/embed/API URLs from rendered HTML (intentionally excluding static `.jpg`/`.png`/`.webp` covers
     /// so cover images never pollute `Engine.newBrowser().urls()` or `waitUrl()`).
@@ -2889,8 +3131,7 @@ enum VBookJSRuntime {
                 found.append(resolved)
             }
         }
-        let pattern = #"https?:\\?/\\?/[^\s"'<>\\)]+(?:\.m3u8|\.mp4|\.mpd|/hls/|/api/|/embed/|/player)[^\s"'<>\\)]*"#
-        if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+        if let rx = embeddedMediaURLRegex {
             let ns = html as NSString
             let matches = rx.matches(in: html, range: NSRange(location: 0, length: min(ns.length, 300_000)))
             for m in matches.prefix(60) {
@@ -3842,6 +4083,14 @@ enum VBookJSRuntime {
     function __wrapNativeFetchResponse(rawJSON, reqUrl, opts) {
         var res = JSON.parse(rawJSON);
         var resolvedPageUrl = res.url || String(reqUrl || "");
+        var _decodedByCharset = Object.create(null);
+        function _decodeText(charset) {
+            var cs = charset || res.detectedCharset || "auto";
+            if (!Object.prototype.hasOwnProperty.call(_decodedByCharset, cs)) {
+                _decodedByCharset[cs] = __decodeB64(res.bodyBase64 || "", cs);
+            }
+            return _decodedByCharset[cs];
+        }
         return {
             ok: !!res.ok,
             status: res.status || 0,
@@ -3854,11 +4103,11 @@ enum VBookJSRuntime {
                 return (res.headers && res.headers[lk]) ? String(res.headers[lk]) : "";
             },
             base64: function() { return res.bodyBase64 || ""; },
-            text: function(charset) { return __decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"); },
-            string: function(charset) { return __decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"); },
-            json: function() { return JSON.parse(__decodeB64(res.bodyBase64 || "", res.detectedCharset || "auto")); },
-            html: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"), resolvedPageUrl); },
-            dom: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || res.detectedCharset || "auto"), resolvedPageUrl); }
+            text: function(charset) { return _decodeText(charset); },
+            string: function(charset) { return _decodeText(charset); },
+            json: function() { return JSON.parse(_decodeText(res.detectedCharset || "auto")); },
+            html: function(charset) { return Html.parse(_decodeText(charset), resolvedPageUrl); },
+            dom: function(charset) { return Html.parse(_decodeText(charset), resolvedPageUrl); }
         };
     }
 
@@ -4312,8 +4561,29 @@ enum VBookUpstreamEngine {
 
         var updated = work
         var detailSkipMarkers: SourceSkipMarkerSpan? = nil
-        if let detailFile = pkg.manifest.script["detail"] {
-            let detRes = await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
+        let detailFile = pkg.manifest.script["detail"]
+        let pageFile = pkg.manifest.script["page"]
+        let tocFile = pkg.manifest.script["toc"]
+
+        // Parallelize independent `detail.js` with `page.js` (or direct `toc.js([bookURL])` when `page.js` is absent)
+        async let detailResultTask: VBookJSResult? = {
+            guard let detailFile else { return nil }
+            return await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
+        }()
+        async let pageResultTask: VBookJSResult? = {
+            guard let pageFile else { return nil }
+            return await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
+        }()
+        async let directTocResultTask: VBookJSResult? = {
+            guard pageFile == nil, let tocFile else { return nil }
+            return await VBookJSRuntime.executeScript(named: tocFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
+        }()
+
+        let detResOpt = await detailResultTask
+        let pageResOpt = await pageResultTask
+        let directTocResOpt = await directTocResultTask
+
+        if let detRes = detResOpt {
             if detRes.ok, case .object(let obj) = detRes.dataJSON {
                 detailSkipMarkers = SourceSkipMarkerParser.parse(fromJSONValue: detRes.dataJSON)
                 let detailRaw = obj["detail"]?.string
@@ -4401,50 +4671,51 @@ enum VBookUpstreamEngine {
 
         // Resolve TOC pages (`page.js` optional -> `toc.js`) in bounded parallel waves of 4
         var tocURLs = [bookURL]
-        if let pageFile = pkg.manifest.script["page"] {
-            let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0)
-            if pageRes.ok, let arr = pageRes.dataJSON.array {
-                let urls = arr.compactMap(\.string).filter { !$0.isEmpty }.map {
-                    VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
-                }
-                if !urls.isEmpty { tocURLs = Array(urls.prefix(40)) }
+        if let pageRes = pageResOpt, pageRes.ok, let arr = pageRes.dataJSON.array {
+            let urls = arr.compactMap(\.string).filter { !$0.isEmpty }.map {
+                VBookDomainOverrideRegistry.rewriteString($0, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
             }
+            if !urls.isEmpty { tocURLs = Array(urls.prefix(40)) }
         }
 
         var chapters: [CatalogItem] = []
         var allTocWavesSucceeded = true
         let isComicWork = (work.kind == .manga || pkg.manifest.metadata.type?.lowercased() == "comic")
 
-        if let tocFile = pkg.manifest.script["toc"] {
+        if let tocFile {
             var pageResults: [(pageIdx: Int, targetTOC: String, ok: Bool, rows: [JSONValue])] = []
-            pageResults.reserveCapacity(tocURLs.count)
+            if let directTocRes = directTocResOpt {
+                pageResults = [(0, bookURL, directTocRes.ok, (directTocRes.ok ? directTocRes.dataJSON.array : nil) ?? [])]
+            } else {
+                pageResults.reserveCapacity(tocURLs.count)
 
-            var waveStart = 0
-            while waveStart < tocURLs.count {
-                let waveEnd = min(waveStart + 4, tocURLs.count)
-                let waveSlice = Array(waveStart..<waveEnd)
-                waveStart = waveEnd
-                let batch = await withTaskGroup(of: (Int, String, Bool, [JSONValue]).self) { group in
-                    for pIdx in waveSlice {
-                        let targetTOC = tocURLs[pIdx]
-                        group.addTask {
-                            let tocRes = await VBookJSRuntime.executeScript(
-                                named: tocFile,
-                                in: pkg,
-                                arguments: [targetTOC],
-                                overrideBaseHost: effectiveHost,
-                                timeoutSeconds: 18.0
-                            )
-                            return (pIdx, targetTOC, tocRes.ok, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [])
+                var waveStart = 0
+                while waveStart < tocURLs.count {
+                    let waveEnd = min(waveStart + 4, tocURLs.count)
+                    let waveSlice = Array(waveStart..<waveEnd)
+                    waveStart = waveEnd
+                    let batch = await withTaskGroup(of: (Int, String, Bool, [JSONValue]).self) { group in
+                        for pIdx in waveSlice {
+                            let targetTOC = tocURLs[pIdx]
+                            group.addTask {
+                                let tocRes = await VBookJSRuntime.executeScript(
+                                    named: tocFile,
+                                    in: pkg,
+                                    arguments: [targetTOC],
+                                    overrideBaseHost: effectiveHost,
+                                    timeoutSeconds: 18.0
+                                )
+                                return (pIdx, targetTOC, tocRes.ok, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [])
+                            }
                         }
+                        var out: [(Int, String, Bool, [JSONValue])] = []
+                        for await r in group { out.append(r) }
+                        return out
                     }
-                    var out: [(Int, String, Bool, [JSONValue])] = []
-                    for await r in group { out.append(r) }
-                    return out
+                    pageResults.append(contentsOf: batch)
                 }
-                pageResults.append(contentsOf: batch)
+                pageResults.sort { $0.pageIdx < $1.pageIdx }
             }
-            pageResults.sort { $0.pageIdx < $1.pageIdx }
             allTocWavesSucceeded = pageResults.allSatisfy(\.ok)
 
             let normBookURL = LiveMangaSourceEngine.normalizedChapterComparisonURL(bookURL)
@@ -4848,7 +5119,9 @@ enum VBookUpstreamEngine {
         let (withoutCTDRM, ctDRMToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(trimmed)
         let noFragment = withoutCTDRM.components(separatedBy: "#").first ?? withoutCTDRM
         let cleanToken: String = {
-            if let spaceJSON = noFragment.range(of: #"\s+[\[\{]"#, options: .regularExpression) {
+            if let rx = trailingJSONBracketRegex,
+               let m = rx.firstMatch(in: noFragment, range: NSRange(noFragment.startIndex..., in: noFragment)),
+               let spaceJSON = Range(m.range, in: noFragment) {
                 return String(noFragment[..<spaceJSON.lowerBound])
             }
             if noFragment.contains(" "),
@@ -4865,6 +5138,9 @@ enum VBookUpstreamEngine {
         return CuuTruyenDRMDescrambler.attachDRM(ctDRMToken, to: upgraded)
     }
 
+    private static let trailingJSONBracketRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\s+[\[\{]"#)
+    private static let cuuTruyenChapterIDRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"/chapters/(\d+)"#)
+
     /// Resolves comic page URLs from `vbook://chap|<zipURL>|<chapURL>`
     static func resolveComicPages(detailSchemeURL: String) async -> [String] {
         guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL),
@@ -4872,7 +5148,7 @@ enum VBookUpstreamEngine {
 
         let lowerChap = chapURL.lowercased()
         if (lowerChap.contains("cuutruyen") || pkg.baseHost.lowercased().contains("cuutruyen")),
-           let rx = try? NSRegularExpression(pattern: #"/chapters/(\d+)"#),
+           let rx = cuuTruyenChapterIDRegex,
            let m = rx.firstMatch(in: chapURL, range: NSRange(chapURL.startIndex..., in: chapURL)),
            let idRange = Range(m.range(at: 1), in: chapURL) {
             let chapID = String(chapURL[idRange])
@@ -5129,15 +5405,34 @@ enum VBookUpstreamEngine {
         return (detailed.title, body)
     }
 
+    private static let novelStripNonContentTagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)<(?:script|style|noscript|iframe)\b[^>]*>.*?</(?:script|style|noscript|iframe)>"#
+    )
+    private static let novelBreakTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+    private static let novelHorizontalRuleRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)<hr\s*/?>"#)
+    private static let novelCloseBlockTagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)</(?:p|div|li|h[1-6]|blockquote|tr|section|article|pre)>"#
+    )
+    private static let novelOpenBlockTagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)<(?:p|div|tr|section|article|pre)\b[^>]*>"#
+    )
+    private static let novelTableCellTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)</?td\b[^>]*>"#)
+    private static let novelStripRemainingTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?is)</?[a-z!/][^>]*>"#)
+
+    private static func replacingRegex(_ rx: NSRegularExpression?, in text: String, with template: String) -> String {
+        guard let rx, !text.isEmpty else { return text }
+        let ns = text as NSString
+        return rx.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: template)
+    }
+
     static func formatNovelHTMLPreservingParagraphs(_ rawHTML: String) -> String {
-        var s = rawHTML
-            .replacingOccurrences(of: #"(?is)<(?:script|style|noscript|iframe)\b[^>]*>.*?</(?:script|style|noscript|iframe)>"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)<hr\s*/?>"#, with: "\n\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)</(?:p|div|li|h[1-6]|blockquote|tr|section|article|pre)>"#, with: "\n\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)<(?:p|div|tr|section|article|pre)\b[^>]*>"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)</?td\b[^>]*>"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?is)</?[a-z!/][^>]*>"#, with: "", options: .regularExpression)
+        var s = replacingRegex(novelStripNonContentTagRegex, in: rawHTML, with: "")
+        s = replacingRegex(novelBreakTagRegex, in: s, with: "\n")
+        s = replacingRegex(novelHorizontalRuleRegex, in: s, with: "\n\n")
+        s = replacingRegex(novelCloseBlockTagRegex, in: s, with: "\n\n")
+        s = replacingRegex(novelOpenBlockTagRegex, in: s, with: "\n")
+        s = replacingRegex(novelTableCellTagRegex, in: s, with: " ")
+        s = replacingRegex(novelStripRemainingTagRegex, in: s, with: "")
         s = MediaFolderGrouper.decodeHTMLEntities(s)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -5544,38 +5839,52 @@ enum VBookUpstreamEngine {
             ("vip4kv2", "4K V2"),
             ("vip4k", "4K V1")
         ]
-        var out: [JSONValue] = []
-        var seen = Set<String>()
+        let refererURL = pageURL.absoluteString
+        let originReferer = "\(scheme)://\(host)/"
+        let hits: [(idx: Int, title: String, sfURL: String)] = await withTaskGroup(of: (Int, String, String)?.self) { group in
+            for (idx, entry) in serverTypes.enumerated() {
+                let serverType = entry.type
+                let serverTitle = entry.title
+                let apiStr = "\(scheme)://\(host)/player/player.php?action=dox_ajax_player&post_id=\(pid)&chapter_st=\(chapterSt)&type=\(serverType)&sv=\(sv)"
+                guard let apiURL = URL(string: apiStr) else { continue }
+                group.addTask {
+                    if Task.isCancelled { return nil }
+                    var req = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.5)
+                    req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                    req.setValue(refererURL, forHTTPHeaderField: "Referer")
+                    MeineFastCDN.applyFastTransport(to: &req)
+                    CloudHTTPAuthRegistry.shared.apply(to: &req)
 
-        for entry in serverTypes {
-            if Task.isCancelled { break }
-            let apiStr = "\(scheme)://\(host)/player/player.php?action=dox_ajax_player&post_id=\(pid)&chapter_st=\(chapterSt)&type=\(entry.type)&sv=\(sv)"
-            guard let apiURL = URL(string: apiStr) else { continue }
-            var req = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.5)
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            req.setValue(pageURL.absoluteString, forHTTPHeaderField: "Referer")
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
+                    guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                          let http = resp as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode),
+                          let body = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                          !body.isEmpty,
+                          let re = hhpandaStreamfreeRegex else { return nil }
 
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  let http = resp as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  let body = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-                  !body.isEmpty else { continue }
-
-            if let re = hhpandaStreamfreeRegex {
-                let ns = body as NSString
-                if let m = re.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)) {
+                    let ns = body as NSString
+                    guard let m = re.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)) else { return nil }
                     let sfURL = ns.substring(with: m.range)
-                    if StreamfreeStreamEngine.isValidStreamfreeEmbedURL(sfURL), seen.insert(sfURL).inserted {
-                        out.append(.object([
-                            "title": .string(entry.title),
-                            "data": .string(sfURL),
-                            "type": .string("webview"),
-                            "headers": .object(["Referer": .string("\(scheme)://\(host)/")])
-                        ]))
-                    }
+                    guard StreamfreeStreamEngine.isValidStreamfreeEmbedURL(sfURL) else { return nil }
+                    return (idx, serverTitle, sfURL)
                 }
             }
+            var collected: [(Int, String, String)] = []
+            for await hit in group {
+                if let hit { collected.append(hit) }
+            }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+
+        var out: [JSONValue] = []
+        var seen = Set<String>()
+        for hit in hits where seen.insert(hit.sfURL).inserted {
+            out.append(.object([
+                "title": .string(hit.title),
+                "data": .string(hit.sfURL),
+                "type": .string("webview"),
+                "headers": .object(["Referer": .string(originReferer)])
+            ]))
         }
         return out
     }
@@ -6009,15 +6318,9 @@ enum VBookUpstreamEngine {
                 }
             }
 
-            if let winIdx = resolvedAtGlobalIndex {
+            if resolvedAtGlobalIndex != nil {
                 if batchEnd < candidateTracks.count {
                     for remTrack in candidateTracks[batchEnd...] {
-                        if let lazyScheme = makeLazyTrackScheme(zipURL: zipURL, effectiveHost: effectiveHost, track: remTrack) {
-                            lazyBackupMirrors.append(lazyScheme)
-                        }
-                    }
-                } else if winIdx + 1 < batchEnd {
-                    for remTrack in candidateTracks[(winIdx + 1)..<batchEnd] {
                         if let lazyScheme = makeLazyTrackScheme(zipURL: zipURL, effectiveHost: effectiveHost, track: remTrack) {
                             lazyBackupMirrors.append(lazyScheme)
                         }
@@ -6074,16 +6377,13 @@ enum VBookUpstreamEngine {
         }
 
         // H1.6 Pre-WebView Native Embed Unwrapper: BEFORE `isExplicitWebView` short-circuits to `prefersWebView: true`,
-        // unwrap Google Drive `/preview`, direct `.mp4`/`.m3u8` URLs, known embed hosts (Streamfree, YouTube, Abyss/Hydrax, StreamC, OK.ru),
-        // AND `UniversalNativeStreamDecryptor` (O(N) P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, JWPlayer/Hls.js & 1-hop nested iframe) to native AVPlayer!
+        // check 0ms inline HTML decryption + direct `.mp4`/`.m3u8` URLs first, then probe Google Drive, known embed hosts
+        // (Streamfree, YouTube, Abyss/Hydrax, StreamVSMov, StreamC, OK.ru), and `UniversalNativeStreamDecryptor` in parallel!
         var attemptedStreamfreeIDs = Set<String>()
+        var seenProbeURLs = Set<String>()
+        var probeItems: [(urlString: String, baseHdrs: [String: String])] = []
+
         for cand in webCandidates.prefix(6) {
-            guard let urlString = extractCandidateInspectableURL(cand) else { continue }
-            if let sfInfo = StreamfreeStreamEngine.extractVideoID(from: urlString) {
-                if !attemptedStreamfreeIDs.insert(sfInfo.id).inserted {
-                    continue
-                }
-            }
             var baseHdrs = cand.headers
             if baseHdrs["Referer"] == nil && baseHdrs["referer"] == nil {
                 if let b = cand.baseURL, !b.isEmpty {
@@ -6093,29 +6393,26 @@ enum VBookUpstreamEngine {
                 }
             }
 
-            // 1) Google Drive `/file/d/<id>/preview`, `/view`, `docs.google.com/...` -> Native DrivePlaybackResolver / DrivePublicResolver
-            if let fileID = DrivePublicResolver.extractFileID(from: urlString), !fileID.isEmpty {
-                let rk = DrivePublicResolver.resourceKey(from: urlString)
-                var driveHdrs = baseHdrs
-                driveHdrs["Referer"] = "https://drive.google.com/"
-                if driveHdrs["User-Agent"] == nil && driveHdrs["user-agent"] == nil {
-                    driveHdrs["User-Agent"] = LiveMangaSourceEngine.browserUA
-                }
-                if let fast = await DrivePlaybackResolver.shared.resolveFastVideoStreams(fileID: fileID, resourceKey: rk),
-                   let best = fast.bestFastOption {
-                    if let reqCookie = best.requiredCookieHeader, !reqCookie.isEmpty {
-                        driveHdrs["Cookie"] = reqCookie
+            // 0) 0ms inline HTML stream decryption (P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, JWPlayer/Hls.js)
+            if let html = cand.html, !html.isEmpty {
+                let baseOrigin = cand.baseURL.flatMap(URL.init(string:)) ?? URL(string: effectiveHost)
+                if let inlineDecrypted = UniversalNativeStreamDecryptor.extractPlayableStreamFromHTML(html, pageURL: baseOrigin),
+                   !inlineDecrypted.streamURL.isEmpty,
+                   !LiveMangaSourceEngine.isBlockedSentinelStreamURL(inlineDecrypted.streamURL) {
+                    var inlineHdrs = baseHdrs
+                    if inlineHdrs["User-Agent"] == nil && inlineHdrs["user-agent"] == nil {
+                        inlineHdrs["User-Agent"] = LiveMangaSourceEngine.browserUA
                     }
-                    let primaryStr = best.url.absoluteString
-                    let extraMirrors = fast.options.map(\.url.absoluteString).filter { $0 != primaryStr }
-                    registerHeaders(driveHdrs, for: primaryStr)
-                    for m in extraMirrors {
-                        registerHeaders(driveHdrs, for: m)
+                    for sub in inlineDecrypted.subtitles where !sub.url.isEmpty {
+                        if !subtitles.contains(where: { $0.url == sub.url }) {
+                            subtitles.append((label: sub.label.isEmpty ? "Phụ đề" : sub.label, url: sub.url))
+                        }
                     }
+                    registerHeaders(inlineHdrs, for: inlineDecrypted.streamURL)
                     return VBookResolvedTrack(
-                        streamURL: primaryStr,
-                        headers: driveHdrs,
-                        mirrors: mergeWithLazyMirrors(extraMirrors, excluding: primaryStr),
+                        streamURL: inlineDecrypted.streamURL,
+                        headers: inlineHdrs,
+                        mirrors: mergeWithLazyMirrors([], excluding: inlineDecrypted.streamURL),
                         mirrorHeaders: mirrorHeaders,
                         subtitles: subtitles,
                         webCandidates: webCandidates,
@@ -6123,26 +6420,17 @@ enum VBookUpstreamEngine {
                         skipMarkers: skipMarkers
                     )
                 }
-                if let dlURL = DrivePublicResolver.directDownload(fileID: fileID, resourceKey: rk) ?? URL(string: urlString) {
-                    let direct = await DrivePublicResolver.resolveDirectPlayableURL(for: dlURL, playIntent: true)
-                    if direct.errorMessage == nil {
-                        let directStr = direct.url.absoluteString
-                        registerHeaders(driveHdrs, for: directStr)
-                        return VBookResolvedTrack(
-                            streamURL: directStr,
-                            headers: driveHdrs,
-                            mirrors: mergeWithLazyMirrors([], excluding: directStr),
-                            mirrorHeaders: mirrorHeaders,
-                            subtitles: subtitles,
-                            webCandidates: webCandidates,
-                            prefersWebView: false,
-                            skipMarkers: skipMarkers
-                        )
-                    }
+            }
+
+            guard let urlString = extractCandidateInspectableURL(cand) else { continue }
+            guard seenProbeURLs.insert(urlString).inserted else { continue }
+            if let sfInfo = StreamfreeStreamEngine.extractVideoID(from: urlString) {
+                if !attemptedStreamfreeIDs.insert(sfInfo.id).inserted {
+                    continue
                 }
             }
 
-            // 2) Direct `.mp4` or `.m3u8` URL wrapped in `type: "webview"` or `<iframe src="...">`
+            // 1) 0ms direct `.mp4` or `.m3u8` URL wrapped in `type: "webview"` or `<iframe src="...">`
             if isDirectPlayableMediaURL(urlString), !LiveMangaSourceEngine.isBlockedSentinelStreamURL(urlString) {
                 var directHdrs = baseHdrs
                 if directHdrs["User-Agent"] == nil && directHdrs["user-agent"] == nil {
@@ -6161,57 +6449,144 @@ enum VBookUpstreamEngine {
                 )
             }
 
-            // 3) Known native embed extractors (Streamfree, YouTube, Abyss/Hydrax, StreamVSMov, StreamC, OK.ru)
-            if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlString, headers: baseHdrs, skipMarkers: skipMarkers),
-               !known.streamURL.isEmpty,
-               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
-                var mergedHdrs = baseHdrs
-                for (k, v) in known.headers where !v.isEmpty {
-                    mergedHdrs[k] = v
-                }
-                for sub in known.subtitles where !sub.url.isEmpty {
-                    if !subtitles.contains(where: { $0.url == sub.url }) {
-                        subtitles.append((label: sub.label.isEmpty ? "Phụ đề" : sub.label, url: sub.url))
-                    }
-                }
-                registerHeaders(mergedHdrs, for: known.streamURL)
-                return VBookResolvedTrack(
-                    streamURL: known.streamURL,
-                    headers: mergedHdrs,
-                    mirrors: mergeWithLazyMirrors([], excluding: known.streamURL),
-                    mirrorHeaders: mirrorHeaders,
-                    subtitles: subtitles,
-                    webCandidates: webCandidates,
-                    prefersWebView: false,
-                    skipMarkers: known.skipMarkers ?? skipMarkers
-                )
+            probeItems.append((urlString: urlString, baseHdrs: baseHdrs))
+        }
+
+        if !probeItems.isEmpty {
+            struct ProbeSubtitle: Sendable {
+                let label: String
+                let url: String
+            }
+            struct ProbeWin: Sendable {
+                let streamURL: String
+                let headers: [String: String]
+                let extraMirrors: [String]
+                let subtitles: [ProbeSubtitle]
+                let skipMarkers: SourceSkipMarkerSpan?
             }
 
-            // 4) Universal Native Stream Decryptor (<300ms HTTP + P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, JWPlayer/Hls.js, 1-hop nested iframe)
-            if !StreamfreeStreamEngine.isStreamfreeURL(urlString),
-               AbyssHydraxStreamEngine.extractSlug(from: urlString) == nil,
-               let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(urlString, headers: baseHdrs),
-               !unwrapped.streamURL.isEmpty,
-               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
-                var mergedHdrs = baseHdrs
-                for (k, v) in unwrapped.headers where !v.isEmpty {
-                    mergedHdrs[k] = v
-                }
-                for sub in unwrapped.subtitles where !sub.url.isEmpty {
-                    if !subtitles.contains(where: { $0.url == sub.url }) {
-                        subtitles.append((label: sub.label.isEmpty ? "Phụ đề" : sub.label, url: sub.url))
+            let currentSkipMarkers = skipMarkers
+            let parallelWin: ProbeWin? = await withTaskGroup(of: ProbeWin?.self) { group in
+                for item in probeItems {
+                    let urlString = item.urlString
+                    let baseHdrs = item.baseHdrs
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+
+                        // 2) Google Drive `/file/d/<id>/preview`, `/view`, `docs.google.com/...` -> Native DrivePlaybackResolver / DrivePublicResolver
+                        if let fileID = DrivePublicResolver.extractFileID(from: urlString), !fileID.isEmpty {
+                            let rk = DrivePublicResolver.resourceKey(from: urlString)
+                            var driveHdrs = baseHdrs
+                            driveHdrs["Referer"] = "https://drive.google.com/"
+                            if driveHdrs["User-Agent"] == nil && driveHdrs["user-agent"] == nil {
+                                driveHdrs["User-Agent"] = LiveMangaSourceEngine.browserUA
+                            }
+                            if let fast = await DrivePlaybackResolver.shared.resolveFastVideoStreams(fileID: fileID, resourceKey: rk),
+                               let best = fast.bestFastOption {
+                                if let reqCookie = best.requiredCookieHeader, !reqCookie.isEmpty {
+                                    driveHdrs["Cookie"] = reqCookie
+                                }
+                                let primaryStr = best.url.absoluteString
+                                let extraMirrors = fast.options.map(\.url.absoluteString).filter { $0 != primaryStr }
+                                return ProbeWin(
+                                    streamURL: primaryStr,
+                                    headers: driveHdrs,
+                                    extraMirrors: extraMirrors,
+                                    subtitles: [],
+                                    skipMarkers: currentSkipMarkers
+                                )
+                            }
+                            if Task.isCancelled { return nil }
+                            if let dlURL = DrivePublicResolver.directDownload(fileID: fileID, resourceKey: rk) ?? URL(string: urlString) {
+                                let direct = await DrivePublicResolver.resolveDirectPlayableURL(for: dlURL, playIntent: true)
+                                if direct.errorMessage == nil {
+                                    return ProbeWin(
+                                        streamURL: direct.url.absoluteString,
+                                        headers: driveHdrs,
+                                        extraMirrors: [],
+                                        subtitles: [],
+                                        skipMarkers: currentSkipMarkers
+                                    )
+                                }
+                            }
+                        }
+                        if Task.isCancelled { return nil }
+
+                        // 3) Known native embed extractors (Streamfree, YouTube, Abyss/Hydrax, StreamVSMov, StreamC, OK.ru)
+                        if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(urlString, headers: baseHdrs, skipMarkers: currentSkipMarkers),
+                           !known.streamURL.isEmpty,
+                           !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
+                            var mergedHdrs = baseHdrs
+                            for (k, v) in known.headers where !v.isEmpty {
+                                mergedHdrs[k] = v
+                            }
+                            let subs = known.subtitles.filter { !$0.url.isEmpty }.map {
+                                ProbeSubtitle(label: $0.label.isEmpty ? "Phụ đề" : $0.label, url: $0.url)
+                            }
+                            return ProbeWin(
+                                streamURL: known.streamURL,
+                                headers: mergedHdrs,
+                                extraMirrors: [],
+                                subtitles: subs,
+                                skipMarkers: known.skipMarkers ?? currentSkipMarkers
+                            )
+                        }
+                        if Task.isCancelled { return nil }
+
+                        // 4) Universal Native Stream Decryptor (<300ms HTTP + P.A.C.K.E.R, Hunter, MacCMS `player_aaaa`, CryptoJS AES, JWPlayer/Hls.js, 1-hop nested iframe)
+                        // Guard against pure WebKit MSE/EME hosts so we never stall on un-unwrapable embeds.
+                        if !UniversalNativeStreamDecryptor.isMSEOnlyWebEmbedHost(urlString),
+                           !StreamfreeStreamEngine.isStreamfreeURL(urlString),
+                           AbyssHydraxStreamEngine.extractSlug(from: urlString) == nil,
+                           let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(urlString, headers: baseHdrs),
+                           !unwrapped.streamURL.isEmpty,
+                           !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
+                            var mergedHdrs = baseHdrs
+                            for (k, v) in unwrapped.headers where !v.isEmpty {
+                                mergedHdrs[k] = v
+                            }
+                            let subs = unwrapped.subtitles.filter { !$0.url.isEmpty }.map {
+                                ProbeSubtitle(label: $0.label.isEmpty ? "Phụ đề" : $0.label, url: $0.url)
+                            }
+                            return ProbeWin(
+                                streamURL: unwrapped.streamURL,
+                                headers: mergedHdrs,
+                                extraMirrors: [],
+                                subtitles: subs,
+                                skipMarkers: currentSkipMarkers
+                            )
+                        }
+                        return nil
                     }
                 }
-                registerHeaders(mergedHdrs, for: unwrapped.streamURL)
+                for await win in group {
+                    if let win {
+                        group.cancelAll()
+                        return win
+                    }
+                }
+                return nil
+            }
+
+            if let win = parallelWin {
+                registerHeaders(win.headers, for: win.streamURL)
+                for m in win.extraMirrors {
+                    registerHeaders(win.headers, for: m)
+                }
+                for sub in win.subtitles where !sub.url.isEmpty {
+                    if !subtitles.contains(where: { $0.url == sub.url }) {
+                        subtitles.append((label: sub.label, url: sub.url))
+                    }
+                }
                 return VBookResolvedTrack(
-                    streamURL: unwrapped.streamURL,
-                    headers: mergedHdrs,
-                    mirrors: mergeWithLazyMirrors([], excluding: unwrapped.streamURL),
+                    streamURL: win.streamURL,
+                    headers: win.headers,
+                    mirrors: mergeWithLazyMirrors(win.extraMirrors, excluding: win.streamURL),
                     mirrorHeaders: mirrorHeaders,
                     subtitles: subtitles,
                     webCandidates: webCandidates,
                     prefersWebView: false,
-                    skipMarkers: skipMarkers
+                    skipMarkers: win.skipMarkers
                 )
             }
         }

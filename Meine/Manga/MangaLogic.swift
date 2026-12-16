@@ -394,6 +394,7 @@ actor MangaPageDownloadCoordinator {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
+        MeineFastCDN.applyFastTransport(to: &req)
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
@@ -761,6 +762,7 @@ actor MangaRingBufferCache {
     private var lastAnchorIndex: Int = 0
     private var aspectRatios: [Int: CGFloat] = [:]
     private var inFlight: [Int: (token: UUID, task: Task<DecodedMangaPage?, Never>, cropped: Bool)] = [:]
+    private var rawPrefetchTasks: [Int: (token: UUID, task: Task<Void, Never>)] = [:]
     private var targetPixelWidth: Int = 1440
     private var configuredPrefetchAhead: Int = MangaRingBufferCache.prefetchAhead
     private var isMegaStripChapter: Bool = false
@@ -778,8 +780,14 @@ actor MangaRingBufferCache {
         isMegaStripChapter ? 2 : Self.maxConcurrentDecodes
     }
 
+    /// Maximum pages ahead to decode into live in-RAM bitmaps (tightened to 1 in mega-strip mode to bound RAM).
     private var effectivePrefetchAhead: Int {
         isMegaStripChapter ? 1 : configuredPrefetchAhead
+    }
+
+    /// Maximum pages ahead to download raw compressed bytes into `MangaPageDiskCache` (decoupled from bitmap cap!).
+    private var effectiveRawPrefetchAhead: Int {
+        isMegaStripChapter ? max(configuredPrefetchAhead, 4) : configuredPrefetchAhead
     }
 
     private var effectiveRetainBehind: Int {
@@ -802,7 +810,8 @@ actor MangaRingBufferCache {
             aspectRatios[index] = page.aspectRatio
         }
         if !wasMegaStrip && isMegaStripChapter {
-            // Immediately tighten ring window & cancel distant prefetches so 4 mega-strips never decode 552 MB at once!
+            // Immediately tighten decoded bitmap ring window & cancel distant bitmap decodes so 4 mega-strips never decode 552 MB at once,
+            // while keeping raw byte downloads prefetching ahead into disk cache!
             let count = max(1, totalPages())
             let anchor = min(max(lastAnchorIndex, 0), count - 1)
             let low = max(0, anchor - 1)
@@ -818,6 +827,7 @@ actor MangaRingBufferCache {
                 entry.task.cancel()
                 inFlight.removeValue(forKey: key)
             }
+            scheduleRawDiskPrefetch(around: anchor, decodedHigh: high, count: count)
         }
         enforceMemoryBudget(anchor: lastAnchorIndex)
     }
@@ -848,8 +858,40 @@ actor MangaRingBufferCache {
         syncMirror.getRatio(at: index)
     }
 
-    /// Quietly downloads the first 1–2 chapter pages into `MangaPageDiskCache` via `MangaPageDownloadCoordinator`
-    /// so tapping Read immediately promotes or reuses the same network request!
+    private nonisolated static func prewarmSingleRawPage(_ rawURL: String, highPriority: Bool) async {
+        guard !Task.isCancelled else { return }
+        if rawURL.lowercased().hasPrefix("data:image/") {
+            return
+        }
+        if VBookUpstreamEngine.isVBookImageScriptURL(rawURL) {
+            if let diskData = MangaPageDiskCache.read(for: rawURL),
+               MangaPageDiskCache.isValidImageData(diskData) {
+                return
+            }
+            if let data = await VBookUpstreamEngine.decodeVBookImageScriptURL(rawURL),
+               !Task.isCancelled,
+               MangaPageDiskCache.isValidImageData(data) {
+                MangaPageDiskCache.write(data, for: rawURL)
+            }
+            return
+        }
+        let (cleanURLString, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
+        guard !cleanURLString.isEmpty,
+              !LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
+              let url = MediaLocator.url(for: cleanURLString),
+              !url.isFileURL,
+              MangaPageDiskCache.read(for: cleanURLString) == nil else { return }
+        if let data = await MangaPageDownloadCoordinator.shared.fetch(
+            urlString: cleanURLString,
+            url: url,
+            highPriority: highPriority
+        ), !Task.isCancelled {
+            MangaPageDiskCache.write(data, for: cleanURLString)
+        }
+    }
+
+    /// Quietly downloads the first chapter pages (including `vbook-img://` scrambled/custom-header pages)
+    /// into `MangaPageDiskCache` so tapping Read immediately promotes or reuses the same work!
     nonisolated static func prewarmLeadingPages(urls: [String], count: Int = 4) {
         let slice = Array(urls.prefix(max(1, min(count, 6))))
         guard !slice.isEmpty else { return }
@@ -857,19 +899,7 @@ actor MangaRingBufferCache {
             await withTaskGroup(of: Void.self) { group in
                 for (idx, rawURL) in slice.enumerated() {
                     group.addTask {
-                        guard !Task.isCancelled else { return }
-                        let (cleanURLString, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
-                        guard !cleanURLString.isEmpty,
-                              let url = MediaLocator.url(for: cleanURLString),
-                              !url.isFileURL,
-                              MangaPageDiskCache.read(for: cleanURLString) == nil else { return }
-                        if let data = await MangaPageDownloadCoordinator.shared.fetch(
-                            urlString: cleanURLString,
-                            url: url,
-                            highPriority: idx < 2
-                        ) {
-                            MangaPageDiskCache.write(data, for: cleanURLString)
-                        }
+                        await Self.prewarmSingleRawPage(rawURL, highPriority: idx < 2)
                     }
                 }
             }
@@ -979,7 +1009,8 @@ actor MangaRingBufferCache {
     }
 
     /// Prefetches the current visible page FIRST (high priority, preventing visible-page starvation!),
-    /// followed by configurable lookahead pages, and evicts pages outside the ring window or byte budget.
+    /// followed by configurable lookahead pages (decoupling raw byte network prefetch from bitmap decode cap
+    /// in mega-strip mode), and evicts pages outside the ring window or byte budget.
     func updateWindow(around current: Int, autoCrop: Bool) {
         let count = totalPages()
         guard count > 0 else { return }
@@ -1015,6 +1046,38 @@ actor MangaRingBufferCache {
                 }
             }
         }
+
+        scheduleRawDiskPrefetch(around: safe, decodedHigh: high, count: count)
+    }
+
+    /// Downloads raw compressed image bytes ahead into `MangaPageDiskCache` beyond the decoded bitmap cap
+    /// so mega-strip chapters never stall on HTTP when scrolling forward while RAM stays tightly bounded!
+    private func scheduleRawDiskPrefetch(around safe: Int, decodedHigh: Int, count: Int) {
+        let rawHigh = min(count - 1, safe + effectiveRawPrefetchAhead)
+        let rawRange = (decodedHigh + 1)...max(decodedHigh + 1, rawHigh)
+        for (key, entry) in rawPrefetchTasks where key <= decodedHigh || key > rawHigh {
+            entry.task.cancel()
+            rawPrefetchTasks.removeValue(forKey: key)
+        }
+        guard pdfURL == nil, archiveURL == nil, decodedHigh < rawHigh else { return }
+        for idx in rawRange where idx <= rawHigh && pageURLs.indices.contains(idx) {
+            if decoded[idx] != nil || inFlight[idx] != nil || rawPrefetchTasks[idx] != nil {
+                continue
+            }
+            let rawURL = pageURLs[idx]
+            let token = UUID()
+            let task = Task.detached(priority: .utility) { [weak self] in
+                await Self.prewarmSingleRawPage(rawURL, highPriority: false)
+                await self?.finishRawPrefetch(at: idx, token: token)
+            }
+            rawPrefetchTasks[idx] = (token, task)
+        }
+    }
+
+    private func finishRawPrefetch(at index: Int, token: UUID) {
+        if rawPrefetchTasks[index]?.token == token {
+            rawPrefetchTasks.removeValue(forKey: index)
+        }
     }
 
     /// Evicts all in-memory decoded images for chapters far from the active viewport or on memory pressure.
@@ -1024,6 +1087,8 @@ actor MangaRingBufferCache {
         syncMirror.removeAll(clearRatios: false)
         for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
+        for entry in rawPrefetchTasks.values { entry.task.cancel() }
+        rawPrefetchTasks.removeAll()
     }
 
     private func storePrefetched(_ page: DecodedMangaPage?, at index: Int, token: UUID, autoCrop: Bool) {
@@ -1271,9 +1336,29 @@ actor MangaRingBufferCache {
         let scale: CGFloat = (CGFloat(pw) <= targetWidthPx * 1.25) ? 1.0 : (targetWidthPx / CGFloat(pw))
         let outW = max(1, Int((CGFloat(pw) * scale).rounded()))
         let outH = max(1, Int((CGFloat(ph) * scale).rounded()))
+
+        // Fast path for standard unscaled pages (`scale == 1.0 && outH <= 4096`):
+        // Skip redundant software `CGContext` blit; decode directly via hardware-accelerated `preparingForDisplay()`!
+        if scale == 1.0 && outH <= tileMaxPx {
+            let directResult: DecodedMangaPage = autoreleasepool {
+                let rawUI = UIImage(cgImage: sourceCG)
+                let readyUI = rawUI.preparingForDisplay() ?? rawUI
+                let readyCG = readyUI.cgImage ?? sourceCG
+                return DecodedMangaPage(
+                    pixelWidth: pw,
+                    pixelHeight: ph,
+                    tiles: [readyUI],
+                    tilePixelHeights: [ph],
+                    estimatedBytes: max(1, readyCG.bytesPerRow * readyCG.height)
+                )
+            }
+            lazyCG = nil
+            return directResult
+        }
+
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-        // Single standard page (`outH <= 4096`): render into one independent sRGB bitmap context
+        // Single scaled page (`scale < 1.0 && outH <= 4096`): render into one independent sRGB bitmap context
         if outH <= tileMaxPx {
             let singleResult: DecodedMangaPage? = autoreleasepool {
                 guard let ctx = CGContext(
