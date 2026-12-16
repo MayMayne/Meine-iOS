@@ -2155,8 +2155,26 @@ enum LyricParser {
             let matches = lineRegex?.matches(in: line, range: range) ?? []
             guard let last = matches.last else { continue }
             let textStart = last.range.location + last.range.length
-            let rawText = ns.substring(from: textStart).trimmingCharacters(in: .whitespaces)
+            var rawText = ns.substring(from: textStart).trimmingCharacters(in: .whitespaces)
             guard !rawText.isEmpty else { continue }
+
+            // Strip Paxsenix / Apple multi-person ELRC speaker tags (`v1:`, `v2:`, `v1000:`, `bg:`) so they aren't sung as words
+            var explicitAgent: String? = nil
+            var explicitRole: LyricAgentRole = .primary
+            if let colonIdx = rawText.firstIndex(of: ":") {
+                let head = rawText[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+                let isVoiceTag = head == "bg" || (head.hasPrefix("v") && head.dropFirst().allSatisfy(\.isNumber) && head.count <= 6)
+                if isVoiceTag {
+                    explicitAgent = head
+                    if head == "v2" || head == "bg" {
+                        explicitRole = .secondary
+                    } else if head == "v1000" || head == "v3" {
+                        explicitRole = .chorus
+                    }
+                    rawText = String(rawText[rawText.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+                    guard !rawText.isEmpty else { continue }
+                }
+            }
 
             // Detect real Enhanced LRC `<mm:ss.xx>` word timings ONLY when explicitly present.
             let lineTimes = matches.map {
@@ -2187,15 +2205,32 @@ enum LyricParser {
                         }
                         appendWord(to: &enhancedWords, time: wt, endTime: nextWT, rawToken: token)
                     }
+                    enforceVietnameseMonosyllableSpaces(&enhancedWords)
                     let cleanText = enhancedWords.isEmpty
                         ? rawText
                         : enhancedWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
-                    lines.append(LyricLine(id: lines.count, time: lineTime, endTime: nil, text: cleanText, words: enhancedWords))
+                    lines.append(LyricLine(
+                        id: lines.count,
+                        time: lineTime,
+                        endTime: nil,
+                        text: cleanText,
+                        words: enhancedWords,
+                        agent: explicitAgent,
+                        agentRole: explicitRole
+                    ))
                 }
             } else {
                 for lineTime in lineTimes {
                     // IMPORTANT: Standard LRC has NO word timings (`words: []`) so UI renders pure sentence/line sync!
-                    lines.append(LyricLine(id: lines.count, time: lineTime, endTime: nil, text: rawText, words: []))
+                    lines.append(LyricLine(
+                        id: lines.count,
+                        time: lineTime,
+                        endTime: nil,
+                        text: rawText,
+                        words: [],
+                        agent: explicitAgent,
+                        agentRole: explicitRole
+                    ))
                 }
             }
         }
@@ -2613,11 +2648,9 @@ enum LyricParser {
             resolved.append(LyricWord(time: item.time, endTime: item.endTime, text: item.text, trailingSpace: hasSpace))
         }
 
-        // In minified `itunes:timing="Word"` TTML where XML omitted all inter-span spaces, infer spaces between Latin/Vietnamese words
-        if inferMinifiedWordSpaces,
-           resolved.count >= 2,
-           !resolved.dropLast().contains(where: \.trailingSpace) {
-            for idx in 0..<(resolved.count - 1) {
+        // In `itunes:timing="Word"` TTML where XML omitted inter-span spaces on any adjacent word pair, infer spaces per-pair
+        if inferMinifiedWordSpaces, resolved.count >= 2 {
+            for idx in 0..<(resolved.count - 1) where !resolved[idx].trailingSpace {
                 let lhs = resolved[idx].text
                 let rhs = resolved[idx + 1].text
                 if isLatinOrVietnameseWordToken(lhs)
@@ -2629,7 +2662,43 @@ enum LyricParser {
             }
         }
 
+        enforceVietnameseMonosyllableSpaces(&resolved)
         return resolved
+    }
+
+    private static let uniqueVietnameseChars: Set<Character> = Set("ăâđêôơưĂÂĐÊÔƠƯ")
+    private static let vietnameseConsonantOnsets: Set<Character> = Set("bcdđghklmnpqrstvxBCDĐGHKLMNPQRSTVX")
+
+    fileprivate static func containsUniqueVietnameseDiacritic(_ text: String) -> Bool {
+        for ch in text {
+            if uniqueVietnameseChars.contains(ch) { return true }
+            for sc in ch.unicodeScalars where (0x1EA0...0x1EF9).contains(sc.value) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Vietnamese orthographic words are strictly space-separated monosyllables. When a line is uniquely Vietnamese
+    /// and an upstream TTML/KRC/QRC/YRC/ELRC payload omitted whitespace between a letter-ending syllable and a
+    /// consonant-onset next syllable (e.g. `"xa"` + `"rời"`), restore `trailingSpace = true` while leaving English
+    /// `part="true"` splits, CJK, and vowel-onset Vietnamese melismas (`"ngư"` + `"ời"`) untouched.
+    static func enforceVietnameseMonosyllableSpaces(_ words: inout [LyricWord]) {
+        guard words.count >= 2,
+              words.contains(where: { containsUniqueVietnameseDiacritic($0.text) }) else {
+            return
+        }
+        for idx in 0..<(words.count - 1) where !words[idx].trailingSpace {
+            let lhs = words[idx].text
+            let rhs = words[idx + 1].text
+            guard let lastChar = lhs.last, lastChar.isLetter,
+                  let firstChar = rhs.first, vietnameseConsonantOnsets.contains(firstChar),
+                  !prevBoundaryBlocksSpace(lhs),
+                  !nextBoundaryBlocksSpace(rhs) else {
+                continue
+            }
+            words[idx].trailingSpace = true
+        }
     }
 
     fileprivate static func hasMatchingOuterParentheses(_ s: String) -> (open: Character, close: Character)? {
@@ -3838,13 +3907,15 @@ enum LyricParser {
     }
 
     private static func resolveWordEndTimes(_ words: [LyricWord], lineEnd: Double) -> [LyricWord] {
-        words.enumerated().map { wIdx, w in
+        var resolved: [LyricWord] = words.enumerated().map { wIdx, w in
             if let existingEnd = w.endTime, existingEnd > w.time {
                 return w
             }
             let fallbackEnd = wIdx + 1 < words.count ? words[wIdx + 1].time : lineEnd
             return LyricWord(time: w.time, endTime: max(w.time + 0.08, fallbackEnd), text: w.text, trailingSpace: w.trailingSpace)
         }
+        enforceVietnameseMonosyllableSpaces(&resolved)
+        return resolved
     }
 
     private static func finalizeOrder(_ raw: [LyricLine], mergeBilingual: Bool) -> [LyricLine] {
@@ -4667,12 +4738,25 @@ enum LyricsAPIResolver {
             return trimmed.isEmpty ? nil : trimmed
         }
 
+        let lower = rawText.lowercased()
+        let isTTML = lower.contains("<tt") && lower.contains("</tt>")
+        if !isTTML && (
+            lower.hasPrefix("<!doctype")
+            || lower.hasPrefix("<html")
+            || lower.contains("<title>just a moment")
+            || lower.contains("attention required! | cloudflare")
+            || lower == "404 page not found"
+            || lower.hasPrefix("{\"error\"")
+        ) {
+            return nil
+        }
+
         if !rawText.hasPrefix("{") && !rawText.hasPrefix("[") {
             return rawText
         }
 
         guard let jsonObj = try? JSONSerialization.jsonObject(with: data) else {
-            return rawText
+            return nil
         }
 
         func cleanNonEmpty(_ value: Any?) -> String? {

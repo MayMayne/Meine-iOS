@@ -67,14 +67,27 @@ enum HLSAdCleaner {
         }
         let ext = url.pathExtension.lowercased()
         if ext == "m3u8" || ext == "m3u" { return true }
-        // Ignore `#fragment` (e.g. `video.mp4#.m3u8` from nartodrama must NOT be misclassified as HLS!)
-        let noFragment = url.absoluteString.split(separator: "#", maxSplits: 1).first.map(String.init) ?? url.absoluteString
-        let lower = noFragment.lowercased()
-        if lower.contains(".m3u8") { return true }
         let pathLower = url.path.lowercased()
-        if pathLower.hasSuffix(".m3u") || pathLower.contains(".m3u8/") { return true }
-        if let q = url.query?.lowercased(), (q.contains("format=m3u8") || q.contains("type=m3u8")) {
+        if pathLower.contains(".m3u8") || pathLower.hasSuffix(".m3u") || pathLower.contains("/m3u8/") {
             return true
+        }
+        if let q = url.query?.lowercased() {
+            if q.contains("format=m3u8") || q.contains("type=m3u8") {
+                return true
+            }
+            // Allow stream/proxy endpoints carrying an encoded .m3u8 target, while excluding HTML /player or /embed wrappers
+            // (e.g. `https://player.phimapi.com/player/?url=https://.../index.m3u8`).
+            let hostLower = (url.host ?? "").lowercased()
+            let isHTMLPlayerWrapper = hostLower.hasPrefix("player.")
+                || pathLower.contains("/player")
+                || pathLower.contains("/embed")
+                || pathLower.hasSuffix(".html")
+                || pathLower.hasSuffix(".htm")
+            if !isHTMLPlayerWrapper,
+               (q.contains(".m3u8") || q.contains("%2em3u8")),
+               (pathLower.contains("proxy") || pathLower.contains("hls") || pathLower.contains("stream") || pathLower.contains("playlist")) {
+                return true
+            }
         }
         return false
     }
@@ -1246,6 +1259,23 @@ final class HLSHotSegmentCache: @unchecked Sendable {
                 if let removed = segments.removeValue(forKey: oldestKey) {
                     totalBytes = max(0, totalBytes - removed.data.count)
                 }
+            }
+        }
+    }
+
+    func trimForThermalPressure(keepMaxSegments: Int = 2) {
+        let cap = max(0, keepMaxSegments)
+        lock.withLock {
+            while segments.count > cap, !lruOrder.isEmpty {
+                let oldestKey = lruOrder.removeFirst()
+                if let removed = segments.removeValue(forKey: oldestKey) {
+                    totalBytes = max(0, totalBytes - removed.data.count)
+                }
+            }
+            if cap == 0 {
+                segments.removeAll()
+                lruOrder.removeAll()
+                totalBytes = 0
             }
         }
     }
@@ -2885,6 +2915,13 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             }
             return nil
         }
+
+        func clearDecodedCache() {
+            cacheLock.withLock {
+                decodedCache.removeAll()
+                cachedBytes = 0
+            }
+        }
     }
 
     private let queue = DispatchQueue(label: "app.meine.hls.proxy", qos: .userInitiated)
@@ -2903,6 +2940,18 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: "meine.hls.ad.sigs") as? [String: [String]] {
             for (k, v) in saved { learnedSignaturesByHost[k] = Set(v) }
+        }
+    }
+
+    func purgeDecodedCaches() {
+        let sessions: [StreamfreeSession] = stateLock.withLock {
+            let now = Date()
+            inlinePlaylists = inlinePlaylists.filter { now.timeIntervalSince($0.value.touchedAt) < 1800 }
+            streamfreeSessions = streamfreeSessions.filter { now.timeIntervalSince($0.value.touchedAt) < 1800 }
+            return Array(streamfreeSessions.values)
+        }
+        for s in sessions {
+            s.clearDecodedCache()
         }
     }
 
@@ -3957,6 +4006,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var segmentBytesForwarded: Int64 = 0
         /// Fake image/HTML header bytes stripped before MPEG-TS sync byte 0x47 (must be added to Range resume offset!).
         var strippedPrefixBytes: Int64 = 0
+        /// Optional exact payload byte cap (e.g. PNG `tsDa` chunk length excluding trailing 16-byte PNG CRC32 + IEND trailer).
+        var maxStrippedPayloadBytes: Int64? = nil
         var expectedBodyLength: Int64? = nil
         var isSuspended = false
         var isInspectingHTMLOrError = false
@@ -4299,7 +4350,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             relay: ActiveRelay,
             sniffBytes: Data?,
             forcedContentType: String? = nil,
-            strippedPrefixBytes: Int = 0
+            strippedPrefixBytes: Int = 0,
+            exactContentLength: Int64? = nil
         ) -> Data {
             let statusReason = LocalMediaHeaderProxy.asciiHTTPReasonPhrase(for: http.statusCode)
             var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
@@ -4347,12 +4399,20 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
             let forwardHeaders = ["Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
             var hasAcceptRanges = false
+            var wroteContentLength = false
+            if let exactContentLength, exactContentLength > 0 {
+                headerLines.append("Content-Length: \(exactContentLength)")
+                wroteContentLength = true
+            }
             for key in forwardHeaders {
                 if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
                     let lk = key.lowercased()
+                    if lk == "content-length" && wroteContentLength {
+                        continue
+                    }
                     if strippedPrefixBytes > 0 && lk == "content-length", let cl = Int64(val), cl > Int64(strippedPrefixBytes) {
                         headerLines.append("Content-Length: \(cl - Int64(strippedPrefixBytes))")
-                    } else if strippedPrefixBytes > 0 && (lk == "content-range" || lk == "accept-ranges") {
+                    } else if (strippedPrefixBytes > 0 || exactContentLength != nil) && (lk == "content-range" || lk == "accept-ranges") {
                         continue
                     } else {
                         headerLines.append("\(key): \(val)")
@@ -4360,7 +4420,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     }
                 }
             }
-            if strippedPrefixBytes > 0 {
+            if strippedPrefixBytes > 0 || exactContentLength != nil {
                 headerLines.append("Accept-Ranges: none")
             } else if !hasAcceptRanges {
                 headerLines.append("Accept-Ranges: bytes")
@@ -4451,12 +4511,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         || LocalMediaHeaderProxy.isDisguisedSegmentExtension(relay.upstream)
                         || (http.url.map { LocalMediaHeaderProxy.isDisguisedSegmentExtension($0) } ?? false)
                     )
-                    let tsOffset = (disguised && startsAtZero)
-                        ? LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: buffered)
+                    let tsSlice = (disguised && startsAtZero)
+                        ? LocalMediaHeaderProxy.detectDisguisedMPEGTSSlice(in: buffered)
                         : nil
+                    let tsOffset = tsSlice?.offset
                     let expectedLen = relay.expectedBodyLength ?? Int64.max
                     let reachedExpected = Int64(buffered.count) >= expectedLen
-                    if disguised && tsOffset == nil && buffered.count < 8_192 && !reachedExpected {
+                    let maxSniffWindow = LocalMediaHeaderProxy.hasBinaryImageMagicPrefix(buffered) ? 131_072 : 8_192
+                    if disguised && tsOffset == nil && buffered.count < maxSniffWindow && !reachedExpected {
                         if rawCT.contains("text/html") && buffered.count >= 64 && Self.looksLikeHTMLPagePrefix(buffered) {
                             relay.finished = true
                             relay.sniffBuffer.removeAll(keepingCapacity: false)
@@ -4480,6 +4542,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     relay.headersSent = true
                     var forcedCT: String? = nil
                     var stripped = 0
+                    var exactOutLen: Int64? = nil
                     outgoingData = buffered
                     if let fastSniffedCT {
                         forcedCT = fastSniffedCT
@@ -4489,6 +4552,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                             outgoingData = buffered.subdata(in: tsOffset..<buffered.count)
                             stripped = tsOffset
                             relay.strippedPrefixBytes = Int64(stripped)
+                        }
+                        if let exactPayload = tsSlice?.length, exactPayload > 0 {
+                            exactOutLen = Int64(exactPayload)
+                            relay.maxStrippedPayloadBytes = Int64(exactPayload)
+                            if outgoingData.count > exactPayload {
+                                outgoingData = outgoingData.prefix(exactPayload)
+                            }
                         }
                     } else if relay.isSegmentRelay || relay.isEncryptedSegment {
                         forcedCT = LocalMediaHeaderProxy.normalizeSegmentMimeType(
@@ -4501,7 +4571,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         relay: relay,
                         sniffBytes: outgoingData,
                         forcedContentType: forcedCT,
-                        strippedPrefixBytes: stripped
+                        strippedPrefixBytes: stripped,
+                        exactContentLength: exactOutLen
                     )
                 } else {
                     relay.headersSent = true
@@ -4510,6 +4581,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         relay: relay,
                         sniffBytes: outgoingData
                     )
+                }
+            } else if let maxPay = relay.maxStrippedPayloadBytes {
+                let remaining = max(Int64(0), maxPay - relay.segmentBytesForwarded)
+                if remaining <= 0 {
+                    relay.lock.unlock()
+                    return
+                }
+                if Int64(outgoingData.count) > remaining {
+                    outgoingData = outgoingData.prefix(Int(remaining))
                 }
             }
             relay.segmentBytesForwarded += Int64(outgoingData.count)
@@ -4573,12 +4653,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let segForwarded = relay.segmentBytesForwarded
             let totalForwarded = relay.priorBytesForwarded + segForwarded
             let expectedLen = relay.expectedBodyLength
+            let strippedBytes = relay.strippedPrefixBytes
+            let maxStrippedPay = relay.maxStrippedPayloadBytes
             let isDriveUpstream = DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream)
                 || (relay.upstream.host?.lowercased().contains("googleusercontent.com") ?? false)
-            // Only mid-stream Range-resume bounded VOD / Drive streams (NEVER live unbounded IPTV TS streams!).
+            // Only mid-stream Range-resume bounded VOD / Drive streams (NEVER live unbounded IPTV TS streams or cleanly finished segments!).
             let hasRemainingExpectedBytes: Bool = {
+                if !isDriveUpstream && relay.isSegmentRelay && error == nil {
+                    return false
+                }
+                if let maxStrippedPay, maxStrippedPay > 0 {
+                    return totalForwarded < maxStrippedPay
+                }
                 if let expectedLen, expectedLen > 0 {
-                    return totalForwarded < expectedLen
+                    let effectiveExpected = max(Int64(0), expectedLen - strippedBytes)
+                    return totalForwarded < effectiveExpected
                 }
                 return isDriveUpstream && error != nil
             }()
@@ -4749,18 +4838,26 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     var bodyData = pendingSniff
                     var forcedCT: String? = nil
                     var stripped = 0
+                    var exactOutLen: Int64? = nil
                     if !pendingSniff.isEmpty {
                         if !relay.isEncryptedSegment,
                            LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader),
                            let sniffed = LocalMediaHeaderProxy.sniffMediaSegmentContentType(pendingSniff, fallbackURL: httpResp.url ?? relay.upstream) {
                             forcedCT = sniffed
                         } else if !relay.isEncryptedSegment,
-                                  let tsOffset = LocalMediaHeaderProxy.detectDisguisedMPEGTSOffset(in: pendingSniff) {
+                                  let tsSlice = LocalMediaHeaderProxy.detectDisguisedMPEGTSSlice(in: pendingSniff) {
+                            let tsOffset = tsSlice.offset
                             forcedCT = "video/mp2t"
                             if tsOffset > 0 && tsOffset < pendingSniff.count {
                                 bodyData = pendingSniff.subdata(in: tsOffset..<pendingSniff.count)
                                 stripped = tsOffset
                                 relay.strippedPrefixBytes = Int64(stripped)
+                            }
+                            if let exactPayload = tsSlice.length, exactPayload > 0 {
+                                if bodyData.count > exactPayload {
+                                    bodyData = bodyData.prefix(exactPayload)
+                                }
+                                exactOutLen = Int64(bodyData.count)
                             }
                         }
                     }
@@ -4769,7 +4866,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         relay: relay,
                         sniffBytes: bodyData.isEmpty ? nil : bodyData,
                         forcedContentType: forcedCT,
-                        strippedPrefixBytes: stripped
+                        strippedPrefixBytes: stripped,
+                        exactContentLength: exactOutLen
                     )
                     if !bodyData.isEmpty { packet.append(bodyData) }
                     relay.sessionBox.sendQueue.async {
@@ -4987,12 +5085,26 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         return !ext.isEmpty && disguisedSegmentExtensions.contains(ext)
     }
 
+    static func hasBinaryImageMagicPrefix(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { rawBuf -> Bool in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            if ptr[0] == 0x89 && ptr[1] == 0x50 && ptr[2] == 0x4E && ptr[3] == 0x47 { return true } // PNG
+            if ptr[0] == 0xFF && ptr[1] == 0xD8 && ptr[2] == 0xFF { return true } // JPEG
+            if ptr[0] == 0x47 && ptr[1] == 0x49 && ptr[2] == 0x46 && ptr[3] == 0x38 { return true } // GIF8
+            if ptr[0] == 0x52 && ptr[1] == 0x49 && ptr[2] == 0x46 && ptr[3] == 0x46 { return true } // RIFF/WEBP
+            if ptr[0] == 0x42 && ptr[1] == 0x4D { return true } // BMP
+            return false
+        }
+    }
+
     /// Detects MPEG-TS sync packets (`0x47` repeated across 4 consecutive 188-byte packets) inside a disguised `.png`/`.jpg`/`.html`
-    /// HLS segment and returns the byte offset where valid MPEG-TS begins (`0` if pure TS with fake Content-Type, `>0` if fake header prepended).
-    static func detectDisguisedMPEGTSOffset(in data: Data) -> Int? {
+    /// HLS segment — including full PNG polyglot `tsDa` chunks (`alostream`, `ibyteimg`, `tiktokcdn`) and post-`IEND` payloads up to 128 KB —
+    /// returning `(offset, optionalExactPayloadLength)`.
+    static func detectDisguisedMPEGTSSlice(in data: Data) -> (offset: Int, length: Int?)? {
         let count = data.count
         guard count >= 565 else { return nil }
-        return data.withUnsafeBytes { rawBuf -> Int? in
+        return data.withUnsafeBytes { rawBuf -> (offset: Int, length: Int?)? in
             guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             // Never strip ISO-BMFF MP4/fMP4 (`ftyp` / `styp` / `moof`) or Matroska/WebM (`1A 45 DF A3`) containers!
             if count >= 8 {
@@ -5004,8 +5116,55 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 if ptr[0] == 0x1A && ptr[1] == 0x45 && ptr[2] == 0xDF && ptr[3] == 0xA3 { return nil } // EBML/MKV
             }
             if ptr[0] == 0x47 && ptr[188] == 0x47 && ptr[376] == 0x47 && ptr[564] == 0x47 {
-                return 0
+                return (0, nil)
             }
+
+            // Fast O(chunks) PNG chunk walker (`tsDa` ancillary chunk OR MPEG-TS appended right after `IEND`)
+            if count >= 20,
+               ptr[0] == 0x89 && ptr[1] == 0x50 && ptr[2] == 0x4E && ptr[3] == 0x47
+                && ptr[4] == 0x0D && ptr[5] == 0x0A && ptr[6] == 0x1A && ptr[7] == 0x0A {
+                var pos = 8
+                var walkedChunks = 0
+                while pos + 8 <= count && walkedChunks < 64 {
+                    walkedChunks += 1
+                    let lenU32 = (UInt32(ptr[pos]) << 24)
+                        | (UInt32(ptr[pos + 1]) << 16)
+                        | (UInt32(ptr[pos + 2]) << 8)
+                        | UInt32(ptr[pos + 3])
+                    // Guard against raw non-chunk PNG header disguises (where bytes 8..11 are random/TS instead of a valid PNG chunk)
+                    if lenU32 > 67_108_864 { break }
+                    let chunkLen = Int(lenU32)
+                    let t0 = ptr[pos + 4], t1 = ptr[pos + 5], t2 = ptr[pos + 6], t3 = ptr[pos + 7]
+                    let dataStart = pos + 8
+                    // `tsDa` chunk (`0x74, 0x73, 0x44, 0x61`) or custom ancillary chunk carrying raw 188-byte MPEG-TS packets
+                    let isTsDa = (t0 == 0x74 && t1 == 0x73 && t2 == 0x44 && t3 == 0x61)
+                    if (isTsDa || (t0 >= 0x61 && t0 <= 0x7A)),
+                       chunkLen >= 564,
+                       dataStart + 564 < count,
+                       ptr[dataStart] == 0x47
+                        && ptr[dataStart + 188] == 0x47
+                        && ptr[dataStart + 376] == 0x47
+                        && ptr[dataStart + 564] == 0x47 {
+                        return (dataStart, chunkLen)
+                    }
+                    // `IEND` (`0x49, 0x45, 0x4E, 0x44`) followed immediately by concatenated MPEG-TS packets
+                    if t0 == 0x49 && t1 == 0x45 && t2 == 0x4E && t3 == 0x44 {
+                        let afterIEND = dataStart + chunkLen + 4
+                        if afterIEND + 564 < count,
+                           ptr[afterIEND] == 0x47
+                            && ptr[afterIEND + 188] == 0x47
+                            && ptr[afterIEND + 376] == 0x47
+                            && ptr[afterIEND + 564] == 0x47 {
+                            return (afterIEND, nil)
+                        }
+                        break
+                    }
+                    let nextPos = dataStart + chunkLen + 4
+                    if nextPos <= pos || nextPos > count { break }
+                    pos = nextPos
+                }
+            }
+
             // When offset > 0, require a genuine disguise prefix (PNG, JPEG, GIF, RIFF/WEBP, BMP, ICO, ID3, UTF-8 BOM, or HTML/SVG/JS text).
             let hasDisguiseHeader: Bool = {
                 if ptr[0] == 0x89 && ptr[1] == 0x50 && ptr[2] == 0x4E && ptr[3] == 0x47 { return true } // PNG
@@ -5023,18 +5182,22 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }()
             guard hasDisguiseHeader else { return nil }
 
-            let limit = min(count - 565, 32_768)
+            let limit = min(count - 565, 131_072)
             guard limit >= 1 else { return nil }
             for i in 1...limit {
                 if ptr[i] == 0x47
                     && ptr[i + 188] == 0x47
                     && ptr[i + 376] == 0x47
                     && ptr[i + 564] == 0x47 {
-                    return i
+                    return (i, nil)
                 }
             }
             return nil
         }
+    }
+
+    static func detectDisguisedMPEGTSOffset(in data: Data) -> Int? {
+        detectDisguisedMPEGTSSlice(in: data)?.offset
     }
 
     /// Zero-wait binary segment sniffer that safely loops past one or more consecutive ID3v2 headers
@@ -5839,10 +6002,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         if !isEncrypted {
             if let sniffed = sniffMediaSegmentContentType(bodyData, fallbackURL: upstreamURL) {
                 sniffedMime = sniffed
-            } else if let tsOffset = detectDisguisedMPEGTSOffset(in: bodyData) {
+            } else if let tsSlice = detectDisguisedMPEGTSSlice(in: bodyData) {
                 sniffedMime = "video/mp2t"
-                if tsOffset > 0 && tsOffset < bodyData.count {
-                    bodyData = bodyData.subdata(in: tsOffset..<bodyData.count)
+                if tsSlice.offset >= 0 && tsSlice.offset < bodyData.count {
+                    let endExclusive: Int
+                    if let exactLen = tsSlice.length, exactLen > 0 {
+                        endExclusive = min(bodyData.count, tsSlice.offset + exactLen)
+                    } else {
+                        endExclusive = bodyData.count
+                    }
+                    if tsSlice.offset > 0 || endExclusive < bodyData.count {
+                        bodyData = bodyData.subdata(in: tsSlice.offset..<endExclusive)
+                    }
                 }
             }
         }

@@ -617,6 +617,7 @@ struct SourceEditorialComposerView: View {
     var sort: SourceBrowseSort
     var currentPage: Int
     var isLoading: Bool
+    var isStreamingPartial: Bool = false
     var hasNextPage: Bool
     var upstreamSignature: String
     var continueEntries: [(source: SourceManifest, item: CatalogItem, snapshot: ProgressSnapshot)] = []
@@ -632,6 +633,14 @@ struct SourceEditorialComposerView: View {
     @State private var selectedLiveTVGroup: String = "Tất cả"
     @State private var lockedSessionKey: String = ""
     @State private var lockedUpperIDs: [SourceSectionKind: [String]] = [:]
+
+    private func workCardButtonStyle(for work: CatalogWork, pressScale: CGFloat = 0.955) -> TactileCardButtonStyle {
+        TactileCardButtonStyle(pressScale: pressScale) {
+            if work.shouldOpenDetailView {
+                WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
+            }
+        }
+    }
 
     private var sessionSignature: String {
         let presetRaw = source.design?.layoutPreset?.rawValue ?? "auto"
@@ -771,20 +780,20 @@ struct SourceEditorialComposerView: View {
             heroPageSelection = 0
             selectedLiveTVGroup = "Tất cả"
         }
-        .task(id: "\(sessionSignature)|p\(currentPage)|l\(isLoading ? 1 : 0)|c\(works.count)") {
+        .task(id: "\(sessionSignature)|p\(currentPage)|l\(isLoading ? 1 : 0)|s\(isStreamingPartial ? 1 : 0)|c\(works.count)") {
             if lockedSessionKey != sessionSignature {
                 lockedSessionKey = sessionSignature
                 lockedUpperIDs = [:]
             }
-            // Freeze upper section IDs once Page 1 settles (`!isLoading` or before Page 2) so infinite scroll never shifts items!
-            if lockedUpperIDs.isEmpty && !works.isEmpty && (!isLoading || currentPage >= 2) {
+            // Freeze upper section IDs once Page 1 settles (`!isLoading && !isStreamingPartial` or before Page 2) so infinite scroll never shifts items!
+            if lockedUpperIDs.isEmpty && !works.isEmpty && ((!isLoading && !isStreamingPartial) || currentPage >= 2) {
                 let computed = plan.claimedUpperIDs
                 if !computed.isEmpty {
                     lockedUpperIDs = computed
                 }
             }
             // Proactive Page-2 warm prefetch when Page 1 has < 28 items so bottom grid stays richly stocked
-            if works.count > 0 && works.count < 28 && currentPage == 1 && !isLoading && hasNextPage {
+            if works.count > 0 && works.count < 28 && currentPage == 1 && !isLoading && !isStreamingPartial && hasNextPage {
                 onPrefetchIndex?(max(0, works.count - 2), works.count)
             }
         }
@@ -1047,7 +1056,7 @@ struct SourceEditorialComposerView: View {
                         .background(accent, in: Capsule())
                         .contentShape(Capsule())
                     }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .buttonStyle(workCardButtonStyle(for: work, pressScale: 0.96))
 
                     Button {
                         HapticTap.selection()
@@ -1150,7 +1159,7 @@ struct SourceEditorialComposerView: View {
                             .clipped()
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(TactileCardButtonStyle())
+                        .buttonStyle(workCardButtonStyle(for: work))
                         .contextMenu { workContextMenu(work) }
                     }
                 }
@@ -1222,7 +1231,7 @@ struct SourceEditorialComposerView: View {
                             .clipped()
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(TactileCardButtonStyle())
+                        .buttonStyle(workCardButtonStyle(for: work))
                         .contextMenu { workContextMenu(work) }
                     }
                 }
@@ -1295,7 +1304,7 @@ struct SourceEditorialComposerView: View {
                             .clipped()
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
+                        .buttonStyle(workCardButtonStyle(for: work, pressScale: 0.98))
                         .contextMenu { workContextMenu(work) }
                     }
                 }
@@ -1376,7 +1385,7 @@ struct SourceEditorialComposerView: View {
             .meineMediaFrame(cornerRadius: isLead ? 22 : 16)
             .contentShape(Rectangle())
         }
-        .buttonStyle(TactileCardButtonStyle())
+        .buttonStyle(workCardButtonStyle(for: work))
         .contextMenu { workContextMenu(work) }
     }
 
@@ -1435,7 +1444,7 @@ struct SourceEditorialComposerView: View {
                             .clipped()
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
+                        .buttonStyle(workCardButtonStyle(for: work, pressScale: 0.98))
                         .contextMenu { workContextMenu(work) }
                     }
                 }
@@ -2060,7 +2069,7 @@ struct SourceEditorialComposerView: View {
             .clipped()
             .contentShape(Rectangle())
         }
-        .buttonStyle(TactileCardButtonStyle())
+        .buttonStyle(workCardButtonStyle(for: work))
         .contextMenu {
             Button {
                 app.toggleFavoriteLiveChannel(item.id)
@@ -2133,7 +2142,7 @@ struct SourceEditorialComposerView: View {
             .meineMediaFrame(cornerRadius: 16)
             .contentShape(Rectangle())
         }
-        .buttonStyle(TactileCardButtonStyle())
+        .buttonStyle(workCardButtonStyle(for: work))
         .contextMenu { workContextMenu(work) }
     }
 
@@ -2235,7 +2244,7 @@ struct SourceEditorialComposerView: View {
                     .clipped()
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TactileCardButtonStyle())
+                .buttonStyle(workCardButtonStyle(for: work))
                 .contextMenu { workContextMenu(work) }
                 .onAppear {
                     handleTailPaginationAppear(at: idx, totalTail: list.count)
@@ -2311,7 +2320,7 @@ struct SourceEditorialComposerView: View {
             .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
-        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+        .buttonStyle(workCardButtonStyle(for: work, pressScale: 0.985))
         .contextMenu { workContextMenu(work) }
     }
 
@@ -2366,7 +2375,7 @@ struct SourceEditorialComposerView: View {
                     .clipped()
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TactileCardButtonStyle())
+                .buttonStyle(workCardButtonStyle(for: work))
                 .contextMenu { workContextMenu(work) }
                 .onAppear { handleTailPaginationAppear(at: idx, totalTail: list.count) }
             }
@@ -2406,7 +2415,7 @@ struct SourceEditorialComposerView: View {
                                 .clipped()
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(TactileCardButtonStyle())
+                            .buttonStyle(workCardButtonStyle(for: col))
                             .contextMenu { workContextMenu(col) }
                         }
                     }
@@ -2442,7 +2451,7 @@ struct SourceEditorialComposerView: View {
                     )
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                .buttonStyle(workCardButtonStyle(for: work, pressScale: 0.985))
                 .contextMenu { workContextMenu(work) }
                 .onAppear { handleTailPaginationAppear(at: idx, totalTail: list.count) }
             }
@@ -2519,7 +2528,7 @@ struct SourceEditorialComposerView: View {
                     .clipped()
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TactileCardButtonStyle())
+                .buttonStyle(workCardButtonStyle(for: work))
                 .contextMenu { workContextMenu(work) }
                 .onAppear { handleTailPaginationAppear(at: idx, totalTail: list.count) }
             }

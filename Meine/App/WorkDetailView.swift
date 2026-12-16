@@ -47,7 +47,15 @@ struct WorkDetailView: View {
     }
 
     private var work: CatalogWork? {
-        hydratedWork ?? baseWork
+        if let hydratedWork {
+            return hydratedWork
+        }
+        guard let base = baseWork else { return nil }
+        let key = UpstreamRunner.workDetailCacheKey(sourceID: sourceID, work: base)
+        if let cached = WorkDetailCache.shared.peekSync(key) {
+            return cached.work
+        }
+        return base
     }
 
     private var sourceAccent: Color {
@@ -149,6 +157,8 @@ struct WorkDetailView: View {
                     } label: {
                         Image(systemName: authInfo != nil ? "person.badge.key.fill" : "globe")
                             .font(.subheadline.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(authInfo != nil ? "Đăng nhập / Xác thực nguồn trong WebView" : "Mở trang gốc trong WebView")
                 }
@@ -196,24 +206,34 @@ struct WorkDetailView: View {
                 Spacer(minLength: 4)
             }
             HStack(spacing: 10) {
-                Button("Thử lại") {
+                Button {
                     HapticTap.light()
                     WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
                     Task {
                         await hydrateIfNeeded(force: true)
                     }
+                } label: {
+                    Text("Thử lại")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(sourceAccent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(sourceAccent)
+                .buttonStyle(.plain)
 
                 if let targetURL = authTargetURL {
                     Text("·").font(.caption).foregroundStyle(.tertiary)
-                    Button(actionLabel) {
+                    Button {
                         HapticTap.light()
                         webViewTarget = WebSheetTarget(url: targetURL, title: work.title)
+                    } label: {
+                        Text(actionLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .buttonStyle(.plain)
                 }
                 Spacer(minLength: 0)
             }
@@ -554,13 +574,16 @@ struct WorkDetailView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary.opacity(0.90))
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.caption2.weight(.bold))
+                                .imageScale(.small)
                                 .foregroundStyle(sourceAccent.opacity(0.85))
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(sourceAccent.opacity(0.10), in: pillShape)
                         .overlay(pillShape.strokeBorder(sourceAccent.opacity(0.28), lineWidth: 0.7))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Tìm thêm thể loại \(genre)")
@@ -915,7 +938,7 @@ struct WorkDetailView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 12) {
-                    Button("Tải lại danh sách") {
+                    Button {
                         HapticTap.light()
                         VaxJSRuntime.shared.clearScriptCache()
                         VaxJSRuntime.shared.evictAllPooledContexts()
@@ -926,17 +949,27 @@ struct WorkDetailView: View {
                             await VBookHomeTabCache.shared.clearAll()
                             await hydrateIfNeeded(force: true)
                         }
+                    } label: {
+                        Text("Tải lại danh sách")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(sourceAccent)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(sourceAccent)
+                    .buttonStyle(.plain)
 
                     if let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
-                        Button("Mở trang gốc WebView") {
+                        Button {
                             HapticTap.light()
                             webViewTarget = WebSheetTarget(url: webURL, title: work.title)
+                        } label: {
+                            Text("Mở trang gốc WebView")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -1215,6 +1248,38 @@ struct WorkDetailView: View {
         return (scopedEpisodes.first ?? work.primaryItem, nil, false)
     }
 
+    private func applyHydratedDetail(_ enriched: CatalogWork, source src: SourceManifest) {
+        hydratedWork = enriched
+        detailLoadFailed = false
+        app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
+        if selectedEdition == nil {
+            let editions = AppModel.distinctEditions(in: enriched.episodes)
+            if editions.count > 1 {
+                var latestEd: String?
+                var latestDate: Date = .distantPast
+                for ep in enriched.episodes {
+                    guard let ed = ep.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !ed.isEmpty else { continue }
+                    if let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: ep)), snap.updatedAt > latestDate {
+                        latestDate = snap.updatedAt
+                        latestEd = ed
+                    }
+                }
+                selectedEdition = latestEd ?? editions.first
+            }
+        }
+        // Warm the resume/first manga chapter, novel chapter, OR Cloud/Drive cinema stream in background so opening Reader/Player is instant!
+        if enriched.kind == .manga {
+            let targetChapter = resolveResumeTarget(for: enriched).item
+            prewarmMangaIfNeeded(chapter: targetChapter, source: src)
+        } else if enriched.kind == .novel {
+            let targetChapter = resolveResumeTarget(for: enriched).item
+            prewarmNovelIfNeeded(chapter: targetChapter, source: src)
+        } else if enriched.kind == .cinema || enriched.kind == .shortFilm || enriched.kind == .music {
+            let targetEp = resolveResumeTarget(for: enriched).item
+            prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
+        }
+    }
+
     private func hydrateIfNeeded(force: Bool = false) async {
         guard let src = source, let current = baseWork else { return }
         let owningUp: UpstreamDescriptor? = src.upstreams.first { up in
@@ -1235,40 +1300,22 @@ struct WorkDetailView: View {
         }()
         let needsDetail = (current.detailURL != nil) || upstreamHasDetailTpl
         if needsDetail {
+            let detailKey = UpstreamRunner.workDetailCacheKey(sourceID: sourceID, work: current)
+            if !force, let cached = WorkDetailCache.shared.peekSync(detailKey) {
+                applyHydratedDetail(cached.work, source: src)
+                guard cached.isStale else { return }
+                // Silent background SWR revalidation: keep cached episodes visible without spinner flash
+                if let refreshed = await UpstreamRunner.fetchWorkDetail(source: src, work: current, forceRefresh: true) {
+                    applyHydratedDetail(refreshed, source: src)
+                }
+                return
+            }
+
             detailLoadFailed = false
             loadingDetail = true
             defer { loadingDetail = false }
             if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current, forceRefresh: force) {
-                hydratedWork = enriched
-                detailLoadFailed = false
-                app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
-                if selectedEdition == nil {
-                    let editions = AppModel.distinctEditions(in: enriched.episodes)
-                    if editions.count > 1 {
-                        // Sync initial edition pill to whichever edition the user watched most recently
-                        var latestEd: String?
-                        var latestDate: Date = .distantPast
-                        for ep in enriched.episodes {
-                            guard let ed = ep.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !ed.isEmpty else { continue }
-                            if let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: ep)), snap.updatedAt > latestDate {
-                                latestDate = snap.updatedAt
-                                latestEd = ed
-                            }
-                        }
-                        selectedEdition = latestEd ?? editions.first
-                    }
-                }
-                // Warm the resume/first manga chapter, novel chapter, OR Cloud/Drive cinema stream in background so opening Reader/Player is instant!
-                if enriched.kind == .manga {
-                    let targetChapter = resolveResumeTarget(for: enriched).item
-                    prewarmMangaIfNeeded(chapter: targetChapter, source: src)
-                } else if enriched.kind == .novel {
-                    let targetChapter = resolveResumeTarget(for: enriched).item
-                    prewarmNovelIfNeeded(chapter: targetChapter, source: src)
-                } else if enriched.kind == .cinema || enriched.kind == .shortFilm || enriched.kind == .music {
-                    let targetEp = resolveResumeTarget(for: enriched).item
-                    prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
-                }
+                applyHydratedDetail(enriched, source: src)
             } else {
                 detailLoadFailed = true
             }
@@ -1503,7 +1550,7 @@ private struct EpisodeDownloadButton: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
             }
-            .frame(width: 36, height: 36)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

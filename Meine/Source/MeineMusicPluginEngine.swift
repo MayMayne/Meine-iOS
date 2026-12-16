@@ -2,6 +2,7 @@ import Foundation
 import JavaScriptCore
 import CryptoKit
 import CommonCrypto
+import Compression
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -3745,19 +3746,37 @@ enum MeineNativeMusicEngine {
         }
         guard let best = bestMatch else { return nil }
 
-        // Fetch Apple Music Syllable Lyrics from Paxsenix
+        // Fetch Apple Music Syllable Lyrics from Paxsenix (with 1 fast retry on transient 503 "Lyrics service busy")
         guard let pURL = URL(string: "https://lyrics.paxsenix.org/apple-music/lyrics?id=\(best.id)") else { return nil }
-        var req = URLRequest(url: pURL)
-        req.timeoutInterval = 3.8
-        req.setValue("MeineiOS/5.54", forHTTPHeaderField: "User-Agent")
-        guard let (pData, pResp) = try? await MeineNetwork.apiSession.data(for: req),
-              let pHTTP = pResp as? HTTPURLResponse else {
-            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "paxsenix")
-            return nil
+        var pData: Data? = nil
+        var pStatus: Int = 0
+        for attempt in 0..<2 {
+            var req = URLRequest(url: pURL)
+            req.timeoutInterval = 4.2
+            req.setValue("MeineiOS/5.56", forHTTPHeaderField: "User-Agent")
+            guard let (d, r) = try? await MeineNetwork.apiSession.data(for: req),
+                  let http = r as? HTTPURLResponse else {
+                if attempt == 1 {
+                    LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "paxsenix")
+                }
+                continue
+            }
+            pData = d
+            pStatus = http.statusCode
+            if pStatus == 503 || pStatus == 429 {
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    continue
+                }
+                // Do not trip a 10-minute circuit-breaker ban on transient Paxsenix busy 503s
+                return nil
+            }
+            LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(pStatus, for: "paxsenix")
+            break
         }
-        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(pHTTP.statusCode, for: "paxsenix")
-        guard (200..<300).contains(pHTTP.statusCode),
-              let converted = convertPaxsenixJSONToTTML(pData) else { return nil }
+        guard (200..<300).contains(pStatus),
+              let validData = pData,
+              let converted = convertPaxsenixJSONToTTML(validData) else { return nil }
 
         // Validate converted synced timeline against actual track duration before returning!
         let parsed = LyricParser.parseWithMode(converted.ttml, formatHint: converted.isSynced ? .ttml : .plain)
@@ -4288,7 +4307,7 @@ enum MeineNativeMusicEngine {
         // Automatic 2-step `mobilecdn.kugou.com` song hash + exact duration lookup when `duration` is unknown or direct KRCS returned 0 hits
         if candidates.isEmpty,
            LyricsEndpointCircuitBreaker.shared.shouldAllow("kugou"),
-           var mComps = URLComponents(string: "http://mobilecdn.kugou.com/api/v3/search/song") {
+           var mComps = URLComponents(string: "https://mobilecdn.kugou.com/api/v3/search/song") {
             mComps.queryItems = [
                 URLQueryItem(name: "format", value: "json"),
                 URLQueryItem(name: "keyword", value: keyword),
@@ -4324,9 +4343,9 @@ enum MeineNativeMusicEngine {
         }
         let winner: JSONValue? = {
             if !cleanArtist.isEmpty || duration != nil {
-                return bestDurationMatch(candidates: scoredInput, targetTitle: title, targetArtist: cleanArtist, targetDuration: duration) ?? candidates.first
+                return bestDurationMatch(candidates: scoredInput, targetTitle: title, targetArtist: cleanArtist, targetDuration: duration)
             }
-            return candidates.first
+            return bestDurationMatch(candidates: scoredInput, targetTitle: title, targetArtist: "", targetDuration: nil) ?? candidates.first
         }()
         guard let winner,
               let id = winner["id"]?.stringified, !id.isEmpty,
@@ -4576,65 +4595,81 @@ enum MeineNativeMusicEngine {
 
     private static func searchQQMusicU(keyword: String, title: String, cleanArtist: String, durationSec: Double?) async -> QQSongCandidate? {
         guard let searchURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
-        var sReq = URLRequest(url: searchURL)
-        sReq.httpMethod = "POST"
-        sReq.timeoutInterval = 4.5
-        sReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        sReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        sReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        let bodyObj: [String: Any] = [
-            "comm": [
-                "ct": "19",
-                "cv": "1859",
-                "uin": "0"
+        let attempts: [[String: Any]] = [
+            [
+                "comm": [
+                    "ct": "11",
+                    "cv": "1003006",
+                    "v": "1003006",
+                    "os_ver": "15.0",
+                    "phonetype": "iPhone16,2",
+                    "tmeAppID": "qqmusic"
+                ],
+                "req": [
+                    "module": "music.search.SearchCgiService",
+                    "method": "DoSearchForQQMusicLite",
+                    "param": [
+                        "search_id": String(Int64.random(in: 100_000_000_000_000...8_999_999_999_999_999)),
+                        "remoteplace": "search.ios.keyboard",
+                        "grp": 1,
+                        "highlight": 0,
+                        "nqc_flag": 0,
+                        "page_id": 1,
+                        "query": keyword,
+                        "num_per_page": 8,
+                        "page_num": 1,
+                        "search_type": 0
+                    ]
+                ]
             ],
-            "req": [
-                "module": "music.search.SearchCgiService",
-                "method": "DoSearchForQQMusicDesktop",
-                "param": [
-                    "grp": 1,
-                    "query": keyword,
-                    "num_per_page": 8,
-                    "page_num": 1,
-                    "search_type": 0
+            [
+                "comm": [
+                    "ct": "19",
+                    "cv": "1859",
+                    "uin": "0"
+                ],
+                "req": [
+                    "module": "music.search.SearchCgiService",
+                    "method": "DoSearchForQQMusicDesktop",
+                    "param": [
+                        "grp": 1,
+                        "query": keyword,
+                        "num_per_page": 8,
+                        "page_num": 1,
+                        "search_type": 0
+                    ]
                 ]
             ]
         ]
-        sReq.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
-        guard let sData = await qqData(for: sReq),
-              let list = JSONValue.decodeFast(from: sData)?["req"]?["data"]?["body"]?["song"]?["list"]?.array else {
-            return nil
+
+        for bodyObj in attempts {
+            var sReq = URLRequest(url: searchURL)
+            sReq.httpMethod = "POST"
+            sReq.timeoutInterval = 4.5
+            sReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            sReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            sReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            sReq.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
+            guard let sData = await qqData(for: sReq),
+                  let body = JSONValue.decodeFast(from: sData)?["req"]?["data"]?["body"] else {
+                continue
+            }
+            let list = body["item_song"]?.array ?? body["song"]?["list"]?.array ?? []
+            guard !list.isEmpty else { continue }
+            let scored = parseQQSongCandidates(from: list)
+            if !cleanArtist.isEmpty || durationSec != nil {
+                if let matched = bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec) {
+                    return matched
+                }
+            } else if let matched = bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: "", targetDuration: nil) ?? scored.first?.value {
+                return matched
+            }
         }
-        let scored = parseQQSongCandidates(from: list)
-        if !cleanArtist.isEmpty || durationSec != nil {
-            return bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec) ?? scored.first?.value
-        }
-        return scored.first?.value
+        return nil
     }
 
     private static func searchQQClientCP(keyword: String, title: String, cleanArtist: String, durationSec: Double?) async -> QQSongCandidate? {
-        guard var fallbackComps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp") else { return nil }
-        fallbackComps.queryItems = [
-            URLQueryItem(name: "ct", value: "24"),
-            URLQueryItem(name: "qqmusic_ver", value: "1298"),
-            URLQueryItem(name: "new_json", value: "1"),
-            URLQueryItem(name: "t", value: "0"),
-            URLQueryItem(name: "p", value: "1"),
-            URLQueryItem(name: "n", value: "8"),
-            URLQueryItem(name: "w", value: keyword),
-            URLQueryItem(name: "format", value: "json")
-        ]
-        guard let fURL = fallbackComps.url else { return nil }
-        var fReq = URLRequest(url: fURL)
-        fReq.timeoutInterval = 4.5
-        fReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        fReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        guard let fData = await qqData(for: fReq),
-              let list = JSONValue.decodeFast(from: fData)?["data"]?["song"]?["list"]?.array else {
-            return nil
-        }
-        let scored = parseQQSongCandidates(from: list)
-        return bestDurationMatch(candidates: scored, targetTitle: title, targetArtist: cleanArtist, targetDuration: durationSec)
+        return nil
     }
 
     private static func fetchQQQRCXML(songID: String, durationSec: Double?) async -> MeineResolvedLyricCandidate? {
@@ -4672,8 +4707,10 @@ enum MeineNativeMusicEngine {
                 stripped = rawMatched
             }
             let inner = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let b64Data = Data(base64Encoded: inner, options: .ignoreUnknownCharacters),
-               let dec = TextEncodingDecoder.decode(b64Data) {
+            if let qrcDecrypted = QQQRCDecryptor.decryptHexQRC(inner) {
+                candidatePayloads.insert(decodeQQLyricEntities(qrcDecrypted), at: 0)
+            } else if let b64Data = Data(base64Encoded: inner, options: .ignoreUnknownCharacters),
+                      let dec = TextEncodingDecoder.decode(b64Data) {
                 candidatePayloads.insert(decodeQQLyricEntities(dec), at: 0)
             } else if !inner.isEmpty {
                 candidatePayloads.insert(decodeQQLyricEntities(inner), at: 0)
@@ -5446,19 +5483,11 @@ enum MeineMusicUpstreamEngine {
             group.addTask {
                 await MeineNativeMusicEngine.fetchLrcCxAppleTTMLAndLRC(title: title, artist: artist, durationSec: duration)
             }
-            // 1b) Paxsenix Apple Music Syllable TTML (instant 0ms skip if circuit open)
+            // 1b) Paxsenix Apple Music Syllable TTML (with 450ms 503 retry)
             group.addTask {
                 await MeineNativeMusicEngine.fetchPaxsenixAppleTTML(title: title, artist: artist, duration: duration)
             }
-            // 1c) Boidu Apple Music TTML (instant 0ms skip if circuit open)
-            group.addTask {
-                await MeineNativeMusicEngine.fetchBoiduAppleTTML(title: title, artist: artist, duration: duration)
-            }
-            // 1d) LRCMux Rich Multi-Format Lyrics (instant 0ms skip if circuit open)
-            group.addTask {
-                await MeineNativeMusicEngine.fetchLRCMuxRichLyrics(title: title, artist: artist, durationSec: duration)
-            }
-            // 1e) NetEase YRC + tlyric bilingual TTML
+            // 1c) NetEase YRC + tlyric bilingual TTML
             group.addTask {
                 await MeineNativeMusicEngine.fetchNetEaseYRCWithTranslation(songID: neSongID, title: title, artist: artist, duration: duration)
             }
@@ -5920,5 +5949,310 @@ private extension JSONValue {
             }
             return dict
         }
+    }
+}
+
+// MARK: - Native Tencent QQ Music QRC Decryptor (3DES + RFC-1950 Zlib)
+
+enum QQQRCDecryptor {
+    private static let qrcKeyBytes: [UInt8] = Array("!@#)(*$%123ZXC!@!@#)(NHL".utf8)
+
+    private static let sboxes: [[UInt8]] = [
+        [
+            14,  4, 13,  1,  2, 15, 11,  8,  3, 10,  6, 12,  5,  9,  0,  7,
+             0, 15,  7,  4, 14,  2, 13,  1, 10,  6, 12, 11,  9,  5,  3,  8,
+             4,  1, 14,  8, 13,  6,  2, 11, 15, 12,  9,  7,  3, 10,  5,  0,
+            15, 12,  8,  2,  4,  9,  1,  7,  5, 11,  3, 14, 10,  0,  6, 13
+        ],
+        [
+            15,  1,  8, 14,  6, 11,  3,  4,  9,  7,  2, 13, 12,  0,  5, 10,
+             3, 13,  4,  7, 15,  2,  8, 15, 12,  0,  1, 10,  6,  9, 11,  5,
+             0, 14,  7, 11, 10,  4, 13,  1,  5,  8, 12,  6,  9,  3,  2, 15,
+            13,  8, 10,  1,  3, 15,  4,  2, 11,  6,  7, 12,  0,  5, 14,  9
+        ],
+        [
+            10,  0,  9, 14,  6,  3, 15,  5,  1, 13, 12,  7, 11,  4,  2,  8,
+            13,  7,  0,  9,  3,  4,  6, 10,  2,  8,  5, 14, 12, 11, 15,  1,
+            13,  6,  4,  9,  8, 15,  3,  0, 11,  1,  2, 12,  5, 10, 14,  7,
+             1, 10, 13,  0,  6,  9,  8,  7,  4, 15, 14,  3, 11,  5,  2, 12
+        ],
+        [
+             7, 13, 14,  3,  0,  6,  9, 10,  1,  2,  8,  5, 11, 12,  4, 15,
+            13,  8, 11,  5,  6, 15,  0,  3,  4,  7,  2, 12,  1, 10, 14,  9,
+            10,  6,  9,  0, 12, 11,  7, 13, 15,  1,  3, 14,  5,  2,  8,  4,
+             3, 15,  0,  6, 10, 10, 13,  8,  9,  4,  5, 11, 12,  7,  2, 14
+        ],
+        [
+             2, 12,  4,  1,  7, 10, 11,  6,  8,  5,  3, 15, 13,  0, 14,  9,
+            14, 11,  2, 12,  4,  7, 13,  1,  5,  0, 15, 10,  3,  9,  8,  6,
+             4,  2,  1, 11, 10, 13,  7,  8, 15,  9, 12,  5,  6,  3,  0, 14,
+            11,  8, 12,  7,  1, 14,  2, 13,  6, 15,  0,  9, 10,  4,  5,  3
+        ],
+        [
+            12,  1, 10, 15,  9,  2,  6,  8,  0, 13,  3,  4, 14,  7,  5, 11,
+            10, 15,  4,  2,  7, 12,  9,  5,  6,  1, 13, 14,  0, 11,  3,  8,
+             9, 14, 15,  5,  2,  8, 12,  3,  7,  0,  4, 10,  1, 13, 11,  6,
+             4,  3,  2, 12,  9,  5, 15, 10, 11, 14,  1,  7,  6,  0,  8, 13
+        ],
+        [
+             4, 11,  2, 14, 15,  0,  8, 13,  3, 12,  9,  7,  5, 10,  6,  1,
+            13,  0, 11,  7,  4,  9,  1, 10, 14,  3,  5, 12,  2, 15,  8,  6,
+             1,  4, 11, 13, 12,  3,  7, 14, 10, 15,  6,  8,  0,  5,  9,  2,
+             6, 11, 13,  8,  1,  4, 10,  7,  9,  5,  0, 15, 14,  2,  3, 12
+        ],
+        [
+            13,  2,  8,  4,  6, 15, 11,  1, 10,  9,  3, 14,  5,  0, 12,  7,
+             1, 15, 13,  8, 10,  3,  7,  4, 12,  5,  6, 11,  0, 14,  9,  2,
+             7, 11,  4,  1,  9, 12, 14,  2,  0,  6, 10, 13, 15,  3,  5,  8,
+             2,  1, 14,  7,  4, 10,  8, 13, 15, 12,  9,  0,  3,  5,  6, 11
+        ]
+    ]
+
+    private static let ip0Table: [Int] = [
+        57, 49, 41, 33, 25, 17,  9,  1, 59, 51, 43, 35, 27, 19, 11,  3,
+        61, 53, 45, 37, 29, 21, 13,  5, 63, 55, 47, 39, 31, 23, 15,  7
+    ]
+    private static let ip1Table: [Int] = [
+        56, 48, 40, 32, 24, 16,  8,  0, 58, 50, 42, 34, 26, 18, 10,  2,
+        60, 52, 44, 36, 28, 20, 12,  4, 62, 54, 46, 38, 30, 22, 14,  6
+    ]
+    private static let pPermTable: [Int] = [
+        15,  6, 19, 20, 28, 11, 27, 16,  0, 14, 22, 25,  4, 17, 30,  9,
+         1,  7, 23, 13, 31, 26,  2,  8, 18, 12, 29,  5, 21, 10,  3, 24
+    ]
+
+    private static let decryptSchedule: [[[UInt8]]] = [
+        buildKeySchedule(Array(qrcKeyBytes[16..<24]), encrypt: false),
+        buildKeySchedule(Array(qrcKeyBytes[8..<16]), encrypt: true),
+        buildKeySchedule(Array(qrcKeyBytes[0..<8]), encrypt: false)
+    ]
+
+    @inline(__always)
+    private static func bitNum(_ a: UnsafeBufferPointer<UInt8>, _ b: Int, _ c: Int) -> UInt32 {
+        let byteIdx = (b / 32) * 4 + 3 - ((b % 32) / 8)
+        let bitVal = (a[byteIdx] >> (7 - (b % 8))) & 0x01
+        return UInt32(bitVal) << UInt32(c)
+    }
+
+    @inline(__always)
+    private static func bitNumIntR(_ a: UInt32, _ b: Int, _ c: Int) -> UInt8 {
+        UInt8(((a >> UInt32(31 - b)) & 0x01) << UInt32(c))
+    }
+
+    @inline(__always)
+    private static func bitNumIntL(_ a: UInt32, _ b: Int, _ c: Int) -> UInt32 {
+        ((a << UInt32(b)) & 0x8000_0000) >> UInt32(c)
+    }
+
+    @inline(__always)
+    private static func sboxBit(_ a: UInt8) -> Int {
+        Int((a & 0x20) | ((a & 0x1F) >> 1) | ((a & 0x01) << 4))
+    }
+
+    private static func buildKeySchedule(_ key: [UInt8], encrypt: Bool) -> [[UInt8]] {
+        let shifts = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1]
+        let permC = [
+            56, 48, 40, 32, 24, 16,  8,  0, 57, 49, 41, 33, 25, 17,
+             9,  1, 58, 50, 42, 34, 26, 18, 10,  2, 59, 51, 43, 35
+        ]
+        let permD = [
+            62, 54, 46, 38, 30, 22, 14,  6, 61, 53, 45, 37, 29, 21,
+            13,  5, 60, 52, 44, 36, 28, 20, 12,  4, 27, 19, 11,  3
+        ]
+        let comp = [
+            13, 16, 10, 23,  0,  4,  2, 27, 14,  5, 20,  9,
+            22, 18, 11,  3, 25,  7, 15,  6, 26, 19, 12,  1,
+            40, 51, 30, 36, 46, 54, 29, 39, 50, 44, 32, 47,
+            43, 48, 38, 55, 33, 52, 45, 41, 49, 35, 28, 31
+        ]
+        var sched = Array(repeating: Array(repeating: UInt8(0), count: 6), count: 16)
+        key.withUnsafeBufferPointer { keyBuf in
+            var c: UInt32 = 0
+            var d: UInt32 = 0
+            for i in 0..<28 {
+                c |= bitNum(keyBuf, permC[i], 31 - i)
+                d |= bitNum(keyBuf, permD[i], 31 - i)
+            }
+            for i in 0..<16 {
+                let s = UInt32(shifts[i])
+                c = ((c << s) | (c >> (28 - s))) & 0xFFFF_FFF0
+                d = ((d << s) | (d >> (28 - s))) & 0xFFFF_FFF0
+                let target = encrypt ? i : (15 - i)
+                for j in 0..<24 {
+                    sched[target][j / 8] |= bitNumIntR(c, comp[j], 7 - (j % 8))
+                }
+                for j in 24..<48 {
+                    sched[target][j / 8] |= bitNumIntR(d, comp[j] - 27, 7 - (j % 8))
+                }
+            }
+        }
+        return sched
+    }
+
+    private static func feistel(_ state: UInt32, _ roundKey: [UInt8]) -> UInt32 {
+        let t1 = bitNumIntL(state, 31, 0) | ((state & 0xF000_0000) >> 1) | bitNumIntL(state, 4, 5)
+            | bitNumIntL(state, 3, 6) | ((state & 0x0F00_0000) >> 3) | bitNumIntL(state, 8, 11)
+            | bitNumIntL(state, 7, 12) | ((state & 0x00F0_0000) >> 5) | bitNumIntL(state, 12, 17)
+            | bitNumIntL(state, 11, 18) | ((state & 0x000F_0000) >> 7) | bitNumIntL(state, 16, 23)
+
+        let t2 = bitNumIntL(state, 15, 0) | ((state & 0x0000_F000) << 15) | bitNumIntL(state, 20, 5)
+            | bitNumIntL(state, 19, 6) | ((state & 0x0000_0F00) << 13) | bitNumIntL(state, 24, 11)
+            | bitNumIntL(state, 23, 12) | ((state & 0x0000_00F0) << 11) | bitNumIntL(state, 28, 17)
+            | bitNumIntL(state, 27, 18) | ((state & 0x0000_000F) << 9) | bitNumIntL(state, 0, 23)
+
+        let l0 = UInt8((t1 >> 24) & 0xFF) ^ roundKey[0]
+        let l1 = UInt8((t1 >> 16) & 0xFF) ^ roundKey[1]
+        let l2 = UInt8((t1 >> 8) & 0xFF) ^ roundKey[2]
+        let l3 = UInt8((t2 >> 24) & 0xFF) ^ roundKey[3]
+        let l4 = UInt8((t2 >> 16) & 0xFF) ^ roundKey[4]
+        let l5 = UInt8((t2 >> 8) & 0xFF) ^ roundKey[5]
+
+        let sOut = (UInt32(sboxes[0][sboxBit(l0 >> 2)]) << 28)
+            | (UInt32(sboxes[1][sboxBit(((l0 & 0x03) << 4) | (l1 >> 4))]) << 24)
+            | (UInt32(sboxes[2][sboxBit(((l1 & 0x0F) << 2) | (l2 >> 6))]) << 20)
+            | (UInt32(sboxes[3][sboxBit(l2 & 0x3F)]) << 16)
+            | (UInt32(sboxes[4][sboxBit(l3 >> 2)]) << 12)
+            | (UInt32(sboxes[5][sboxBit(((l3 & 0x03) << 4) | (l4 >> 4))]) << 8)
+            | (UInt32(sboxes[6][sboxBit(((l4 & 0x0F) << 2) | (l5 >> 6))]) << 4)
+            | UInt32(sboxes[7][sboxBit(l5 & 0x3F)])
+
+        var permuted: UInt32 = 0
+        for idx in 0..<32 {
+            permuted |= bitNumIntL(sOut, pPermTable[idx], idx)
+        }
+        return permuted
+    }
+
+    private static func cryptBlock(_ block: UnsafeBufferPointer<UInt8>, schedule: [[UInt8]], into out: inout [UInt8]) {
+        var s0: UInt32 = 0
+        var s1: UInt32 = 0
+        for i in 0..<32 {
+            s0 |= bitNum(block, ip0Table[i], 31 - i)
+            s1 |= bitNum(block, ip1Table[i], 31 - i)
+        }
+        for r in 0..<15 {
+            let nextS0 = s1
+            s1 = feistel(s1, schedule[r]) ^ s0
+            s0 = nextS0
+        }
+        s0 = feistel(s1, schedule[15]) ^ s0
+
+        let outPositions = [3, 2, 1, 0, 7, 6, 5, 4]
+        for (idx, pos) in outPositions.enumerated() {
+            let b = 7 - idx
+            out[pos] = bitNumIntR(s1, b, 7) | bitNumIntR(s0, b, 6)
+                | bitNumIntR(s1, b + 8, 5) | bitNumIntR(s0, b + 8, 4)
+                | bitNumIntR(s1, b + 16, 3) | bitNumIntR(s0, b + 16, 2)
+                | bitNumIntR(s1, b + 24, 1) | bitNumIntR(s0, b + 24, 0)
+        }
+    }
+
+    static func decryptHexQRC(_ rawHex: String) -> String? {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(rawHex.utf8.count / 2)
+        var highNibble: UInt8? = nil
+        for byte in rawHex.utf8 {
+            let nib: UInt8
+            switch byte {
+            case 0x30...0x39: nib = byte - 0x30
+            case 0x41...0x46: nib = byte - 0x41 + 10
+            case 0x61...0x66: nib = byte - 0x61 + 10
+            case 0x20, 0x09, 0x0A, 0x0D: continue
+            default: return nil
+            }
+            if let hi = highNibble {
+                bytes.append((hi << 4) | nib)
+                highNibble = nil
+            } else {
+                highNibble = nib
+            }
+        }
+        guard highNibble == nil, bytes.count >= 16, bytes.count % 8 == 0 else { return nil }
+
+        let sched = decryptSchedule
+        var decrypted = [UInt8](repeating: 0, count: bytes.count)
+        var tmpA = [UInt8](repeating: 0, count: 8)
+        var tmpB = [UInt8](repeating: 0, count: 8)
+        var tmpC = [UInt8](repeating: 0, count: 8)
+
+        bytes.withUnsafeBufferPointer { srcBuf in
+            guard let base = srcBuf.baseAddress else { return }
+            for offset in stride(from: 0, to: bytes.count, by: 8) {
+                let blk0 = UnsafeBufferPointer(start: base.advanced(by: offset), count: 8)
+                cryptBlock(blk0, schedule: sched[0], into: &tmpA)
+                tmpA.withUnsafeBufferPointer { b1 in
+                    cryptBlock(b1, schedule: sched[1], into: &tmpB)
+                }
+                tmpB.withUnsafeBufferPointer { b2 in
+                    cryptBlock(b2, schedule: sched[2], into: &tmpC)
+                }
+                for j in 0..<8 {
+                    decrypted[offset + j] = tmpC[j]
+                }
+            }
+        }
+
+        // Inflate RFC-1950 zlib stream (strip 2-byte 0x78 header for Apple COMPRESSION_ZLIB raw DEFLATE)
+        var deflateSlices: [Data] = []
+        if decrypted.count >= 6 {
+            let cmf = decrypted[0]
+            let flg = decrypted[1]
+            let isZlib = (cmf & 0x0F) == 8 && ((Int(cmf) * 256 + Int(flg)) % 31 == 0)
+            if isZlib {
+                let hdrLen = (flg & 0x20) != 0 ? 6 : 2
+                if decrypted.count > hdrLen + 4 {
+                    deflateSlices.append(Data(decrypted[hdrLen..<(decrypted.count - 4)]))
+                }
+                if decrypted.count > hdrLen {
+                    deflateSlices.append(Data(decrypted[hdrLen...]))
+                }
+            }
+        }
+        deflateSlices.append(Data(decrypted))
+
+        for slice in deflateSlices {
+            if let inflated = inflateRawDeflate(slice),
+               let text = TextEncodingDecoder.decode(inflated)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    private static func inflateRawDeflate(_ compressed: Data) -> Data? {
+        guard !compressed.isEmpty else { return nil }
+        var capacity = max(compressed.count * 6, 4096)
+        for _ in 0..<5 {
+            var output = Data(count: capacity)
+            let decodedCount: Int = compressed.withUnsafeBytes { srcPtr in
+                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return output.withUnsafeMutableBytes { dstPtr in
+                    guard let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(
+                        dstBase,
+                        capacity,
+                        srcBase,
+                        compressed.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+            }
+            if decodedCount > 0 && decodedCount < capacity {
+                output.count = decodedCount
+                return output
+            }
+            if decodedCount == capacity && capacity < 8 * 1024 * 1024 {
+                capacity *= 2
+                continue
+            }
+            if decodedCount > 0 {
+                output.count = decodedCount
+                return output
+            }
+            break
+        }
+        return nil
     }
 }

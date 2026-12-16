@@ -1311,7 +1311,9 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     private let contextInitQueue = DispatchQueue(label: "app.meine.plugin.ctx.init", qos: .userInitiated, attributes: .concurrent)
     private let httpBatchQueue = DispatchQueue(label: "app.meine.plugin.http.batch", qos: .userInitiated, attributes: .concurrent)
+    private static let buildStampDefaultsKey = "meine.vaxScriptCache.buildVersion"
     private let lock = NSLock()
+    private var didCheckBuildStamp = false
     private var scriptCache: [String: (code: String, fetchedAt: Date)] = [:]
     private static let scriptTTLSeconds: TimeInterval = 300
     private var smallHTTPGETCache: [String: (body: String, headers: [String: String], ok: Bool, fetchedAt: Date)] = [:]
@@ -1350,6 +1352,26 @@ final class VaxJSRuntime: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             self?.evictAllPooledContexts()
+        }
+        ThermalGovernor.shared.registerReliefHandler { [weak self] _ in
+            self?.evictAllPooledContexts()
+        }
+    }
+
+    private func ensureBuildVersionFresh() {
+        let needsPurge: Bool = lock.withLock {
+            guard !didCheckBuildStamp else { return false }
+            didCheckBuildStamp = true
+            let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "0"
+            let savedBuild = UserDefaults.standard.string(forKey: Self.buildStampDefaultsKey)
+            if savedBuild != currentBuild {
+                UserDefaults.standard.set(currentBuild, forKey: Self.buildStampDefaultsKey)
+                return true
+            }
+            return false
+        }
+        if needsPurge {
+            clearScriptCache(for: nil)
         }
     }
 
@@ -1464,6 +1486,7 @@ final class VaxJSRuntime: @unchecked Sendable {
     }
 
     func loadScript(from rawURL: String, forceRefresh: Bool = false) async -> String? {
+        ensureBuildVersionFresh()
         let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
         let now = Date()
@@ -1757,7 +1780,48 @@ final class VaxJSRuntime: @unchecked Sendable {
                 task.cancel()
             }
 
-            let snap = box.snapshot()
+            var snap = box.snapshot()
+            if !snap.isSuccessful,
+               spec.method == "GET",
+               !isVaxWorker,
+               (snap.statusCode == 403 || snap.statusCode == 503),
+               HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: snap.body, title: "") {
+                let cfSem = DispatchSemaphore(value: 0)
+                final class CFResBox: @unchecked Sendable {
+                    var html: String?
+                    var finalURL: String?
+                }
+                let cfBox = CFResBox()
+                let refHdr = req.value(forHTTPHeaderField: "Referer")
+                let cfTask = Task.detached(priority: .userInitiated) {
+                    await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: candidate.host)
+                    if case .html(let rendered, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                        url: candidate,
+                        referer: refHdr,
+                        timeout: 4.8
+                    ), !rendered.isEmpty,
+                       !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
+                        cfBox.html = rendered
+                        cfBox.finalURL = navURL.absoluteString
+                    }
+                    cfSem.signal()
+                }
+                if cfSem.wait(timeout: .now() + 5.4) == .timedOut {
+                    cfTask.cancel()
+                }
+                if let cfHTML = cfBox.html, !cfHTML.isEmpty {
+                    SharedDeadHostCache.shared.recordHealthyHost(candidate.host)
+                    VaxUpstreamEngine.clearAuthChallenges()
+                    snap = VaxHTTPResData(
+                        isSuccessful: true,
+                        statusCode: 200,
+                        body: cfHTML,
+                        headers: snap.headers,
+                        setCookies: snap.setCookies,
+                        finalURL: cfBox.finalURL ?? snap.finalURL
+                    )
+                }
+            }
             if snap.isSuccessful && !snap.body.isEmpty {
                 if let cacheKey, isCacheableMethod {
                     lock.withLock {
@@ -2285,7 +2349,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         return ""
     }
 
-    /// OpenSSL EVP_BytesToKey (MD5) + AES-256-CBC compatible with CryptoJS JSON (`{"ct"/"ciphertext", "iv", "s"/"salt"}`) AND `Salted__` base64!
+    /// OpenSSL EVP_BytesToKey (MD5) + PBKDF2-HMAC-SHA512/SHA256 (999/1000 iter) + AES-256-CBC compatible with CryptoJS JSON (`{"ct"/"ciphertext", "iv", "s"/"salt"}`) AND `Salted__` base64!
     static func cryptoJSAesDecrypt(passphrase: String, payload: String) -> String {
         func evpDerive(pass: Data, salt: Data, totalBytes: Int) -> Data {
             var derived = Data()
@@ -2302,28 +2366,105 @@ final class VaxJSRuntime: @unchecked Sendable {
             return derived.prefix(totalBytes)
         }
 
+        func pbkdf2Derive(pass: String, salt: Data, prf: CCPseudoRandomAlgorithm, iterations: UInt32, keyCount: Int = 32) -> Data? {
+            guard !salt.isEmpty, keyCount > 0 else { return nil }
+            let passUTF8 = Array(pass.utf8).map { Int8(bitPattern: $0) }
+            var derived = [UInt8](repeating: 0, count: keyCount)
+            let status: Int32 = salt.withUnsafeBytes { saltRaw in
+                guard let saltBase = saltRaw.bindMemory(to: UInt8.self).baseAddress else { return Int32(kCCParamError) }
+                if passUTF8.isEmpty {
+                    return CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        nil,
+                        0,
+                        saltBase,
+                        salt.count,
+                        prf,
+                        iterations,
+                        &derived,
+                        keyCount
+                    )
+                }
+                return passUTF8.withUnsafeBufferPointer { passBuf in
+                    CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passBuf.baseAddress,
+                        passBuf.count,
+                        saltBase,
+                        salt.count,
+                        prf,
+                        iterations,
+                        &derived,
+                        keyCount
+                    )
+                }
+            }
+            guard status == kCCSuccess else { return nil }
+            return Data(derived)
+        }
+
+        func isPlausiblePlaintext(_ text: String) -> Bool {
+            guard !text.isEmpty else { return false }
+            for scalar in text.unicodeScalars {
+                let v = scalar.value
+                if (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0xFFFD {
+                    return false
+                }
+            }
+            return true
+        }
+
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let passData = Data(passphrase.utf8)
 
-        // Format A: CryptoJS JSON (`{"ct"/"ciphertext": "...", "iv"?: "...", "s"/"salt"?: "..."}`)
+        // Format A: CryptoJS JSON (`{"ct"/"ciphertext": "...", "iv"?: "...", "s"/"salt"?: "...", "iterations"?: 999}`)
         if trimmed.hasPrefix("{"), let d = trimmed.data(using: .utf8),
            let obj = JSONValue.decodeFast(from: d)?.object {
             let ctStr = obj["ct"]?.string ?? obj["ciphertext"]?.string ?? ""
             let ivStr = obj["iv"]?.string ?? ""
             let saltStr = obj["s"]?.string ?? obj["salt"]?.string ?? ""
+            let declaredIter = obj["iterations"]?.int
             guard let ctData = decodeBase64Flexible(ctStr), !ctData.isEmpty else { return "" }
             if !ivStr.isEmpty {
                 guard let ivData = decodeHex(ivStr) ?? decodeBase64Flexible(ivStr),
                       ivData.count == kCCBlockSizeAES128 else { return "" }
-                let keyData: Data
                 if let saltData = decodeHex(saltStr) ?? decodeBase64Flexible(saltStr), !saltData.isEmpty {
-                    keyData = evpDerive(pass: passData, salt: saltData, totalBytes: 32)
-                } else if let direct = decodeKeyFlexible(passphrase) {
-                    keyData = direct
-                } else {
-                    keyData = Data(SHA256.hash(data: passData))
+                    // 1) If explicit iterations declared, try PBKDF2-SHA512 / SHA256 with that iteration count first
+                    if let iter = declaredIter, iter > 0 {
+                        for prf in [CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256)] {
+                            if let k = pbkdf2Derive(pass: passphrase, salt: saltData, prf: prf, iterations: UInt32(iter)),
+                               case let dec = aesCBCRawDecrypt(keyData: k, ivData: ivData, ciphertext: ctData),
+                               isPlausiblePlaintext(dec) {
+                                return dec
+                            }
+                        }
+                    }
+                    // 2) Standard CryptoJS OpenSSL MD5 EVP_BytesToKey
+                    let evpKey = evpDerive(pass: passData, salt: saltData, totalBytes: 32)
+                    let evpDec = aesCBCRawDecrypt(keyData: evpKey, ivData: ivData, ciphertext: ctData)
+                    if isPlausiblePlaintext(evpDec) {
+                        return evpDec
+                    }
+                    // 3) Modern CryptoJS PBKDF2 variants (baprang1.com / Phim Lồng Tiếng uses SHA512, 999 iterations, 256-bit key!)
+                    let pbkdf2Attempts: [(CCPseudoRandomAlgorithm, UInt32)] = [
+                        (CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), 999),
+                        (CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), 1000),
+                        (CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 999),
+                        (CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 1000),
+                        (CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1000)
+                    ]
+                    for (prf, iters) in pbkdf2Attempts {
+                        if let k = pbkdf2Derive(pass: passphrase, salt: saltData, prf: prf, iterations: iters) {
+                            let dec = aesCBCRawDecrypt(keyData: k, ivData: ivData, ciphertext: ctData)
+                            if isPlausiblePlaintext(dec) {
+                                return dec
+                            }
+                        }
+                    }
+                    return evpDec
                 }
+                let keyData = decodeKeyFlexible(passphrase) ?? Data(SHA256.hash(data: passData))
                 return aesCBCRawDecrypt(keyData: keyData, ivData: ivData, ciphertext: ctData)
             }
             if ctData.count > 16, ctData.prefix(8) == Data("Salted__".utf8) {
@@ -7021,6 +7162,7 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
         let low = s.lowercased()
         guard (low.hasPrefix("http://") || low.hasPrefix("https://")),
               URL(string: s) != nil,
+              !low.contains("/2s_2026.m3u8"),
               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(s) else { return nil }
         let nonVideoExt = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".woff", ".ico", ".vtt", ".srt"]
         let pathOnly = (URL(string: s)?.path ?? low).lowercased()
@@ -7028,6 +7170,29 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
         let adTokens = ["doubleclick.", "googlesyndication.", "vast", "preroll", "popads", "exoclick", "juicyads"]
         if adTokens.contains(where: { low.contains($0) }) { return nil }
         return s
+    }
+
+    private static let jsBlockCommentStripRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?s)/\*.*?\*/"#,
+        options: []
+    )
+    private static let jsLineCommentStripRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?m)(?:^|[;\s{}(),])//[^\r\n]*"#,
+        options: []
+    )
+
+    static func stripJavaScriptCommentsPreservingURLs(_ source: String) -> String {
+        guard source.contains("//") || source.contains("/*") else { return source }
+        var out = source
+        if out.contains("/*"), let blockRx = jsBlockCommentStripRegex {
+            let r = NSRange(location: 0, length: (out as NSString).length)
+            out = blockRx.stringByReplacingMatches(in: out, options: [], range: r, withTemplate: " ")
+        }
+        if out.contains("//"), let lineRx = jsLineCommentStripRegex {
+            let r = NSRange(location: 0, length: (out as NSString).length)
+            out = lineRx.stringByReplacingMatches(in: out, options: [], range: r, withTemplate: " ")
+        }
+        return out
     }
 
     static func extractPlayableStreamFromHTML(
@@ -7067,7 +7232,8 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
         var seenSubs = Set<String>()
 
         for buf in buffers {
-            let normalizedBuf = buf
+            let commentFreeBuf = stripJavaScriptCommentsPreservingURLs(buf)
+            let normalizedBuf = commentFreeBuf
                 .replacingOccurrences(of: "\\/", with: "/")
                 .replacingOccurrences(of: "\\u002f", with: "/")
                 .replacingOccurrences(of: "\\u002F", with: "/")
@@ -11215,6 +11381,61 @@ enum VaxUpstreamEngine {
         subtitles: [VaxSubtitleTrack] = [],
         skipMarkers: SourceSkipMarkerSpan? = nil
     ) async -> VaxResolvedVideoStream? {
+        let unwrappedCandidate = VBookUpstreamEngine.unwrapDoubleM3U8ProxyAndPlayerURL(candidateURL)
+        if unwrappedCandidate != candidateURL,
+           let innerURL = URL(string: unwrappedCandidate),
+           let innerHost = innerURL.host?.lowercased() {
+            let lowInner = unwrappedCandidate.lowercased()
+            if lowInner.contains(".m3u8") || lowInner.contains(".mp4") || lowInner.contains("/hls/") {
+                var mergedHeaders = headers
+                if let wrapperURL = URL(string: candidateURL),
+                   let wrapperHost = wrapperURL.host,
+                   wrapperHost.lowercased() != innerHost {
+                    let wrapperScheme = wrapperURL.scheme ?? "https"
+                    mergedHeaders["Referer"] = "\(wrapperScheme)://\(wrapperHost)/"
+                    mergedHeaders["Origin"] = "\(wrapperScheme)://\(wrapperHost)"
+                }
+                CloudHTTPAuthRegistry.shared.register(
+                    host: innerHost,
+                    headers: mergedHeaders,
+                    allowHTTP: innerURL.scheme?.lowercased() == "http"
+                )
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: unwrappedCandidate, headers: mergedHeaders)
+                let mime = (lowInner.contains(".mp4") && !lowInner.contains(".m3u8"))
+                    ? "video/mp4"
+                    : "application/vnd.apple.mpegurl"
+                return VaxResolvedVideoStream(
+                    streamURL: unwrappedCandidate,
+                    headers: mergedHeaders,
+                    subtitles: subtitles,
+                    mimeType: mime,
+                    skipMarkers: skipMarkers
+                )
+            }
+        }
+        let lowCand = candidateURL.lowercased()
+        if lowCand.contains("dailymotion.com/") || lowCand.contains("dai.ly/") {
+            if let dmHLS = await VBookUpstreamEngine.resolveDailymotionMetadataHLS(from: candidateURL) {
+                var dmHeaders = headers
+                dmHeaders["Referer"] = "https://www.dailymotion.com/"
+                dmHeaders["Origin"] = "https://www.dailymotion.com"
+                if let dmURL = URL(string: dmHLS), let dmHost = dmURL.host {
+                    CloudHTTPAuthRegistry.shared.register(
+                        host: dmHost,
+                        headers: dmHeaders,
+                        allowHTTP: dmURL.scheme?.lowercased() == "http"
+                    )
+                }
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: dmHLS, headers: dmHeaders)
+                return VaxResolvedVideoStream(
+                    streamURL: dmHLS,
+                    headers: dmHeaders,
+                    subtitles: subtitles,
+                    mimeType: "application/vnd.apple.mpegurl",
+                    skipMarkers: skipMarkers
+                )
+            }
+        }
         if StreamfreeStreamEngine.isStreamfreeURL(candidateURL) {
             if let info = StreamfreeStreamEngine.extractVideoID(from: candidateURL) {
                 let ref = headers.first(where: { $0.key.lowercased() == "referer" })?.value

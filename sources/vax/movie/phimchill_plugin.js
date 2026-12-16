@@ -287,7 +287,7 @@ function parseMovieDetail(htmlContent, url) {
 				
 				if ($link) {
 					if ($link.indexOf('http') !== 0) {
-						$link = "https://phimchillhdz.im" + ($link.startsWith('/') ?
+						$link = BASEURL.replace(/\/$/, '') + ($link.startsWith('/') ?
 							'' : '/') + $link;
 					}
 					$items.push({
@@ -443,6 +443,15 @@ function parseDetailResponse(html, url) {
 			}
 		}
 		
+		var streamReferer = BASEURL;
+		var wrapMatch = String(streamUrl || "").match(/^(https?:\/\/[^\/?#]+)\/[^?#]*?(?:player|embed)[^?#]*\?(?:[^#]*&)?url=(https?(?:%3A%2F%2F|:\/\/)[^&#]+)/i);
+		if (wrapMatch && wrapMatch[2]) {
+			streamReferer = wrapMatch[1] + "/";
+			try { streamUrl = decodeURIComponent(wrapMatch[2]); } catch (eW) { streamUrl = wrapMatch[2]; }
+			if (/\.m3u8$/i.test(streamUrl.split("?")[0])) VDtype = "m3u8";
+		} else if (VDtype === "m3u8" && !/\.m3u8$/i.test(String(streamUrl || "").split("?")[0])) {
+			VDtype = "embed";
+		}
 		
 		if (url.indexOf("true") > -1) {
 			checkepi = "true";
@@ -460,7 +469,7 @@ function parseDetailResponse(html, url) {
 				"isEmbed": false,
 				"mimeType": "application/x-mpegURL",
 				"headers": {
-					"Referer": BASEURL,
+					"Referer": streamReferer,
 					"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 				},
 				"subtitles": []

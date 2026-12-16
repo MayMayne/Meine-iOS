@@ -554,6 +554,9 @@ function tpSnRawJs() {
 
 var TP_FILM4_RAW_CACHE = "";
 function tpFilm4RawJs(playerUrl) {
+  return tpSnRawJs();
+}
+function _tpFilm4LegacyUnused(playerUrl) {
   try {
     if (typeof httpRequest !== "function") return tpSnRawJs();
     var src = TP_FILM4_RAW_CACHE;

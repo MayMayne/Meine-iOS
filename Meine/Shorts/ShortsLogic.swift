@@ -594,6 +594,14 @@ final class ShortsPlayerPool {
         standbyAudioTapLockedOut = false
     }
 
+    /// Releases both standby and active VideoToolbox decoders when all `ShortsFeedView` surfaces have unmounted and PiP is inactive.
+    func suspendAndReleaseActiveMedia() {
+        guard !isPiPActive && !pendingPiPStart && !isFullscreenRestorePresented else { return }
+        releaseStandbyPlayer()
+        pause()
+        attach(url: nil)
+    }
+
     /// Prewarms the next vertical short into the offscreen `standbyPlayer` (muted, paused)
     /// so swiping forward transitions in 0 frames when foregrounded.
     func prewarmNext(

@@ -930,8 +930,10 @@ private struct MusicWidgetSpinningDisc: View {
     @State private var clock = VinylRotationClock()
 
     var body: some View {
-        let activeSpin = shouldSpin && !reduceMotion && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
+        let tier = ThermalGovernor.shared.tier
+        let activeSpin = shouldSpin && !reduceMotion && scenePhase == .active && tier < .throttled
+        let spinInterval = tier >= .moderate ? (1.0 / 18.0) : (1.0 / 24.0)
+        TimelineView(.animation(minimumInterval: spinInterval, paused: !activeSpin)) { ctx in
             let angle = clock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
             ZStack {
                 if style == .vinylDisc {
@@ -1047,12 +1049,14 @@ private struct MusicWidgetCassetteReels: View {
     @State private var clock = VinylRotationClock()
 
     var body: some View {
-        let activeSpin = shouldSpin && !reduceMotion && scenePhase == .active
+        let tier = ThermalGovernor.shared.tier
+        let activeSpin = shouldSpin && !reduceMotion && scenePhase == .active && tier < .throttled
+        let spinInterval = tier >= .moderate ? (1.0 / 18.0) : (1.0 / 24.0)
         let clamped = min(max(progress, 0), 1)
         let leftSpool = CGFloat(38.0 - clamped * 14.0)
         let rightSpool = CGFloat(24.0 + clamped * 14.0)
 
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
+        TimelineView(.animation(minimumInterval: spinInterval, paused: !activeSpin)) { ctx in
             let angle = clock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate) * 1.4
             HStack(spacing: 16) {
                 reel(outer: leftSpool, angle: angle)
@@ -1106,8 +1110,10 @@ private struct MusicWidgetSpectrumBars: View {
     var barCount: Int = 10
 
     var body: some View {
-        let liveTick = isPlaying && !reduceMotion && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !liveTick)) { ctx in
+        let tier = ThermalGovernor.shared.tier
+        let liveTick = isPlaying && !reduceMotion && scenePhase == .active && tier < .throttled
+        let interval = tier >= .moderate ? (1.0 / 12.0) : (1.0 / 18.0)
+        TimelineView(.animation(minimumInterval: interval, paused: !liveTick)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let dspBars = engine.isLiveDSPActive ? engine.spectrumBars() : []
             HStack(alignment: .bottom, spacing: 3) {
@@ -1145,9 +1151,13 @@ private struct MusicWidgetLiveLyricsBody: View {
     var isModalPreview: Bool
 
     var body: some View {
+        let tier = ThermalGovernor.shared.tier
         let isWord = session.syncMode == .wordSynced && config.style == .lyricKaraoke
-        let shouldTick = snapshot.isPlaying && session.isSynced && scenePhase == .active && !reduceMotion
-        let interval = isWord ? (1.0 / 15.0) : (1.0 / 5.0)
+        let shouldTick = snapshot.isPlaying && session.isSynced && scenePhase == .active && !reduceMotion && tier < .critical
+        let interval: TimeInterval = {
+            if tier >= .throttled { return isWord ? (1.0 / 8.0) : (1.0 / 3.0) }
+            return isWord ? (1.0 / 15.0) : (1.0 / 5.0)
+        }()
 
         TimelineView(.animation(minimumInterval: interval, paused: !shouldTick)) { ctx in
             let now = engine.currentLiveSeconds(at: ctx.date)

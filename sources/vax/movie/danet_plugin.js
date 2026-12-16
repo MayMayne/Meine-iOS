@@ -192,11 +192,19 @@ function parseMovieDetail(raw, url, datasend) {
   var episodes = [];
   var episodeData = danetJson(danetRequest(API + "/movies/" + uid + "/episodes?limit=100&page=1"));
   var rows = episodeData.results || [];
+  var pipeHdr = JSON.stringify({
+    "Referer": BASEURL + "/avod",
+    "x-device-id": DEVICE_ID,
+    "x-device-model": "VAX Mobile",
+    "x-device-os": "Android 13",
+    "User-Agent": UA
+  });
   for (var i = 0; i < rows.length; i++) {
     var ep = rows[i];
     if (!ep || !ep.uid || ep.is_playable === false) continue;
     episodes.push({
       id: API + "/movies/" + uid + "/episodes/" + ep.uid + "/locations"
+        + "|header:" + pipeHdr
         + "|data:" + uid + ":" + ep.uid,
       name: ep.sequence ? "Tập " + ep.sequence + " - " + (ep.title || "") : (ep.title || "Tập " + (i + 1)),
       slug: "episode-" + ep.uid,
@@ -219,11 +227,26 @@ function parseMovieDetail(raw, url, datasend) {
 }
 
 function parseDetailResponse(raw, url, datasend) {
-  var value = String(datasend || "");
+  var value = String(datasend || "").replace(/^data:/i, "");
+  var cleanLocUrl = String(url || "").split("|")[0];
   var result = danetJson(raw);
+  if (result.statusCode !== 200 && cleanLocUrl.indexOf("/locations") > -1) {
+    result = danetJson(danetRequest(cleanLocUrl, "GET"));
+  }
+  var parts = value.split(":");
+  var movieUid = parts[0] || (cleanLocUrl.match(/\/movies\/(\d+)/) || [])[1] || "";
+  var epUid = parts[1] || (cleanLocUrl.match(/\/episodes\/(\d+)/) || [])[1] || "";
+  var webWatchUrl = movieUid ? (BASEURL + "/movie/" + movieUid + (epUid ? ("?episode=" + epUid) : "")) : (BASEURL + "/avod");
+
   if (result.statusCode !== 200) {
-    danetLog("locations failed status=" + result.statusCode + " url=" + url);
-    return JSON.stringify({ url: "", isEmbed: false, mimeType: "application/x-mpegURL", headers: {}, subtitles: [] });
+    danetLog("locations failed status=" + result.statusCode + " url=" + cleanLocUrl);
+    return JSON.stringify({
+      url: webWatchUrl,
+      isEmbed: true,
+      mimeType: "text/html",
+      headers: { "User-Agent": UA, "Referer": BASEURL + "/avod", "Origin": BASEURL },
+      subtitles: []
+    });
   }
   var streams = result.streams || [];
   var stream = "";
@@ -244,12 +267,32 @@ function parseDetailResponse(raw, url, datasend) {
     if (subUrl) subtitles.push({ lang: track.language || track.lang || "Tiếng Việt", url: subUrl });
   }
 
+  var playHeaders = { "User-Agent": UA, "Referer": BASEURL + "/avod", "Origin": BASEURL };
+  if (stream && typeof httpRequest === "function") {
+    try {
+      var probe = httpRequest(stream, { method: "GET", headers: playHeaders, timeout: 6000 });
+      if (probe && Number(probe.status) === 403) {
+        danetLog("CDN 403 IP ACL blocked on " + stream);
+        if (typeof toast === "function") {
+          try { toast("DANET chặn VPN / iCloud Private Relay — vui lòng tắt VPN và dùng mạng Việt Nam trực tiếp"); } catch (eT) {}
+        }
+        return JSON.stringify({
+          url: webWatchUrl,
+          isEmbed: true,
+          mimeType: "text/html",
+          headers: playHeaders,
+          subtitles: subtitles
+        });
+      }
+    } catch (eP) {}
+  }
+
   danetLog("stream=" + (stream ? "ok" : "empty") + " type=" + fileType + " subtitles=" + subtitles.length);
   return JSON.stringify({
-    url: stream,
-    isEmbed: false,
-    mimeType: fileType === "mp4" ? "video/mp4" : "application/x-mpegURL",
-    headers: { "User-Agent": UA, "Referer": BASEURL + "/", "Origin": BASEURL },
+    url: stream || webWatchUrl,
+    isEmbed: !stream,
+    mimeType: !stream ? "text/html" : (fileType === "mp4" ? "video/mp4" : "application/x-mpegURL"),
+    headers: playHeaders,
     subtitles: subtitles
   });
 }

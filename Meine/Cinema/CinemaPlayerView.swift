@@ -6663,17 +6663,43 @@ struct CinemaPlayerView: View {
                 cachedResolvedPlayURLItemID = targetID
                 cachedResolvedPlayURL = url
             } else if let detail = target.detailURL, detail.hasPrefix("hentaipark://video|") {
-                var resolvedHPOpt: (streamURL: String, mirrors: [String], headers: [String: String])? = nil
+                var resolvedHPOpt: HentaiParkUpstreamEngine.ResolvedHentaiParkVideo? = nil
                 if !forceReload, let prewarmed = await EpisodeStreamPrewarmCache.shared.joinOrCachedHentaiPark(detailURL: detail) {
-                    resolvedHPOpt = (prewarmed.streamURL, prewarmed.mirrors, prewarmed.headers)
+                    resolvedHPOpt = HentaiParkUpstreamEngine.ResolvedHentaiParkVideo(
+                        streamURL: prewarmed.streamURL,
+                        mirrors: prewarmed.mirrors,
+                        headers: prewarmed.headers,
+                        webCandidates: [],
+                        prefersWebView: false
+                    )
                 }
                 if resolvedHPOpt == nil {
-                    resolvedHPOpt = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail)
+                    resolvedHPOpt = await HentaiParkUpstreamEngine.resolveVideoStreamDetailed(videoSchemeURL: detail)
                 }
-                guard let resolvedHP = resolvedHPOpt,
-                      let url = MediaLocator.url(for: resolvedHP.streamURL) else {
+                guard let resolvedHP = resolvedHPOpt else {
                     playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này. Vui lòng thử lại."
                     return
+                }
+                if !resolvedHP.webCandidates.isEmpty {
+                    webPlayerCandidates = resolvedHP.webCandidates
+                    activeWebCandidateIndex = 0
+                }
+                if (resolvedHP.prefersWebView || resolvedHP.streamURL == nil), !resolvedHP.webCandidates.isEmpty {
+                    activateWebPlayerFallback()
+                    return
+                }
+                guard let rawStream = resolvedHP.streamURL,
+                      let url = MediaLocator.url(for: rawStream) else {
+                    playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này. Vui lòng thử lại."
+                    return
+                }
+                if !resolvedHP.mirrors.isEmpty {
+                    var combinedMirrors = [rawStream]
+                    for m in resolvedHP.mirrors where !m.isEmpty && !combinedMirrors.contains(m) {
+                        combinedMirrors.append(m)
+                    }
+                    vodMirrors = combinedMirrors
+                    activeMirrorIndex = 0
                 }
                 if !resolvedHP.headers.isEmpty {
                     if let hostName = url.host {
@@ -6685,7 +6711,7 @@ struct CinemaPlayerView: View {
                         )
                     }
                     CloudHTTPAuthRegistry.shared.register(
-                        urlPrefix: resolvedHP.streamURL,
+                        urlPrefix: rawStream,
                         headers: resolvedHP.headers,
                         sourceID: sourceID.rawValue
                     )
@@ -11266,13 +11292,13 @@ final class CinemaPlaybackHost {
                 stablePlayingSince = now
             }
             // Sync-Safe Fast-Start Ramp: after 2.5s of stable playback, ramp forward buffer to 20.0s (22.0s on Drive) & uncap peak bitrate!
+            // Note: Secondary HLS scrub decoder is spawned strictly on-demand when the user touches the scrub bar so normal watching uses 1 decoder instead of 2.
             if !loadedURLIsLive && loadedURLIsRemote && !didRampBufferForCurrentItem,
                let since = stablePlayingSince,
                now.timeIntervalSince(since) >= 2.5 {
                 didRampBufferForCurrentItem = true
                 item.preferredForwardBufferDuration = loadedURLIsDriveStream ? 22.0 : 20.0
                 item.preferredPeakBitRate = 0
-                warmScrubPreviewPlayerIfNeeded()
             }
         } else {
             stablePlayingSince = nil
@@ -12682,10 +12708,10 @@ final class CinemaPlaybackHost {
         return (sp, scrubItem, output)
     }
 
-    /// Lazily pre-warms the secondary HLS scrub decoder after primary playback stabilizes so the very first scrub touch is instant (~0ms manifest hit via VOD cache).
+    /// Pre-warms the secondary HLS scrub decoder only when explicitly requested under nominal thermal headroom.
     func warmScrubPreviewPlayerIfNeeded() {
         guard !usingVLC, !usingWebPlayer, !loadedURLIsLive, loadedURLIsHLS,
-              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              ThermalGovernor.currentTier == .nominal,
               scrubPlayer == nil,
               scrubWarmupTask == nil,
               let playURL = loadedPlayableURL,

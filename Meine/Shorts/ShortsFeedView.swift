@@ -333,6 +333,9 @@ struct ShortsFeedView: View {
                 pool.releaseStandbyPlayer()
                 pool.setInlineAutoPiPEnabled(false)
                 pool.pause()
+                if pool.activeNavigationToken == nil {
+                    pool.suspendAndReleaseActiveMedia()
+                }
             }
         }
         .onChange(of: activeEntryID) { old, new in
@@ -2293,7 +2296,13 @@ struct ShortsFeedView: View {
                     persist(currentID)
                 }
             }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            let sleepNs: UInt64 = {
+                if cleanMode && !subtitleTTS.isEnabled && !playbackClockState.isScrubbing {
+                    return 500_000_000
+                }
+                return ThermalGovernor.currentTier >= .throttled ? 350_000_000 : 200_000_000
+            }()
+            try? await Task.sleep(nanoseconds: sleepNs)
         }
     }
 

@@ -1455,9 +1455,12 @@ actor MangaRingBufferCache {
     }
 }
 
-/// Decodes Cứu Truyện `#v4|dy-h|...` XOR-encrypted `drm_data` strip tables and reassembles scrambled manga pages cleanly at 100% full height.
+/// Decodes Cứu Truyện `#v4|dy-h|...` XOR-encrypted `drm_data` strip tables AND JM (`18comic`) `#meine_jm_strips=<N>`
+/// reversed horizontal strip transforms, reassembling scrambled manga pages cleanly at 100% full height.
 enum CuuTruyenDRMDescrambler {
     static let urlFragmentPrefix = "#meine_ct_drm="
+    static let jmFragmentPrefix = "#meine_jm_strips="
+    private static let jmTokenPrefix = "jm_strips:"
     private static let xorKeyBytes: [UInt8] = Array("3141592653589793".utf8)
 
     struct Strip: Equatable, Sendable {
@@ -1475,18 +1478,54 @@ enum CuuTruyenDRMDescrambler {
         guard let drm = drmDataBase64?.trimmingCharacters(in: .whitespacesAndNewlines), !drm.isEmpty else {
             return imageURL
         }
+        if drm.hasPrefix(jmTokenPrefix) {
+            let countPart = String(drm.dropFirst(jmTokenPrefix.count))
+            return "\(imageURL)\(jmFragmentPrefix)\(countPart)"
+        }
         let encoded = drm.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? drm
         return "\(imageURL)\(urlFragmentPrefix)\(encoded)"
     }
 
     static func splitURLAndDRM(_ rawURL: String) -> (cleanURL: String, drmDataBase64: String?) {
-        guard let range = rawURL.range(of: urlFragmentPrefix) else {
-            return (rawURL, nil)
+        if let range = rawURL.range(of: urlFragmentPrefix) {
+            let clean = String(rawURL[..<range.lowerBound])
+            let rawFrag = String(rawURL[range.upperBound...])
+            let decoded = rawFrag.removingPercentEncoding ?? rawFrag
+            return (clean, decoded.isEmpty ? nil : decoded)
         }
-        let clean = String(rawURL[..<range.lowerBound])
-        let rawFrag = String(rawURL[range.upperBound...])
-        let decoded = rawFrag.removingPercentEncoding ?? rawFrag
-        return (clean, decoded.isEmpty ? nil : decoded)
+        if let jmRange = rawURL.range(of: jmFragmentPrefix) {
+            let clean = String(rawURL[..<jmRange.lowerBound])
+            let rawNum = String(rawURL[jmRange.upperBound...]).split(separator: "&").first.map(String.init) ?? ""
+            if let segments = Int(rawNum), segments > 1 {
+                return (clean, "\(jmTokenPrefix)\(segments)")
+            }
+            return (clean, nil)
+        }
+        return (rawURL, nil)
+    }
+
+    static func decodeJMStrips(segments: Int, imageHeight: Int) -> [Strip] {
+        guard segments > 1, imageHeight >= segments else { return [] }
+        let stripHeight = imageHeight / segments
+        let remainder = imageHeight % segments
+        guard stripHeight > 0 else { return [] }
+        var strips: [Strip] = []
+        strips.reserveCapacity(segments)
+        for i in 0..<segments {
+            let h = (i == 0) ? (stripHeight + remainder) : stripHeight
+            let destY = imageHeight - (stripHeight * (i + 1)) - remainder
+            strips.append(Strip(destY: max(0, destY), height: h))
+        }
+        return strips
+    }
+
+    static func resolveStrips(from drmToken: String, imageHeight: Int) -> [Strip] {
+        if drmToken.hasPrefix(jmTokenPrefix),
+           let segments = Int(drmToken.dropFirst(jmTokenPrefix.count)),
+           segments > 1 {
+            return decodeJMStrips(segments: segments, imageHeight: imageHeight)
+        }
+        return decodeStrips(from: drmToken)
     }
 
     static func decodeStrips(from drmDataBase64: String) -> [Strip] {
@@ -1517,13 +1556,13 @@ enum CuuTruyenDRMDescrambler {
         return strips
     }
 
-    /// Reassembles a Cứu Truyện DRM page at 100% full height (no `8192 px` clamp!) for offline `.cbz` export or direct CGImage callers.
+    /// Reassembles a Cứu Truyện or JM DRM page at 100% full height (no `8192 px` clamp!) for offline `.cbz` export or direct CGImage callers.
     static func unscramble(image cgImage: CGImage, drmDataBase64: String, maxPixelWidth: Int = Int.max) -> CGImage? {
-        let strips = decodeStrips(from: drmDataBase64)
-        guard !strips.isEmpty else { return nil }
         let srcW = cgImage.width
         let srcH = cgImage.height
         guard srcW > 0, srcH > 0 else { return nil }
+        let strips = resolveStrips(from: drmDataBase64, imageHeight: srcH)
+        guard !strips.isEmpty else { return nil }
 
         var positioned: [PositionedStrip] = []
         positioned.reserveCapacity(strips.count)
@@ -1571,7 +1610,7 @@ enum CuuTruyenDRMDescrambler {
         return ctx.makeImage()
     }
 
-    /// Reassembles a Cứu Truyện DRM strip at 100% full vertical resolution directly into independent `<= 4096 px` tiles
+    /// Reassembles a Cứu Truyện or JM DRM strip at 100% full vertical resolution directly into independent `<= 4096 px` tiles
     /// without ever allocating an intermediate full-strip `18,000+ px` `CGContext` or writing lossy `#unscrambled` JPEGs to disk!
     static func unscrambleToTiledPage(
         image cgImage: CGImage,
@@ -1579,11 +1618,11 @@ enum CuuTruyenDRMDescrambler {
         minRetinaWidth: CGFloat,
         tileMaxPx: Int = DecodedMangaPage.tileMaxPx
     ) -> DecodedMangaPage? {
-        let strips = decodeStrips(from: drmDataBase64)
-        guard !strips.isEmpty else { return nil }
         let srcW = cgImage.width
         let srcH = cgImage.height
         guard srcW > 0, srcH > 0 else { return nil }
+        let strips = resolveStrips(from: drmDataBase64, imageHeight: srcH)
+        guard !strips.isEmpty else { return nil }
 
         var positioned: [PositionedStrip] = []
         positioned.reserveCapacity(strips.count)

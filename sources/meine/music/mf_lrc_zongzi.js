@@ -20956,16 +20956,38 @@ if (module.exports) {
     // Skipped defunct NetEase redirector fallback
     return null;
   }
+  function raceTimeout(promise, ms, fallbackVal) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (!done) { done = true; resolve(fallbackVal); }
+      }, ms);
+      Promise.resolve(promise).then(function (v) {
+        if (!done) { done = true; clearTimeout(timer); resolve(v); }
+      }, function () {
+        if (!done) { done = true; clearTimeout(timer); resolve(fallbackVal); }
+      });
+    });
+  }
+  function foldViZ(s) {
+    return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[đĐ]/g, "d").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ").trim();
+  }
+  function artistMatchesZ(targetArtist, candidateArtist) {
+    var t = foldViZ(String(targetArtist || "").replace(/\b(feat|ft|prod)\b.*$/i, ""));
+    var c = foldViZ(candidateArtist || "");
+    if (!t) return true;
+    if (!c) return false;
+    if (c.indexOf(t) >= 0 || t.indexOf(c) >= 0) return true;
+    var tTokens = t.split(/\s+/).filter(function (w) { return w.length >= 2; });
+    var cTokens = c.split(/\s+/);
+    return tTokens.length > 0 && tTokens.every(function (tok) { return cTokens.indexOf(tok) >= 0; });
+  }
   if (typeof origSearch === "function") {
     mod.search = async function (query, page, type) {
-      var res = null;
-      try { res = await origSearch(query, page, type); } catch (e) {}
-      if ((!res || !Array.isArray(res.data) || !res.data.length) && type === "lyric") {
-        try { res = await origSearch(query, page, "music"); } catch (e2) {}
-      }
-      if ((!res || !Array.isArray(res.data) || !res.data.length)) {
-        var fb = await searchNetEaseFallback(query);
-        if (fb.length) return { isEnd: true, data: fb };
+      var res = await raceTimeout(origSearch(query, page, type === "lyric" ? "music" : type), 3200, null);
+      if (!res || !Array.isArray(res.data) || !res.data.length) {
+        var fb = await raceTimeout(searchNetEaseFallback(query), 2800, []);
+        if (fb && fb.length) return { isEnd: true, data: fb };
       }
       return res || { isEnd: true, data: [] };
     };
@@ -20997,46 +21019,39 @@ if (module.exports) {
         var lr0 = await axiosRef.get("https://music.163.com/api/song/lyric", {
           params: { id: musicItem._neFallbackId, lv: -1, tv: -1, yv: -1 },
           headers: { "User-Agent": UA, "Referer": "https://music.163.com/" },
-          timeout: 6000
+          timeout: 3500
         });
         var lrc0 = (lr0.data && lr0.data.yrc && lr0.data.yrc.lyric) || (lr0.data && lr0.data.lrc && lr0.data.lrc.lyric) || "";
         if (lrc0 && lrc0.length > 15) return { rawLrc: String(lrc0) };
       } catch (e) {}
     }
     if (typeof origGetLyric === "function") {
-      try {
-        var r = await origGetLyric(musicItem);
-        var txt = r && (r.rawLrc || r.lyric || "");
-        if (txt && String(txt).length > 15) return r;
-      } catch (e) {}
+      var r = await raceTimeout(origGetLyric(musicItem), 3500, null);
+      var txt = r && (r.rawLrc || r.lyric || "");
+      if (txt && String(txt).length > 15) return r;
     }
     if (musicItem && (musicItem.title || musicItem.name)) {
       var t = String(musicItem.title || musicItem.name || "");
       var a = String(musicItem.artist || "");
       try {
         var lm = await axiosRef.get("https://api.lrc.cx/jsonapi", {
-          params: { title: t, artist: a },
+          params: a ? { title: t, artist: a } : { title: t },
           headers: { "User-Agent": UA },
-          timeout: 6000
+          timeout: 3500
         });
-        var ld = lm.data;
-        var lt = (Array.isArray(ld) && ld[0] && (ld[0].lrc_ttml || ld[0].lrc)) || (typeof ld === "string" ? ld : (ld && (ld.lrc_ttml || ld.ttml || ld.richSyncedLyrics || ld.yrc || ld.krc || ld.qrc || ld.elrc || ld.syncedLyrics || ld.lrc || ld.plainLyrics))) || "";
+        var ld = Array.isArray(lm.data)
+          ? lm.data.filter(function (row) { return row && artistMatchesZ(a, row.artist); })
+          : [];
+        var lt = (ld[0] && (ld[0].lrc_ttml || ld[0].lrc)) || "";
         if (lt && String(lt).length > 15) return { rawLrc: String(lt) };
       } catch (e2) {}
-      try {
-        var lm2 = await axiosRef.get("https://api.lrc.cx/jsonapi", { params: { title: t }, headers: { "User-Agent": UA }, timeout: 6000 });
-        var ld2 = lm2.data;
-        var lt2 = (Array.isArray(ld2) && ld2[0] && (ld2[0].lrc_ttml || ld2[0].lrc)) || (typeof ld2 === "string" ? ld2 : (ld2 && (ld2.lrc_ttml || ld2.ttml || ld2.richSyncedLyrics || ld2.yrc || ld2.krc || ld2.qrc || ld2.elrc || ld2.syncedLyrics || ld2.lrc || ld2.plainLyrics))) || "";
-        if (lt2 && String(lt2).length > 15) return { rawLrc: String(lt2) };
-      } catch (e2b) {}
-      var fb = await searchNetEaseFallback(t + " " + a);
-      if (!fb.length) fb = await searchNetEaseFallback(t);
-      if (fb.length) {
+      var fb = await raceTimeout(searchNetEaseFallback(t + " " + a), 2800, []);
+      if (fb && fb.length && artistMatchesZ(a, fb[0].artist)) {
         try {
           var lr2 = await axiosRef.get("https://music.163.com/api/song/lyric", {
             params: { id: fb[0]._neFallbackId, lv: -1, tv: -1 },
             headers: { "User-Agent": UA, "Referer": "https://music.163.com/" },
-            timeout: 6000
+            timeout: 3500
           });
           var lrc2 = (lr2.data && lr2.data.yrc && lr2.data.yrc.lyric) || (lr2.data && lr2.data.lrc && lr2.data.lrc.lyric) || "";
           if (lrc2 && lrc2.length > 15) return { rawLrc: String(lrc2) };

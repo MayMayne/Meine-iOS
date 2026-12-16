@@ -639,17 +639,25 @@ final class HeadlessWebViewFetcher: NSObject {
                 self?.evictIdleWebViews(keepPrimaryGeneral: false)
             }
         }
+        ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+            guard didEnterBackground || tier >= .throttled else { return }
+            Task { @MainActor [weak self] in
+                self?.evictIdleWebViews(keepPrimaryGeneral: false)
+            }
+        }
     }
 
-    func evictIdleWebViews(keepPrimaryGeneral: Bool = true) {
+    func evictIdleWebViews(keepPrimaryGeneral: Bool = false) {
         for slot in generalSlots where !slot.isBusy {
             if keepPrimaryGeneral && slot.index == 0 { continue }
             slot.webView?.stopLoading()
+            slot.webView?.loadHTMLString("", baseURL: nil)
             slot.webView?.navigationDelegate = nil
             slot.webView = nil
         }
         if !canvasSlot.isBusy && !keepPrimaryGeneral {
             canvasSlot.webView?.stopLoading()
+            canvasSlot.webView?.loadHTMLString("", baseURL: nil)
             canvasSlot.webView?.navigationDelegate = nil
             canvasSlot.webView = nil
         }
@@ -711,26 +719,37 @@ final class HeadlessWebViewFetcher: NSObject {
 
     private func releaseSlot(_ slot: WebViewSlot) {
         slot.leaseSessionID = nil
+        slot.webView?.stopLoading()
         slot.webView?.customUserAgent = LiveMangaSourceEngine.browserUA
         slot.lastUsedAt = Date()
         if let idx = waiters.firstIndex(where: { $0.wantCanvas == slot.isCanvasSlot }) {
             let next = waiters.remove(at: idx)
             next.continuation.resume(returning: slot)
         } else {
+            // Immediately scrub loaded DOM so pirate/18+ ad timers, RAF loops, and background beacons stop executing!
+            slot.webView?.loadHTMLString("", baseURL: nil)
             slot.isBusy = false
-            // Schedule lazy teardown for extra slots (1..2) after 30s idle to conserve WebContent XPC memory
-            if !slot.isCanvasSlot && slot.index > 0 {
-                let targetIdx = slot.index
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 30_000_000_000)
-                    guard let self, targetIdx < self.generalSlots.count else { return }
-                    let s = self.generalSlots[targetIdx]
-                    if !s.isBusy, Date().timeIntervalSince(s.lastUsedAt) >= 29.0 {
-                        s.webView?.stopLoading()
-                        s.webView?.navigationDelegate = nil
-                        s.webView = nil
-                    }
+            let isCanvas = slot.isCanvasSlot
+            let targetIdx = slot.index
+            let idleSeconds: Double = {
+                switch ThermalGovernor.currentTier {
+                case .nominal: return (isCanvas || targetIdx > 0) ? 25.0 : 50.0
+                case .moderate: return 15.0
+                case .throttled, .critical: return 4.0
                 }
+            }()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(idleSeconds * 1_000_000_000))
+                guard let self else { return }
+                let targetSlot: WebViewSlot? = isCanvas
+                    ? self.canvasSlot
+                    : (targetIdx < self.generalSlots.count ? self.generalSlots[targetIdx] : nil)
+                guard let s = targetSlot,
+                      !s.isBusy,
+                      Date().timeIntervalSince(s.lastUsedAt) >= max(2.0, idleSeconds - 1.0) else { return }
+                s.webView?.stopLoading()
+                s.webView?.navigationDelegate = nil
+                s.webView = nil
             }
         }
     }

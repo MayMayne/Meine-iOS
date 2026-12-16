@@ -245,7 +245,16 @@ enum ParkCryptoNative {
             let keyStr = (args["key"] as? String) ?? ""
             let ivStr = (args["iv"] as? String) ?? ""
             let aadStr = (args["aad"] as? String) ?? ""
-            return aesGcmDecrypt(ciphertext: ct, key: keyStr, iv: ivStr, aad: aadStr) ?? ""
+            let tagStr = (args["tag"] as? String) ?? ""
+            let wantsBytes = (args["returnBytes"] as? Bool) == true
+            return aesGcmDecryptFlexible(
+                ciphertext: ct,
+                key: keyStr,
+                iv: ivStr,
+                aad: aadStr,
+                tag: tagStr,
+                returnBytes: wantsBytes
+            ) ?? (wantsBytes ? ([Int]() as Any) : ("" as Any))
 
         case "uuid":
             return UUID().uuidString.lowercased()
@@ -314,33 +323,56 @@ enum ParkCryptoNative {
         return String(data: outBuffer, encoding: .utf8)
     }
 
-    private static func decodeAESKey(_ key: String) -> Data? {
+    private static func decodeHexData(_ raw: String) -> Data? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 24, s.count % 2 == 0 else { return nil }
+        var out = Data(capacity: s.count / 2)
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let next = s.index(idx, offsetBy: 2)
+            guard let byte = UInt8(s[idx..<next], radix: 16) else { return nil }
+            out.append(byte)
+            idx = next
+        }
+        return out
+    }
+
+    private static func decodeAESKey(_ key: String) -> (data: Data, wasHex: Bool)? {
+        if [32, 48, 64].contains(key.count), let hex = decodeHexData(key), [16, 24, 32].contains(hex.count) {
+            return (hex, true)
+        }
         if let b64 = Data(base64Encoded: key), [16, 24, 32].contains(b64.count) {
-            return b64
+            return (b64, false)
         }
         let utf8 = Data(key.utf8)
         if [16, 24, 32].contains(utf8.count) {
-            return utf8
+            return (utf8, false)
         }
         return nil
     }
 
-    private static func decodeGCMIV(_ iv: String) -> Data? {
+    private static func decodeGCMIV(_ iv: String) -> (data: Data, wasHex: Bool)? {
+        if iv.count == 24, let hex = decodeHexData(iv), hex.count == 12 {
+            return (hex, true)
+        }
         if let b64 = Data(base64Encoded: iv), b64.count == 12 {
-            return b64
+            return (b64, false)
         }
         let utf8 = Data(iv.utf8)
         if utf8.count >= 12 {
-            return utf8
+            return (utf8, false)
         }
-        return Data(base64Encoded: iv)
+        if let b64 = Data(base64Encoded: iv), !b64.isEmpty {
+            return (b64, false)
+        }
+        return nil
     }
 
     static func aesGcmEncrypt(plaintext: String, key: String, iv: String, aad: String) -> String? {
-        guard let keyData = decodeAESKey(key),
-              let ivData = decodeGCMIV(iv), !ivData.isEmpty,
-              let nonce = try? AES.GCM.Nonce(data: ivData) else { return nil }
-        let symKey = SymmetricKey(data: keyData)
+        guard let keyInfo = decodeAESKey(key),
+              let ivInfo = decodeGCMIV(iv), !ivInfo.data.isEmpty,
+              let nonce = try? AES.GCM.Nonce(data: ivInfo.data) else { return nil }
+        let symKey = SymmetricKey(data: keyInfo.data)
         let sealed: AES.GCM.SealedBox?
         if aad.isEmpty {
             sealed = try? AES.GCM.seal(Data(plaintext.utf8), using: symKey, nonce: nonce)
@@ -355,22 +387,56 @@ enum ParkCryptoNative {
     }
 
     static func aesGcmDecrypt(ciphertext: String, key: String, iv: String, aad: String) -> String? {
-        guard let raw = Data(base64Encoded: ciphertext, options: .ignoreUnknownCharacters),
-              raw.count > 16,
-              let keyData = decodeAESKey(key),
-              let ivData = decodeGCMIV(iv), !ivData.isEmpty,
-              let nonce = try? AES.GCM.Nonce(data: ivData) else { return nil }
+        aesGcmDecryptFlexible(ciphertext: ciphertext, key: key, iv: iv, aad: aad, tag: "", returnBytes: false) as? String
+    }
+
+    static func aesGcmDecryptFlexible(
+        ciphertext: String,
+        key: String,
+        iv: String,
+        aad: String,
+        tag: String,
+        returnBytes: Bool
+    ) -> Any? {
+        var ctWasHex = false
+        let rawPayload: Data? = {
+            if let hex = decodeHexData(ciphertext), hex.count >= 16 {
+                ctWasHex = true
+                return hex
+            }
+            return Data(base64Encoded: ciphertext, options: .ignoreUnknownCharacters)
+        }()
+        guard var raw = rawPayload,
+              let keyInfo = decodeAESKey(key),
+              let ivInfo = decodeGCMIV(iv), !ivInfo.data.isEmpty,
+              let nonce = try? AES.GCM.Nonce(data: ivInfo.data) else { return nil }
+        if !tag.isEmpty {
+            if let tagHex = decodeHexData(tag) {
+                raw.append(tagHex)
+            } else if let tagB64 = Data(base64Encoded: tag) {
+                raw.append(tagB64)
+            }
+        }
+        guard raw.count > 16 else { return nil }
         let ct = raw.prefix(raw.count - 16)
-        let tag = raw.suffix(16)
-        guard let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: tag) else { return nil }
-        let symKey = SymmetricKey(data: keyData)
+        let gcmTag = raw.suffix(16)
+        guard let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: gcmTag) else { return nil }
+        let symKey = SymmetricKey(data: keyInfo.data)
         let opened: Data?
         if aad.isEmpty {
             opened = try? AES.GCM.open(box, using: symKey)
         } else {
-            opened = try? AES.GCM.open(box, using: symKey, authenticating: Data(aad.utf8))
+            let aadData = decodeHexData(aad) ?? Data(aad.utf8)
+            opened = try? AES.GCM.open(box, using: symKey, authenticating: aadData)
         }
-        return opened.flatMap { String(data: $0, encoding: .utf8) }
+        guard let decrypted = opened else { return nil }
+        if returnBytes || (ctWasHex && keyInfo.wasHex) {
+            return decrypted.map { Int($0) }
+        }
+        if let utf8 = String(data: decrypted, encoding: .utf8) {
+            return utf8
+        }
+        return decrypted.map { Int($0) }
     }
 }
 
@@ -395,7 +461,29 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     static let shared = ParkJSRuntimeHost()
 
     private static let baseOriginURL = URL(string: "https://park.meine.local/")!
-    private static let invokeTimeoutSeconds: TimeInterval = 12.0
+    private static let invokeTimeoutSeconds: TimeInterval = 25.0
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let noRedirectSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }()
 
     private var webView: WKWebView?
     private var isBooted = false
@@ -406,9 +494,14 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var cookieJarBySource: [String: [String: [String: String]]] = [:] // sourceKey -> host -> name:value
     private var pendingInvocations: [String: CheckedContinuation<[String: Any]?, Never>] = [:]
     private var pendingTimeoutTasks: [String: Task<Void, Never>] = [:]
-    private var getResponseCache: [String: (value: [String: Any], expiresAt: Date)] = [:]
+    private var getResponseCache: [String: (value: [String: Any], expiresAt: Date, byteCost: Int)] = [:]
+    private var getResponseCacheBytes: Int = 0
     private static let getResponseCacheTTL: TimeInterval = 30.0
+    private static let maxGetResponseCacheBytes: Int = 8 * 1024 * 1024
+    private static let maxSingleCachedBodyBytes: Int = 512 * 1024
     private var invocationGeneration: UInt64 = 0
+    private var lastActivityAt: Date = .distantPast
+    private var idleRecycleTask: Task<Void, Never>?
 
     private let pluginCacheDir: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -428,11 +521,46 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private override init() {
         super.init()
+        ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.clearTransientResponseCache()
+                if (didEnterBackground || tier >= .throttled),
+                   self.pendingInvocations.isEmpty,
+                   !self.isBooting {
+                    self.recycleWebView()
+                }
+            }
+        }
+    }
+
+    func clearTransientResponseCache() {
+        getResponseCache.removeAll()
+        getResponseCacheBytes = 0
+    }
+
+    private func armIdleWebViewTeardown() {
+        lastActivityAt = Date()
+        idleRecycleTask?.cancel()
+        let idleLimit: Double = ThermalGovernor.currentTier >= .moderate ? 15.0 : 60.0
+        idleRecycleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(idleLimit * 1_000_000_000))
+            guard let self,
+                  !Task.isCancelled,
+                  self.pendingInvocations.isEmpty,
+                  !self.isBooting,
+                  Date().timeIntervalSince(self.lastActivityAt) >= max(5.0, idleLimit - 1.0) else {
+                return
+            }
+            self.recycleWebView()
+        }
     }
 
     // MARK: - Lifecycle & Crash Recovery
 
     private func recycleWebView() {
+        idleRecycleTask?.cancel()
+        idleRecycleTask = nil
         for (_, task) in pendingTimeoutTasks {
             task.cancel()
         }
@@ -453,12 +581,13 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             wv.configuration.userContentController.removeScriptMessageHandler(forName: "parkResult")
             wv.navigationDelegate = nil
             wv.stopLoading()
+            wv.loadHTMLString("", baseURL: nil)
         }
         webView = nil
         isBooted = false
         loadedSourceKeys.removeAll()
-        manifestCache.removeAll()
         getResponseCache.removeAll()
+        getResponseCacheBytes = 0
     }
 
     private func isJSThreadResponsive(timeoutSeconds: Double = 1.5) async -> Bool {
@@ -479,6 +608,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     }
 
     private func ensureBooted() async -> Bool {
+        armIdleWebViewTeardown()
         if isBooted, webView != nil { return true }
         if isBooting {
             return await withCheckedContinuation { cont in
@@ -545,6 +675,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             _ = try await activeWV.evaluateJavaScript(bridgeJS)
             _ = try await activeWV.evaluateJavaScript(ParkRuntimeBundle.runtimeScript)
             isBooted = true
+            armIdleWebViewTeardown()
             return true
         } catch {
             recycleWebView()
@@ -576,7 +707,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         recycleWebView()
     }
 
-    // MARK: - Plugin Script Loading & Disk Cache
+    // MARK: - Plugin Script Loading & 0ms Disk SWR Cache
 
     func ensurePluginLoaded(key: String, scriptURL: String) async -> Bool {
         guard await ensureBooted(), let wv = webView else { return false }
@@ -613,30 +744,39 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private func loadPluginScript(key: String, scriptURL: String) async -> String? {
         let safeName = key.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
         let cacheFile = pluginCacheDir.appendingPathComponent("\(safeName).js")
-        if let disk = await Task.detached(priority: .utility, operation: { () -> String? in
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: cacheFile.path),
-                  let mod = attrs[.modificationDate] as? Date,
-                  Date().timeIntervalSince(mod) < 86_400 * 3,
-                  let data = try? Data(contentsOf: cacheFile),
+        if let diskHit = await Task.detached(priority: .userInitiated, operation: { () -> (text: String, age: TimeInterval)? in
+            guard let data = try? Data(contentsOf: cacheFile),
                   let text = String(data: data, encoding: .utf8),
                   text.contains("Park.register") else { return nil }
-            return text
+            let mod = (try? FileManager.default.attributesOfItem(atPath: cacheFile.path)[.modificationDate] as? Date) ?? .distantPast
+            return (text, Date().timeIntervalSince(mod))
         }).value {
-            return disk
+            // 0ms SWR: return cached script immediately and refresh silently in background if older than 24h!
+            if diskHit.age >= 86_400, let url = URL(string: scriptURL) {
+                Task.detached(priority: .utility) {
+                    var req = URLRequest(url: url, timeoutInterval: 12.0)
+                    req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                    MeineFastCDN.applyFastTransport(to: &req)
+                    if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                       let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                       let text = String(data: data, encoding: .utf8),
+                       text.contains("Park.register") {
+                        try? data.write(to: cacheFile, options: .atomic)
+                    }
+                }
+            }
+            return diskHit.text
         }
 
         guard let url = URL(string: scriptURL) else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 10.0)
+        var req = URLRequest(url: url, timeoutInterval: 12.0)
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         MeineFastCDN.applyFastTransport(to: &req)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let text = String(data: data, encoding: .utf8),
               text.contains("Park.register") else {
-            // Fall back to stale disk cache if network offline
-            return await Task.detached(priority: .utility) {
-                (try? Data(contentsOf: cacheFile)).flatMap { String(data: $0, encoding: .utf8) }
-            }.value
+            return nil
         }
 
         Task.detached(priority: .utility) {
@@ -645,7 +785,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return text
     }
 
-    // MARK: - Method Invocation (12s Timeout + Heartbeat-Guarded Auto-Recycle)
+    // MARK: - Method Invocation (25s Timeout + Heartbeat-Guarded Auto-Recycle)
 
     func manifest(key: String, scriptURL: String) async -> [String: Any]? {
         if let cached = manifestCache[key] {
@@ -691,6 +831,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func invoke(key: String, scriptURL: String, path: String, args: [Any] = []) async -> [String: Any]? {
         guard await ensurePluginLoaded(key: key, scriptURL: scriptURL), let wv = webView else { return nil }
+        armIdleWebViewTeardown()
         invocationGeneration &+= 1
         let invID = "inv_\(invocationGeneration)_\(UUID().uuidString.prefix(8))"
         let payloadObj: [String: Any] = ["key": key, "path": path, "args": args, "invID": invID]
@@ -718,10 +859,11 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 guard let self, let timedOut = self.pendingInvocations.removeValue(forKey: invID) else { return }
                 self.pendingTimeoutTasks.removeValue(forKey: invID)
                 timedOut.resume(returning: nil)
-                // Heartbeat-check the JS thread before recycling so one slow network page never nukes healthy concurrent plugins
                 let responsive = await self.isJSThreadResponsive(timeoutSeconds: 1.5)
                 if !responsive {
                     self.recycleWebView()
+                } else {
+                    self.armIdleWebViewTeardown()
                 }
             }
             pendingTimeoutTasks[invID] = timeoutTask
@@ -733,6 +875,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         if let c = self?.pendingInvocations.removeValue(forKey: invID) {
                             c.resume(returning: nil)
                         }
+                        self?.armIdleWebViewTeardown()
                     }
                 }
             }
@@ -747,6 +890,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             guard let invID = dict["invID"] as? String,
                   let cont = pendingInvocations.removeValue(forKey: invID) else { return }
             pendingTimeoutTasks.removeValue(forKey: invID)?.cancel()
+            armIdleWebViewTeardown()
             if let jsonStr = dict["json"] as? String,
                let data = jsonStr.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -849,21 +993,55 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private func cachedGETResponse(for key: String) -> [String: Any]? {
         guard let hit = getResponseCache[key] else { return nil }
         if Date() >= hit.expiresAt {
-            getResponseCache.removeValue(forKey: key)
+            if let removed = getResponseCache.removeValue(forKey: key) {
+                getResponseCacheBytes = max(0, getResponseCacheBytes - removed.byteCost)
+            }
             return nil
         }
         return hit.value
     }
 
-    private func storeGETResponse(_ value: [String: Any], for key: String) {
+    private func storeGETResponse(_ value: [String: Any], for key: String, byteCost: Int) {
+        guard byteCost <= Self.maxSingleCachedBodyBytes else { return }
         let now = Date()
-        if getResponseCache.count >= 64 {
-            getResponseCache = getResponseCache.filter { $0.value.expiresAt > now }
-            if getResponseCache.count >= 64 {
+        if let old = getResponseCache.removeValue(forKey: key) {
+            getResponseCacheBytes = max(0, getResponseCacheBytes - old.byteCost)
+        }
+        if getResponseCache.count >= 24 || (getResponseCacheBytes + byteCost) > Self.maxGetResponseCacheBytes {
+            for (k, entry) in getResponseCache where entry.expiresAt <= now {
+                getResponseCache.removeValue(forKey: k)
+                getResponseCacheBytes = max(0, getResponseCacheBytes - entry.byteCost)
+            }
+            if getResponseCache.count >= 24 || (getResponseCacheBytes + byteCost) > Self.maxGetResponseCacheBytes {
                 getResponseCache.removeAll(keepingCapacity: true)
+                getResponseCacheBytes = 0
             }
         }
-        getResponseCache[key] = (value, now.addingTimeInterval(Self.getResponseCacheTTL))
+        getResponseCache[key] = (value, now.addingTimeInterval(Self.getResponseCacheTTL), byteCost)
+        getResponseCacheBytes += byteCost
+    }
+
+    /// Unwraps `<pre>{...}</pre>` or `<pre>[...]</pre>` when `WKWebView` renders a raw JSON API payload as HTML.
+    private static func unwrapPreformattedJSONIfPresent(_ html: String) -> (body: String, isJSON: Bool) {
+        let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
+            return (trimmed, true)
+        }
+        if let preOpen = trimmed.range(of: #"<pre[^>]*>"#, options: [.regularExpression, .caseInsensitive]),
+           let preClose = trimmed.range(of: "</pre>", options: [.caseInsensitive, .backwards]),
+           preOpen.upperBound < preClose.lowerBound {
+            let inner = String(trimmed[preOpen.upperBound..<preClose.lowerBound])
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&#39;", with: "'")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if (inner.hasPrefix("{") && inner.hasSuffix("}")) || (inner.hasPrefix("[") && inner.hasSuffix("]")) {
+                return (inner, true)
+            }
+        }
+        return (html, false)
     }
 
     private func handleNetworkRequest(payload: [String: Any]) async -> (ok: Bool, value: Any) {
@@ -879,13 +1057,18 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         let sourceKey = (payload["source"] as? String) ?? ""
         let headers = (payload["headers"] as? [String: String]) ?? [:]
         let bodyStr = payload["body"] as? String
+        let bodyBase64 = payload["bodyBase64"] as? String
+        let followRedirects = (payload["followRedirects"] as? Bool) ?? true
+        let wantsBase64 = ((payload["responseType"] as? String) ?? "").lowercased() == "base64"
+        let payloadTimeoutMs = (payload["timeout"] as? Double) ?? (payload["timeout"] as? Int).map(Double.init)
+        let timeoutSec = min(24.0, max(18.0, (payloadTimeoutMs ?? 18_000.0) / 1000.0))
         let referer = headers["Referer"] ?? headers["referer"] ?? (url.scheme.map { "\($0)://\(url.host ?? "")/" })
 
         let hasSensitiveHeader = headers.keys.contains { k in
             let lk = k.lowercased()
             return lk == "authorization" || lk == "cookie"
         }
-        let cacheableGET = (method == "GET") && !hasSensitiveHeader
+        let cacheableGET = (method == "GET") && !hasSensitiveHeader && followRedirects && !wantsBase64
         let cacheKey = "\(sourceKey)|\(mode)|\(url.absoluteString)"
         if cacheableGET, let cached = cachedGETResponse(for: cacheKey) {
             return (true, cached)
@@ -895,42 +1078,22 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             return (false, "Host temporarily unreachable")
         }
 
-        // Strict `mode == "browser"` path: NEVER fall through to native + second HeadlessWebViewFetcher waterfall!
-        if mode == "browser" && method == "GET" {
-            let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 9.5)
-            switch wvRes {
-            case .html(let rendered, let finalURL) where !rendered.isEmpty:
-                SharedDeadHostCache.shared.recordHealthyHost(finalURL.host ?? url.host)
-                let resDict: [String: Any] = [
-                    "status": 200,
-                    "headers": ["content-type": "text/html; charset=utf-8"],
-                    "body": rendered,
-                    "url": finalURL.absoluteString
-                ]
-                if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
-                    storeGETResponse(resDict, for: cacheKey)
-                }
-                return (true, resDict)
-            case .needsInteractiveChallenge(let challengeURL):
-                return (true, [
-                    "status": 403,
-                    "headers": ["content-type": "text/html; charset=utf-8"],
-                    "body": "",
-                    "url": challengeURL.absoluteString
-                ])
-            default:
-                return (false, "Headless browser fetch failed")
-            }
-        }
-
-        var req = URLRequest(url: url, timeoutInterval: 11.0)
+        // Fast Native-First execution even for `mode == "browser"` (passes CF on av123/eporner/redgifs/rouvideo in <1s
+        // and preserves raw JSON without WKWebView `<pre>` wrapping or 9.5s DOM polling!).
+        var req = URLRequest(url: url, timeoutInterval: timeoutSec)
         req.httpMethod = method
         MeineFastCDN.applyFastTransport(to: &req)
         let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: url.host)
         req.setValue(syncedUA ?? LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers {
+            let trimmedVal = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
-               v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
+               trimmedVal.lowercased() != "identity" {
+                continue
+            }
+            // Filter bogus truncated UAs (e.g. camwhoresbay_recording sends `'Mozilla/5.0'`, triggering HTTP 403)
+            if k.caseInsensitiveCompare("User-Agent") == .orderedSame,
+               (trimmedVal.count < 24 || trimmedVal.lowercased() == "mozilla/5.0") {
                 continue
             }
             req.setValue(v, forHTTPHeaderField: k)
@@ -956,12 +1119,18 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 req.setValue(cookiePairs.joined(separator: "; "), forHTTPHeaderField: "Cookie")
             }
         }
-        if let bodyStr, method != "GET", method != "HEAD" {
-            req.httpBody = Data(bodyStr.utf8)
+        if method != "GET" && method != "HEAD" {
+            if let bodyBase64, !bodyBase64.isEmpty, let decoded = Data(base64Encoded: bodyBase64) {
+                req.httpBody = decoded
+            } else if let bodyStr {
+                req.httpBody = Data(bodyStr.utf8)
+            }
         }
 
+        let targetSession = followRedirects ? MeineNetwork.apiSession : Self.noRedirectSession
+
         do {
-            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            let (data, resp) = try await targetSession.data(for: req)
             let http = resp as? HTTPURLResponse
             if let http {
                 SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? url.host)
@@ -970,7 +1139,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             let finalURL = http?.url?.absoluteString ?? url.absoluteString
 
             // Store response Set-Cookie into source's domain-scoped cookie jar
-            if !sourceKey.isEmpty, let http, let respURL = http.url, let host = respURL.host?.lowercased(),
+            if !sourceKey.isEmpty, let http, let respURL = http.url ?? Optional(url), let host = respURL.host?.lowercased(),
                let allHeaders = http.allHeaderFields as? [String: String] {
                 let cookies = HTTPCookie.cookies(withResponseHeaderFields: allHeaders, for: respURL)
                 if !cookies.isEmpty {
@@ -982,27 +1151,56 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 }
             }
 
-            let responseBody = String(data: data, encoding: .utf8)
-                ?? String(data: data, encoding: .isoLatin1)
-                ?? data.base64EncodedString()
+            let responseBody: String = wantsBase64
+                ? data.base64EncodedString()
+                : (String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? "")
 
-            let looksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: "")
+            let looksChallenge = !wantsBase64 && HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: "")
 
-            // Strictly honor `mode == "native"` (never launch WebView when native mode requested);
-            // escalate GET 403/503/CF challenges at most once when `mode != "native"`.
-            if mode != "native", method == "GET", (status == 403 || status == 503 || looksChallenge) {
+            // Strictly honor `mode == "native"` and `followRedirects == false`;
+            // escalate GET 403/429/503/CF challenges at most once when `mode != "native"`.
+            if mode != "native", followRedirects, !wantsBase64, method == "GET",
+               (status == 403 || status == 429 || status == 503 || looksChallenge) {
                 await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: url.host)
-                let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 9.5)
-                if case .html(let rendered, let wvFinal) = wvRes, !rendered.isEmpty {
-                    SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
+                let acceptVal = (req.value(forHTTPHeaderField: "Accept") ?? "").lowercased()
+                let lowPath = url.path.lowercased()
+                let lowHost = (url.host ?? "").lowercased()
+                let wantsJSON = acceptVal.contains("json")
+                    || lowPath.contains("/api/")
+                    || lowPath.hasSuffix(".json")
+                    || lowHost.hasPrefix("api.")
+
+                if wantsJSON,
+                   let originURL = URL(string: "\(scheme)://\(url.host ?? "")/"),
+                   let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: originURL, timeout: 9.5),
+                   let jsonText = String(data: jsonData, encoding: .utf8),
+                   !jsonText.isEmpty {
+                    SharedDeadHostCache.shared.recordHealthyHost(url.host)
                     let resDict: [String: Any] = [
                         "status": 200,
-                        "headers": ["content-type": "text/html; charset=utf-8"],
-                        "body": rendered,
+                        "headers": ["content-type": "application/json; charset=utf-8"],
+                        "body": jsonText,
+                        "url": url.absoluteString
+                    ]
+                    if cacheableGET {
+                        storeGETResponse(resDict, for: cacheKey, byteCost: jsonData.count)
+                    }
+                    return (true, resDict)
+                }
+
+                let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 9.0)
+                if case .html(let rendered, let wvFinal) = wvRes, !rendered.isEmpty {
+                    SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
+                    let unwrapped = Self.unwrapPreformattedJSONIfPresent(rendered)
+                    let ct = unwrapped.isJSON ? "application/json; charset=utf-8" : "text/html; charset=utf-8"
+                    let resDict: [String: Any] = [
+                        "status": 200,
+                        "headers": ["content-type": ct],
+                        "body": unwrapped.body,
                         "url": wvFinal.absoluteString
                     ]
-                    if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
-                        storeGETResponse(resDict, for: cacheKey)
+                    if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: unwrapped.body, title: "") {
+                        storeGETResponse(resDict, for: cacheKey, byteCost: unwrapped.body.utf8.count)
                     }
                     return (true, resDict)
                 }
@@ -1020,8 +1218,8 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 "body": responseBody,
                 "url": finalURL
             ]
-            if cacheableGET && (200..<300).contains(status) && !looksChallenge && respHeaders["set-cookie"] == nil && data.count <= 2_500_000 {
-                storeGETResponse(resultDict, for: cacheKey)
+            if cacheableGET && (200..<300).contains(status) && !looksChallenge && respHeaders["set-cookie"] == nil {
+                storeGETResponse(resultDict, for: cacheKey, byteCost: data.count)
             }
             return (true, resultDict)
         } catch {
@@ -1129,7 +1327,27 @@ enum HentaiParkUpstreamEngine {
         }
     }
 
-    // MARK: - Catalog Browse & Search
+    // MARK: - Catalog Browse & Search (Cursor-Preserving Pagination + JM Sections Support)
+
+    struct ResolvedHentaiParkVideo: Sendable {
+        let streamURL: String?
+        let mirrors: [String]
+        let headers: [String: String]
+        let webCandidates: [String]
+        let prefersWebView: Bool
+    }
+
+    private static let cursorLock = NSLock()
+    private static var nextCursorByFeedPage: [String: String] = [:]
+
+    static func clearTransientCaches() {
+        cursorLock.withLock {
+            nextCursorByFeedPage.removeAll(keepingCapacity: true)
+        }
+        Task { @MainActor in
+            ParkJSRuntimeHost.shared.clearTransientResponseCache()
+        }
+    }
 
     static func fetchCatalogPage(
         upstreamID: String,
@@ -1170,21 +1388,35 @@ enum HentaiParkUpstreamEngine {
         let manifest = await host.manifest(key: key, scriptURL: scriptURL)
         registerImageHeaders(from: manifest, sourceKey: key)
 
+        let clampedPage = max(1, page)
+        let feedKey = pickFeedKey(from: manifest, sort: sort)
+        let scopeKey = "\(upstreamID)|\(key)|\(effectiveQuery.isEmpty ? "feed:\(feedKey)" : "q:\(effectiveQuery)")"
+        let savedCursor: String? = (clampedPage > 1) ? cursorLock.withLock {
+            nextCursorByFeedPage["\(scopeKey)|\(clampedPage)"]
+        } : nil
+
         let rawResponse: [String: Any]?
         if !effectiveQuery.isEmpty {
+            var searchReq: [String: Any] = ["keyword": effectiveQuery, "page": clampedPage, "filters": [:]]
+            if let savedCursor, !savedCursor.isEmpty {
+                searchReq["cursor"] = savedCursor
+            }
             rawResponse = await host.invoke(
                 key: key,
                 scriptURL: scriptURL,
                 path: "search",
-                args: [["keyword": effectiveQuery, "page": max(1, page), "filters": [:]]]
+                args: [searchReq]
             )
         } else {
-            let feedKey = pickFeedKey(from: manifest, sort: sort)
+            var feedReq: [String: Any] = ["page": clampedPage]
+            if let savedCursor, !savedCursor.isEmpty {
+                feedReq["cursor"] = savedCursor
+            }
             rawResponse = await host.invoke(
                 key: key,
                 scriptURL: scriptURL,
                 path: "feed",
-                args: [feedKey, ["page": max(1, page)]]
+                args: [feedKey, feedReq]
             )
         }
 
@@ -1192,15 +1424,38 @@ enum HentaiParkUpstreamEngine {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được nguồn \(siteName)")
         }
         guard (resp["ok"] as? Bool) == true,
-              let value = resp["value"] as? [String: Any],
-              let rawItems = value["items"] as? [[String: Any]] else {
+              let value = resp["value"] as? [String: Any] else {
             let errObj = resp["error"] as? [String: Any]
             let errMsg = (errObj?["message"] as? String) ?? "Nguồn \(siteName) tạm không phản hồi"
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: errMsg)
         }
 
-        let mapped = rawItems.compactMap { entry -> CatalogItem? in
-            mapWorkItem(
+        let rawItems: [[String: Any]] = {
+            if let direct = value["items"] as? [[String: Any]], !direct.isEmpty {
+                return direct
+            }
+            if let sections = value["sections"] as? [[String: Any]] {
+                let flattened = sections.flatMap { ($0["items"] as? [[String: Any]]) ?? [] }
+                if !flattened.isEmpty { return flattened }
+            }
+            return (value["items"] as? [[String: Any]]) ?? []
+        }()
+
+        if let nextCursor = stringVal(value["cursor"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !nextCursor.isEmpty {
+            cursorLock.withLock {
+                if nextCursorByFeedPage.count > 512 {
+                    nextCursorByFeedPage.removeAll(keepingCapacity: true)
+                }
+                nextCursorByFeedPage["\(scopeKey)|\(clampedPage + 1)"] = nextCursor
+            }
+        }
+
+        var seenItemIDs = Set<String>()
+        var mapped: [CatalogItem] = []
+        mapped.reserveCapacity(rawItems.count)
+        for entry in rawItems {
+            if let item = mapWorkItem(
                 entry,
                 sourceKey: key,
                 siteName: siteName,
@@ -1208,12 +1463,16 @@ enum HentaiParkUpstreamEngine {
                 upstreamID: upstreamID,
                 defaultKind: kind,
                 category: categoryHint
-            )
+            ), seenItemIDs.insert(item.id).inserted {
+                mapped.append(item)
+            }
         }
+
+        let hasCursor = !(stringVal(value["cursor"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
         let hasMore = (value["hasNext"] as? Bool)
             ?? (value["hasMore"] as? Bool)
-            ?? (mapped.count >= 12)
-        return CatalogPageResult(items: mapped, hasNextPage: hasMore, nextPage: page + 1, error: nil)
+            ?? (hasCursor || mapped.count >= 12)
+        return CatalogPageResult(items: mapped, hasNextPage: hasMore && !mapped.isEmpty, nextPage: clampedPage + 1, error: nil)
     }
 
     static func search(
@@ -1227,6 +1486,62 @@ enum HentaiParkUpstreamEngine {
     }
 
     // MARK: - Detail Hydration
+
+    private struct VoiceTrackDescriptor: Sendable {
+        let id: String
+        let title: String
+        let mediaType: String
+        let directURL: String?
+    }
+
+    private static func collectVoiceDirectoryTracks(
+        host: ParkJSRuntimeHost,
+        key: String,
+        scriptURL: String,
+        workID: String,
+        dirID: String,
+        depth: Int
+    ) async -> [VoiceTrackDescriptor] {
+        guard depth <= 2 else { return [] }
+        guard let resp = await host.invoke(
+            key: key,
+            scriptURL: scriptURL,
+            path: "voiceDirectory",
+            args: [workID, dirID, ["page": 1]]
+        ),
+              (resp["ok"] as? Bool) == true,
+              let val = resp["value"] as? [String: Any] else {
+            return []
+        }
+        let entries = (val["items"] as? [[String: Any]])
+            ?? (val["entries"] as? [[String: Any]])
+            ?? (val["children"] as? [[String: Any]])
+            ?? []
+        var collected: [VoiceTrackDescriptor] = []
+        for entry in entries {
+            guard let eid = stringVal(entry["id"]), !eid.isEmpty else { continue }
+            let eTitle = ((entry["title"] as? String) ?? (entry["name"] as? String) ?? eid)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let eType = ((entry["type"] as? String) ?? "audio").lowercased()
+            if eType == "directory" || eType == "folder" {
+                if depth < 2 {
+                    let sub = await collectVoiceDirectoryTracks(
+                        host: host,
+                        key: key,
+                        scriptURL: scriptURL,
+                        workID: workID,
+                        dirID: eid,
+                        depth: depth + 1
+                    )
+                    collected.append(contentsOf: sub)
+                }
+            } else if eType == "audio" || eType == "voice" || eType == "video" || eType == "track" || eType == "file" {
+                let direct = (entry["url"] as? String) ?? (entry["mediaUrl"] as? String) ?? (entry["streamUrl"] as? String)
+                collected.append(VoiceTrackDescriptor(id: eid, title: eTitle, mediaType: eType, directURL: direct))
+            }
+        }
+        return collected
+    }
 
     static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
         guard let parsed = parseScheme(detailSchemeURL), parsed.kind == "detail" else { return nil }
@@ -1242,9 +1557,53 @@ enum HentaiParkUpstreamEngine {
         let manifest = await host.manifest(key: key, scriptURL: scriptURL)
         registerImageHeaders(from: manifest, sourceKey: key)
 
-        guard let resp = await host.invoke(key: key, scriptURL: scriptURL, path: "detail", args: [workID]),
+        let caps = manifest?["capabilities"] as? [String: Any]
+        let supportsDetail = (caps?["detail"] as? Bool) ?? true
+        let previewArg: [String: Any] = [
+            "id": workID,
+            "title": work.title,
+            "cover": work.coverURL ?? ""
+        ]
+
+        let resp: [String: Any]? = supportsDetail
+            ? await host.invoke(key: key, scriptURL: scriptURL, path: "detail", args: [workID, previewArg])
+            : nil
+
+        guard let resp,
               (resp["ok"] as? Bool) == true,
               let val = resp["value"] as? [String: Any] else {
+            // Inline feed-media fallback (e.g. myfans.jp where capabilities.detail == false and feed items embed media directly)
+            let primary = work.primaryItem
+            if !primary.pageURLs.isEmpty || (primary.streamURL != nil && !(primary.streamURL ?? "").isEmpty) {
+                var inlineEp = primary
+                inlineEp.id = "\(work.id)::ep::1"
+                if let stream = primary.streamURL, !stream.isEmpty {
+                    inlineEp.kind = (work.kind == .shorts) ? .shorts : .cinema
+                    inlineEp.detailURL = stream
+                } else {
+                    inlineEp.kind = .manga
+                }
+                return CatalogWork(
+                    id: work.id,
+                    sourceID: work.sourceID,
+                    title: work.title,
+                    subtitle: work.subtitle,
+                    kind: inlineEp.kind,
+                    coverURL: work.coverURL,
+                    backdropURL: work.backdropURL,
+                    synopsis: work.synopsis,
+                    year: work.year,
+                    status: work.status,
+                    rating: work.rating,
+                    director: work.director,
+                    author: work.author,
+                    cast: work.cast,
+                    genres: work.genres,
+                    tags: work.tags,
+                    episodes: [inlineEp],
+                    detailURL: detailSchemeURL
+                )
+            }
             return nil
         }
 
@@ -1263,7 +1622,7 @@ enum HentaiParkUpstreamEngine {
             tags = strTags
         }
 
-        let kind = work.kind
+        var kind = work.kind
         let rawChapters = (val["chapters"] as? [[String: Any]])
             ?? (val["episodes"] as? [[String: Any]])
             ?? (val["tracks"] as? [[String: Any]])
@@ -1308,7 +1667,87 @@ enum HentaiParkUpstreamEngine {
                     detailURL: schemeDetail
                 ))
             }
-        } else {
+        } else if let voiceRoot = val["voiceRoot"] as? [String: Any],
+                  let rootID = stringVal(voiceRoot["id"]), !rootID.isEmpty {
+            // Hydrate hierarchical ASMR voiceDirectory trees (hentaiasmr, asmrgay)
+            let voiceTracks = await collectVoiceDirectoryTracks(
+                host: host,
+                key: key,
+                scriptURL: scriptURL,
+                workID: workID,
+                dirID: rootID,
+                depth: 0
+            )
+            if !voiceTracks.isEmpty {
+                for (idx, tr) in voiceTracks.enumerated() {
+                    let isVideoTrack = tr.mediaType == "video"
+                    let epKind: MediaKind = isVideoTrack ? .cinema : .music
+                    let schemeDetail = isVideoTrack
+                        ? makeVideoScheme(sourceKey: key, workID: workID, episodeID: tr.id, scriptURL: scriptURL)
+                        : makeAudioScheme(sourceKey: key, workID: workID, trackID: tr.id, scriptURL: scriptURL)
+                    episodes.append(CatalogItem(
+                        id: "\(work.id)::ep::\(tr.id)",
+                        title: tr.title,
+                        subtitle: work.subtitle,
+                        kind: epKind,
+                        symbol: epKind.symbol,
+                        streamURL: tr.directURL,
+                        coverURL: cover,
+                        backdropURL: work.backdropURL,
+                        synopsis: synopsis,
+                        author: author,
+                        genres: work.genres,
+                        badge: work.primaryItem.badge,
+                        tags: tags,
+                        artist: author,
+                        seriesID: work.id,
+                        seriesTitle: title,
+                        episode: idx + 1,
+                        episodeTotal: voiceTracks.count,
+                        detailURL: schemeDetail
+                    ))
+                }
+            }
+        }
+
+        if episodes.isEmpty, (manifest?["metadataOnly"] as? Bool) == true {
+            // Encyclopedia / metadataOnly catalogs (JavDB, JavBus, DLsite, FANZA, MGStage):
+            // expose sample preview screenshot gallery cleanly so items never dead-end on broken stream extraction!
+            var previewImages: [String] = []
+            if let strPrev = val["previews"] as? [String] {
+                previewImages = strPrev.filter { !$0.isEmpty }
+            } else if let objPrev = val["previews"] as? [[String: Any]] {
+                previewImages = objPrev.compactMap { ($0["url"] as? String) ?? ($0["src"] as? String) }.filter { !$0.isEmpty }
+            }
+            if previewImages.isEmpty, let cover, !cover.isEmpty {
+                previewImages = [cover]
+            }
+            if !previewImages.isEmpty {
+                kind = .manga
+                episodes.append(CatalogItem(
+                    id: "\(work.id)::ep::preview",
+                    title: "Ảnh xem trước (\(previewImages.count) ảnh)",
+                    subtitle: work.subtitle,
+                    kind: .manga,
+                    symbol: MediaKind.manga.symbol,
+                    coverURL: cover,
+                    backdropURL: work.backdropURL,
+                    synopsis: synopsis,
+                    author: author,
+                    genres: work.genres,
+                    pageURLs: previewImages,
+                    badge: "METADATA",
+                    tags: tags,
+                    artist: author,
+                    seriesID: work.id,
+                    seriesTitle: title,
+                    episode: 1,
+                    episodeTotal: 1
+                ))
+            }
+        }
+
+        if episodes.isEmpty {
             let singleID = stringVal(val["singleChapterId"]) ?? "_"
             let schemeDetail: String
             switch kind {
@@ -1368,6 +1807,16 @@ enum HentaiParkUpstreamEngine {
 
     // MARK: - Media Resolvers (Comic Pages, Video Streams, Audio Streams, Novel Text)
 
+    private static func applyComicPageTransformIfNeeded(_ rawURL: String, pageDict: [String: Any]) -> String {
+        guard let transform = pageDict["transform"] as? [String: Any],
+              (transform["type"] as? String) == "unscramble-strips" else {
+            return rawURL
+        }
+        let segs = (transform["segments"] as? Int) ?? Int(stringVal(transform["segments"]) ?? "") ?? 0
+        guard segs > 1 else { return rawURL }
+        return CuuTruyenDRMDescrambler.attachDRM("jm_strips:\(segs)", to: rawURL)
+    }
+
     static func fetchComicPages(chapSchemeURL: String) async -> [String] {
         guard let parsed = parseScheme(chapSchemeURL), parsed.kind == "chap" else { return [] }
         let key = parsed.sourceKey
@@ -1406,6 +1855,7 @@ enum HentaiParkUpstreamEngine {
             let directURL: String?
             let headers: [String: String]?
             let token: String?
+            let jmSegments: Int
         }
 
         var orderedSlots = Array<String?>(repeating: nil, count: rawPages.count)
@@ -1414,19 +1864,25 @@ enum HentaiParkUpstreamEngine {
             let direct = ((p["url"] as? String) ?? (p["src"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let direct, !direct.isEmpty {
                 registerHeadersIfPresent(p["headers"] as? [String: String] ?? defaultHeaders, forURL: direct)
-                orderedSlots[idx] = direct
+                orderedSlots[idx] = applyComicPageTransformIfNeeded(direct, pageDict: p)
             } else if let token = p["token"] as? String, !token.isEmpty {
+                let segs: Int = {
+                    guard let transform = p["transform"] as? [String: Any],
+                          (transform["type"] as? String) == "unscramble-strips" else { return 0 }
+                    return (transform["segments"] as? Int) ?? Int(stringVal(transform["segments"]) ?? "") ?? 0
+                }()
                 tokenDescriptors.append(RawPageDescriptor(
                     index: idx,
                     directURL: nil,
                     headers: p["headers"] as? [String: String],
-                    token: token
+                    token: token,
+                    jmSegments: segs
                 ))
             }
         }
 
         if !tokenDescriptors.isEmpty {
-            let resolvedTokens: [(Int, String, [String: String]?)] = await withTaskGroup(of: (Int, String, [String: String]?)?.self) { group in
+            let resolvedTokens: [(Int, String, [String: String]?, Int)] = await withTaskGroup(of: (Int, String, [String: String]?, Int)?.self) { group in
                 let maxConcurrent = 6
                 var nextPos = 0
                 func enqueueNext() {
@@ -1444,7 +1900,7 @@ enum HentaiParkUpstreamEngine {
                             index: desc.index,
                             token: tok
                         ) {
-                            return (desc.index, resolved.url, resolved.headers ?? desc.headers)
+                            return (desc.index, resolved.url, resolved.headers ?? desc.headers, desc.jmSegments)
                         }
                         return nil
                     }
@@ -1452,7 +1908,7 @@ enum HentaiParkUpstreamEngine {
                 for _ in 0..<min(maxConcurrent, tokenDescriptors.count) {
                     enqueueNext()
                 }
-                var collected: [(Int, String, [String: String]?)] = []
+                var collected: [(Int, String, [String: String]?, Int)] = []
                 collected.reserveCapacity(tokenDescriptors.count)
                 for await item in group {
                     if let item { collected.append(item) }
@@ -1461,33 +1917,160 @@ enum HentaiParkUpstreamEngine {
                 return collected
             }
 
-            for (idx, resolvedURL, hdrs) in resolvedTokens where orderedSlots.indices.contains(idx) {
+            for (idx, resolvedURL, hdrs, jmSegments) in resolvedTokens where orderedSlots.indices.contains(idx) {
                 registerHeadersIfPresent(hdrs ?? defaultHeaders, forURL: resolvedURL)
-                orderedSlots[idx] = resolvedURL
+                let finalURL = jmSegments > 1
+                    ? CuuTruyenDRMDescrambler.attachDRM("jm_strips:\(jmSegments)", to: resolvedURL)
+                    : resolvedURL
+                orderedSlots[idx] = finalURL
             }
         }
 
         return orderedSlots.compactMap { $0 }
     }
 
+    private static func tryNativeAdultVideoFallback(
+        key: String,
+        workID: String
+    ) async -> (streamURL: String, mirrors: [String], headers: [String: String])? {
+        let lowKey = key.lowercased()
+        if lowKey == "xhamster" {
+            let cleanID = workID.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleanID.isEmpty,
+                  let pageURL = URL(string: "https://xhamster.com/videos/\(cleanID)") else { return nil }
+            var req = URLRequest(url: pageURL, timeoutInterval: 14.0)
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://xhamster.com/", forHTTPHeaderField: "Referer")
+            var html: String = ""
+            var finalPageURL = pageURL.absoluteString
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                html = text
+                finalPageURL = http.url?.absoluteString ?? finalPageURL
+            }
+            if html.isEmpty || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: html, title: "") {
+                let wv = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: pageURL, referer: "https://xhamster.com/", timeout: 9.0)
+                if case .html(let rendered, let wvURL) = wv {
+                    html = rendered
+                    finalPageURL = wvURL.absoluteString
+                }
+            }
+            guard !html.isEmpty else { return nil }
+            let unescaped = html.replacingOccurrences(of: "\\/", with: "/").replacingOccurrences(of: "&amp;", with: "&")
+            var foundURLs: [String] = []
+            func appendUnique(_ u: String) {
+                let trimmed = u.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("https://"), !foundURLs.contains(trimmed) else { return }
+                foundURLs.append(trimmed)
+            }
+            // 1) Signed unencrypted HLS master playlist in `<link rel="preload" href="https://video..._TPL_.h264.mp4.m3u8">`
+            let preloadPatterns = [
+                #"<link[^>]+rel=["']preload["'][^>]+href=["'](https://[^"']+\.m3u8[^"']*)["']"#,
+                #"<link[^>]+href=["'](https://[^"']+\.m3u8[^"']*)["'][^>]+rel=["']preload["']"#,
+                #"https://video[^"'\s<>\\]+\.m3u8(?:\?[^"'\s<>\\]*)?"#
+            ]
+            for pat in preloadPatterns {
+                if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                    let ns = unescaped as NSString
+                    for m in rx.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+                        let r = m.numberOfRanges > 1 ? m.range(at: 1) : m.range(at: 0)
+                        if r.location != NSNotFound {
+                            appendUnique(ns.substring(with: r))
+                        }
+                    }
+                }
+            }
+            // 2) Signed direct MP4 fallbacks (`https://video*.xhcdn.com/.../720p.h264.mp4`)
+            if let mp4Rx = try? NSRegularExpression(pattern: #"https://video[^"'\s<>\\]+\.mp4(?:\?[^"'\s<>\\]*)?"#, options: [.caseInsensitive]) {
+                let ns = unescaped as NSString
+                for m in mp4Rx.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+                    let candidate = ns.substring(with: m.range(at: 0))
+                    if !candidate.lowercased().contains("thumb") && !candidate.lowercased().contains("preview") {
+                        appendUnique(candidate)
+                    }
+                }
+            }
+            guard let primary = foundURLs.first else { return nil }
+            let hdrs: [String: String] = [
+                "User-Agent": LiveMangaSourceEngine.browserUA,
+                "Referer": finalPageURL,
+                "Origin": "https://xhamster.com"
+            ]
+            registerHeadersIfPresent(hdrs, forURL: primary)
+            for m in foundURLs.dropFirst() { registerHeadersIfPresent(hdrs, forURL: m) }
+            return (primary, Array(foundURLs.dropFirst()), hdrs)
+        }
+
+        if lowKey == "xvideos" {
+            let cleanID = workID.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleanID.isEmpty else { return nil }
+            let candidatePages = [
+                "https://www.xvideos.com/video.\(cleanID)/_",
+                "https://www.xvideos.com/video\(cleanID)/_"
+            ]
+            for pageStr in candidatePages {
+                guard let pageURL = URL(string: pageStr) else { continue }
+                var req = URLRequest(url: pageURL, timeoutInterval: 14.0)
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                req.setValue("https://www.xvideos.com/", forHTTPHeaderField: "Referer")
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      let http = resp as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode),
+                      let html = String(data: data, encoding: .utf8), !html.isEmpty else {
+                    continue
+                }
+                let finalPageURL = http.url?.absoluteString ?? pageStr
+                func extractSetter(_ fn: String) -> String? {
+                    let pat = fn + #"\(\s*['"](https?://[^'"]+)['"]\s*\)"#
+                    guard let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
+                    let ns = html as NSString
+                    guard let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+                          m.numberOfRanges > 1 else { return nil }
+                    return ns.substring(with: m.range(at: 1))
+                }
+                var urls: [String] = []
+                if let hls = extractSetter("setVideoHLS"), !hls.isEmpty { urls.append(hls) }
+                if let high = extractSetter("setVideoUrlHigh"), !high.isEmpty, !urls.contains(high) { urls.append(high) }
+                if let low = extractSetter("setVideoUrlLow"), !low.isEmpty, !urls.contains(low) { urls.append(low) }
+                if let primary = urls.first {
+                    let hdrs: [String: String] = [
+                        "User-Agent": LiveMangaSourceEngine.browserUA,
+                        "Referer": finalPageURL,
+                        "Origin": "https://www.xvideos.com"
+                    ]
+                    registerHeadersIfPresent(hdrs, forURL: primary)
+                    for m in urls.dropFirst() { registerHeadersIfPresent(hdrs, forURL: m) }
+                    return (primary, Array(urls.dropFirst()), hdrs)
+                }
+            }
+        }
+        return nil
+    }
+
     static func resolveVideoStream(videoSchemeURL: String) async -> (streamURL: String, mirrors: [String], headers: [String: String])? {
+        guard let detailed = await resolveVideoStreamDetailed(videoSchemeURL: videoSchemeURL),
+              let streamURL = detailed.streamURL, !streamURL.isEmpty else {
+            return nil
+        }
+        return (streamURL, detailed.mirrors, detailed.headers)
+    }
+
+    static func resolveVideoStreamDetailed(videoSchemeURL: String) async -> ResolvedHentaiParkVideo? {
         guard let parsed = parseScheme(videoSchemeURL), parsed.kind == "video" else { return nil }
         let host = await MainActor.run { ParkJSRuntimeHost.shared }
         let manifest = await host.manifest(key: parsed.sourceKey, scriptURL: parsed.scriptURL)
         let defaultHeaders = extractDefaultHeaders(from: manifest)
 
-        guard let resp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: "videos", args: [parsed.workID, parsed.subID]),
-              (resp["ok"] as? Bool) == true else {
-            return nil
-        }
-
-        let entries: [[String: Any]]
-        if let list = resp["value"] as? [[String: Any]] {
-            entries = list
-        } else if let obj = resp["value"] as? [String: Any], let list = obj["videos"] as? [[String: Any]] {
-            entries = list
-        } else {
-            return nil
+        var entries: [[String: Any]] = []
+        if let resp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: "videos", args: [parsed.workID, parsed.subID]),
+           (resp["ok"] as? Bool) == true {
+            if let list = resp["value"] as? [[String: Any]] {
+                entries = list
+            } else if let obj = resp["value"] as? [String: Any], let list = obj["videos"] as? [[String: Any]] {
+                entries = list
+            }
         }
 
         let sorted = entries.sorted { a, b in
@@ -1499,55 +2082,157 @@ enum HentaiParkUpstreamEngine {
             return qA > qB
         }
 
+        func mergeEntryHeaders(_ entry: [String: Any]) -> [String: String] {
+            var merged = defaultHeaders
+            if let entryHdrs = entry["headers"] as? [String: String] {
+                for (hk, hv) in entryHdrs where !hv.isEmpty {
+                    merged[hk] = hv
+                }
+            }
+            return merged
+        }
+
+        // Handle inline HLS manifests (`swag_shortvideo`: `entry["hls"] = ["manifest": "#EXTM3U...", "keys": [uri: [Int]|base64]]`)
+        for entry in sorted {
+            if let hlsObj = entry["hls"] as? [String: Any],
+               var manifestText = (hlsObj["manifest"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               manifestText.hasPrefix("#EXTM3U") {
+                let mergedHeaders = mergeEntryHeaders(entry)
+                if let keysMap = hlsObj["keys"] as? [String: Any] {
+                    for (keyURI, rawKeyVal) in keysMap {
+                        var keyData: Data? = nil
+                        if let byteNums = rawKeyVal as? [Int] {
+                            keyData = Data(byteNums.map { UInt8(clamping: $0) })
+                        } else if let b64 = rawKeyVal as? String {
+                            keyData = Data(base64Encoded: b64)
+                        }
+                        if let keyData, !keyData.isEmpty {
+                            let dataURI = "data:application/octet-stream;base64,\(keyData.base64EncodedString())"
+                            manifestText = manifestText.replacingOccurrences(of: "URI=\"\(keyURI)\"", with: "URI=\"\(dataURI)\"")
+                        }
+                    }
+                }
+                let baseOrigin = (defaultHeaders["Origin"] ?? defaultHeaders["Referer"]).flatMap(URL.init(string:))
+                if let inlineURL = await LocalHLSProxyServer.shared.registerInlinePlaylist(
+                    m3u8Text: manifestText,
+                    baseURL: baseOrigin,
+                    headers: mergedHeaders
+                ) {
+                    return ResolvedHentaiParkVideo(
+                        streamURL: inlineURL.absoluteString,
+                        mirrors: [],
+                        headers: mergedHeaders,
+                        webCandidates: [],
+                        prefersWebView: false
+                    )
+                }
+            }
+        }
+
         let candidates: [(url: String, headers: [String: String])] = sorted.compactMap { entry in
             guard let u = (entry["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else {
                 return nil
             }
-            return (u, (entry["headers"] as? [String: String]) ?? defaultHeaders)
-        }
-        guard let firstCand = candidates.first else { return nil }
-        let validURLs = candidates.map(\.url)
-
-        for cand in candidates.prefix(5) {
-            let otherMirrors = validURLs.filter { $0 != cand.url }
-            let lowCand = cand.url.lowercased()
-            let isAlreadyDirect = lowCand.contains(".m3u8") || lowCand.contains(".mp4") || lowCand.contains("mime=video")
-            if isAlreadyDirect && !LiveMangaSourceEngine.isBlockedSentinelStreamURL(cand.url) {
-                registerHeadersIfPresent(cand.headers, forURL: cand.url)
-                for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
-                return (cand.url, otherMirrors, cand.headers)
-            }
-
-            // 1) Specialized native embed host extractors (Streamfree, Abyss/Hydrax, StreamVSMov, StreamC, YouTube, OK.ru)
-            if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(cand.url, headers: cand.headers),
-               !known.streamURL.isEmpty,
-               !known.prefersWebView,
-               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
-                var mergedHdrs = cand.headers
-                for (k, v) in known.headers where !v.isEmpty { mergedHdrs[k] = v }
-                registerHeadersIfPresent(mergedHdrs, forURL: known.streamURL)
-                for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
-                return (known.streamURL, otherMirrors, mergedHdrs)
-            }
-
-            // 2) Universal native stream decryptor (skip pure MSE-only web embeds)
-            if !UniversalNativeStreamDecryptor.isMSEOnlyWebEmbedHost(cand.url),
-               let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(cand.url, headers: cand.headers),
-               !unwrapped.streamURL.isEmpty,
-               !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
-                var mergedHdrs = cand.headers
-                for (k, v) in unwrapped.headers where !v.isEmpty { mergedHdrs[k] = v }
-                registerHeadersIfPresent(mergedHdrs, forURL: unwrapped.streamURL)
-                for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
-                return (unwrapped.streamURL, otherMirrors, mergedHdrs)
-            }
+            return (u, mergeEntryHeaders(entry))
         }
 
-        registerHeadersIfPresent(firstCand.headers, forURL: firstCand.url)
-        for m in validURLs.dropFirst() {
-            registerHeadersIfPresent(defaultHeaders, forURL: m)
+        if let firstCand = candidates.first {
+            let validURLs = candidates.map(\.url)
+            for cand in candidates.prefix(5) {
+                let otherMirrors = validURLs.filter { $0 != cand.url }
+                let lowCand = cand.url.lowercased()
+                let isAlreadyDirect = lowCand.contains(".m3u8") || lowCand.contains(".mp4") || lowCand.contains("mime=video")
+                if isAlreadyDirect && !LiveMangaSourceEngine.isBlockedSentinelStreamURL(cand.url) {
+                    registerHeadersIfPresent(cand.headers, forURL: cand.url)
+                    for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                    return ResolvedHentaiParkVideo(
+                        streamURL: cand.url,
+                        mirrors: otherMirrors,
+                        headers: cand.headers,
+                        webCandidates: [],
+                        prefersWebView: false
+                    )
+                }
+
+                // 1) Specialized native embed host extractors (Streamfree, Abyss/Hydrax, StreamVSMov, StreamC, YouTube, OK.ru)
+                if let known = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(cand.url, headers: cand.headers),
+                   !known.streamURL.isEmpty,
+                   !known.prefersWebView,
+                   !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
+                    var mergedHdrs = cand.headers
+                    for (k, v) in known.headers where !v.isEmpty { mergedHdrs[k] = v }
+                    registerHeadersIfPresent(mergedHdrs, forURL: known.streamURL)
+                    for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                    return ResolvedHentaiParkVideo(
+                        streamURL: known.streamURL,
+                        mirrors: otherMirrors,
+                        headers: mergedHdrs,
+                        webCandidates: [],
+                        prefersWebView: false
+                    )
+                }
+
+                // 2) Universal native stream decryptor (skip pure MSE-only web embeds)
+                if !UniversalNativeStreamDecryptor.isMSEOnlyWebEmbedHost(cand.url),
+                   let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(cand.url, headers: cand.headers),
+                   !unwrapped.streamURL.isEmpty,
+                   !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
+                    var mergedHdrs = cand.headers
+                    for (k, v) in unwrapped.headers where !v.isEmpty { mergedHdrs[k] = v }
+                    registerHeadersIfPresent(mergedHdrs, forURL: unwrapped.streamURL)
+                    for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                    return ResolvedHentaiParkVideo(
+                        streamURL: unwrapped.streamURL,
+                        mirrors: otherMirrors,
+                        headers: mergedHdrs,
+                        webCandidates: [],
+                        prefersWebView: false
+                    )
+                }
+            }
+
+            registerHeadersIfPresent(firstCand.headers, forURL: firstCand.url)
+            for m in validURLs.dropFirst() {
+                registerHeadersIfPresent(defaultHeaders, forURL: m)
+            }
+            return ResolvedHentaiParkVideo(
+                streamURL: firstCand.url,
+                mirrors: Array(validURLs.dropFirst()),
+                headers: firstCand.headers,
+                webCandidates: [],
+                prefersWebView: false
+            )
         }
-        return (firstCand.url, Array(validURLs.dropFirst()), firstCand.headers)
+
+        // 3) Native HTML Fallback Extractor (xHamster signed `<link rel="preload" href="...m3u8">` + XVideos `setVideoHLS`)
+        if let nativeAdult = await tryNativeAdultVideoFallback(key: parsed.sourceKey, workID: parsed.workID) {
+            return ResolvedHentaiParkVideo(
+                streamURL: nativeAdult.streamURL,
+                mirrors: nativeAdult.mirrors,
+                headers: nativeAdult.headers,
+                webCandidates: [],
+                prefersWebView: false
+            )
+        }
+
+        // 4) `webVideo` capability fallback (activates CinemaPlayerView's ad-shielded embedded WebPlayer instead of dead-ending!)
+        let caps = manifest?["capabilities"] as? [String: Any]
+        if (caps?["webVideo"] as? Bool) == true,
+           let webResp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: "webVideo", args: [parsed.workID]),
+           (webResp["ok"] as? Bool) == true,
+           let webVal = webResp["value"] as? [String: Any],
+           let webURL = (webVal["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !webURL.isEmpty {
+            return ResolvedHentaiParkVideo(
+                streamURL: nil,
+                mirrors: [],
+                headers: defaultHeaders,
+                webCandidates: [webURL],
+                prefersWebView: true
+            )
+        }
+
+        return nil
     }
 
     static func resolveAudioStream(audioSchemeURL: String) async -> (streamURL: String, headers: [String: String])? {
@@ -1556,19 +2241,29 @@ enum HentaiParkUpstreamEngine {
         let manifest = await host.manifest(key: parsed.sourceKey, scriptURL: parsed.scriptURL)
         let defaultHeaders = extractDefaultHeaders(from: manifest)
 
-        for method in ["videos", "audio", "resolveTrack"] {
-            if let resp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: method, args: [parsed.workID, parsed.subID]),
+        let invokeArgs: [Any] = (parsed.subID.isEmpty || parsed.subID == "_")
+            ? [parsed.workID]
+            : [parsed.workID, parsed.subID]
+
+        for method in ["videos", "voiceResource", "audio", "resolveTrack"] {
+            if let resp = await host.invoke(key: parsed.sourceKey, scriptURL: parsed.scriptURL, path: method, args: invokeArgs),
                (resp["ok"] as? Bool) == true {
                 if let list = resp["value"] as? [[String: Any]],
                    let first = list.first,
-                   let urlStr = first["url"] as? String, !urlStr.isEmpty {
-                    let hdrs = (first["headers"] as? [String: String]) ?? defaultHeaders
+                   let urlStr = (first["url"] as? String) ?? (first["streamUrl"] as? String), !urlStr.isEmpty {
+                    var hdrs = defaultHeaders
+                    if let eh = first["headers"] as? [String: String] {
+                        for (k, v) in eh where !v.isEmpty { hdrs[k] = v }
+                    }
                     registerHeadersIfPresent(hdrs, forURL: urlStr)
                     return (urlStr, hdrs)
                 }
                 if let obj = resp["value"] as? [String: Any],
-                   let urlStr = (obj["url"] as? String) ?? (obj["streamUrl"] as? String), !urlStr.isEmpty {
-                    let hdrs = (obj["headers"] as? [String: String]) ?? defaultHeaders
+                   let urlStr = (obj["url"] as? String) ?? (obj["streamUrl"] as? String) ?? (obj["mediaUrl"] as? String), !urlStr.isEmpty {
+                    var hdrs = defaultHeaders
+                    if let eh = obj["headers"] as? [String: String] {
+                        for (k, v) in eh where !v.isEmpty { hdrs[k] = v }
+                    }
                     registerHeadersIfPresent(hdrs, forURL: urlStr)
                     return (urlStr, hdrs)
                 }
@@ -1908,14 +2603,31 @@ enum HentaiParkUpstreamEngine {
         let duration = (entry["duration"] as? Double) ?? (entry["duration"] as? Int).map(Double.init)
         let isLive = category?.lowercased() == "live"
 
+        // Extract inline feed media (`myfans.jp` embeds `media: [{ type: "video"|"image", url }]` directly on feed items)
+        var inlineVideoURL: String? = nil
+        var inlinePageURLs: [String] = []
+        if let mediaArr = entry["media"] as? [[String: Any]] {
+            for m in mediaArr {
+                guard let mURL = (m["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !mURL.isEmpty else { continue }
+                let mType = ((m["type"] as? String) ?? "").lowercased()
+                if mType == "video" && inlineVideoURL == nil {
+                    inlineVideoURL = mURL
+                } else if mType == "image" || mType == "photo" {
+                    inlinePageURLs.append(mURL)
+                }
+            }
+        }
+
         return CatalogItem(
             id: "\(upstreamID)::\(sourceKey)::\(workID)",
             title: title,
             subtitle: subtitle,
             kind: defaultKind,
             symbol: defaultKind.symbol,
-            coverURL: cover,
+            streamURL: inlineVideoURL,
+            coverURL: cover ?? inlinePageURLs.first,
             author: artist,
+            pageURLs: inlinePageURLs,
             badge: isLive ? "LIVE" : siteName.uppercased(),
             tags: tags,
             duration: duration,
@@ -1943,7 +2655,18 @@ enum HentaiParkUpstreamEngine {
 
     private static func extractDefaultHeaders(from manifest: [String: Any]?) -> [String: String] {
         var hdrs = (manifest?["imageHeaders"] as? [String: String]) ?? [:]
-        if hdrs["User-Agent"] == nil {
+        if let media = manifest?["media"] as? [String: Any],
+           let origin = (media["origin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !origin.isEmpty {
+            let cleanOrigin = origin.hasSuffix("/") ? String(origin.dropLast()) : origin
+            if hdrs["Origin"] == nil && hdrs["origin"] == nil {
+                hdrs["Origin"] = cleanOrigin
+            }
+            if hdrs["Referer"] == nil && hdrs["referer"] == nil {
+                hdrs["Referer"] = cleanOrigin + "/"
+            }
+        }
+        if hdrs["User-Agent"] == nil && hdrs["user-agent"] == nil {
             hdrs["User-Agent"] = LiveMangaSourceEngine.browserUA
         }
         return hdrs

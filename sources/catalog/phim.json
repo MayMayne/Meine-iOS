@@ -109,8 +109,8 @@
         "version": "2.4",
         "nsfw": false,
         "defaultKind": "cinema",
-        "baseURL": "https://motchillts.mx",
-        "sourceURL": "https://motchillts.mx",
+        "baseURL": "https://motchills.tw",
+        "sourceURL": "https://motchills.tw",
         "description": "Phim bộ, phim lẻ Trung - Hàn - Âu Mỹ cập nhật nhanh Vietsub & Thuyết minh.",
         "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/motchill.png"
       }
@@ -234,8 +234,8 @@
         "version": "2.5",
         "nsfw": false,
         "defaultKind": "cinema",
-        "baseURL": "https://www.baprangtv.com",
-        "sourceURL": "https://www.baprangtv.com",
+        "baseURL": "https://www.baprang1.com",
+        "sourceURL": "https://www.baprang1.com",
         "description": "Chuyên phim bộ TVB, Hoa ngữ & phim lẻ bản Lồng Tiếng / Thuyết Minh.",
         "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimlongtieng.png"
       }
@@ -1084,7 +1084,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/youku/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/youku.zip",
         "sourceURL": "https://www.youku.tv/",
         "baseURL": "https://www.youku.tv/",
         "pluginType": "video",

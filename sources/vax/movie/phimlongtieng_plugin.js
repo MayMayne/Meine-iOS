@@ -1,5 +1,5 @@
 var iddomain = "1phim"
-BASEURL = "https://www.baprangtv.com";
+BASEURL = "https://www.baprang1.com";
 var BASELINK = BASEURL;
 var popup_html = "";
 // https://raw.githubusercontent.com/alokillgtv03/vaxplugins/main/img/phimchill.ico
@@ -8,7 +8,7 @@ function getManifest() {
     return JSON.stringify({
       "id": "phimlongtieng",
       "name": "Phim Lồng Tiếng",
-      "version": "2.6",
+      "version": "2.7",
       "author": "Alokillgtv",
       "info": "",
       "baseUrl": BASEURL,
@@ -56,12 +56,17 @@ if (typeof httpRequest === "function") {
   var res = httpRequest("https://vaxplugin.alokillgtv.workers.dev/jsonStore/domain.json", { method: "GET", headers: { "User-Agent": "VaxPlayer", "Accept": "application/json" } });
   if (res && res.isSuccessful) {
     var resobj = JSON.parse(res.body);
-    if (resobj && resobj[iddomain] && resobj[iddomain].new && String(resobj[iddomain].new).indexOf("http") === 0) BASEURL = resobj[iddomain].new;   
+    var candDomain = (resobj && resobj[iddomain] && resobj[iddomain].new) ? String(resobj[iddomain].new) : "";
+    if (candDomain.indexOf("http") === 0 && candDomain.indexOf("baprangtv.com") === -1) {
+      BASEURL = candDomain;
+    } else {
+      BASEURL = "https://www.baprang1.com";
+    }
   } else {
-    BASEURL = "https://www.baprangtv.com";
+    BASEURL = "https://www.baprang1.com";
   }
 } else {
-  BASEURL = "https://www.baprangtv.com";
+  BASEURL = "https://www.baprang1.com";
 }
 
 BASELINK = BASEURL;
@@ -434,64 +439,83 @@ function parseMovieDetail(html, url) {
         */
         var servers = [];
         var episodes = [];
-        var typeVD = $doc.find('.page-tap li:first a').attr("href");
 
-        $doc.find(".page-tap li").each(function(index, box) {
-            if (typeVD.indexOf("-full") > -1) {
-                var name = this.find("a").text();
-                var slug = "tap-full";
-            } else {
-                var name = "Tập " + this.find("a").text();
-                var slug = "tap-" + (index + 1);
-            }
-            var href = this.find("a").attr("href") || "";
+        function _bapBuildEpItem(href, rawLabel, idx) {
             var fullUrl = href.indexOf("http") === 0 ? href : (BASELINK + (href.indexOf("/") === 0 ? "" : "/") + href);
-            episodes.push({
-                name: name,
-                slug: slug,
+            var cleanText = String(rawLabel || "").replace(/\s+/g, " ").trim();
+            var isFull = fullUrl.indexOf("tap-full") !== -1 || /^full$/i.test(cleanText);
+            var epName = cleanText
+                ? (isFull || /^tập\s/i.test(cleanText) ? cleanText : ("Tập " + cleanText))
+                : (isFull ? "Full" : ("Tập " + (idx + 1)));
+            var epSlug = isFull ? "tap-full" : ("tap-" + (idx + 1));
+            return {
+                name: epName,
+                slug: epSlug,
                 id: fullUrl + "?server=1",
-                ids: [{
-                    name: "Server 1",
-                    url: fullUrl + "?server=1"
-                }, {
-                    name: "Server 2",
-                    url: fullUrl + "?server=2"
-                }, {
-                    name: "Server 3",
-                    url: fullUrl + "?server=3"
-                }, {
-                    name: "Server 4",
-                    url: fullUrl + "?server=4"
-                }]
-            })
+                ids: [
+                    { name: "Server 1", url: fullUrl + "?server=1" },
+                    { name: "Server 2", url: fullUrl + "?server=2" },
+                    { name: "Server 3", url: fullUrl + "?server=3" },
+                    { name: "Server 4", url: fullUrl + "?server=4" }
+                ]
+            };
+        }
 
-        })
-        if (episodes.length === 0) {
-            var seenEp = {};
-            $doc.find("a").each(function() {
-                var href = this.attr("href") || "";
-                if (href.indexOf("/tap-") === -1) return;
+        function _bapCollectGroup(selector, groupTitle) {
+            var list = [];
+            var seen = {};
+            $doc.find(selector).each(function() {
+                var cls = String(this.attr("class") || "");
+                if (cls.indexOf("episode-button-locked") !== -1 || cls.indexOf("fd-poster") !== -1 || cls.indexOf("fd-btn") !== -1) return;
+                var href = String(this.attr("href") || "").trim();
+                if (!href || href === "#" || href.indexOf("javascript:") === 0) return;
                 var fullUrl = href.indexOf("http") === 0 ? href : (BASELINK + (href.indexOf("/") === 0 ? "" : "/") + href);
-                if (seenEp[fullUrl]) return;
-                seenEp[fullUrl] = true;
-                var nm = (this.text() || "").trim() || (fullUrl.indexOf("tap-full") !== -1 ? "Full" : ("Tập " + (episodes.length + 1)));
-                episodes.push({
-                    name: nm,
-                    slug: "tap-" + (episodes.length + 1),
-                    id: fullUrl + "?server=1",
-                    ids: [
-                        { name: "Server 1", url: fullUrl + "?server=1" },
-                        { name: "Server 2", url: fullUrl + "?server=2" },
-                        { name: "Server 3", url: fullUrl + "?server=3" },
-                        { name: "Server 4", url: fullUrl + "?server=4" }
-                    ]
+                if (seen[fullUrl]) return;
+                seen[fullUrl] = true;
+                list.push(_bapBuildEpItem(fullUrl, this.text(), list.length));
+            });
+            if (list.length > 0) {
+                servers.push({ name: groupTitle, episodes: list });
+            }
+        }
+
+        _bapCollectGroup("#vp-src-sub a.fd-ep", "Vietsub");
+        _bapCollectGroup("#vp-src-dub a.fd-ep", "Lồng Tiếng / Thuyết Minh");
+        if (servers.length === 0) {
+            _bapCollectGroup("a.fd-ep", "Phim Lồng Tiếng");
+        }
+
+        if (servers.length === 0) {
+            var typeVD = $doc.find('.page-tap li:first a').attr("href") || "";
+            $doc.find(".page-tap li").each(function(index) {
+                var href = this.find("a").attr("href") || "";
+                if (!href) return;
+                var label = this.find("a").text();
+                if (typeVD.indexOf("-full") === -1 && label && !/^tập/i.test(label.trim())) {
+                    label = "Tập " + label.trim();
+                }
+                episodes.push(_bapBuildEpItem(href, label, index));
+            });
+            if (episodes.length === 0) {
+                var seenEp = {};
+                $doc.find("a").each(function() {
+                    var cls = String(this.attr("class") || "");
+                    if (cls.indexOf("fd-poster") !== -1 || cls.indexOf("fd-btn") !== -1 || cls.indexOf("episode-button-locked") !== -1) return;
+                    var href = this.attr("href") || "";
+                    if (href.indexOf("/tap-") === -1) return;
+                    var fullUrl = href.indexOf("http") === 0 ? href : (BASELINK + (href.indexOf("/") === 0 ? "" : "/") + href);
+                    if (seenEp[fullUrl]) return;
+                    seenEp[fullUrl] = true;
+                    var nm = (this.text() || "").trim();
+                    if (/^(FHD|HD|CAM|4K|SD)$/i.test(nm) && fullUrl.indexOf("tap-full") !== -1) nm = "Full";
+                    episodes.push(_bapBuildEpItem(fullUrl, nm, episodes.length));
                 });
+            }
+            servers.push({
+                name: "Phim Lồng Tiếng",
+                episodes: episodes
             });
         }
-        servers.push({
-            name: "Server",
-            episodes: episodes
-        })
         var $return = JSON.stringify({
             id: url || "",
             title: title || "",
@@ -739,6 +763,10 @@ function parseEmbedResponse(html, url) {
     // Không ra media -> giữ isEmbed=true (KHÔNG nạp HTML vào player).
     if (!stream) { stream = url; isEmbed = true; }
     if (!/\.(m3u8|mp4|mpd)([?#]|$)/i.test(stream)) { isEmbed = true; }
+    if (!isEmbed && stream.indexOf("http") === 0) {
+      var mOrigin = stream.match(/^(https?:\/\/[^\/]+)/i);
+      if (mOrigin && mOrigin[1]) referer = mOrigin[1];
+    }
 
     console.log("parseEmbedResponse fetch\n" + stream + " | isEmbed=" + isEmbed);
 

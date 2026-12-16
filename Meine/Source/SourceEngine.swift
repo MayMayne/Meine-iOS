@@ -919,8 +919,16 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
     private var credentialsCache: [String: CloudAuthCredentials?] = [:]
     private var registeredFingerprints: [String: Int] = [:]
 
+    static func requiresNoRefererHost(_ rawHost: String?) -> Bool {
+        guard let h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !h.isEmpty else {
+            return false
+        }
+        return h == "twimg.com" || h.hasSuffix(".twimg.com")
+    }
+
     func register(urlPrefix: String, headers: [String: String], sourceID: String? = nil) {
         guard !headers.isEmpty, let parsed = Self.parsePrefix(urlPrefix) else { return }
+        let stripReferer = Self.requiresNoRefererHost(parsed.host)
         lock.lock()
         var bucket = entriesByHost[parsed.host] ?? []
         var mergedHeaders: [String: String] = [:]
@@ -932,10 +940,22 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             }
         }
         for (k, v) in headers {
+            if stripReferer && (k.caseInsensitiveCompare("Referer") == .orderedSame || k.caseInsensitiveCompare("Origin") == .orderedSame) {
+                continue
+            }
             if let oldKey = mergedHeaders.keys.first(where: { $0.caseInsensitiveCompare(k) == .orderedSame }) {
                 mergedHeaders.removeValue(forKey: oldKey)
             }
             mergedHeaders[k] = v
+        }
+        if stripReferer {
+            for k in Array(mergedHeaders.keys) where k.caseInsensitiveCompare("Referer") == .orderedSame || k.caseInsensitiveCompare("Origin") == .orderedSame {
+                mergedHeaders.removeValue(forKey: k)
+            }
+        }
+        guard !mergedHeaders.isEmpty else {
+            lock.unlock()
+            return
         }
         let newEntry = Entry(
             prefixKey: parsed.key,
@@ -970,7 +990,7 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
 
     private static let publicMultiTenantImageDomains: [String] = [
         "googleusercontent.com", "blogspot.com", "bp.blogspot.com",
-        "imgur.com", "pbs.twimg.com", "cdn.discordapp.com", "media.discordapp.net",
+        "imgur.com", "twimg.com", "pbs.twimg.com", "cdn.discordapp.com", "media.discordapp.net",
         "gravatar.com", "hdslb.com", "wp.com", "jsdelivr.net", "wsrv.nl",
         "wikimedia.org", "githubusercontent.com", "cloudflare.com", "gstatic.com",
         "imggo.net"
@@ -1192,6 +1212,10 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         for (k, v) in extra where request.value(forHTTPHeaderField: k) == nil {
             request.setValue(v, forHTTPHeaderField: k)
         }
+        if Self.requiresNoRefererHost(url.host) {
+            request.setValue(nil, forHTTPHeaderField: "Referer")
+            request.setValue(nil, forHTTPHeaderField: "Origin")
+        }
         // Dynamically merge live non-expired cookies from HTTPCookieStorage.shared so server Set-Cookie rotations
         // are never frozen by stale snapshot Cookie strings in CloudHTTPAuthRegistry.
         guard request.httpShouldHandleCookies,
@@ -1215,8 +1239,8 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             }
         }
 
-        // Enforce WebView-synced User-Agent whenever Cloudflare/DDoS-Guard clearance cookies or a persisted WebView UA exist for this host,
-        // WITHOUT ever overwriting non-browser UAs (`VaxPlayer`, `okhttp/*`, `VLC/*`, `MeineiOS/*`).
+        // Enforce WebView-synced User-Agent whenever Cloudflare/DDoS-Guard clearance cookies exist for this host,
+        // WITHOUT overwriting non-browser UAs or explicit Desktop browser UAs when no clearance cookie is present.
         if !isGoogleHost && !WebViewCookieBridge.shouldSkipStaticRegistry(forHost: host) {
             let finalCookie = request.value(forHTTPHeaderField: "Cookie") ?? extra["Cookie"] ?? extra["cookie"] ?? ""
             let hasClearanceCookie = finalCookie.contains("cf_clearance=")
@@ -1224,8 +1248,13 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
                 || finalCookie.contains("__ddg")
             let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: host)
             let currentUA = request.value(forHTTPHeaderField: "User-Agent")
+            let isExplicitDesktopUA: Bool = {
+                guard let ua = currentUA else { return false }
+                return (ua.contains("Windows NT") || ua.contains("Macintosh; Intel") || ua.contains("X11; Linux"))
+                    && !ua.contains("Mobile/") && !ua.contains("iPhone")
+            }()
             let isBrowserOrNilUA = (currentUA == nil) || (currentUA?.hasPrefix("Mozilla/5.0") == true)
-            if isBrowserOrNilUA && (hasClearanceCookie || syncedUA != nil) {
+            if isBrowserOrNilUA && (hasClearanceCookie || (syncedUA != nil && !isExplicitDesktopUA)) {
                 let enforcedUA = syncedUA
                     ?? extra["User-Agent"]
                     ?? extra["user-agent"]
@@ -2784,9 +2813,13 @@ enum CatalogWorkGrouper {
             }
         }
 
+        var seenWorkIDs = Set<String>()
+        seenWorkIDs.reserveCapacity(order.count)
         return order.compactMap { key -> CatalogWork? in
             guard let rawGroup = buckets[key], !rawGroup.isEmpty else { return nil }
-            return buildWork(from: rawGroup, sourceID: sourceID)
+            let work = buildWork(from: rawGroup, sourceID: sourceID)
+            guard seenWorkIDs.insert(work.id).inserted else { return nil }
+            return work
         }
     }
 
@@ -11825,9 +11858,13 @@ enum UpstreamRunner {
         }
     }
 
+    static func workDetailCacheKey(sourceID: SourceID, work: CatalogWork) -> String {
+        "\(sourceID.rawValue)|\(work.detailURL ?? work.id)"
+    }
+
     /// Resolves rich work metadata (synopsis, cast, director, episodes/chapters) from Manga engines, vBook JS, Xtream Codes, Stremio, Suwayomi, Web CSS Scrapers, or dynamic REST `detailURL`.
     static func fetchWorkDetail(source: SourceManifest, work: CatalogWork, forceRefresh: Bool = false) async -> CatalogWork? {
-        let cacheKey = "\(source.id.rawValue)|\(work.detailURL ?? work.id)"
+        let cacheKey = workDetailCacheKey(sourceID: source.id, work: work)
         return await WorkDetailCache.shared.resolveOrJoin(cacheKey, forceRefresh: forceRefresh) {
             await fetchWorkDetailUncached(source: source, work: work, forceRefresh: forceRefresh)
         }
@@ -15173,39 +15210,100 @@ actor WorkDetailCache {
     private struct DiskEntry: Codable, Sendable {
         var work: CatalogWork
         var expiresAt: Date
+        var fetchedAt: Date? = nil
     }
 
-    private var entries: [String: (work: CatalogWork, expiresAt: Date)] = [:]
+    private struct SyncRecord: Sendable {
+        var work: CatalogWork
+        var fetchedAt: Date
+        var expiresAt: Date
+    }
+
+    private static let syncLock = NSLock()
+    nonisolated(unsafe) private static var syncEntries: [String: SyncRecord] = [:]
+    private static let staticSoftTTL: TimeInterval = 10 * 60
+    private static let staticDiskTTL: TimeInterval = 30 * 24 * 3600
+    private static let staticDiskNamespace = "work-detail"
+
+    private var entries: [String: (work: CatalogWork, fetchedAt: Date, expiresAt: Date)] = [:]
     private var inFlight: [String: (token: UUID, task: Task<CatalogWork?, Never>)] = [:]
-    private let ttl: TimeInterval = 10 * 60
-    private let diskTTL: TimeInterval = 30 * 60
+    private let softTTL: TimeInterval = 10 * 60
+    private let diskTTL: TimeInterval = 30 * 24 * 3600
     private let diskNamespace = "work-detail"
+
+    /// Synchronous Frame-0 L1 RAM + Disk SWR lookup (`0.0ms` on RAM hit, `<2ms` on warm disk snapshot)
+    /// so opening `WorkDetailView` renders episodes/chapters immediately on Frame 0 while revalidating silently if stale.
+    nonisolated func peekSync(_ key: String) -> (work: CatalogWork, isStale: Bool)? {
+        let now = Date()
+        Self.syncLock.lock()
+        if let hit = Self.syncEntries[key] {
+            if hit.expiresAt > now {
+                let stale = now.timeIntervalSince(hit.fetchedAt) > Self.staticSoftTTL
+                Self.syncLock.unlock()
+                return (hit.work, stale)
+            }
+            Self.syncEntries.removeValue(forKey: key)
+        }
+        Self.syncLock.unlock()
+
+        if let disk = SourceDiskSnapshotStore.read(DiskEntry.self, namespace: Self.staticDiskNamespace, key: key) {
+            if disk.expiresAt > now {
+                let inferredFetchedAt = disk.fetchedAt ?? disk.expiresAt.addingTimeInterval(-30 * 60)
+                let rec = SyncRecord(work: disk.work, fetchedAt: inferredFetchedAt, expiresAt: disk.expiresAt)
+                Self.syncLock.lock()
+                if Self.syncEntries.count > 220 {
+                    Self.syncEntries = Self.syncEntries.filter { $0.value.expiresAt > now }
+                }
+                Self.syncEntries[key] = rec
+                Self.syncLock.unlock()
+                return (disk.work, now.timeIntervalSince(inferredFetchedAt) > Self.staticSoftTTL)
+            }
+            SourceDiskSnapshotStore.remove(namespace: Self.staticDiskNamespace, key: key)
+        }
+        return nil
+    }
 
     func get(_ key: String) -> CatalogWork? {
         let now = Date()
         if let hit = entries[key] {
-            if hit.expiresAt > now {
+            if hit.expiresAt > now && now.timeIntervalSince(hit.fetchedAt) <= softTTL {
                 return hit.work
             }
-            entries.removeValue(forKey: key)
+            if hit.expiresAt <= now {
+                entries.removeValue(forKey: key)
+            }
         }
         if let disk = SourceDiskSnapshotStore.read(DiskEntry.self, namespace: diskNamespace, key: key) {
             if disk.expiresAt > now {
-                entries[key] = (disk.work, min(disk.expiresAt, now.addingTimeInterval(ttl)))
-                return disk.work
+                let inferredFetchedAt = disk.fetchedAt ?? disk.expiresAt.addingTimeInterval(-30 * 60)
+                entries[key] = (disk.work, inferredFetchedAt, disk.expiresAt)
+                Self.syncLock.lock()
+                Self.syncEntries[key] = SyncRecord(work: disk.work, fetchedAt: inferredFetchedAt, expiresAt: disk.expiresAt)
+                Self.syncLock.unlock()
+                if now.timeIntervalSince(inferredFetchedAt) <= softTTL {
+                    return disk.work
+                }
+            } else {
+                SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: key)
             }
-            SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: key)
         }
         return nil
     }
 
     func set(_ key: String, work: CatalogWork, persistSync: Bool = false) {
         let now = Date()
-        if entries.count > 160 {
+        let exp = now.addingTimeInterval(diskTTL)
+        if entries.count > 200 {
             entries = entries.filter { $0.value.expiresAt > now }
         }
-        entries[key] = (work, now.addingTimeInterval(ttl))
-        let diskEntry = DiskEntry(work: work, expiresAt: now.addingTimeInterval(diskTTL))
+        entries[key] = (work, now, exp)
+        Self.syncLock.lock()
+        if Self.syncEntries.count > 220 {
+            Self.syncEntries = Self.syncEntries.filter { $0.value.expiresAt > now }
+        }
+        Self.syncEntries[key] = SyncRecord(work: work, fetchedAt: now, expiresAt: exp)
+        Self.syncLock.unlock()
+        let diskEntry = DiskEntry(work: work, expiresAt: exp, fetchedAt: now)
         if persistSync {
             SourceDiskSnapshotStore.writeSync(diskEntry, namespace: diskNamespace, key: key)
         } else {
@@ -15227,11 +15325,81 @@ actor WorkDetailCache {
         return result
     }
 
+    func clearMemoryOnly() {
+        entries.removeAll()
+        Self.syncLock.lock()
+        Self.syncEntries.removeAll()
+        Self.syncLock.unlock()
+    }
+
+    func clear(sourceID: String) {
+        let prefix = "\(sourceID)|"
+        entries = entries.filter { !$0.key.hasPrefix(prefix) }
+        Self.syncLock.lock()
+        Self.syncEntries = Self.syncEntries.filter { !$0.key.hasPrefix(prefix) }
+        Self.syncLock.unlock()
+        SourceDiskSnapshotStore.removeSourceBucket(namespace: diskNamespace, sourceID: sourceID)
+    }
+
     func clearAll() {
         entries.removeAll()
         for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
+        Self.syncLock.lock()
+        Self.syncEntries.removeAll()
+        Self.syncLock.unlock()
         SourceDiskSnapshotStore.clearNamespace(diskNamespace)
+    }
+}
+
+/// Bounded, thermal-aware detail prefetcher powering:
+/// 1) Touch-Down instant preflight (`TactileCardButtonStyle.onPressBegan`, giving an 80–160ms head start before navigation push finishes)
+/// 2) Idle Top-4 viewport preflight when the device is cool (`ThermalGovernor.shared.tier == .nominal`).
+actor WorkDetailPrefetchCoordinator {
+    static let shared = WorkDetailPrefetchCoordinator()
+
+    private var activeCount: Int = 0
+    private var recentPrefetchedKeys: [String: Date] = [:]
+    private let cooldown: TimeInterval = 5 * 60
+
+    nonisolated func preflightOnTouchDown(source: SourceManifest, work: CatalogWork) {
+        guard ThermalGovernor.shared.tier < .serious else { return }
+        let key = UpstreamRunner.workDetailCacheKey(sourceID: source.id, work: work)
+        if let cached = WorkDetailCache.shared.peekSync(key), !cached.isStale {
+            return
+        }
+        Task(priority: .userInitiated) {
+            await self.runPrefetch(source: source, work: work, key: key, maxConcurrency: 3)
+        }
+    }
+
+    nonisolated func preflightIdleTopWorks(source: SourceManifest, works: [CatalogWork], limit: Int = 4) {
+        guard ThermalGovernor.shared.tier == .nominal else { return }
+        let slice = Array(works.prefix(max(1, min(limit, 4))))
+        guard !slice.isEmpty else { return }
+        Task(priority: .utility) {
+            for w in slice {
+                guard ThermalGovernor.shared.tier == .nominal else { break }
+                let key = UpstreamRunner.workDetailCacheKey(sourceID: source.id, work: w)
+                if WorkDetailCache.shared.peekSync(key) != nil { continue }
+                await self.runPrefetch(source: source, work: w, key: key, maxConcurrency: 2)
+            }
+        }
+    }
+
+    private func runPrefetch(source: SourceManifest, work: CatalogWork, key: String, maxConcurrency: Int) async {
+        let now = Date()
+        if let prev = recentPrefetchedKeys[key], now.timeIntervalSince(prev) < cooldown {
+            return
+        }
+        guard activeCount < maxConcurrency else { return }
+        if recentPrefetchedKeys.count > 180 {
+            recentPrefetchedKeys = recentPrefetchedKeys.filter { now.timeIntervalSince($0.value) < cooldown }
+        }
+        recentPrefetchedKeys[key] = now
+        activeCount += 1
+        defer { activeCount = max(0, activeCount - 1) }
+        _ = await UpstreamRunner.fetchWorkDetail(source: source, work: work, forceRefresh: false)
     }
 }
 
@@ -15465,12 +15633,19 @@ actor BrowsePageCache {
         var fetchedAt: Date
     }
 
+    private static let syncLock = NSLock()
+    nonisolated(unsafe) private static var syncEntries: [String: CachedPage] = [:]
+    private static let staticSoftTTL: TimeInterval = 5 * 60
+    private static let staticHardTTL: TimeInterval = 30 * 60
+    private static let staticDiskHardTTL: TimeInterval = 14 * 24 * 3600
+    private static let staticDiskNamespace = "browse-page"
+
     private var entries: [String: CachedPage] = [:]
     private var prefetchedPages: [String: PrefetchedSlice] = [:]
     private var keyIndexBySource: [String: Set<String>] = [:]
     private let softTTL: TimeInterval = 5 * 60
     private let hardTTL: TimeInterval = 30 * 60
-    private let diskHardTTL: TimeInterval = 24 * 3600
+    private let diskHardTTL: TimeInterval = 14 * 24 * 3600
     private let prefetchTTL: TimeInterval = 3 * 60
     private let diskNamespace = "browse-page"
 
@@ -15482,12 +15657,55 @@ actor BrowsePageCache {
         "\(cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, includeNSFW: includeNSFW))|p\(page)"
     }
 
+    /// Synchronous Frame-0 L1 RAM + Disk SWR lookup (`0.0ms` on RAM hit, `<2ms` on warm disk snapshot)
+    /// so switching sources/tabs paints immediately without flipping `isLoading = true`.
+    nonisolated func peekSync(
+        sourceID: String,
+        upstreamID: String? = nil,
+        sort: SourceBrowseSort,
+        genreSlug: String?,
+        includeNSFW: Bool = false
+    ) -> (page: CachedPage, isStale: Bool)? {
+        let key = Self.cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, includeNSFW: includeNSFW)
+        let now = Date()
+        Self.syncLock.lock()
+        if let hit = Self.syncEntries[key] {
+            let age = now.timeIntervalSince(hit.fetchedAt)
+            if age <= Self.staticDiskHardTTL {
+                Self.syncLock.unlock()
+                return (hit, age > Self.staticSoftTTL)
+            }
+            Self.syncEntries.removeValue(forKey: key)
+        }
+        Self.syncLock.unlock()
+
+        if let disk = SourceDiskSnapshotStore.read(CachedPage.self, namespace: Self.staticDiskNamespace, key: key),
+           !disk.items.isEmpty {
+            let age = now.timeIntervalSince(disk.fetchedAt)
+            if age <= Self.staticDiskHardTTL {
+                Self.syncLock.lock()
+                if Self.syncEntries.count > 96 {
+                    let cutoff = now.addingTimeInterval(-Self.staticHardTTL)
+                    Self.syncEntries = Self.syncEntries.filter { $0.value.fetchedAt > cutoff }
+                }
+                Self.syncEntries[key] = disk
+                Self.syncLock.unlock()
+                return (disk, age > Self.staticSoftTTL)
+            }
+            SourceDiskSnapshotStore.remove(namespace: Self.staticDiskNamespace, key: key)
+        }
+        return nil
+    }
+
     func get(sourceID: String, upstreamID: String? = nil, sort: SourceBrowseSort, genreSlug: String?, includeNSFW: Bool = false) -> (page: CachedPage, isStale: Bool)? {
         let key = Self.cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, includeNSFW: includeNSFW)
         let now = Date()
         if let hit = entries[key] {
             let age = now.timeIntervalSince(hit.fetchedAt)
-            if age <= hardTTL {
+            if age <= diskHardTTL {
+                Self.syncLock.lock()
+                Self.syncEntries[key] = hit
+                Self.syncLock.unlock()
                 return (hit, age > softTTL)
             }
             entries.removeValue(forKey: key)
@@ -15498,6 +15716,9 @@ actor BrowsePageCache {
             if age <= diskHardTTL {
                 entries[key] = disk
                 keyIndexBySource[sourceID, default: []].insert(key)
+                Self.syncLock.lock()
+                Self.syncEntries[key] = disk
+                Self.syncLock.unlock()
                 return (disk, age > softTTL)
             }
             SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: key)
@@ -15527,6 +15748,13 @@ actor BrowsePageCache {
         let page = CachedPage(items: items, works: works, hasNextPage: hasNextPage, fetchedAt: stamp)
         entries[key] = page
         keyIndexBySource[sourceID, default: []].insert(key)
+        Self.syncLock.lock()
+        if Self.syncEntries.count > 96 {
+            let cutoff = Date().addingTimeInterval(-Self.staticHardTTL)
+            Self.syncEntries = Self.syncEntries.filter { $0.value.fetchedAt > cutoff }
+        }
+        Self.syncEntries[key] = page
+        Self.syncLock.unlock()
         if persistSync {
             SourceDiskSnapshotStore.writeSync(page, namespace: diskNamespace, key: key)
         } else {
@@ -15583,12 +15811,18 @@ actor BrowsePageCache {
     func clearMemoryOnly() {
         entries.removeAll()
         prefetchedPages.removeAll()
+        Self.syncLock.lock()
+        Self.syncEntries.removeAll()
+        Self.syncLock.unlock()
     }
 
     func clear(sourceID: String) {
         let prefix = "\(sourceID)|"
         entries = entries.filter { !$0.key.hasPrefix(prefix) }
         prefetchedPages = prefetchedPages.filter { !$0.key.hasPrefix(prefix) }
+        Self.syncLock.lock()
+        Self.syncEntries = Self.syncEntries.filter { !$0.key.hasPrefix(prefix) }
+        Self.syncLock.unlock()
         if let keys = keyIndexBySource.removeValue(forKey: sourceID), !keys.isEmpty {
             for k in keys {
                 SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: k)
@@ -15601,6 +15835,9 @@ actor BrowsePageCache {
         entries.removeAll()
         prefetchedPages.removeAll()
         keyIndexBySource.removeAll()
+        Self.syncLock.lock()
+        Self.syncEntries.removeAll()
+        Self.syncLock.unlock()
         SourceDiskSnapshotStore.clearNamespace(diskNamespace)
     }
 }
@@ -17395,24 +17632,24 @@ enum LiveMangaSourceEngine {
     // MARK: CuuTruyen Vietnamese Manga REST API (Concurrent Mirror Race + `home_a` Fallback + DRM Descrambler)
 
     private static func cuuTruyenBaseCandidates(from config: JSONValue) -> [String] {
-        var bases: [String] = ["https://hetcuutruyen.net/api/v2"]
+        var bases: [String] = []
         func appendCandidate(_ raw: String?) {
             guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             let lower = raw.lowercased()
             let api = (lower.contains("cuutruyen.moe") || lower.contains("cuutruyen5c844.site"))
-                ? "https://hetcuutruyen.net/api/v2"
+                ? "https://cuutruyen.net/api/v2"
                 : normalizedCuuTruyenAPIBase(raw)
             if !bases.contains(api) { bases.append(api) }
         }
         appendCandidate(config["baseURL"]?.string)
-        for m in config["mirrors"]?.array?.compactMap(\.string) ?? [] {
-            appendCandidate(m)
-        }
         for fallback in [
-            "https://hetcuutruyen.net/api/v2",
-            "https://cuutruyen.net/api/v2"
+            "https://cuutruyen.net/api/v2",
+            "https://hetcuutruyen.net/api/v2"
         ] where !bases.contains(fallback) {
             bases.append(fallback)
+        }
+        for m in config["mirrors"]?.array?.compactMap(\.string) ?? [] {
+            appendCandidate(m)
         }
         return bases
     }
@@ -17421,7 +17658,7 @@ enum LiveMangaSourceEngine {
         if let u = URL(string: baseAPI), let scheme = u.scheme, let host = u.host {
             return "\(scheme)://\(host)"
         }
-        return "https://hetcuutruyen.net"
+        return "https://cuutruyen.net"
     }
 
     private static func mapCuuTruyenRows(_ rows: [JSONValue], base: String, upstreamID: String) -> [CatalogItem] {
@@ -17466,7 +17703,8 @@ enum LiveMangaSourceEngine {
         query: String?,
         sort: SourceBrowseSort,
         page: Int,
-        genre: SourceGenre?
+        genre: SourceGenre?,
+        allowWebViewEscalation: Bool = false
     ) async -> CatalogPageResult? {
         let safePage = max(1, page)
         let origin = cuuTruyenOrigin(for: base)
@@ -17549,8 +17787,7 @@ enum LiveMangaSourceEngine {
                 return nil
             }
             if let directHit { return directHit }
-            // Cloudflare WebView JSON fallback (e.g. `hetcuutruyen.net/api/v2` when `cuutruyen.net` is ISP-blocked)
-            if let wvJSON = await fetchJSON(endpoint, allowWebViewFallback: true) {
+            if allowWebViewEscalation, let wvJSON = await fetchJSON(endpoint, allowWebViewFallback: true) {
                 let rows = wvJSON["data"]?["mangas"]?.array ?? wvJSON["data"]?.array ?? []
                 let items = mapCuuTruyenRows(rows, base: base, upstreamID: upstreamID)
                 if !items.isEmpty {
@@ -17560,7 +17797,7 @@ enum LiveMangaSourceEngine {
             return nil
         }
 
-        if let json = await fetchJSON(endpoint, allowWebViewFallback: true) {
+        if let json = await fetchJSON(endpoint, allowWebViewFallback: allowWebViewEscalation) {
             let rows = json["data"]?["mangas"]?.array ?? json["data"]?.array ?? []
             let items = mapCuuTruyenRows(rows, base: base, upstreamID: upstreamID)
             if !items.isEmpty {
@@ -17580,15 +17817,16 @@ enum LiveMangaSourceEngine {
     ) async -> CatalogPageResult {
         let bases = cuuTruyenBaseCandidates(from: config)
         if let winner = await CuuTruyenMirrorCache.shared.winner(for: bases) {
-            if let hit = await fetchCuuTruyenSingleBase(base: winner, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre) {
+            if let hit = await fetchCuuTruyenSingleBase(base: winner, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre, allowWebViewEscalation: false) {
                 return hit
             }
             await CuuTruyenMirrorCache.shared.invalidate(winner)
         }
+        // Pass 1: Direct HTTP across all mirrors concurrently (zero WKWebView spawns!)
         let raced: (base: String, result: CatalogPageResult)? = await withTaskGroup(of: (String, CatalogPageResult?).self) { group in
             for base in bases {
                 group.addTask {
-                    let res = await fetchCuuTruyenSingleBase(base: base, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre)
+                    let res = await fetchCuuTruyenSingleBase(base: base, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre, allowWebViewEscalation: false)
                     return (base, res)
                 }
             }
@@ -17604,26 +17842,38 @@ enum LiveMangaSourceEngine {
             await CuuTruyenMirrorCache.shared.recordWinner(raced.base)
             return raced.result
         }
+        // Pass 2: Sequential WebView escalation ONLY if every direct HTTP mirror failed/blocked
+        for base in bases {
+            if let hit = await fetchCuuTruyenSingleBase(base: base, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre, allowWebViewEscalation: true) {
+                await CuuTruyenMirrorCache.shared.recordWinner(base)
+                return hit
+            }
+        }
         return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không thể kết nối Cứu Truyện API (có thể bị nhà mạng chặn).")
     }
 
     private static func fetchCuuTruyenDetail(work: CatalogWork, baseAPI: String, mangaID: String) async -> CatalogWork? {
         guard !mangaID.isEmpty else { return nil }
-        var baseCandidates: [String] = ["https://hetcuutruyen.net/api/v2"]
+        var baseCandidates: [String] = []
         let primaryClean = baseAPI.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !primaryClean.isEmpty && !primaryClean.contains("cuutruyen.moe") && !primaryClean.contains("cuutruyen5c844.site") {
             let norm = normalizedCuuTruyenAPIBase(primaryClean)
             if !baseCandidates.contains(norm) { baseCandidates.append(norm) }
         }
         for fb in [
-            "https://hetcuutruyen.net/api/v2",
-            "https://cuutruyen.net/api/v2"
+            "https://cuutruyen.net/api/v2",
+            "https://hetcuutruyen.net/api/v2"
         ] where !baseCandidates.contains(fb) {
             baseCandidates.append(fb)
         }
+        if let winner = await CuuTruyenMirrorCache.shared.winner(for: baseCandidates),
+           let wIdx = baseCandidates.firstIndex(of: winner), wIdx > 0 {
+            baseCandidates.remove(at: wIdx)
+            baseCandidates.insert(winner, at: 0)
+        }
 
         @Sendable
-        func fetchFromBase(_ candidateBase: String) async -> (base: String, work: CatalogWork)? {
+        func fetchFromBase(_ candidateBase: String, allowWebView: Bool = false) async -> (base: String, work: CatalogWork)? {
             guard let chURL = URL(string: "\(candidateBase)/mangas/\(mangaID)/chapters") else { return nil }
             let infoURL = URL(string: "\(candidateBase)/mangas/\(mangaID)")
             let origin = cuuTruyenOrigin(for: candidateBase)
@@ -17655,7 +17905,7 @@ enum LiveMangaSourceEngine {
             if let (data, resp) = await chaptersData, let http = resp as? HTTPURLResponse {
                 if (200..<300).contains(http.statusCode) {
                     resolvedChapterBytes = data
-                } else if (http.statusCode == 403 || http.statusCode == 503), let originURL = URL(string: origin) {
+                } else if allowWebView, (http.statusCode == 403 || http.statusCode == 503), let originURL = URL(string: origin) {
                     resolvedChapterBytes = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: chURL, origin: originURL)
                 }
             }
@@ -17670,7 +17920,8 @@ enum LiveMangaSourceEngine {
             if let (iData, iResp) = await infoData, let iHTTP = iResp as? HTTPURLResponse {
                 if (200..<300).contains(iHTTP.statusCode) {
                     resolvedInfoBytes = iData
-                } else if (iHTTP.statusCode == 403 || iHTTP.statusCode == 503),
+                } else if allowWebView,
+                          (iHTTP.statusCode == 403 || iHTTP.statusCode == 503),
                           let infoURL,
                           let originURL = URL(string: origin) {
                     resolvedInfoBytes = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: infoURL, origin: originURL, timeout: 6.5)
@@ -17732,6 +17983,13 @@ enum LiveMangaSourceEngine {
             await MirrorFailoverCache.shared.recordHealthyBase(raced.base, forPrimary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean)
             await CuuTruyenMirrorCache.shared.recordWinner(raced.base)
             return raced.work
+        }
+        for candidateBase in baseCandidates {
+            if let hit = await fetchFromBase(candidateBase, allowWebView: true) {
+                await MirrorFailoverCache.shared.recordHealthyBase(hit.base, forPrimary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean)
+                await CuuTruyenMirrorCache.shared.recordWinner(hit.base)
+                return hit.work
+            }
         }
         return nil
     }
@@ -22242,21 +22500,26 @@ enum MangaChapterPageResolver {
             return pages
         }
 
-        // 3) CuuTruyen chapter API (`cuutruyen://chapter|<baseAPI>|<chapterID>`) with `hetcuutruyen.net/api/v2` primary mirror, dead CDN rewrite, WebView JSON fallback & DRM descrambler!
+        // 3) CuuTruyen chapter API (`cuutruyen://chapter|<baseAPI>|<chapterID>`) with `cuutruyen.net/api/v2` + cached winner primary, dead CDN rewrite, WebView JSON fallback & DRM descrambler!
         if detail.hasPrefix("cuutruyen://chapter|") {
             let rest = String(detail.dropFirst("cuutruyen://chapter|".count))
             let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { return [] }
-            var candidateBases: [String] = ["https://hetcuutruyen.net/api/v2"]
+            var candidateBases: [String] = []
             if !parts[0].isEmpty && !parts[0].contains("cuutruyen.moe") && !parts[0].contains("cuutruyen5c844.site") {
                 let norm = LiveMangaSourceEngine.normalizedCuuTruyenAPIBase(parts[0])
                 if !candidateBases.contains(norm) { candidateBases.append(norm) }
             }
             for mirror in [
-                "https://hetcuutruyen.net/api/v2",
-                "https://cuutruyen.net/api/v2"
+                "https://cuutruyen.net/api/v2",
+                "https://hetcuutruyen.net/api/v2"
             ] where !candidateBases.contains(mirror) {
                 candidateBases.append(mirror)
+            }
+            if let winner = await CuuTruyenMirrorCache.shared.winner(for: candidateBases),
+               let wIdx = candidateBases.firstIndex(of: winner), wIdx > 0 {
+                candidateBases.remove(at: wIdx)
+                candidateBases.insert(winner, at: 0)
             }
             let chapterID = parts[1]
 
@@ -22274,7 +22537,7 @@ enum MangaChapterPageResolver {
                 for baseAPI in candidateBases {
                     group.addTask {
                         guard let url = URL(string: "\(baseAPI)/chapters/\(chapterID)") else { return nil }
-                        let referer = originString(for: url) ?? "https://hetcuutruyen.net/"
+                        let referer = originString(for: url) ?? "https://cuutruyen.net/"
                         let origin = referer.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                         var req = URLRequest(url: url)
                         req.timeoutInterval = 10.0
@@ -22345,7 +22608,7 @@ enum MangaChapterPageResolver {
             if LiveMangaSourceEngine.isCuuTruyenHost(pageURLStr),
                let cid = LiveMangaSourceEngine.extractCuuTruyenChapterID(from: pageURLStr) {
                 return await resolvePagesUncached(
-                    detail: "cuutruyen://chapter|https://hetcuutruyen.net/api/v2|\(cid)",
+                    detail: "cuutruyen://chapter|https://cuutruyen.net/api/v2|\(cid)",
                     scraperConfig: scraperConfig,
                     mangaDexBaseURL: mangaDexBaseURL,
                     preferFullQuality: preferFullQuality
@@ -22386,7 +22649,7 @@ enum MangaChapterPageResolver {
             if LiveMangaSourceEngine.isCuuTruyenHost(rewrittenDetail),
                let cid = LiveMangaSourceEngine.extractCuuTruyenChapterID(from: rewrittenDetail) {
                 return await resolvePagesUncached(
-                    detail: "cuutruyen://chapter|https://hetcuutruyen.net/api/v2|\(cid)",
+                    detail: "cuutruyen://chapter|https://cuutruyen.net/api/v2|\(cid)",
                     scraperConfig: scraperConfig,
                     mangaDexBaseURL: mangaDexBaseURL,
                     preferFullQuality: preferFullQuality

@@ -402,7 +402,7 @@
 				CODE_SIGN_ENTITLEMENTS = Meine/Meine.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 555;
+				CURRENT_PROJECT_VERSION = 556;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -411,7 +411,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 5.55;
+				MARKETING_VERSION = 5.56;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -435,7 +435,7 @@
 				CODE_SIGN_ENTITLEMENTS = Meine/Meine.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 555;
+				CURRENT_PROJECT_VERSION = 556;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
@@ -449,7 +449,7 @@
 					"@executable_path/Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 5.55;
+				MARKETING_VERSION = 5.56;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRIP_INSTALLED_PRODUCT = NO;
@@ -473,7 +473,7 @@
 				CODE_SIGN_ENTITLEMENTS = MeineWidgets/MeineWidgets.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 555;
+				CURRENT_PROJECT_VERSION = 556;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -484,7 +484,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 5.55;
+				MARKETING_VERSION = 5.56;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -505,7 +505,7 @@
 				CODE_SIGN_ENTITLEMENTS = MeineWidgets/MeineWidgets.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 555;
+				CURRENT_PROJECT_VERSION = 556;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
@@ -521,7 +521,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 5.55;
+				MARKETING_VERSION = 5.56;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

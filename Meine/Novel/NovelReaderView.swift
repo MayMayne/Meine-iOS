@@ -748,33 +748,49 @@ struct NovelReaderView: View {
                                     let isSpeakingNow = ttsDriver.isSpeaking
                                         && ttsDriver.activeChapterIndex == chapIdx
                                         && ttsDriver.activeParagraph == pIdx
-                                    Text(paragraph)
-                                        .font(effectiveFont)
-                                        .lineSpacing(lineSpacing)
-                                        .foregroundStyle(effectiveInk)
-                                        .opacity(paragraphOpacities[anchor] ?? 1.0)
-                                        .padding(.horizontal, isSpeakingNow ? 10 : 0)
-                                        .padding(.vertical, isSpeakingNow ? 6 : 0)
-                                        .background(
-                                            isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                        )
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .id(anchor.domID)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            chapterIndex = chapIdx
-                                            paragraphIndex = pIdx
-                                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                                chromeVisible.toggle()
-                                            }
+                                    Group {
+                                        if paragraph.hasPrefix("[MEINE_IMG]") {
+                                            let imgURL = String(paragraph.dropFirst("[MEINE_IMG]".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                                            CachedCoverImage(
+                                                urlString: imgURL,
+                                                title: chap.title,
+                                                symbol: "photo",
+                                                accent: app.theme.filledAccentColor,
+                                                contentMode: .fit,
+                                                maxPixelDimension: 1200
+                                            )
+                                            .frame(maxWidth: .infinity)
+                                            .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                        } else {
+                                            Text(paragraph)
+                                                .font(effectiveFont)
+                                                .lineSpacing(lineSpacing)
+                                                .foregroundStyle(effectiveInk)
+                                                .opacity(paragraphOpacities[anchor] ?? 1.0)
+                                                .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                                                .padding(.vertical, isSpeakingNow ? 6 : 0)
+                                                .background(
+                                                    isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                                )
+                                                .frame(maxWidth: .infinity, alignment: .leading)
                                         }
-                                        .onAppear {
-                                            handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
+                                    }
+                                    .id(anchor.domID)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        chapterIndex = chapIdx
+                                        paragraphIndex = pIdx
+                                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                            chromeVisible.toggle()
                                         }
-                                        .onDisappear {
-                                            scrollBox.visibleAnchors.remove(anchor)
-                                        }
+                                    }
+                                    .onAppear {
+                                        handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
+                                    }
+                                    .onDisappear {
+                                        scrollBox.visibleAnchors.remove(anchor)
+                                    }
                                 }
                             }
 
@@ -3627,7 +3643,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
         let raw = paragraphs[index]
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { return nil }
         let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
         let cfg = gatewayConfig
         let spd = speed
@@ -3673,7 +3689,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         var probe = currentIdx + 1
         while probe < allParas.count && targetIndices.count < 4 && accumulatedChars < 280 {
             let t = allParas[probe].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !t.isEmpty {
+            if !t.isEmpty && !t.hasPrefix("[MEINE_IMG]") {
                 targetIndices.append(probe)
                 accumulatedChars += t.count
             }
@@ -3686,7 +3702,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                 guard !Task.isCancelled, let self, self.isSpeaking else { return }
                 if self.localPCMCache[idx] != nil { continue }
                 let trimmed = allParas[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { continue }
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: rules)
                 var collected: [LocalTTSPCMClauseChunk] = []
                 do {
@@ -3739,7 +3755,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         let currentIdx = activeParagraph
         let raw = paragraphs[currentIdx]
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if trimmed.isEmpty || trimmed.hasPrefix("[MEINE_IMG]") {
             advanceParagraph()
             return
         }

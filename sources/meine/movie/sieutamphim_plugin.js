@@ -106,31 +106,20 @@ function stpAbyssCdn(u) {
     );
 }
 
-// Tải URL bằng IP thiết bị qua vax.local (OK.ru ký link theo IP lúc tải trang)
+// Tải URL trực tiếp bằng IP thiết bị (OK.ru ký link theo IP lúc tải trang)
 function stpDeviceFetch(url, headers, method, body) {
     try {
         var h = {}, src = headers || {};
         for (var k in src) if (src.hasOwnProperty(k)) h[k] = src[k];
         if (!h["User-Agent"]) h["User-Agent"] = STP_UA;
-        var payload = {
-            url: url,
+        var r = httpRequest(url, {
             method: (method || "GET").toUpperCase(),
             headers: h,
-            body: body || null,
-            sessionId: "vaxpl_sieutamphim",
-            via: "direct"
-        };
-        var b64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload))))
-            .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-        if (!b64) return "";
-        var r = httpRequest("https://vax.local/p?d=" + b64, { method: "GET" });
-        if (r && r.isSuccessful && r.body) {
-            var out = r.body;
-            try {
-                var j = JSON.parse(out);
-                if (j && typeof j.data === "string") out = j.data;
-            } catch (e) {}
-            if (out && out.length > 100) return out;
+            body: body || undefined
+        });
+        if (r && (r.isSuccessful || r.ok || (r.status >= 200 && r.status < 300)) && r.body) {
+            var out = String(r.body);
+            if (out.length > 100) return out;
         }
         log("device fetch fail status=" + (r && (r.status || r.statusCode)));
     } catch (e) { log("device fetch err: " + e.message); }
@@ -441,7 +430,7 @@ function parseMovieDetail(html, url, datasend) {
         }
 
         var out = JSON.stringify({
-            id: "",
+            id: movieUrl || url || "",
             title: title || decodeHtmlEntities(stpSlug(movieUrl)),
             posterUrl: poster,
             backdropUrl: poster,
@@ -481,9 +470,7 @@ function stpExtractOk(html) {
     return null;
 }
 
-// Tải trang ok.ru/videoembed/<id> → lấy HLS đã ký (expires/sig)
-// QUAN TRỌNG: link ký gắn IP của bên tải trang. Phải tải bằng IP thiết bị
-// (vax.local) rồi phát trên thiết bị, nếu không variant/segment trả 400.
+// Tải trang ok.ru/videoembed/<id> → lấy HLS đã ký trực tiếp theo IP thiết bị
 function stpResolveOk(url) {
     if (!/ok\.ru\/(?:videoembed|video)\/\d+/i.test(url)) return null;
     var id = stpOkPageId(url);
@@ -496,7 +483,6 @@ function stpResolveOk(url) {
         "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8"
     };
 
-    // 1) IP thiết bị → link ký phát được bằng chính thiết bị
     try {
         var page = stpDeviceFetch(pageUrl, hdrs, "GET");
         if (page) {
@@ -505,13 +491,6 @@ function stpResolveOk(url) {
             log("ok device: không thấy hlsManifestUrl");
         }
     } catch (e) { log("ok device err: " + e.message); }
-
-    // 2) Fallback: worker ký + worker phát (cùng egress) → tránh 400 do lệch IP
-    try {
-        var fb = stpOkWorkerFallback(pageUrl);
-        if (fb) { log("ok worker " + fb.kind + " (fallback)"); return fb; }
-        log("ok worker: không thấy hlsManifestUrl");
-    } catch (e2) { log("ok worker err: " + e2.message); }
     return null;
 }
 

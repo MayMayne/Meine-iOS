@@ -183,11 +183,19 @@ function getUrlSearch(keyword, filtersJson) {
 // ===== HÀM TẠO URL END ======
 
 // ===== HÀM TẠO KHỐI LIST PHIM BEGIN ======
+function _vn2Abs(href) {
+    var s = String(href || "").trim();
+    if (!s) return "";
+    if (/^https?:\/\//i.test(s)) return s;
+    var base = String(BASEURL || "https://www.vn2e.my").replace(/\/$/, "");
+    return base + (s.charAt(0) === "/" ? "" : "/") + s;
+}
+
 function timkiem(html, url) {
     var items = [];
     var $doc = _$(html);
     $doc.find(".boxtk").each(function() {
-            var id = BASEURL + this.find("a").attr("href");
+            var id = _vn2Abs(this.find("a").attr("href"));
             var title = this.find("a").attr("title");
             var poster = this.find("img").attr("src");
                 var background = poster;
@@ -216,7 +224,7 @@ function listbox(html,url){
  var items = [];
     var $doc = _$(html);
     $doc.find(".Form2").each(function() {
-            var id = BASEURL + this.find("a").attr("href");
+            var id = _vn2Abs(this.find("a").attr("href"));
             var title = this.find("a").attr("title");
             var poster = this.find("img").attr("src");
                 var background = poster;
@@ -249,7 +257,6 @@ function parseListResponse(html, $url) {
       else{
           var items = listbox(html, $url)
       }
-      //console.log("List item ["+$url+"]: \n" + JSON.stringify(items))
       var $return = JSON.stringify({
           "items": items,
           "pagination": {
@@ -257,17 +264,11 @@ function parseListResponse(html, $url) {
               "totalPages": 9999
           }
       });
-      console.log("Return List:\n" + $return)
       return $return
     } catch (e) {
         log("parseListResponse[err]:\n " + e);
         return JSON.stringify({
-            "items": [{
-                "id": $url || "error_url",
-                "title": "Lỗi: " + e,
-                "posterUrl": "",
-                "backdropUrl": ""
-            }],
+            "items": [],
             "pagination": {
                 "currentPage": 1,
                 "totalPages": 1
@@ -276,15 +277,12 @@ function parseListResponse(html, $url) {
     }
 }
 
-//html = sourceHTML;
-//$data = parseJSDataIsolated(script);
 // ===== HÀM TẠO KHỐI LIST PHIM END ======
 
 // ===== HÀM TẠO KHỐI CHI TIẾT PHIM BEGIN ======
 function parseMovieDetail(html, url) {
     log("parseMovieDetail[url]: \n" + url);
     try {
-        // === BƯỚC 2: TRÍCH XUẤT THÔNG TIN PHIM ===  
         var $doc = _$(html);
         var id = url;
         var posterUrl = $doc.find(".fixtop2b img").attr("src");
@@ -295,7 +293,6 @@ function parseMovieDetail(html, url) {
         var director = "";
         var casts = $doc.find("span:content('DIỄN|VIÊN|PHIM')").next().text();
         var category = $doc.find("h2:content('THỂ|LOẠI') span").text();;
-        // menu category
         var duration = $doc.find("h3:content('THỜI|LƯỢNG')").text().replace("THỜI LƯỢNG: ~", "");
         var status = "";
         var episode_current = "";
@@ -306,42 +303,36 @@ function parseMovieDetail(html, url) {
         var lang = "";
         var extra = "";
         var servers = [];
-        var episodes = [];
 
         $doc.find(".num_film").each(function() {
-    // Lấy tên nhóm (Ví dụ: "Thuyết minh:", "VietSub:")
           var rawTitle = this.find(".box_film_title").text().trim().replace(/:$/, ""); 
           var serverGroupName = rawTitle || "Server Main";
-      
           var listEpisodes = [];
-      
+
           this.find("a").each(function() {
               var rawHref = this.attr("href");
               if (!rawHref) return;
-      
+
               var number = this.text().trim();
               var slug = "tap-" + number;
               var name = "Tập " + number;
-      
-              // Tách link theo dạng -id-
-              var match = rawHref.match(/(.*?)-id-(\d+)/);
+
+              var fullHref = _vn2Abs(rawHref).replace(/\?server=\d+$/i, "");
+              var match = fullHref.match(/^(.*?)-id-(\d+)$/);
               var linkServer1, linkServer2, linkServer3;
-      
+
               if (match) {
                   var basePath = match[1];
                   var filmId = match[2];
-      
-                  linkServer1 = BASEURL + basePath + "-id-" + filmId + "?server=1";
-                  linkServer2 = BASEURL + basePath + "-vn2-id-" + filmId + "?server=2";
-                  linkServer3 = BASEURL + basePath + "-vn2-sv3-id-" + filmId + "?server=3";
+                  linkServer1 = basePath + "-id-" + filmId;
+                  linkServer2 = basePath + "-vn2-id-" + filmId;
+                  linkServer3 = basePath + "-vn2-sv3-id-" + filmId;
               } else {
-                  var link = BASEURL + rawHref;
-                  linkServer1 = link + "?server=1";
-                  linkServer2 = link + "?server=2";
-                  linkServer3 = link + "?server=3";
+                  linkServer1 = fullHref;
+                  linkServer2 = fullHref + "#sv=2";
+                  linkServer3 = fullHref + "#sv=3";
               }
-      
-              // Tạo 3 server con cho mỗi tập
+
               listEpisodes.push({
                   id: linkServer1,
                   name: name,
@@ -358,10 +349,8 @@ function parseMovieDetail(html, url) {
                   }]
               });
           });
-      
-          // Chỉ push vào mảng episodes nếu có tập bên trong
+
           if (listEpisodes.length > 0) {
-              // Tự động gán tên server lớn (Thuyết minh / VietSub / Full...)
               servers.push({
                   name: serverGroupName,
                   episodes: listEpisodes
@@ -390,7 +379,6 @@ function parseMovieDetail(html, url) {
             lang: lang || "",
             extra: extra || ""
         });
-        console.log("Return Movie:\n" + $return)
         return $return
     } catch (e) {
         log("parseMovieDetail[err]:\n " + e);
@@ -402,46 +390,167 @@ function parseMovieDetail(html, url) {
         });
     }
 }
-//var url = "https://novahd.cc/api/show/1413"
-//var url = "http://vkey.vn/novahd/api/show/1413"
-// https://novahd.cc/api/shows/1413
-//var html = sourceHTML;
-//JSON.parse(parseMovieDetail(sourceHTML, url))
 // ===== HÀM TẠO KHỐI CHI TIẾT PHIM END ======
 
 // ===== HÀM TẠO XỬ LÝ STREAM PHIM BEGIN ======
 {
-  function parseDetailResponse(html, url) {
-     console.log("parseDetailResponse dang xu ly: " + url);
+  function _vn2ResolveDirectStream(pageHtml, rawUrl) {
     try {
-      var stream = url;
-      // Mimetype application/x-mpegURL video/mp4
-      console.log("parseDetailResponse fetch\n" + stream);
-      var $return = JSON.stringify({
-        url: stream,
+      var cleanWatchUrl = String(rawUrl || "").split("#")[0].replace(/\?server=\d+$/i, "");
+      var hostMatch = cleanWatchUrl.match(/^https?:\/\/([^\/?#]+)/i);
+      var watchHost = hostMatch ? hostMatch[1] : String(BASEURL || "https://www.vn2e.my").replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+      var watchOrigin = "https://" + watchHost;
+      var desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+      var html = String(pageHtml || "");
+      if (!html || html.indexOf("name_idphim") === -1) {
+        if (typeof httpRequest === "function") {
+          var wr = httpRequest(cleanWatchUrl, {
+            method: "GET",
+            headers: { "User-Agent": desktopUA, "Referer": watchOrigin + "/" }
+          });
+          if (wr && wr.body) html = String(wr.body);
+        }
+      }
+      if (!html || html.indexOf("name_idphim") === -1) return null;
+
+      // Direct channel_full fast-path if present
+      var cfM = html.match(/var\s+channel_full\s*=\s*["']([^"']+)["']/);
+      if (cfM && cfM[1] && /https?:\/\//i.test(cfM[1])) {
+        var directM = cfM[1].match(/(https?:\/\/[^\s"'<>]+(?:\.mp4|\.m3u8)[^\s"'<>]*)/i);
+        if (directM && directM[1]) {
+          return {
+            url: directM[1],
+            mimeType: /\.m3u8/i.test(directM[1]) ? "application/x-mpegURL" : "video/mp4",
+            referer: "https://vn2data.com/"
+          };
+        }
+      }
+
+      if (typeof httpRequest !== "function") return null;
+      var cuRes = httpRequest("https://vn2data.com/check-user.php?url=" + encodeURIComponent(watchHost), {
+        method: "GET",
+        headers: { "User-Agent": desktopUA, "Referer": watchOrigin + "/" }
+      });
+      var cuBody = (cuRes && cuRes.body) ? String(cuRes.body) : "";
+      var kfM = cuBody.match(/var\s+channel_keyfix\s*=\s*["']([^"']+)["']/);
+      var channelKeyfix = kfM ? kfM[1] : "";
+      if (!channelKeyfix) return null;
+
+      var ckPrefixM = html.match(/var\s+channel_key\s*=\s*['"]([0-9A-Za-z]+)['"]\s*\+\s*channel_keyfix/);
+      var midM = html.match(/var\s+totalview\s*=\s*channel_key\s*\+\s*['"]([^'"]*?numcheck)['"]/);
+      var idPhimM = html.match(/var\s+name_idphim\s*=\s*["'](\d+)["']/);
+      var fixFullM = html.match(/var\s+name_fixfull\s*=\s*["']([^"']*)["']/);
+      var fixFull2M = html.match(/var\s+name_fixfull2\s*=\s*['"]([^'"]*)['"]/);
+      var numGetM = html.match(/var\s+name_numget\s*=\s*["']([^"']*)["']/);
+      var fixLoadM = html.match(/var\s+name_fixload\s*=\s*['"]([^'"]*)['"]/);
+      var nameFixM = html.match(/var\s+name_fix\s*=\s*["']([^"']*)["']/);
+      var domainApiM = html.match(/var\s+domain_api\s*=\s*["']([^"']+)["']/);
+      var ch3M = html.match(/var\s+channel3_fix\s*=\s*["']([^"']*)["']/);
+
+      if (!ckPrefixM || !midM || !idPhimM) return null;
+
+      var ckPrefix = ckPrefixM[1];
+      var numcheckMid = midM[1];
+      var nameFixId = String(Number(idPhimM[1]));
+      var fixLoad3 = (fixFullM ? fixFullM[1] : "").trim();
+      var fixLoadLink = fixFull2M ? fixFull2M[1] : "";
+      var nameNumGet = numGetM ? numGetM[1] : "";
+      var setupGetnameLink = fixLoadM ? fixLoadM[1] : "";
+      var cookieNum = (nameFixM ? nameFixM[1] : "1").trim();
+      var domainLink = domainApiM ? domainApiM[1] : "https://vn2data.com/play";
+      var linkContentDrive = (ch3M ? ch3M[1] : "").trim();
+
+      var deviceUser = "my1namepcnowyoupcusers1pcnumw";
+      var myname = cleanWatchUrl;
+      var startTap = myname.lastIndexOf("tap-");
+      var svTapNow = "-thuyet-minh-";
+      if (myname.indexOf("-vietsub-", startTap) !== -1) svTapNow = "-vietsub-";
+      else if (myname.indexOf("-tm2-", startTap) !== -1) svTapNow = "-tm2-";
+      var endCat = startTap >= 0 ? myname.indexOf(svTapNow, startTap) : -1;
+      var nameTapPhim = (startTap >= 0 && endCat > startTap)
+        ? myname.substring(startTap + 4, endCat)
+        : (linkContentDrive || "1");
+      if (myname.indexOf("/video/") >= 0 && myname.indexOf("-thuyet-minh-") === -1 && linkContentDrive) {
+        nameTapPhim = linkContentDrive;
+      }
+
+      var numSv = "111";
+      if (myname.indexOf("-vietsub-") > 0 && fixLoad3.indexOf("fix-to111") === -1) numSv = "333";
+      else if (myname.indexOf("-tm2-") > 0 || myname.indexOf("-vn2-id-") > 0 || String(rawUrl || "").indexOf("#sv=2") > -1) numSv = "222";
+      if (fixLoad3.indexOf("fix-to333") >= 0 || myname.indexOf("-vn2-sv3-") > 0 || String(rawUrl || "").indexOf("#sv=3") > -1) numSv = "333";
+
+      var channelKey = ckPrefix + channelKeyfix + "catcookie" + deviceUser;
+      var totalview = channelKey + numcheckMid + "1920clientw1920usersvcatasiavn";
+      var idplay = nameTapPhim + "sv" + numSv + "id" + nameFixId + "numview" + totalview + "chankey1";
+      var playPhpUrl = domainLink + "/js_fix/9x/play.php?link=" + idplay
+        + "vn2fix1vn2fix2vn2fix3vn2fixload" + fixLoad3
+        + "vn2fixurl4vn2fixurl56O548l721190" + cookieNum + linkContentDrive
+        + "vn2myname" + setupGetnameLink
+        + "folderfix" + nameNumGet
+        + "catnumget" + fixLoadLink + myname;
+      playPhpUrl = playPhpUrl.replace(/&/g, "vn2_fix");
+
+      var pr = httpRequest(playPhpUrl, {
+        method: "GET",
+        headers: { "User-Agent": desktopUA, "Referer": watchOrigin + "/" }
+      });
+      var pBody = (pr && pr.body) ? String(pr.body) : "";
+      var hdM = pBody.match(/var\s+link_video_hd\s*=\s*["'](https?:\/\/[^"']+)["']/i)
+        || pBody.match(/var\s+link_video\s*=\s*["'](https?:\/\/[^"']+)["']/i)
+        || pBody.match(/(https?:\/\/[^\s"'<>]+(?:\.mp4|\.m3u8)[^\s"'<>]*)/i);
+      if (hdM && hdM[1]) {
+        var mediaUrl = hdM[1].replace(/\\\//g, "/");
+        return {
+          url: mediaUrl,
+          mimeType: /\.m3u8/i.test(mediaUrl) ? "application/x-mpegURL" : "video/mp4",
+          referer: "https://vn2data.com/"
+        };
+      }
+    } catch (e) {
+      console.log("vn2 direct resolve err: " + e);
+    }
+    return null;
+  }
+
+  function parseDetailResponse(html, url) {
+    console.log("parseDetailResponse dang xu ly: " + url);
+    try {
+      var cleanUrl = String(url || "").split("#")[0].replace(/\?server=\d+$/i, "");
+      var direct = _vn2ResolveDirectStream(html, url);
+      if (direct && direct.url) {
+        return JSON.stringify({
+          url: direct.url,
+          mimeType: direct.mimeType,
+          isEmbed: false,
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": direct.referer,
+            "Origin": direct.referer.replace(/\/$/, "")
+          },
+          subtitles: []
+        });
+      }
+      var refOrigin = (cleanUrl.match(/^(https?:\/\/[^\/]+)/i) || [])[1] || BASEURL;
+      return JSON.stringify({
+        url: cleanUrl,
         mimeType: "text/html",
-        isEmbed: false,
+        isEmbed: true,
         headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Referer": "https://novahd.cc",
-          "Origin": "https://novahd.cc",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Referer": refOrigin + "/",
+          "Origin": refOrigin,
           "Block-Ads": false,
-          "Block-Css": "",
+          "Sniffer": "true",
           "Custom-Js": customJS()
         },
-        subtitles: [{
-          lang: "",
-          url: ""
-        }],
-        
+        subtitles: []
       });
-      console.log("Return Parse:\n" + $return)
-      return $return
     } catch (e) {
       console.log("parseDetailResponse[err]:\n " + e);
       return JSON.stringify({ 
-        url: "https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4", 
-        mimeType: "video/mp4", 
+        url: "", 
+        mimeType: "", 
         isEmbed: false, headers: {}, subtitles: [] 
       });
     }

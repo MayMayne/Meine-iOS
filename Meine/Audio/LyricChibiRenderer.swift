@@ -13,6 +13,10 @@ private struct LyricWordJoinsNextKey: LayoutValueKey {
     static let defaultValue: Bool = false
 }
 
+private struct LyricWordSpaceAfterKey: LayoutValueKey {
+    static let defaultValue: CGFloat = 0
+}
+
 struct LyricWordFlowLayout: Layout {
     var alignment: HorizontalAlignment = .center
     var lineSpacing: CGFloat = 4
@@ -47,7 +51,7 @@ struct LyricWordFlowLayout: Layout {
                 startX = bounds.minX + (bounds.width - row.width) * 0.5
             }
             var x = startX
-            for item in row.items {
+            for (itemIdx, item) in row.items.enumerated() {
                 let sz = item.size
                 let dy = (row.height - sz.height) * 0.5
                 subviews[item.index].place(
@@ -56,6 +60,9 @@ struct LyricWordFlowLayout: Layout {
                     proposal: ProposedViewSize(sz)
                 )
                 x += sz.width
+                if itemIdx + 1 < row.items.count {
+                    x += item.spaceAfter
+                }
             }
             y += row.height + lineSpacing
         }
@@ -64,6 +71,7 @@ struct LyricWordFlowLayout: Layout {
     private struct RowItem {
         let index: Int
         let size: CGSize
+        let spaceAfter: CGFloat
     }
 
     private struct Row {
@@ -79,7 +87,8 @@ struct LyricWordFlowLayout: Layout {
         var currentCluster: [RowItem] = []
         for idx in subviews.indices {
             let sz = subviews[idx].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-            currentCluster.append(RowItem(index: idx, size: sz))
+            let sp = max(0, subviews[idx][LyricWordSpaceAfterKey.self])
+            currentCluster.append(RowItem(index: idx, size: sz, spaceAfter: sp))
             if !subviews[idx][LyricWordJoinsNextKey.self] {
                 clusters.append(currentCluster)
                 currentCluster = []
@@ -92,15 +101,22 @@ struct LyricWordFlowLayout: Layout {
         var rows: [Row] = []
         var current = Row()
         for cluster in clusters {
-            let clusterW = cluster.reduce(CGFloat(0)) { $0 + $1.size.width }
-            if !current.items.isEmpty && current.width + clusterW > maxWidth + 0.5 {
+            let clusterW = cluster.enumerated().reduce(CGFloat(0)) { acc, pair in
+                acc + pair.element.size.width + (pair.offset + 1 < cluster.count ? pair.element.spaceAfter : 0)
+            }
+            let leadingGap = current.items.last?.spaceAfter ?? 0
+            if !current.items.isEmpty && current.width + leadingGap + clusterW > maxWidth + 0.5 {
                 rows.append(current)
                 current = Row()
             }
             for item in cluster {
-                if !current.items.isEmpty && current.width + item.size.width > maxWidth + 0.5 && clusterW > maxWidth {
+                let itemGap = current.items.last?.spaceAfter ?? 0
+                if !current.items.isEmpty && current.width + itemGap + item.size.width > maxWidth + 0.5 && clusterW > maxWidth {
                     rows.append(current)
                     current = Row()
+                }
+                if let prev = current.items.last {
+                    current.width += prev.spaceAfter
                 }
                 current.items.append(item)
                 current.width += item.size.width
@@ -378,8 +394,9 @@ struct LyricInterludeBreathingDotsView: View {
     var spacing: CGFloat = 8
 
     var body: some View {
-        let activeTick = isPlaying && scenePhase == .active
-        TimelineView(.animation(minimumInterval: nil, paused: !activeTick)) { ctx in
+        let activeTick = isPlaying && scenePhase == .active && ThermalGovernor.shared.tier < .critical
+        let interval = ThermalGovernor.shared.tier >= .moderate ? (1.0 / 15.0) : (1.0 / 30.0)
+        TimelineView(.animation(minimumInterval: interval, paused: !activeTick)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             HStack(spacing: spacing) {
                 ForEach(0..<3, id: \.self) { dotIdx in
@@ -400,7 +417,7 @@ struct LyricInterludeBreathingDotsView: View {
     }
 }
 
-// MARK: - Isolated 120Hz ProMotion Kinetic Active-Row Renderer (Dead-Reckoned Playback Sync + Signature Format Motion)
+// MARK: - Isolated ProMotion Kinetic Active-Row Renderer (Thermal-Governed Dead-Reckoned Playback Sync + Signature Format Motion)
 
 struct ActiveKineticLyricRowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -481,9 +498,9 @@ struct ActiveKineticLyricRowView: View {
             size: fontSize,
             fallbackDesign: fallbackDesign
         )
+        let hasWordSync = (syncMode == .wordSynced && !line.words.isEmpty) || !line.backgroundLines.isEmpty
         let needsContinuousAnimation = hasActiveChibi
-            || (syncMode == .wordSynced && !line.words.isEmpty)
-            || !line.backgroundLines.isEmpty
+            || hasWordSync
             || displayStyle == .appleVocalStage
             || displayStyle == .karaokeNeonBounce
             || displayStyle == .enhancedWordCascade
@@ -495,11 +512,12 @@ struct ActiveKineticLyricRowView: View {
             || displayStyle == .liquidPulse
             || displayStyle == .kineticFlip
         let activeTick = isPlaying && scenePhase == .active && needsContinuousAnimation
+        let tickInterval = ThermalGovernor.shared.lyricAnimationInterval(hasWordSync: hasWordSync || hasActiveChibi)
         let endBoundary = max(line.time + 0.45, line.endTime ?? nextLineTime ?? (line.time + 3.5))
         let customScale = CGFloat(CustomChibiManager.shared.profile(for: customChibiID)?.scale ?? 1.0)
         let headShift: CGFloat = hasActiveChibi ? (hasActiveCustomChibi ? max(42, 46 * customScale) : 44) : 0
 
-        return TimelineView(.animation(minimumInterval: nil, paused: !activeTick)) { ctx in
+        return TimelineView(.animation(minimumInterval: tickInterval, paused: !activeTick)) { ctx in
             let now = liveTimeProvider(ctx.date)
             let lineDur = max(0.35, endBoundary - line.time)
             let lineProgress = min(max((now - line.time) / lineDur, 0), 1)
@@ -1171,6 +1189,12 @@ struct ActiveKineticLyricRowView: View {
         return false
     }
 
+    nonisolated static func measuredWordSpaceWidth(forFontSize size: Double) -> CGFloat {
+        let pt = max(11.0, CGFloat(size))
+        let measured = (" " as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: pt, weight: .bold)]).width
+        return max(ceil(pt * 0.27), ceil(measured))
+    }
+
     @ViewBuilder
     private func wordFlowView(
         words: [LyricWord],
@@ -1178,9 +1202,11 @@ struct ActiveKineticLyricRowView: View {
         vocalEnergy: Double,
         font: Font,
         mode: WordKineticMode,
-        trackChibiFrames: Bool
+        trackChibiFrames: Bool,
+        explicitFontSize: Double? = nil
     ) -> some View {
         let activeCursor = continuousActiveWordCursor(words: words, now: now)
+        let spaceWidth = Self.measuredWordSpaceWidth(forFontSize: explicitFontSize ?? fontSize)
 
         LyricWordFlowLayout(alignment: flowHorizontalAlignment, lineSpacing: 5) {
             ForEach(Array(words.enumerated()), id: \.offset) { idx, word in
@@ -1192,10 +1218,9 @@ struct ActiveKineticLyricRowView: View {
                 let elapsedInWord = max(0, now - word.time)
                 let hasSpaceAfter = (idx + 1 < words.count && word.trailingSpace)
                 let joinsNext = (idx + 1 < words.count && !word.trailingSpace)
-                let token = word.text + (hasSpaceAfter ? " " : "")
 
                 kineticWordToken(
-                    token: token,
+                    token: word.text,
                     idx: idx,
                     progress: progress,
                     wordDuration: wordDuration,
@@ -1206,7 +1231,9 @@ struct ActiveKineticLyricRowView: View {
                     mode: mode,
                     trackChibiFrames: trackChibiFrames
                 )
+                .multilineTextAlignment(.leading)
                 .layoutValue(key: LyricWordJoinsNextKey.self, value: joinsNext)
+                .layoutValue(key: LyricWordSpaceAfterKey.self, value: hasSpaceAfter ? spaceWidth : 0)
             }
         }
         .coordinateSpace(name: "activeLyricFlow")
@@ -1253,15 +1280,16 @@ struct ActiveKineticLyricRowView: View {
         let bell = isActive ? sin(progress * .pi) : 0.0
         let distFromHead = activeCursor - Double(idx)
 
+        let allowMultiPassGlow = ThermalGovernor.shared.allowsMultiPassGlowShadows
         switch mode {
         case .appleVocalStage:
             // TTML Signature: 0.28 -> 1.0 feathered alpha mask + active edge specular bloom (visible even on .pureWhite)
             // + -2.5pt peak active float settling smoothly to -0.7pt + 1.035x scale
             let lift: CGFloat = reduceMotion ? 0 : (isActive ? CGFloat(-0.7 * progress - 2.15 * bell) : (isSung ? -0.7 : 0))
             let scale: CGFloat = reduceMotion ? 1.0 : (isActive ? CGFloat(1.0 + 0.035 * bell) : 1.0)
-            let bloomAlpha = isActive ? (0.54 * bell) : 0.0
+            let bloomAlpha = (isActive && allowMultiPassGlow) ? (0.54 * bell) : 0.0
             attachWordFrameReader(
-                appleVocalWordSweep(token: token, font: font, progress: progress, bell: bell),
+                appleVocalWordSweep(token: token, font: font, progress: progress, bell: bell, allowSpecularCrest: allowMultiPassGlow),
                 idx: idx,
                 enabled: trackChibiFrames
             )
@@ -1497,7 +1525,8 @@ struct ActiveKineticLyricRowView: View {
         token: String,
         font: Font,
         progress: Double,
-        bell: Double
+        bell: Double,
+        allowSpecularCrest: Bool = true
     ) -> some View {
         let baseColor = stageInk.opacity(0.28)
         if progress <= 0.001 {
@@ -1538,24 +1567,26 @@ struct ActiveKineticLyricRowView: View {
                         )
                 }
                 .overlay(alignment: .leading) {
-                    Text(token)
-                        .font(font.weight(.bold))
-                        .foregroundStyle(Color.white)
-                        .shadow(color: Color.white.opacity(0.95 * bell), radius: 5.0, y: 0)
-                        .shadow(color: accent.opacity(0.82 * bell), radius: 10.0, y: 0)
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0),
-                                    .init(color: .clear, location: crestStart),
-                                    .init(color: .white, location: max(crestStart + 0.001, crestPeak)),
-                                    .init(color: .clear, location: max(crestPeak + 0.001, crestEnd)),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
+                    if allowSpecularCrest {
+                        Text(token)
+                            .font(font.weight(.bold))
+                            .foregroundStyle(Color.white)
+                            .shadow(color: Color.white.opacity(0.95 * bell), radius: 5.0, y: 0)
+                            .shadow(color: accent.opacity(0.82 * bell), radius: 10.0, y: 0)
+                            .mask(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0),
+                                        .init(color: .clear, location: crestStart),
+                                        .init(color: .white, location: max(crestStart + 0.001, crestPeak)),
+                                        .init(color: .clear, location: max(crestPeak + 0.001, crestEnd)),
+                                        .init(color: .clear, location: 1.0)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
                             )
-                        )
+                    }
                 }
         }
     }
@@ -1868,7 +1899,7 @@ struct ActiveKineticLyricRowView: View {
                 Text("(")
                     .font(bgFont.weight(.medium))
                     .foregroundStyle(secondaryInk.opacity(bgActive ? 0.72 : 0.45))
-                wordFlowView(words: bg.words, now: now, vocalEnergy: vocalEnergy, font: bgFont, mode: .appleGlowFlow, trackChibiFrames: false)
+                wordFlowView(words: bg.words, now: now, vocalEnergy: vocalEnergy, font: bgFont, mode: .appleGlowFlow, trackChibiFrames: false, explicitFontSize: baseFontSize)
                 Text(")")
                     .font(bgFont.weight(.medium))
                     .foregroundStyle(secondaryInk.opacity(bgActive ? 0.72 : 0.45))

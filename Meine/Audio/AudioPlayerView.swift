@@ -12306,10 +12306,11 @@ final class AudioPlaybackEngine {
     }
 
     private func setPlaybackTime(raw: Double, effective: Double, force: Bool = false) {
-        if force || abs(raw - seconds) >= 0.04 {
+        let minDelta: Double = ThermalGovernor.currentTier >= .throttled ? 0.50 : 0.25
+        if force || abs(raw - seconds) >= minDelta {
             seconds = raw
         }
-        if force || abs(effective - effectiveAudioSeconds) >= 0.04 {
+        if force || abs(effective - effectiveAudioSeconds) >= minDelta {
             effectiveAudioSeconds = effective
         }
     }
@@ -12949,12 +12950,13 @@ private struct AudioLiveShaderBackdropView: View {
         case fluidMesh
 
         /// Five ultra-soft ambient gradient/bokeh shaders look identical at 0.5× offscreen scale (4× fewer GPU fragments),
-        /// while `.auroraHalo` retains full resolution for its fine luminous aurora ribbons.
-        var usesHalfResolutionOffscreen: Bool {
-            self != .auroraHalo
+        /// while `.auroraHalo` retains full resolution in `.nominal` and steps down to 0.5× when thermally elevated.
+        func usesHalfResolutionOffscreen(tier: ThermalGovernor.Tier) -> Bool {
+            self != .auroraHalo || tier >= .moderate
         }
     }
 
+    @Environment(\.scenePhase) private var scenePhase
     var kind: Kind
     var c0: Color
     var c1: Color
@@ -12965,11 +12967,14 @@ private struct AudioLiveShaderBackdropView: View {
     @State private var startDate = Date()
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: paused)) { ctx in
-            let elapsed: Float = paused
+        let tier = ThermalGovernor.shared.tier
+        let shaderInterval = ThermalGovernor.shared.backdropShaderInterval
+        let effectivePaused = paused || scenePhase != .active || shaderInterval == nil
+        TimelineView(.animation(minimumInterval: shaderInterval ?? 1.0, paused: effectivePaused)) { ctx in
+            let elapsed: Float = effectivePaused
                 ? 2.4
                 : Float(ctx.date.timeIntervalSince(startDate).truncatingRemainder(dividingBy: 3600.0) + 2.4)
-            if kind.usesHalfResolutionOffscreen {
+            if kind.usesHalfResolutionOffscreen(tier: tier) {
                 GeometryReader { proxy in
                     let halfW = max(proxy.size.width * 0.5, 1)
                     let halfH = max(proxy.size.height * 0.5, 1)
@@ -13039,7 +13044,8 @@ private struct LyricsQuickControlTopBar: View {
                         Image(systemName: align.symbol)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(selected ? selectedInk : ink)
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
                             .background(selected ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)

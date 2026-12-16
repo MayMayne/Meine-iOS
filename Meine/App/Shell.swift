@@ -1093,7 +1093,7 @@ struct HomeView: View {
                     }()
                     if let src = app.source(byID: sid),
                        UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
-                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
+                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
                     } else {
                         await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
                     }
@@ -1155,7 +1155,8 @@ struct HomeView: View {
         let hPad: CGFloat = viewportWidth >= 700 ? 24 : 18
         NavigationStack(path: $homePath) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                // Single-level vertical virtualization: keep outer container non-lazy so inner LazyVGrid/LazyVStack containers never lose _ScrollLayoutVisibleRect!
+                VStack(alignment: .leading, spacing: 0) {
                     if app.visibleSources.count > 1 || app.isMergedHome || !app.allLiveTVChannels.isEmpty {
                         sourceSwitcherStrip
                             .padding(.bottom, 18)
@@ -1211,7 +1212,7 @@ struct HomeView: View {
                     if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamIDs: effectiveUps) {
                         await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
                         await SourceGenreCache.shared.clear(sourceID: active.id.rawValue)
-                        await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: effectiveUps, reset: true)
+                        await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
                     } else if active.hasDynamicUpstream {
                         await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
                         await app.rehydrateSource(active.id, force: true, upstreamIDs: effectiveUps)
@@ -1894,7 +1895,7 @@ struct HomeView: View {
                                     MusicFreeJSRuntime.shared.clearScriptCache()
                                     await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
                                     await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
-                                    await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                                    await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true, forceNetworkRefresh: true)
                                 }
                             }
                             if let siteWebURL {
@@ -1985,7 +1986,7 @@ struct HomeView: View {
                                 VaxJSRuntime.shared.clearScriptCache()
                                 VaxUpstreamEngine.clearDeadHosts()
                                 await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
-                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true, forceNetworkRefresh: true)
                             }
                         } label: {
                             Label("Thử lại", systemImage: "arrow.clockwise")
@@ -1994,6 +1995,8 @@ struct HomeView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(accent.opacity(0.14), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         if let siteWebURL {
@@ -2003,14 +2006,17 @@ struct HomeView: View {
                                 Image(systemName: "globe")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(.primary)
-                                    .padding(7)
+                                    .frame(width: 32, height: 32)
                                     .background(app.theme.chipUnselectedFill, in: Circle())
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Mở trang gốc trong WebView")
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.vertical, 6)
                     .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: Color.orange.opacity(0.35))
                     .padding(.bottom, 12)
                 }
@@ -2025,6 +2031,7 @@ struct HomeView: View {
                         sort: browseState.sort,
                         currentPage: max(1, browseState.currentPage),
                         isLoading: browseState.isLoading,
+                        isStreamingPartial: browseState.isStreamingPartial,
                         hasNextPage: browseState.hasNextPage,
                         upstreamSignature: upstreamSig,
                         showContinueRail: showExternalContinue,
@@ -2123,7 +2130,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 36)
             } else if !groupedWorks.isEmpty {
-                // Paginated carousels emitted directly into outer LazyVStack (zero nested LazyVStacks!)
+                // Single-level LazyVStack for paginated site carousels (zero nested vertical lazy containers!)
                 if isMultiSiteStaticOverview {
                     let targetUps = activeUpstreamIDs.isEmpty
                         ? activeUps
@@ -2132,89 +2139,99 @@ struct HomeView: View {
                         ? Array(targetUps.prefix(visibleSiteLimit))
                         : targetUps
 
-                    ForEach(displayedUps, id: \.id) { up in
-                        let rawSiteWorks = upstreamIndex.byUpstream[up.id] ?? []
-                        let noShortsSite = excludeInlineShorts ? rawSiteWorks.filter { $0.kind != .shorts } : rawSiteWorks
-                        let siteWorks = hasFilter ? filteredWorks(from: noShortsSite) : noShortsSite
-                        if !siteWorks.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 8) {
-                                    Text(up.displayTitle)
-                                        .font(.headline.weight(.bold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    if up.isNSFW {
-                                        Text("18+")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.red)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.red.opacity(0.14), in: Capsule())
-                                    }
-                                    Text("\(siteWorks.count)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Button {
-                                        HapticTap.selection()
-                                        applySiteSelection(for: source, upstreamIDs: [up.id])
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Text("Xem riêng")
-                                            Image(systemName: "chevron.right")
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(displayedUps, id: \.id) { up in
+                            let rawSiteWorks = upstreamIndex.byUpstream[up.id] ?? []
+                            let noShortsSite = excludeInlineShorts ? rawSiteWorks.filter { $0.kind != .shorts } : rawSiteWorks
+                            let siteWorks = hasFilter ? filteredWorks(from: noShortsSite) : noShortsSite
+                            if !siteWorks.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        Text(up.displayTitle)
+                                            .font(.headline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if up.isNSFW {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
                                         }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(accent)
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
+                                        Text("\(siteWorks.count)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button {
+                                            HapticTap.selection()
+                                            applySiteSelection(for: source, upstreamIDs: [up.id])
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Text("Xem riêng")
+                                                Image(systemName: "chevron.right")
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(accent)
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
-                                }
 
-                                if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
-                                    VStack(spacing: 9) {
-                                        ForEach(Array(siteWorks.prefix(6).enumerated()), id: \.element.id) { tIdx, work in
-                                            NavigationLink(value: Route.entry(for: work)) {
-                                                TrackRowView(
-                                                    index: tIdx + 1,
-                                                    sourceID: source.id,
-                                                    item: work.primaryItem,
-                                                    accent: accent,
-                                                    sourceNameBadge: nil,
-                                                    workOverride: work
-                                                )
-                                            }
-                                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                                            .contextMenu {
-                                                trackContextMenu(sourceID: source.id, item: work.primaryItem)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        LazyHStack(spacing: 12) {
-                                            ForEach(Array(siteWorks.prefix(10))) { work in
+                                    if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                                        VStack(spacing: 9) {
+                                            ForEach(Array(siteWorks.prefix(6).enumerated()), id: \.element.id) { tIdx, work in
                                                 NavigationLink(value: Route.entry(for: work)) {
-                                                    MediaCard(
+                                                    TrackRowView(
+                                                        index: tIdx + 1,
                                                         sourceID: source.id,
                                                         item: work.primaryItem,
-                                                        design: source.design,
+                                                        accent: accent,
                                                         sourceNameBadge: nil,
                                                         workOverride: work
                                                     )
-                                                    .frame(width: 146)
                                                 }
-                                                .buttonStyle(TactileCardButtonStyle())
+                                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985) {
+                                                    if work.shouldOpenDetailView {
+                                                        WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
+                                                    }
+                                                })
                                                 .contextMenu {
                                                     trackContextMenu(sourceID: source.id, item: work.primaryItem)
                                                 }
                                             }
                                         }
-                                        .padding(.vertical, 5)
+                                    } else {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            LazyHStack(spacing: 12) {
+                                                ForEach(Array(siteWorks.prefix(10))) { work in
+                                                    NavigationLink(value: Route.entry(for: work)) {
+                                                        MediaCard(
+                                                            sourceID: source.id,
+                                                            item: work.primaryItem,
+                                                            design: source.design,
+                                                            sourceNameBadge: nil,
+                                                            workOverride: work
+                                                        )
+                                                        .frame(width: 146)
+                                                    }
+                                                    .buttonStyle(TactileCardButtonStyle {
+                                                        if work.shouldOpenDetailView {
+                                                            WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
+                                                        }
+                                                    })
+                                                    .contextMenu {
+                                                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                                    }
+                                                }
+                                            }
+                                            .padding(.vertical, 5)
+                                        }
                                     }
                                 }
+                                .padding(.bottom, 16)
                             }
-                            .padding(.bottom, 16)
                         }
                     }
 
@@ -2571,7 +2588,8 @@ struct HomeView: View {
                                             .font(.caption2.weight(.semibold))
                                             .lineLimit(1)
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
+                                            .font(.caption2.weight(.bold))
+                                            .imageScale(.small)
                                     }
                                     .foregroundStyle(selectedInk)
                                     .padding(.horizontal, 10)
@@ -2611,7 +2629,8 @@ struct HomeView: View {
                                         .font(.caption2.weight(.semibold))
                                         .lineLimit(1)
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
+                                        .font(.caption2.weight(.bold))
+                                        .imageScale(.small)
                                 }
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 10)
@@ -2832,7 +2851,7 @@ struct HomeView: View {
                             await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
                             await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
                             if UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: effectiveUps) {
-                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: effectiveUps, reset: true)
+                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
                             } else {
                                 await app.rehydrateSource(source.id, force: true, upstreamIDs: effectiveUps)
                             }
@@ -3589,66 +3608,70 @@ struct HomeView: View {
 
         switch app.mergedTemplate {
         case .shelf:
-            ForEach(Array(perSourceWorks.enumerated()), id: \.element.0.id) { idx, entry in
-                let src = entry.0
-                let works = entry.1
-                if !works.isEmpty {
-                    let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .center) {
-                            XyrisSectionHeader(
-                                title: src.name,
-                                subtitle: nil,
-                                accent: accent,
-                                ink: app.theme.inkColor,
-                                secondaryInk: app.theme.secondaryInkColor
-                            )
-                            Spacer()
-                            Button("Mở riêng") {
-                                HapticTap.selection()
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                    app.activeHomeSourceID = src.id.rawValue
-                                    app.isMergedHome = false
-                                }
-                                app.persistSoon()
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
-                            .frame(minHeight: 44)
-                        }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 12) {
-                                ForEach(works.prefix(20)) { work in
-                                    NavigationLink(value: Route.entry(for: work)) {
-                                        MediaCard(sourceID: src.id, item: work.primaryItem, design: nil, sourceNameBadge: nil, workOverride: work)
-                                            .frame(width: 162)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(perSourceWorks.enumerated()), id: \.element.0.id) { idx, entry in
+                    let src = entry.0
+                    let works = entry.1
+                    if !works.isEmpty {
+                        let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center) {
+                                XyrisSectionHeader(
+                                    title: src.name,
+                                    subtitle: nil,
+                                    accent: accent,
+                                    ink: app.theme.inkColor,
+                                    secondaryInk: app.theme.secondaryInkColor
+                                )
+                                Spacer()
+                                Button("Mở riêng") {
+                                    HapticTap.selection()
+                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                        app.activeHomeSourceID = src.id.rawValue
+                                        app.isMergedHome = false
                                     }
-                                    .buttonStyle(TactileCardButtonStyle())
+                                    app.persistSoon()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .frame(minHeight: 44)
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 12) {
+                                    ForEach(works.prefix(20)) { work in
+                                        NavigationLink(value: Route.entry(for: work)) {
+                                            MediaCard(sourceID: src.id, item: work.primaryItem, design: nil, sourceNameBadge: nil, workOverride: work)
+                                                .frame(width: 162)
+                                        }
+                                        .buttonStyle(TactileCardButtonStyle())
+                                    }
                                 }
                             }
                         }
+                        .catalogReveal(index: idx, aboveFold: 4)
+                        .padding(.bottom, 16)
                     }
-                    .catalogReveal(index: idx, aboveFold: 4)
-                    .padding(.bottom, 16)
                 }
             }
 
         case .catalog:
-            ForEach(mergedEntries, id: \.key) { entry in
-                NavigationLink(value: Route.entry(for: entry.work)) {
-                    TrackRowView(
-                        index: entry.idx + 1,
-                        sourceID: entry.source.id,
-                        item: entry.work.primaryItem,
-                        accent: entry.source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor,
-                        sourceNameBadge: entry.source.name,
-                        workOverride: entry.work
-                    )
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(mergedEntries, id: \.key) { entry in
+                    NavigationLink(value: Route.entry(for: entry.work)) {
+                        TrackRowView(
+                            index: entry.idx + 1,
+                            sourceID: entry.source.id,
+                            item: entry.work.primaryItem,
+                            accent: entry.source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor,
+                            sourceNameBadge: entry.source.name,
+                            workOverride: entry.work
+                        )
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                    .catalogReveal(index: entry.idx, aboveFold: 6)
+                    .padding(.bottom, 9)
                 }
-                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                .catalogReveal(index: entry.idx, aboveFold: 6)
-                .padding(.bottom, 9)
             }
 
         case .gallery:
@@ -4113,7 +4136,7 @@ struct GenreExploreView: View {
         let cols = sizeClass == .regular ? 4 : 2
 
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 16) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(filterKinds, id: \.title) { entry in
@@ -4396,7 +4419,7 @@ private struct SourceHydratingBanner: View {
                                     let includeNSFW = app.effectiveShowNSFW(for: sid)
                                     let effectiveUps = activeUpstreamIDs.isEmpty ? app.effectiveUpstreamIDs(for: src) : activeUpstreamIDs
                                     if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: includeNSFW, upstreamIDs: effectiveUps) {
-                                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
+                                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
                                     } else {
                                         await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
                                     }
@@ -6112,7 +6135,8 @@ private struct SDUIBlock: View {
                                             .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
                                             .lineLimit(1)
                                         Image(systemName: "chevron.right")
-                                            .font(.system(size: 8, weight: .bold))
+                                            .font(.caption2.weight(.bold))
+                                            .imageScale(.small)
                                             .opacity(0.75)
                                     }
                                     .foregroundStyle(unselectedInk)
@@ -6577,7 +6601,7 @@ struct VaultView: View {
     var body: some View {
         NavigationStack(path: $vaultPath) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 18) {
                     vaultTabBar
 
                     if activeTab != .cloud {

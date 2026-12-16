@@ -95,6 +95,7 @@ struct SourceBrowseState: Sendable {
     var currentPage: Int = 1
     var hasNextPage: Bool = false
     var isLoading: Bool = false
+    var isStreamingPartial: Bool = false
     var isLoadingGenres: Bool = false
     var errorMessage: String? = nil
 }
@@ -5226,6 +5227,10 @@ final class AppModel {
         let buildChanged = UserDefaults.standard.string(forKey: buildSyncKey) != currentBuild
         if didCheckETags && !force && !buildChanged { return }
         didCheckETags = true
+        if !force && !buildChanged {
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            if Task.isCancelled { return }
+        }
         let bypassCache = force || buildChanged
         if bypassCache {
             VaxJSRuntime.shared.clearScriptCache()
@@ -5261,13 +5266,22 @@ final class AppModel {
         }
 
         let updates: [(SourceID, SourceManifest)] = await withTaskGroup(of: (SourceID, SourceManifest)?.self) { group in
+            var collected: [(SourceID, SourceManifest)] = []
+            let maxConcurrent = 3
+            var inFlight = 0
             for source in candidates {
+                if inFlight >= maxConcurrent {
+                    if let done = await group.next() {
+                        inFlight -= 1
+                        if let item = done { collected.append(item) }
+                    }
+                }
+                inFlight += 1
                 group.addTask {
                     guard let fresh = await SourceAutoUpdater.checkForUpdate(source: source, ignoreETag: bypassCache) else { return nil }
                     return (source.id, fresh)
                 }
             }
-            var collected: [(SourceID, SourceManifest)] = []
             for await item in group {
                 if let item { collected.append(item) }
             }
@@ -6995,13 +7009,42 @@ final class AppModel {
         }
     }
 
+    /// Clears transient negative caches, dead-host circuit breakers, and fast-fetch HTTP caches so user-triggered
+    /// `"Thử lại"` or pull-to-refresh recovers immediately from transient network blips.
+    func resetTransientUpstreamCaches(for sourceID: SourceID? = nil) {
+        SharedDeadHostCache.shared.clearAll()
+        VaxUpstreamEngine.clearDeadHosts()
+        HentaiParkUpstreamEngine.clearTransientCaches()
+        VBookJSRuntime.clearFastFetchCache()
+        VaxJSRuntime.shared.clearHTTPAndContextCaches()
+        CoverImageCoordinator.shared.clearNegativeCache()
+        if let sid = sourceID {
+            failedBrowseUpstreamsBySource.removeValue(forKey: sid.rawValue)
+            sourceHydrationErrors.removeValue(forKey: sid.rawValue)
+            Task {
+                await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
+                await WorkDetailCache.shared.clear(sourceID: sid.rawValue)
+                await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
+            }
+        } else {
+            failedBrowseUpstreamsBySource.removeAll()
+            sourceHydrationErrors.removeAll()
+            Task {
+                await BrowsePageCache.shared.clearAll()
+                await WorkDetailCache.shared.clearAll()
+                await SourceGenreCache.shared.clearAll()
+            }
+        }
+    }
+
     func loadBrowseTab(
         sourceID: SourceID,
         upstreamID: String? = nil,
         sort: SourceBrowseSort? = nil,
         genre: SourceGenre? = nil,
         clearGenre: Bool = false,
-        reset: Bool = true
+        reset: Bool = true,
+        forceNetworkRefresh: Bool = false
     ) {
         let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
         loadBrowseTab(
@@ -7011,7 +7054,8 @@ final class AppModel {
             genres: genre.map { [$0] },
             genreMatchAll: nil,
             clearGenres: clearGenre,
-            reset: reset
+            reset: reset,
+            forceNetworkRefresh: forceNetworkRefresh
         )
     }
 
@@ -7022,12 +7066,16 @@ final class AppModel {
         genres: [SourceGenre]? = nil,
         genreMatchAll: Bool? = nil,
         clearGenres: Bool = false,
-        reset: Bool = true
+        reset: Bool = true,
+        forceNetworkRefresh: Bool = false
     ) {
         let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
         let incNSFW = effectiveShowNSFW(for: sourceID)
         guard let src = source(byID: sourceID),
               UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamIDs: upstreamIDs) else { return }
+        if forceNetworkRefresh {
+            resetTransientUpstreamCaches(for: sourceID)
+        }
         activeBrowseTasks[key]?.cancel()
         if reset {
             activePrefetchTasks[key]?.cancel()
@@ -7048,14 +7096,56 @@ final class AppModel {
         }
         let targetPage = reset ? 1 : (state.currentPage + 1)
         state.errorMessage = nil
-        state.isLoading = true
         sourceHydrationErrors.removeValue(forKey: sourceID.rawValue)
 
         let chosenSort = state.sort
         let chosenGenres = state.selectedGenres
         let matchAll = state.genreMatchAll
+        let upCacheKey: String? = upstreamIDs.isEmpty ? nil : upstreamIDs.sorted().joined(separator: ",")
+        let genreCacheKey: String? = chosenGenres.isEmpty
+            ? nil
+            : "\(matchAll ? "all:" : "any:")\(chosenGenres.map(\.slug).sorted().joined(separator: ","))"
+
+        // Synchronous Frame-0 SWR peek: paint cached items/works in 0.0ms without EVER flashing `isLoading = true`!
+        var frame0PaintedCache = false
+        if reset && !forceNetworkRefresh,
+           let syncHit = BrowsePageCache.shared.peekSync(
+            sourceID: sourceID.rawValue,
+            upstreamID: upCacheKey,
+            sort: chosenSort,
+            genreSlug: genreCacheKey,
+            includeNSFW: incNSFW
+           ),
+           !syncHit.page.items.isEmpty {
+            let syncWorks = syncHit.page.works.isEmpty
+                ? CatalogWorkGrouper.group(items: syncHit.page.items, sourceID: sourceID)
+                : syncHit.page.works
+            state.items = syncHit.page.items
+            state.works = syncWorks
+            state.currentPage = 1
+            state.hasNextPage = syncHit.page.hasNextPage
+            state.isLoading = false
+            state.isStreamingPartial = false
+            for item in syncHit.page.items {
+                registerTransientSearchItem(sourceID: sourceID, item: item)
+            }
+            browseStates[key] = state
+            frame0PaintedCache = true
+            markSourceHealthy(sourceID, itemCount: syncHit.page.items.count)
+            let covers = syncHit.page.items.compactMap(\.coverURL).prefix(12)
+            CoverImagePipeline.prefetch(urls: Array(covers), maxPixelSize: 360)
+            WorkDetailPrefetchCoordinator.shared.preflightIdleTopWorks(source: src, works: syncWorks, limit: 4)
+            if !syncHit.isStale {
+                activeBrowseTasks.removeValue(forKey: key)
+                return
+            }
+        } else {
+            state.isLoading = true
+            state.isStreamingPartial = false
+            browseStates[key] = state
+        }
+
         let existingItems = reset ? [] : state.items
-        browseStates[key] = state
 
         activeBrowseTasks[key] = Task<Void, Never> { [weak self] in
             guard let self else { return }
@@ -7069,7 +7159,9 @@ final class AppModel {
                 matchAll: matchAll,
                 targetPage: targetPage,
                 existingItems: existingItems,
-                reset: reset
+                reset: reset,
+                forceNetworkRefresh: forceNetworkRefresh,
+                alreadyPaintedCache: frame0PaintedCache
             )
         }
     }
@@ -7081,7 +7173,8 @@ final class AppModel {
         genres: [SourceGenre]? = nil,
         genreMatchAll: Bool? = nil,
         clearGenres: Bool = false,
-        reset: Bool = true
+        reset: Bool = true,
+        forceNetworkRefresh: Bool = false
     ) async {
         loadBrowseTab(
             sourceID: sourceID,
@@ -7090,7 +7183,8 @@ final class AppModel {
             genres: genres,
             genreMatchAll: genreMatchAll,
             clearGenres: clearGenres,
-            reset: reset
+            reset: reset,
+            forceNetworkRefresh: forceNetworkRefresh
         )
         let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
         if let t = activeBrowseTasks[key] {
@@ -7108,7 +7202,9 @@ final class AppModel {
         matchAll: Bool,
         targetPage: Int,
         existingItems: [CatalogItem],
-        reset: Bool
+        reset: Bool,
+        forceNetworkRefresh: Bool = false,
+        alreadyPaintedCache: Bool = false
     ) async {
         let upCacheKey: String? = upstreamIDs.isEmpty ? nil : upstreamIDs.sorted().joined(separator: ",")
         let genreCacheKey: String? = chosenGenres.isEmpty
@@ -7116,8 +7212,8 @@ final class AppModel {
             : "\(matchAll ? "all:" : "any:")\(chosenGenres.map(\.slug).sorted().joined(separator: ","))"
         let incNSFWFlag = effectiveShowNSFW(for: sourceID)
 
-        var paintedCache = false
-        if reset {
+        var paintedCache = alreadyPaintedCache
+        if reset && !forceNetworkRefresh && !paintedCache {
             if let cached = await BrowsePageCache.shared.get(sourceID: sourceID.rawValue, upstreamID: upCacheKey, sort: chosenSort, genreSlug: genreCacheKey, includeNSFW: incNSFWFlag),
                !cached.page.items.isEmpty {
                 let cachedItems = cached.page.items
@@ -7136,6 +7232,7 @@ final class AppModel {
                 st.currentPage = 1
                 st.hasNextPage = cached.page.hasNextPage
                 st.isLoading = false
+                st.isStreamingPartial = false
                 st.errorMessage = nil
                 for item in cachedItems {
                     registerTransientSearchItem(sourceID: sourceID, item: item)
@@ -7151,6 +7248,7 @@ final class AppModel {
                 markSourceHealthy(sourceID, itemCount: cachedItems.count)
                 let covers = cachedItems.compactMap(\.coverURL).prefix(12)
                 CoverImagePipeline.prefetch(urls: Array(covers), maxPixelSize: 360)
+                WorkDetailPrefetchCoordinator.shared.preflightIdleTopWorks(source: src, works: cachedWorks, limit: 4)
                 if !cached.isStale {
                     activeBrowseTasks.removeValue(forKey: key)
                     return
@@ -7187,6 +7285,7 @@ final class AppModel {
                     var st = self.browseStates[key] ?? SourceBrowseState()
                     st.items = mergedPartial.0
                     st.works = mergedPartial.1
+                    st.isStreamingPartial = true
                     if mergedPartial.0.count >= 8 {
                         st.isLoading = false
                     }
@@ -7200,7 +7299,11 @@ final class AppModel {
             partialCallback = nil
         }
 
-        // Consume predictive Page N+1 prefetch in 0ms when available!
+        // Join any in-flight predictive Page N+1 prefetch first, then consume it in 0ms!
+        if !reset, let inFlightPrefetch = activePrefetchTasks[key] {
+            await inFlightPrefetch.value
+            guard !Task.isCancelled else { return }
+        }
         let result: CatalogPageResult
         if !reset,
            let prefetched = await BrowsePageCache.shared.takePrefetchedPage(
@@ -7257,6 +7360,7 @@ final class AppModel {
 
         var st = browseStates[key] ?? SourceBrowseState()
         st.isLoading = false
+        st.isStreamingPartial = false
         if reset && chosenGenres.isEmpty && targetPage == 1 && result.items.isEmpty && !paintedCache,
            (activeUpstreamIDsBySource[sourceID.rawValue] ?? []).isEmpty,
            upstreamIDs.count == 1,
@@ -7273,18 +7377,25 @@ final class AppModel {
                 return
             }
         }
-        if let err = result.error, result.items.isEmpty {
-            st.errorMessage = err
+        if !reset && result.items.isEmpty {
+            // Stop infinite bottom-scroll pagination loop (`IMG_5427.jpeg`) without thrashing `errorMessage` over existing items!
+            st.hasNextPage = false
+        } else if let err = result.error, result.items.isEmpty {
+            if !paintedCache {
+                st.errorMessage = err
+            }
         } else if reset && chosenGenres.isEmpty && result.items.isEmpty && result.error == nil {
-            let activeName: String = {
-                if upstreamIDs.count == 1,
-                   let uid = upstreamIDs.first,
-                   let up = src.upstreams.first(where: { $0.id == uid }) {
-                    return up.displayTitle
-                }
-                return src.name
-            }()
-            st.errorMessage = "Nguồn \(activeName) hiện không trả về danh sách trang chủ. Bấm Thử lại hoặc Mở Web để kiểm tra."
+            if !paintedCache {
+                let activeName: String = {
+                    if upstreamIDs.count == 1,
+                       let uid = upstreamIDs.first,
+                       let up = src.upstreams.first(where: { $0.id == uid }) {
+                        return up.displayTitle
+                    }
+                    return src.name
+                }()
+                st.errorMessage = "Nguồn \(activeName) hiện không trả về danh sách trang chủ. Bấm Thử lại hoặc Mở Web để kiểm tra."
+            }
         } else if !result.items.isEmpty || !paintedCache {
             if !result.items.isEmpty {
                 for id in upstreamIDs {
@@ -7297,6 +7408,9 @@ final class AppModel {
                     invalidateSourceCaches(for: sourceID)
                 }
                 markSourceHealthy(sourceID, itemCount: groupedPayload.mergedItems.count)
+                if reset {
+                    WorkDetailPrefetchCoordinator.shared.preflightIdleTopWorks(source: src, works: groupedPayload.works, limit: 4)
+                }
             }
             st.items = groupedPayload.mergedItems
             st.works = groupedPayload.works
@@ -8003,9 +8117,26 @@ final class AppModel {
                         let sid = migratedSources[idx].id.rawValue
                         if sid == primaryID {
                             let catURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
-                            if let catData = try? Data(contentsOf: catURL),
-                               let items = try? decoder.decode([CatalogItem].self, from: catData) {
-                                migratedSources[idx].catalog = items
+                            if let catData = try? Data(contentsOf: catURL) {
+                                if catData.count <= 262_144,
+                                   let items = try? decoder.decode([CatalogItem].self, from: catData) {
+                                    migratedSources[idx].catalog = items
+                                } else {
+                                    pendingSplitCatalogIDs.insert(sid)
+                                    let targetSID = migratedSources[idx].id
+                                    Task.detached(priority: .userInitiated) { [weak self] in
+                                        guard let items = try? JSONDecoder().decode([CatalogItem].self, from: catData) else { return }
+                                        await MainActor.run { [weak self] in
+                                            guard let self else { return }
+                                            self.pendingSplitCatalogIDs.remove(sid)
+                                            if let liveIdx = self.sources.firstIndex(where: { $0.id == targetSID }),
+                                               self.sources[liveIdx].catalog.isEmpty {
+                                                self.sources[liveIdx].catalog = items
+                                                self.invalidateSourceCaches(for: targetSID)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             lastPersistedSourceVersion[sid] = sourceCatalogVersions[sid] ?? 0
                         } else {
@@ -9526,12 +9657,15 @@ final class AppModel {
         UserDefaults.standard.set(true, forKey: flagKey)
     }
 
-    /// Silently reconciles already-installed Meine vBook bundles (`vbook.bundle.*` / `vbook.*` pointing to
-    /// `MayMayne/Meine-iOS/.../sources/meine/vbook*.json`) against the live curated repo index so dead or re-categorized
-    /// plugins are pruned automatically while preserving user cherry-picks and manual `"Đổi link"` (`userOverrideURL`) overrides.
+    /// Silently reconciles already-installed Meine vBook (`vbook.*`, `meine.audio.bundle`) and Meine JS/Vax (`vax.meine.*`)
+    /// bundles against the live curated repo indexes on launch — migrating fixed `pluginZipURL`/`scriptURL`/`baseURL` entries
+    /// automatically while strictly preserving user-added sources, `enabled` toggles, and manual `"Đổi link"` overrides.
     func reconcileInstalledMeineRepoBundles() async {
         await performV540TaxonomyAndDomainMigrationIfNeeded()
+        let userOverrides = Self.loadPersistedDomainOverrides()
+        var reconciledSourceIDs: [SourceID] = []
 
+        // 1) Reconcile `vbook.*` & `meine.audio.bundle`
         let masterRepoURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook.json"
         let candidateSources = sources.filter { src in
             let sid = src.id.rawValue
@@ -9540,192 +9674,296 @@ final class AppModel {
             guard !vbookUps.isEmpty else { return false }
             if vbookUps.contains(where: { up in
                 let repo = (up.config["repoURL"]?.string ?? "").lowercased()
-                return repo.contains("maymayne/meine-ios") && (repo.contains("/sources/meine/vbook") || repo.contains("/sources/meine/audio.json"))
+                let zip = (up.config["pluginZipURL"]?.string ?? "").lowercased()
+                return (repo.contains("maymayne/meine-ios") && (repo.contains("/sources/meine/vbook") || repo.contains("/sources/meine/audio.json")))
+                    || VBookPackageStore.canonicalFixedMeineZipURL(for: zip) != zip
             }) {
                 return true
             }
             return (sid.hasPrefix("vbook.bundle.") || sid == Self.defaultMeineAudioBundleID.rawValue) && vbookUps.count >= 4
         }
-        guard !candidateSources.isEmpty else { return }
 
-        var neededRepos: Set<String> = [masterRepoURL]
-        for src in candidateSources {
-            for up in src.upstreams where up.kind == .vbookJS {
-                if let r = up.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   r.lowercased().contains("maymayne/meine-ios"),
-                   (r.lowercased().contains("/sources/meine/vbook") || r.lowercased().contains("/sources/meine/audio.json")) {
-                    neededRepos.insert(r)
+        if !candidateSources.isEmpty {
+            var neededRepos: Set<String> = [masterRepoURL]
+            for src in candidateSources {
+                for up in src.upstreams where up.kind == .vbookJS {
+                    if let r = up.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       r.lowercased().contains("maymayne/meine-ios"),
+                       (r.lowercased().contains("/sources/meine/vbook") || r.lowercased().contains("/sources/meine/audio.json")) {
+                        neededRepos.insert(r)
+                    }
+                }
+            }
+
+            struct IndexedVBookRepo: Sendable {
+                var entries: [VBookRepoEntry]
+                var byZip: [String: VBookRepoEntry]
+                var byNameAndKind: [String: VBookRepoEntry]
+            }
+
+            func vbookNameKindKey(name: String, kindRaw: String) -> String {
+                let normName = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .joined()
+                return "\(normName)|\(kindRaw.lowercased())"
+            }
+
+            let fetchedByRepo: [String: IndexedVBookRepo] = await Task.detached(priority: .utility) {
+                var out: [String: IndexedVBookRepo] = [:]
+                for repoURL in neededRepos {
+                    guard let idx = try? await VBookRepoParser.fetchRepoIndex(from: repoURL), !idx.entries.isEmpty else {
+                        continue
+                    }
+                    var byZip: [String: VBookRepoEntry] = Dictionary(minimumCapacity: idx.entries.count)
+                    var byNameKind: [String: VBookRepoEntry] = Dictionary(minimumCapacity: idx.entries.count)
+                    for entry in idx.entries {
+                        let key = VBookRepoParser.normalizeGitHubZipURL(entry.path).lowercased()
+                        if !key.isEmpty { byZip[key] = entry }
+                        let nk = vbookNameKindKey(name: entry.name, kindRaw: entry.mediaKind.rawValue)
+                        if !nk.hasPrefix("|") { byNameKind[nk] = entry }
+                    }
+                    if !byZip.isEmpty {
+                        out[repoURL] = IndexedVBookRepo(entries: idx.entries, byZip: byZip, byNameAndKind: byNameKind)
+                    }
+                }
+                return out
+            }.value
+
+            if let masterIndexed = fetchedByRepo[masterRepoURL], !masterIndexed.byZip.isEmpty {
+                for src in candidateSources {
+                    guard let sIdx = sources.firstIndex(where: { $0.id == src.id }) else { continue }
+                    var liveSrc = sources[sIdx]
+                    let sidRaw = liveSrc.id.rawValue
+                    let explicitRepo = liveSrc.upstreams.compactMap { $0.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .first { $0.lowercased().contains("maymayne/meine-ios") && ($0.lowercased().contains("/sources/meine/vbook") || $0.lowercased().contains("/sources/meine/audio.json")) }
+                    if let explicitRepo, fetchedByRepo[explicitRepo] == nil {
+                        continue
+                    }
+                    let repoIndexed = explicitRepo.flatMap { fetchedByRepo[$0] } ?? masterIndexed
+                    let isFullMeineBundle = (sidRaw.hasPrefix("vbook.bundle.") || sidRaw == Self.defaultMeineAudioBundleID.rawValue) && explicitRepo != nil
+
+                    var sourceChanged = false
+                    var keptUpstreams: [UpstreamDescriptor] = []
+                    var matchedLiveZipKeys: Set<String> = []
+                    var invalidatedZips: Set<String> = []
+                    keptUpstreams.reserveCapacity(liveSrc.upstreams.count + 4)
+
+                    for var up in liveSrc.upstreams {
+                        guard up.kind == .vbookJS else {
+                            keptUpstreams.append(up)
+                            continue
+                        }
+                        let rawZip = up.config["pluginZipURL"]?.string ?? up.config["zipURL"]?.string ?? up.config["path"]?.string ?? ""
+                        let zipKey = VBookRepoParser.normalizeGitHubZipURL(rawZip).lowercased()
+                        let canonicalZipKey = VBookRepoParser.normalizeGitHubZipURL(VBookPackageStore.canonicalFixedMeineZipURL(for: rawZip)).lowercased()
+                        let upName = up.name ?? up.config["pluginName"]?.string ?? ""
+                        let upKind = up.config["defaultKind"]?.string ?? ""
+                        let nk = vbookNameKindKey(name: upName, kindRaw: upKind)
+
+                        let matchedEntry: VBookRepoEntry? =
+                            repoIndexed.byZip[zipKey]
+                            ?? repoIndexed.byZip[canonicalZipKey]
+                            ?? repoIndexed.byNameAndKind[nk]
+                            ?? masterIndexed.byZip[zipKey]
+                            ?? masterIndexed.byZip[canonicalZipKey]
+                            ?? masterIndexed.byNameAndKind[nk]
+
+                        if let liveEntry = matchedEntry {
+                            let liveNormalizedZip = VBookRepoParser.normalizeGitHubZipURL(liveEntry.path)
+                            matchedLiveZipKeys.insert(liveNormalizedZip.lowercased())
+                            let hasUserOverride = !(up.config["userOverrideURL"]?.string ?? "").isEmpty
+                                || userOverrides["\(sidRaw)::\(up.id)"] != nil
+                            if var cfgObj = up.config.object {
+                                var cfgChanged = false
+                                let targetRepo = explicitRepo ?? masterRepoURL
+                                if (cfgObj["repoURL"]?.string ?? "").isEmpty {
+                                    cfgObj["repoURL"] = .string(targetRepo)
+                                    cfgChanged = true
+                                }
+                                if !liveNormalizedZip.isEmpty && liveNormalizedZip.caseInsensitiveCompare(zipKey) != .orderedSame {
+                                    cfgObj["pluginZipURL"] = .string(liveNormalizedZip)
+                                    invalidatedZips.insert(rawZip)
+                                    invalidatedZips.insert(liveNormalizedZip)
+                                    cfgChanged = true
+                                }
+                                let liveKindRaw = liveEntry.mediaKind.rawValue
+                                if cfgObj["defaultKind"]?.string != liveKindRaw {
+                                    cfgObj["defaultKind"] = .string(liveKindRaw)
+                                    cfgChanged = true
+                                }
+                                if cfgObj["pluginType"]?.string != liveEntry.type {
+                                    cfgObj["pluginType"] = .string(liveEntry.type)
+                                    cfgChanged = true
+                                }
+                                if !hasUserOverride {
+                                    let cleanLiveSource = LoadedVBookPackage.sanitizeSourceURL(liveEntry.source)
+                                    let curSource = LoadedVBookPackage.sanitizeSourceURL(cfgObj["sourceURL"]?.string)
+                                    if !cleanLiveSource.isEmpty && cleanLiveSource.caseInsensitiveCompare(curSource) != .orderedSame {
+                                        cfgObj["sourceURL"] = .string(liveEntry.source)
+                                        cfgChanged = true
+                                    }
+                                }
+                                if cfgChanged {
+                                    up.config = .object(cfgObj)
+                                    sourceChanged = true
+                                }
+                            }
+                            if up.isNSFW != liveEntry.isNSFW {
+                                up.isNSFW = liveEntry.isNSFW
+                                sourceChanged = true
+                            }
+                            keptUpstreams.append(up)
+                        } else {
+                            // Preserve user-installed / custom vBook plugins (never silently delete user sources!).
+                            keptUpstreams.append(up)
+                        }
+                    }
+
+                    // Append any newly added entries in the official Meine category bundle
+                    if isFullMeineBundle, let explicitRepo {
+                        for entry in repoIndexed.entries {
+                            let eZipKey = VBookRepoParser.normalizeGitHubZipURL(entry.path).lowercased()
+                            guard !eZipKey.isEmpty, !matchedLiveZipKeys.contains(eZipKey) else { continue }
+                            var newUp = entry.makeUpstreamDescriptor(repoURL: explicitRepo)
+                            if var cfg = newUp.config.object {
+                                cfg["repoURL"] = .string(explicitRepo)
+                                newUp.config = .object(cfg)
+                            }
+                            keptUpstreams.append(newUp)
+                            matchedLiveZipKeys.insert(eZipKey)
+                            sourceChanged = true
+                        }
+                    }
+
+                    for z in invalidatedZips where !z.isEmpty {
+                        await VBookPackageStore.shared.invalidate(zipURL: z)
+                    }
+
+                    guard sourceChanged, !keptUpstreams.isEmpty else { continue }
+                    liveSrc.upstreams = keptUpstreams
+                    let newVBookCount = keptUpstreams.filter { $0.kind == .vbookJS }.count
+                    if let rx = try? NSRegularExpression(pattern: #"\(\d+\s*trang\)"#, options: [.caseInsensitive]) {
+                        let range = NSRange(liveSrc.name.startIndex..., in: liveSrc.name)
+                        let updatedName = rx.stringByReplacingMatches(in: liveSrc.name, options: [], range: range, withTemplate: "(\(newVBookCount) trang)")
+                        if updatedName != liveSrc.name { liveSrc.name = updatedName }
+                    }
+                    sources[sIdx] = liveSrc
+                    invalidateSourceCaches(for: liveSrc.id)
+                    reconciledSourceIDs.append(liveSrc.id)
                 }
             }
         }
 
-        let fetchedByRepo: [String: [String: VBookRepoEntry]] = await Task.detached(priority: .utility) {
-            var out: [String: [String: VBookRepoEntry]] = [:]
-            for repoURL in neededRepos {
-                guard let idx = try? await VBookRepoParser.fetchRepoIndex(from: repoURL), !idx.entries.isEmpty else {
-                    continue
-                }
-                var byZip: [String: VBookRepoEntry] = Dictionary(minimumCapacity: idx.entries.count)
-                for entry in idx.entries {
-                    let key = VBookRepoParser.normalizeGitHubZipURL(entry.path).lowercased()
-                    if !key.isEmpty {
-                        byZip[key] = entry
+        // 2) Reconcile ALL `vax.meine.*` catalogs (`movie.json`, `anime.json`, `short.json`, `novel.json`, `tv.json`, `video_clips.json`)
+        let vaxRepoBySourceID: [String: String] = [
+            Self.defaultVaxNovelBundleID.rawValue: VaxRepoParser.defaultNovelRepoURL,
+            Self.defaultVaxMovieBundleID.rawValue: VaxRepoParser.defaultMovieRepoURL,
+            Self.defaultVaxAnimeBundleID.rawValue: VaxRepoParser.defaultAnimeRepoURL,
+            Self.defaultVaxShortBundleID.rawValue: VaxRepoParser.defaultShortRepoURL,
+            Self.defaultVaxTVBundleID.rawValue: VaxRepoParser.defaultTVRepoURL,
+            Self.defaultVaxVideoClipsBundleID.rawValue: VaxRepoParser.defaultVideoClipsRepoURL
+        ]
+        var vaxTargets: [(sourceID: SourceID, repoURL: String)] = []
+        for src in sources {
+            let sid = src.id.rawValue
+            if let mapped = vaxRepoBySourceID[sid] {
+                vaxTargets.append((src.id, mapped))
+            } else if let u = src.updateURL?.absoluteString,
+                      u.lowercased().contains("maymayne/meine-ios"),
+                      VaxRepoParser.isVaxRepoURL(u) {
+                vaxTargets.append((src.id, VaxRepoParser.normalizedIndexURL(from: u)))
+            }
+        }
+
+        if !vaxTargets.isEmpty {
+            let uniqueVaxRepos = Set(vaxTargets.map(\.repoURL))
+            let fetchedVaxIndexes: [String: VaxRepoIndex] = await Task.detached(priority: .utility) {
+                var map: [String: VaxRepoIndex] = [:]
+                for rURL in uniqueVaxRepos {
+                    if let idx = try? await VaxRepoParser.fetchRepoIndex(from: rURL), !idx.plugins.isEmpty {
+                        map[rURL] = idx
                     }
                 }
-                if !byZip.isEmpty {
-                    out[repoURL] = byZip
+                return map
+            }.value
+
+            for target in vaxTargets {
+                guard let idx = fetchedVaxIndexes[target.repoURL],
+                      let sIdx = sources.firstIndex(where: { $0.id == target.sourceID }) else { continue }
+                var liveSrc = sources[sIdx]
+                let sidRaw = liveSrc.id.rawValue
+                let freshDescriptors = idx.plugins.map { $0.makeUpstreamDescriptor(rawBase: idx.rawBaseURL, category: idx.category) }
+                guard !freshDescriptors.isEmpty else { continue }
+
+                var freshByID: [String: UpstreamDescriptor] = [:]
+                var freshByFileOrZip: [String: UpstreamDescriptor] = [:]
+                for fd in freshDescriptors {
+                    freshByID[fd.id.lowercased()] = fd
+                    if let f = fd.config["file"]?.string?.lowercased(), !f.isEmpty {
+                        freshByFileOrZip[f] = fd
+                    }
+                    if let z = fd.config["pluginZipURL"]?.string, !z.isEmpty {
+                        freshByFileOrZip[VBookRepoParser.normalizeGitHubZipURL(z).lowercased()] = fd
+                        freshByFileOrZip[VBookRepoParser.normalizeGitHubZipURL(VBookPackageStore.canonicalFixedMeineZipURL(for: z)).lowercased()] = fd
+                    }
                 }
-            }
-            return out
-        }.value
 
-        guard let masterMap = fetchedByRepo[masterRepoURL], !masterMap.isEmpty else { return }
-        let userOverrides = Self.loadPersistedDomainOverrides()
-        var reconciledSourceIDs: [SourceID] = []
+                var updatedUpstreams: [UpstreamDescriptor] = []
+                var consumedFreshIDs: Set<String> = []
+                var srcChanged = false
 
-        for src in candidateSources {
-            guard let sIdx = sources.firstIndex(where: { $0.id == src.id }) else { continue }
-            var liveSrc = sources[sIdx]
-            let sidRaw = liveSrc.id.rawValue
-            let explicitRepo = liveSrc.upstreams.compactMap { $0.config["repoURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { $0.lowercased().contains("maymayne/meine-ios") && ($0.lowercased().contains("/sources/meine/vbook") || $0.lowercased().contains("/sources/meine/audio.json")) }
-            if let explicitRepo, fetchedByRepo[explicitRepo] == nil {
-                // Transient fetch miss for this category repo — do not prune against a mismatched fallback map.
-                continue
-            }
-            let lookupMap = explicitRepo.flatMap { fetchedByRepo[$0] } ?? masterMap
-            let isCategorySpecificRepo = explicitRepo != nil && explicitRepo?.lowercased() != masterRepoURL.lowercased()
+                for var up in liveSrc.upstreams {
+                    let fKey = (up.config["file"]?.string ?? "").lowercased()
+                    let zRaw = up.config["pluginZipURL"]?.string ?? ""
+                    let zKey = zRaw.isEmpty ? "" : VBookRepoParser.normalizeGitHubZipURL(VBookPackageStore.canonicalFixedMeineZipURL(for: zRaw)).lowercased()
+                    let matchedFresh = freshByID[up.id.lowercased()]
+                        ?? (!fKey.isEmpty ? freshByFileOrZip[fKey] : nil)
+                        ?? (!zKey.isEmpty ? freshByFileOrZip[zKey] : nil)
 
-            let vbookUps = liveSrc.upstreams.filter { $0.kind == .vbookJS }
-            if explicitRepo == nil {
-                // Safeguard for untagged pre-v5.37 `vbook.bundle.*`: only reconcile if >= 50% of its plugins belong to Meine's master vBook index!
-                let matchCount = vbookUps.filter { up in
-                    let zipKey = VBookRepoParser.normalizeGitHubZipURL(up.config["pluginZipURL"]?.string ?? "").lowercased()
-                    return !zipKey.isEmpty && lookupMap[zipKey] != nil
-                }.count
-                guard matchCount * 2 >= vbookUps.count, matchCount >= 3 else { continue }
-            }
-
-            var sourceChanged = false
-            var keptUpstreams: [UpstreamDescriptor] = []
-            var removedUpIDs: Set<String> = []
-            keptUpstreams.reserveCapacity(liveSrc.upstreams.count)
-
-            for var up in liveSrc.upstreams {
-                guard up.kind == .vbookJS else {
-                    keptUpstreams.append(up)
-                    continue
-                }
-                let rawZip = up.config["pluginZipURL"]?.string ?? up.config["zipURL"]?.string ?? up.config["path"]?.string ?? ""
-                let zipKey = VBookRepoParser.normalizeGitHubZipURL(rawZip).lowercased()
-                guard !zipKey.isEmpty else {
-                    keptUpstreams.append(up)
-                    continue
-                }
-                let matchedEntry: VBookRepoEntry? = isCategorySpecificRepo
-                    ? lookupMap[zipKey]
-                    : (lookupMap[zipKey] ?? masterMap[zipKey])
-                if let liveEntry = matchedEntry {
-                    // Refresh unmodified `sourceURL`, `pluginType`, `defaultKind`, & `repoURL` while strictly preserving user "Đổi link" overrides!
-                    let hasUserOverride = !(up.config["userOverrideURL"]?.string ?? "").isEmpty
-                        || userOverrides["\(sidRaw)::\(up.id)"] != nil
-                    if var cfgObj = up.config.object {
-                        var cfgChanged = false
-                        let targetRepo = explicitRepo ?? masterRepoURL
-                        if (cfgObj["repoURL"]?.string ?? "").isEmpty {
-                            cfgObj["repoURL"] = .string(targetRepo)
-                            cfgChanged = true
+                    if let fresh = matchedFresh {
+                        consumedFreshIDs.insert(fresh.id.lowercased())
+                        let hasUserOverride = !(up.config["userOverrideURL"]?.string ?? "").isEmpty
+                            || userOverrides["\(sidRaw)::\(up.id)"] != nil
+                        var merged = fresh
+                        merged.id = up.id
+                        merged.enabled = up.enabled
+                        if hasUserOverride,
+                           let oldObj = up.config.object,
+                           var newObj = merged.config.object {
+                            if let uo = oldObj["userOverrideURL"] { newObj["userOverrideURL"] = uo }
+                            if let bu = oldObj["baseURL"] { newObj["baseURL"] = bu }
+                            if let su = oldObj["sourceURL"] { newObj["sourceURL"] = su }
+                            merged.config = .object(newObj)
                         }
-                        let liveKindRaw = liveEntry.mediaKind.rawValue
-                        if cfgObj["defaultKind"]?.string != liveKindRaw {
-                            cfgObj["defaultKind"] = .string(liveKindRaw)
-                            cfgChanged = true
-                        }
-                        if cfgObj["pluginType"]?.string != liveEntry.type {
-                            cfgObj["pluginType"] = .string(liveEntry.type)
-                            cfgChanged = true
-                        }
-                        if !hasUserOverride {
-                            let cleanLiveSource = LoadedVBookPackage.sanitizeSourceURL(liveEntry.source)
-                            let curSource = LoadedVBookPackage.sanitizeSourceURL(cfgObj["sourceURL"]?.string)
-                            if !cleanLiveSource.isEmpty && cleanLiveSource.caseInsensitiveCompare(curSource) != .orderedSame {
-                                cfgObj["sourceURL"] = .string(liveEntry.source)
-                                cfgChanged = true
+                        if merged != up {
+                            if let oldScript = up.config["scriptURL"]?.string {
+                                VaxJSRuntime.shared.clearScriptCache(for: oldScript)
                             }
+                            if let newScript = merged.config["scriptURL"]?.string {
+                                VaxJSRuntime.shared.clearScriptCache(for: newScript)
+                            }
+                            if !zRaw.isEmpty {
+                                await VBookPackageStore.shared.invalidate(zipURL: zRaw)
+                            }
+                            up = merged
+                            srcChanged = true
                         }
-                        if cfgChanged {
-                            up.config = .object(cfgObj)
-                            sourceChanged = true
-                        }
+                        updatedUpstreams.append(up)
+                    } else {
+                        updatedUpstreams.append(up)
                     }
-                    if up.isNSFW != liveEntry.isNSFW {
-                        up.isNSFW = liveEntry.isNSFW
-                        sourceChanged = true
-                    }
-                    keptUpstreams.append(up)
-                } else {
-                    // Dead or re-categorized plugin removed from this live Meine vBook index -> prune!
-                    removedUpIDs.insert(up.id)
-                    sourceChanged = true
                 }
-            }
 
-            // Never empty out a source completely if something unexpected happened.
-            guard sourceChanged, !keptUpstreams.isEmpty else { continue }
+                for fd in freshDescriptors where !consumedFreshIDs.contains(fd.id.lowercased()) {
+                    updatedUpstreams.append(fd)
+                    srcChanged = true
+                }
 
-            if !removedUpIDs.isEmpty {
-                liveSrc.catalog.removeAll { item in
-                    removedUpIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
-                }
-                for deadID in removedUpIDs {
-                    hydratedUpstreamKeys.remove("\(sidRaw)::\(deadID)")
-                }
-            }
-            liveSrc.upstreams = keptUpstreams
-            let newVBookCount = keptUpstreams.filter { $0.kind == .vbookJS }.count
-            if let rx = try? NSRegularExpression(pattern: #"\(\d+\s*trang\)"#, options: [.caseInsensitive]) {
-                let range = NSRange(liveSrc.name.startIndex..., in: liveSrc.name)
-                let updatedName = rx.stringByReplacingMatches(in: liveSrc.name, options: [], range: range, withTemplate: "(\(newVBookCount) trang)")
-                if updatedName != liveSrc.name {
-                    liveSrc.name = updatedName
-                }
-            }
-            if var design = liveSrc.design, let tagline = design.tagline,
-               let rxTag = try? NSRegularExpression(pattern: #"^\d+\s*tiện ích đã chọn$"#, options: [.caseInsensitive]) {
-                let tRange = NSRange(tagline.startIndex..., in: tagline)
-                let updatedTag = rxTag.stringByReplacingMatches(in: tagline, options: [], range: tRange, withTemplate: "\(newVBookCount) tiện ích đã chọn")
-                if updatedTag != tagline {
-                    design.tagline = updatedTag
-                    liveSrc.design = design
-                }
-            }
-
-            let validBrowsableIDs = Set(liveSrc.browsableUpstreams(includeNSFW: true).map(\.id))
-            var activeSelectionWasPruned = false
-            if var sel = activeUpstreamIDsBySource[sidRaw] {
-                let beforeSel = sel.count
-                sel.removeAll { !validBrowsableIDs.contains($0) }
-                if sel.count != beforeSel {
-                    activeSelectionWasPruned = true
-                }
-                if sel.isEmpty {
-                    activeUpstreamIDsBySource.removeValue(forKey: sidRaw)
-                } else {
-                    activeUpstreamIDsBySource[sidRaw] = sel
-                }
-            }
-
-            sources[sIdx] = liveSrc
-            invalidateSourceCaches(for: liveSrc.id)
-            if !removedUpIDs.isEmpty {
-                clearBrowseStates(for: liveSrc.id)
-            }
-            reconciledSourceIDs.append(liveSrc.id)
-
-            if activeSelectionWasPruned || selectedHomeSource?.id == liveSrc.id, !removedUpIDs.isEmpty {
-                let nextUps = effectiveUpstreamIDs(for: liveSrc)
-                if UpstreamRunner.supportsBrowseTabs(for: liveSrc, includeNSFW: effectiveShowNSFW(for: liveSrc.id), upstreamIDs: nextUps) {
-                    loadBrowseTab(sourceID: liveSrc.id, upstreamIDs: nextUps, reset: true)
+                if srcChanged {
+                    liveSrc.upstreams = updatedUpstreams
+                    sources[sIdx] = liveSrc
+                    invalidateSourceCaches(for: liveSrc.id)
+                    reconciledSourceIDs.append(liveSrc.id)
                 }
             }
         }
@@ -9733,7 +9971,7 @@ final class AppModel {
         if !reconciledSourceIDs.isEmpty {
             rebuildSourceIndex()
             persistSoon()
-            for sid in reconciledSourceIDs {
+            for sid in Set(reconciledSourceIDs) {
                 await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
                 await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
             }

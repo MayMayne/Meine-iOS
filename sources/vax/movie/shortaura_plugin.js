@@ -358,7 +358,7 @@ function parseMovieDetail(raw, url) {
   var clean = cleanUrl(url);
   var source = html;
 
-  if (html.length < 400000 || html.indexOf("bookId") < 0 || html.indexOf("serial_number") < 0) {
+  if (!html || (html.indexOf("bookId") < 0 && html.indexOf("serial_number") < 0)) {
     var rsc = httpGet(clean, { "RSC": "1" });
     if (rsc && (rsc.indexOf("bookId") >= 0 || rsc.indexOf("serial_number") >= 0)) source = rsc;
   }
@@ -384,9 +384,9 @@ function parseMovieDetail(raw, url) {
     if (match) image = decodeHtml(match[1]);
   }
 
-  match = source.match(/\\"bookId\\":\\"([A-Za-z0-9_-]+)\\"/) || source.match(/"bookId":"([A-Za-z0-9_-]+)"/);
-  if (!match) match = html.match(/\\"bookId\\":\\"([A-Za-z0-9_-]+)\\"/) || html.match(/"bookId":"([A-Za-z0-9_-]+)"/);
-  var bookId = match ? match[1] : "";
+  match = source.match(/\\"bookId\\"\s*:\s*\\"([A-Za-z0-9_-]+)\\"/) || source.match(/"bookId"\s*:\s*"([A-Za-z0-9_-]+)"/);
+  if (!match) match = html.match(/\\"bookId\\"\s*:\s*\\"([A-Za-z0-9_-]+)\\"/) || html.match(/"bookId"\s*:\s*"([A-Za-z0-9_-]+)"/);
+  var bookId = match ? match[1] : slug;
 
   var serials = [];
   var seen = {};
@@ -580,6 +580,32 @@ function decryptAesGcm(encBase64) {
   return bytesToText(plain);
 }
 
+function _saProbeCandidate(candidate, isMp4) {
+  if (typeof httpRequest !== "function") return null;
+  var refOrigins = [BASEURL, "https://www.shorttv.live", ""];
+  for (var ri = 0; ri < refOrigins.length; ri++) {
+    var ro = refOrigins[ri];
+    var hdrs = { "User-Agent": UA };
+    if (ro) {
+      hdrs["Referer"] = ro + "/";
+      hdrs["Origin"] = ro;
+    }
+    if (isMp4) hdrs["Range"] = "bytes=0-63";
+    try {
+      var pr = httpRequest(candidate, { method: "GET", headers: hdrs, timeout: 6000 });
+      var st = pr ? Number(pr.status || (pr.isSuccessful ? 200 : 0)) : 0;
+      if (st === 200 || st === 206) {
+        if (!isMp4 && pr.body && String(pr.body).indexOf("#EXTM3U") < 0 && /\.m3u8/i.test(candidate)) {
+          continue;
+        }
+        delete hdrs["Range"];
+        return hdrs;
+      }
+    } catch (eP) {}
+  }
+  return null;
+}
+
 function parseDetailResponse(raw, url) {
   var text = String(raw || "");
   if (!text) text = httpGet(url);
@@ -588,6 +614,7 @@ function parseDetailResponse(raw, url) {
   var streamUrl = "";
   var mimeType = "video/mp4";
   var subtitles = [];
+  var streamHeaders = { "User-Agent": UA, "Referer": BASEURL + "/", "Origin": BASEURL };
 
   if (!result) {
     phLog("invalid episode response url=" + cleanUrl(url));
@@ -595,29 +622,36 @@ function parseDetailResponse(raw, url) {
   }
 
   var chain = result.chain || result.sources || [];
-  var firstStream = "";
-  var firstType = "";
-  var mp4Stream = "";
-  var mp4Type = "";
+  var decodedList = [];
   for (var i = 0; i < chain.length; i++) {
     var source = chain[i];
     if (!source || !source.enc) continue;
     var candidate = decryptAesGcm(source.enc);
     if (!candidate) continue;
     var sourceType = String(source.type || "").toLowerCase();
-    if (!firstStream) {
-      firstStream = candidate;
-      firstType = sourceType;
-    }
-    if (!mp4Stream && (sourceType === "mp4" || /\.mp4(?:$|\?)/i.test(candidate))) {
-      mp4Stream = candidate;
-      mp4Type = sourceType || "mp4";
+    var isMp4 = (sourceType === "mp4" || /\.mp4(?:$|\?)/i.test(candidate));
+    decodedList.push({ url: candidate, type: sourceType, isMp4: isMp4 });
+  }
+
+  decodedList.sort(function(a, b) { return (b.isMp4 ? 1 : 0) - (a.isMp4 ? 1 : 0); });
+  var chosen = null;
+  for (var ci = 0; ci < decodedList.length; ci++) {
+    var item = decodedList[ci];
+    var okHdrs = _saProbeCandidate(item.url, item.isMp4);
+    if (okHdrs) {
+      chosen = item;
+      streamHeaders = okHdrs;
+      break;
     }
   }
-  streamUrl = mp4Stream || firstStream;
-  var chosenType = mp4Stream ? mp4Type : firstType;
-  if (/\.m3u8(?:$|\?)/i.test(streamUrl) || chosenType === "hls" || chosenType === "dramawave") {
-    mimeType = "application/x-mpegURL";
+  if (!chosen && decodedList.length > 0) {
+    chosen = decodedList[decodedList.length - 1];
+  }
+  if (chosen) {
+    streamUrl = chosen.url;
+    if (/\.m3u8(?:$|\?)/i.test(streamUrl) || chosen.type === "hls" || chosen.type === "dramawave") {
+      mimeType = "application/x-mpegURL";
+    }
   }
 
   var subs = result.subtitles || [];
@@ -639,7 +673,7 @@ function parseDetailResponse(raw, url) {
     url: streamUrl,
     mimeType: mimeType,
     isEmbed: false,
-    headers: {},
+    headers: streamHeaders,
     subtitles: subtitles
   });
 }

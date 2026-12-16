@@ -1983,6 +1983,7 @@ enum MeineMotion {
 /// Tactile card press style with elastic spring compression & micro-specular depth feedback.
 struct TactileCardButtonStyle: ButtonStyle {
     var pressScale: CGFloat = 0.955
+    var onPressBegan: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1992,6 +1993,11 @@ struct TactileCardButtonStyle: ButtonStyle {
             .brightness(configuration.isPressed ? 0.03 : 0.0)
             .opacity(configuration.isPressed ? 0.94 : 1.0)
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed {
+                    onPressBegan?()
+                }
+            }
     }
 }
 
@@ -6309,12 +6315,56 @@ private actor CoverImageCoordinator {
     private var cancelledWaiters: Set<UUID> = []
 
     private var effectiveMaxVisibleConcurrent: Int {
-        PlaybackBandwidthGate.isActive ? 2 : baseMaxVisibleConcurrent
+        if PlaybackBandwidthGate.isActive { return 2 }
+        return min(baseMaxVisibleConcurrent, ThermalGovernor.maxConcurrentCoverLoads)
+    }
+
+    private var effectiveMaxPrefetchConcurrent: Int {
+        min(maxPrefetchConcurrent, ThermalGovernor.maxPrefetchCoverLoads)
+    }
+
+    func clearNegativeCache() {
+        negativeCache.removeAll()
     }
 
     private static func isDriveThumbnailURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased()
         return host == "drive.google.com" || host.hasSuffix(".googleusercontent.com")
+    }
+
+    nonisolated static func inferredMediaCDNReferer(for url: URL) -> String? {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        if host.contains("xvideos-cdn.") || host.contains("xvideos.") {
+            return "https://www.xvideos.com/"
+        }
+        if host.contains("xhcdn.") || host.contains("xhamster") {
+            return "https://xhamster.com/"
+        }
+        if host.contains("phncdn.") || host.contains("pornhub.") {
+            return "https://www.pornhub.com/"
+        }
+        if host.contains("xnxx-cdn.") || host.contains("xnxx.") {
+            return "https://www.xnxx.com/"
+        }
+        if host.contains("sb-cd.") || host.contains("spankbang.") {
+            return "https://spankbang.com/"
+        }
+        if host.contains("mushroomtrack.") || host.contains("jable.") {
+            return "https://jable.tv/"
+        }
+        if host.contains("fourhoi.") || host.contains("sixav.") || host.contains("missav.") {
+            return "https://missav.ws/"
+        }
+        if host.contains("ykimg.") || host.contains("youku.") {
+            return "https://www.youku.com/"
+        }
+        if host.contains("hdslb.") {
+            return "https://www.bilibili.com/"
+        }
+        if host.contains("iqiyipic.") {
+            return "https://www.iq.com/"
+        }
+        return nil
     }
 
     private func isNegativelyCached(_ urlString: String) -> Bool {
@@ -6351,7 +6401,7 @@ private actor CoverImageCoordinator {
         if isDrive && driveActiveSlots >= maxDriveConcurrent { return false }
         if isPrefetch {
             if ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive { return false }
-            return prefetchActiveSlots < maxPrefetchConcurrent
+            return prefetchActiveSlots < effectiveMaxPrefetchConcurrent
         }
         return visibleActiveSlots < effectiveMaxVisibleConcurrent
     }
@@ -6605,9 +6655,11 @@ private actor CoverImageCoordinator {
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
                     req.setValue(LiveMangaSourceEngine.userAgent(for: target), forHTTPHeaderField: "User-Agent")
                 }
-                if req.value(forHTTPHeaderField: "Referer") == nil,
-                   let inferredRef = LiveMangaSourceEngine.inferredCDNReferer(for: target) {
-                    req.setValue(inferredRef, forHTTPHeaderField: "Referer")
+                if req.value(forHTTPHeaderField: "Referer") == nil {
+                    if let inferredRef = LiveMangaSourceEngine.inferredCDNReferer(for: target)
+                        ?? Self.inferredMediaCDNReferer(for: target) {
+                        req.setValue(inferredRef, forHTTPHeaderField: "Referer")
+                    }
                 }
                 MeineFastCDN.applyFastTransport(to: &req)
                 return req
@@ -6905,6 +6957,7 @@ struct CachedCoverImage: View {
     var fallbackSymbol: String = "photo"
     var contentMode: ContentMode = .fill
     var maxPixelSize: Int = 512
+    @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage?
     @State private var loadedKey: String?
 
@@ -6939,13 +6992,17 @@ struct CachedCoverImage: View {
                     }
                     .clipped()
             } else if !fallbackSymbol.isEmpty {
-                Image(systemName: fallbackSymbol)
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(.white.opacity(0.90))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
+                ZStack {
+                    (colorScheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.055))
+                    Image(systemName: fallbackSymbol)
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.46) : Color.black.opacity(0.34))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
             } else {
-                Color.clear
+                (colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04))
+                    .allowsHitTesting(false)
             }
         }
         .clipped()
@@ -8035,6 +8092,7 @@ enum MeineFastCDN {
     static func edgeAcceleratedURLs(for rawURL: String, preferOrigin: Bool = false) -> [String] {
         let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return [] }
+        let effectivePreferOrigin = preferOrigin || clean.lowercased().contains("maymayne/meine-ios")
 
         var canonicalBases: [String] = []
         if clean.contains("/sources/vax/") {
@@ -8054,7 +8112,7 @@ enum MeineFastCDN {
 
         for base in canonicalBases {
             if let cdn = jsDelivrURL(fromGitHubRaw: base) {
-                if preferOrigin {
+                if effectivePreferOrigin {
                     appendUnique(base)
                     appendUnique(cdn)
                 } else {
@@ -8062,7 +8120,7 @@ enum MeineFastCDN {
                     appendUnique(base)
                 }
             } else if let origin = gitHubRawURL(fromJSDelivr: base) {
-                if preferOrigin {
+                if effectivePreferOrigin {
                     appendUnique(origin)
                     appendUnique(base)
                 } else {
@@ -8570,5 +8628,242 @@ extension View {
                 anchor: anchor
             )
         )
+    }
+}
+
+// MARK: - v5.56 Reactive System-Wide Thermal & Battery Governor
+
+/// Observes `ProcessInfo.thermalStateDidChangeNotification`, Low Power Mode, memory warnings, and app backgrounding
+/// so continuous 120Hz shaders/lyrics, secondary decoders, headless WebViews, and concurrent image pipelines
+/// scale down proactively before iOS devices overheat during prolonged sessions.
+@MainActor
+@Observable
+final class ThermalGovernor {
+    enum Tier: Int, Comparable, Sendable, CaseIterable {
+        case nominal = 0
+        case moderate = 1
+        case throttled = 2
+        case critical = 3
+
+        static func < (lhs: Tier, rhs: Tier) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+
+        nonisolated static func compute(
+            thermalState: ProcessInfo.ThermalState,
+            isLowPowerMode: Bool
+        ) -> Tier {
+            let base: Tier
+            switch thermalState {
+            case .nominal:
+                base = .nominal
+            case .fair:
+                base = .moderate
+            case .serious:
+                base = .throttled
+            case .critical:
+                base = .critical
+            @unknown default:
+                base = .moderate
+            }
+            if isLowPowerMode {
+                switch base {
+                case .nominal: return .moderate
+                case .moderate: return .throttled
+                case .throttled, .critical: return base
+                }
+            }
+            return base
+        }
+    }
+
+    typealias ReliefHandler = @Sendable (_ tier: Tier, _ didEnterBackground: Bool) -> Void
+
+    private final class AtomicState: @unchecked Sendable {
+        let lock = NSLock()
+        var tier: Tier
+        var handlers: [UUID: ReliefHandler] = [:]
+
+        init(initial: Tier) {
+            self.tier = initial
+        }
+    }
+
+    private static let atomicState: AtomicState = {
+        let initial = Tier.compute(
+            thermalState: ProcessInfo.processInfo.thermalState,
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        return AtomicState(initial: initial)
+    }()
+
+    static let shared = ThermalGovernor()
+
+    private(set) var tier: Tier
+    private(set) var isLowPowerMode: Bool
+
+    /// Fast lock-protected read from any actor / background thread (`~15ns`, zero MainActor hop).
+    nonisolated static var currentTier: Tier {
+        atomicState.lock.withLock { atomicState.tier }
+    }
+
+    nonisolated static var maxConcurrentCoverLoads: Int {
+        maxConcurrentCoverLoads(for: currentTier)
+    }
+
+    nonisolated static func maxConcurrentCoverLoads(for tier: Tier) -> Int {
+        switch tier {
+        case .nominal: return 10
+        case .moderate: return 6
+        case .throttled: return 4
+        case .critical: return 2
+        }
+    }
+
+    nonisolated static var maxPrefetchCoverLoads: Int {
+        switch currentTier {
+        case .nominal: return 4
+        case .moderate: return 2
+        case .throttled, .critical: return 0
+        }
+    }
+
+    /// Registers a cross-subsystem thermal/memory/background relief hook (WebViews, HLS buffers, JS caches).
+    @discardableResult
+    nonisolated static func registerReliefHandler(_ handler: @escaping ReliefHandler) -> UUID {
+        let id = UUID()
+        atomicState.lock.withLock {
+            atomicState.handlers[id] = handler
+        }
+        return id
+    }
+
+    nonisolated static func dispatchRelief(tier: Tier, didEnterBackground: Bool) {
+        let snapshot: [ReliefHandler] = atomicState.lock.withLock {
+            Array(atomicState.handlers.values)
+        }
+        for handler in snapshot {
+            handler(tier, didEnterBackground)
+        }
+    }
+
+    private init() {
+        let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let computed = Tier.compute(
+            thermalState: ProcessInfo.processInfo.thermalState,
+            isLowPowerMode: lpm
+        )
+        self.isLowPowerMode = lpm
+        self.tier = computed
+        Self.atomicState.lock.withLock {
+            Self.atomicState.tier = computed
+        }
+
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSystemState()
+            }
+        }
+        nc.addObserver(
+            forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSystemState()
+            }
+        }
+        nc.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            CoverImagePipeline.clearMemory()
+            HLSHotSegmentCache.shared.trimForThermalPressure(keepMaxSegments: 0)
+            LocalHLSProxyServer.shared.purgeDecodedCaches()
+            Self.dispatchRelief(tier: .critical, didEnterBackground: false)
+        }
+        nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let activeTier = self?.tier ?? Self.currentTier
+            HLSHotSegmentCache.shared.trimForThermalPressure(keepMaxSegments: 2)
+            LocalHLSProxyServer.shared.purgeDecodedCaches()
+            Self.dispatchRelief(tier: activeTier, didEnterBackground: true)
+        }
+    }
+
+    func refreshSystemState() {
+        let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let next = Tier.compute(
+            thermalState: ProcessInfo.processInfo.thermalState,
+            isLowPowerMode: lpm
+        )
+        if isLowPowerMode != lpm {
+            isLowPowerMode = lpm
+        }
+        let changed = (tier != next)
+        if changed {
+            tier = next
+            Self.atomicState.lock.withLock {
+                Self.atomicState.tier = next
+            }
+            if next >= .throttled {
+                HLSHotSegmentCache.shared.trimForThermalPressure(keepMaxSegments: next == .critical ? 0 : 2)
+                LocalHLSProxyServer.shared.purgeDecodedCaches()
+                Self.dispatchRelief(tier: next, didEnterBackground: false)
+            }
+        }
+    }
+
+    /// Adaptive `TimelineView` cadence for `LyricChibiRenderer` (caps word-sync at 60fps and line-sync at 24fps in `.nominal`).
+    func lyricAnimationInterval(hasWordSync: Bool) -> TimeInterval {
+        Self.lyricAnimationInterval(for: tier, hasWordSync: hasWordSync)
+    }
+
+    nonisolated static func lyricAnimationInterval(for tier: Tier, hasWordSync: Bool) -> TimeInterval {
+        switch tier {
+        case .nominal:
+            return hasWordSync ? (1.0 / 60.0) : (1.0 / 24.0)
+        case .moderate:
+            return hasWordSync ? (1.0 / 30.0) : (1.0 / 15.0)
+        case .throttled:
+            return hasWordSync ? (1.0 / 20.0) : (1.0 / 10.0)
+        case .critical:
+            return hasWordSync ? (1.0 / 12.0) : (1.0 / 6.0)
+        }
+    }
+
+    /// Whether multi-pass Gaussian glow shadows & 3-layer specular lyric stacks are enabled.
+    var allowsMultiPassGlowShadows: Bool {
+        tier == .nominal
+    }
+
+    /// Adaptive `TimelineView` cadence for `FluidMeshBackdrop` (`nil` freezes shader to static ambient gradient).
+    var backdropShaderInterval: TimeInterval? {
+        Self.backdropShaderInterval(for: tier)
+    }
+
+    nonisolated static func backdropShaderInterval(for tier: Tier) -> TimeInterval? {
+        switch tier {
+        case .nominal:
+            return 1.0 / 24.0
+        case .moderate:
+            return 1.0 / 10.0
+        case .throttled, .critical:
+            return nil
+        }
+    }
+
+    /// Whether background idle Hero/Top-4 `WorkDetail` preflight is allowed (touch-down preflight always runs when `.nominal`/`.moderate`/`.throttled`).
+    var allowsIdleDetailPreflight: Bool {
+        tier <= .moderate
     }
 }

@@ -515,11 +515,33 @@ actor VBookPackageStore {
         return dir
     }()
 
+    nonisolated static func canonicalFixedMeineZipURL(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard !lower.isEmpty, !lower.contains("maymayne/meine-ios") else { return trimmed }
+        if lower.hasSuffix("/youku/plugin.zip") {
+            return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/youku.zip"
+        }
+        if lower.hasSuffix("/avdb/plugin.zip") {
+            return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/avdb.zip"
+        }
+        if lower.hasSuffix("/2048ai/plugin.zip") {
+            return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/2048ai.zip"
+        }
+        if lower.hasSuffix("/kychi_hhhtq/plugin.zip") || lower.hasSuffix("/hhhtq/plugin.zip") {
+            return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/hhhtq.zip"
+        }
+        if lower.hasSuffix("/yanhh3d/plugin.zip") {
+            return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/yanhh3d.zip"
+        }
+        return trimmed
+    }
+
     nonisolated static func extractZipURL(from config: JSONValue) -> String? {
         for key in ["pluginZipURL", "zipURL", "pluginURL", "url", "path"] {
             if let s = config[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                !s.isEmpty {
-                return s
+                return canonicalFixedMeineZipURL(for: s)
             }
         }
         return nil
@@ -545,8 +567,9 @@ actor VBookPackageStore {
     }
 
     func invalidate(zipURL: String) {
-        let clean = VBookRepoParser.normalizeGitHubZipURL(zipURL)
-        for candidate in Set([zipURL, clean]) where !candidate.isEmpty {
+        let canonical = Self.canonicalFixedMeineZipURL(for: zipURL)
+        let clean = VBookRepoParser.normalizeGitHubZipURL(canonical)
+        for candidate in Set([zipURL, canonical, clean]) where !candidate.isEmpty {
             let key = StableHash.sha256Hex(of: candidate)
             memory.removeValue(forKey: key)
             inFlight[key]?.cancel()
@@ -561,7 +584,8 @@ actor VBookPackageStore {
             let pid = StableHash.sha256Hex(of: inlineManifest.metadata.name + (inlineManifest.metadata.source ?? ""))
             return LoadedVBookPackage(pluginID: pid, manifest: inlineManifest, scripts: inlineScripts)
         }
-        let clean = VBookRepoParser.normalizeGitHubZipURL(rawURL)
+        let canonicalRaw = Self.canonicalFixedMeineZipURL(for: rawURL)
+        let clean = VBookRepoParser.normalizeGitHubZipURL(canonicalRaw)
         guard !clean.isEmpty else { return nil }
         let key = StableHash.sha256Hex(of: clean)
         if let hit = memory[key] { return hit }
@@ -895,12 +919,39 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
     private var overridesByPluginID: [String: String] = [:]
     private var runtimeHostRedirects: [String: String] = [:]
 
+    private static let multiPartPublicTLDs: Set<String> = [
+        "com.vn", "net.vn", "org.vn", "io.vn", "edu.vn", "gov.vn", "id.vn",
+        "co.uk", "org.uk", "co.jp", "ne.jp", "or.jp", "co.kr",
+        "com.cn", "net.cn", "org.cn", "com.tw", "com.hk", "com.au", "com.br", "com.my", "com.sg"
+    ]
+
+    static func registrableRootDomain(_ rawHost: String) -> String {
+        let low = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parts = low.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return low }
+        let tail2 = parts.suffix(2).joined(separator: ".")
+        if parts.count >= 3 && multiPartPublicTLDs.contains(tail2) {
+            return parts.suffix(3).joined(separator: ".")
+        }
+        return tail2
+    }
+
     private init() {
         if let raw = UserDefaults.standard.dictionary(forKey: defaultsKey) {
             if let z = raw["zip"] as? [String: String] { overridesByZipKey = z }
             if let u = raw["upstream"] as? [String: String] { overridesByUpstreamID = u }
             if let p = raw["plugin"] as? [String: String] { overridesByPluginID = p }
-            if let r = raw["redirect"] as? [String: String] { runtimeHostRedirects = r }
+            if let r = raw["redirect"] as? [String: String] {
+                // Scrub previously poisoned same-registrable-domain redirects (e.g. `www.youku.tv` -> `https://m.youku.tv`)
+                var cleaned: [String: String] = [:]
+                for (oldH, newOrig) in r {
+                    if let newH = URL(string: newOrig)?.host?.lowercased(),
+                       Self.registrableRootDomain(oldH) != Self.registrableRootDomain(newH) {
+                        cleaned[oldH] = newOrig
+                    }
+                }
+                runtimeHostRedirects = cleaned
+            }
         }
     }
 
@@ -916,7 +967,7 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
 
     private func canonicalZipKey(_ rawZip: String?) -> String? {
         guard let rawZip else { return nil }
-        let norm = VBookRepoParser.normalizeGitHubZipURL(rawZip)
+        let norm = VBookRepoParser.normalizeGitHubZipURL(VBookPackageStore.canonicalFixedMeineZipURL(for: rawZip))
         return norm.isEmpty ? nil : norm
     }
 
@@ -928,6 +979,7 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
               let newHost = URL(string: cleanOrigin)?.host?.lowercased(),
               !newHost.isEmpty,
               oldHost != newHost,
+              Self.registrableRootDomain(oldHost) != Self.registrableRootDomain(newHost),
               !oldHost.contains("github"),
               !oldHost.contains("jsdelivr") else {
             return
@@ -994,29 +1046,31 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
     ) -> String {
         let exp = LoadedVBookPackage.sanitizeSourceURL(explicitOverride)
         if !exp.isEmpty {
-            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(exp)
+            return Self.migrateKnownDeadDomain(RuntimeDomainRedirectRegistry.shared.rewriteURLString(exp))
         }
         lock.lock()
         if let uid = upstreamID, let hit = overridesByUpstreamID[uid], !hit.isEmpty {
             lock.unlock()
-            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit)
+            return Self.migrateKnownDeadDomain(RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit))
         }
         if let zk = canonicalZipKey(zipURL), let hit = overridesByZipKey[zk], !hit.isEmpty {
             lock.unlock()
-            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit)
+            return Self.migrateKnownDeadDomain(RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit))
         }
         if let hit = overridesByPluginID[pkg.pluginID], !hit.isEmpty {
             lock.unlock()
-            return RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit)
+            return Self.migrateKnownDeadDomain(RuntimeDomainRedirectRegistry.shared.rewriteURLString(hit))
         }
         let pkgHost = URL(string: pkg.baseHost)?.host?.lowercased() ?? ""
         let barePkgHost = pkgHost.hasPrefix("www.") ? String(pkgHost.dropFirst(4)) : pkgHost
         let runtimeHit = runtimeHostRedirects[pkgHost] ?? runtimeHostRedirects[barePkgHost]
         lock.unlock()
-        if let runtimeHit, !runtimeHit.isEmpty {
-            return runtimeHit
+        if let runtimeHit, !runtimeHit.isEmpty,
+           let newH = URL(string: runtimeHit)?.host?.lowercased(),
+           Self.registrableRootDomain(pkgHost) != Self.registrableRootDomain(newH) {
+            return Self.migrateKnownDeadDomain(runtimeHit)
         }
-        return RuntimeDomainRedirectRegistry.shared.rewriteURLString(pkg.baseHost)
+        return Self.migrateKnownDeadDomain(RuntimeDomainRedirectRegistry.shared.rewriteURLString(pkg.baseHost))
     }
 
     func clearAll() {
@@ -1027,6 +1081,31 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
         runtimeHostRedirects.removeAll()
         UserDefaults.standard.removeObject(forKey: defaultsKey)
         lock.unlock()
+    }
+
+    static func migrateKnownDeadDomain(_ raw: String) -> String {
+        var out = raw
+        if out.range(of: "api.asmr.one", options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: "api.asmr.one", with: "api.asmr-200.com", options: .caseInsensitive)
+        }
+        if out.range(of: "api.asmr-100.com", options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: "api.asmr-100.com", with: "api.asmr-200.com", options: .caseInsensitive)
+        }
+        if out.range(of: "www.asmr.one", options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: "www.asmr.one", with: "asmr-200.com", options: .caseInsensitive)
+        }
+        if out.range(of: "://asmr.one", options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: "://asmr.one", with: "://asmr-200.com", options: .caseInsensitive)
+        }
+        if out.range(of: "minotruyenv7.xyz", options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: "minotruyenv7.xyz", with: "minotruyenv1.com", options: .caseInsensitive)
+        }
+        if out.range(of: "api.khotruyen.site/api/assets/", options: .caseInsensitive) != nil {
+            out = out.replacingOccurrences(of: "?proxy=1&", with: "?")
+                .replacingOccurrences(of: "?proxy=1", with: "")
+                .replacingOccurrences(of: "&proxy=1", with: "")
+        }
+        return out
     }
 
     static func rewriteString(_ input: String, originalBaseHost: String, effectiveBaseHost: String) -> String {
@@ -1077,6 +1156,7 @@ final class VBookDomainOverrideRegistry: @unchecked Sendable {
                 }
             }
         }
+        out = migrateKnownDeadDomain(out)
         if out.hasPrefix("http://") || out.hasPrefix("https://") {
             return RuntimeDomainRedirectRegistry.shared.rewriteURLString(out)
         }
@@ -1624,8 +1704,26 @@ enum VBookJSRuntime {
             let headerDigest = reqHeadersDict.keys.sorted().map { "\($0.lowercased())=\(reqHeadersDict[$0] ?? "")" }.joined(separator: "&")
             let cacheKey = headerDigest.isEmpty ? finalURL.absoluteString : "\(finalURL.absoluteString)|\(headerDigest)"
             let isFirstAttemptInThisRun = seenGETTracker.insertFirst(cacheKey)
-            if cacheableGET && isFirstAttemptInThisRun, let cached = Self.fastFetchCacheGet(cacheKey) {
-                return cached
+            var inFlightLeaderEntry: InFlightFastFetchEntry? = nil
+            var inFlightPublishedJSON: String? = nil
+            if cacheableGET && isFirstAttemptInThisRun {
+                switch Self.acquireOrJoinInFlightGET(cacheKey) {
+                case .cached(let hit):
+                    return hit
+                case .wait(let entry, let waitSem):
+                    let waitCap = min(14.0, max(2.0, cancelToken?.deadline.timeIntervalSinceNow ?? 12.0))
+                    _ = waitSem.wait(timeout: .now() + waitCap)
+                    if let shared = entry.readResult() {
+                        return shared
+                    }
+                case .leader(let entry):
+                    inFlightLeaderEntry = entry
+                }
+            }
+            defer {
+                if let entry = inFlightLeaderEntry {
+                    Self.finishInFlightGET(cacheKey, entry: entry, result: inFlightPublishedJSON)
+                }
             }
 
             let cookieAttributeKeys: Set<String> = ["path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned"]
@@ -1648,11 +1746,20 @@ enum VBookJSRuntime {
                 return order.compactMap { k in map[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
             }
 
-            let remainingBudget = cancelToken.map { max(1.5, $0.deadline.timeIntervalSinceNow) } ?? 16.0
+            let hostLower = (finalURL.host ?? "").lowercased()
+            let isLargeMediaOrSlowNovelHost = hostLower.contains("fqnovelvod")
+                || hostLower.contains("qznovelvod")
+                || hostLower.contains("douyinvod")
+                || hostLower.contains("hongguoduanju")
+                || hostLower.contains("fanqienovel")
+                || hostLower.contains("novelfull")
+                || hostLower.contains("novelnext")
+            let maxTimeoutCap: Double = isLargeMediaOrSlowNovelHost ? 28.0 : 16.0
+            let remainingBudget = cancelToken.map { max(1.5, $0.deadline.timeIntervalSinceNow) } ?? maxTimeoutCap
             var req = URLRequest(url: finalURL)
             req.httpMethod = method
-            let requestedMs = (parsedOpts["timeout"] as? Double) ?? 10_500
-            let clampedSeconds = min(max(min(requestedMs, 16_000) / 1000.0, 2.5), min(15.0, remainingBudget))
+            let requestedMs = (parsedOpts["timeout"] as? Double) ?? (isLargeMediaOrSlowNovelHost ? 25_000 : 10_500)
+            let clampedSeconds = min(max(min(requestedMs, maxTimeoutCap * 1000.0) / 1000.0, 2.5), min(maxTimeoutCap - 0.5, remainingBudget))
             req.timeoutInterval = clampedSeconds
             req.setValue("vi-VN,vi;q=0.9,zh-CN;q=0.7,en-US;q=0.6", forHTTPHeaderField: "Accept-Language")
             req.setValue("text/html,application/xhtml+xml,application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -1660,6 +1767,7 @@ enum VBookJSRuntime {
 
             var explicitScriptCookie: String? = nil
             var explicitScriptAccept: String? = nil
+            var explicitScriptUA: String? = nil
             for (k, v) in reqHeadersDict {
                 let valStr = VBookDomainOverrideRegistry.rewriteString(
                     jsParamString(v),
@@ -1678,20 +1786,43 @@ enum VBookJSRuntime {
                 if k.caseInsensitiveCompare("Accept") == .orderedSame {
                     explicitScriptAccept = valStr
                 }
+                if k.caseInsensitiveCompare("User-Agent") == .orderedSame {
+                    explicitScriptUA = valStr
+                }
                 req.setValue(valStr, forHTTPHeaderField: k)
             }
-            if req.value(forHTTPHeaderField: "Referer") == nil, !effectiveBaseHost.isEmpty {
-                let targetHost = finalURL.host?.lowercased() ?? ""
+            let isTwimgHost = (hostLower == "twimg.com" || hostLower.hasSuffix(".twimg.com"))
+            if !isTwimgHost, req.value(forHTTPHeaderField: "Referer") == nil, !effectiveBaseHost.isEmpty {
                 let baseHostLower = URL(string: effectiveBaseHost)?.host?.lowercased() ?? ""
-                let isSameSite = !baseHostLower.isEmpty && (targetHost == baseHostLower || targetHost.hasSuffix("." + baseHostLower) || baseHostLower.hasSuffix("." + targetHost))
+                let isSameSite = !baseHostLower.isEmpty && (hostLower == baseHostLower || hostLower.hasSuffix("." + baseHostLower) || baseHostLower.hasSuffix("." + hostLower))
                 if isSameSite {
                     req.setValue(effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"), forHTTPHeaderField: "Referer")
                 }
             }
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            // Always pair synced WebView User-Agent with `cf_clearance` for the target host (overrides hardcoded script Chrome UAs!).
+            if isTwimgHost {
+                req.setValue(nil, forHTTPHeaderField: "Referer")
+                req.setValue(nil, forHTTPHeaderField: "Origin")
+            }
+
+            let liveStorageCookies = HTTPCookieStorage.shared.cookies(for: finalURL) ?? []
+            let hasCFClearance = liveStorageCookies.contains { c in
+                let n = c.name.lowercased()
+                return n == "cf_clearance" || n.hasPrefix("cf_chl") || n.hasPrefix("__ddg")
+            } || ((req.value(forHTTPHeaderField: "Cookie") ?? "").contains("cf_clearance="))
+            let explicitIsDesktopUA: Bool = {
+                guard let ua = explicitScriptUA else { return false }
+                return (ua.contains("Windows NT") || ua.contains("Macintosh; Intel") || ua.contains("X11; Linux"))
+                    && !ua.contains("Mobile/") && !ua.contains("iPhone")
+            }()
+
+            // Pair synced WebView User-Agent with `cf_clearance`, WITHOUT clobbering an explicit Desktop UA when no CF clearance exists (e.g. Youku SSR!).
             if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: finalURL.host), !syncedUA.isEmpty {
-                req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
+                if hasCFClearance || !explicitIsDesktopUA {
+                    req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
+                } else if let explicitScriptUA {
+                    req.setValue(explicitScriptUA, forHTTPHeaderField: "User-Agent")
+                }
             } else if req.value(forHTTPHeaderField: "User-Agent") == nil {
                 req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             }
@@ -1702,8 +1833,8 @@ enum VBookJSRuntime {
             }
             // Merge stored registry cookies + live HTTPCookieStorage (`cf_clearance`) + explicit script cookies without clobbering clearance!
             var mergedCookie = req.value(forHTTPHeaderField: "Cookie") ?? ""
-            if let cookies = HTTPCookieStorage.shared.cookies(for: finalURL), !cookies.isEmpty,
-               let storageHeader = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"], !storageHeader.isEmpty {
+            if !liveStorageCookies.isEmpty,
+               let storageHeader = HTTPCookie.requestHeaderFields(with: liveStorageCookies)["Cookie"], !storageHeader.isEmpty {
                 mergedCookie = mergeCookieHeader(mergedCookie, storageHeader)
             }
             if let explicitScriptCookie, !explicitScriptCookie.isEmpty {
@@ -1961,9 +2092,19 @@ enum VBookJSRuntime {
                 "bodyBase64": finalData.base64EncodedString()
             ]
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
-                let hasSetCookie = respHeaders["set-cookie"] != nil
-                if cacheableGET && !hasSetCookie && !finalLooksChallenge && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 2_500_000 {
-                    Self.fastFetchCacheStore(cacheKey, responseJSON: s)
+                inFlightPublishedJSON = s
+                let setCookieRaw = (respHeaders["set-cookie"] ?? "").lowercased()
+                let hasSetCookie = !setCookieRaw.isEmpty
+                let hasSensitiveAuthCookie = hasSetCookie && (
+                    setCookieRaw.contains("sess")
+                        || setCookieRaw.contains("token")
+                        || setCookieRaw.contains("auth")
+                        || setCookieRaw.contains("login")
+                        || setCookieRaw.contains("jwt")
+                        || setCookieRaw.contains("cf_clearance")
+                )
+                if cacheableGET && !hasSensitiveAuthCookie && !finalLooksChallenge && (200..<300).contains(status) && finalData.count > 0 && finalData.count <= 2_500_000 {
+                    Self.fastFetchCacheStore(cacheKey, responseJSON: s, ttl: hasSetCookie ? 10 : 45)
                 }
                 return s
             }
@@ -2895,10 +3036,75 @@ enum VBookJSRuntime {
         return VBookJSResult(ok: true, dataJSON: parsed, data2: nil, error: nil)
     }
 
-    // MARK: 45-Second Thread-Safe GET Response Cache & Embedded Media URL Extractor
+    // MARK: 45-Second Thread-Safe GET Response Cache, In-Flight Coalescer & Embedded Media URL Extractor
+
+    private final class InFlightFastFetchEntry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completedResult: String? = nil
+        private var finished = false
+        private var waiters: [DispatchSemaphore] = []
+
+        func addWaiter() -> DispatchSemaphore? {
+            lock.lock()
+            defer { lock.unlock() }
+            if finished { return nil }
+            let sem = DispatchSemaphore(value: 0)
+            waiters.append(sem)
+            return sem
+        }
+
+        func readResult() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return completedResult
+        }
+
+        func complete(with result: String?) {
+            lock.lock()
+            finished = true
+            completedResult = result
+            let pending = waiters
+            waiters.removeAll()
+            lock.unlock()
+            for sem in pending { sem.signal() }
+        }
+    }
+
+    private enum InFlightFastFetchDisposition {
+        case cached(String)
+        case wait(InFlightFastFetchEntry, DispatchSemaphore)
+        case leader(InFlightFastFetchEntry)
+    }
 
     private static let fastFetchCacheLock = NSLock()
     private static var fastFetchCache: [String: (json: String, expiresAt: Date)] = [:]
+    private static var inFlightFastFetches: [String: InFlightFastFetchEntry] = [:]
+
+    private static func acquireOrJoinInFlightGET(_ key: String) -> InFlightFastFetchDisposition {
+        fastFetchCacheLock.lock()
+        defer { fastFetchCacheLock.unlock() }
+        if let hit = fastFetchCache[key] {
+            if Date() < hit.expiresAt {
+                return .cached(hit.json)
+            }
+            fastFetchCache.removeValue(forKey: key)
+        }
+        if let existing = inFlightFastFetches[key], let sem = existing.addWaiter() {
+            return .wait(existing, sem)
+        }
+        let fresh = InFlightFastFetchEntry()
+        inFlightFastFetches[key] = fresh
+        return .leader(fresh)
+    }
+
+    private static func finishInFlightGET(_ key: String, entry: InFlightFastFetchEntry, result: String?) {
+        fastFetchCacheLock.lock()
+        if inFlightFastFetches[key] === entry {
+            inFlightFastFetches.removeValue(forKey: key)
+        }
+        fastFetchCacheLock.unlock()
+        entry.complete(with: result)
+    }
 
     static func clearFastFetchCache() {
         fastFetchCacheLock.lock()
@@ -2934,7 +3140,8 @@ enum VBookJSRuntime {
         return hit.json
     }
 
-    private static func fastFetchCacheStore(_ key: String, responseJSON: String) {
+    private static func fastFetchCacheStore(_ key: String, responseJSON: String, ttl: TimeInterval = 45) {
+        guard ttl > 0 else { return }
         fastFetchCacheLock.lock()
         defer { fastFetchCacheLock.unlock() }
         if fastFetchCache.count >= 120 {
@@ -2942,7 +3149,7 @@ enum VBookJSRuntime {
             fastFetchCache = fastFetchCache.filter { $0.value.expiresAt > now }
             if fastFetchCache.count >= 120 { fastFetchCache.removeAll(keepingCapacity: true) }
         }
-        fastFetchCache[key] = (responseJSON, Date().addingTimeInterval(45))
+        fastFetchCache[key] = (responseJSON, Date().addingTimeInterval(ttl))
     }
 
     private static let embeddedMediaURLRegex: NSRegularExpression? = try? NSRegularExpression(
@@ -4381,11 +4588,19 @@ enum VBookUpstreamEngine {
             let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(cacheKey: cKey, scope: scope, page: page - 1) {
                 prevCursor
             } else {
-                "\(page)"
+                page <= 1 ? "" : "\(page)"
             }
-            let res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, pageArg], overrideBaseHost: effectiveHost)
+            var res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, pageArg], overrideBaseHost: effectiveHost)
+            var items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+            if page <= 1 && items.isEmpty {
+                let retryOne = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, "1"], overrideBaseHost: effectiveHost)
+                let retryItems = stampDetailScheme(mapBookList(retryOne.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+                if !retryItems.isEmpty || (!res.ok && retryOne.ok) {
+                    res = retryOne
+                    items = retryItems
+                }
+            }
             await VBookHomeTabCache.shared.storeCursor(res.data2, cacheKey: cKey, scope: scope, page: page)
-            let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
             if !items.isEmpty {
                 registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
             }
@@ -4451,11 +4666,19 @@ enum VBookUpstreamEngine {
                 let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(cacheKey: cKey, scope: scope, page: page - 1) {
                     prevCursor
                 } else {
-                    "\(page)"
+                    page <= 1 ? "" : "\(page)"
                 }
-                let listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, pageArg], overrideBaseHost: effectiveHost)
+                var listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, pageArg], overrideBaseHost: effectiveHost)
+                var items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+                if page <= 1 && items.isEmpty {
+                    let retryOne = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, "1"], overrideBaseHost: effectiveHost)
+                    let retryItems = stampDetailScheme(mapBookList(retryOne.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+                    if !retryItems.isEmpty || (!listRes.ok && retryOne.ok) {
+                        listRes = retryOne
+                        items = retryItems
+                    }
+                }
                 await VBookHomeTabCache.shared.storeCursor(listRes.data2, cacheKey: cKey, scope: scope, page: page)
-                let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
                 if !items.isEmpty {
                     registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
                 }
@@ -4474,11 +4697,19 @@ enum VBookUpstreamEngine {
             let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(cacheKey: cKey, scope: scope, page: page - 1) {
                 prevCursor
             } else {
-                "\(page)"
+                page <= 1 ? "" : "\(page)"
             }
-            let listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", pageArg], overrideBaseHost: effectiveHost)
+            var listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", pageArg], overrideBaseHost: effectiveHost)
+            var items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+            if page <= 1 && items.isEmpty {
+                let retryOne = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", "1"], overrideBaseHost: effectiveHost)
+                let retryItems = stampDetailScheme(mapBookList(retryOne.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
+                if !retryItems.isEmpty || (!listRes.ok && retryOne.ok) {
+                    listRes = retryOne
+                    items = retryItems
+                }
+            }
             await VBookHomeTabCache.shared.storeCursor(listRes.data2, cacheKey: cKey, scope: scope, page: page)
-            let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
             if !items.isEmpty {
                 registerImageHostHeaders(items.compactMap(\.coverURL), refererBase: effectiveHost)
             }
@@ -4748,13 +4979,26 @@ enum VBookUpstreamEngine {
                         if rewrittenRowURL.hasPrefix("http://") || rewrittenRowURL.hasPrefix("https://") || rewrittenRowURL.contains("|") {
                             return rewrittenRowURL
                         }
+                        if rewrittenRowURL.hasPrefix("//") {
+                            return "\(rowOrigin?.scheme ?? tocPageURL?.scheme ?? "https"):\(rewrittenRowURL)"
+                        }
                         if rowHostStr == nil && !rewrittenRowURL.contains("/") && !rewrittenRowURL.contains(".") {
                             return rewrittenRowURL
                         }
-                        if !rewrittenRowURL.hasPrefix("/"),
-                           let tocPageURL,
-                           let rel = URL(string: rewrittenRowURL, relativeTo: tocPageURL)?.absoluteURL.absoluteString {
-                            return rel
+                        if !rewrittenRowURL.hasPrefix("/") {
+                            let firstSeg = rewrittenRowURL.split(separator: "/", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
+                            let refHost = (rowOrigin?.host ?? tocPageURL?.host)?.lowercased() ?? ""
+                            let bareRefHost = refHost.hasPrefix("www.") ? String(refHost.dropFirst(4)) : refHost
+                            let isBareDomainPrefix = (!bareRefHost.isEmpty && (firstSeg == refHost || firstSeg == bareRefHost || firstSeg == "www.\(bareRefHost)"))
+                                || (firstSeg.contains(".") && rewrittenRowURL.contains("/") && !firstSeg.hasSuffix(".html") && !firstSeg.hasSuffix(".htm") && !firstSeg.hasSuffix(".php"))
+                            if isBareDomainPrefix {
+                                let sch = rowOrigin?.scheme ?? tocPageURL?.scheme ?? "https"
+                                return "\(sch)://\(rewrittenRowURL)"
+                            }
+                            if let tocPageURL,
+                               let rel = URL(string: rewrittenRowURL, relativeTo: tocPageURL)?.absoluteURL.absoluteString {
+                                return rel
+                            }
                         }
                         return DynamicAPIMapper.resolveAssetURL(rewrittenRowURL, baseURL: nil, fallbackOrigin: rowOrigin ?? tocPageURL) ?? rewrittenRowURL
                     }()
@@ -5383,7 +5627,47 @@ enum VBookUpstreamEngine {
         let rawHTML: String? = {
             if let s = res.dataJSON.string, !s.isEmpty { return s }
             if let obj = res.dataJSON.object {
-                return obj["content"]?.string ?? obj["text"]?.string ?? obj["data"]?.string ?? obj["html"]?.string
+                if let textStr = obj["content"]?.string ?? obj["text"]?.string ?? obj["data"]?.string ?? obj["html"]?.string, !textStr.isEmpty {
+                    return textStr
+                }
+                if let arr = (obj["images"]?.array ?? obj["data"]?.array), !arr.isEmpty {
+                    let urls = arr.compactMap { $0.string ?? $0["url"]?.string ?? $0["src"]?.string ?? $0["link"]?.string }
+                    if !urls.isEmpty {
+                        return urls.map { "<p><img src=\"\($0)\" /></p>" }.joined(separator: "\n")
+                    }
+                }
+            }
+            if let arr = res.dataJSON.array, !arr.isEmpty {
+                let strings = arr.compactMap { item -> String? in
+                    if let s = item.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
+                    if let o = item.object,
+                       let u = (o["url"]?.string ?? o["src"]?.string ?? o["link"]?.string ?? o["content"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !u.isEmpty {
+                        return u
+                    }
+                    return nil
+                }
+                if !strings.isEmpty {
+                    let originURL = URL(string: chapURL) ?? URL(string: effectiveHost)
+                    var resolvedImgs: [String] = []
+                    let looksLikeImages = strings.allSatisfy { s in
+                        let low = s.lowercased()
+                        return low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("//")
+                            || low.range(of: #"\.(?:jpg|jpeg|png|webp|gif|avif)(?:\?|$)"#, options: .regularExpression) != nil
+                    }
+                    if looksLikeImages {
+                        for rawImg in strings {
+                            if let cleanImg = sanitizeVBookImageURL(rawImg, fallbackOrigin: originURL) {
+                                resolvedImgs.append(cleanImg)
+                            }
+                        }
+                        if !resolvedImgs.isEmpty {
+                            registerImageHostHeaders(resolvedImgs, refererBase: chapURL.hasPrefix("http") ? chapURL : effectiveHost)
+                            return resolvedImgs.map { "<p><img src=\"\($0)\" /></p>" }.joined(separator: "\n")
+                        }
+                    }
+                    return strings.joined(separator: "\n<br/>\n")
+                }
             }
             return nil
         }()
@@ -5408,6 +5692,9 @@ enum VBookUpstreamEngine {
     private static let novelStripNonContentTagRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?is)<(?:script|style|noscript|iframe)\b[^>]*>.*?</(?:script|style|noscript|iframe)>"#
     )
+    private static let novelInlineImgTagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)<img\b[^>]*?\b(?:data-src|src)\s*=\s*["'](https?://[^"'\s>]+)["'][^>]*>"#
+    )
     private static let novelBreakTagRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
     private static let novelHorizontalRuleRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)<hr\s*/?>"#)
     private static let novelCloseBlockTagRegex: NSRegularExpression? = try? NSRegularExpression(
@@ -5427,6 +5714,7 @@ enum VBookUpstreamEngine {
 
     static func formatNovelHTMLPreservingParagraphs(_ rawHTML: String) -> String {
         var s = replacingRegex(novelStripNonContentTagRegex, in: rawHTML, with: "")
+        s = replacingRegex(novelInlineImgTagRegex, in: s, with: "\n[MEINE_IMG]$1\n")
         s = replacingRegex(novelBreakTagRegex, in: s, with: "\n")
         s = replacingRegex(novelHorizontalRuleRegex, in: s, with: "\n\n")
         s = replacingRegex(novelCloseBlockTagRegex, in: s, with: "\n\n")
@@ -5490,6 +5778,36 @@ enum VBookUpstreamEngine {
         }
     }
 
+    static func unwrapDoubleM3U8ProxyAndPlayerURL(_ input: String) -> String {
+        var s = input
+        // 1) Unwrap 2048AI duplicate `/api/v1/m3u8/proxy?path=api%2Fv1%2Fm3u8%2Fproxy%3Fpath%3D...`
+        for _ in 0..<2 {
+            if let r = s.range(of: "/m3u8/proxy?path=", options: .caseInsensitive) {
+                let tail = String(s[r.upperBound...])
+                let decodedTail = tail.removingPercentEncoding ?? tail
+                if let innerRange = decodedTail.range(of: "m3u8/proxy?path=", options: .caseInsensitive) {
+                    let innerPath = String(decodedTail[innerRange.upperBound...])
+                    s = String(s[..<r.upperBound]) + innerPath
+                    continue
+                }
+            }
+            break
+        }
+        // 2) Unwrap HTML player wrapper `https://player.phimapi.com/player/?url=https://.../index.m3u8`
+        if let u = URL(string: s) {
+            let hostLow = (u.host ?? "").lowercased()
+            let pathLow = u.path.lowercased()
+            if (hostLow.hasPrefix("player.") || pathLow.contains("/player")),
+               let comps = URLComponents(url: u, resolvingAgainstBaseURL: false),
+               let inner = comps.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               (inner.lowercased().hasPrefix("https://") || inner.lowercased().hasPrefix("http://")),
+               inner.lowercased().contains(".m3u8") {
+                return inner
+            }
+        }
+        return s
+    }
+
     private static func cleanTrackURL(_ raw: String, effectiveHost: String = "") -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("@url:") {
@@ -5504,17 +5822,19 @@ enum VBookUpstreamEngine {
         } else if s.hasPrefix("/") && !s.hasPrefix("//") && !effectiveHost.isEmpty {
             s = LoadedVBookPackage.originOnly(effectiveHost) + s
         }
-        return s
+        return unwrapDoubleM3U8ProxyAndPlayerURL(s)
     }
 
     private static func isDirectPlayableMediaURL(_ raw: String) -> Bool {
         let lower = raw.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
         let noQuery = lower.components(separatedBy: "?").first?.components(separatedBy: "#").first ?? lower
+        if noQuery.contains("/player") || noQuery.contains("/embed") || noQuery.hasSuffix(".html") || noQuery.hasSuffix(".htm") {
+            return false
+        }
         let mediaExts = [".m3u8", ".mp4", ".m4v", ".mov", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".webm", ".ts", ".mpd"]
         if mediaExts.contains(where: { noQuery.hasSuffix($0) }) { return true }
-        if lower.contains(".m3u8?") || lower.contains(".m3u8&") || lower.contains(".mp4?") || lower.contains(".mp4&")
-            || lower.contains("/hls/") || lower.contains("format=m3u8") || lower.contains("type=m3u8")
+        if lower.contains("/m3u8/proxy") || lower.contains("/hls/") || lower.contains("format=m3u8") || lower.contains("type=m3u8")
             || lower.contains("mime=video") || lower.contains("mime=audio")
             || lower.contains("googlevideo.com/videoplayback") {
             return true
@@ -5526,7 +5846,7 @@ enum VBookUpstreamEngine {
         let lower = raw.lowercased()
         let markers = [
             "youtube.com/embed", "youtube-nocookie.com/embed", "youtu.be/",
-            "player.vimeo.com", "dailymotion.com/embed", "ok.ru/videoembed",
+            "player.vimeo.com", "dailymotion.com/embed", "dailymotion.com/player", "geo.dailymotion.com/player", "ok.ru/videoembed",
             "streamfree.", "vidsrc.", "2embed.", "multiembed.", "embedsoap.",
             "filemoon.", "dood.", "d000d.", "streamtape.", "voe.sx", "mixdrop.",
             "hydrax.", "abyss.to", "short.ink", "playhydrax."
@@ -5902,7 +6222,8 @@ enum VBookUpstreamEngine {
         let blockedTokens = [
             "facebook.com/plugins/like", "facebook.com/plugins/page", "googletagmanager", "doubleclick",
             "googlesyndication", "google.com/recaptcha", "challenges.cloudflare", "hcaptcha", "disqus",
-            "about:blank", "javascript:", "/ads", "banner", "popads", "adsterra", "bet88", "8xbet", "fb88",
+            "about:blank", "javascript:", "/ads", "banner", "popads", "adsterra", "whitetrafsa", "exoclick",
+            "trafficjunky", "juicyads", "tsyndicate", "magsrv", "realsrv", "bet88", "8xbet", "fb88",
             "kubet", "jun88", "new88", "789bet", "shbet", "f8bet", "go88", "sunwin", "1xbet", "okvip"
         ]
         for m in re.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
@@ -5943,6 +6264,41 @@ enum VBookUpstreamEngine {
         "thumbnails", "thumbnail", "chapters", "chapter", "metadata", "sprites", "sprite"
     ]
 
+    private static let dailymotionVideoIDRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:geo\.)?dailymotion\.com/(?:player/[^?#]*\?(?:[^#]*&)?video=|embed/video/|video/)([A-Za-z0-9]+)"#,
+        options: [.caseInsensitive]
+    )
+
+    static func resolveDailymotionMetadataHLS(from rawURL: String) async -> String? {
+        guard rawURL.lowercased().contains("dailymotion.com"),
+              let rx = dailymotionVideoIDRegex else { return nil }
+        let ns = rawURL as NSString
+        guard let m = rx.firstMatch(in: rawURL, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1 else { return nil }
+        let vid = ns.substring(with: m.range(at: 1))
+        guard !vid.isEmpty,
+              let metaURL = URL(string: "https://www.dailymotion.com/player/metadata/video/\(vid)") else { return nil }
+        var req = URLRequest(url: metaURL)
+        req.timeoutInterval = 6.0
+        req.setValue("https://www.dailymotion.com/", forHTTPHeaderField: "Referer")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let root = JSONValue.decodeFast(from: data),
+              let qualities = root["qualities"]?.object else { return nil }
+        for tier in ["auto", "1080", "720", "480", "380"] {
+            if let arr = qualities[tier]?.array {
+                for entry in arr {
+                    if let u = entry["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       u.lowercased().hasPrefix("http") {
+                        return u
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     private static func resolveTracksCore(
         pkg: LoadedVBookPackage,
         zipURL: String,
@@ -5968,8 +6324,21 @@ enum VBookUpstreamEngine {
             return nil
         }
 
+        func sanitizeStreamHeaders(_ hdrs: [String: String], forStreamURL rawStreamURL: String) -> [String: String] {
+            guard let host = URL(string: rawStreamURL)?.host,
+                  CloudHTTPAuthRegistry.requiresNoRefererHost(host) else {
+                return hdrs
+            }
+            var filtered = hdrs
+            for k in Array(filtered.keys) where k.caseInsensitiveCompare("Referer") == .orderedSame || k.caseInsensitiveCompare("Origin") == .orderedSame {
+                filtered.removeValue(forKey: k)
+            }
+            return filtered
+        }
+
         func extractHeaders(from obj: [String: JSONValue]) -> [String: String] {
             var out: [String: String] = [:]
+            let hasExplicitHeadersObject = (obj["headers"]?.object != nil)
             if let hdrs = obj["headers"]?.object {
                 for (k, v) in hdrs {
                     if let s = v.stringified, !s.isEmpty {
@@ -5981,13 +6350,73 @@ enum VBookUpstreamEngine {
                     }
                 }
             }
-            if out["Referer"] == nil, let host = obj["host"]?.string, host.hasPrefix("http") {
-                let rwHost = VBookDomainOverrideRegistry.rewriteString(host, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
-                out["Referer"] = rwHost.hasSuffix("/") ? rwHost : (rwHost + "/")
-            } else if out["Referer"] == nil, !effectiveHost.isEmpty {
-                out["Referer"] = effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/")
+            if !hasExplicitHeadersObject {
+                if out["Referer"] == nil, let host = obj["host"]?.string, host.hasPrefix("http") {
+                    let rwHost = VBookDomainOverrideRegistry.rewriteString(host, originalBaseHost: pkg.baseHost, effectiveBaseHost: effectiveHost)
+                    out["Referer"] = rwHost.hasSuffix("/") ? rwHost : (rwHost + "/")
+                } else if out["Referer"] == nil, !effectiveHost.isEmpty {
+                    out["Referer"] = effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/")
+                }
             }
             return out
+        }
+
+        func synthesizeDemuxedAudioMasterPlaylistIfPresent(videoStream: String, obj: [String: JSONValue]) -> String? {
+            let cleanVideo = cleanTrackURL(videoStream, effectiveHost: effectiveHost)
+            guard cleanVideo.lowercased().hasPrefix("http://") || cleanVideo.lowercased().hasPrefix("https://"),
+                  isDirectPlayableMediaURL(cleanVideo),
+                  cleanVideo.lowercased().contains(".m3u8") else {
+                return nil
+            }
+            struct AudioRendition {
+                let url: String
+                let name: String
+                let lang: String
+                let isPreferredDefault: Bool
+            }
+            var renditions: [AudioRendition] = []
+            var seenAudioURLs = Set<String>()
+
+            func ingestAudioNode(_ node: JSONValue) {
+                switch node {
+                case .string(let s):
+                    let cu = cleanTrackURL(s, effectiveHost: effectiveHost)
+                    guard cu.lowercased().hasPrefix("http"), seenAudioURLs.insert(cu).inserted else { return }
+                    renditions.append(AudioRendition(url: cu, name: "Âm thanh gốc", lang: "und", isPreferredDefault: false))
+                case .object(let d):
+                    let rawU = d["url"]?.string ?? d["file"]?.string ?? d["src"]?.string ?? d["data"]?.string ?? ""
+                    let cu = cleanTrackURL(rawU, effectiveHost: effectiveHost)
+                    guard cu.lowercased().hasPrefix("http"), seenAudioURLs.insert(cu).inserted else { return }
+                    let rawLang = (d["lang"]?.string ?? d["language"]?.string ?? d["code"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let langLow = rawLang.lowercased()
+                    let rawName = (d["title"]?.string ?? d["label"]?.string ?? d["name"]?.string ?? rawLang).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanName = (rawName.isEmpty ? "Track \(renditions.count + 1)" : rawName)
+                        .replacingOccurrences(of: "\"", with: "'")
+                    let cleanLang = (rawLang.isEmpty ? "und" : rawLang)
+                        .replacingOccurrences(of: "\"", with: "")
+                    let isVi = langLow.hasPrefix("vi") || cleanName.lowercased().contains("việt") || cleanName.lowercased().contains("viet")
+                    let declaredDefault = (d["default"]?.bool == true)
+                    renditions.append(AudioRendition(url: cu, name: cleanName, lang: cleanLang, isPreferredDefault: isVi || declaredDefault))
+                case .array(let arr):
+                    for item in arr { ingestAudioNode(item) }
+                default:
+                    break
+                }
+            }
+
+            if let single = obj["audio"] { ingestAudioNode(single) }
+            if let multi = obj["audios"] { ingestAudioNode(multi) }
+            guard !renditions.isEmpty else { return nil }
+
+            let defaultIndex = renditions.firstIndex(where: { $0.isPreferredDefault }) ?? 0
+            var lines: [String] = ["#EXTM3U", "#EXT-X-VERSION:4"]
+            for (idx, r) in renditions.enumerated() {
+                let defFlag = (idx == defaultIndex) ? "YES" : "NO"
+                lines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"\(r.name)\",LANGUAGE=\"\(r.lang)\",DEFAULT=\(defFlag),AUTOSELECT=YES,URI=\"\(r.url)\"")
+            }
+            lines.append("#EXT-X-STREAM-INF:BANDWIDTH=2800000,AUDIO=\"aud\"")
+            lines.append(cleanVideo)
+            return lines.joined(separator: "\n")
         }
 
         func extractSubtitles(from obj: [String: JSONValue]) {
@@ -6066,7 +6495,8 @@ enum VBookUpstreamEngine {
             }
         }
 
-        func registerHeaders(_ hdrs: [String: String], for streamURL: String) {
+        func registerHeaders(_ rawHdrs: [String: String], for streamURL: String) {
+            let hdrs = sanitizeStreamHeaders(rawHdrs, forStreamURL: streamURL)
             guard !hdrs.isEmpty else { return }
             mirrorHeaders[streamURL] = hdrs
             let prefix = originPrefix(for: streamURL) ?? streamURL
@@ -6130,8 +6560,9 @@ enum VBookUpstreamEngine {
                     ?? parsed["url"]?.string.map { cleanTrackURL($0, effectiveHost: effectiveHost) }
                 let jsonHost = parsed["host"]?.string ?? base
                 if let embed, isDirectPlayableMediaURL(embed) && (html == nil || html!.isEmpty) {
-                    if resolvedURLs.isEmpty && !headers.isEmpty { firstHeaders = headers }
-                    registerHeaders(headers, for: embed)
+                    let effHdrs = sanitizeStreamHeaders(headers, forStreamURL: embed)
+                    if resolvedURLs.isEmpty && !effHdrs.isEmpty { firstHeaders = effHdrs }
+                    registerHeaders(effHdrs, for: embed)
                     if !resolvedURLs.contains(embed) { resolvedURLs.append(embed) }
                     return
                 }
@@ -6167,6 +6598,16 @@ enum VBookUpstreamEngine {
                 return
             }
 
+            // 4) Unwrap Dailymotion player/embed (`geo.dailymotion.com/player/...?video=<id>`) natively before WebView fallback (HHHTQ!)
+            if rewrittenURL.lowercased().contains("dailymotion.com/"),
+               let dmHLS = await Self.resolveDailymotionMetadataHLS(from: rewrittenURL) {
+                let dmHdrs = ["Referer": "https://www.dailymotion.com/", "User-Agent": LiveMangaSourceEngine.browserUA]
+                if resolvedURLs.isEmpty { firstHeaders = dmHdrs }
+                registerHeaders(dmHdrs, for: dmHLS)
+                if !resolvedURLs.contains(dmHLS) { resolvedURLs.append(dmHLS) }
+                return
+            }
+
             let pluginTypeLower = (pkg.manifest.metadata.type ?? "").lowercased()
             let isAudioPlugin = ["audio", "music", "podcast", "radio", "novel_audio"].contains(pluginTypeLower)
             let isAudioDeclaredType = ["audio", "mp3", "aac", "flac", "m4a", "ogg", "opus", "wav"].contains(lowerType)
@@ -6183,10 +6624,11 @@ enum VBookUpstreamEngine {
                 ))
                 return
             }
-            if resolvedURLs.isEmpty && !headers.isEmpty {
-                firstHeaders = headers
+            let effectiveHeaders = sanitizeStreamHeaders(headers, forStreamURL: rewrittenURL)
+            if resolvedURLs.isEmpty && !effectiveHeaders.isEmpty {
+                firstHeaders = effectiveHeaders
             }
-            registerHeaders(headers, for: rewrittenURL)
+            registerHeaders(effectiveHeaders, for: rewrittenURL)
             if !resolvedURLs.contains(rewrittenURL) {
                 resolvedURLs.append(rewrittenURL)
             }
@@ -6213,7 +6655,7 @@ enum VBookUpstreamEngine {
             var precomputedResults: [Int: VBookJSResult] = [:]
             if let trackFile {
                 let scriptInputs: [(offset: Int, arg: String)] = batchSlice.compactMap { offset, tr in
-                    let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
+                    let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "link", "embed", "data"]) ?? tr.string ?? ""
                     let trackData = serializeTrackParam(tr["data"]) ?? tr.stringified ?? directTrackURL
                     let trimmed = trackData.trimmingCharacters(in: .whitespacesAndNewlines)
                     return trimmed.isEmpty ? nil : (offset, trackData)
@@ -6257,7 +6699,7 @@ enum VBookUpstreamEngine {
                 if let trObj = tr.object { extractSubtitles(from: trObj) }
                 let trackTitle = (tr["title"]?.string ?? tr["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let serverLabel = (trackTitle?.isEmpty == false) ? trackTitle! : "Server \(idx + 1)"
-                let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "data"]) ?? tr.string ?? ""
+                let directTrackURL = firstTrackString(in: tr, keys: ["url", "file", "src", "link", "embed", "data"]) ?? tr.string ?? ""
                 let trackData = serializeTrackParam(tr["data"]) ?? tr.stringified ?? directTrackURL
                 let trType = tr["type"]?.string
                 guard !trackData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
@@ -6271,8 +6713,9 @@ enum VBookUpstreamEngine {
                         extractSubtitles(from: obj)
                         let hdrs = extractHeaders(from: obj)
                         let hostHint = obj["host"]?.string
-                        if let stream = firstTrackString(in: trRes.dataJSON, keys: ["data", "url", "file", "src"]) {
-                            await recordResolved(rawData: stream, headers: hdrs, declaredType: obj["type"]?.string ?? trType, hostHint: hostHint, title: serverLabel)
+                        if let stream = firstTrackString(in: trRes.dataJSON, keys: ["data", "url", "file", "src", "link", "embed"]) {
+                            let effectiveStream = synthesizeDemuxedAudioMasterPlaylistIfPresent(videoStream: stream, obj: obj) ?? stream
+                            await recordResolved(rawData: effectiveStream, headers: hdrs, declaredType: obj["type"]?.string ?? trType, hostHint: hostHint, title: serverLabel)
                             handledByTrackScript = true
                         } else if let nestedArr = obj["data"]?.array ?? obj["tracks"]?.array ?? obj["sources"]?.array {
                             for (nIdx, item) in nestedArr.enumerated() {
@@ -6282,8 +6725,9 @@ enum VBookUpstreamEngine {
                                 if let itemObj = item.object { extractSubtitles(from: itemObj) }
                                 let itemHdrs = item.object.map(extractHeaders) ?? hdrs
                                 let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
-                                if let s = item.string ?? firstTrackString(in: item, keys: ["data", "url", "file", "src"]) {
-                                    await recordResolved(rawData: s, headers: itemHdrs.isEmpty ? hdrs : itemHdrs, declaredType: item["type"]?.string ?? obj["type"]?.string, hostHint: item["host"]?.string ?? hostHint, title: nTitle)
+                                if let s = item.string ?? firstTrackString(in: item, keys: ["data", "url", "file", "src", "link", "embed"]) {
+                                    let effectiveS = item.object.flatMap { synthesizeDemuxedAudioMasterPlaylistIfPresent(videoStream: s, obj: $0) } ?? s
+                                    await recordResolved(rawData: effectiveS, headers: itemHdrs.isEmpty ? hdrs : itemHdrs, declaredType: item["type"]?.string ?? obj["type"]?.string, hostHint: item["host"]?.string ?? hostHint, title: nTitle)
                                     handledByTrackScript = true
                                 }
                             }
@@ -6296,8 +6740,9 @@ enum VBookUpstreamEngine {
                             if let itemObj = item.object { extractSubtitles(from: itemObj) }
                             let hdrs = item.object.map(extractHeaders) ?? [:]
                             let nTitle = item["title"]?.string ?? "\(serverLabel) #\(nIdx + 1)"
-                            if let s = item.string ?? firstTrackString(in: item, keys: ["data", "url", "file", "src"]) {
-                                await recordResolved(rawData: s, headers: hdrs, declaredType: item["type"]?.string ?? trType, hostHint: item["host"]?.string, title: nTitle)
+                            if let s = item.string ?? firstTrackString(in: item, keys: ["data", "url", "file", "src", "link", "embed"]) {
+                                let effectiveS = item.object.flatMap { synthesizeDemuxedAudioMasterPlaylistIfPresent(videoStream: s, obj: $0) } ?? s
+                                await recordResolved(rawData: effectiveS, headers: hdrs, declaredType: item["type"]?.string ?? trType, hostHint: item["host"]?.string, title: nTitle)
                                 handledByTrackScript = true
                             }
                         }

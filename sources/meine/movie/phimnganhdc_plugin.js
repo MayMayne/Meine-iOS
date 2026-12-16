@@ -842,8 +842,8 @@ function parseDetailResponse(html, url) {
             }
         }
 
-        // 4. Fallback sang server chính (ưu tiên TikTok edgeplayer / HDC / StreamC) chạy qua cơ chế sniffer / webview player
-        var chosen = tiktokCandidate || hdcCandidate || streamcCandidate || otherCandidate;
+        // 4. Fallback sang server chính (ưu tiên TikTok edgeplayer / StreamC / Other trước play.streamxemphimhd.site bị 403)
+        var chosen = tiktokCandidate || streamcCandidate || otherCandidate || hdcCandidate;
         if (chosen) {
             var targetUrl = chosen.link;
             if (chosen === tiktokCandidate && tkInfo && tkInfo.edgeUrl) {

@@ -316,23 +316,14 @@ function hh3dRangeM3u8(manifestText) {
     var out = [];
     for (var j = 0; j < lines.length; j++) {
         var l = lines[j];
-        if (l.indexOf("#EXT-X-VERSION") === 0) {
-            out.push("#EXT-X-VERSION:4");
-            continue;
-        }
         if (l && l.charAt(0) !== "#" && /^https?:/i.test(l)) {
             var segUrl = l.replace(/\s+$/, "");
-            out.push("#EXT-X-BYTERANGE:20000000@" + HH3D_SEG_OFFSET);
-            out.push(hh3dProxySeg(segUrl));
+            out.push(segUrl);
             continue;
         }
         out.push(l);
     }
-    var res = out.join("\n");
-    if (res.indexOf("#EXT-X-VERSION") < 0) {
-        res = res.replace("#EXTM3U", "#EXTM3U\n#EXT-X-VERSION:4");
-    }
-    return res;
+    return out.join("\n");
 }
 
 // =============================================================================

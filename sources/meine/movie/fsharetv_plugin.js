@@ -102,33 +102,50 @@ function fsResolvePlayable(url, referer) {
     if (!url) return url;
     if (!/^https?:\/\/fsharetv\.com\/api\/media\//i.test(url)) return url;
     var ref = referer || (FS_BASE + "/");
-    // Resolve /api/media/... 302 redirect once in JS so iOS AVPlayer plays the final CDN URL
-    // directly with Referer intact (avoids cross-domain 302 Referer stripping).
     if (typeof httpRequest === "function") {
         try {
-            var hr = httpRequest(url, {
-                method: "HEAD",
+            var gr = httpRequest(url, {
+                method: "GET",
+                redirect: "manual",
                 headers: {
                     "User-Agent": FS_UA,
                     "Referer": ref,
-                    "Origin": FS_BASE
+                    "Origin": FS_BASE,
+                    "Range": "bytes=0-0"
                 },
                 timeout: 12000
             });
-            var resolved = (hr && (hr.finalUrl || hr.url)) ? String(hr.finalUrl || hr.url) : "";
+            var loc = "";
+            if (gr && gr.headers) {
+                loc = gr.headers["Location"] || gr.headers["location"] || "";
+            }
+            var resolved = loc || ((gr && (gr.finalUrl || gr.url)) ? String(gr.finalUrl || gr.url) : "");
             if (resolved && /^https?:\/\//i.test(resolved) && !/^https?:\/\/fsharetv\.com\/api\/media\//i.test(resolved)) {
                 fsLog("resolved CDN: " + resolved.slice(0, 90));
                 return resolved;
             }
-        } catch (eH) {
-            fsLog("HEAD resolve err: " + eH.message);
+        } catch (eG) {
+            fsLog("GET range resolve err: " + eG.message);
         }
+        try {
+            var grFollow = httpRequest(url, {
+                method: "GET",
+                headers: {
+                    "User-Agent": FS_UA,
+                    "Referer": ref,
+                    "Origin": FS_BASE,
+                    "Range": "bytes=0-0"
+                },
+                timeout: 12000
+            });
+            var resolved2 = (grFollow && (grFollow.finalUrl || grFollow.url)) ? String(grFollow.finalUrl || grFollow.url) : "";
+            if (resolved2 && /^https?:\/\//i.test(resolved2) && !/^https?:\/\/fsharetv\.com\/api\/media\//i.test(resolved2)) {
+                fsLog("resolved CDN (follow): " + resolved2.slice(0, 90));
+                return resolved2;
+            }
+        } catch (eF) {}
     }
-    return FS_WORKER
-        + "?url=" + encodeURIComponent(url)
-        + "&referer=" + encodeURIComponent(ref)
-        + "&origin=" + encodeURIComponent(FS_BASE)
-        + "&ua=" + encodeURIComponent(FS_UA);
+    return url;
 }
 
 function fsAbs(u) {
@@ -507,7 +524,7 @@ function parseDetailResponse(raw, url, datasend) {
         var apiUrl = FS_BASE + "/api/file/" + d.fileId + "/source?trailer="
             + encodeURIComponent(d.trailer || "") + "&type=watch";
         var referer = FS_BASE + "/movie/" + (d.slug || "");
-        var body = fsWorkerGet(apiUrl, referer);
+        var body = fsGet(apiUrl, true, referer) || fsWorkerGet(apiUrl, referer);
         var j = fsJson(body);
         var file = (j.data && j.data.file) || {};
         var sources = file.sources || [];

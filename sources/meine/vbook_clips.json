@@ -99,7 +99,7 @@
     {
       "name": "AVDB",
       "author": "ustaezav",
-      "path": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/plugin.zip",
+      "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/avdb.zip",
       "version": 2,
       "source": "https://avdbapi.com",
       "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/icon.png",

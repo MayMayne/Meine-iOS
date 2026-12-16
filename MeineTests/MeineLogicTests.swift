@@ -12963,5 +12963,150 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(MeineFastCDN.isHTTP3CapableHost("cdn.jsdelivr.net"))
         XCTAssertFalse(MeineFastCDN.isHTTP3CapableHost("phimapi.com"))
     }
+
+    // MARK: - Meine v5.56 Tests (ThermalGovernor, PBKDF2-SHA512-999, Duet Lyrics Spacing, JMComic Strips, Frame-0 SWR)
+
+    func testV556ThermalDecryptorsLyricsAndFrameZeroCacheSWR() async throws {
+        // 1) ThermalGovernor tier ordering & Low Power Mode escalation
+        XCTAssertLessThan(ThermalGovernor.Tier.nominal, ThermalGovernor.Tier.moderate)
+        XCTAssertLessThan(ThermalGovernor.Tier.moderate, ThermalGovernor.Tier.throttled)
+        XCTAssertLessThan(ThermalGovernor.Tier.throttled, ThermalGovernor.Tier.critical)
+        XCTAssertEqual(ThermalGovernor.Tier.compute(thermalState: .nominal, isLowPowerMode: false), .nominal)
+        XCTAssertEqual(ThermalGovernor.Tier.compute(thermalState: .nominal, isLowPowerMode: true), .moderate)
+        XCTAssertEqual(ThermalGovernor.Tier.compute(thermalState: .serious, isLowPowerMode: false), .throttled)
+        XCTAssertEqual(ThermalGovernor.Tier.compute(thermalState: .critical, isLowPowerMode: true), .critical)
+
+        // 2) HLSAdCleaner path-based isHLSURL rejects HTML player wrappers carrying `?url=...m3u8`,
+        //    and LocalMediaHeaderProxy strips post-IEND PNG-disguised MPEG-TS segments natively
+        let wrapperURL = try XCTUnwrap(URL(string: "https://player.phimapi.com/player/?url=https://s2.phim1280.tv/20260401/abc/index.m3u8"))
+        let realHLSURL = try XCTUnwrap(URL(string: "https://s2.phim1280.tv/20260401/abc/index.m3u8?token=123"))
+        XCTAssertFalse(HLSAdCleaner.isHLSURL(wrapperURL), "HTML player wrapper must NOT be classified as a raw HLS playlist")
+        XCTAssertTrue(HLSAdCleaner.isHLSURL(realHLSURL))
+
+        var pngDisguisedTS = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        pngDisguisedTS.append(Data(repeating: 0x00, count: 48))
+        // Minimal PNG IEND chunk (length 0 + "IEND" + CRC 4 bytes) -> total PNG header = 68 bytes
+        pngDisguisedTS.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82])
+        let pngHeaderLen = pngDisguisedTS.count
+        for _ in 0..<5 {
+            var pkt = [UInt8](repeating: 0xFF, count: 188)
+            pkt[0] = 0x47
+            pngDisguisedTS.append(contentsOf: pkt)
+        }
+        let detectedSlice = LocalMediaHeaderProxy.detectDisguisedMPEGTSSlice(in: pngDisguisedTS)
+        XCTAssertEqual(detectedSlice?.offset, pngHeaderLen)
+
+        // 3) JMComic (`18comic`) `#meine_jm_strips=10` fragment split & full-height strip geometry
+        let jmAttached = CuuTruyenDRMDescrambler.attachDRM("jm_strips:10", to: "https://cdn-msp.18comic.vip/media/photos/420000/00005.webp")
+        XCTAssertTrue(jmAttached.hasSuffix("#meine_jm_strips=10"))
+        let jmSplit = CuuTruyenDRMDescrambler.splitURLAndDRM(jmAttached)
+        XCTAssertEqual(jmSplit.cleanURL, "https://cdn-msp.18comic.vip/media/photos/420000/00005.webp")
+        XCTAssertEqual(jmSplit.drmDataBase64, "jm_strips:10")
+        let jmStrips = CuuTruyenDRMDescrambler.decodeJMStrips(segments: 10, imageHeight: 1505)
+        XCTAssertEqual(jmStrips.count, 10)
+        XCTAssertEqual(jmStrips.reduce(0) { $0 + $1.height }, 1505, "Reassembled JMComic strips must preserve 100% pixel height")
+
+        // 4) LyricParser multi-person ELRC (`v2:`), Vietnamese monosyllable spacing (`xa rời`), `<tt` guard, & QQQRCDecryptor safety
+        let duetELRC = """
+        [00:12.00]v2: <00:12.00>câu <00:12.40>xa<00:12.80>rời
+        [00:15.00]<00:15.00>attention <00:15.60>please
+        """
+        let parsedLyrics = LyricParser.parse(duetELRC)
+        XCTAssertEqual(parsedLyrics.count, 2)
+        XCTAssertEqual(parsedLyrics[0].agentRole, .secondary)
+        XCTAssertFalse(parsedLyrics[0].text.lowercased().hasPrefix("v2:"))
+        XCTAssertEqual(parsedLyrics[0].words.map(\.text), ["câu", "xa", "rời"])
+        XCTAssertTrue(parsedLyrics[0].words[0].hasTrailingSpace)
+        XCTAssertTrue(parsedLyrics[0].words[1].hasTrailingSpace, "Adjacent Vietnamese syllables without source space must inject trailing word space")
+        XCTAssertEqual(parsedLyrics[0].text, "câu xa rời")
+        XCTAssertEqual(parsedLyrics[1].text, "attention please", "Words containing 'tt' like 'attention' must never misroute ELRC into XML TTML parser")
+        XCTAssertNil(QQQRCDecryptor.decryptHexQRC("not-valid-hex"))
+        XCTAssertNil(QQQRCDecryptor.decryptHexQRC("00112233"))
+
+        // 5) VaxJSRuntime PBKDF2-HMAC-SHA512 (999 iterations) CryptoJS JSON decryption & commented-decoy exclusion
+        let baprangPayload = #"{"ciphertext":"qHKRymVBEUioNDH1phMnDG/2vi8N1rdmHKEBscudk0gwqwbH5pPNY1DuqV3ydzSc","iv":"1112131415161718191a1b1c1d1e1f20","salt":"0102030405060708"}"#
+        let decryptedBaprang = VaxJSRuntime.cryptoJSAesDecrypt(passphrase: "baprang-secret-2026", payload: baprangPayload)
+        XCTAssertEqual(decryptedBaprang, "https://cdn.baprang1.com/hls/ep1/master.m3u8")
+
+        let decoyHTML = """
+        <script>
+        //{file: "https://www.baprang1.com/2s_2026.m3u8"}
+        /* var fake = "https://cdn.example.com/commented_out.m3u8"; */
+        var realSource = { file: "https://ibyteimg.example.com/vod/real_episode.m3u8" };
+        </script>
+        """
+        let extractedStream = UniversalNativeStreamDecryptor.extractPlayableStreamFromHTML(
+            decoyHTML,
+            pageURL: URL(string: "https://www.baprang1.com/xem-phim/test-tap-1")
+        )
+        XCTAssertEqual(extractedStream?.streamURL, "https://ibyteimg.example.com/vod/real_episode.m3u8")
+
+        // 6) VBook double-proxy/player unwrapping, canonical fixed Meine zip URLs, & same-registrable-domain redirect guard
+        let doubleProxied = "https://proxy.2048ai.net/m3u8?url=https%3A%2F%2Fplayer.phimapi.com%2Fplayer%2F%3Furl%3Dhttps%253A%252F%252Fs2.phim1280.tv%252Fvod%252Fmaster.m3u8"
+        XCTAssertEqual(
+            VBookUpstreamEngine.unwrapDoubleM3U8ProxyAndPlayerURL(doubleProxied),
+            "https://s2.phim1280.tv/vod/master.m3u8"
+        )
+        XCTAssertEqual(
+            VBookPackageStore.canonicalFixedMeineZipURL(for: "https://raw.githubusercontent.com/someone/vbook-ext/main/youku/plugin.zip"),
+            "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/youku.zip"
+        )
+        XCTAssertEqual(
+            VBookDomainOverrideRegistry.registrableRootDomain("www.youku.tv"),
+            VBookDomainOverrideRegistry.registrableRootDomain("m.youku.tv")
+        )
+
+        // 7) Synchronous Frame-0 peekSync L1 RAM + Disk SWR recovery on BrowsePageCache & WorkDetailCache
+        let testSourceRaw = "meine.v556.swr.test.\(UUID().uuidString)"
+        let testSourceID = SourceID(rawValue: testSourceRaw)
+        let sampleItem = CatalogItem(
+            id: "ep-1",
+            title: "Tập 1",
+            subtitle: "Vietsub",
+            kind: .cinema,
+            symbol: "film",
+            streamURL: "https://cdn.example.com/ep1.m3u8",
+            detailURL: "https://example.com/phim/test"
+        )
+        let sampleWork = CatalogWorkGrouper.buildWork(from: [sampleItem], sourceID: testSourceID)
+
+        await BrowsePageCache.shared.set(
+            sourceID: testSourceRaw,
+            upstreamID: "up1",
+            sort: .popular,
+            genreSlug: nil,
+            includeNSFW: false,
+            items: [sampleItem],
+            works: [sampleWork],
+            hasNextPage: true,
+            persistSync: true
+        )
+        XCTAssertEqual(
+            BrowsePageCache.shared.peekSync(sourceID: testSourceRaw, upstreamID: "up1", sort: .popular, genreSlug: nil, includeNSFW: false)?.page.items.first?.id,
+            "ep-1"
+        )
+        await BrowsePageCache.shared.clearMemoryOnly()
+        let diskRecoveredBrowse = BrowsePageCache.shared.peekSync(
+            sourceID: testSourceRaw,
+            upstreamID: "up1",
+            sort: .popular,
+            genreSlug: nil,
+            includeNSFW: false
+        )
+        XCTAssertEqual(diskRecoveredBrowse?.page.items.first?.id, "ep-1", "peekSync must recover warm browse page from disk after cold launch / RAM clear")
+        await BrowsePageCache.shared.clear(sourceID: testSourceRaw)
+
+        let detailKey = UpstreamRunner.workDetailCacheKey(sourceID: testSourceID, work: sampleWork)
+        await WorkDetailCache.shared.set(detailKey, work: sampleWork, persistSync: true)
+        XCTAssertEqual(WorkDetailCache.shared.peekSync(detailKey)?.work.id, sampleWork.id)
+        await WorkDetailCache.shared.clearMemoryOnly()
+        XCTAssertEqual(
+            WorkDetailCache.shared.peekSync(detailKey)?.work.id,
+            sampleWork.id,
+            "WorkDetailCache.peekSync must recover persisted episodes synchronously on Frame 0"
+        )
+        await WorkDetailCache.shared.clear(sourceID: testSourceRaw)
+    }
 }
+
 

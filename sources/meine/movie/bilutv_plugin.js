@@ -517,16 +517,35 @@ function parseDetailResponse(html, url) {
     }
 }
 
+function _biluUnwrapPlayer(rawU) {
+    var s = String(rawU || "").trim();
+    var ref = "";
+    var qm = s.match(/^(https?:\/\/[^\/?#]+)\/[^?#]*?(?:player|embed)[^?#]*\?(?:[^#]*&)?url=(https?(?:%3A%2F%2F|:\/\/)[^&#]+)/i);
+    if (qm && qm[2]) {
+        ref = qm[1] + "/";
+        try { s = decodeURIComponent(qm[2]); } catch (e) { s = qm[2]; }
+    }
+    return { url: s, referer: ref };
+}
+
+function _biluIsDirectHlsPath(u) {
+    var pathOnly = String(u || "").split("?")[0].split("#")[0];
+    return /\.m3u8$/i.test(pathOnly);
+}
+
 function parseEmbedResponse(html, url) {
     log("parseEmbedResponse[url]: \n" + url);
     try {
-        if (url.toLowerCase().includes(".m3u8")) {
+        var unw0 = _biluUnwrapPlayer(url);
+        if (_biluIsDirectHlsPath(unw0.url)) {
+            var ref0 = unw0.referer || (BASEURL + "/");
             return JSON.stringify({
-                "url": url,
+                "url": unw0.url,
                 "isEmbed": false,
                 "mimeType": "application/x-mpegURL",
                 "headers": {
-                    "Referer": BASEURL,
+                    "Referer": ref0,
+                    "Origin": ref0.replace(/\/$/, ""),
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 },
                 "subtitles": []
@@ -554,6 +573,11 @@ function parseEmbedResponse(html, url) {
                     "src") || "";
             }
 
+            var unw = _biluUnwrapPlayer(streamUrl);
+            streamUrl = unw.url;
+            var streamReferer = unw.referer || (BASEURL + "/");
+            var streamOrigin = streamReferer.replace(/\/$/, "");
+
             log("parseEmbedResponse[url]: \n" + streamUrl);
 
             var checkepi = "false";
@@ -570,14 +594,14 @@ function parseEmbedResponse(html, url) {
             }
             var customJs = textJS(typevideo, checkepi, url, streamUrl);
 
-            if ($type == "m3u8" || /\.m3u8(\?|$)/i.test(String(streamUrl || ""))) {
+            if (_biluIsDirectHlsPath(streamUrl)) {
                 return JSON.stringify({
                     "url": streamUrl,
                     "isEmbed": false,
                     "mimeType": "application/x-mpegURL",
                     "headers": {
-                        "Referer": BASEURL + "/",
-                        "Origin": BASEURL,
+                        "Referer": streamReferer,
+                        "Origin": streamOrigin,
                         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
                     },
                     "subtitles": []
@@ -587,8 +611,8 @@ function parseEmbedResponse(html, url) {
                     "url": streamUrl,
                     "isEmbed": true,
                     "headers": {
-                        "Referer": BASEURL + "/",
-                        "Origin": BASEURL,
+                        "Referer": streamReferer,
+                        "Origin": streamOrigin,
                         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
                         "Accept": "*/*",
                         "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",

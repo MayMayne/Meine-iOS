@@ -295,7 +295,22 @@ function _resolveYoutubeHls(rawUrl) {
       var data = JSON.parse(String(res.body).replace(/^\uFEFF/, ""));
       var sd = data && data.streamingData;
       if (sd && sd.hlsManifestUrl) {
-        return { url: sd.hlsManifestUrl, mimeType: "application/x-mpegURL", headers: { "User-Agent": c.ua, "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com" } };
+        var segOk = true;
+        try {
+          var m1 = httpRequest(sd.hlsManifestUrl, { method: "GET", headers: { "User-Agent": c.ua } });
+          var vLine = String(m1 && m1.body || "").split(/\r?\n/).find(function(l) { return l.indexOf("http") === 0; });
+          if (vLine) {
+            var m2 = httpRequest(vLine.trim(), { method: "GET", headers: { "User-Agent": c.ua } });
+            var sLine = String(m2 && m2.body || "").split(/\r?\n/).find(function(l) { return l.indexOf("http") === 0; });
+            if (sLine) {
+              var sp = httpRequest(sLine.trim(), { method: "GET", headers: { "User-Agent": c.ua, "Range": "bytes=0-15" } });
+              if (sp && Number(sp.status) >= 400) segOk = false;
+            }
+          }
+        } catch (eSeg) {}
+        if (segOk) {
+          return { url: sd.hlsManifestUrl, mimeType: "application/x-mpegURL", headers: { "User-Agent": c.ua, "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com" } };
+        }
       }
       var fmts = (sd && sd.formats) || [];
       for (var fi = fmts.length - 1; fi >= 0; fi--) {
@@ -328,6 +343,30 @@ function _resolveYoutubeHls(rawUrl) {
         subtitles: subs
       });
     }
+  }
+  if (/googlevideo\.com/i.test(u) && typeof httpRequest === "function") {
+    try {
+      var gvProbe = httpRequest(u, {
+        method: "GET",
+        headers: { "User-Agent": "Mozilla/5.0", "Referer": VIPPHIM_SITE + "/" }
+      });
+      if (gvProbe && Number(gvProbe.status) >= 400) {
+        var fbSlug = (v && (v.slugUrl || v.originalSlugUrl))
+          || (String(pageUrl || "").match(/film-by-slug\/([^?|#]+)/i) || [])[1]
+          || "";
+        if (fbSlug) {
+          var webWatch = VIPPHIM_SITE + "/phim/" + decodeURIComponent(fbSlug);
+          _vwarn("googlevideo IP-bound " + gvProbe.status + " -> web fallback " + webWatch);
+          return JSON.stringify({
+            url: webWatch,
+            isEmbed: true,
+            mimeType: "text/html",
+            headers: { Referer: VIPPHIM_SITE + "/", Origin: VIPPHIM_SITE, Sniffer: "true" },
+            subtitles: subs
+          });
+        }
+      }
+    } catch (eGv) {}
   }
   _vlog("STREAM OK " + u);
   return JSON.stringify({

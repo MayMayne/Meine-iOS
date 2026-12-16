@@ -2556,24 +2556,27 @@ final class LiveAudioSubtitleEngine {
         guard mode == .streamLookahead, isRunning else { return }
         if let idx = Self.findActiveDualCueIndex(in: dualCues, at: currentTime) {
             let active = dualCues[idx]
-            activeSpeakableID = active.stableUID
-            isCurrentLiveCaptionCommitted = true
-            liveText = active.originalText
+            if activeSpeakableID != active.stableUID { activeSpeakableID = active.stableUID }
+            if !isCurrentLiveCaptionCommitted { isCurrentLiveCaptionCommitted = true }
+            if liveText != active.originalText { liveText = active.originalText }
 
             if autoTranslateToVietnamese && language != .vietnamese && !Self.isLikelyVietnameseText(active.originalText) {
                 if let vi = active.translatedText, !vi.isEmpty {
-                    translatedLiveText = vi
-                    liveTranslationInFlight = false
-                    liveTranslationFailed = false
-                    heldTranslatedCaption = (primary: vi, secondary: active.originalText)
+                    if translatedLiveText != vi { translatedLiveText = vi }
+                    if liveTranslationInFlight { liveTranslationInFlight = false }
+                    if liveTranslationFailed { liveTranslationFailed = false }
+                    if heldTranslatedCaption?.primary != vi || heldTranslatedCaption?.secondary != active.originalText {
+                        heldTranslatedCaption = (primary: vi, secondary: active.originalText)
+                    }
                 } else if active.state == .failed {
-                    translatedLiveText = "[Chưa dịch] \(active.originalText)"
-                    liveTranslationInFlight = false
-                    liveTranslationFailed = true
+                    let failedText = "[Chưa dịch] \(active.originalText)"
+                    if translatedLiveText != failedText { translatedLiveText = failedText }
+                    if liveTranslationInFlight { liveTranslationInFlight = false }
+                    if !liveTranslationFailed { liveTranslationFailed = true }
                 } else {
-                    translatedLiveText = ""
-                    liveTranslationInFlight = true
-                    liveTranslationFailed = false
+                    if !translatedLiveText.isEmpty { translatedLiveText = "" }
+                    if !liveTranslationInFlight { liveTranslationInFlight = true }
+                    if liveTranslationFailed { liveTranslationFailed = false }
                     // Urgent rescue: if playhead reached an untranslated cue that wasn't already translating, trigger Tier-1 immediately
                     if !inFlightTranslationUIDs.contains(active.stableUID) {
                         let uid = active.stableUID
@@ -2584,17 +2587,17 @@ final class LiveAudioSubtitleEngine {
                     }
                 }
             } else {
-                translatedLiveText = ""
-                liveTranslationInFlight = false
-                liveTranslationFailed = false
+                if !translatedLiveText.isEmpty { translatedLiveText = "" }
+                if liveTranslationInFlight { liveTranslationInFlight = false }
+                if liveTranslationFailed { liveTranslationFailed = false }
             }
-        } else if !liveText.isEmpty {
-            liveText = ""
-            translatedLiveText = ""
-            activeSpeakableID = ""
-            isCurrentLiveCaptionCommitted = false
-            liveTranslationInFlight = false
-            liveTranslationFailed = false
+        } else if !liveText.isEmpty || !activeSpeakableID.isEmpty || isCurrentLiveCaptionCommitted {
+            if !liveText.isEmpty { liveText = "" }
+            if !translatedLiveText.isEmpty { translatedLiveText = "" }
+            if !activeSpeakableID.isEmpty { activeSpeakableID = "" }
+            if isCurrentLiveCaptionCommitted { isCurrentLiveCaptionCommitted = false }
+            if liveTranslationInFlight { liveTranslationInFlight = false }
+            if liveTranslationFailed { liveTranslationFailed = false }
         }
     }
 

@@ -630,44 +630,17 @@ function ytvipB64Url(str) {
 }
 
 function ytvipViaLocal(playerUrl, headers, body) {
-    try {
-        if (typeof httpRequest !== "function") return null;
-        var payload = {
-            url: playerUrl,
-            method: "POST",
-            headers: headers || {},
-            body: body || null,
-            sessionId: "vaxpl_youtubevip",
-            via: "direct"
-        };
-        var d = ytvipB64Url(JSON.stringify(payload));
-        if (!d) return null;
-        var res = httpRequest("https://vax.local/p?d=" + d, { method: "GET" });
-        if (!res) return null;
-        var ok = res.isSuccessful === true || res.isSuccess === true;
-        if (!ok && res.status) {
-            var st = parseInt(res.status, 10) || 0;
-            if (st >= 200 && st < 300) ok = true;
-        }
-        if (!ok) return null;
-        var txt = String(res.body || "").replace(/^\uFEFF/, "");
-        try {
-            var wrap = JSON.parse(txt);
-            if (wrap && typeof wrap.data === "string") txt = wrap.data;
-            else if (wrap && typeof wrap.body === "string") txt = wrap.body;
-            else if (wrap && wrap.data && typeof wrap.data === "object") txt = JSON.stringify(wrap.data);
-        } catch (e) {}
-        if (!txt || txt.charAt(0) !== "{") return null;
-        return JSON.parse(txt);
-    } catch (e) {
-        ytvipLog("local player err: " + (e && e.message ? e.message : e));
-        return null;
-    }
+    return null;
 }
 
 function ytvipPlayer(c, videoId, visitorData) {
+    var clientPayload = {};
+    for (var ck in c.client) {
+        if (Object.prototype.hasOwnProperty.call(c.client, ck)) clientPayload[ck] = c.client[ck];
+    }
+    if (visitorData) clientPayload.visitorData = visitorData;
     var body = JSON.stringify({
-        context: { client: c.client },
+        context: { client: clientPayload },
         videoId: videoId,
         contentCheckOk: true,
         racyCheckOk: true
@@ -685,11 +658,6 @@ function ytvipPlayer(c, videoId, visitorData) {
     };
     if (visitorData) {
         playerHeaders["X-Goog-Visitor-Id"] = visitorData;
-    }
-    var localData = ytvipViaLocal(playerUrl, playerHeaders, body);
-    if (localData && localData.streamingData) {
-        ytvipLog("player " + c.id + " via vax.local");
-        return localData;
     }
     var res = ytvipHttp(playerUrl, { method: "POST", headers: playerHeaders, body: body });
     if (!res) return null;
@@ -1188,6 +1156,32 @@ function ytvipMakeManifestStream(url, mimeType, kind, clientObj) {
     };
 }
 
+function ytvipIsHlsSegmentPlayable(manifestUrl, ua) {
+    try {
+        var m1 = ytvipHttp(manifestUrl, { method: "GET", headers: { "User-Agent": ua } });
+        var b1 = String((m1 && m1.body) || "");
+        var lines1 = b1.split(/\r?\n/);
+        var vUrl = "";
+        for (var i = 0; i < lines1.length; i++) {
+            if (lines1[i].indexOf("http") === 0) { vUrl = lines1[i].trim(); break; }
+        }
+        if (!vUrl) return false;
+        var m2 = ytvipHttp(vUrl, { method: "GET", headers: { "User-Agent": ua } });
+        var b2 = String((m2 && m2.body) || "");
+        var lines2 = b2.split(/\r?\n/);
+        var sUrl = "";
+        for (var j = 0; j < lines2.length; j++) {
+            if (lines2[j].indexOf("http") === 0) { sUrl = lines2[j].trim(); break; }
+        }
+        if (!sUrl) return true;
+        var sp = ytvipHttp(sUrl, { method: "GET", headers: { "User-Agent": ua, "Range": "bytes=0-15" } });
+        var st = sp ? Number(sp.status || (sp.isSuccessful ? 200 : 0)) : 0;
+        return st >= 200 && st < 400;
+    } catch (e) {
+        return false;
+    }
+}
+
 function ytvipResolve(videoId) {
     videoId = ytvipVideoId(videoId) || String(videoId || "");
     if (!videoId) return null;
@@ -1199,53 +1193,40 @@ function ytvipResolve(videoId) {
     }
     var resolved = null;
 
-    // [2] VisionOS + visitorData: ưu tiên HLS 1080p.
+    // [2] VisionOS + visitorData: ưu tiên HLS 1080p native trên iOS AVPlayer (kiểm tra segment 403 PO-Token).
     var visitorData = ytvipFetchVisitorData(videoId);
     if (visitorData) {
         var visionData = ytvipPlayer(YTVIP_VISIONOS, videoId, visitorData);
         var visionStream = visionData && visionData.streamingData ? visionData.streamingData : null;
         ytvipLog("[2] visionos status=" + (visionData && visionData.playabilityStatus && visionData.playabilityStatus.status || "?")
-            + " hls=" + (visionStream && visionStream.hlsManifestUrl ? "yes" : "no")
-            + " adaptive=" + (visionStream && visionStream.adaptiveFormats ? visionStream.adaptiveFormats.length : 0));
+            + " hls=" + (visionStream && visionStream.hlsManifestUrl ? "yes" : "no"));
 
-        if (visionStream) {
-            if (visionStream.hlsManifestUrl) {
-                resolved = ytvipMakeManifestStream(
-                    visionStream.hlsManifestUrl,
-                    "application/x-mpegURL",
-                    "hls",
-                    YTVIP_VISIONOS
-                );
-                ytvipLog("[2] chọn HLS visionOS");
-            } else {
-                var visionAdaptive = ytvipBuildAdaptive(visionStream, YTVIP_VISIONOS);
-
-                if (visionAdaptive && visionAdaptive.url) {
-                    visionAdaptive.sniffer = true;
-                    resolved = visionAdaptive;
-                    ytvipLog("resolve " + videoId + " visionos adaptive dash");
-                }
-            }
+        if (visionStream && visionStream.hlsManifestUrl && ytvipIsHlsSegmentPlayable(visionStream.hlsManifestUrl, YTVIP_VISIONOS.ua)) {
+            resolved = ytvipMakeManifestStream(
+                visionStream.hlsManifestUrl,
+                "application/x-mpegURL",
+                "hls",
+                YTVIP_VISIONOS
+            );
+            ytvipLog("[2] chọn HLS visionOS");
         }
     }
 
-    // [3] Fallback client (iOS/Android): HLS → DASH inline (1080p) → progressive
+    // [3] Fallback client: ưu tiên IOS client đầu tiên (trả HLS 1080p native), rồi Android progressive MP4
     if (!resolved) {
-        var fallbackClients = [YTVIP_CLIENTS[1], YTVIP_CLIENTS[2], YTVIP_CLIENTS[0]];
+        var fallbackClients = [YTVIP_CLIENTS[0], YTVIP_CLIENTS[1], YTVIP_CLIENTS[2]];
 
         for (var ci = 0; ci < fallbackClients.length && !resolved; ci++) {
             var client = fallbackClients[ci];
-            var playerData = ytvipPlayer(client, videoId, "");
+            var playerData = ytvipPlayer(client, videoId, visitorData || "");
             var streamingData = playerData && playerData.streamingData ? playerData.streamingData : null;
             ytvipLog("[3] " + client.id + " status=" + (playerData && playerData.playabilityStatus && playerData.playabilityStatus.status || "?")
                 + " hls=" + (streamingData && streamingData.hlsManifestUrl ? "yes" : "no")
-                + " adaptive=" + (streamingData && streamingData.adaptiveFormats ? streamingData.adaptiveFormats.length : 0)
                 + " formats=" + (streamingData && streamingData.formats ? streamingData.formats.length : 0));
 
             if (!streamingData) continue;
 
-            /* 3a. HLS manifest (nếu client trả) */
-            if (streamingData.hlsManifestUrl) {
+            if (streamingData.hlsManifestUrl && ytvipIsHlsSegmentPlayable(streamingData.hlsManifestUrl, client.ua)) {
                 resolved = ytvipMakeManifestStream(
                     streamingData.hlsManifestUrl,
                     "application/x-mpegURL",
@@ -1256,18 +1237,6 @@ function ytvipResolve(videoId) {
                 break;
             }
 
-            /* 3b. DASH inline 1080p — ưu tiên hơn progressive 360p (bản đẹp nhất) */
-            try {
-                var ad = ytvipBuildAdaptive(streamingData, client);
-                if (ad && ad.url) {
-                    ad.sniffer = true;
-                    resolved = ad;
-                    ytvipLog("[3b] chọn DASH " + (ad.width || 0) + "x" + (ad.height || 0) + " client=" + client.id);
-                    break;
-                }
-            } catch (eDash) { ytvipLog("[3b] buildAdaptive err " + (eDash && eDash.message)); }
-
-            /* 3c. progressive MP4 (360p) — chỉ khi client không có adaptive */
             var progressive = ytvipPickProgressive(streamingData, client);
             if (progressive) {
                 resolved = progressive;
@@ -1277,7 +1246,6 @@ function ytvipResolve(videoId) {
         }
     }
 
-    // Fallback cuối cho video bị khóa khu vực hoặc yêu cầu đăng nhập.
     if (!resolved) {
         resolved = ytvipEmbedSpec(videoId);
         resolved.sniffer = true;

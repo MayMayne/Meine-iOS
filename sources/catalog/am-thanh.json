@@ -84,8 +84,8 @@
       "enabled": true,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/mizhm/vbook-extensions@main/asmrone/plugin.zip",
-        "sourceURL": "https://asmr.one",
-        "baseURL": "https://asmr.one",
+        "sourceURL": "https://asmr-200.com",
+        "baseURL": "https://asmr-200.com",
         "pluginType": "audio",
         "pluginName": "ASMR One",
         "locale": "ja",

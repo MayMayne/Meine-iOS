@@ -17,7 +17,7 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/4kav.png",
       "author": "Alokillgtv",
       "description": "Kho phim 4K chất lượng cao (18+).",
-      "isNSFW": true
+      "isNSFW": false
     },
     {
       "key": "dailymotion",
@@ -198,8 +198,8 @@
       "version": "2",
       "type": "VIDEO",
       "kind": "vbookJS",
-      "file": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/plugin.zip",
-      "pluginZipURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/plugin.zip",
+      "file": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/avdb.zip",
+      "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/avdb.zip",
       "baseUrl": "https://avdbapi.com",
       "iconUrl": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/avdb/icon.png",
       "author": "ustaezav",

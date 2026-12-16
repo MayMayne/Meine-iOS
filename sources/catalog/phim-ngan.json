@@ -584,7 +584,7 @@
       "enabled": true,
       "config": {
         "key": "2048ai",
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/2048ai/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/2048ai.zip",
         "pluginName": "2048AI",
         "pluginType": "short",
         "category": "short",

@@ -182,39 +182,24 @@ function yanProxySeg(seg) {
 function yanRangeM3u8(txt) {
     if (!txt || txt.indexOf("#EXTM3U") < 0) return txt;
     if (txt.indexOf("#EXT-X-STREAM-INF") > -1) {
-        log("[yanRange] master playlist, giữ nguyên");
         return txt;
     }
     var lines = String(txt).replace(/\r/g, "").split("\n");
-    /* Segment PNG-polyglot thực tế có 2 dạng URL:
-       - .../xxx.png                                          (defifa)
-       - .../ad-site-i18n-sg/....image?lk3s=...&x-signature=  (tiktokcdn, quality 1080-/4K-)
-       CẢ HAI đều là PNG (TS@271). Regex cũ chỉ bắt ".png" nên bỏ sót ".image"
-       → quality 1080-/4K- không chèn BYTERANGE → fail sniff. Bắt cả .image. */
-    if (!/\.(png|image)([\s?#%]|$)/i.test(txt)) {
-        log("[yanRange] segment không phải .png/.image, giữ nguyên");
-        return txt;
-    }
     var out = [];
     for (var j = 0; j < lines.length; j++) {
         var l = lines[j];
-        if (l.indexOf("#EXT-X-VERSION") === 0) { out.push("#EXT-X-VERSION:4"); continue; }
         if (l && l.charAt(0) !== "#" && /^https?:/i.test(l)) {
             var segUrl = l.replace(/\s+$/, "");
             var mMatch = segUrl.match(/[?&]url=([^&]+)/);
-            if (segUrl.indexOf("vax.local") > -1 && mMatch) {
+            if ((segUrl.indexOf("vax.local") > -1 || segUrl.indexOf("alokillgtv04.workers.dev") > -1) && mMatch) {
                 try { segUrl = decodeURIComponent(mMatch[1]); } catch (eSeg) {}
             }
-            out.push("#EXT-X-BYTERANGE:20000000@" + YAN_SEG_OFFSET);
-            out.push(yanProxySeg(segUrl));
+            out.push(segUrl);
             continue;
         }
         out.push(l);
     }
-    var res = out.join("\n");
-    if (res.indexOf("#EXT-X-VERSION") < 0) res = res.replace("#EXTM3U", "#EXTM3U\n#EXT-X-VERSION:4");
-    log("[yanRange] đã chèn BYTERANGE@" + YAN_SEG_OFFSET + " cho segment png");
-    return res;
+    return out.join("\n");
 }
 
 

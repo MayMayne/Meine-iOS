@@ -117,36 +117,64 @@ async function search(query, page, type) {
   return { isEnd: true, data: out.slice(0, 10) };
 }
 
+function foldVi(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+    .trim();
+}
+
+function artistMatches(targetArtist, candidateArtist) {
+  const cleanTarget = String(targetArtist || "").replace(/\b(feat|ft|prod)\b.*$/i, "");
+  const t = foldVi(cleanTarget);
+  const c = foldVi(candidateArtist || "");
+  if (!t) return true;
+  if (!c) return false;
+  if (c.indexOf(t) >= 0 || t.indexOf(c) >= 0) return true;
+  const tTokens = t.split(/\s+/).filter(function (w) { return w.length >= 2; });
+  const cTokens = c.split(/\s+/);
+  return tTokens.length > 0 && tTokens.every(function (tok) { return cTokens.indexOf(tok) >= 0; });
+}
+
 async function fetchLrcMux(params) {
   const qParams = {};
   if (params && params.title) qParams.title = params.title;
   if (params && params.artist) qParams.artist = params.artist;
   if (!qParams.title) return "";
+  const wantArtist = (params && params.artist) ? String(params.artist).trim() : "";
 
   try {
     const res = await axios.get(LRCCX_BASE + "/jsonapi", {
       params: qParams,
       headers: { "User-Agent": UA },
-      timeout: 6500
+      timeout: 5500
     });
-    const arr = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-    if (Array.isArray(arr) && arr.length > 0) {
-      const wordSync = arr.find(function (r) { return r && r.lrc_ttml && String(r.lrc_ttml).indexOf("<tt") >= 0; });
+    const rawArr = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+    const arr = Array.isArray(rawArr)
+      ? rawArr.filter(function (r) { return r && artistMatches(wantArtist, r.artist); })
+      : [];
+    if (arr.length > 0) {
+      const wordSync = arr.find(function (r) { return r.lrc_ttml && String(r.lrc_ttml).indexOf("<tt") >= 0; });
       if (wordSync) return String(wordSync.lrc_ttml).trim();
-      const lineSync = arr.find(function (r) { return r && r.lrc && String(r.lrc).trim().length > 15; });
+      const lineSync = arr.find(function (r) { return r.lrc && String(r.lrc).trim().length > 15; });
       if (lineSync) return String(lineSync.lrc).trim();
     }
   } catch (e) {}
 
-  try {
-    const res = await axios.get(LRCCX_BASE + "/lyrics", {
-      params: qParams,
-      headers: { "User-Agent": UA },
-      timeout: 5500
-    });
-    const text = typeof res.data === "string" ? res.data.trim() : "";
-    if (text && text.length > 15) return text;
-  } catch (e) {}
+  if (!wantArtist) {
+    try {
+      const res = await axios.get(LRCCX_BASE + "/lyrics", {
+        params: qParams,
+        headers: { "User-Agent": UA },
+        timeout: 5000
+      });
+      const text = typeof res.data === "string" ? res.data.trim() : "";
+      if (text && text.length > 15 && text.indexOf("<!DOCTYPE") < 0) return text;
+    } catch (e) {}
+  }
 
   return "";
 }
@@ -162,8 +190,7 @@ async function getLyric(musicItem) {
   let lrc = "";
   if (title && artist) {
     lrc = await fetchLrcMux({ artist: artist, title: title });
-  }
-  if (!lrc && title) {
+  } else if (title) {
     lrc = await fetchLrcMux({ title: title });
   }
   return { rawLrc: lrc || "" };

@@ -100,6 +100,18 @@ async function search(query, page, type) {
   return { isEnd: true, data: data.slice(0, 12) };
 }
 
+function _artistMatches(targetArtist, candidateArtist) {
+  const cleanTarget = String(targetArtist || "").replace(/\b(feat|ft|prod)\b.*$/i, "");
+  const t = _foldVN(cleanTarget);
+  const c = _foldVN(candidateArtist || "");
+  if (!t) return true;
+  if (!c) return false;
+  if (c.indexOf(t) >= 0 || t.indexOf(c) >= 0) return true;
+  const tTokens = t.split(/\s+/).filter(w => w.length >= 2);
+  const cTokens = c.split(/\s+/);
+  return tTokens.length > 0 && tTokens.every(tok => cTokens.includes(tok));
+}
+
 async function getLyric(musicItem) {
   if (!musicItem) return { rawLrc: "" };
   if (musicItem._raw && String(musicItem._raw).trim()) {
@@ -110,8 +122,10 @@ async function getLyric(musicItem) {
   const artist = String(musicItem.artist || "").trim();
   const q = (title + " " + artist).trim();
   if (q) {
-    let rows = await _queryLiveCatalog(q);
-    if (!rows.length && title && artist) rows = await _queryLiveCatalog(title);
+    let rows = (await _queryLiveCatalog(q)).filter(r => r && _artistMatches(artist, r.artist));
+    if (!rows.length && title && artist) {
+      rows = (await _queryLiveCatalog(title)).filter(r => r && _artistMatches(artist, r.artist));
+    }
     if (rows.length > 0 && rows[0]._raw) {
       return { rawLrc: String(rows[0]._raw).trim() };
     }
@@ -119,7 +133,7 @@ async function getLyric(musicItem) {
 
   if (musicItem.id && String(musicItem.id).indexOf("http") === 0) {
     try {
-      const res = (await axios_1.default.get(musicItem.id, { headers: { "User-Agent": UA }, timeout: 6000 })).data;
+      const res = (await axios_1.default.get(musicItem.id, { headers: { "User-Agent": UA }, timeout: 5500 })).data;
       const $ = (0, cheerio_1.load)(res);
       const rawLrc = $("p#J_lyric").text().trim();
       if (rawLrc) return { rawLrc };
@@ -131,9 +145,9 @@ async function getLyric(musicItem) {
       const res = await axios_1.default.get("https://lrclib.net/api/search", {
         params: artist ? { track_name: title, artist_name: artist } : { q: title },
         headers: { "User-Agent": UA },
-        timeout: 6000
+        timeout: 5500
       });
-      const list = Array.isArray(res.data) ? res.data : [];
+      const list = Array.isArray(res.data) ? res.data.filter(it => it && _artistMatches(artist, it.artistName || it.artist)) : [];
       for (const it of list) {
         const lrc = (it && (it.syncedLyrics || it.plainLyrics)) ? String(it.syncedLyrics || it.plainLyrics).trim() : "";
         if (lrc) return { rawLrc: lrc };
