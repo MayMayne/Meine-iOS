@@ -13200,20 +13200,26 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(fmp4Manifest.contains(#"#EXT-X-MAP:URI="abc123.mp4",BYTERANGE="742@0""#))
         XCTAssertTrue(fmp4Manifest.contains("#EXT-X-BYTERANGE:8192@742"))
 
-        // 4) LocalMediaHeaderProxy /offline-hls/ loopback server: 200 OK playlist, 206 Partial Content Range, and 403 traversal block
+        // 4) LocalMediaHeaderProxy /offline-hls/ loopback server: 200 OK playlist, 206 Partial Content Range, >256KB multi-chunk streaming, and 403 traversal block
         let hlsDir = tmpDir.appendingPathComponent("files", isDirectory: true)
         try FileManager.default.createDirectory(at: hlsDir, withIntermediateDirectories: true)
         let localTSFile = hlsDir.appendingPathComponent("sample_off.ts")
         let localM3U8File = hlsDir.appendingPathComponent("sample_off.m3u8")
-        let sampleMediaBytes = Data("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
+        let sampleMediaBytes = Data("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8) + Data(repeating: 0x47, count: 300_000)
         try sampleMediaBytes.write(to: localTSFile)
         try Data(tsManifest.utf8).write(to: localM3U8File)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 15
+        let testSession = URLSession(configuration: cfg)
+        defer { testSession.invalidateAndCancel() }
 
         let loopbackPlaylistURL = await LocalMediaHeaderProxy.shared.offlineHLSURL(forLocalPlaylist: localM3U8File)
         XCTAssertNotNil(loopbackPlaylistURL)
         if let playlistURL = loopbackPlaylistURL {
             XCTAssertTrue(LocalMediaHeaderProxy.isOfflineHLSURL(playlistURL))
-            let (plData, plResp) = try await URLSession.shared.data(from: playlistURL)
+            let (plData, plResp) = try await testSession.data(from: playlistURL)
             let plHTTP = try XCTUnwrap(plResp as? HTTPURLResponse)
             XCTAssertEqual(plHTTP.statusCode, 200)
             XCTAssertTrue((plHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("mpegurl"))
@@ -13222,13 +13228,18 @@ final class MeineLogicTests: XCTestCase {
             let tsLoopbackURL = playlistURL.deletingLastPathComponent().appendingPathComponent("sample_off.ts")
             var rangeReq = URLRequest(url: tsLoopbackURL)
             rangeReq.setValue("bytes=4-11", forHTTPHeaderField: "Range")
-            let (rangeData, rangeResp) = try await URLSession.shared.data(for: rangeReq)
+            let (rangeData, rangeResp) = try await testSession.data(for: rangeReq)
             let rangeHTTP = try XCTUnwrap(rangeResp as? HTTPURLResponse)
             XCTAssertEqual(rangeHTTP.statusCode, 206)
             XCTAssertEqual(String(data: rangeData, encoding: .utf8), "456789AB")
 
+            let (fullTSData, fullTSResp) = try await testSession.data(from: tsLoopbackURL)
+            let fullTSHTTP = try XCTUnwrap(fullTSResp as? HTTPURLResponse)
+            XCTAssertEqual(fullTSHTTP.statusCode, 200)
+            XCTAssertEqual(fullTSData.count, sampleMediaBytes.count, "Multi-chunk >256KB offline HLS streaming must transfer exact byte count")
+
             let traversalURL = URL(string: playlistURL.deletingLastPathComponent().absoluteString + "..%2Findex.json")!
-            let (_, travResp) = try await URLSession.shared.data(from: traversalURL)
+            let (_, travResp) = try await testSession.data(from: traversalURL)
             let travHTTP = try XCTUnwrap(travResp as? HTTPURLResponse)
             XCTAssertTrue(travHTTP.statusCode == 403 || travHTTP.statusCode == 404, "Path traversal must be blocked (got \(travHTTP.statusCode))")
         }

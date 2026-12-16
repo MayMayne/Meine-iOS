@@ -6874,6 +6874,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
 
+            // Fast single-packet path for playlists (.m3u8) and small byte-range slices (<= 256 KB)
+            if contentLength <= 262_144 {
+                let body = (try? fh.read(upToCount: Int(contentLength))) ?? Data()
+                try? fh.close()
+                var packet = headerData
+                packet.append(body)
+                conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+
             let pumpQueue = DispatchQueue(label: "app.meine.media.proxy.offline-pump", qos: .userInitiated)
             final class PumpState: @unchecked Sendable {
                 let fh: FileHandle
@@ -6922,7 +6934,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     conn.send(
                         content: chunk,
                         contentContext: isLast ? .finalMessage : .defaultMessage,
-                        isComplete: isLast,
+                        isComplete: true,
                         completion: .contentProcessed { sendErr in
                             if sendErr != nil || isLast {
                                 state.closeOnce()
@@ -6935,7 +6947,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
-            conn.send(content: headerData, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { sendErr in
+            conn.send(content: headerData, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { sendErr in
                 if sendErr != nil {
                     state.closeOnce()
                     conn.cancel()
