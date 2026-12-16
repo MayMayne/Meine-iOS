@@ -13169,7 +13169,7 @@ final class MeineLogicTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(encStatus, kCCSuccess)
+        XCTAssertEqual(encStatus, CCCryptorStatus(kCCSuccess))
         encrypted.count = encryptedLen
         let decrypted = OfflineDownloadManager.decryptAES128CBC(data: encrypted, key: key, iv: iv)
         XCTAssertEqual(decrypted, plainTS, "AES-128-CBC decryption must reproduce exact plaintext TS segment")
