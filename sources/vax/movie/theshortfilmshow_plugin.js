@@ -6,22 +6,43 @@ var BASELINK = BASEAPI;
 var CACHED_TOKEN = "";
 var TOKEN_EXPIRE = 0;
 
+var TOKEN_CACHE_KEY = "tsfs_token_v1";
+var TOKEN_TTL_MS = 15 * 60 * 1000;
+
 function getToken(force) {
     var now = Date.now();
     if (!force && CACHED_TOKEN && TOKEN_EXPIRE > now + 60000) {
         return CACHED_TOKEN;
     }
+    if (!force && typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+        try {
+            var raw = localStorage.getItem(TOKEN_CACHE_KEY);
+            if (raw) {
+                var parsed = JSON.parse(raw);
+                if (parsed && parsed.t && parsed.exp > now) {
+                    CACHED_TOKEN = String(parsed.t);
+                    TOKEN_EXPIRE = parsed.exp;
+                    return CACHED_TOKEN;
+                }
+            }
+        } catch (eLs) {}
+    }
     try {
         if (typeof httpRequest === "function") {
             var res = httpRequest("https://shortfilm.alokillgtv02.workers.dev/token?key=ranhquaha", {
-                method: "GET"
+                method: "GET",
+                timeout: 7000
             });
             if (res && res.body) {
                 var t = String(res.body).trim().replace(/^"|"$/g, "");
                 if (t && t.length > 20) {
                     CACHED_TOKEN = t;
-                    // Token JWT hạn 60 ngày, cache 1 ngày
-                    TOKEN_EXPIRE = now + 86400000;
+                    TOKEN_EXPIRE = now + TOKEN_TTL_MS;
+                    try {
+                        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+                            localStorage.setItem(TOKEN_CACHE_KEY, JSON.stringify({ t: t, exp: TOKEN_EXPIRE }));
+                        }
+                    } catch (eSave) {}
                     return CACHED_TOKEN;
                 }
             }
@@ -31,9 +52,6 @@ function getToken(force) {
     }
     return CACHED_TOKEN || "";
 }
-
-// Khởi tạo token ban đầu
-getToken(false);
 
 function getPluginHeaders() {
     var tok = getToken(false);
@@ -45,33 +63,30 @@ function getPluginHeaders() {
     };
 }
 
-var manifest = JSON.stringify({
-    "id": "theshortfilmshow",
-    "name": "Theshortfilmshow [SHORT]",
-    "version": "1.4",
-    "author": "Alokillgtv",
-    "info": "Nguồn phim ngắn theshortfilmshow",
-    "headers": {
-        "Accept": "application/json, text/plain, */*",
-        "ngrok-skip-browser-warning": "skip-browser-warning",
-        "x-client": "web",
-        "token": CACHED_TOKEN
-    },
-    "baseUrl": BASEURL,
-    "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/theshortfilmshow.png",
-    "isEnabled": true,
-    "isAdult": false,
-    "adblock": false,
-    "type": "VIDEO",
-    "subtitleCat": false,
-    "popup_html": "",
-    "debug": true,
-    "playerType": "exoplayer"
-});
+function buildManifest() {
+    return JSON.stringify({
+        "id": "theshortfilmshow",
+        "name": "Theshortfilmshow [SHORT]",
+        "version": "1.4",
+        "author": "Alokillgtv",
+        "info": "Nguồn phim ngắn theshortfilmshow",
+        "headers": getPluginHeaders(),
+        "baseUrl": BASEURL,
+        "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/theshortfilmshow.png",
+        "isEnabled": true,
+        "isAdult": false,
+        "adblock": false,
+        "type": "VIDEO",
+        "subtitleCat": false,
+        "popup_html": "",
+        "debug": true,
+        "playerType": "exoplayer"
+    });
+}
 
 function getManifest() {
     try {
-        return manifest
+        return buildManifest();
     } catch (e) {
         return JSON.stringify({
             "id": "loiapp",

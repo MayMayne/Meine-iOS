@@ -23,7 +23,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kychitoge/vbook-ext@main/extensions/audio/kychi_kenhtruyenma/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/kenhtruyenma.zip",
         "sourceURL": "https://kenhtruyenma.com",
         "baseURL": "https://kenhtruyenma.com",
         "pluginType": "audio",

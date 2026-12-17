@@ -99,6 +99,9 @@ struct NovelReaderView: View {
     @State private var loadingRemoteNovel = false
     @State private var remoteChapterError: String? = nil
     @State private var lastPluginChapterError: String? = nil
+    @State private var inflationTask: Task<Void, Never>? = nil
+    @State private var inflationGeneration: Int = 0
+    @State private var inflatingChapterID: String? = nil
     @State private var pendingRestoredParagraphIndex: Int? = nil
     @State private var requestedAppendChapterIndices: Set<Int> = []
     @State private var remoteCachedEPUBPath: String?
@@ -329,6 +332,10 @@ struct NovelReaderView: View {
         .task(id: autoScroll) { await runAutoScroll() }
         .onChange(of: chapterIndex) { _, newIdx in
             guard didRestore else { return }
+            let targetID = chapters.indices.contains(newIdx) ? chapters[newIdx].id : nil
+            if inflatingChapterID != nil && inflatingChapterID != targetID {
+                cancelActiveInflation()
+            }
             inflateLazyChapterIfNeeded(index: newIdx)
             if pageMode {
                 rebuildTextKitPages(anchorParagraph: paragraphIndex)
@@ -380,6 +387,7 @@ struct NovelReaderView: View {
         }
         .onDisappear {
             autoScroll = false
+            cancelActiveInflation()
             if !app.allowBackgroundTranslate {
                 batchTask?.cancel()
                 batchTask = nil
@@ -572,6 +580,7 @@ struct NovelReaderView: View {
     }
 
     private func retryRemoteNovelLoad() {
+        cancelActiveInflation()
         remoteChapterError = nil
         lastPluginChapterError = nil
         requestedAppendChapterIndices.removeAll()
@@ -997,6 +1006,9 @@ struct NovelReaderView: View {
     private func jumpToChapter(_ targetIndex: Int, startParagraph: Int = 0) {
         guard chapters.indices.contains(targetIndex) else { return }
         persist()
+        if inflatingChapterID != nil && inflatingChapterID != chapters[targetIndex].id {
+            cancelActiveInflation()
+        }
         remoteChapterError = nil
         requestedAppendChapterIndices.removeAll()
         inflateLazyChapterIfNeeded(index: targetIndex)
@@ -2239,47 +2251,54 @@ struct NovelReaderView: View {
     }
 
     private func fetchDynamicChapterText(ref: String) async -> String? {
+        let result = await fetchDynamicChapterTextDetailed(ref: ref)
+        if !Task.isCancelled {
+            lastPluginChapterError = result.error
+        }
+        return result.body
+    }
+
+    private func fetchDynamicChapterTextDetailed(ref: String) async -> (body: String?, error: String?) {
         let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        lastPluginChapterError = nil
+        guard !trimmed.isEmpty else { return (nil, nil) }
         if trimmed.hasPrefix("vbook://chap|") {
             let resolved = await VBookUpstreamEngine.resolveNovelChapterDetailed(detailSchemeURL: trimmed)
             if let body = resolved.body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return body
+                return (body, nil)
             }
-            lastPluginChapterError = resolved.error
-            return nil
+            return (nil, resolved.error)
         }
         if trimmed.hasPrefix("hentaipark://novel|") {
             if let body = await HentaiParkUpstreamEngine.fetchNovelText(novelSchemeURL: trimmed),
                !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return body
+                return (body, nil)
             }
-            return nil
+            return (nil, nil)
         }
         if VaxUpstreamEngine.isNovelScheme(trimmed) {
             if let body = await VaxUpstreamEngine.fetchNovelText(novelSchemeURL: trimmed),
                !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return body
+                return (body, nil)
             }
-            return nil
+            return (nil, nil)
         }
         guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" else {
-            return nil
+            return (nil, nil)
         }
         let scraperConfig = app.source(byID: sourceID)?.upstreams.first(where: { $0.kind == .scraper })?.config
         if let cfg = scraperConfig,
            let scraped = await CSSWebScraperEngine.fetchWebChapterText(url: url, config: cfg),
            !scraped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return scraped
+            return (scraped, nil)
         }
         let fetched = await RemoteNovelTextLoader.load(from: url, fallbackTitle: item.title)
         let combined = fetched.chapters.map(\.body).filter { !$0.isEmpty }.joined(separator: "\n\n")
-        return combined.isEmpty ? nil : combined
+        return (combined.isEmpty ? nil : combined, nil)
     }
 
     private func restore() {
+        cancelActiveInflation()
         remoteChapterError = nil
         lastPluginChapterError = nil
         requestedAppendChapterIndices.removeAll()
@@ -2491,6 +2510,7 @@ struct NovelReaderView: View {
             pendingRestoredParagraphIndex = nil
         }
 
+        cancelActiveInflation()
         inflateLazyChapterIfNeeded(index: chapterIndex)
         updateMemoizedParagraphs(for: chapterIndex)
         loadedChapterIndices = loaded.indices.contains(chapterIndex) ? [chapterIndex] : []
@@ -2508,24 +2528,43 @@ struct NovelReaderView: View {
         }
     }
 
+    private func cancelActiveInflation() {
+        inflationTask?.cancel()
+        inflationTask = nil
+        inflatingChapterID = nil
+        inflationGeneration &+= 1
+        loadingRemoteNovel = false
+    }
+
     private func inflateLazyChapterIfNeeded(index: Int) {
         guard chapters.indices.contains(index), bodies.indices.contains(index) else { return }
         if bodies[index].isEmpty, let entryPath = chapters[index].archiveEntryPath {
             if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || VaxUpstreamEngine.isNovelScheme(entryPath) || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
                 let targetChapID = chapters[index].id
+                if inflationTask != nil && inflatingChapterID == targetChapID {
+                    return
+                }
+                cancelActiveInflation()
+                let myGen = inflationGeneration
+                inflatingChapterID = targetChapID
                 loadingRemoteNovel = true
                 remoteChapterError = nil
-                Task {
-                    let fetched = await fetchDynamicChapterText(ref: entryPath)
+                lastPluginChapterError = nil
+                inflationTask = Task {
+                    let result = await fetchDynamicChapterTextDetailed(ref: entryPath)
+                    guard myGen == inflationGeneration, !Task.isCancelled else { return }
+                    inflationTask = nil
+                    inflatingChapterID = nil
                     loadingRemoteNovel = false
+                    lastPluginChapterError = result.error
                     guard chapters.indices.contains(index),
                           bodies.indices.contains(index),
                           chapters[index].id == targetChapID else { return }
-                    guard let body = fetched, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    guard let body = result.body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         let cleanChapTitle = chapters[index].title
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                        if let detailErr = lastPluginChapterError?.trimmingCharacters(in: .whitespacesAndNewlines), !detailErr.isEmpty {
+                        if let detailErr = result.error?.trimmingCharacters(in: .whitespacesAndNewlines), !detailErr.isEmpty {
                             let cleanErr = detailErr.trimmingCharacters(in: CharacterSet(charactersIn: "."))
                             remoteChapterError = "Không tải được nội dung \(cleanChapTitle) (\(cleanErr))."
                         } else {
@@ -2556,6 +2595,7 @@ struct NovelReaderView: View {
                             let anchor = NovelParagraphAnchor(chapterIndex: index, paragraphIndex: clamped)
                             Task {
                                 try? await Task.sleep(nanoseconds: 90_000_000)
+                                guard myGen == inflationGeneration, !Task.isCancelled else { return }
                                 pendingScrollAnchor = anchor
                             }
                         }
@@ -2597,7 +2637,7 @@ struct NovelReaderView: View {
         if bodies.indices.contains(nextIdx), bodies[nextIdx].isEmpty,
            let entryPath = chapters[nextIdx].archiveEntryPath {
             if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || VaxUpstreamEngine.isNovelScheme(entryPath) || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
-                if let body = await fetchDynamicChapterText(ref: entryPath),
+                if let body = await fetchDynamicChapterTextDetailed(ref: entryPath).body,
                    chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
                     chapters[nextIdx].body = body
                     let key = TranslationContinue.cacheKey(chapterID: chapters[nextIdx].id, original: body)

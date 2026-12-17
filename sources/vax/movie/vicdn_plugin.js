@@ -619,7 +619,7 @@ function vicdnResolveNative(apiUrl) {
     if (!parsed) { log("native: episode URL mismatch"); return null; }
 
     var playerUrl = BASEURL + "/" + parsed[1] + "-" + parsed[2];
-    var page = httpRequest(playerUrl, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 15000 });
+    var page = httpRequest(playerUrl, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 7000 });
     if (!page || !page.isSuccessful || !page.body) { log("native: player HTTP failed"); return null; }
 
     var unpacked = vicdnUnpackPlayer(page.body);
@@ -639,7 +639,7 @@ function vicdnResolveNative(apiUrl) {
     if (!source) { log("native: audio source not found"); return null; }
     source = String(source).replace(/\\\//g, "/").trim();
 
-    var playlist = httpRequest(source, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 15000 });
+    var playlist = httpRequest(source, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 7000 });
     if (!playlist || !playlist.isSuccessful || !playlist.body) { log("native: playlist HTTP failed"); return null; }
     var clearM3u8 = vicdnDecryptPlaylist(vicdnNormalizeBody(playlist.body));
     if (!clearM3u8 || clearM3u8.indexOf("#EXTM3U") !== 0) { log("native: AES bridge unavailable or decrypt failed"); return null; }
@@ -647,14 +647,8 @@ function vicdnResolveNative(apiUrl) {
     var trackVi = String(vicdnTrackSub(unpacked, "-vi.vtt") || viSub).replace(/\\\//g, "/").trim();
     var trackEn = String(vicdnTrackSub(unpacked, "-en.vtt") || enSub).replace(/\\\//g, "/").trim();
     var subtitles = [];
-    if (vicdnCheckVttExists(trackVi, playerUrl)) {
-      subtitles.push({ url: trackVi, lang: "Vietsub", mimeType: "text/vtt" });
-    } else {
-      log("native: vi.vtt unavailable on server for " + videoKey);
-    }
-    if (vicdnCheckVttExists(trackEn, playerUrl)) {
-      subtitles.push({ url: trackEn, lang: "English", mimeType: "text/vtt" });
-    }
+    if (trackVi) subtitles.push({ url: trackVi, lang: "Vietsub", mimeType: "text/vtt" });
+    if (trackEn) subtitles.push({ url: trackEn, lang: "English", mimeType: "text/vtt" });
     return {
       url: source,
       m3u8Content: clearM3u8,

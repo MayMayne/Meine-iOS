@@ -428,11 +428,32 @@ function parseMovieDetail(html, url) {
       }
 
       if (typeof httpRequest !== "function") return null;
-      var cuRes = httpRequest("https://vn2data.com/check-user.php?url=" + encodeURIComponent(watchHost), {
-        method: "GET",
-        headers: { "User-Agent": desktopUA, "Referer": watchOrigin + "/" }
-      });
-      var cuBody = (cuRes && cuRes.body) ? String(cuRes.body) : "";
+      var cuCacheKey = "vn2c_check_user_v1:" + watchHost;
+      var cuBody = "";
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+          var cuRaw = localStorage.getItem(cuCacheKey);
+          if (cuRaw) {
+            var cuObj = JSON.parse(cuRaw);
+            if (cuObj && cuObj.exp > Date.now() && cuObj.body) cuBody = String(cuObj.body);
+          }
+        }
+      } catch (eCuLs) {}
+      if (!cuBody) {
+        var cuRes = httpRequest("https://vn2data.com/check-user.php?url=" + encodeURIComponent(watchHost), {
+          method: "GET",
+          headers: { "User-Agent": desktopUA, "Referer": watchOrigin + "/" },
+          timeout: 7000
+        });
+        cuBody = (cuRes && cuRes.body) ? String(cuRes.body) : "";
+        if (cuBody && /channel_keyfix/.test(cuBody)) {
+          try {
+            if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+              localStorage.setItem(cuCacheKey, JSON.stringify({ body: cuBody, exp: Date.now() + 45 * 60 * 1000 }));
+            }
+          } catch (eCuSave) {}
+        }
+      }
       var kfM = cuBody.match(/var\s+channel_keyfix\s*=\s*["']([^"']+)["']/);
       var channelKeyfix = kfM ? kfM[1] : "";
       if (!channelKeyfix) return null;

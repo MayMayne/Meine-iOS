@@ -981,7 +981,7 @@ function hh3dFetchTrying(url, method, headers, body, expectJson) {
     // WebView + host hoathinh3d: UA Android luôn 403 (XHR còn bị CORS) → bỏ qua
     // biến thể 1 để không mất ~1.4s mỗi request khi chuyển tập.
     var isWeb = (typeof window !== "undefined");
-    var isHh3dHost = /hoathinh3d\./i.test(String(url || ""));
+    var isHh3dHost = /hoathinh3d\.|ibytedance\.net/i.test(String(url || ""));
     var startVi = (isWeb && isHh3dHost) ? 1 : 0;
     for (var vi = startVi; vi < 3; vi++) {
         var h = {};
@@ -1016,6 +1016,15 @@ function hh3dFetchTrying(url, method, headers, body, expectJson) {
         if (ok) return res;
     }
     return null;
+}
+
+function getStreamLink(episodeId, datasend) {
+    var raw = String(episodeId || "");
+    var ds = String(datasend || "");
+    if (/[?&]hhpid=\d+/i.test(raw) || /\|\d+\|\d*\|/.test(raw) || /^\d+\|\d+\|/.test(ds)) {
+        return parseDetailResponse("", raw, ds);
+    }
+    return "";
 }
 
 function parseDetailResponse(html, url, datasend) {

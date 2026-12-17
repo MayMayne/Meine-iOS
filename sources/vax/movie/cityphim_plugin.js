@@ -480,11 +480,26 @@ function parseMovieDetail(html, url) {
 
             // Fallback: gọi từng season endpoint nếu không có mảng seasons
             if (allEpisodes.length === 0 && movieData.number_of_seasons > 0) {
-                for (var s = 1; s <= movieData.number_of_seasons; s++) {
-                    var sUrl = "https://moviedb.alokillgtv.workers.dev/api/themoviedb"
-                             + "?endpoint=" + encodeURIComponent("tv/" + tmdbId + "/season/" + s)
-                             + "&language=vi-VN";
-                    var sRes = httpRequest(sUrl, { headers: { "X-VAX-YB": "deo_co_gi_de_coi" } });
+                var maxSeasons = Math.min(movieData.number_of_seasons, 20);
+                var seasonUrls = [];
+                for (var su = 1; su <= maxSeasons; su++) {
+                    seasonUrls.push("https://moviedb.alokillgtv.workers.dev/api/themoviedb"
+                             + "?endpoint=" + encodeURIComponent("tv/" + tmdbId + "/season/" + su)
+                             + "&language=vi-VN");
+                }
+                var seasonResponses = null;
+                if (typeof fetchAll === "function" && seasonUrls.length > 1) {
+                    try {
+                        seasonResponses = fetchAll(seasonUrls.map(function(u) {
+                            return { url: u, method: "GET", headers: { "X-VAX-YB": "deo_co_gi_de_coi" }, timeout: 7000 };
+                        }));
+                    } catch (eSb) { seasonResponses = null; }
+                }
+                for (var s = 1; s <= maxSeasons; s++) {
+                    var sUrl = seasonUrls[s - 1];
+                    var sRes = (seasonResponses && seasonResponses[s - 1])
+                        ? seasonResponses[s - 1]
+                        : httpRequest(sUrl, { headers: { "X-VAX-YB": "deo_co_gi_de_coi" }, timeout: 7000 });
                     if (sRes && sRes.isSuccessful) {
                         try {
                             var sData = JSON.parse(sRes.body);
@@ -711,12 +726,26 @@ function parseDetailResponse(html, url) {
 
         var streamfile = "", mime = "", subtitle = [], usedServer = null;
 
+        var prefetched = [];
+        if (typeof fetchAll === "function" && candidates.length > 1) {
+            try {
+                var batchReqs = [];
+                var maxBatch = Math.min(candidates.length, 6);
+                for (var bi = 0; bi < maxBatch; bi++) {
+                    batchReqs.push({ url: candidates[bi].url, method: "GET", headers: reqHeaders, timeout: 7000 });
+                }
+                prefetched = fetchAll(batchReqs) || [];
+            } catch (eFb) { prefetched = []; }
+        }
+
         // Loop thử từng server
         for (var ci = 0; ci < candidates.length; ci++) {
             var srv = candidates[ci];
             console.log("--- Thử #" + srv.number + " [" + srv.provider + "] ---");
 
-            var res = httpRequest(srv.url, { headers: reqHeaders });
+            var res = (ci < prefetched.length && prefetched[ci])
+                ? prefetched[ci]
+                : httpRequest(srv.url, { headers: reqHeaders, timeout: 7000 });
 
             if (!res) {
                 console.log("  null response");

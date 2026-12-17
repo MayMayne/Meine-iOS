@@ -395,6 +395,25 @@ function getUrlDetail(slug) {
     var cleanSlug = String(slug || "").replace(/^.*\//, "");
     var url = BASEURL + "/v1/movie/detail/" + encodeURIComponent(cleanSlug);
     xiaoLog("getUrlDetail=" + url);
+    if (cleanSlug && typeof fetchAll === "function") {
+        try {
+            var seasonsUrl = BASEURL + "/v1/movie/seasons?mId=" + encodeURIComponent(cleanSlug);
+            xiaoLogin();
+            var batch = fetchAll([
+                { url: url, method: "GET", headers: xiaoHeaders(false, url), timeout: 8000 },
+                { url: seasonsUrl, method: "GET", headers: xiaoHeaders(false, seasonsUrl), timeout: 8000 }
+            ]) || [];
+            var detRes = batch[0];
+            var seaRes = batch[1];
+            if (detRes && (detRes.isSuccessful || detRes.ok) && detRes.body) {
+                var built = parseMovieDetail(String(detRes.body), url, seaRes ? { _prefetchedSeasons: seaRes, _seasonsSlug: cleanSlug } : null);
+                var parsedBuilt = xiaoParseJson(built, null);
+                if (parsedBuilt && parsedBuilt.id) return built;
+            }
+        } catch (eBatch) {
+            xiaoLog("getUrlDetail batch err: " + (eBatch && eBatch.message || eBatch));
+        }
+    }
     return xiaoWithAuth(url);
 }
 
@@ -1390,7 +1409,12 @@ function parseMovieDetail(raw, apiUrl, datasend) {
     if (!hasCookie) xiaoLog("Thiếu cookie trước khi gọi seasons");
 
     var seasonsUrl = BASEURL + "/v1/movie/seasons?mId=" + encodeURIComponent(slug);
-    var seasonsResponse = xiaoHttp(seasonsUrl, "GET", null, false);
+    var seasonsResponse = null;
+    if (datasend && typeof datasend === "object" && datasend._prefetchedSeasons && datasend._seasonsSlug === slug) {
+        seasonsResponse = datasend._prefetchedSeasons;
+    } else {
+        seasonsResponse = xiaoHttp(seasonsUrl, "GET", null, false);
+    }
     if ((!seasonsResponse || !seasonsResponse.isSuccessful) && hasCookie) {
         xiaoLog("Seasons không thành công, thử lại cùng cookie không Authorization");
         seasonsResponse = xiaoHttp(seasonsUrl, "GET", null, false);

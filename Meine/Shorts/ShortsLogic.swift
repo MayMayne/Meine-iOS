@@ -1,11 +1,78 @@
 import AVFoundation
 import AVKit
 import CoreImage
+import CryptoKit
 import Foundation
 import MediaPlayer
 import Observation
 import SwiftUI
 import UIKit
+
+// MARK: - Thermal-Aware Shorts Prefetch Policy
+
+struct ShortsPrefetchPolicy: Equatable, Sendable {
+    var aheadCount: Int
+    var behindCount: Int
+    var maxConcurrentResolves: Int
+    var maxConcurrentBytePrefetches: Int
+    var standbySlots: Int
+    var forwardBufferSeconds: TimeInterval
+
+    nonisolated static func current(
+        tier: ThermalGovernor.Tier = ThermalGovernor.currentTier,
+        isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    ) -> ShortsPrefetchPolicy {
+        if tier == .critical {
+            return ShortsPrefetchPolicy(
+                aheadCount: 1,
+                behindCount: 0,
+                maxConcurrentResolves: 1,
+                maxConcurrentBytePrefetches: 0,
+                standbySlots: 0,
+                forwardBufferSeconds: 2.0
+            )
+        }
+        if tier == .throttled || isLowPowerMode {
+            return ShortsPrefetchPolicy(
+                aheadCount: 3,
+                behindCount: 1,
+                maxConcurrentResolves: 2,
+                maxConcurrentBytePrefetches: 1,
+                standbySlots: 2,
+                forwardBufferSeconds: 2.5
+            )
+        }
+        switch tier {
+        case .moderate:
+            return ShortsPrefetchPolicy(
+                aheadCount: 4,
+                behindCount: 1,
+                maxConcurrentResolves: 2,
+                maxConcurrentBytePrefetches: 2,
+                standbySlots: 3,
+                forwardBufferSeconds: 5.0
+            )
+        case .nominal:
+            return ShortsPrefetchPolicy(
+                aheadCount: 5,
+                behindCount: 1,
+                maxConcurrentResolves: 3,
+                maxConcurrentBytePrefetches: 2,
+                standbySlots: 3,
+                forwardBufferSeconds: 6.0
+            )
+        case .throttled, .critical:
+            return ShortsPrefetchPolicy(
+                aheadCount: 1,
+                behindCount: 0,
+                maxConcurrentResolves: 1,
+                maxConcurrentBytePrefetches: 0,
+                standbySlots: 0,
+                forwardBufferSeconds: 2.0
+            )
+        }
+    }
+}
 
 // MARK: - Cross-Source Unique Short Feed Entry
 
@@ -34,18 +101,20 @@ final class ShortsPlayerSurfaceView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
+        isOpaque = false
+        backgroundColor = .clear
         clipsToBounds = true
         playerLayer.videoGravity = .resizeAspectFill
-        playerLayer.backgroundColor = UIColor.black.cgColor
+        playerLayer.backgroundColor = UIColor.clear.cgColor
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
-        backgroundColor = .black
+        isOpaque = false
+        backgroundColor = .clear
         clipsToBounds = true
         playerLayer.videoGravity = .resizeAspectFill
-        playerLayer.backgroundColor = UIColor.black.cgColor
+        playerLayer.backgroundColor = UIColor.clear.cgColor
     }
 }
 
@@ -93,19 +162,66 @@ private final class ShortsPiPDelegateProxy: NSObject, AVPictureInPictureControll
     }
 }
 
-// MARK: - Two-Player Prewarm Pool for Zero-Jank Vertical 9:16 Shorts + Out-of-App System PiP
+// MARK: - Multi-Slot Warm Prewarm Pool for Zero-Jank Vertical 9:16 Shorts + Out-of-App System PiP
 
-/// Maintains ONE active playback slot (`count == 1`) backed by a 2-player prewarm pool
-/// (`activePlayer` + offscreen `standbyPlayer`, `poolSlotCapacity == 2`) and a single persistent
+/// Maintains ONE active playback slot (`count == 1`) backed by a 4-player prewarm pool
+/// (`activePlayer` + up to 3 offscreen warm standby slots, `poolSlotCapacity == 4`) and a single persistent
 /// `ShortsPlayerSurfaceView` (`layerClass == AVPlayerLayer.self`) that reparents cleanly between
 /// the active vertical card and a full-opacity `90x160` PiP dock behind the app background.
 @MainActor
 @Observable
 final class ShortsPlayerPool {
     static let shared = ShortsPlayerPool()
+    private static let maxStandbySlots = 3
+
+    @MainActor
+    private final class WarmSlot {
+        let player: AVPlayer
+        var entryID: String?
+        var url: URL?
+        var loader: ShortsCachingResourceLoader?
+        var isHLS: Bool = false
+        var audioTapLockedOut: Bool = false
+        var isPrerolled: Bool = false
+        var prerollStarted: Bool = false
+        var isDemotedResume: Bool = false
+        var previewLayer: AVPlayerLayer?
+        var buildTask: Task<Void, Never>?
+        var statusObs: NSKeyValueObservation?
+        var priority: Int = Int.max
+        var lastTouched: Date = .distantPast
+
+        init(player: AVPlayer) {
+            self.player = player
+        }
+
+        func reset() {
+            buildTask?.cancel()
+            buildTask = nil
+            statusObs?.invalidate()
+            statusObs = nil
+            previewLayer?.player = nil
+            previewLayer = nil
+            player.cancelPendingPrerolls()
+            player.pause()
+            player.isMuted = true
+            player.replaceCurrentItem(with: nil)
+            loader?.cancelAll()
+            loader = nil
+            entryID = nil
+            url = nil
+            isHLS = false
+            audioTapLockedOut = false
+            isPrerolled = false
+            prerollStarted = false
+            isDemotedResume = false
+            priority = Int.max
+            lastTouched = .distantPast
+        }
+    }
 
     @ObservationIgnored private var activePlayer: AVPlayer
-    @ObservationIgnored private var standbyPlayer: AVPlayer
+    @ObservationIgnored private var warmSlots: [WarmSlot] = []
     @ObservationIgnored let surfaceView: ShortsPlayerSurfaceView
     var playerLayer: AVPlayerLayer { surfaceView.playerLayer }
     @ObservationIgnored let pipAnchorView: UIView = {
@@ -122,6 +238,8 @@ final class ShortsPlayerPool {
     var isPiPPossible: Bool = false
     var pendingPiPStart: Bool = false
     var isFullscreenRestorePresented: Bool = false
+    var isActiveFrameReady: Bool = false
+    var warmPreviewRevision: UInt64 = 0
     var activeSourceID: SourceID? = nil
     var activeFeedItems: [CatalogItem] = []
     var activeFeedEntries: [ShortFeedEntry] = []
@@ -129,18 +247,18 @@ final class ShortsPlayerPool {
     var activeLockedSeriesTitle: String? = nil
 
     @ObservationIgnored var activeNavigationToken: UUID? = nil
+    @ObservationIgnored private(set) var lastAttachPreservedPosition: Bool = false
     @ObservationIgnored private var activeLoader: ShortsCachingResourceLoader?
-    @ObservationIgnored private var standbyLoader: ShortsCachingResourceLoader?
     @ObservationIgnored private var activeEntryID: String?
-    @ObservationIgnored private var standbyEntryID: String?
+    @ObservationIgnored private var activeURL: URL?
     @ObservationIgnored private var activeLoadedIsHLS: Bool = false
-    @ObservationIgnored private var standbyLoadedIsHLS: Bool = false
     @ObservationIgnored private var activeAudioTapLockedOut: Bool = false
-    @ObservationIgnored private var standbyAudioTapLockedOut: Bool = false
+    @ObservationIgnored private var audioSessionNeedsReapply: Bool = true
     @ObservationIgnored private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
     @ObservationIgnored private var currentVolume: Float = 1.0
     @ObservationIgnored private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
     @ObservationIgnored private var activeItemStatusObs: NSKeyValueObservation?
+    @ObservationIgnored private var readyForDisplayObs: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
@@ -155,9 +273,8 @@ final class ShortsPlayerPool {
     @ObservationIgnored private var pendingPiPRestoreCompletion: ((Bool) -> Void)?
     @ObservationIgnored private var preferredRate: Float = 1.0
     @ObservationIgnored private var attachGeneration: UInt64 = 0
-    @ObservationIgnored private var prewarmGeneration: UInt64 = 0
     @ObservationIgnored private var attachTask: Task<Void, Never>?
-    @ObservationIgnored private var prewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingAttachEntryID: String?
     @ObservationIgnored private weak var boundCanvas: ShortsPlayerCanvas?
     @ObservationIgnored private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
     @ObservationIgnored private var aspectTask: Task<Void, Never>?
@@ -178,29 +295,39 @@ final class ShortsPlayerPool {
 
     /// Active playback slot count (kept `1` for strict single-active-audio invariant & unit test compatibility).
     var count: Int { 1 }
-    /// Internal prewarm pool capacity (`activePlayer` + `standbyPlayer`).
-    var poolSlotCapacity: Int { 2 }
+    /// Internal prewarm pool capacity (`activePlayer` + up to 3 warm standby slots).
+    var poolSlotCapacity: Int { 4 }
+    /// Compatibility accessor returning the highest-priority warm standby entry ID, if any.
+    var standbyEntryID: String? {
+        warmSlots.min(by: { $0.priority < $1.priority })?.entryID
+    }
     /// Live active `AVPlayer` for dynamic providers like `CinemaHardsubOCREngine.startLive(playerProvider:)`.
     var currentActivePlayer: AVPlayer { activePlayer }
 
     init() {
         let primary = AVPlayer()
         primary.actionAtItemEnd = .none
-        primary.automaticallyWaitsToMinimizeStalling = true
-
-        let standby = AVPlayer()
-        standby.actionAtItemEnd = .none
-        standby.automaticallyWaitsToMinimizeStalling = true
-        standby.isMuted = true
+        primary.automaticallyWaitsToMinimizeStalling = false
 
         activePlayer = primary
-        standbyPlayer = standby
 
         let surface = ShortsPlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 90, height: 160))
         surface.playerLayer.player = primary
         surfaceView = surface
 
         installTimeControlObserver(on: primary)
+        readyForDisplayObs = surface.playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] _, change in
+            let ready = change.newValue ?? false
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let liveReady = ready
+                    && self.activePlayer.currentItem != nil
+                    && self.surfaceView.playerLayer.isReadyForDisplay
+                if self.isActiveFrameReady != liveReady {
+                    self.isActiveFrameReady = liveReady
+                }
+            }
+        }
 
         PiPCoordinator.shared.register(owner: .shorts) { [weak self] in
             guard let self else { return }
@@ -222,7 +349,7 @@ final class ShortsPlayerPool {
                 },
                 onPrevious: nil,
                 onSeek: { [weak self] target in
-                    self?.seek(target)
+                    self?.seek(target, force: true)
                 }
             )
         )
@@ -240,10 +367,7 @@ final class ShortsPlayerPool {
                 if self.autoLoop || self.isPiPActive {
                     self.activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
                     self.onAutoLoopSeek?()
-                    self.activePlayer.play()
-                    if abs(self.preferredRate - 1.0) > 0.01 {
-                        self.activePlayer.rate = self.preferredRate
-                    }
+                    self.activePlayer.playImmediately(atRate: self.preferredRate)
                     self.updateNowPlayingInfo()
                 } else {
                     self.onPlayToEnd?()
@@ -277,6 +401,7 @@ final class ShortsPlayerPool {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if owner != "shorts" && (token == "videoExclusive" || token == "music" || token == "ttsSolo") {
+                    self.audioSessionNeedsReapply = true
                     self.stopPiPIfActive()
                     self.pause()
                 }
@@ -288,10 +413,27 @@ final class ShortsPlayerPool {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            // Synchronously free offscreen standby decoder BEFORE app suspends or transitions to PiP!
+            // Synchronously free offscreen standby decoders and RAM head cache BEFORE suspend or PiP!
+            ShortsPreloader.clearMemoryCache()
             MainActor.assumeIsolated {
-                self?.releaseStandbyPlayer()
+                self?.audioSessionNeedsReapply = true
+                self?.evictAllWarmSlots()
                 self?.syncAutoPiPFlag()
+            }
+        }
+
+        ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+            if tier == .critical || didEnterBackground {
+                ShortsPreloader.clearMemoryCache()
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if tier == .critical || didEnterBackground {
+                    self.evictAllWarmSlots()
+                } else if tier == .throttled {
+                    let cap = ShortsPrefetchPolicy.current(tier: tier).standbySlots
+                    self.trimWarmSlots(toMaxCount: cap)
+                }
             }
         }
     }
@@ -365,7 +507,8 @@ final class ShortsPlayerPool {
         preferredGravity = videoGravity
         canvas.pool = self
         canvas.videoGravity = videoGravity
-        canvas.backgroundColor = .black
+        canvas.isOpaque = false
+        canvas.backgroundColor = .clear
         if !isPiPActive && playerLayer.player !== activePlayer {
             playerLayer.player = activePlayer
         }
@@ -485,7 +628,7 @@ final class ShortsPlayerPool {
             return false
         }
         PiPCoordinator.shared.claim(.shorts)
-        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
+        ensureAudioSessionActive(force: true)
         MediaRemoteCoordinator.shared.activate(.shorts)
         configurePiPIfNeeded(autoStartFromInline: true)
         guard let pip = pipController else {
@@ -580,30 +723,314 @@ final class ShortsPlayerPool {
         done(true)
     }
 
-    // MARK: - 2-Player Prewarm & Attach Engine
+    // MARK: - Multi-Slot Warm Prewarm & Attach Engine
 
-    func releaseStandbyPlayer() {
-        prewarmTask?.cancel()
-        prewarmTask = nil
-        standbyPlayer.pause()
-        standbyPlayer.replaceCurrentItem(with: nil)
-        standbyLoader?.cancelAll()
-        standbyLoader = nil
-        standbyEntryID = nil
-        standbyLoadedIsHLS = false
-        standbyAudioTapLockedOut = false
+    nonisolated static func isBlockedUnresolvedScheme(_ url: URL) -> Bool {
+        let lower = url.scheme?.lowercased() ?? ""
+        return lower == "vax" || lower == "vbook" || lower == "hentaipark" || lower == "meine"
     }
 
-    /// Releases both standby and active VideoToolbox decoders when all `ShortsFeedView` surfaces have unmounted and PiP is inactive.
+    func ensureAudioSessionActive(force: Bool = false) {
+        let coord = AudioSessionCoordinator.shared
+        if !force, !audioSessionNeedsReapply, coord.activeOwner == .shorts, coord.policy == .videoExclusive {
+            return
+        }
+        coord.applySynchronously(.videoExclusive, owner: .shorts)
+        audioSessionNeedsReapply = false
+    }
+
+    /// Pauses the active player while keeping its item intact so a pending resolution can still demote it
+    /// (or immediately resume if the user swipes back before the new card resolves).
+    func pauseForPendingTransition() {
+        attachGeneration &+= 1
+        attachTask?.cancel()
+        attachTask = nil
+        pendingAttachEntryID = nil
+        aspectTask?.cancel()
+        aspectTask = nil
+        lastAttachPreservedPosition = false
+        guard !isPiPActive else { return }
+        activePlayer.pause()
+        isActiveFrameReady = false
+        setInlineAutoPiPEnabled(false)
+        updateNowPlayingInfo()
+    }
+
+    func releaseStandbyPlayer() {
+        evictAllWarmSlots()
+    }
+
+    func evictAllWarmSlots() {
+        guard !warmSlots.isEmpty else { return }
+        for slot in warmSlots {
+            slot.reset()
+        }
+        warmSlots.removeAll()
+        warmPreviewRevision &+= 1
+    }
+
+    func reconcileWarmSlots(keepEntryIDs: Set<String>) {
+        var changed = false
+        warmSlots.removeAll { slot in
+            guard let eid = slot.entryID else {
+                slot.reset()
+                changed = true
+                return true
+            }
+            if eid == pendingAttachEntryID {
+                return false
+            }
+            if !keepEntryIDs.contains(eid) {
+                slot.reset()
+                changed = true
+                return true
+            }
+            return false
+        }
+        let extra = (pendingAttachEntryID != nil && warmSlots.contains(where: { $0.entryID == pendingAttachEntryID })) ? 1 : 0
+        let cap = min(ShortsPrefetchPolicy.current().standbySlots, Self.maxStandbySlots) + extra
+        if trimWarmSlotsInternal(toMaxCount: cap) {
+            changed = true
+        }
+        if changed {
+            warmPreviewRevision &+= 1
+        }
+    }
+
+    private func trimWarmSlots(toMaxCount maxCount: Int) {
+        if trimWarmSlotsInternal(toMaxCount: maxCount) {
+            warmPreviewRevision &+= 1
+        }
+    }
+
+    @discardableResult
+    private func trimWarmSlotsInternal(toMaxCount maxCount: Int) -> Bool {
+        let cap = max(0, min(maxCount, Self.maxStandbySlots + 1))
+        var changed = false
+        while warmSlots.count > cap {
+            guard let victimIdx = farthestWarmSlotIndex() else { break }
+            warmSlots[victimIdx].reset()
+            warmSlots.remove(at: victimIdx)
+            changed = true
+        }
+        return changed
+    }
+
+    private func farthestWarmSlotIndex() -> Int? {
+        let candidates = warmSlots.indices.filter { warmSlots[$0].entryID != pendingAttachEntryID }
+        guard !candidates.isEmpty else { return nil }
+        return candidates.max { lhs, rhs in
+            let a = warmSlots[lhs]
+            let b = warmSlots[rhs]
+            if a.priority != b.priority { return a.priority < b.priority }
+            return a.lastTouched > b.lastTouched
+        }
+    }
+
+    private func removeWarmSlot(for entryID: String) {
+        var changed = false
+        warmSlots.removeAll { slot in
+            if slot.entryID == entryID {
+                slot.reset()
+                changed = true
+                return true
+            }
+            return false
+        }
+        if changed {
+            warmPreviewRevision &+= 1
+        }
+    }
+
+    private static func makeWarmPlayer(volume: Float) -> AVPlayer {
+        let p = AVPlayer()
+        p.actionAtItemEnd = .none
+        p.automaticallyWaitsToMinimizeStalling = false
+        p.isMuted = true
+        p.volume = volume
+        return p
+    }
+
+    private static func makeLightweightPreviewLayer(for player: AVPlayer) -> AVPlayerLayer {
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = CGRect(x: 0, y: 0, width: 2, height: 2)
+        layer.backgroundColor = UIColor.clear.cgColor
+        return layer
+    }
+
+    private func triggerPrerollIfReady(on slot: WarmSlot, expectedItem: AVPlayerItem) {
+        guard !slot.prerollStarted,
+              !slot.isPrerolled,
+              slot.player.currentItem === expectedItem,
+              expectedItem.status == .readyToPlay,
+              slot.player.rate == 0 else { return }
+        slot.prerollStarted = true
+        slot.player.preroll(atRate: 1.0) { [weak self, weak slot] finished in
+            Task { @MainActor [weak self, weak slot] in
+                guard let self, let slot,
+                      slot.player.currentItem === expectedItem else { return }
+                slot.isPrerolled = finished
+                if !finished {
+                    slot.prerollStarted = false
+                }
+                self.warmPreviewRevision &+= 1
+            }
+        }
+    }
+
+    /// Returns a warm standby `AVPlayer` whose frame 0 is prerolled or ready for adjacent card preview rendering.
+    func warmPreviewPlayer(for entryID: String) -> AVPlayer? {
+        guard entryID != activeEntryID else { return nil }
+        guard let slot = warmSlots.first(where: { $0.entryID == entryID }),
+              slot.buildTask == nil,
+              let item = slot.player.currentItem,
+              item.status != .failed,
+              (slot.isPrerolled || item.status == .readyToPlay) else {
+            return nil
+        }
+        return slot.player
+    }
+
+    /// Releases all warm standby and active VideoToolbox decoders when all `ShortsFeedView` surfaces have unmounted and PiP is inactive.
     func suspendAndReleaseActiveMedia() {
         guard !isPiPActive && !pendingPiPStart && !isFullscreenRestorePresented else { return }
-        releaseStandbyPlayer()
+        evictAllWarmSlots()
         pause()
         attach(url: nil)
     }
 
-    /// Prewarms the next vertical short into the offscreen `standbyPlayer` (muted, paused)
-    /// so swiping forward transitions in 0 frames when foregrounded.
+    /// Prewarms a vertical short into an offscreen warm standby slot (muted, paused, lightweight 2x2 preview layer,
+    /// prerolled once ready) so swiping transitions in 0 frames with zero black flash.
+    func prewarmSlot(
+        entryID: String,
+        url: URL,
+        upstreamURL: URL? = nil,
+        cacheKey: String? = nil,
+        mimeType: String? = nil,
+        headers: [String: String]? = nil,
+        priority: Int = 1
+    ) {
+        guard !isPiPActive,
+              UIApplication.shared.applicationState == .active,
+              entryID != activeEntryID,
+              !Self.isBlockedUnresolvedScheme(url) else { return }
+
+        let policy = ShortsPrefetchPolicy.current()
+        let cap = min(policy.standbySlots, Self.maxStandbySlots)
+        guard cap > 0 else { return }
+
+        if let existing = warmSlots.first(where: { $0.entryID == entryID }) {
+            if existing.buildTask != nil {
+                existing.priority = min(existing.priority, priority)
+                existing.lastTouched = Date()
+                return
+            }
+            if let item = existing.player.currentItem, item.status != .failed {
+                existing.priority = priority
+                existing.lastTouched = Date()
+                item.preferredForwardBufferDuration = policy.forwardBufferSeconds
+                triggerPrerollIfReady(on: existing, expectedItem: item)
+                return
+            }
+            existing.reset()
+            warmSlots.removeAll { $0 === existing }
+        }
+
+        let slot: WarmSlot
+        if let idle = warmSlots.first(where: { $0.entryID == nil && $0.buildTask == nil }) {
+            slot = idle
+        } else if warmSlots.count < cap {
+            let created = WarmSlot(player: Self.makeWarmPlayer(volume: currentVolume))
+            warmSlots.append(created)
+            slot = created
+        } else if let victimIdx = farthestWarmSlotIndex(), priority <= warmSlots[victimIdx].priority {
+            let victim = warmSlots[victimIdx]
+            victim.reset()
+            slot = victim
+        } else {
+            return
+        }
+
+        slot.entryID = entryID
+        slot.url = url
+        slot.priority = priority
+        slot.lastTouched = Date()
+        let forwardBuffer = policy.forwardBufferSeconds
+
+        slot.buildTask = Task { @MainActor [weak self, weak slot] in
+            defer {
+                if let slot, slot.entryID == entryID {
+                    slot.buildTask = nil
+                }
+            }
+            guard let self, let slot else { return }
+            guard let built = await self.buildPlayerItem(
+                url: url,
+                upstreamURL: upstreamURL,
+                cacheKey: cacheKey,
+                mimeType: mimeType,
+                headers: headers,
+                forwardBufferSeconds: forwardBuffer,
+                isPrewarm: true
+            ) else {
+                if slot.entryID == entryID {
+                    slot.reset()
+                    self.warmSlots.removeAll { $0 === slot }
+                }
+                return
+            }
+            guard !Task.isCancelled,
+                  slot.entryID == entryID,
+                  self.warmSlots.contains(where: { $0 === slot }),
+                  !self.isPiPActive,
+                  UIApplication.shared.applicationState == .active,
+                  entryID != self.activeEntryID else {
+                built.loader?.cancelAll()
+                return
+            }
+            slot.statusObs?.invalidate()
+            slot.statusObs = nil
+            slot.loader?.cancelAll()
+            slot.loader = built.loader
+            slot.isHLS = built.isHLS
+            slot.audioTapLockedOut = built.audioTapLockedOut
+            slot.isPrerolled = false
+            slot.prerollStarted = false
+            slot.isDemotedResume = false
+            if built.audioTapLockedOut {
+                self.lockOutAudioTapPermanently(for: built.item)
+            }
+            built.item.preferredForwardBufferDuration = forwardBuffer
+            slot.player.pause()
+            slot.player.isMuted = true
+            slot.player.volume = self.currentVolume
+            slot.player.automaticallyWaitsToMinimizeStalling = false
+            slot.player.replaceCurrentItem(with: built.item)
+            slot.player.pause()
+            if slot.previewLayer == nil {
+                slot.previewLayer = Self.makeLightweightPreviewLayer(for: slot.player)
+            }
+            slot.lastTouched = Date()
+
+            let observedItem = built.item
+            slot.statusObs = observedItem.observe(\.status, options: [.initial, .new]) { [weak self, weak slot] item, _ in
+                let status = item.status
+                Task { @MainActor [weak self, weak slot] in
+                    guard let self, let slot,
+                          slot.player.currentItem === observedItem else { return }
+                    if status == .readyToPlay {
+                        self.warmPreviewRevision &+= 1
+                        self.triggerPrerollIfReady(on: slot, expectedItem: observedItem)
+                    } else if status == .failed {
+                        self.warmPreviewRevision &+= 1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compatibility entry point forwarding to `prewarmSlot` at highest standby priority (`0`).
     func prewarmNext(
         entryID: String,
         url: URL,
@@ -611,46 +1038,14 @@ final class ShortsPlayerPool {
         cacheKey: String? = nil,
         mimeType: String? = nil
     ) {
-        guard !isPiPActive,
-              UIApplication.shared.applicationState == .active,
-              entryID != activeEntryID,
-              entryID != standbyEntryID else { return }
-
-        prewarmGeneration &+= 1
-        let gen = prewarmGeneration
-        prewarmTask?.cancel()
-
-        prewarmTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            let built = await self.buildPlayerItem(
-                url: url,
-                upstreamURL: upstreamURL,
-                cacheKey: cacheKey,
-                mimeType: mimeType
-            )
-            guard !Task.isCancelled,
-                  self.prewarmGeneration == gen,
-                  !self.isPiPActive,
-                  UIApplication.shared.applicationState == .active,
-                  entryID != self.activeEntryID else {
-                built.loader?.cancelAll()
-                return
-            }
-            self.standbyPlayer.pause()
-            self.standbyLoader?.cancelAll()
-            self.standbyLoader = built.loader
-            self.standbyEntryID = entryID
-            self.standbyLoadedIsHLS = built.isHLS
-            self.standbyAudioTapLockedOut = built.audioTapLockedOut
-            if built.audioTapLockedOut {
-                self.lockOutAudioTapPermanently(for: built.item)
-            }
-            self.standbyPlayer.isMuted = true
-            self.standbyPlayer.volume = self.currentVolume
-            self.standbyPlayer.automaticallyWaitsToMinimizeStalling = built.waitsToMinimizeStalling
-            self.standbyPlayer.replaceCurrentItem(with: built.item)
-            self.standbyPlayer.pause()
-        }
+        prewarmSlot(
+            entryID: entryID,
+            url: url,
+            upstreamURL: upstreamURL,
+            cacheKey: cacheKey,
+            mimeType: mimeType,
+            priority: 0
+        )
     }
 
     private func installActiveItemStatusObserver(on item: AVPlayerItem?, entryID: String?) {
@@ -947,24 +1342,149 @@ final class ShortsPlayerPool {
         return decoded
     }
 
+    private func demotePlayerIntoWarmSlot(
+        player: AVPlayer,
+        entryID: String?,
+        url: URL?,
+        loader: ShortsCachingResourceLoader?,
+        isHLS: Bool,
+        audioTapLockedOut: Bool,
+        excludingEntryID: String?
+    ) {
+        let cap = min(ShortsPrefetchPolicy.current().standbySlots, Self.maxStandbySlots)
+        guard !isPiPActive,
+              cap > 0,
+              let entryID,
+              entryID != excludingEntryID,
+              let item = player.currentItem,
+              item.status != .failed else {
+            player.pause()
+            player.isMuted = true
+            player.replaceCurrentItem(with: nil)
+            loader?.cancelAll()
+            return
+        }
+        removeWarmSlot(for: entryID)
+        if warmSlots.count >= cap, let victimIdx = farthestWarmSlotIndex() {
+            warmSlots[victimIdx].reset()
+            warmSlots.remove(at: victimIdx)
+        }
+        player.pause()
+        player.isMuted = true
+        player.volume = currentVolume
+        player.automaticallyWaitsToMinimizeStalling = false
+
+        let demoted = WarmSlot(player: player)
+        demoted.entryID = entryID
+        demoted.url = url
+        demoted.loader = loader
+        demoted.isHLS = isHLS
+        demoted.audioTapLockedOut = audioTapLockedOut
+        demoted.isPrerolled = true
+        let pos = player.currentTime().seconds
+        demoted.isDemotedResume = pos.isFinite && pos > 0.2
+        demoted.priority = 2
+        demoted.lastTouched = Date()
+        demoted.previewLayer = Self.makeLightweightPreviewLayer(for: player)
+        warmSlots.append(demoted)
+    }
+
+    private func promoteWarmSlot(
+        at slotIdx: Int,
+        entryID: String,
+        generation gen: UInt64,
+        onReadyToPlay: (@MainActor () -> Void)?
+    ) {
+        let slot = warmSlots.remove(at: slotIdx)
+        guard let prewarmedItem = slot.player.currentItem else {
+            slot.reset()
+            return
+        }
+        slot.statusObs?.invalidate()
+        slot.statusObs = nil
+
+        let oldActive = activePlayer
+        let oldActiveLoader = activeLoader
+        let oldActiveEntryID = activeEntryID
+        let oldActiveURL = activeURL
+        let oldIsHLS = activeLoadedIsHLS
+        let oldTapLockedOut = activeAudioTapLockedOut
+
+        oldActive.pause()
+        oldActive.isMuted = true
+
+        activePlayer = slot.player
+        activeLoader = slot.loader
+        activeEntryID = entryID
+        activeURL = slot.url
+        activeLoadedIsHLS = slot.isHLS
+        activeAudioTapLockedOut = slot.audioTapLockedOut
+        lastAttachPreservedPosition = slot.isDemotedResume
+
+        let forwardBuffer = ShortsPrefetchPolicy.current().forwardBufferSeconds
+        prewarmedItem.preferredForwardBufferDuration = forwardBuffer
+        activePlayer.isMuted = false
+        activePlayer.volume = currentVolume
+        activePlayer.automaticallyWaitsToMinimizeStalling = false
+
+        let alreadyReady = slot.isPrerolled || (slot.previewLayer?.isReadyForDisplay == true)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.player = activePlayer
+        CATransaction.commit()
+
+        isActiveFrameReady = alreadyReady
+
+        // Detach the warm slot's 2x2 decoder anchor AFTER attaching activePlayer to surfaceView.playerLayer.
+        slot.previewLayer?.player = nil
+        slot.previewLayer = nil
+        slot.loader = nil
+        slot.entryID = nil
+
+        demotePlayerIntoWarmSlot(
+            player: oldActive,
+            entryID: oldActiveEntryID,
+            url: oldActiveURL,
+            loader: oldActiveLoader,
+            isHLS: oldIsHLS,
+            audioTapLockedOut: oldTapLockedOut,
+            excludingEntryID: entryID
+        )
+
+        warmPreviewRevision &+= 1
+        installTimeControlObserver(on: activePlayer)
+        installActiveItemStatusObserver(on: prewarmedItem, entryID: entryID)
+        resetPreviewGenerator(for: prewarmedItem.asset)
+
+        if let asset = prewarmedItem.asset as? AVURLAsset {
+            inspectNaturalAspect(for: asset, generation: gen)
+        }
+        onReadyToPlay?()
+    }
+
     func attach(
         url: URL?,
         upstreamURL: URL? = nil,
         cacheKey: String? = nil,
         entryID: String? = nil,
         mimeType: String? = nil,
+        headers: [String: String]? = nil,
         onReadyToPlay: (@MainActor () -> Void)? = nil
     ) {
         attachGeneration &+= 1
         let gen = attachGeneration
         attachTask?.cancel()
         attachTask = nil
+        pendingAttachEntryID = nil
         aspectTask?.cancel()
         aspectTask = nil
         preferredRate = 1.0
+        lastAttachPreservedPosition = false
 
         guard let url else {
             if isPiPActive { return }
+            isActiveFrameReady = false
             activeItemStatusObs?.invalidate()
             activeItemStatusObs = nil
             resetPreviewGenerator(for: nil)
@@ -972,58 +1492,29 @@ final class ShortsPlayerPool {
             activeLoader?.cancelAll()
             activeLoader = nil
             activeEntryID = nil
+            activeURL = nil
             activeLoadedIsHLS = false
             activeAudioTapLockedOut = false
             setInlineAutoPiPEnabled(false)
             return
         }
 
-        // Fast Path A: Instant 0-frame swap from prewarmed standbyPlayer (STRICTLY foreground / non-PiP!)
+        guard !Self.isBlockedUnresolvedScheme(url) else {
+            isActiveFrameReady = false
+            onItemFailed?(entryID, "Luồng video ngắn chưa được giải mã.")
+            return
+        }
+
+        // Fast Path A: Instant 0-frame swap from a ready warm standby slot (STRICTLY foreground / non-PiP!)
         if !isPiPActive,
            let entryID,
-           standbyEntryID == entryID,
-           let prewarmedItem = standbyPlayer.currentItem {
-            let oldActive = activePlayer
-            let oldActiveLoader = activeLoader
-            let newActive = standbyPlayer
-            let newActiveLoader = standbyLoader
-            let newIsHLS = standbyLoadedIsHLS
-            let newTapLockedOut = standbyAudioTapLockedOut
-
-            oldActive.pause()
-            oldActive.isMuted = true
-
-            activePlayer = newActive
-            standbyPlayer = oldActive
-            activeLoader = newActiveLoader
-            standbyLoader = nil
-            activeEntryID = entryID
-            standbyEntryID = nil
-            activeLoadedIsHLS = newIsHLS
-            standbyLoadedIsHLS = false
-            activeAudioTapLockedOut = newTapLockedOut
-            standbyAudioTapLockedOut = false
-
-            activePlayer.isMuted = false
-            activePlayer.volume = currentVolume
-            standbyPlayer.volume = currentVolume
-
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.player = activePlayer
-            CATransaction.commit()
-
-            installTimeControlObserver(on: activePlayer)
-            installActiveItemStatusObserver(on: prewarmedItem, entryID: entryID)
-            resetPreviewGenerator(for: prewarmedItem.asset)
-
-            oldActive.replaceCurrentItem(with: nil)
-            oldActiveLoader?.cancelAll()
-
-            if let asset = prewarmedItem.asset as? AVURLAsset {
-                inspectNaturalAspect(for: asset, generation: gen)
-            }
-            onReadyToPlay?()
+           let slotIdx = warmSlots.firstIndex(where: {
+               $0.entryID == entryID
+                   && $0.buildTask == nil
+                   && $0.player.currentItem != nil
+                   && $0.player.currentItem?.status != .failed
+           }) {
+            promoteWarmSlot(at: slotIdx, entryID: entryID, generation: gen, onReadyToPlay: onReadyToPlay)
             return
         }
 
@@ -1037,43 +1528,148 @@ final class ShortsPlayerPool {
                 ?? existingAsset.url
             if (existingAsset.url == url || existingOrig == canonicalTarget),
                activePlayer.currentItem?.status != .failed {
+                let wasSameEntry = (entryID != nil && entryID == activeEntryID)
                 activeEntryID = entryID ?? activeEntryID
+                activeURL = url
+                let pos = activePlayer.currentTime().seconds
+                lastAttachPreservedPosition = wasSameEntry && pos.isFinite && pos > 0.2
+                isActiveFrameReady = surfaceView.playerLayer.isReadyForDisplay || activePlayer.currentItem?.status == .readyToPlay
                 installActiveItemStatusObserver(on: activePlayer.currentItem, entryID: activeEntryID)
                 onReadyToPlay?()
                 return
             }
         }
 
-        // If standby holds the same item while PiP is active, release standby first (never move AVPlayerItem across players!)
-        if let entryID, standbyEntryID == entryID {
-            releaseStandbyPlayer()
+        // Fast Path A2: Join an in-flight warm slot buildTask for this entryID before falling back to a cold build.
+        let pendingBuildTask: Task<Void, Never>? = (!isPiPActive && entryID != nil)
+            ? warmSlots.first(where: { $0.entryID == entryID && $0.buildTask != nil })?.buildTask
+            : nil
+        if pendingBuildTask != nil {
+            pendingAttachEntryID = entryID
         }
 
-        // Standard Path: Build AVPlayerItem off-main-thread for disk prefix lookup, then replaceCurrentItem on activePlayer
+        // If a warm slot holds the same entryID while PiP is active (or without a pending task), release it first (never move AVPlayerItem across players!).
+        if pendingBuildTask == nil, let entryID {
+            removeWarmSlot(for: entryID)
+        }
+
+        isActiveFrameReady = false
+        let forwardBuffer = ShortsPrefetchPolicy.current().forwardBufferSeconds
+
+        // Standard Path: Await any in-flight warm build or build AVPlayerItem off-main-thread, then attach to activePlayer
         attachTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.attachGeneration == gen {
+                    self.pendingAttachEntryID = nil
+                }
+            }
             guard let self else { return }
-            let built = await self.buildPlayerItem(
+            if let pendingBuildTask, let entryID {
+                await pendingBuildTask.value
+                guard !Task.isCancelled, self.attachGeneration == gen else { return }
+                if !self.isPiPActive,
+                   let readyIdx = self.warmSlots.firstIndex(where: {
+                       $0.entryID == entryID
+                           && $0.buildTask == nil
+                           && $0.player.currentItem != nil
+                           && $0.player.currentItem?.status != .failed
+                   }) {
+                    self.promoteWarmSlot(at: readyIdx, entryID: entryID, generation: gen, onReadyToPlay: onReadyToPlay)
+                    return
+                }
+                self.removeWarmSlot(for: entryID)
+            }
+
+            guard let built = await self.buildPlayerItem(
                 url: url,
                 upstreamURL: upstreamURL,
                 cacheKey: cacheKey,
-                mimeType: mimeType
-            )
+                mimeType: mimeType,
+                headers: headers,
+                forwardBufferSeconds: forwardBuffer,
+                isPrewarm: false
+            ) else {
+                guard !Task.isCancelled, self.attachGeneration == gen else { return }
+                self.onItemFailed?(entryID, "Không thể khởi tạo luồng video ngắn.")
+                return
+            }
             guard !Task.isCancelled, self.attachGeneration == gen else {
                 built.loader?.cancelAll()
                 return
             }
-            self.activeLoader?.cancelAll()
-            self.activeLoader = built.loader
-            self.activeEntryID = entryID
-            self.activeLoadedIsHLS = built.isHLS
-            self.activeAudioTapLockedOut = built.audioTapLockedOut
-            if built.audioTapLockedOut {
-                self.lockOutAudioTapPermanently(for: built.item)
+
+            if let entryID {
+                self.removeWarmSlot(for: entryID)
             }
-            self.activePlayer.isMuted = false
-            self.activePlayer.volume = self.currentVolume
-            self.activePlayer.automaticallyWaitsToMinimizeStalling = built.waitsToMinimizeStalling
-            self.activePlayer.replaceCurrentItem(with: built.item)
+
+            let canDemoteOld = !self.isPiPActive
+                && self.activeEntryID != nil
+                && self.activeEntryID != entryID
+                && self.activePlayer.currentItem != nil
+                && self.activePlayer.currentItem?.status != .failed
+                && ShortsPrefetchPolicy.current().standbySlots > 0
+
+            self.isActiveFrameReady = false
+
+            if canDemoteOld {
+                let oldActive = self.activePlayer
+                let oldLoader = self.activeLoader
+                let oldEntryID = self.activeEntryID
+                let oldURL = self.activeURL
+                let oldIsHLS = self.activeLoadedIsHLS
+                let oldTapLockedOut = self.activeAudioTapLockedOut
+
+                oldActive.pause()
+                oldActive.isMuted = true
+
+                let fresh = Self.makeWarmPlayer(volume: self.currentVolume)
+                fresh.isMuted = false
+                self.activePlayer = fresh
+                self.activeLoader = built.loader
+                self.activeEntryID = entryID
+                self.activeURL = url
+                self.activeLoadedIsHLS = built.isHLS
+                self.activeAudioTapLockedOut = built.audioTapLockedOut
+                if built.audioTapLockedOut {
+                    self.lockOutAudioTapPermanently(for: built.item)
+                }
+                built.item.preferredForwardBufferDuration = forwardBuffer
+                fresh.automaticallyWaitsToMinimizeStalling = false
+                fresh.replaceCurrentItem(with: built.item)
+
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.playerLayer.player = fresh
+                CATransaction.commit()
+
+                self.demotePlayerIntoWarmSlot(
+                    player: oldActive,
+                    entryID: oldEntryID,
+                    url: oldURL,
+                    loader: oldLoader,
+                    isHLS: oldIsHLS,
+                    audioTapLockedOut: oldTapLockedOut,
+                    excludingEntryID: entryID
+                )
+                self.warmPreviewRevision &+= 1
+                self.installTimeControlObserver(on: fresh)
+            } else {
+                self.activeLoader?.cancelAll()
+                self.activeLoader = built.loader
+                self.activeEntryID = entryID
+                self.activeURL = url
+                self.activeLoadedIsHLS = built.isHLS
+                self.activeAudioTapLockedOut = built.audioTapLockedOut
+                if built.audioTapLockedOut {
+                    self.lockOutAudioTapPermanently(for: built.item)
+                }
+                built.item.preferredForwardBufferDuration = forwardBuffer
+                self.activePlayer.isMuted = false
+                self.activePlayer.volume = self.currentVolume
+                self.activePlayer.automaticallyWaitsToMinimizeStalling = false
+                self.activePlayer.replaceCurrentItem(with: built.item)
+            }
+
             self.installActiveItemStatusObserver(on: built.item, entryID: entryID)
             self.resetPreviewGenerator(for: built.asset)
             self.inspectNaturalAspect(for: built.asset, generation: gen)
@@ -1133,20 +1729,27 @@ final class ShortsPlayerPool {
         url: URL,
         upstreamURL: URL?,
         cacheKey: String?,
-        mimeType: String? = nil
-    ) async -> BuiltShortItem {
+        mimeType: String? = nil,
+        headers: [String: String]? = nil,
+        forwardBufferSeconds: TimeInterval? = nil,
+        isPrewarm: Bool = false
+    ) async -> BuiltShortItem? {
+        if Self.isBlockedUnresolvedScheme(url) {
+            return nil
+        }
+        let bufDur = forwardBufferSeconds ?? ShortsPrefetchPolicy.current().forwardBufferSeconds
         let headerTarget = upstreamURL ?? MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
         if AbyssHydraxStreamEngine.isAbyssScheme(url) {
             let abyssAsset = AbyssHydraxStreamEngine.makeAVURLAsset(for: url)
             let item = AVPlayerItem(asset: abyssAsset)
-            item.preferredForwardBufferDuration = 6
+            item.preferredForwardBufferDuration = bufDur
             return BuiltShortItem(
                 asset: abyssAsset,
                 item: item,
                 loader: nil,
                 isHLS: false,
                 audioTapLockedOut: true,
-                waitsToMinimizeStalling: true
+                waitsToMinimizeStalling: false
             )
         }
         let isCustomHLS = MeineHLSResourceLoader.isCustomHLSScheme(url)
@@ -1156,15 +1759,22 @@ final class ShortsPlayerPool {
         let baseTapLockout = isHLS || Self.shouldLockOutAudioTap(url: url, upstreamURL: headerTarget, mimeType: mimeType)
         let isLocalNet = CloudMediaTypeSniffer.isLocalNetworkHost(headerTarget)
         let lowerScheme = url.scheme?.lowercased() ?? ""
-        let isVaxScheme = lowerScheme == "vax" || lowerScheme == "meine"
+        let isBlockedTarget = Self.isBlockedUnresolvedScheme(headerTarget) && !isCustomHLS
+        if isBlockedTarget {
+            return nil
+        }
+        let regHeaders = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
+        let effectiveHeaders: [String: String] = {
+            guard let headers, !headers.isEmpty else { return regHeaders }
+            return regHeaders.merging(headers, uniquingKeysWith: { _, new in new })
+        }()
 
         // Tier 1: Zero-socket in-process HLS resource loader (background-PiP-proof + ad-cleaned + extensionless HLS!)
-        if isHLS, !url.isFileURL, !isLocalNet, !isVaxScheme {
+        if isHLS, !url.isFileURL, !isLocalNet {
             let hlsInputURL = (lowerScheme == "meine-hls-inline") ? url : headerTarget
-            let hlsHeaders = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
-            if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(for: hlsInputURL, headers: hlsHeaders, cleanAds: true, assumeHLS: true) {
+            if let hlsAsset = MeineHLSResourceLoader.shared.makeAVURLAsset(for: hlsInputURL, headers: effectiveHeaders, cleanAds: true, assumeHLS: true) {
                 let item = AVPlayerItem(asset: hlsAsset)
-                item.preferredForwardBufferDuration = 2.0
+                item.preferredForwardBufferDuration = bufDur
                 item.preferredPeakBitRate = 0
                 return BuiltShortItem(
                     asset: hlsAsset,
@@ -1172,41 +1782,45 @@ final class ShortsPlayerPool {
                     loader: nil,
                     isHLS: true,
                     audioTapLockedOut: true,
-                    waitsToMinimizeStalling: true
+                    waitsToMinimizeStalling: false
                 )
             }
         }
 
-        // Tier 2: Non-HLS remote MP4 with preloaded 2MB prefix read asynchronously off the main thread
+        // Tier 2: Non-HLS remote MP4 with preloaded head prefix (RAM/disk or join in-flight prefetch)
         if !url.isFileURL,
            !isHLS,
            !baseTapLockout,
            !isLocalNet,
-           !isVaxScheme,
            !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
-           let cacheKey,
-           let cached = await ShortsPreloader.loadCachedEntryAsync(key: cacheKey),
-           cached.totalLength > 0,
-           !cached.prefix.isEmpty,
-           let customURL = ShortsCachingResourceLoader.customSchemeURL(from: url) {
-            let asset = AVURLAsset(url: customURL)
-            let loader = ShortsCachingResourceLoader(
-                originalURL: url,
-                cachedPrefix: cached.prefix,
-                totalLength: cached.totalLength,
-                callbackQueue: loaderQueue
-            )
-            asset.resourceLoader.setDelegate(loader, queue: loaderQueue)
-            let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 2.0
-            return BuiltShortItem(
-                asset: asset,
-                item: item,
-                loader: loader,
-                isHLS: false,
-                audioTapLockedOut: false,
-                waitsToMinimizeStalling: false
-            )
+           let cacheKey {
+            var cached = await ShortsPreloader.loadCachedEntryAsync(key: cacheKey)
+            if cached == nil, !Task.isCancelled {
+                cached = await ShortsPreloader.joinInFlight(key: cacheKey, timeoutSeconds: isPrewarm ? 6.0 : 1.2)
+            }
+            if let cached,
+               cached.totalLength > 0,
+               !cached.prefix.isEmpty,
+               let customURL = ShortsCachingResourceLoader.customSchemeURL(from: url) {
+                let asset = AVURLAsset(url: customURL)
+                let loader = ShortsCachingResourceLoader(
+                    originalURL: url,
+                    cachedPrefix: cached.prefix,
+                    totalLength: cached.totalLength,
+                    callbackQueue: loaderQueue
+                )
+                asset.resourceLoader.setDelegate(loader, queue: loaderQueue)
+                let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = bufDur
+                return BuiltShortItem(
+                    asset: asset,
+                    item: item,
+                    loader: loader,
+                    isHLS: false,
+                    audioTapLockedOut: false,
+                    waitsToMinimizeStalling: false
+                )
+            }
         }
 
         // Tier 3: Relay progressive streams that carry Referer/Origin/Cookie/Auth through LocalMediaHeaderProxy
@@ -1214,12 +1828,16 @@ final class ShortsPlayerPool {
         if !url.isFileURL,
            !isHLS,
            !isLocalNet,
-           !isVaxScheme,
            !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) {
-            let hdrs = CloudHTTPAuthRegistry.shared.headers(for: headerTarget)
             let isCloudOrDrive = DrivePublicResolver.isGoogleDriveDownloadURL(headerTarget)
                 || CloudMediaTypeSniffer.isCloudHost(headerTarget)
-            if isCloudOrDrive || LocalMediaHeaderProxy.needsRelay(for: headerTarget, headers: hdrs, includeReferer: true) {
+            if isCloudOrDrive || LocalMediaHeaderProxy.needsRelay(for: headerTarget, headers: effectiveHeaders, includeReferer: true) {
+                if let headers, !headers.isEmpty, regHeaders.isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: headerTarget.absoluteString,
+                        headers: headers
+                    )
+                }
                 let relayed = await LocalMediaHeaderProxy.shared.relayedURL(
                     for: headerTarget,
                     useChunkBuffer: isCloudOrDrive
@@ -1227,7 +1845,7 @@ final class ShortsPlayerPool {
                 if relayed.host == "127.0.0.1" {
                     let asset = AVURLAsset(url: relayed)
                     let item = AVPlayerItem(asset: asset)
-                    item.preferredForwardBufferDuration = 2.0
+                    item.preferredForwardBufferDuration = bufDur
                     let lockTap = baseTapLockout || Self.shouldLockOutAudioTap(url: relayed, upstreamURL: headerTarget, assetURL: relayed, mimeType: mimeType)
                     return BuiltShortItem(
                         asset: asset,
@@ -1235,7 +1853,7 @@ final class ShortsPlayerPool {
                         loader: nil,
                         isHLS: false,
                         audioTapLockedOut: lockTap,
-                        waitsToMinimizeStalling: true
+                        waitsToMinimizeStalling: false
                     )
                 }
             }
@@ -1245,7 +1863,7 @@ final class ShortsPlayerPool {
         let assetOptions = CloudHTTPAuthRegistry.shared.avAssetOptions(for: headerTarget)
         let asset = AVURLAsset(url: url, options: assetOptions.isEmpty ? nil : assetOptions)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = isHLS ? 2.5 : 2.0
+        item.preferredForwardBufferDuration = bufDur
         let lockTap = baseTapLockout || Self.shouldLockOutAudioTap(url: url, upstreamURL: headerTarget, assetURL: asset.url, mimeType: mimeType)
         return BuiltShortItem(
             asset: asset,
@@ -1253,7 +1871,7 @@ final class ShortsPlayerPool {
             loader: nil,
             isHLS: isHLS,
             audioTapLockedOut: lockTap,
-            waitsToMinimizeStalling: isHLS || !url.isFileURL
+            waitsToMinimizeStalling: false
         )
     }
 
@@ -1324,20 +1942,28 @@ final class ShortsPlayerPool {
         let clamped = min(max(volume, 0.0), 1.0)
         currentVolume = clamped
         activePlayer.volume = clamped
-        standbyPlayer.volume = clamped
+        for slot in warmSlots {
+            slot.player.volume = clamped
+        }
     }
 
     // MARK: - Transport Controls & Now Playing
 
     func play() {
-        PiPCoordinator.shared.claim(.shorts)
-        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
+        if PiPCoordinator.shared.activeOwner != .shorts {
+            PiPCoordinator.shared.claim(.shorts)
+        }
+        ensureAudioSessionActive(force: false)
         MediaRemoteCoordinator.shared.activate(.shorts)
         activePlayer.isMuted = false
         activePlayer.volume = currentVolume
-        activePlayer.play()
-        if abs(preferredRate - 1.0) > 0.01 {
-            activePlayer.rate = preferredRate
+        if activePlayer.currentItem?.status == .readyToPlay || !activePlayer.automaticallyWaitsToMinimizeStalling {
+            activePlayer.playImmediately(atRate: preferredRate)
+        } else {
+            activePlayer.play()
+            if abs(preferredRate - 1.0) > 0.01 {
+                activePlayer.rate = preferredRate
+            }
         }
         configurePiPIfNeeded(autoStartFromInline: true)
         updateNowPlayingInfo()
@@ -1361,8 +1987,19 @@ final class ShortsPlayerPool {
         updateNowPlayingInfo()
     }
 
-    func seek(_ seconds: Double) {
+    func seek(_ seconds: Double, force: Bool = false) {
         let safe = seconds.isFinite ? max(0, seconds) : 0
+        if !force, activePlayer.currentItem != nil {
+            let now = currentTime()
+            if safe == 0, now <= 0.08 {
+                updateNowPlayingInfo()
+                return
+            }
+            if safe > 0, abs(now - safe) <= 0.25 {
+                updateNowPlayingInfo()
+                return
+            }
+        }
         let isLocal = (activePlayer.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true
         let tol: CMTime = isLocal ? .zero : CMTime(seconds: 0.45, preferredTimescale: 600)
         activePlayer.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
@@ -1393,15 +2030,83 @@ final class ShortsPlayerPool {
     var seconds: Double { currentTime() }
 }
 
-// MARK: - 2MB Prefix Preloader with Async Disk Read & 100MB LRU Cache Cap
+// MARK: - 2.5MB Head Prefix Preloader with RAM Cache, Async Disk Read & 75MB Paired LRU Cap
 
 enum ShortsPreloader {
+    /// Preserved for existing unit test compatibility; active prefetching requests `targetHeadBytes`.
     static let byteBudget = 2_000_000
-    static let maxDiskCacheBytes: Int64 = 100 * 1024 * 1024
+    static let targetHeadBytes = 2_621_440
+    static let maxDiskCacheBytes: Int64 = 75 * 1024 * 1024
+    static let maxMemoryCacheBytes: Int = 24 * 1024 * 1024
 
     struct CachedEntry: Sendable {
         var prefix: Data
         var totalLength: Int64
+    }
+
+    private final class CacheState: @unchecked Sendable {
+        let lock = NSLock()
+        let memory = NSCache<NSString, NSData>()
+        var totalLengths: [String: Int64] = [:]
+        var inFlightTasks: [String: (token: UUID, task: Task<CachedEntry?, Never>)] = [:]
+
+        init() {
+            memory.totalCostLimit = ShortsPreloader.maxMemoryCacheBytes
+            memory.countLimit = 48
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.clearMemory()
+            }
+        }
+
+        func clearMemory() {
+            lock.withLock {
+                memory.removeAllObjects()
+                totalLengths.removeAll(keepingCapacity: false)
+            }
+        }
+
+        func loadMemory(key: String) -> CachedEntry? {
+            lock.withLock {
+                guard let nsData = memory.object(forKey: key as NSString),
+                      let total = totalLengths[key],
+                      total > 0 else {
+                    return nil
+                }
+                return CachedEntry(prefix: Data(referencing: nsData), totalLength: total)
+            }
+        }
+
+        func storeMemory(_ entry: CachedEntry, for key: String) {
+            guard !entry.prefix.isEmpty, entry.totalLength > 0, entry.prefix.count <= ShortsPreloader.maxMemoryCacheBytes else {
+                return
+            }
+            lock.withLock {
+                if totalLengths.count > 64 {
+                    totalLengths.removeAll(keepingCapacity: true)
+                    memory.removeAllObjects()
+                }
+                memory.setObject(entry.prefix as NSData, forKey: key as NSString, cost: entry.prefix.count)
+                totalLengths[key] = entry.totalLength
+            }
+        }
+
+        func removeInFlight(key: String, token: UUID) {
+            lock.withLock {
+                if inFlightTasks[key]?.token == token {
+                    inFlightTasks.removeValue(forKey: key)
+                }
+            }
+        }
+    }
+
+    private static let cacheState = CacheState()
+
+    static func clearMemoryCache() {
+        cacheState.clearMemory()
     }
 
     static func cacheKey(_ id: String) -> String {
@@ -1418,6 +2123,11 @@ enum ShortsPreloader {
 
     static func cacheFileURL(for key: String) -> URL {
         let safe = key.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
+        if safe.count > 120 {
+            let digest = SHA256.hash(data: Data(key.utf8))
+            let hex = digest.map { String(format: "%02x", $0) }.joined()
+            return cacheFolderURL().appendingPathComponent("sha256_\(hex)")
+        }
         return cacheFolderURL().appendingPathComponent(safe)
     }
 
@@ -1426,20 +2136,73 @@ enum ShortsPreloader {
     }
 
     static func loadCachedEntry(key: String) -> CachedEntry? {
-        let dataURL = cacheFileURL(for: key)
-        let metaURL = metaFileURL(for: key)
+        if let hit = cacheState.loadMemory(key: key) {
+            return hit
+        }
+        var dataURL = cacheFileURL(for: key)
+        var metaURL = metaFileURL(for: key)
         guard let prefix = try? Data(contentsOf: dataURL),
               let metaText = try? String(contentsOf: metaURL, encoding: .utf8),
               let total = Int64(metaText.trimmingCharacters(in: .whitespacesAndNewlines)),
               total > 0 else { return nil }
-        return CachedEntry(prefix: prefix, totalLength: total)
+        var rv = URLResourceValues()
+        rv.contentModificationDate = Date()
+        try? dataURL.setResourceValues(rv)
+        try? metaURL.setResourceValues(rv)
+        let entry = CachedEntry(prefix: prefix, totalLength: total)
+        cacheState.storeMemory(entry, for: key)
+        return entry
     }
 
-    /// Reads the 2MB cached prefix off the main thread to keep swipe transitions 120Hz silky.
+    /// Reads the cached prefix (RAM first, then disk off the main thread) to keep swipe transitions 120Hz silky.
     static func loadCachedEntryAsync(key: String) async -> CachedEntry? {
-        await Task.detached(priority: .userInitiated) {
+        if let hit = cacheState.loadMemory(key: key) {
+            return hit
+        }
+        return await Task.detached(priority: .userInitiated) {
             loadCachedEntry(key: key)
         }.value
+    }
+
+    /// Joins an already-running head download for `key` (or returns a RAM hit immediately) without cancelling the shared task on timeout.
+    static func joinInFlight(key: String, timeoutSeconds: Double? = nil) async -> CachedEntry? {
+        if let hit = cacheState.loadMemory(key: key) {
+            return hit
+        }
+        let existing: Task<CachedEntry?, Never>? = cacheState.lock.withLock {
+            cacheState.inFlightTasks[key]?.task
+        }
+        guard let existing else { return nil }
+        guard let timeoutSeconds, timeoutSeconds > 0 else {
+            return await existing.value
+        }
+        let ns = UInt64(timeoutSeconds * 1_000_000_000)
+        return await withTaskGroup(of: CachedEntry?.self) { group in
+            group.addTask {
+                await existing.value
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: ns)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    static func cancelPrefetch(exceptKeys: Set<String>) {
+        let doomed: [Task<CachedEntry?, Never>] = cacheState.lock.withLock {
+            var toCancel: [Task<CachedEntry?, Never>] = []
+            for (k, entry) in cacheState.inFlightTasks where !exceptKeys.contains(k) {
+                toCancel.append(entry.task)
+                cacheState.inFlightTasks.removeValue(forKey: k)
+            }
+            return toCancel
+        }
+        for task in doomed {
+            task.cancel()
+        }
     }
 
     static func enforceDiskCacheCap(maxBytes: Int64 = maxDiskCacheBytes) {
@@ -1448,51 +2211,110 @@ enum ShortsPreloader {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         guard let urls = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys) else { return }
 
-        struct FileRec {
-            var url: URL
-            var size: Int64
-            var modified: Date
+        struct PairRec {
+            var dataURL: URL?
+            var metaURL: URL?
+            var size: Int64 = 0
+            var modified: Date = .distantPast
         }
 
-        var files: [FileRec] = []
+        var pairsByStem: [String: PairRec] = [:]
         var totalBytes: Int64 = 0
         for u in urls {
             guard let vals = try? u.resourceValues(forKeys: Set(keys)),
                   vals.isRegularFile == true else { continue }
             let sz = Int64(vals.fileSize ?? 0)
+            let mod = vals.contentModificationDate ?? .distantPast
             totalBytes += sz
-            files.append(FileRec(url: u, size: sz, modified: vals.contentModificationDate ?? .distantPast))
+            let isMeta = u.pathExtension == "meta"
+            let stem = isMeta ? u.deletingPathExtension().lastPathComponent : u.lastPathComponent
+            var rec = pairsByStem[stem] ?? PairRec()
+            if isMeta {
+                rec.metaURL = u
+            } else {
+                rec.dataURL = u
+            }
+            rec.size += sz
+            if mod > rec.modified {
+                rec.modified = mod
+            }
+            pairsByStem[stem] = rec
         }
         guard totalBytes > maxBytes else { return }
 
         let target = Int64(Double(maxBytes) * 0.80)
-        for rec in files.sorted(by: { $0.modified < $1.modified }) {
+        for rec in pairsByStem.values.sorted(by: { $0.modified < $1.modified }) {
             guard totalBytes > target else { break }
-            try? fm.removeItem(at: rec.url)
+            if let dataURL = rec.dataURL {
+                try? fm.removeItem(at: dataURL)
+            }
+            if let metaURL = rec.metaURL {
+                try? fm.removeItem(at: metaURL)
+            }
             totalBytes -= rec.size
         }
     }
 
-    static func preload(url: URL, key: String) async {
+    @discardableResult
+    static func preload(
+        url: URL,
+        key: String,
+        headers: [String: String]? = nil,
+        maxBytes: Int = targetHeadBytes
+    ) async -> CachedEntry? {
         let lowerScheme = url.scheme?.lowercased() ?? ""
         guard !url.isFileURL,
+              (lowerScheme == "http" || lowerScheme == "https"),
+              !ShortsPlayerPool.isBlockedUnresolvedScheme(url),
               !HLSAdCleaner.isHLSURL(url),
               !MeineHLSResourceLoader.isCustomHLSScheme(url),
               !AbyssHydraxStreamEngine.isAbyssScheme(url),
               !CloudMediaTypeSniffer.isLocalNetworkHost(url),
-              !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url),
-              lowerScheme != "vax",
-              lowerScheme != "meine" else { return }
+              !CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) else { return nil }
+
+        if let hit = cacheState.loadMemory(key: key) {
+            return hit
+        }
+
+        let budget = max(1, maxBytes)
+        let headerSnapshot = headers
+        let task: Task<CachedEntry?, Never> = cacheState.lock.withLock {
+            if let existing = cacheState.inFlightTasks[key] {
+                return existing.task
+            }
+            let token = UUID()
+            let created = Task<CachedEntry?, Never>(priority: .utility) {
+                defer { cacheState.removeInFlight(key: key, token: token) }
+                return await performPreload(url: url, key: key, headers: headerSnapshot, budget: budget)
+            }
+            cacheState.inFlightTasks[key] = (token, created)
+            return created
+        }
+        return await task.value
+    }
+
+    private static func performPreload(
+        url: URL,
+        key: String,
+        headers: [String: String]?,
+        budget: Int
+    ) async -> CachedEntry? {
+        guard !Task.isCancelled else { return nil }
+        if let existing = await loadCachedEntryAsync(key: key) {
+            return existing
+        }
+        guard !Task.isCancelled else { return nil }
 
         let dest = cacheFileURL(for: key)
         let meta = metaFileURL(for: key)
-        let alreadyExists: Bool = await Task.detached(priority: .utility) {
-            FileManager.default.fileExists(atPath: dest.path) && FileManager.default.fileExists(atPath: meta.path)
-        }.value
-        if alreadyExists { return }
 
         var request = URLRequest(url: url)
-        request.setValue("bytes=0-\(byteBudget - 1)", forHTTPHeaderField: "Range")
+        request.setValue("bytes=0-\(budget - 1)", forHTTPHeaderField: "Range")
+        if let headers {
+            for (k, v) in headers where !v.isEmpty {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+        }
         CloudHTTPAuthRegistry.shared.apply(to: &request)
         MeineFastCDN.applyFastTransport(to: &request)
         request.timeoutInterval = 12
@@ -1504,30 +2326,53 @@ enum ShortsPreloader {
             var statusCode: Int = 0
             var taskID: Int = 0
             var done = false
+            var cancelled = false
+            var continuation: CheckedContinuation<(Data, Int64)?, Never>?
+
+            func finish(_ val: (Data, Int64)?) {
+                let cont: CheckedContinuation<(Data, Int64)?, Never>? = lock.withLock {
+                    if done { return nil }
+                    done = true
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(returning: val)
+            }
         }
         let state = PrefixState()
-        state.data.reserveCapacity(min(byteBudget, 524_288))
+        state.data.reserveCapacity(min(budget, 524_288))
 
         let result: (data: Data, totalLength: Int64)? = await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
-                func finishOnce(_ val: (Data, Int64)?) {
-                    let shouldResume: Bool = state.lock.withLock {
-                        if state.done { return false }
+                let alreadyCancelled: Bool = state.lock.withLock {
+                    if state.cancelled || state.done {
                         state.done = true
                         return true
                     }
-                    if shouldResume { cont.resume(returning: val) }
+                    state.continuation = cont
+                    return false
+                }
+                if alreadyCancelled {
+                    cont.resume(returning: nil)
+                    return
                 }
 
                 let tid = ShortsResourceLoaderSession.shared.start(
                     request: request,
                     onCreated: { id in
-                        state.lock.withLock { state.taskID = id }
+                        let cancelNow: Bool = state.lock.withLock {
+                            state.taskID = id
+                            return state.cancelled || state.done
+                        }
+                        if cancelNow {
+                            ShortsResourceLoaderSession.shared.cancel(taskID: id)
+                        }
                     },
                     onResponse: { http in
                         let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                         if ctype.contains("mpegurl") || ctype.contains("text/html") {
-                            finishOnce(nil)
+                            state.finish(nil)
                             return false
                         }
                         var validTotalLength: Int64?
@@ -1538,11 +2383,11 @@ enum ShortsPreloader {
                             validTotalLength = parsedTotal
                         } else if http.statusCode == 200,
                                   http.expectedContentLength > 0,
-                                  http.expectedContentLength <= Int64(byteBudget) {
+                                  http.expectedContentLength <= Int64(budget) {
                             validTotalLength = http.expectedContentLength
                         }
                         guard let total = validTotalLength, total > 0 else {
-                            finishOnce(nil)
+                            state.finish(nil)
                             return false
                         }
                         state.lock.withLock {
@@ -1554,7 +2399,7 @@ enum ShortsPreloader {
                     onData: { id, chunk in
                         let reachedBudget: (Bool, Data, Int64) = state.lock.withLock {
                             guard !state.done else { return (false, Data(), 0) }
-                            let remaining = byteBudget - state.data.count
+                            let remaining = budget - state.data.count
                             if remaining > 0 {
                                 if chunk.count <= remaining {
                                     state.data.append(chunk)
@@ -1562,14 +2407,14 @@ enum ShortsPreloader {
                                     state.data.append(chunk.prefix(remaining))
                                 }
                             }
-                            if state.data.count >= byteBudget {
+                            if state.data.count >= budget {
                                 return (true, state.data, state.totalLength)
                             }
                             return (false, Data(), 0)
                         }
                         if reachedBudget.0 {
                             ShortsResourceLoaderSession.shared.cancel(taskID: id)
-                            finishOnce((reachedBudget.1, reachedBudget.2))
+                            state.finish((reachedBudget.1, reachedBudget.2))
                         }
                     },
                     onComplete: { _, err in
@@ -1578,22 +2423,34 @@ enum ShortsPreloader {
                         }
                         if err == nil, !snap.0.isEmpty, snap.1 > 0,
                            (snap.2 != 200 || Int64(snap.0.count) == snap.1) {
-                            finishOnce((snap.0, snap.1))
+                            state.finish((snap.0, snap.1))
                         } else {
-                            finishOnce(nil)
+                            state.finish(nil)
                         }
                     }
                 )
-                state.lock.withLock { state.taskID = tid }
+                let cancelAfterStart: Bool = state.lock.withLock {
+                    if state.taskID == 0 { state.taskID = tid }
+                    return state.cancelled || state.done
+                }
+                if cancelAfterStart && tid != 0 {
+                    ShortsResourceLoaderSession.shared.cancel(taskID: tid)
+                }
             }
         } onCancel: {
-            let tid = state.lock.withLock { state.taskID }
+            let tid: Int = state.lock.withLock {
+                state.cancelled = true
+                return state.taskID
+            }
             if tid != 0 {
                 ShortsResourceLoaderSession.shared.cancel(taskID: tid)
             }
+            state.finish(nil)
         }
 
-        guard let result, !result.data.isEmpty, result.totalLength > 0 else { return }
+        guard let result, !result.data.isEmpty, result.totalLength > 0 else { return nil }
+        let entry = CachedEntry(prefix: result.data, totalLength: result.totalLength)
+        cacheState.storeMemory(entry, for: key)
         let clipped = result.data
         let totalLength = result.totalLength
         await Task.detached(priority: .utility) {
@@ -1601,6 +2458,7 @@ enum ShortsPreloader {
             try? "\(totalLength)".write(to: meta, atomically: true, encoding: .utf8)
             enforceDiskCacheCap()
         }.value
+        return entry
     }
 }
 
@@ -1905,20 +2763,112 @@ struct ShortsPiPAnchorView: UIViewRepresentable {
     }
 }
 
+final class WarmShortPreviewView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
+    }
+
+    private var readyObs: NSKeyValueObservation?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+        playerLayer.backgroundColor = UIColor.clear.cgColor
+        playerLayer.videoGravity = .resizeAspectFill
+        playerLayer.opacity = 0
+    }
+
+    func setPlayer(_ player: AVPlayer?, videoGravity: AVLayerVideoGravity) {
+        if playerLayer.videoGravity != videoGravity {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.videoGravity = videoGravity
+            CATransaction.commit()
+        }
+        if playerLayer.player === player {
+            if player == nil {
+                setLayerOpacity(0)
+            }
+            return
+        }
+        readyObs?.invalidate()
+        readyObs = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.opacity = 0
+        playerLayer.player = player
+        if player != nil && playerLayer.isReadyForDisplay {
+            playerLayer.opacity = 1
+        }
+        CATransaction.commit()
+        guard player != nil else { return }
+        readyObs = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] _, change in
+            let ready = change.newValue ?? false
+            Task { @MainActor [weak self] in
+                guard let self, self.playerLayer.player === player else { return }
+                self.setLayerOpacity((ready && self.playerLayer.isReadyForDisplay) ? 1 : 0)
+            }
+        }
+    }
+
+    private func setLayerOpacity(_ value: Float) {
+        guard playerLayer.opacity != value else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.opacity = value
+        CATransaction.commit()
+    }
+}
+
+struct WarmShortPreviewSurface: UIViewRepresentable {
+    var player: AVPlayer?
+    var videoGravity: AVLayerVideoGravity = .resizeAspectFill
+
+    func makeUIView(context: Context) -> WarmShortPreviewView {
+        let view = WarmShortPreviewView(frame: .zero)
+        view.setPlayer(player, videoGravity: videoGravity)
+        return view
+    }
+
+    func updateUIView(_ uiView: WarmShortPreviewView, context: Context) {
+        uiView.setPlayer(player, videoGravity: videoGravity)
+    }
+
+    static func dismantleUIView(_ uiView: WarmShortPreviewView, coordinator: ()) {
+        uiView.setPlayer(nil, videoGravity: .resizeAspectFill)
+    }
+}
+
 final class ShortsPlayerCanvas: UIView {
     weak var pool: ShortsPlayerPool?
     var videoGravity: AVLayerVideoGravity = .resizeAspectFill
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        isOpaque = false
         clipsToBounds = true
-        backgroundColor = .black
+        backgroundColor = .clear
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        isOpaque = false
         clipsToBounds = true
-        backgroundColor = .black
+        backgroundColor = .clear
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {

@@ -1009,7 +1009,7 @@ enum HLSPlaylistSegmentTableParser {
 }
 
 /// Bounded in-memory hot cache for HLS AES-128 keys and leading / `N+1` lookahead media segments.
-/// Eliminates cold CDN round-trips on startup and inter-segment transitions while strictly capping RAM at 12 segments / 28 MB.
+/// Eliminates cold CDN round-trips on startup and inter-segment transitions while strictly capping RAM at 20 segments / 48 MB.
 final class HLSHotSegmentCache: @unchecked Sendable {
     static let shared = HLSHotSegmentCache()
 
@@ -1024,10 +1024,10 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         case inFlight(Task<CachedSegment?, Never>)
     }
 
-    static let maxSegments = 12
-    static let maxTotalBytes = 28 * 1024 * 1024
+    static let maxSegments = 20
+    static let maxTotalBytes = 48 * 1024 * 1024
     static let maxSingleSegmentBytes = 5 * 1024 * 1024
-    static let segmentTTL: TimeInterval = 45.0
+    static let segmentTTL: TimeInterval = 90.0
     static let keyTTL: TimeInterval = 600.0
     static let maxKeys = 64
 
@@ -1167,8 +1167,9 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         }
     }
 
-    func prewarmSegment(url: URL) {
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { return }
+    func prewarmSegment(url: URL, allowInLowPowerMode: Bool = false) {
+        if ThermalGovernor.currentTier == .critical { return }
+        if !allowInLowPowerMode && ProcessInfo.processInfo.isLowPowerModeEnabled { return }
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
         let host = url.host?.lowercased() ?? ""
         if host == "127.0.0.1" || host == "localhost" { return }
@@ -1180,7 +1181,7 @@ final class HLSHotSegmentCache: @unchecked Sendable {
             lock.unlock()
             return
         }
-        if inFlightSegments[key] != nil || inFlightSegments.count >= 6 {
+        if inFlightSegments[key] != nil || inFlightSegments.count >= 8 {
             lock.unlock()
             return
         }
@@ -2067,7 +2068,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
 
     private func fetchRemotePlaylistCoalesced(
         url: URL,
-        timeout: TimeInterval = 15
+        timeout: TimeInterval = 8
     ) async -> (rawText: String, effectiveBase: URL)? {
         let key = url.absoluteString
         let task: Task<(rawText: String, effectiveBase: URL)?, Never> = stateLock.withLock {
@@ -2167,7 +2168,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 rawText = prefetched.rawText
                 effectiveBase = prefetched.effectiveBase
             } else {
-                guard let fetched = await fetchRemotePlaylistCoalesced(url: originalURL, timeout: 15) else {
+                guard let fetched = await fetchRemotePlaylistCoalesced(url: originalURL, timeout: 8) else {
                     if Task.isCancelled { return }
                     finishError(box: box, error: URLError(.cannotParseResponse))
                     return
@@ -2367,7 +2368,12 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         }
     }
 
-    private func prewarmLeadingResources(from table: ResolvedHLSSegmentTable, proxySegments: Bool) {
+    private func prewarmLeadingResources(
+        from table: ResolvedHLSSegmentTable,
+        proxySegments: Bool,
+        leadingSegmentCount: Int = 2,
+        allowInLowPowerMode: Bool = false
+    ) {
         if let firstKey = table.segments.first?.keyURL {
             HLSHotSegmentCache.shared.prewarmKey(url: firstKey)
         }
@@ -2377,17 +2383,20 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         }
         if let mapURL = table.segments.first?.initMapURL,
            table.segments.first?.initMapByteRangeLength == nil {
-            HLSHotSegmentCache.shared.prewarmSegment(url: mapURL)
+            HLSHotSegmentCache.shared.prewarmSegment(url: mapURL, allowInLowPowerMode: allowInLowPowerMode)
         }
-        for seg in table.segments.prefix(2) where seg.byteRangeLength == nil {
-            HLSHotSegmentCache.shared.prewarmSegment(url: seg.url)
+        let count = max(0, leadingSegmentCount)
+        for seg in table.segments.prefix(count) where seg.byteRangeLength == nil {
+            HLSHotSegmentCache.shared.prewarmSegment(url: seg.url, allowInLowPowerMode: allowInLowPowerMode)
         }
     }
 
     private func prefetchVariantAndLeadingSegments(
         variantURL: URL,
         inheritedHeaders: [String: String],
-        shouldCleanAds: Bool
+        shouldCleanAds: Bool,
+        leadingSegmentCount: Int = 2,
+        allowInLowPowerMode: Bool = false
     ) async {
         let alreadyFresh: Bool = lookupReusableVODManifest(for: variantURL) != nil || stateLock.withLock {
             if let hit = prefetchedRootMediaPlaylists[variantURL.absoluteString],
@@ -2444,14 +2453,25 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             var aliases = [variantURL.absoluteString]
             if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { aliases.append(customVar) }
             recordSegmentTable(table, aliasKeys: aliases)
-            prewarmLeadingResources(from: table, proxySegments: needsSegmentProxy)
+            prewarmLeadingResources(
+                from: table,
+                proxySegments: needsSegmentProxy,
+                leadingSegmentCount: leadingSegmentCount,
+                allowInLowPowerMode: allowInLowPowerMode
+            )
         }
     }
 
     /// Prewarms an HLS stream end-to-end before `AVPlayer` mounts: Master `.m3u8` -> initial Variant `.m3u8` -> AES-128 `.key`
     /// -> leading segments in `HLSHotSegmentCache`, turning multi-round-trip cold HLS startup into 0ms RAM hits.
-    func prewarmHLSStream(url: URL, headers: [String: String] = [:]) async {
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { return }
+    func prewarmHLSStream(
+        url: URL,
+        headers: [String: String] = [:],
+        leadingSegmentCount: Int = 3,
+        allowInLowPowerMode: Bool = false
+    ) async {
+        if ThermalGovernor.currentTier == .critical { return }
+        if !allowInLowPowerMode && ProcessInfo.processInfo.isLowPowerModeEnabled { return }
         let targetURL = Self.decodeOriginalURL(from: url)
             ?? LocalHLSProxyServer.decodeUpstreamURL(from: url)
             ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
@@ -2493,7 +2513,9 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 await prefetchVariantAndLeadingSegments(
                     variantURL: initialVar,
                     inheritedHeaders: effHeaders,
-                    shouldCleanAds: true
+                    shouldCleanAds: true,
+                    leadingSegmentCount: leadingSegmentCount,
+                    allowInLowPowerMode: allowInLowPowerMode
                 )
             }
         } else if !HLSAdCleaner.isSubtitleMediaPlaylist(unwrapped, playlistURL: effectiveBase) {
@@ -2518,7 +2540,12 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 if let customRoot = Self.customPlaylistURL(for: targetURL)?.absoluteString { aliases.append(customRoot) }
                 if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { aliases.append(customVar) }
                 recordSegmentTable(table, aliasKeys: aliases)
-                prewarmLeadingResources(from: table, proxySegments: needsSegmentProxy)
+                prewarmLeadingResources(
+                    from: table,
+                    proxySegments: needsSegmentProxy,
+                    leadingSegmentCount: leadingSegmentCount,
+                    allowInLowPowerMode: allowInLowPowerMode
+                )
             }
         }
     }

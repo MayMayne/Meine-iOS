@@ -954,6 +954,74 @@ function getDeviceIdFromCookie() {
   }
 }
 
+var _BILI_TTL_MS = 15 * 60 * 1000;
+var _BILI_SESS_KEY = 'bili_session_cache_v1';
+var _BILI_VIP_KEY = 'bili_vip_cache_v1';
+
+function _biliLsGet(key) {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+      var raw = localStorage.getItem(key);
+      if (raw) {
+        var obj = JSON.parse(raw);
+        if (obj && obj.exp > Date.now() && obj.data) return obj.data;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function _biliLsSet(key, data, ttlMs) {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(key, JSON.stringify({ data: data, exp: Date.now() + (ttlMs || _BILI_TTL_MS) }));
+    }
+  } catch (e) {}
+}
+
+function _parseWorkerSessionBody(body, source) {
+  try {
+    var info = JSON.parse(body || '');
+    if (!info || !info.ok || !info.hasSession || !info.cookies) return null;
+    if (!info.cookies.SESSDATA) return null;
+    var _left = (typeof info.remainingSeconds === 'number')
+      ? info.remainingSeconds
+      : (info.expiresAt ? Math.floor((info.expiresAt - Date.now()) / 1000) : 1);
+    if (info.expiredByTime === true || _left <= 0) return null;
+    console.log('[Session] ✓ ' + source + ' (mid=' + info.mid +
+      ', còn ' + info.remainingDays + ' ngày)');
+    return {
+      cookies: info.cookies,
+      source: source,
+      expiresAt: info.expiresAt,
+      mid: info.mid
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function _parseVipBody(body) {
+  try {
+    var j = JSON.parse(body || '');
+    console.log('[VIP] worker /vip → ' + String(body || '').slice(0, 200));
+    return {
+      ok: !!j.ok,
+      isLoggedIn: !!j.isLoggedIn,
+      isVip: !!j.isVip,
+      vipType: j.vipType || 0,
+      vipLabel: j.vipLabel || '',
+      vipDueDate: j.vipDueDate || 0,
+      name: j.name || '',
+      mid: j.mid || '',
+      level: j.level || 0,
+      scope: j.scope || 'shared'
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
 // ⭐ Cache session trong RAM để không login lại trong cùng phiên
 var _sessionCache = null;
 
@@ -962,32 +1030,9 @@ var _sessionCache = null;
 function _fetchWorkerSession(qs, source) {
   try {
     var r = httpRequest(WORKER_URL + '/session' + qs, {
-      method: 'GET', headers: { 'Accept': 'application/json' }
+      method: 'GET', headers: { 'Accept': 'application/json' }, timeout: 7000
     });
-    var info = JSON.parse(r.body || r);
-    if (!info || !info.ok || !info.hasSession || !info.cookies) return null;
-    if (!info.cookies.SESSDATA) return null;
-    /* ⭐ CHỈ reject khi THỰC SỰ hết hạn theo thời gian (expiresAt đã qua).
-       KHÔNG reject vì cờ mềm expiredMarked — cờ này có thể bị plugin cũ/
-       web playurl (10004001) gắn nhầm dù cookie vẫn sống. App API sẽ tự báo
-       nếu cookie thật sự chết, lúc đó mới markExpired. */
-    var _left = (typeof info.remainingSeconds === 'number')
-      ? info.remainingSeconds
-      : (info.expiresAt ? Math.floor((info.expiresAt - Date.now()) / 1000) : 1);
-    if (info.expiredByTime === true || _left <= 0) return null;
-    console.log('[Session] ✓ ' + source + ' (mid=' + info.mid +
-      ', còn ' + info.remainingDays + ' ngày)');
-    var need = ['DedeUserID__ckMd5', 'buvid3', 'buvid4'];
-    var miss = need.filter(function(k){ return !info.cookies[k]; });
-    if (miss.length) {
-      console.log('[Session] ⚠️ thiếu cookie VIP: ' + miss.join(', '));
-    }
-    return {
-      cookies: info.cookies,
-      source: source,
-      expiresAt: info.expiresAt,
-      mid: info.mid
-    };
+    return _parseWorkerSessionBody((r && r.body != null) ? String(r.body) : String(r || ''), source);
   } catch (e) {
     console.log('[Session] Lỗi lấy ' + source + ': ' + (e.message || e));
     return null;
@@ -1002,19 +1047,25 @@ function acquireSession(username, password) {
   }
 
   var deviceId = getDeviceIdFromCookie();
+  var sessKey = _BILI_SESS_KEY + ':' + (deviceId || 'shared');
+  var cachedSess = _biliLsGet(sessKey);
+  if (cachedSess && cachedSess.cookies && cachedSess.cookies.SESSDATA && (!cachedSess.expiresAt || cachedSess.expiresAt > Date.now())) {
+    _sessionCache = cachedSess;
+    return _sessionCache;
+  }
   console.log('[Session] device_id=' + (deviceId || 'CHƯA SETUP'));
 
   // ⭐ 1. Session RIÊNG của thiết bị (nếu đã từng đăng nhập bằng QR/cookie)
   if (deviceId) {
     var own = _fetchWorkerSession('?device=' + encodeURIComponent(deviceId), 'session riêng');
-    if (own) { _sessionCache = own; return _sessionCache; }
+    if (own) { _sessionCache = own; _biliLsSet(sessKey, own); return _sessionCache; }
   }
 
   // ⭐ 2. SESSION DÙNG CHUNG (acc VIP chung của worker) — VƯỢT CAPTCHA.
   //    Máy mới chưa đăng nhập → dùng luôn acc chung, KHÔNG cần login,
   //    KHÔNG bị captcha. Ai muốn acc riêng thì tự đăng nhập QR (bước 1).
   var shared = _fetchWorkerSession('', 'session DÙNG CHUNG');
-  if (shared) { _sessionCache = shared; return _sessionCache; }
+  if (shared) { _sessionCache = shared; _biliLsSet(sessKey, shared); return _sessionCache; }
 
   // ⭐ 3. Không có session nào → mới đăng nhập acc (có thể gặp captcha)
   if (!deviceId) {
@@ -1111,28 +1162,51 @@ function checkVipStatus(forceToast) {
     if (forceToast) _vipToast(true);
     return _vipInfoCache;
   }
+  var cachedVip = _biliLsGet(_BILI_VIP_KEY);
+  if (cachedVip) {
+    _vipInfoCache = cachedVip;
+    globalThis.vip = !!(cachedVip && cachedVip.isVip);
+    globalThis.HIDE_PREMIUM_EPISODES = !globalThis.vip;
+    try { HIDE_PREMIUM_EPISODES = !globalThis.vip; } catch (e) {}
+    if (forceToast) _vipToast(true);
+    return _vipInfoCache;
+  }
   var info = null;
-  try {
-    var r = httpRequest(WORKER_URL + '/vip', {
-      method: 'GET', headers: { 'Accept': 'application/json' }
-    });
-    var body = (r && r.body != null) ? String(r.body) : String(r || '');
-    var j = JSON.parse(body);
-    console.log('[VIP] worker /vip → ' + body.slice(0, 200));
-    info = {
-      ok: !!j.ok,
-      isLoggedIn: !!j.isLoggedIn,
-      isVip: !!j.isVip,
-      vipType: j.vipType || 0,
-      vipLabel: j.vipLabel || '',
-      vipDueDate: j.vipDueDate || 0,
-      name: j.name || '',
-      mid: j.mid || '',
-      level: j.level || 0,
-      scope: j.scope || 'shared'
-    };
-  } catch (e) {
-    console.log('[VIP] /vip err: ' + (e && e.message || e));
+  var deviceId = getDeviceIdFromCookie();
+  var sessKey = _BILI_SESS_KEY + ':' + (deviceId || 'shared');
+  if (!_sessionCache) {
+    var cs = _biliLsGet(sessKey);
+    if (cs && cs.cookies && cs.cookies.SESSDATA && (!cs.expiresAt || cs.expiresAt > Date.now())) _sessionCache = cs;
+  }
+  if (!_sessionCache && typeof fetchAll === 'function') {
+    try {
+      var reqs = [{ url: WORKER_URL + '/vip', method: 'GET', headers: { 'Accept': 'application/json' }, timeout: 7000 }];
+      if (deviceId) reqs.push({ url: WORKER_URL + '/session?device=' + encodeURIComponent(deviceId), method: 'GET', headers: { 'Accept': 'application/json' }, timeout: 7000 });
+      reqs.push({ url: WORKER_URL + '/session', method: 'GET', headers: { 'Accept': 'application/json' }, timeout: 7000 });
+      var resList = fetchAll(reqs) || [];
+      if (resList[0]) info = _parseVipBody((resList[0].body != null) ? String(resList[0].body) : '');
+      var pickedSess = null;
+      if (deviceId && resList[1]) pickedSess = _parseWorkerSessionBody(String(resList[1].body || ''), 'session riêng');
+      var sharedRes = deviceId ? resList[2] : resList[1];
+      if (!pickedSess && sharedRes) pickedSess = _parseWorkerSessionBody(String(sharedRes.body || ''), 'session DÙNG CHUNG');
+      if (pickedSess) {
+        _sessionCache = pickedSess;
+        _biliLsSet(sessKey, pickedSess);
+      }
+    } catch (eBatch) {
+      console.log('[VIP] batch err: ' + (eBatch && eBatch.message || eBatch));
+    }
+  }
+  if (!info) {
+    try {
+      var r = httpRequest(WORKER_URL + '/vip', {
+        method: 'GET', headers: { 'Accept': 'application/json' }, timeout: 7000
+      });
+      var body = (r && r.body != null) ? String(r.body) : String(r || '');
+      info = _parseVipBody(body);
+    } catch (e) {
+      console.log('[VIP] /vip err: ' + (e && e.message || e));
+    }
   }
 
   /* Fallback: nếu worker không trả, thử đọc từ cookie (native) — dù hiếm khi có */
@@ -1146,6 +1220,7 @@ function checkVipStatus(forceToast) {
   }
 
   _vipInfoCache = info;
+  if (info) _biliLsSet(_BILI_VIP_KEY, info);
   globalThis.vip = !!(info && info.isVip);
   globalThis.HIDE_PREMIUM_EPISODES = !globalThis.vip;
   try { HIDE_PREMIUM_EPISODES = !globalThis.vip; } catch (e) {}
@@ -1673,8 +1748,6 @@ function catelist(){
 function getHomeSections() {
 // https://api.bilibili.tv
 // Phim ngắn = short drama: /ogv/index/items_v2?...&season_type=5 (1826 phim, phân trang)
-      /* ⭐ Kiểm tra VIP khi tải trang chủ + toast thông báo tài khoản */
-      try { checkVipStatus(); } catch (e) { log('checkVipStatus err: ' + (e && e.message || e)); }
       return JSON.stringify([
           {"slug": "/intl/gateway/web/v2/ogv/index/items_v2?s_locale=vi_VN&platform=web&ps=20&season_type=1,4","title": "Anime Mới","type": "Grid"},
           {"slug": "/intl/gateway/web/v2/ogv/index/items_v2?s_locale=vi_VN&platform=web&season_type=5&style_id=-1&ps=20","title": "🎬 Phim Ngắn","type": "Horizontal"},
@@ -3666,30 +3739,6 @@ var b64 = bytesToBase64(utf8(JSON.stringify(payload)))
 var proxyUrl = SUBTITLE_WORKER + '/vtt?url=' + encodeURIComponent(u)
              + (ckStr ? '&ck=' + encodeURIComponent(ckStr) : '');
 
-// ⭐ BLOCKING warm — chờ worker fetch + cache xong mới trả URL
-try {
-  var t0 = Date.now();
-  var wr = httpRequest(proxyUrl, {
-    method: 'GET',
-    headers: { 'User-Agent': BASE.ua, 'Accept': '*/*' }
-  });
-  var dt = Date.now() - t0;
-  var body = String((wr && wr.body) || wr || '');
-  console.log('[Subtitle] prewarmed in ' + dt + 'ms, len=' + body.length +
-              ', head=' + body.slice(0, 30).replace(/\n/g,'\\n'));
-
-  if (body.indexOf('WEBVTT') !== 0) {
-    /* ⭐ Một số server trả BOM (U+FEFF) trước "WEBVTT" → strip rồi kiểm lại */
-    if (body.replace(/^\uFEFF/, '').indexOf('WEBVTT') !== 0) {
-      console.log('[Subtitle] prewarm trả về không phải VTT');
-      return [];
-    }
-  }
-} catch(e) {
-  console.log('[Subtitle] prewarm fail: ' + (e.message || e));
-  return [];
-}
-
 console.log('[Subtitle] proxy ready → ' + proxyUrl);
 
 return [{
@@ -3939,10 +3988,8 @@ function parseDetailResponse(html, url) {
         return false;
     }
 
-    /* Duyệt danh sách {url, backups[]} theo thứ tự ưu tiên; trả URL sống đầu
-       tiên (kèm thông tin). Không có cái nào sống → trả cái đầu tiên. */
+    /* Duyệt danh sách {url, backups[]} theo thứ tự ưu tiên; trả URL hợp lệ đầu tiên. */
     function _pickFirstAlive(cands, label) {
-        var fallback = null;
         for (var i = 0; i < cands.length; i++) {
             var c = cands[i];
             if (!c || !c.url) continue;
@@ -3950,18 +3997,9 @@ function parseDetailResponse(html, url) {
             var bs = c.backups || [];
             for (var b = 0; b < bs.length; b++) if (!_badHost(bs[b])) urls.push(bs[b]);
             urls = urls.filter(function(u){ return !_badHost(u); });
-            if (!urls.length) continue;
-            if (!fallback) fallback = { cand: c, url: urls[0] };
-            for (var u = 0; u < urls.length; u++) {
-                if (_probeAlive(urls[u])) {
-                    console.log('[PickAlive] ' + label + ' OK q=' + (c.quality || '?') +
-                        ' idx=' + i + '/' + u);
-                    return { cand: c, url: urls[u] };
-                }
-            }
+            if (urls.length) return { cand: c, url: urls[0] };
         }
-        console.log('[PickAlive] ' + label + ': không URL nào sống → dùng cái ưu tiên nhất');
-        return fallback;
+        return null;
     }
 
     /* ── VIDEO: ưu tiên danh sách candidate đầy đủ (q cao→thấp) ── */

@@ -52,7 +52,7 @@ function ttHeaders() {
 function ttGet(url) {
     if (typeof httpRequest !== "function") return "";
     try {
-        var r = httpRequest(url, { method: "GET", headers: ttHeaders(), timeout: 20000 });
+        var r = httpRequest(url, { method: "GET", headers: ttHeaders(), timeout: 7000 });
         if (r && (r.isSuccessful || r.ok) && r.body) return String(r.body);
         ttLog("get fail " + url + " status=" + (r && r.status));
     } catch (e) { ttLog("get err: " + e.message); }

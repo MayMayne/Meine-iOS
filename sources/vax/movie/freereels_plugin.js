@@ -89,7 +89,7 @@
       var url = FR_API + path + (query.length ? (path.indexOf("?") >= 0 ? "&" : "?") + query.join("&") : ""), h = frHeaders(state, !!noAuth), r, text = "";
       frLog("request " + (method || "GET") + " " + url);
       if (typeof httpRequest === "function") {
-          r = httpRequest(url, { method: method || "GET", headers: h, body: method === "POST" ? JSON.stringify(body || {}) : undefined, timeout: 20000 });
+          r = httpRequest(url, { method: method || "GET", headers: h, body: method === "POST" ? JSON.stringify(body || {}) : undefined, timeout: 7000 });
           text = String(r && r.body || "");
           frLog("response status=" + (r && r.status || (r && r.isSuccessful ? 200 : 0)) + " bytes=" + text.length + " preview=" + text.slice(0, 180));
           if (!r || !(r.isSuccessful || r.ok)) throw new Error("FreeReels API HTTP " + (r && r.status || 0));

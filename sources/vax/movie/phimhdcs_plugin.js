@@ -430,16 +430,33 @@ function parseMovieDetail(htmlContent) {
 
         // Bổ sung đầy đủ tập qua endpoint AJAX (HTML chỉ render 40 tập đầu)
         if (ajaxSlug) {
+            var ajaxHeaders = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": "https://phimhdcss.com/" + slug
+            };
+            var ajaxUrls = [];
+            for (var su = 0; su < serverOrder.length; su++) {
+                var sk = serverOrder[su];
+                var sq = serverRawMap[sk] || sk;
+                ajaxUrls.push("https://phimhdcss.com/ajax/episodes/" + ajaxSlug + "?server=" + encodeURIComponent(sq) + "&offset=0&limit=2000");
+            }
+            var ajaxBatch = [];
+            if (typeof fetchAll === "function" && ajaxUrls.length > 1) {
+                try {
+                    ajaxBatch = fetchAll(ajaxUrls.slice(0, 16).map(function(u) {
+                        return { url: u, method: "GET", headers: ajaxHeaders, timeout: 7000 };
+                    })) || [];
+                } catch (eAb) { ajaxBatch = []; }
+            }
             for (var so = 0; so < serverOrder.length; so++) {
                 var srvKey = serverOrder[so];
-                var srvQuery = serverRawMap[srvKey] || srvKey;
-                var fullUrl = "https://phimhdcss.com/ajax/episodes/" + ajaxSlug + "?server=" + encodeURIComponent(srvQuery) + "&offset=0&limit=2000";
-                var ajaxRaw = _phcsJsonRequest(fullUrl, "GET", "", {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Referer": "https://phimhdcss.com/" + slug
-                });
+                var fullUrl = ajaxUrls[so];
+                var br = so < ajaxBatch.length ? ajaxBatch[so] : null;
+                var ajaxRaw = (br && (br.isSuccessful || br.ok) && br.body)
+                    ? String(br.body)
+                    : _phcsJsonRequest(fullUrl, "GET", "", ajaxHeaders);
                 var ajaxData = null;
                 try { ajaxData = JSON.parse(ajaxRaw); } catch (e) {}
                 if (ajaxData && Array.isArray(ajaxData.episodes) && ajaxData.episodes.length) {

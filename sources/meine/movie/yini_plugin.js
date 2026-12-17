@@ -182,21 +182,63 @@ function yiniMd5(str) {
 // =============================================================================
 // SITE SETTINGS + signHls
 // =============================================================================
+var DEFAULT_HLS_BASE = "https://back_only.ffkm25.com/";
+var DEFAULT_HLS_ENC_BASE = "https://yini.jksngo2hosjsa.top/mm/videos/m3u8/";
+var DEFAULT_HLS_KEY = "D7hGKHnWThaECaQ3ji4XyAF3MfYKJ53M";
 var SITE = null;
-try {
-    if (typeof httpRequest === "function") {
-        var _sr = httpRequest(API + "/site-settings", {
-            method: "GET",
-            headers: { "Accept-Language": "vi", "Referer": WEB + "/" }
-        });
-        if (_sr && _sr.isSuccessful && _sr.body) SITE = JSON.parse(_sr.body);
-    }
-} catch (e) { log("site-settings err: " + e); }
+var _SITE_EXP = 0;
+var _SITE_CACHE_KEY = "yini_site_settings_v1";
+var _SITE_TTL_MS = 15 * 60 * 1000;
+var HLS_BASE = DEFAULT_HLS_BASE;
+var HLS_ENC_BASE = DEFAULT_HLS_ENC_BASE;
+var HLS_KEY = DEFAULT_HLS_KEY;
 
-var HLS_BASE = (SITE && SITE.hls_base_url) || "https://back_only.ffkm25.com/";
-var HLS_ENC_BASE = (SITE && SITE.encrypt_hls_base_url) || "https://yini.jksngo2hosjsa.top/mm/videos/m3u8/";
-var HLS_KEY = (SITE && SITE.encrypt_hls_key) || "D7hGKHnWThaECaQ3ji4XyAF3MfYKJ53M";
-log("SETTINGS: " + (SITE ? "OK" : "FAIL(null)") + " | HLS_BASE=" + HLS_BASE + " | ENC_BASE=" + HLS_ENC_BASE + " | KEY=" + (HLS_KEY ? HLS_KEY.substring(0, 6) + "..." : "(none)"));
+function _applySiteSettings(s) {
+    SITE = s || null;
+    HLS_BASE = (SITE && SITE.hls_base_url) || DEFAULT_HLS_BASE;
+    HLS_ENC_BASE = (SITE && SITE.encrypt_hls_base_url) || DEFAULT_HLS_ENC_BASE;
+    HLS_KEY = (SITE && SITE.encrypt_hls_key) || DEFAULT_HLS_KEY;
+}
+
+function getSiteSettings() {
+    var now = Date.now();
+    if (_SITE_EXP > now && SITE) return SITE;
+    try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+            var raw = localStorage.getItem(_SITE_CACHE_KEY);
+            if (raw) {
+                var cached = JSON.parse(raw);
+                if (cached && cached.exp > now && cached.data) {
+                    _SITE_EXP = cached.exp;
+                    _applySiteSettings(cached.data);
+                    return SITE;
+                }
+            }
+        }
+    } catch (eLs) {}
+    try {
+        if (typeof httpRequest === "function") {
+            var _sr = httpRequest(API + "/site-settings", {
+                method: "GET",
+                headers: { "Accept-Language": "vi", "Referer": WEB + "/" },
+                timeout: 7000
+            });
+            if (_sr && _sr.isSuccessful && _sr.body) {
+                var parsed = JSON.parse(_sr.body);
+                _SITE_EXP = now + _SITE_TTL_MS;
+                _applySiteSettings(parsed);
+                try {
+                    if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+                        localStorage.setItem(_SITE_CACHE_KEY, JSON.stringify({ data: parsed, exp: _SITE_EXP }));
+                    }
+                } catch (eSave) {}
+                return SITE;
+            }
+        }
+    } catch (e) { log("site-settings err: " + e); }
+    _SITE_EXP = now + 60000;
+    return SITE || { hls_base_url: DEFAULT_HLS_BASE, encrypt_hls_base_url: DEFAULT_HLS_ENC_BASE, encrypt_hls_key: DEFAULT_HLS_KEY };
+}
 
 var WORKER = "https://yini.alokillgtv06.workers.dev";
 var USE_SIGN = false;
@@ -204,6 +246,7 @@ var USE_SIGN = false;
 function signHls(playUrl) {
     try {
         if (!playUrl) return playUrl;
+        getSiteSettings();
         var base = String(HLS_BASE).replace(/\/+$/, "");
         var enc = String(HLS_ENC_BASE).replace(/\/+$/, "");
         var o = playUrl;

@@ -282,14 +282,22 @@ enum CustomFontManager {
     }
 
     static let curatedLyricFonts: [LyricStudioFontSpec] = [
-        // Bundled Vietnamese-complete (22/22) OFL fonts
+        // Bundled Vietnamese-complete (134/134 diacritics) OFL fonts
         .init(id: "BeVietnamPro-Bold", displayName: "Be Vietnam Pro", category: "Hiện đại", fileName: "Lyric_BeVietnamPro-Bold.ttf", postScriptName: "BeVietnamPro-Bold", isVariable: false, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Giai điệu êm đềm"),
+        .init(id: "BeVietnamPro-Light", displayName: "Be Vietnam Light", category: "Hiện đại", fileName: "Lyric_BeVietnamPro-Light.ttf", postScriptName: "BeVietnamPro-Light", isVariable: false, supportsVietnamese: true, defaultWeight: 300, samplePreview: "Nhẹ nhàng trong mưa"),
+        .init(id: "BeVietnamPro-Black", displayName: "Be Vietnam Black", category: "Poster", fileName: "Lyric_BeVietnamPro-Black.ttf", postScriptName: "BeVietnamPro-Black", isVariable: false, supportsVietnamese: true, defaultWeight: 900, samplePreview: "ĐẬM NÉT BÙNG NỔ"),
+        .init(id: "Montserrat-Thin", displayName: "Montserrat", category: "Hiện đại", fileName: "Lyric_Montserrat-VF.ttf", postScriptName: "Montserrat-Thin", isVariable: true, supportsVietnamese: true, defaultWeight: 800, samplePreview: "KINETIC HIỆN ĐẠI"),
+        .init(id: "Lexend-Regular", displayName: "Lexend", category: "Hiện đại", fileName: "Lyric_Lexend-VF.ttf", postScriptName: "Lexend-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Rõ ràng từng nhịp"),
+        .init(id: "BricolageGrotesque-96ptExtraBold", displayName: "Bricolage Retro", category: "Poster", fileName: "Lyric_BricolageGrotesque-VF.ttf", postScriptName: "BricolageGrotesque-96ptExtraBold", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Phong cách hoài cổ"),
         .init(id: "PlayfairDisplay-Regular", displayName: "Playfair Display", category: "Cổ điển", fileName: "Lyric_PlayfairDisplay-VF.ttf", postScriptName: "PlayfairDisplay-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Mùa thu ở lại"),
+        .init(id: "PlayfairDisplay-Italic", displayName: "Playfair Italic", category: "Cổ điển", fileName: "Lyric_PlayfairItalic-VF.ttf", postScriptName: "PlayfairDisplay-Italic", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Thư tình nghiêng nét"),
         .init(id: "Lora-Italic", displayName: "Lora Italic", category: "Cổ điển", fileName: "Lyric_LoraItalic-VF.ttf", postScriptName: "Lora-Italic", isVariable: true, supportsVietnamese: true, defaultWeight: 600, samplePreview: "Lời thì thầm nhẹ"),
         .init(id: "DancingScript-Regular", displayName: "Dancing Script", category: "Viết tay", fileName: "Lyric_DancingScript-VF.ttf", postScriptName: "DancingScript-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Thương nhớ dịu dàng"),
+        .init(id: "Pacifico-Regular", displayName: "Pacifico", category: "Viết tay", fileName: "Lyric_Pacifico-Regular.ttf", postScriptName: "Pacifico-Regular", isVariable: false, supportsVietnamese: true, defaultWeight: 400, samplePreview: "Ngọt ngào chiều nắng"),
         .init(id: "PatrickHand-Regular", displayName: "Patrick Hand", category: "Viết tay", fileName: "Lyric_PatrickHand-Regular.ttf", postScriptName: "PatrickHand-Regular", isVariable: false, supportsVietnamese: true, defaultWeight: 400, samplePreview: "Nhật ký chiều mưa"),
         .init(id: "Quicksand-Light", displayName: "Quicksand", category: "Hiện đại", fileName: "Lyric_Quicksand-VF.ttf", postScriptName: "Quicksand-Light", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Đêm trôi lặng lẽ"),
         .init(id: "SpaceGrotesk-Light", displayName: "Space Grotesk", category: "Hiện đại", fileName: "Lyric_SpaceGrotesk-VF.ttf", postScriptName: "SpaceGrotesk-Light", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Ánh đèn thành phố"),
+        .init(id: "Oswald-Regular", displayName: "Oswald", category: "Poster", fileName: "Lyric_Oswald-VF.ttf", postScriptName: "Oswald-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "POSTER ĐIỆN ẢNH"),
         .init(id: "Anton-Regular", displayName: "Anton", category: "Poster", fileName: "Lyric_Anton-Regular.ttf", postScriptName: "Anton-Regular", isVariable: false, supportsVietnamese: true, defaultWeight: 400, samplePreview: "BÙNG CHÁY ĐÊM NAY"),
         .init(id: "JetBrainsMono-Regular", displayName: "JetBrains Mono", category: "Poster", fileName: "Lyric_JetBrainsMono-VF.ttf", postScriptName: "JetBrainsMono-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 600, samplePreview: "00:42 · lofi night"),
         // Built-in iOS Vietnamese-safe fonts
@@ -382,9 +390,15 @@ enum CustomFontManager {
             base = UIFont(name: clampedW >= 600 ? (italic ? "Palatino-BoldItalic" : "Palatino-Bold") : (italic ? "Palatino-Italic" : "Palatino-Roman"), size: pt)
                 ?? UIFont.systemFont(ofSize: pt, weight: uiWeight)
         default:
-            let psName = curatedLyricFonts.first(where: { $0.id == choice })?.postScriptName ?? choice
+            let effectiveChoice: String = {
+                if choice == "PlayfairDisplay-Regular" && italic { return "PlayfairDisplay-Italic" }
+                if choice == "BeVietnamPro-Bold" && clampedW < 400 { return "BeVietnamPro-Light" }
+                if choice == "BeVietnamPro-Bold" && clampedW >= 850 { return "BeVietnamPro-Black" }
+                return choice
+            }()
+            let psName = curatedLyricFonts.first(where: { $0.id == effectiveChoice })?.postScriptName ?? effectiveChoice
             if let custom = resolveCustomUIFont(postScriptName: psName, size: pt) {
-                let spec = curatedLyricFonts.first(where: { $0.id == choice || $0.postScriptName == choice })
+                let spec = curatedLyricFonts.first(where: { $0.id == effectiveChoice || $0.postScriptName == effectiveChoice })
                 if spec?.isVariable == true {
                     let wghtAxis = NSNumber(value: UInt32(0x77676874)) // 'wght'
                     let attrs: [CFString: Any] = [

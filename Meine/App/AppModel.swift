@@ -2019,6 +2019,18 @@ final class AppModel {
                 if let d = track.detailURL, d.hasPrefix("hentaipark://audio|") { return d }
                 return nil
             }()
+            let directHTTPAudioURL: String? = {
+                guard let raw = track.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !raw.isEmpty else { return nil }
+                let low = raw.lowercased()
+                guard low.hasPrefix("http://") || low.hasPrefix("https://") else { return nil }
+                return raw
+            }()
+            let isDirectAudioExtension: (String) -> Bool = { raw in
+                let low = raw.lowercased()
+                let noQuery = low.components(separatedBy: "?").first?.components(separatedBy: "#").first ?? low
+                return [".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus", ".m3u8"].contains { noQuery.hasSuffix($0) }
+            }
 
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
@@ -2051,8 +2063,33 @@ final class AppModel {
                     isPreview: resolvedMusic.isPreview
                 )
             } else if let vbookChapRaw {
-                let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: vbookChapRaw)
+                VaxUpstreamEngine.clearResolveDiagnostic()
+                // `resolvePlayableTrack` delegates directly to `resolvePlayableTrackDetailed`; call detailed once to
+                // inspect primary stream, direct HTTP(S) mirror fallbacks, and web-only diagnostics without a duplicate run.
+                let detailed = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: vbookChapRaw)
                 guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                let resolved: (streamURL: String, headers: [String: String], mirrors: [String])? = {
+                    guard let detailed else { return nil }
+                    if let primary = detailed.streamURL, !primary.isEmpty {
+                        return (primary, detailed.headers, detailed.mirrors)
+                    }
+                    if let mirrorURL = detailed.mirrors.first(where: {
+                        let low = $0.lowercased()
+                        return low.hasPrefix("http://") || low.hasPrefix("https://")
+                    }) {
+                        let hdrs = detailed.mirrorHeaders[mirrorURL] ?? detailed.headers
+                        return (mirrorURL, hdrs, detailed.mirrors.filter { $0 != mirrorURL })
+                    }
+                    if let webAudio = detailed.webCandidates.first(where: { cand in
+                        guard let u = cand.url?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                        let low = u.lowercased()
+                        return (low.hasPrefix("http://") || low.hasPrefix("https://")) && isDirectAudioExtension(u)
+                    }), let webAudioURL = webAudio.url?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        let hdrs = webAudio.headers.isEmpty ? detailed.headers : webAudio.headers
+                        return (webAudioURL, hdrs, detailed.mirrors)
+                    }
+                    return nil
+                }()
                 if let resolved, !resolved.streamURL.isEmpty {
                     playable.streamURL = resolved.streamURL
                     if !resolved.headers.isEmpty {
@@ -2068,28 +2105,41 @@ final class AppModel {
                     if !resolved.mirrors.isEmpty {
                         playable.mirrors = resolved.mirrors
                     }
+                } else if let detailed, !detailed.webCandidates.isEmpty {
+                    showHUD("Nguồn âm thanh chỉ hỗ trợ phát qua trình phát Web")
+                    return
                 } else {
-                    showHUD("Không lấy được luồng âm thanh từ nguồn này")
+                    if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
+                        showHUD("Không lấy được luồng âm thanh: \(diag)")
+                    } else {
+                        showHUD("Không lấy được luồng âm thanh từ nguồn này")
+                    }
                     return
                 }
             } else if let hentaiParkAudioRaw {
-                let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: hentaiParkAudioRaw)
-                guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
-                if let resolved, !resolved.streamURL.isEmpty {
-                    playable.streamURL = resolved.streamURL
-                    if !resolved.headers.isEmpty {
-                        playable.httpHeaders = resolved.headers
-                        if let resolvedURL = MediaLocator.url(for: resolved.streamURL) {
-                            let allowHTTP = resolvedURL.scheme?.lowercased() == "http"
-                            if let h = resolvedURL.host {
-                                CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sid.rawValue)
-                            }
-                            CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sid.rawValue)
-                        }
-                    }
+                if let direct = directHTTPAudioURL, isDirectAudioExtension(direct) {
+                    playable.streamURL = direct
                 } else {
-                    showHUD("Không lấy được luồng âm thanh ASMR/Voice từ nguồn này")
-                    return
+                    let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: hentaiParkAudioRaw)
+                    guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                    if let resolved, !resolved.streamURL.isEmpty {
+                        playable.streamURL = resolved.streamURL
+                        if !resolved.headers.isEmpty {
+                            playable.httpHeaders = resolved.headers
+                            if let resolvedURL = MediaLocator.url(for: resolved.streamURL) {
+                                let allowHTTP = resolvedURL.scheme?.lowercased() == "http"
+                                if let h = resolvedURL.host {
+                                    CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sid.rawValue)
+                                }
+                                CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sid.rawValue)
+                            }
+                        }
+                    } else if let direct = directHTTPAudioURL {
+                        playable.streamURL = direct
+                    } else {
+                        showHUD("Không lấy được luồng âm thanh ASMR/Voice từ nguồn này")
+                        return
+                    }
                 }
             } else if let linkedDeferred = downloads.linkedPlaybackDeferredURL(sourceID: sid, itemID: trackID) {
                 playable.streamURL = linkedDeferred.absoluteString

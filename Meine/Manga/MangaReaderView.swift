@@ -2704,7 +2704,10 @@ struct MangaReaderView: View {
             || d.hasPrefix("cuutruyen://manga/")
             || d.hasPrefix("otruyen://manga/")
             || d.hasPrefix("comick://manga|")
-            || d.hasPrefix("wpmanga://manga|")),
+            || d.hasPrefix("wpmanga://manga|")
+            || d.hasPrefix("cotruyenday://manga|")
+            || d.hasPrefix("vbook://detail|")
+            || d.hasPrefix("hentaipark://detail|")),
            let src = app.source(byID: sourceID) {
             let placeholderWork = CatalogWorkGrouper.group(items: [startCandidate], sourceID: sourceID).first
             if let placeholderWork,

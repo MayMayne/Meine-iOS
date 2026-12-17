@@ -265,8 +265,8 @@ function getDirectLink(ch, slug, pageUrl) {
         } catch (eLookup) {}
       }
       var normSlug = normalize(effSlug).replace(/-/g, "");
-      var probeCount = 0;
-      var firstDirect = "";
+      var candidates = [];
+      var seenCand = {};
       for (var pass = 0; pass < 2; pass++) {
         for (var i = 0; i < list.length; i++) {
           var row = list[i];
@@ -279,21 +279,17 @@ function getDirectLink(ch, slug, pageUrl) {
           for (var si = 0; si < srvs.length; si++) {
             var item = srvs[si];
             var su = typeof item === "string" ? item : (item && item.url);
-            if (su && /^https?:\/\//i.test(su) && !/shaka\.html|play\.json|\.mpd/i.test(su)) {
-              if (!firstDirect) firstDirect = su;
-              if (probeCount >= 3) break;
-              probeCount++;
-              var pr = httpRequest(su, { method: "GET", timeout: 2500, headers: { "User-Agent": UA } });
-              if (pr && (pr.statusCode === 200 || pr.statusCode === 206) && String(pr.body || "").indexOf("#EXTM3U") !== -1) {
-                return su;
-              }
+            if (su && /^https?:\/\//i.test(su) && !/shaka\.html|play\.json|\.mpd/i.test(su) && !seenCand[su]) {
+              seenCand[su] = true;
+              candidates.push(su);
+              if (candidates.length >= 6) break;
             }
           }
-          if (probeCount >= 3) break;
+          if (candidates.length >= 6) break;
         }
-        if (probeCount >= 3) break;
+        if (candidates.length > 0) break;
       }
-      if (firstDirect) return firstDirect;
+      if (candidates.length > 0) return { url: candidates[0], mirrors: candidates.slice(1) };
     }
   } catch (e2) {}
   // Secondary fallback: live verified Meine IPTV M3U
@@ -319,6 +315,10 @@ function getDirectLink(ch, slug, pageUrl) {
   return "";
 }
 
+function getStreamLink(url, datasend) {
+  return parseDetailResponse("", url || "");
+}
+
 function parseDetailResponse(html, url) {
   try {
     var page = String(url || "");
@@ -342,14 +342,16 @@ function parseDetailResponse(html, url) {
     }
     if (!ch) return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
     var liveUrl = channelUrl(ch, slug);
-    var direct = getDirectLink(ch, slug, liveUrl);
+    var resolved = getDirectLink(ch, slug, liveUrl);
+    var direct = typeof resolved === "string" ? resolved : (resolved && resolved.url ? resolved.url : "");
+    var mirrors = (resolved && Array.isArray(resolved.mirrors)) ? resolved.mirrors : [];
     if (!direct) {
       log("NO DIRECT #" + ch);
       return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
     }
     log("direct OK #" + ch + " " + direct.slice(0, 100));
     var isTv360Host = /tv360\.vn/i.test(direct);
-    return JSON.stringify({
+    var out = {
       url: direct,
       mimeType: /\.mpd(\?|$)/i.test(direct) ? "application/dash+xml" : "application/x-mpegURL",
       isEmbed: false,
@@ -361,7 +363,9 @@ function parseDetailResponse(html, url) {
         "User-Agent": UA
       },
       subtitles: []
-    });
+    };
+    if (mirrors.length > 0) out.mirrors = mirrors;
+    return JSON.stringify(out);
   } catch (e) {
     return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
   }

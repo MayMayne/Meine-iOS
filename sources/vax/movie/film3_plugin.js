@@ -156,7 +156,22 @@ function _serverIds(slug) {
     return { name: "Server " + serverNo, url: base + "?sv=" + serverNo };
   });
 }
-function _episodes(v) {
+function _makeEpDatasend(v, d, slug) {
+  try {
+    var enc = _findValue(v, "encryptedUrl") || (d ? _findValue(d, "encryptedUrl") : "") || "";
+    var sub = (v && v.subtitle) || (d && d.subtitle) || "";
+    var obj = { slug: slug || "" };
+    if (enc) {
+      var dec = _decrypt(enc);
+      if (dec) obj.u = dec;
+      else obj.enc = enc;
+    }
+    if (sub) obj.sub = sub;
+    if (obj.u || obj.enc) return JSON.stringify(obj);
+  } catch (e) {}
+  return "";
+}
+function _episodes(v, d) {
   var out = [];
   /* Phim lẻ chỉ có đúng một tập. Không gọi list-sesson ở đây vì API có thể
    * trả danh sách phim/tập liên quan khi parent_id rỗng. */
@@ -164,30 +179,50 @@ function _episodes(v) {
     var singleSlug = v.originalSlugUrl || v.slugUrl;
     if (singleSlug) {
       var singleIds = _serverIds(singleSlug);
-      out.push({ id: singleIds[0].url, slug: singleSlug + "-full", name: "Full", ids: singleIds });
+      var singleDs = _makeEpDatasend(v, d, singleSlug);
+      var singleEp = { id: singleIds[0].url, slug: singleSlug + "-full", name: "Full", ids: singleIds };
+      if (singleDs) singleEp.datasend = singleDs;
+      out.push(singleEp);
     }
     return out;
   }
   var parentId = v && (v.parent_id || v._id);
   if (!parentId) return out;
-  var d = _body(_request(VIPPHIM_API + "/films/list-sesson/" + encodeURIComponent(parentId)));
-  var roots = d && d.parent || []; var seasons = roots[0] && roots[0].seasons || [];
+  var sd = _body(_request(VIPPHIM_API + "/films/list-sesson/" + encodeURIComponent(parentId)));
+  var roots = sd && sd.parent || []; var seasons = roots[0] && roots[0].seasons || [];
   if (!seasons.length && v.originalSlugUrl) seasons = [v];
   for (var i = 0; i < seasons.length; i++) {
     var e = seasons[i], slug = e.originalSlugUrl || e.slugUrl || v.originalSlugUrl || v.slugUrl;
     var ids = _serverIds(slug);
     var id = ids[0].url;
-    /* Truyền encryptedUrl của đúng tập qua pipe; parser không cần gọi lại API. */
-    if (e.encryptedUrl) id += "|data:" + encodeURIComponent(e.encryptedUrl);
-    out.push({ id: id, slug: slug + "-ep-" + (e.priority || i + 1), name: "Tập " + (e.priority || i + 1), ids: ids });
+    var epDs = _makeEpDatasend(e, null, slug);
+    var epObj = { id: id, slug: slug + "-ep-" + (e.priority || i + 1), name: "Tập " + (e.priority || i + 1), ids: ids };
+    if (epDs) epObj.datasend = epDs;
+    else if (e.encryptedUrl) epObj.id = id + "|data:" + encodeURIComponent(e.encryptedUrl);
+    out.push(epObj);
   }
   return out;
 }
 function parseMovieDetail(raw) {
   var d = _body(raw), v = d && (d.video || d); if (!v) return "null";
   _vlog("parseMovieDetail title=" + (v.title || "") + " id=" + (v._id || ""));
-  var eps = _episodes(v); if (!eps.length) eps = [{ id: getUrlDetail(v.originalSlugUrl || v.slugUrl), slug: v.originalSlugUrl || v.slugUrl, name: "Full" }];
+  var eps = _episodes(v, d);
+  if (!eps.length) {
+    var fbSlug = v.originalSlugUrl || v.slugUrl;
+    var fbEp = { id: getUrlDetail(fbSlug), slug: fbSlug, name: "Full" };
+    var fbDs = _makeEpDatasend(v, d, fbSlug);
+    if (fbDs) fbEp.datasend = fbDs;
+    eps = [fbEp];
+  }
   return JSON.stringify({ id: v.slugUrl || v.originalSlugUrl || v._id, title: v.title || v.title_eng || "", posterUrl: v.thumbnail || v.thumbnail_url || "", backdropUrl: v.coverImage || v.thumbnail || "", description: v.description || "", year: Number(v.movie_release || 0), rating: Number(v.rate || 0), quality: v.quality || "", lang: v.country || "", country: v.country || "", casts: v.stars || "", category: (v.filmCategories || []).map(function (x) { return x.name; }).join(", "), episode_current: v.type === "series" ? "Phim bộ" : "Full", servers: [{ name: "FILM 3", episodes: eps }] });
+}
+function getStreamLink(episodeId, datasend) {
+  var raw = String(episodeId || "");
+  var ds = String(datasend || "");
+  if ((ds && ds.charAt(0) === "{") || (ds && ds.indexOf(":") > 0) || /[|]data:/i.test(raw)) {
+    return parseDetailResponse("", raw, ds);
+  }
+  return "";
 }
 function _decrypt(value) {
   var m = String(value || "").split(":"); if (m.length !== 2) return "";
@@ -222,15 +257,25 @@ function _decrypt(value) {
 function parseDetailResponse(raw, pageUrl, datasend) {
   _vlog("parseDetailResponse url=" + String(pageUrl || "").slice(0, 220) + " rawType=" + typeof raw + " rawLen=" + String(raw || "").length + " datasendLen=" + String(datasend || "").length);
   var d = _body(raw), v = d && (d.video || d);
+  var dsObj = null;
+  if (datasend) {
+    var dsStr = String(datasend).trim();
+    if (dsStr.indexOf("data:") === 0) dsStr = dsStr.slice(5);
+    if (dsStr.charAt(0) === "{") {
+      try { dsObj = JSON.parse(dsStr); } catch (eDs) {}
+    }
+  }
   var encrypted = _findValue(d, "encryptedUrl") || (v && v.encryptedUrl);
   _vlog("payload parsed=" + !!d + " video=" + !!v + " encrypted=" + (encrypted ? "YES len=" + String(encrypted).length : "NO"));
+  var u = (dsObj && dsObj.u) ? String(dsObj.u) : "";
   /* Giữ encryptedUrl theo từng episode để không phụ thuộc vào response của proxy. */
-  if (!encrypted && datasend) {
+  if (!u && !encrypted && dsObj && dsObj.enc) encrypted = String(dsObj.enc);
+  if (!u && !encrypted && datasend && !dsObj) {
     var ds = String(datasend);
     if (ds.indexOf("data:") === 0) ds = ds.slice(5);
     try { encrypted = decodeURIComponent(ds); } catch (e0) { encrypted = ds; }
   }
-  var u = _decrypt(encrypted);
+  if (!u && encrypted) u = _decrypt(encrypted);
   _vlog("first decrypt url=" + (u || "EMPTY"));
   /* Khi proxy trả response rỗng/không phải JSON, đọc lại URL tập bằng
    * httpRequest; đây là đường fallback đồng bộ dành cho plugin parser. */
@@ -255,73 +300,6 @@ function parseDetailResponse(raw, pageUrl, datasend) {
     if (pm) { try { u = _decrypt(decodeURIComponent(pm[1])); } catch (e1) { u = _decrypt(pm[1]); } }
   }
   if (!u) { _vwarn("STREAM EMPTY after all fallbacks"); return JSON.stringify({ url: "", isEmbed: false, mimeType: "application/x-mpegURL", headers: {}, subtitles: [] }); }
-function _resolveYoutubeHls(rawUrl) {
-  var m = String(rawUrl || "").match(/(?:youtube\.com\/(?:embed\/|watch\?v=|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
-  if (!m || !m[1] || typeof httpRequest !== "function") return null;
-  var vid = m[1];
-  var visitor = "";
-  try {
-    var wr = httpRequest("https://www.youtube.com/watch?v=" + encodeURIComponent(vid), {
-      method: "GET",
-      headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8" }
-    });
-    var vm = String(wr && wr.body || "").match(/"visitorData":"([^"]+)"/);
-    if (vm) visitor = vm[1];
-  } catch (eV) {}
-  var clients = [
-    { key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc", nameId: "101", version: "1.02", needVisitor: true, ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", client: { clientName: "VISIONOS", clientVersion: "1.02", deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.5.23O471", hl: "vi", gl: "VN", utcOffsetMinutes: 420 } },
-    { key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc", nameId: "5", version: "20.10.4", ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)", client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.1.22D72", hl: "vi", gl: "VN" } },
-    { key: "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w", nameId: "3", version: "20.10.38", ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", client: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 34, hl: "vi", gl: "VN" } }
-  ];
-  for (var i = 0; i < clients.length; i++) {
-    try {
-      var c = clients[i];
-      var hdrs = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": c.ua,
-        "X-YouTube-Client-Name": c.nameId,
-        "X-YouTube-Client-Version": c.version,
-        "Origin": "https://www.youtube.com",
-        "Referer": "https://www.youtube.com/"
-      };
-      if (c.needVisitor && visitor) hdrs["X-Goog-Visitor-Id"] = visitor;
-      var res = httpRequest("https://www.youtube.com/youtubei/v1/player?key=" + c.key + "&prettyPrint=false", {
-        method: "POST",
-        headers: hdrs,
-        body: JSON.stringify({ context: { client: c.client }, videoId: vid, contentCheckOk: true, racyCheckOk: true })
-      });
-      if (!res || !res.body) continue;
-      var data = JSON.parse(String(res.body).replace(/^\uFEFF/, ""));
-      var sd = data && data.streamingData;
-      if (sd && sd.hlsManifestUrl) {
-        var segOk = true;
-        try {
-          var m1 = httpRequest(sd.hlsManifestUrl, { method: "GET", headers: { "User-Agent": c.ua } });
-          var vLine = String(m1 && m1.body || "").split(/\r?\n/).find(function(l) { return l.indexOf("http") === 0; });
-          if (vLine) {
-            var m2 = httpRequest(vLine.trim(), { method: "GET", headers: { "User-Agent": c.ua } });
-            var sLine = String(m2 && m2.body || "").split(/\r?\n/).find(function(l) { return l.indexOf("http") === 0; });
-            if (sLine) {
-              var sp = httpRequest(sLine.trim(), { method: "GET", headers: { "User-Agent": c.ua, "Range": "bytes=0-15" } });
-              if (sp && Number(sp.status) >= 400) segOk = false;
-            }
-          }
-        } catch (eSeg) {}
-        if (segOk) {
-          return { url: sd.hlsManifestUrl, mimeType: "application/x-mpegURL", headers: { "User-Agent": c.ua, "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com" } };
-        }
-      }
-      var fmts = (sd && sd.formats) || [];
-      for (var fi = fmts.length - 1; fi >= 0; fi--) {
-        if (fmts[fi] && fmts[fi].url && String(fmts[fi].mimeType || "").indexOf("video/mp4") === 0) {
-          return { url: fmts[fi].url, mimeType: "video/mp4", headers: { "User-Agent": c.ua, "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com" } };
-        }
-      }
-    } catch (e) {}
-  }
-  return null;
-}
   var isHtmlEmbed = false;
   if (/<iframe/i.test(u)) {
     var ifrM = u.match(/src\s*=\s*["']([^"']+)["']/i);
@@ -330,19 +308,20 @@ function _resolveYoutubeHls(rawUrl) {
       isHtmlEmbed = true;
     }
   }
-  var subs = []; if (v && v.subtitle) subs.push({ lang: "Vi", url: v.subtitle, mimeType: "text/vtt" });
+  var subs = [];
+  var subUrl = (v && v.subtitle) || (dsObj && dsObj.sub) || "";
+  if (subUrl) subs.push({ lang: "Vi", url: subUrl, mimeType: "text/vtt" });
   if (/youtube\.com|youtu\.be/i.test(u)) {
-    var ytDirect = _resolveYoutubeHls(u);
-    if (ytDirect && ytDirect.url) {
-      _vlog("STREAM YT DIRECT OK " + ytDirect.url.slice(0, 90));
-      return JSON.stringify({
-        url: ytDirect.url,
-        isEmbed: false,
-        mimeType: ytDirect.mimeType,
-        headers: ytDirect.headers,
-        subtitles: subs
-      });
-    }
+    var ytM = String(u).match(/(?:youtube\.com\/(?:embed\/|watch\?v=|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+    var ytEmbed = ytM && ytM[1] ? ("https://www.youtube.com/embed/" + ytM[1]) : u;
+    _vlog("STREAM YT EMBED " + ytEmbed);
+    return JSON.stringify({
+      url: ytEmbed,
+      isEmbed: true,
+      mimeType: "text/html",
+      headers: { Referer: VIPPHIM_SITE + "/", Origin: VIPPHIM_SITE },
+      subtitles: subs
+    });
   }
   if (/googlevideo\.com/i.test(u) && typeof httpRequest === "function") {
     try {

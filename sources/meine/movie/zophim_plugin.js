@@ -450,7 +450,7 @@ function zpVicHeaders(referer) {
 }
 function zpVicRaw(url, referer) {
   try {
-    var r = httpRequest(url, { method: "GET", headers: zpVicHeaders(referer), timeout: 15000 });
+    var r = httpRequest(url, { method: "GET", headers: zpVicHeaders(referer), timeout: 7000 });
     return (r && r.body) ? String(r.body) : "";
   } catch (e) { logIt("vicdn http err " + e); return ""; }
 }
@@ -654,8 +654,8 @@ function zpVicResolve(inputUrl, prefetchedHtml) {
     var trackVi = zpVicTrackSub(unpacked, "-vi.vtt") || (ZP_VICDN + "/vtt/" + videoKey + "-vi.vtt");
     var trackEn = zpVicTrackSub(unpacked, "-en.vtt") || (ZP_VICDN + "/vtt/" + videoKey + "-en.vtt");
     var subs = [];
-    if (zpVicCheckVtt(trackVi, playerUrl)) subs.push({ url: trackVi, lang: "Vietsub", mimeType: "text/vtt" });
-    if (zpVicCheckVtt(trackEn, playerUrl)) subs.push({ url: trackEn, lang: "English", mimeType: "text/vtt" });
+    if (trackVi) subs.push({ url: trackVi, lang: "Vietsub", mimeType: "text/vtt" });
+    if (trackEn) subs.push({ url: trackEn, lang: "English", mimeType: "text/vtt" });
     logIt("vicdn OK " + videoKey + " subs=" + subs.length);
     return { url: source, m3u8Content: clear, baseUrl: source, mimeType: "application/x-mpegURL", isEmbed: false, headers: zpVicHeaders(playerUrl), subtitles: subs };
   } catch (e) { logIt("vicdn resolve err " + e); return null; }

@@ -4,7 +4,8 @@
    ═══════════════════════════════════════════════════════════════ */
 
 var BASEURL = "https://apptruyenchu.app";
-var NEXT_ACTION_FETCH_CHAPTERS = "40ef4624cb9c66d373b03c1ea3ce2bc8c6c8f99068";
+var NEXT_ACTION_FETCH_CHAPTERS = "400d01a004c0ca007bde626a3b3185768e7ac2db38";
+var _discoveredActionHtmlKey = "";
 var PROXY_HOST_1 = "https://tester.alokillgtv04.workers.dev/api/proxy";
 var PROXY_HOST_2 = "https://tester.alokillgtv.workers.dev/api/proxy";
 
@@ -198,42 +199,64 @@ function _syncPostViaProxy(proxyHost, targetUrl, customHeaders, requestBody) {
   }
 }
 
-/* ═══ RSC fetchChaptersOfBook — SYNC ═══ */
-function _syncFetchRscChapters(slug, bookId) {
-  if (!bookId) {
-    console.log('[PLUGIN] ⚠️ Không có bookId');
-    return null;
-  }
-  console.log('[PLUGIN] === SYNC RSC fetchChaptersOfBook ===');
-  var pageUrl = BASEURL + '/truyen/' + slug;
-  var routerState = JSON.stringify([
-    "",
-    { "children": ["truyen", { "children": [["slugId", slug, "d"], { "children": ["__PAGE__", {}] }] }] }
-  ]);
-
-  var headers = {
-    'accept': 'text/x-component',
-    'accept-language': 'vi-VN,vi;q=0.9',
-    'content-type': 'text/plain;charset=UTF-8',
-    'next-action': NEXT_ACTION_FETCH_CHAPTERS,
-    'next-router-state-tree': routerState,
-    'origin': BASEURL,
-    'referer': pageUrl,
-    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+/* ═══ SYNC GET (dùng khi cần tự tìm Next-Action ID từ JS chunk) ═══ */
+function _syncGetText(targetUrl) {
+  var hdrs = {
+    'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': '*/*',
+    'Referer': BASEURL + '/'
   };
-
-  var bodyStr = JSON.stringify([bookId]);
-  var rscText = _syncPostViaProxy(PROXY_HOST_1, pageUrl, headers, bodyStr);
-  if (!rscText || rscText.length < 100) {
-    rscText = _syncPostViaProxy(PROXY_HOST_2, pageUrl, headers, bodyStr);
+  if (typeof httpRequest === "function") {
+    try {
+      var r = httpRequest(targetUrl, { method: "GET", headers: hdrs });
+      if (r && r.isSuccessful && r.body) return String(r.body);
+    } catch (e) {}
   }
-  if (!rscText || rscText.length < 100) {
-    console.log('[PLUGIN] ❌ RSC fail');
-    return null;
-  }
+  try {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', targetUrl, false);
+    xhr.send(null);
+    if (xhr.status >= 200 && xhr.status < 300 && xhr.responseText) return xhr.responseText;
+  } catch (e2) {}
+  return null;
+}
 
+function _discoverNextActionId(html) {
+  if (!html) return '';
+  var chunkRe = /\/_next\/static\/chunks\/[^"'\\\s<>]+\.js/g;
+  var chunks = [];
+  var seen = {};
+  var m;
+  while ((m = chunkRe.exec(html)) !== null) {
+    if (!seen[m[0]]) {
+      seen[m[0]] = true;
+      chunks.push(m[0]);
+    }
+  }
+  if (!chunks.length) return '';
+  var key = chunks.slice(0, 6).join('|');
+  if (key === _discoveredActionHtmlKey) return '';
+  _discoveredActionHtmlKey = key;
+
+  /* Ưu tiên chunk cuối (thường là page chunk chứa fetchChaptersOfBook) */
+  for (var i = chunks.length - 1; i >= 0; i--) {
+    var c = chunks[i];
+    if (c.indexOf('turbopack-') > -1) continue;
+    var js = _syncGetText(BASEURL + c);
+    if (!js || js.indexOf('fetchChaptersOfBook') === -1) continue;
+    var rm = js.match(/createServerReference\)?\s*\(\s*["']([0-9a-f]{32,64})["'][^)]{0,200}["']fetchChaptersOfBook["']/);
+    if (rm && rm[1]) {
+      console.log('[PLUGIN] 🔄 discovered fetchChaptersOfBook Next-Action=' + rm[1] + ' from ' + c);
+      return rm[1];
+    }
+  }
+  return '';
+}
+
+function _parseRscChapters(rscText, slug) {
   var chapters = [];
   var seen = {};
+  if (!rscText) return chapters;
   var m;
   var re = /"label"\s*:\s*"([^"]*?)"\s*,\s*"slugId"\s*:\s*"(chuong-(\d+)(-[^"]*)?)"\s*,\s*"number"\s*:\s*(\d+)/g;
   while ((m = re.exec(rscText)) !== null) {
@@ -249,14 +272,107 @@ function _syncFetchRscChapters(slug, bookId) {
       number: num
     });
   }
-
+  if (chapters.length === 0) {
+    var objRe = /\{[^{}]*"slugId"\s*:\s*"(chuong-(\d+)(?:-[^"]*)?)"[^{}]*\}/g;
+    while ((m = objRe.exec(rscText)) !== null) {
+      try {
+        var o = JSON.parse(m[0]);
+        var n2 = parseInt(o.number || m[2], 10);
+        if (!n2 || !o.slugId || seen[n2]) continue;
+        seen[n2] = true;
+        chapters.push({
+          id: BASEURL + '/truyen/' + slug + '/' + o.slugId,
+          name: o.label || ('Chương ' + n2),
+          slug: o.slugId,
+          number: n2
+        });
+      } catch (e) {}
+    }
+  }
   chapters.sort(function(a, b){ return a.number - b.number; });
+  return chapters;
+}
+
+function _parseHtmlChaptersFallback(html, slug) {
+  var chapters = [];
+  if (!html || !slug) return chapters;
+  var seen = {};
+  var esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  var re = new RegExp('href="\\/truyen\\/' + esc + '\\/(chuong-(\\d+)(?:-[^"?#]*)?)"[^>]*>([\\s\\S]{0,400}?)<\\/a>', 'g');
+  var m;
+  while ((m = re.exec(html)) !== null) {
+    var chapSlug = m[1];
+    var num = parseInt(m[2], 10);
+    if (!num || seen[num]) continue;
+    var text = _cleanText(m[3] || '');
+    if (text && text.length > 160) text = text.slice(0, 160);
+    seen[num] = true;
+    chapters.push({
+      id: BASEURL + '/truyen/' + slug + '/' + chapSlug,
+      name: (text && /chương|chuong/i.test(text)) ? text : ('Chương ' + num),
+      slug: chapSlug,
+      number: num
+    });
+  }
+  chapters.sort(function(a, b){ return a.number - b.number; });
+  return chapters;
+}
+
+function _postRscChapters(pageUrl, routerState, bookId, actionId) {
+  var headers = {
+    'accept': 'text/x-component',
+    'accept-language': 'vi-VN,vi;q=0.9',
+    'content-type': 'text/plain;charset=UTF-8',
+    'next-action': actionId,
+    'next-router-state-tree': routerState,
+    'origin': BASEURL,
+    'referer': pageUrl,
+    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  };
+  var bodyStr = JSON.stringify([bookId]);
+  var rscText = _syncPostViaProxy(PROXY_HOST_1, pageUrl, headers, bodyStr);
+  if (!rscText || rscText.length < 100) {
+    rscText = _syncPostViaProxy(PROXY_HOST_2, pageUrl, headers, bodyStr);
+  }
+  return rscText;
+}
+
+/* ═══ RSC fetchChaptersOfBook — SYNC ═══ */
+function _syncFetchRscChapters(slug, bookId, html) {
+  if (!bookId) {
+    console.log('[PLUGIN] ⚠️ Không có bookId');
+    return null;
+  }
+  console.log('[PLUGIN] === SYNC RSC fetchChaptersOfBook ===');
+  var pageUrl = BASEURL + '/truyen/' + slug;
+  var routerState = JSON.stringify([
+    "",
+    { "children": ["truyen", { "children": [["slugId", slug, "d"], { "children": ["__PAGE__", {}] }] }] }
+  ]);
+
+  var rscText = _postRscChapters(pageUrl, routerState, bookId, NEXT_ACTION_FETCH_CHAPTERS);
+  var chapters = _parseRscChapters(rscText, slug);
+
+  if (chapters.length === 0 && html) {
+    var discovered = _discoverNextActionId(html);
+    if (discovered && discovered !== NEXT_ACTION_FETCH_CHAPTERS) {
+      NEXT_ACTION_FETCH_CHAPTERS = discovered;
+      rscText = _postRscChapters(pageUrl, routerState, bookId, NEXT_ACTION_FETCH_CHAPTERS);
+      chapters = _parseRscChapters(rscText, slug);
+    }
+  }
+
+  if (chapters.length === 0) {
+    console.log('[PLUGIN] ❌ RSC fail');
+    return null;
+  }
+
   console.log('[PLUGIN] ✅ RSC extracted ' + chapters.length + ' chapters');
   if (chapters.length > 0) {
     console.log('[PLUGIN] first: ' + chapters[0].name + ' → ' + chapters[0].slug);
     console.log('[PLUGIN] last: ' + chapters[chapters.length-1].name + ' → ' + chapters[chapters.length-1].slug);
   }
-  return chapters.length > 0 ? chapters : null;
+  return chapters;
 }
 
 function parseListResponse(html, apiUrl, datasend) {
@@ -353,8 +469,11 @@ function parseMovieDetail(html, apiUrl, datasend) {
     var bookId = _extractBookId(html);
     console.log('[PLUGIN] bookId=' + (bookId || '(none)'));
 
-    /* Lấy chapters qua RSC */
-    var chapters = _syncFetchRscChapters(slug, bookId) || [];
+    /* Lấy chapters qua RSC (tự dò Next-Action mới từ chunk nếu ID cũ hết hạn), fallback link HTML */
+    var chapters = _syncFetchRscChapters(slug, bookId, html) || [];
+    if (chapters.length === 0) {
+      chapters = _parseHtmlChaptersFallback(html, slug);
+    }
     console.log('[PLUGIN] ⭐ FINAL chapters=' + chapters.length);
 
     /* ⭐ Cache để parseChapterPageResponse dùng lại */

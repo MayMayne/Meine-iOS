@@ -9551,7 +9551,7 @@ final class MeineLogicTests: XCTestCase {
 
         // 6) Shorts 2-player prewarm pool + cross-source ShortFeedEntry + ShortsDiscoveryCrawler interleaving + HardsubCropZone
         XCTAssertEqual(ShortsPlayerPool.shared.count, 1)
-        XCTAssertEqual(ShortsPlayerPool.shared.poolSlotCapacity, 2)
+        XCTAssertEqual(ShortsPlayerPool.shared.poolSlotCapacity, 4)
         let e1 = ShortFeedEntry(sourceID: SourceID(rawValue: "s1"), item: CatalogItem(id: "42", title: "A", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
         let e2 = ShortFeedEntry(sourceID: SourceID(rawValue: "s2"), item: CatalogItem(id: "42", title: "B", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
         XCTAssertNotEqual(e1.id, e2.id)
@@ -12684,7 +12684,8 @@ final class MeineLogicTests: XCTestCase {
         HLSHotSegmentCache.shared.clear()
         defer { HLSHotSegmentCache.shared.clear() }
 
-        for idx in 0..<15 {
+        let totalInserted = HLSHotSegmentCache.maxSegments + 3
+        for idx in 0..<totalInserted {
             let u = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_\(idx).ts"))
             var payload = Data(repeating: 0x00, count: 188 * 4)
             for p in 0..<4 { payload[p * 188] = 0x47 }
@@ -12692,12 +12693,12 @@ final class MeineLogicTests: XCTestCase {
         }
         XCTAssertEqual(HLSHotSegmentCache.shared.cachedSegmentCount, HLSHotSegmentCache.maxSegments)
         let evictedURL = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_0.ts"))
-        let keptURL = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_14.ts"))
+        let keptURL = try XCTUnwrap(URL(string: "https://cdn.stream.example/vod/hot_\(totalInserted - 1).ts"))
         XCTAssertNil(HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: evictedURL))
         if case .cached(let keptSeg)? = HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: keptURL) {
             XCTAssertEqual(keptSeg.data.count, 188 * 4)
         } else {
-            XCTFail("Expected hot_14.ts to remain cached in HLSHotSegmentCache")
+            XCTFail("Expected hot_\(totalInserted - 1).ts to remain cached in HLSHotSegmentCache")
         }
 
         // Verify PNG-disguised MPEG-TS header stripping on unencrypted cached segments & 16-byte preservation on encrypted segments
@@ -13465,7 +13466,7 @@ final class MeineLogicTests: XCTestCase {
 
         // 4) Bundled Vietnamese studio fonts & variable-weight resolution
         let bundledStudio = CustomFontManager.curatedLyricFonts.filter { $0.fileName != nil }
-        XCTAssertEqual(bundledStudio.count, 9)
+        XCTAssertEqual(bundledStudio.count, 17)
         XCTAssertTrue(bundledStudio.allSatisfy(\.supportsVietnamese))
         XCTAssertEqual(CustomFontManager.resolvedStudioUIFont(choice: "BeVietnamPro-Bold", size: 32, weight: 700).pointSize, 32, accuracy: 0.5)
         XCTAssertEqual(CustomFontManager.resolvedStudioUIFont(choice: "PlayfairDisplay-Regular", size: 28, weight: 800, italic: true).pointSize, 28, accuracy: 0.5)
@@ -13510,6 +13511,158 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNotNil(img)
         XCTAssertEqual(Int(img?.cgImage?.width ?? 0), 270)
         XCTAssertEqual(Int(img?.cgImage?.height ?? 0), 480)
+    }
+
+    func testV560ShortsPreloadLyricsStudioAndChapterLoading() async throws {
+        // 1) ShortsPrefetchPolicy thermal-aware 3-5 ahead window & 4-slot pool invariant
+        let nom = ShortsPrefetchPolicy.current(tier: .nominal, isLowPowerMode: false)
+        XCTAssertEqual(nom.aheadCount, 5)
+        XCTAssertEqual(nom.standbySlots, 3)
+        XCTAssertEqual(nom.forwardBufferSeconds, 6.0, accuracy: 0.01)
+
+        let mod = ShortsPrefetchPolicy.current(tier: .moderate, isLowPowerMode: false)
+        XCTAssertEqual(mod.aheadCount, 4)
+        XCTAssertEqual(mod.standbySlots, 3)
+
+        let lpm = ShortsPrefetchPolicy.current(tier: .nominal, isLowPowerMode: true)
+        XCTAssertEqual(lpm.aheadCount, 3)
+        XCTAssertEqual(lpm.standbySlots, 2)
+        XCTAssertEqual(lpm.maxConcurrentBytePrefetches, 1)
+
+        let crit = ShortsPrefetchPolicy.current(tier: .critical, isLowPowerMode: false)
+        XCTAssertEqual(crit.aheadCount, 1)
+        XCTAssertEqual(crit.standbySlots, 0)
+        XCTAssertEqual(crit.maxConcurrentBytePrefetches, 0)
+
+        let (activeCount, slotCap) = await MainActor.run {
+            (ShortsPlayerPool.shared.count, ShortsPlayerPool.shared.poolSlotCapacity)
+        }
+        XCTAssertEqual(activeCount, 1)
+        XCTAssertEqual(slotCap, 4)
+        XCTAssertEqual(HLSHotSegmentCache.maxSegments, 20)
+
+        // 2) LyricsVideoTemplate (18 unique presets), media preservation & auto-rotate per line
+        XCTAssertEqual(LyricsVideoTemplate.all.count, 18)
+        XCTAssertEqual(Set(LyricsVideoTemplate.all.map(\.id)).count, 18)
+
+        let dummyClip = LyricsVideoMediaClip(kind: .image, fileURL: URL(fileURLWithPath: "/tmp/demo.jpg"), duration: 3.0)
+        var proj = LyricsVideoProject()
+        proj.mediaClips = [dummyClip]
+        proj.lyricTimeOffset = 0.25
+        let r31 = try XCTUnwrap(LyricsVideoTemplate.all.first(where: { $0.id == "r31_video_in_text" }))
+        proj.applyTemplate(r31)
+        XCTAssertEqual(proj.activeTemplateID, "r31_video_in_text")
+        XCTAssertEqual(proj.mediaClips.count, 1)
+        XCTAssertEqual(proj.lyricTimeOffset, 0.25, accuracy: 0.001)
+        XCTAssertEqual(proj.textFillMode, .videoInText)
+
+        let s0 = LyricsVideoAutoRotator.step(forLineIndex: 0, fonts: LyricsVideoAutoRotator.defaultFonts, motions: LyricsVideoAutoRotator.defaultMotions, baseFill: .solid)
+        let s1 = LyricsVideoAutoRotator.step(forLineIndex: 1, fonts: LyricsVideoAutoRotator.defaultFonts, motions: LyricsVideoAutoRotator.defaultMotions, baseFill: .solid)
+        XCTAssertNotEqual(s0.fontChoice, s1.fontChoice)
+
+        // 3) VietsubYouTubeMetadataGenerator across all 5 title formulas
+        let sampleLines = [
+            LyricLine(id: 0, time: 1.0, endTime: 4.5, text: "Lily was a little girl", words: [], translation: "Lily là một cô bé nhỏ"),
+            LyricLine(id: 1, time: 4.6, endTime: 8.5, text: "Afraid of the big wide world", words: [])
+        ]
+        for formula in VietsubTitleFormula.allCases {
+            let meta = VietsubYouTubeMetadataGenerator.generate(
+                songTitle: "Lily",
+                artist: "Alan Walker, K-391",
+                formula: formula,
+                channelHandle: "@meine",
+                feelingNote: "Giai điệu huyền bí",
+                hookLine: "",
+                includeTikTokHook: true,
+                lyrics: sampleLines
+            )
+            XCTAssertTrue(meta.title.localizedCaseInsensitiveContains("vietsub"))
+            XCTAssertTrue(meta.title.localizedCaseInsensitiveContains("lyrics"))
+            XCTAssertTrue(meta.description.contains("youtube.com/@meine") || formula == .vietsubFirst)
+            XCTAssertTrue(meta.description.contains("Lily was a little girl"))
+            XCTAssertTrue(meta.tags.contains("lily vietsub"))
+        }
+
+        // 4) CoreGraphics frame render smoke across key signature templates (no crash / exact size)
+        let templateIDs = ["anhchi_automix", "r05_monochrome", "r06_gold_crt", "r28_3d_outline", "r30_noir_typewriter", "r31_video_in_text", "r32_retro_karaoke", "r33_water_ui", "r34_spring_drop", "r35_diegetic_snap"]
+        for tid in templateIDs {
+            let tpl = try XCTUnwrap(LyricsVideoTemplate.all.first(where: { $0.id == tid }))
+            var p = LyricsVideoProject()
+            p.applyTemplate(tpl)
+            p.backgroundMode = .gradient
+            let renderTime = (tid == "r05_monochrome") ? 9.5 : 2.2
+            let frame = LyricsVideoFrameRenderer.renderPreviewImage(
+                size: CGSize(width: 240, height: 180),
+                time: renderTime,
+                duration: 10.0,
+                project: p,
+                lines: sampleLines,
+                syncMode: .lineSynced,
+                translations: [:],
+                title: "Lily",
+                artist: "Alan Walker",
+                primaryBackground: nil,
+                nextBackground: nil,
+                crossfade: 0.2,
+                artwork: nil,
+                audioEnergy: 0.72,
+                elapsed: renderTime,
+                exportDuration: 10.0
+            )
+            XCTAssertNotNil(frame, "Expected valid rendered frame for template \(tid)")
+            XCTAssertEqual(Int(frame?.cgImage?.width ?? 0), 240)
+            XCTAssertEqual(Int(frame?.cgImage?.height ?? 0), 180)
+        }
+
+        // 5) P0 regression: WorkDetailCache.clearEntriesOnly() MUST NOT cancel an in-flight resolveOrJoin task
+        let sampleItem = CatalogItem(id: "v560-book", title: "Test Novel", subtitle: "", kind: .novel, symbol: "book.fill")
+        let sampleWork = try XCTUnwrap(CatalogWorkGrouper.group(items: [sampleItem], sourceID: SourceID(rawValue: "v560.src")).first)
+        let detailKey = "v560-inflight-\(UUID().uuidString)"
+        let resolved = await WorkDetailCache.shared.resolveOrJoin(detailKey) {
+            await WorkDetailCache.shared.clearEntriesOnly()
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard !Task.isCancelled else { return nil }
+            return sampleWork
+        }
+        XCTAssertEqual(resolved?.id, sampleWork.id, "clearEntriesOnly must never cancel an in-flight resolveOrJoin task")
+        await WorkDetailCache.shared.clear(sourceID: "v560.src")
+
+        // 6) P1 regression: __VElements.prototype.toString returns real HTML (not [object Object])
+        let elRes = VBookJSRuntime.runSynchronously(
+            code: """
+            function execute() {
+                var doc = Html.parse('<div id="booktxt"><p>Xin chao the gioi</p></div>', 'https://example.com');
+                var s = '' + doc.select('#booktxt');
+                return Response.success({ html: s });
+            }
+            """,
+            pluginID: "test-v560-elements",
+            baseHost: "https://example.com"
+        )
+        XCTAssertTrue(elRes.ok, elRes.error ?? "")
+        let outHTML = elRes.dataJSON["html"]?.string ?? ""
+        XCTAssertTrue(outHTML.contains("Xin chao the gioi"))
+        XCTAssertFalse(outHTML.contains("[object Object]"))
+
+        // 7) raw.githubusercontent.com zip URL canonicalization to jsDelivr
+        XCTAssertEqual(
+            VBookRepoParser.normalizeGitHubZipURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine/vbook/roliascan.zip"),
+            "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/roliascan.zip"
+        )
+        XCTAssertEqual(
+            VBookRepoParser.normalizeGitHubZipURL("https://raw.githubusercontent.com/MayMayne/Meine-iOS/refs/heads/main/sources/meine/vbook/youku.zip"),
+            "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/youku.zip"
+        )
+
+        // 8) SharedDeadHostCache timeout cooldown is separate from isDeadHost
+        let okURL = try XCTUnwrap(URL(string: "https://healthy-peer-v560.example/ok"))
+        let slowURL = try XCTUnwrap(URL(string: "https://slow-host-v560.example/api"))
+        SharedDeadHostCache.shared.recordHealthyHost(okURL.host)
+        let toErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: nil)
+        SharedDeadHostCache.shared.recordTransportError(toErr, for: slowURL)
+        SharedDeadHostCache.shared.recordTransportError(toErr, for: slowURL)
+        XCTAssertFalse(SharedDeadHostCache.shared.isDeadHost(slowURL.host))
+        XCTAssertTrue(SharedDeadHostCache.shared.isTimeoutCoolingDown(slowURL.host))
     }
 }
 

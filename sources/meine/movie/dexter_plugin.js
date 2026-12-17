@@ -513,7 +513,7 @@ function dxSeasonServers(showId) {
             url: DEXTER_API + "/tv/" + showId + "/season/" + seasons[q],
             method: "GET",
             headers: DEXTER_HEADERS,
-            timeout: 20000
+            timeout: 7000
         });
     }
     var responses = null;

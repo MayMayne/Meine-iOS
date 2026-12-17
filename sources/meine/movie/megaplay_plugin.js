@@ -95,9 +95,44 @@ function parseMovieDetail(html,url){
     var id=String(url||"").match(/(?:ani:|anime\/)(\d+)/i);var aid=id?id[1]:String(url||"").replace(/\D/g,"");
     var q="query($id:Int){Media(id:$id,type:ANIME){id title{romaji english native}coverImage{large}description episodes startDate{year}streamingEpisodes{title} }}";
     var d=aniQuery(q,{id:parseInt(aid,10)}),m=d&&d.Media,x=mediaItem(m),eps=[];
-    for(var i=1;i<=((m&&m.episodes)||1);i++)eps.push({id:"ani:"+aid+":"+i,name:"Tập "+i,slug:"ani:"+aid+":"+i});
+    var tt=m&&m.title||{};var titleStr=tt.english||tt.romaji||tt.native||"";
+    for(var i=1;i<=((m&&m.episodes)||1);i++){
+        var ds=JSON.stringify({id:aid,episode:i,title:titleStr});
+        eps.push({id:"ani:"+aid+":"+i,name:"Tập "+i,slug:"ani:"+aid+":"+i,datasend:ds});
+    }
     if(!x)x={id:"ani:"+aid,title:"Anime",posterUrl:"",backdropUrl:"",description:"",year:""};
     x.servers=[{name:"MegaPlay SUB",episodes:eps},{name:"MegaPlay DUB",episodes:eps}];return JSON.stringify(x);
+}
+
+var _MP_KEY_CACHE="mp_enc_key_v1";
+var _MP_KEY_TTL=60*60*1000;
+var _mpKeyMem=null;
+function loadAppEncKey(force){
+    var now=Date.now();
+    if(!force&&_mpKeyMem&&_mpKeyMem.exp>now) return _mpKeyMem.val;
+    if(!force){
+        try {
+            if(typeof localStorage!=="undefined"&&localStorage&&typeof localStorage.getItem==="function"){
+                var raw=localStorage.getItem(_MP_KEY_CACHE);
+                if(raw){
+                    var obj=JSON.parse(raw);
+                    if(obj&&obj.exp>now&&obj.val&&obj.val.key&&obj.val.iv){_mpKeyMem=obj;return obj.val;}
+                }
+            }
+        } catch(eLs) {}
+    }
+    try {
+        var app=bodyOf(req(BASEURL+"/lib/app.main.js",{headers:{"Referer":BASEURL+"/"}}));
+        var km=app.match(/DOMAINS_ENC_KEY\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/), im=app.match(/DOMAINS_ENC_IV\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/);
+        var kv=km&&(km[1]||km[2]), ivv=im&&(im[1]||im[2]);
+        if(kv&&ivv){
+            var entry={val:{key:kv,iv:ivv},exp:now+_MP_KEY_TTL};
+            _mpKeyMem=entry;
+            try { if(typeof localStorage!=="undefined"&&localStorage&&typeof localStorage.setItem==="function") localStorage.setItem(_MP_KEY_CACHE,JSON.stringify(entry)); } catch(eSv) {}
+            return entry.val;
+        }
+    } catch(e0) {}
+    return null;
 }
 
 function padKey(s,n){s=String(s||"");var a=[];for(var i=0;i<n;i++)a.push(i<s.length?s.charCodeAt(i)&255:0);return a;}
@@ -110,29 +145,35 @@ function parsePlain(x){
     try { if(/^"[\s\S]*"$/.test(s)) return json(JSON.parse(s)); } catch(e) {}
     return null;
 }
-function decryptPayload(enc){
-    var keys=[{key:ENC_KEY,iv:ENC_IV}];
+function tryDecryptWithKey(b64,kobj){
     try {
-        var app=bodyOf(req(BASEURL+"/lib/app.main.js",{headers:{"Referer":BASEURL+"/"}}));
-        var km=app.match(/DOMAINS_ENC_KEY\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/), im=app.match(/DOMAINS_ENC_IV\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/);
-        var kv=km&&(km[1]||km[2]), ivv=im&&(im[1]||im[2]);
-        if(kv&&ivv) keys.unshift({key:kv,iv:ivv});
-    } catch(e0) {}
+        if(typeof AesDecrypt==="function") {
+            var kh=bytesHex(padKey(kobj.key,32));
+            var ivb=bytesB64(padKey(kobj.iv,16));
+            var x=AesDecrypt(kh,b64,ivb),o=parsePlain(x);if(o)return o;
+            var y=AesDecrypt(kh,b64),p=parsePlain(y);if(p)return p;
+        }
+    } catch(e) { console.log("[MegaPlay] AES native thử lỗi: "+e); }
+    try { if(typeof CryptoJSAesDecrypt==="function") { var y2=CryptoJSAesDecrypt(kobj.key,{ciphertext:b64});var p2=json(y2);if(p2)return p2; } } catch(e2) {}
+    return null;
+}
+function decryptPayload(enc){
     // Nuvio dùng base64url; native AES nhận base64 chuẩn.
     var b64=String(enc||"").replace(/-/g,"+").replace(/_/g,"/");while(b64.length%4)b64+="=";
+    var hadCache=!!(_mpKeyMem&&_mpKeyMem.exp>Date.now());
+    if(!hadCache){
+        try { if(typeof localStorage!=="undefined"&&localStorage&&localStorage.getItem(_MP_KEY_CACHE)) hadCache=true; } catch(eC) {}
+    }
+    var keys=[{key:ENC_KEY,iv:ENC_IV}];
+    var liveKey=loadAppEncKey(false);
+    if(liveKey) keys.unshift(liveKey);
     for(var i=0;i<keys.length;i++){
-        try {
-            if(typeof AesDecrypt==="function") {
-                // MegaPlay/Nuvio dùng key và IV là chuỗi ASCII được zero-pad.
-                // AesDecrypt native yêu cầu key HEX và IV base64.
-                var kh=bytesHex(padKey(keys[i].key,32));
-                var ivb=bytesB64(padKey(keys[i].iv,16));
-                var x=AesDecrypt(kh,b64,ivb),o=parsePlain(x);if(o)return o;
-                // Một số App build dùng IV gộp trong cipher.
-                var y=AesDecrypt(kh,b64),p=parsePlain(y);if(p)return p;
-            }
-        } catch(e) { console.log("[MegaPlay] AES native thử lỗi: "+e); }
-        try { if(typeof CryptoJSAesDecrypt==="function") { var y=CryptoJSAesDecrypt(keys[i].key,{ciphertext:b64});var p=json(y);if(p)return p; } } catch(e2) {}
+        var res=tryDecryptWithKey(b64,keys[i]);
+        if(res)return res;
+    }
+    if(hadCache){
+        var freshKey=loadAppEncKey(true);
+        if(freshKey) return tryDecryptWithKey(b64,freshKey);
     }
     return null;
 }
@@ -189,17 +230,23 @@ function externalSubtitleList(title, episode){
 }
 function parseDetailResponse(html,url,datasend){
     try {
+        var dsObj=typeof datasend==="string"?json(datasend):(datasend&&typeof datasend==="object"?datasend:null);
         var info=extractMegaId(url)||extractMegaId(datasend);
+        if(!info&&dsObj&&dsObj.id) info={prefix:"ani",id:String(dsObj.id),episode:Number(dsObj.episode||1)||1};
         console.log("[MegaPlay] parseDetailResponse url="+url+" datasend="+String(datasend||"").substring(0,160));
         if(!info){console.log("[MegaPlay] Không nhận diện được id anime/episode");return JSON.stringify({url:"",subtitles:[]});}
-        var aid=info.id,ep=info.episode,aud=/dub/i.test(String(datasend||"") + " " + String(url||""))?"dub":"sub";
+        var aid=info.id,ep=info.episode;
+        var audHint=dsObj?(String(dsObj.aud||dsObj.audio||"")):(String(datasend||""));
+        var aud=/dub/i.test(audHint + " " + String(url||""))?"dub":"sub";
         var page=req(BASEURL+"/stream/"+info.prefix+"/"+aid+"/"+ep+"/"+aud,{headers:{"Referer":BASEURL+"/stream/anime"}}),h=bodyOf(page),idM=h.match(/data-id\s*=\s*["']?(\d+)["']?/i);
         console.log("[MegaPlay] stream page length="+h.length+" data-id="+(idM?idM[1]:"missing"));
         if(!idM)return JSON.stringify({url:"",subtitles:[]});var src=getSources(idM[1]);if(!src)return JSON.stringify({url:"",subtitles:[]});var ss=buildSubtitles(src.tracks);
         // MegaPlay tracks chỉ là English ở nhiều tập. Bổ sung nguồn subtitle
         // ngoài giống NovaHD: tìm theo title + episode, ưu tiên Vietsub.
-        var title="";
-        try { var td=aniQuery("query($id:Int){Media(id:$id,type:ANIME){title{english romaji native}}}",{id:parseInt(aid,10)});var tt=td&&td.Media&&td.Media.title||{};title=tt.english||tt.romaji||tt.native||""; } catch(eTitle) {}
+        var title=(dsObj&&dsObj.title)?String(dsObj.title):"";
+        if(!title){
+            try { var td=aniQuery("query($id:Int){Media(id:$id,type:ANIME){title{english romaji native}}}",{id:parseInt(aid,10)});var tt=td&&td.Media&&td.Media.title||{};title=tt.english||tt.romaji||tt.native||""; } catch(eTitle) {}
+        }
         var external=externalSubtitleList(title,ep), seenSub={};
         for(var si=0;si<ss.length;si++) seenSub[ss[si].url]=true;
         for(var ei=0;ei<external.length;ei++) if(!seenSub[external[ei].url]){delete external[ei]._vi;delete external[ei]._en;ss.push(external[ei]);}

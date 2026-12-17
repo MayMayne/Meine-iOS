@@ -46,6 +46,7 @@ function fetch(url, options) {
       try { iqVaxLog("fetch error " + (e && e.message ? e.message : e)); } catch (e2) {}
     }
     if (ok && body) break;
+    if (status >= 400 && status < 500) break;
     if (attempt < 1) {
       try { iqVaxLog("fetch retry " + String(url).slice(0, 120)); } catch (e3) {}
     }
@@ -431,10 +432,67 @@ function parseNextData(html) {
     return json;
 }
 
+var _iqPageCache = {};
+var _iqPageCacheKeys = [];
+var _iqLastWebpackUrl = "";
+
+function _iqExtractCodeKey(url) {
+    var m = String(url || "").match(/\/(play|album)\/[^/?#]*?-([a-z0-9]{8,20})(?:[/?#]|$)/i);
+    return m ? (m[1].toLowerCase() + ":" + m[2].toLowerCase()) : "";
+}
+
+function _iqRememberWebpack(html) {
+    if (!html) return;
+    var wm = String(html).match(/<script[^>]+src=["']([^"']*webpack-[^"']+\.js)["']/i);
+    if (wm && wm[1]) {
+        _iqLastWebpackUrl = normalizeUrl(wm[1]);
+        try { setStoredValue("iq_webpack_url_v1", _iqLastWebpackUrl); } catch (e) {}
+    }
+}
+
+function _iqGetCachedPage(url) {
+    var nu = normalizeUrl(url);
+    if (nu && _iqPageCache[nu]) return _iqPageCache[nu];
+    var ck = _iqExtractCodeKey(nu || url);
+    if (ck && _iqPageCache["code:" + ck]) return _iqPageCache["code:" + ck];
+    return null;
+}
+
+function seedIqPageCache(url, html) {
+    var nu = normalizeUrl(url);
+    var raw = String(html || "");
+    if (!nu || raw.length < 200 || raw.indexOf("__NEXT_DATA__") < 0) return null;
+    try {
+        var next = parseNextData(raw);
+        var entry = { url: nu, html: raw, next: next };
+        _iqRememberWebpack(raw);
+        if (!_iqPageCache[nu]) {
+            _iqPageCacheKeys.push(nu);
+            while (_iqPageCacheKeys.length > 6) {
+                var oldKey = _iqPageCacheKeys.shift();
+                var oldEntry = _iqPageCache[oldKey];
+                delete _iqPageCache[oldKey];
+                var oldCk = _iqExtractCodeKey(oldKey);
+                if (oldCk && _iqPageCache["code:" + oldCk] === oldEntry) delete _iqPageCache["code:" + oldCk];
+            }
+        }
+        _iqPageCache[nu] = entry;
+        var ck = _iqExtractCodeKey(nu);
+        if (ck) _iqPageCache["code:" + ck] = entry;
+        return entry;
+    } catch (e) {
+        return null;
+    }
+}
+
 function fetchNextData(url) {
     url = normalizeUrl(url);
+    var cached = _iqGetCachedPage(url);
+    if (cached) return cached;
     var result = fetchText(url, { headers: { Referer: REFERER } });
     if (!result.ok && !result.text) throw new Error("Không tải được trang iQIYI: HTTP " + result.status);
+    var seeded = seedIqPageCache(url, result.text);
+    if (seeded) return seeded;
     return {
         url: url,
         html: result.text,
@@ -642,9 +700,13 @@ function getCategoryNames(map) {
     return out;
 }
 
-function fetchIqDetail(input) {
+function fetchIqDetail(input, preHtml) {
     var parsed = parseIqUrl(input);
     if (!parsed.url) throw new Error("URL iQIYI không hợp lệ");
+    if (preHtml) {
+        seedIqPageCache(parsed.url, preHtml);
+        if (typeof input === "string" && input !== parsed.url) seedIqPageCache(input, preHtml);
+    }
     var page = fetchNextData(parsed.url);
     var state = getInitialState(page.next);
     var album = {};
@@ -1142,9 +1204,13 @@ function hasAnyId(map, list) {
     return false;
 }
 
-function fetchIqToc(input) {
+function fetchIqToc(input, preHtml) {
     var parsed = parseIqUrl(input);
     if (!parsed.url) throw new Error("URL iQIYI không hợp lệ");
+    if (preHtml) {
+        seedIqPageCache(parsed.url, preHtml);
+        if (typeof input === "string" && input !== parsed.url) seedIqPageCache(input, preHtml);
+    }
     var page = fetchNextData(parsed.url);
     var state = getInitialState(page.next);
     var albumState = parsed.kind === "album" ? (state.album || {}) : {};
@@ -1242,6 +1308,8 @@ function buildTocItems(episodes) {
             name: name,
             url: url,
             host: BASE_URL,
+            tvId: trimText(ep.tvId || ep.qipuIdStr || ep.qipuId || ""),
+            vid: trimText(ep.vid || ""),
             description: joinParts([ep.order ? ("Tập " + ep.order) : "", pay ? "VIP" : "", formatIqDurationText(ep.len || ep.duration || ep.period)], " · "),
             pay: !!pay
         });
@@ -1600,12 +1668,50 @@ function fetchDashData(url, bid, retried, prioKind) {
     return fetchDashDataFromContext(context, bid, retried, prioKind);
 }
 
-function createDashContext(url) {
-    var page = fetchNextData(url);
-    var next = page.next;
-    var video = getPlayState(next).curVideoInfo || getAlbumState(next).defaultVideoInfo || {};
-    if (!video.tvId || !video.vid) throw new Error("Không lấy được tvId/vid iQIYI");
-    var signer = getIqSigner(page.html);
+function createDashContext(url, hint) {
+    var page = _iqGetCachedPage(url);
+    var next = page ? page.next : null;
+    var video = null;
+    var signer = null;
+    if (hint && hint.tvId && hint.vid) {
+        video = { tvId: trimText(hint.tvId), vid: trimText(hint.vid) };
+        if (!next) {
+            next = {
+                props: {
+                    initialProps: {
+                        pageProps: {
+                            modeCode: trimText(hint.modeCode || "intl") || "intl",
+                            langCode: trimText(hint.langCode || "vi_vn") || "vi_vn",
+                            ptid: trimText(hint.ptid || "01010031010021000000") || "01010031010021000000"
+                        }
+                    },
+                    initialState: {
+                        user: { userInfo: { uid: trimText(hint.uid || "0") || "0" } }
+                    }
+                }
+            };
+        }
+        try {
+            var wp = trimText(hint.wp || _iqLastWebpackUrl || getStoredValue("iq_webpack_url_v1") || "");
+            var cachedSrc = getStoredValue("iq_cmd5x_source_v2") || "";
+            if (cachedSrc.indexOf("cmd5x") >= 0) {
+                signer = getIqSigner(page && page.html ? page.html : (wp ? '<script src="' + wp + '"></script>' : ""));
+            } else if (page && page.html) {
+                signer = getIqSigner(page.html);
+            } else if (wp) {
+                signer = getIqSigner('<script src="' + wp + '"></script>');
+            }
+        } catch (eSig) {
+            signer = null;
+        }
+    }
+    if (!video || !signer) {
+        if (!page) page = fetchNextData(url);
+        next = page.next;
+        if (!video) video = getPlayState(next).curVideoInfo || getAlbumState(next).defaultVideoInfo || {};
+        if (!video.tvId || !video.vid) throw new Error("Không lấy được tvId/vid iQIYI");
+        if (!signer) signer = getIqSigner(page.html);
+    }
     var qd = {};
     try {
         qd = signer.cmd5xdash ? signer.cmd5xdash() || {} : {};
@@ -1614,8 +1720,8 @@ function createDashContext(url) {
     if (!qd.qd_v) qd.qd_v = 2;
     if (!qd.tm) qd.tm = (new Date()).getTime();
     return {
-        url: page.url || normalizeUrl(url),
-        page: page,
+        url: (page && page.url) || normalizeUrl(url),
+        page: page || { url: normalizeUrl(url), html: "", next: next },
         next: next,
         video: video,
         signer: signer,
@@ -1863,6 +1969,8 @@ function getSubtitleLid(langCode) {
 
 function fetchVipTypes(next) {
     var out = ["0"];
+    var uid = extractUid(next);
+    if (!uid || uid === "0") return out;
     try {
         var data = apiGet(PCW_API + "/vtype", {
             batch: 1,
@@ -1919,15 +2027,59 @@ function extractCmd5xSource(webpage) {
     var repMatch = webpackText.match(/["']\s*\+\(\s*({\s*(?:\d+\s*:\s*["'][\w.-]+["']\s*,?\s*)+})\[\w+\]\|\|\w+\)\+["']\./);
     var chunkMap = (new Function("return (" + mapMatch[1] + ")"))();
     var repMap = repMatch ? (new Function("return (" + repMatch[1] + ")"))() : {};
-    var keys = [];
-    for (var key in chunkMap) if (chunkMap.hasOwnProperty(key)) keys.push(key);
-    keys.reverse();
-    for (var i = 0; i < keys.length; i++) {
-        var real = repMap[keys[i]] || keys[i];
-        var chunkUrl = "https://stc.iqiyipic.com/_next/static/chunks/" + real + "." + chunkMap[keys[i]] + ".js";
-        var text = fetchText(chunkUrl, { headers: { Referer: BASE_URL + "/" } }).text;
-        var match = text.match(/,\s*(function\s*\([^\)]*\)\s*\{\s*var _qda[\s\S]+?_qdc\(\)\s*\})\s*,/);
-        if (match && match[1]) return patchIqSignerSource(match[1]);
+    var skinKeys = [], namedKeys = [], numKeys = [];
+    for (var key in chunkMap) {
+        if (!chunkMap.hasOwnProperty(key)) continue;
+        var label = String(repMap[key] || "");
+        if (/lib-ibd-skin-pc/i.test(label)) skinKeys.push(key);
+        else if (label && !/^\d+$/.test(label)) namedKeys.push(key);
+        else numKeys.push(key);
+    }
+    namedKeys.sort(function (a, b) {
+        var sa = /skin|player|cmd5|ibd/i.test(String(repMap[a] || "")) ? 0 : 1;
+        var sb = /skin|player|cmd5|ibd/i.test(String(repMap[b] || "")) ? 0 : 1;
+        return sa - sb;
+    });
+    numKeys.reverse();
+    var keys = skinKeys.concat(namedKeys, numKeys);
+    var cmdRe = /,\s*(function\s*\([^\)]*\)\s*\{\s*var _qda[\s\S]+?_qdc\(\)\s*\})\s*,/;
+    var startIdx = 0;
+    if (skinKeys.length === 1) {
+        var k0 = keys[0];
+        var u0 = "https://stc.iqiyipic.com/_next/static/chunks/" + (repMap[k0] || k0) + "." + chunkMap[k0] + ".js";
+        var t0 = fetchText(u0, { headers: { Referer: BASE_URL + "/" } }).text;
+        var m0 = t0.match(cmdRe);
+        if (m0 && m0[1]) return patchIqSignerSource(m0[1]);
+        startIdx = 1;
+    }
+    var useBatch = (typeof fetchAll === "function");
+    var batchSize = useBatch ? 5 : 1;
+    for (var i = startIdx; i < keys.length; i += batchSize) {
+        var slice = keys.slice(i, i + batchSize);
+        if (useBatch && slice.length > 1) {
+            var reqs = [];
+            for (var ri = 0; ri < slice.length; ri++) {
+                var rk = slice[ri];
+                reqs.push({
+                    url: "https://stc.iqiyipic.com/_next/static/chunks/" + (repMap[rk] || rk) + "." + chunkMap[rk] + ".js",
+                    method: "GET",
+                    headers: { "User-Agent": IQ_VAX_UA, "Referer": BASE_URL + "/" },
+                    timeout: 8000
+                });
+            }
+            var resList = fetchAll(reqs) || [];
+            for (var bi = 0; bi < resList.length; bi++) {
+                var bt = resList[bi] && resList[bi].body ? String(resList[bi].body) : "";
+                var bm = bt.match(cmdRe);
+                if (bm && bm[1]) return patchIqSignerSource(bm[1]);
+            }
+        } else {
+            var k1 = slice[0];
+            var chunkUrl = "https://stc.iqiyipic.com/_next/static/chunks/" + (repMap[k1] || k1) + "." + chunkMap[k1] + ".js";
+            var text = fetchText(chunkUrl, { headers: { Referer: BASE_URL + "/" } }).text;
+            var match = text.match(cmdRe);
+            if (match && match[1]) return patchIqSignerSource(match[1]);
+        }
     }
     throw new Error("Không tìm thấy cmd5x iQIYI");
 }
@@ -3103,9 +3255,43 @@ function parseMovieDetail(html, apiUrl, datasend) {
   var url = iqVaxResolveUrl(apiUrl, datasend);
   if (!url) throw new Error("iQIYI: thiếu URL chi tiết");
   iqVaxLog("detail " + url);
-  var detail = fetchIqDetail(url);
+  var seededPage = html ? seedIqPageCache(url, html) : null;
+  if (!seededPage && html && apiUrl && apiUrl !== url) seededPage = seedIqPageCache(apiUrl, html);
+  var detail = fetchIqDetail(url, html);
   var toc = [];
-  try { toc = fetchIqToc(url) || []; } catch (e) { iqVaxLog("toc error " + (e && e.message ? e.message : e)); }
+  try { toc = fetchIqToc(url, html) || []; } catch (e) { iqVaxLog("toc error " + (e && e.message ? e.message : e)); }
+  var pageForMeta = seededPage || _iqGetCachedPage(url);
+  var metaNext = pageForMeta ? pageForMeta.next : null;
+  var curVid = metaNext ? (getPlayState(metaNext).curVideoInfo || getAlbumState(metaNext).defaultVideoInfo || {}) : {};
+  var curTvId = trimText(curVid.tvId || curVid.qipuIdStr || curVid.qipuId || "");
+  var curVidHash = trimText(curVid.vid || "");
+  var baseHint = {};
+  if (metaNext) {
+    baseHint.modeCode = getModeCode(metaNext);
+    baseHint.langCode = getLangCode(metaNext);
+    baseHint.ptid = getPtid(metaNext);
+    baseHint.uid = extractUid(metaNext);
+  }
+  var wpUrl = _iqLastWebpackUrl || getStoredValue("iq_webpack_url_v1") || "";
+  if (wpUrl) baseHint.wp = wpUrl;
+  function makeEpDs(epUrl, tvId, vid) {
+    var obj = { url: epUrl };
+    var t = trimText(tvId || "");
+    var v = trimText(vid || "");
+    if (!v && t && curTvId && t === curTvId && curVidHash) v = curVidHash;
+    if (!t && !v && curTvId && curVidHash && _iqExtractCodeKey(epUrl) && _iqExtractCodeKey(epUrl) === _iqExtractCodeKey(url)) {
+      t = curTvId;
+      v = curVidHash;
+    }
+    if (t) obj.tvId = t;
+    if (v) obj.vid = v;
+    if (baseHint.modeCode) obj.modeCode = baseHint.modeCode;
+    if (baseHint.langCode) obj.langCode = baseHint.langCode;
+    if (baseHint.ptid) obj.ptid = baseHint.ptid;
+    if (baseHint.uid && baseHint.uid !== "0") obj.uid = baseHint.uid;
+    if (baseHint.wp) obj.wp = baseHint.wp;
+    return iqVaxJson(obj);
+  }
   try {
     var _names = [];
     for (var _k = 0; _k < toc.length && _k < 60; _k++) {
@@ -3125,11 +3311,11 @@ function parseMovieDetail(html, apiUrl, datasend) {
       slug: "ep-" + (i + 1),
       name: iqVaxEpisodeName(ep.name, i),
       thumb: preferHttps(detail.cover || ""),
-      datasend: iqVaxJson({ url: epUrl })
+      datasend: makeEpDs(epUrl, ep.tvId, ep.vid)
     });
   }
   if (!episodes.length) {
-    episodes.push({ id: url, slug: "ep-1", name: trimText(detail.name || "Phát"), thumb: preferHttps(detail.cover || ""), datasend: iqVaxJson({ url: url }) });
+    episodes.push({ id: url, slug: "ep-1", name: trimText(detail.name || "Phát"), thumb: preferHttps(detail.cover || ""), datasend: makeEpDs(url, curTvId, curVidHash) });
   }
   return iqVaxJson({
     id: detail.bookId || url,
@@ -3192,7 +3378,7 @@ function iqVaxLoadMediaPlaylist(playlistUrl, headers, depth) {
 
 function iqVaxPickDash(url, context) {
   var bids = [600, 300, 100];
-  var kinds = ["m3u8", "f4v"];
+  var kinds = ["f4v", "m3u8"];
   iqVaxPickDash.lastError = null;
   for (var ki = 0; ki < kinds.length; ki++) {
     for (var bi = 0; bi < bids.length; bi++) {
@@ -3266,10 +3452,13 @@ function iqVaxStreamFromTrack(url, track) {
 function getStreamLink(episodeId, datasend) {
   var url = iqVaxResolveUrl(episodeId, datasend);
   if (!url) throw new Error("iQIYI: thiếu URL phát");
+  var hint = null;
+  if (datasend && typeof datasend === "string") hint = safeJsonParse(datasend);
+  else if (datasend && typeof datasend === "object") hint = datasend;
   iqVaxLog("stream " + url);
   var lastErr = null;
   var context = null;
-  try { context = createDashContext(url); }
+  try { context = createDashContext(url, hint); }
   catch (e) { iqVaxLog("context fail: " + (e && e.message ? e.message : e)); lastErr = e; }
   if (context) {
     var picked = iqVaxPickDash(url, context);

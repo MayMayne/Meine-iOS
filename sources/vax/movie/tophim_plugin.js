@@ -497,8 +497,7 @@ function tpResolveCandidate(source) {
   }
 
   if (/\.m3u8(?:[?#]|$)/i.test(u)) {
-    var kkBody = tpFetchPlaylist(u, tpHeaders(REF));
-    return kkBody ? tpPlaylistResult(u, tpHeaders(REF), kkBody) : null;
+    return tpPlaylistResult(u, tpHeaders(REF), "");
   }
 
   if (/streamvsmov\.com\/video\//i.test(u)) {
@@ -564,7 +563,7 @@ function _tpFilm4LegacyUnused(playerUrl) {
       var r = httpRequest("https://vaxplugins.alokillgtv05.workers.dev/Plugins/movie/film4_plugin.js?v=512", {
         method: "GET",
         headers: { "User-Agent": UA, "Referer": TP_BASE + "/" },
-        timeout: 15000
+        timeout: 7000
       });
       if (!r || !r.isSuccessful || !r.body) return tpSnRawJs();
       src = String(r.body);
@@ -861,7 +860,7 @@ function vicdnResolveNative(apiUrl) {
     if (!parsed) { log("native: episode URL mismatch"); return null; }
 
     var playerUrl = BASEURL + "/" + parsed[1] + "-" + parsed[2];
-    var page = httpRequest(playerUrl, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 15000 });
+    var page = httpRequest(playerUrl, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 7000 });
     if (!page || !page.isSuccessful || !page.body) { log("native: player HTTP failed"); return null; }
 
     var unpacked = vicdnUnpackPlayer(page.body);
@@ -880,7 +879,7 @@ function vicdnResolveNative(apiUrl) {
     var enSub = BASEURL + "/vtt/" + videoKey + "-en.vtt";
     if (!source) { log("native: audio source not found"); return null; }
 
-    var playlist = httpRequest(source, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 15000 });
+    var playlist = httpRequest(source, { method: "GET", headers: vicdnHeaders(playerUrl), timeout: 7000 });
     if (!playlist || !playlist.isSuccessful || !playlist.body) { log("native: playlist HTTP failed"); return null; }
     var clearM3u8 = vicdnDecryptPlaylist(vicdnNormalizeBody(playlist.body));
     if (!clearM3u8 || clearM3u8.indexOf("#EXTM3U") !== 0) { log("native: AES bridge unavailable or decrypt failed"); return null; }

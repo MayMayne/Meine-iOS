@@ -82,58 +82,85 @@ function _hasSessionCookieStr(ck) {
 
 var isLogin = false;
 var activePopupHtml = POPUP_HTML;
+var _ME_CACHE_KEY = "pn_me_state_v1";
+var _ME_TTL_MS = 10 * 60 * 1000;
+var _meMemCache = null;
 
-function _checkLoginState(htmlSample) {
+function _ckSig(ck) {
+    var s = String(ck || "");
+    return s.length + ":" + s.slice(0, 24) + ":" + s.slice(-12);
+}
+
+function _readMeCache(ck) {
+    var now = Date.now();
+    var sig = _ckSig(ck);
+    if (_meMemCache && _meMemCache.sig === sig && _meMemCache.exp > now) return _meMemCache.loggedIn;
+    try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+            var raw = localStorage.getItem(_ME_CACHE_KEY);
+            if (raw) {
+                var obj = JSON.parse(raw);
+                if (obj && obj.sig === sig && obj.exp > now && typeof obj.loggedIn === "boolean") {
+                    _meMemCache = obj;
+                    return obj.loggedIn;
+                }
+            }
+        }
+    } catch (e) {}
+    return null;
+}
+
+function _writeMeCache(ck, val) {
+    var entry = { sig: _ckSig(ck), loggedIn: !!val, exp: Date.now() + _ME_TTL_MS };
+    _meMemCache = entry;
+    isLogin = !!val;
+    activePopupHtml = isLogin ? "" : POPUP_HTML;
+    try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+            localStorage.setItem(_ME_CACHE_KEY, JSON.stringify(entry));
+        }
+    } catch (e) {}
+    return isLogin;
+}
+
+function _checkLoginState(htmlSample, allowNet) {
     var ck = _getNativeCookie();
     if (htmlSample) {
         var s = String(htmlSample);
         if (s.indexOf("user-chip") !== -1 || (s.indexOf("site-header") !== -1 && s.indexOf("/auth/google/start") === -1)) {
-            isLogin = true;
-            activePopupHtml = "";
-            return true;
+            return _writeMeCache(ck, true);
         }
         if (s.indexOf("/auth/google/start") !== -1 && !_hasSessionCookieStr(ck)) {
-            isLogin = false;
-            activePopupHtml = POPUP_HTML;
-            return false;
+            return _writeMeCache(ck, false);
         }
     }
-    if (_hasSessionCookieStr(ck)) {
-        try {
-            if (typeof httpRequest === "function") {
-                var meRes = httpRequest(API + "/tv/v1/me", {
-                    method: "GET",
-                    headers: { "User-Agent": UA, "Cookie": ck }
-                });
-                if (meRes && meRes.body && String(meRes.body).indexOf('"signed_in":true') !== -1) {
-                    isLogin = true;
-                    activePopupHtml = "";
-                    return true;
-                }
-            }
-        } catch (eMe) {}
+    var cached = _readMeCache(ck);
+    if (cached !== null) {
+        isLogin = cached;
+        activePopupHtml = isLogin ? "" : POPUP_HTML;
+        return isLogin;
     }
+    if (!_hasSessionCookieStr(ck)) {
+        isLogin = false;
+        activePopupHtml = POPUP_HTML;
+        return false;
+    }
+    if (!allowNet) {
+        return isLogin;
+    }
+    try {
+        if (typeof httpRequest === "function") {
+            var meRes = httpRequest(API + "/tv/v1/me", {
+                method: "GET",
+                headers: { "User-Agent": UA, "Cookie": ck },
+                timeout: 7000
+            });
+            var ok = !!(meRes && meRes.body && String(meRes.body).indexOf('"signed_in":true') !== -1);
+            return _writeMeCache(ck, ok);
+        }
+    } catch (eMe) {}
     return isLogin;
 }
-
-// Kiểm tra nhanh lúc nạp plugin giống Xem20
-try {
-    var initCk = _getNativeCookie();
-    var initHeaders = { "User-Agent": UA };
-    if (initCk) initHeaders["Cookie"] = initCk;
-    if (typeof httpRequest === "function") {
-        var initRes = httpRequest(API + "/tv/v1/me", { method: "GET", headers: initHeaders });
-        if (initRes && initRes.body && String(initRes.body).indexOf('"signed_in":true') !== -1) {
-            isLogin = true;
-            activePopupHtml = "";
-            log("Đã đăng nhập Phimnet");
-        } else {
-            isLogin = false;
-            activePopupHtml = POPUP_HTML;
-            log("Chưa đăng nhập Phimnet");
-        }
-    }
-} catch (eInit) {}
 
 // =============================================================================
 // HELPERS CHUNG
@@ -652,7 +679,21 @@ function parseSearchResponse(html, apiUrl) {
     return parseListResponse(html, apiUrl);
 }
 
-function buildSourceServers(videos, watchPageUrl, poster, loggedIn) {
+function _buildCompactWatchDS(vid, isLocked, videos, subtitles) {
+    try {
+        var vs = [];
+        for (var i = 0; i < Math.min(videos.length, 12); i++) {
+            var v = videos[i];
+            if (!v || v.id === undefined || v.id === null) continue;
+            vs.push({ id: v.id, resolution: v.resolution || "", lock: v.lock || "", available: v.available !== false });
+        }
+        var ss = Array.isArray(subtitles) ? subtitles.slice(0, 10) : [];
+        var s = JSON.stringify({ vid: String(vid), lock: isLocked ? 1 : 0, videos: vs, subtitles: ss });
+        return s.length <= 4000 ? s : "";
+    } catch (e) { return ""; }
+}
+
+function buildSourceServers(videos, watchPageUrl, poster, loggedIn, subtitles) {
     var servers = [];
     if (!Array.isArray(videos) || videos.length === 0) return servers;
 
@@ -676,24 +717,30 @@ function buildSourceServers(videos, watchPageUrl, poster, loggedIn) {
         if (isFree) {
             var freeName = resLabel + (sizeLabel ? " (" + sizeLabel + ")" : "");
             if (freeEps.length > 0) freeName += " #" + (freeEps.length + 1);
-            freeEps.push({
+            var freeDs = _buildCompactWatchDS(v.id, false, videos, subtitles);
+            var freeEp = {
                 name: freeName,
                 slug: "free-" + v.id,
                 thumb: poster || "",
-                id: cleanWatchUrl + "|data:vid=" + v.id
-            });
+                id: freeDs ? cleanWatchUrl : (cleanWatchUrl + "|data:vid=" + v.id + "&lock=0")
+            };
+            if (freeDs) freeEp.datasend = freeDs;
+            freeEps.push(freeEp);
         } else {
             // Nguồn 1080p / 2160p cần đăng nhập (hoặc gói nâng cấp)
             if (resLabel === "2160p" && v.available === false && lockType !== "member") continue;
             var vipName = resLabel + (sizeLabel ? " (" + sizeLabel + ")" : "");
             if (!loggedIn) vipName += " [Cần Đ.Nhập]";
             if (memberEps.length > 0) vipName += " #" + (memberEps.length + 1);
-            memberEps.push({
+            var vipDs = _buildCompactWatchDS(v.id, true, videos, subtitles);
+            var vipEp = {
                 name: vipName,
                 slug: "vip-" + v.id,
                 thumb: poster || "",
-                id: cleanWatchUrl + "|data:vid=" + v.id
-            });
+                id: vipDs ? cleanWatchUrl : (cleanWatchUrl + "|data:vid=" + v.id + "&lock=1")
+            };
+            if (vipDs) vipEp.datasend = vipDs;
+            memberEps.push(vipEp);
         }
     }
 
@@ -762,7 +809,7 @@ function parseMovieDetail(html, apiUrl, datasend) {
     // Trường hợp 1: Trang hiện tại đã là trang xem (/watch/movie/... hoặc /watch/episode/...)
     var videos = extractDataVideos(body);
     if (videos.length > 0) {
-        servers = buildSourceServers(videos, currentUrl, poster, loggedIn);
+        servers = buildSourceServers(videos, currentUrl, poster, loggedIn, extractDataSubs(body));
     }
 
     // Trường hợp 2: Trang /vi/titles/... của Phim Bộ (có <section class="seasons">)
@@ -865,7 +912,7 @@ function parseMovieDetail(html, apiUrl, datasend) {
             var watchHtml = watchRes.body || "";
             if (watchHtml) loggedIn = _checkLoginState(watchHtml);
             var watchVideos = extractDataVideos(watchHtml);
-            servers = buildSourceServers(watchVideos, watchUrl, poster, loggedIn);
+            servers = buildSourceServers(watchVideos, watchUrl, poster, loggedIn, extractDataSubs(watchHtml));
 
             if (servers.length === 0) {
                 servers.push({
@@ -915,12 +962,30 @@ function parseMovieDetail(html, apiUrl, datasend) {
     });
 }
 
+function getStreamLink(episodeId, datasend) {
+    var rawUrl = String(episodeId || "");
+    var cleanUrl = rawUrl.split("|")[0];
+    var dsStr = String(datasend || "");
+    if (cleanUrl.indexOf("blankvd.mp4") !== -1) {
+        return parseDetailResponse("", rawUrl, dsStr);
+    }
+    if (dsStr && dsStr.charAt(0) === "{") {
+        try {
+            var parsed = JSON.parse(dsStr);
+            if (parsed && (parsed.vid || (Array.isArray(parsed.videos) && parsed.videos.length > 0))) {
+                return parseDetailResponse("", rawUrl, dsStr);
+            }
+        } catch (e) {}
+    }
+    return "";
+}
+
 function parseDetailResponse(html, apiUrl, datasend) {
     var body = String(html || "");
     var rawUrl = String(apiUrl || "");
     var cleanUrl = rawUrl.split("|")[0];
     var pipeData = String(datasend || getPipeData(rawUrl) || "");
-    var loggedIn = _checkLoginState(body);
+    var loggedIn = _checkLoginState(body, false);
 
     // Nếu bấm vào tập thông báo hướng dẫn đăng nhập
     if (cleanUrl.indexOf("blankvd.mp4") !== -1) {
@@ -934,14 +999,26 @@ function parseDetailResponse(html, apiUrl, datasend) {
         });
     }
 
-    var vid = "";
-    var mVid = pipeData.match(/vid=([0-9]+)/i) || rawUrl.match(/vid=([0-9]+)/i) || rawUrl.match(/PN(?:PRE)?\|([0-9]+)/i);
-    if (mVid && mVid[1]) {
-        vid = mVid[1];
+    var dsObj = null;
+    if (pipeData && pipeData.charAt(0) === "{") {
+        try { dsObj = JSON.parse(pipeData); } catch (eDs) {}
     }
 
-    var videos = extractDataVideos(body);
-    var subtitles = extractDataSubs(body);
+    var vid = (dsObj && dsObj.vid) ? String(dsObj.vid) : "";
+    if (!vid) {
+        var mVid = pipeData.match(/vid=([0-9]+)/i) || rawUrl.match(/vid=([0-9]+)/i) || rawUrl.match(/PN(?:PRE)?\|([0-9]+)/i);
+        if (mVid && mVid[1]) {
+            vid = mVid[1];
+        }
+    }
+    var hintLock = (dsObj && dsObj.lock !== undefined) ? (dsObj.lock ? "1" : "0") : "";
+    if (!hintLock) {
+        var mLock = pipeData.match(/lock=([01])/i) || rawUrl.match(/lock=([01])/i);
+        if (mLock && mLock[1]) hintLock = mLock[1];
+    }
+
+    var videos = (dsObj && Array.isArray(dsObj.videos) && dsObj.videos.length > 0) ? dsObj.videos : extractDataVideos(body);
+    var subtitles = (dsObj && Array.isArray(dsObj.subtitles) && dsObj.subtitles.length > 0) ? dsObj.subtitles : extractDataSubs(body);
 
     // Nếu là tập Phim bộ (/watch/episode/...-{epId}) mà HTML chưa có data-videos, gọi trực tiếp API episode
     var epIdMatch = cleanUrl.match(/\/episode\/[^/?#]*?-([0-9]+)(?:[/?#]|$)/i) || cleanUrl.match(/\/episode\/([0-9]+)(?:[/?#]|$)/i);
@@ -1012,8 +1089,25 @@ function parseDetailResponse(html, apiUrl, datasend) {
 
     var needLogin401 = false;
 
-    // Gọi prepareStream cho nguồn đã chọn
-    if (vid) {
+    // Xác định nguồn đã chọn có yêu cầu đăng nhập hay không
+    var isSelectedLocked = (hintLock === "1");
+    if (!isSelectedLocked && hintLock !== "0" && vid && videos.length > 0) {
+        for (var li = 0; li < videos.length; li++) {
+            var lv = videos[li];
+            if (lv && String(lv.id) === String(vid)) {
+                isSelectedLocked = !!(lv.lock && String(lv.lock) !== "");
+                break;
+            }
+        }
+    }
+    if (isSelectedLocked && !loggedIn) {
+        loggedIn = _checkLoginState(body, true);
+    }
+
+    // Gọi prepareStream cho nguồn đã chọn (bỏ qua nếu nguồn VIP/khóa khi chưa đăng nhập)
+    if (vid && isSelectedLocked && !loggedIn) {
+        needLogin401 = true;
+    } else if (vid) {
         var prep = prepareStream(vid);
         if (prep.url && prep.url.indexOf("http") === 0) {
             return JSON.stringify({

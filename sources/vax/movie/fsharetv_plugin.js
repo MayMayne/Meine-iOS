@@ -63,7 +63,7 @@ function fsGet(url, ajax, referer, timeoutMs) {
         var r = httpRequest(url, {
             method: "GET",
             headers: ajax ? fsAjaxHeaders(referer) : fsHeaders(referer),
-            timeout: timeoutMs || 25000
+            timeout: timeoutMs || 7000
         });
         if (r && (r.isSuccessful || r.ok) && r.body) return String(r.body);
         fsLog("get fail " + url.slice(0, 100) + " status=" + (r && (r.status || r.statusCode)));
@@ -86,7 +86,7 @@ function fsWorkerGet(url, referer) {
         + "&origin=" + encodeURIComponent(FS_BASE)
         + "&ua=" + encodeURIComponent(FS_UA);
     try {
-        var r = httpRequest(w, { method: "GET", timeout: 25000 });
+        var r = httpRequest(w, { method: "GET", timeout: 7000 });
         if (r && (r.isSuccessful || r.ok) && r.body) return String(r.body);
         fsLog("worker get fail " + url.slice(0, 90) + " status=" + (r && r.status));
     } catch (e) { fsLog("worker get err: " + e.message); }
@@ -573,40 +573,171 @@ function parseDetailResponse(raw, url, datasend) {
         if (!candidates.length) throw new Error("Chỉ có trailer, không có nguồn phim");
         candidates.sort(function (a, b) { return fsParseQuality(b) - fsParseQuality(a); });
 
-        // Resolve từng nguồn CDN và probe Range: bytes=0-0 (4000ms), chọn nguồn ĐẦU TIÊN trả 200/206
+        var subs = null;
+        function _parseSubpanda(body, code, langName, label) {
+            var list = [];
+            if (!body) return list;
+            try {
+                var sj = fsJson(body);
+                var items = (sj.data && sj.data.subtitles) || [];
+                items.sort(function (a, b) { return (b.score || 0) - (a.score || 0); });
+                for (var si = 0; si < items.length && list.length < FS_MAX_SUB_PER_LANG; si++) {
+                    var s = items[si] || {};
+                    var dl = s.download_link || "";
+                    if (!dl) continue;
+                    var f = s.file_name || "";
+                    var dlUrl = dl.indexOf("?") > -1 ? dl.replace(/([?&])dl=0\b/, "$1dl=1") : (dl + "?dl=1");
+                    list.push({
+                        lang: code,
+                        language: code,
+                        label: label + " · " + (f ? f.slice(0, 40) : (s.title || "")).trim(),
+                        url: dlUrl
+                    });
+                }
+            } catch (eSp) {}
+            return list;
+        }
+
+        // Resolve mirrors + subtitles song song qua fetchAll (giảm số RTT tuần tự)
         var picked = null;
         var firstResolved = null;
         var seenUrls = {};
         var mirrors = [];
-        for (var ci = 0; ci < candidates.length; ci++) {
-            var cand = candidates[ci];
-            var rawUrl = fsAbs(cand.src);
-            var resInfo = fsResolvePlayable(rawUrl, streamReferer);
-            var resolvedUrl = (resInfo && resInfo.url) ? resInfo.url : rawUrl;
-            var status = (resInfo && resInfo.status) ? resInfo.status : fsProbeUrl(resolvedUrl, streamReferer);
-            fsLog("probe " + fsQualityLabel(fsParseQuality(cand)) + " status=" + status + " url=" + resolvedUrl.slice(0, 80));
-            if (!firstResolved) firstResolved = { url: resolvedUrl, cand: cand };
-            if (status === 200 || status === 206) {
-                if (!picked) {
-                    picked = { url: resolvedUrl, cand: cand };
-                    seenUrls[resolvedUrl] = true;
-                    // Giữ các nguồn còn lại (chưa xác định chết) làm mirror dự phòng
-                    for (var ri = ci + 1; ri < candidates.length; ri++) {
-                        var remUrl = fsAbs(candidates[ri].src);
-                        if (remUrl && !seenUrls[remUrl]) {
-                            seenUrls[remUrl] = true;
-                            mirrors.push(remUrl);
-                        }
-                    }
-                    break;
+        var maxCands = Math.min(candidates.length, 6);
+        if (typeof fetchAll === "function") {
+            try {
+                var batch1 = [];
+                var rangeHdrs = {
+                    "User-Agent": FS_UA,
+                    "Referer": streamReferer,
+                    "Origin": FS_BASE,
+                    "Range": "bytes=0-0"
+                };
+                for (var b1 = 0; b1 < maxCands; b1++) {
+                    var ru = fsAbs(candidates[b1].src);
+                    batch1.push({
+                        url: ru,
+                        method: "GET",
+                        redirect: "manual",
+                        noRedirect: true,
+                        headers: rangeHdrs,
+                        timeout: 4000
+                    });
                 }
+                var subViIdx = -1;
+                var subEnUrl = "";
+                if (d.imdb && /^tt\d+/i.test(d.imdb)) {
+                    subViIdx = batch1.length;
+                    batch1.push({
+                        url: FS_SUB_API + "/movie/" + encodeURIComponent(d.imdb) + "/subtitles?lang=vi&source=open_subtitles",
+                        method: "GET",
+                        headers: fsAjaxHeaders("https://subpanda.com/"),
+                        timeout: 3500
+                    });
+                    subEnUrl = FS_SUB_API + "/movie/" + encodeURIComponent(d.imdb) + "/subtitles?lang=en&source=open_subtitles";
+                }
+                var res1 = fetchAll(batch1) || [];
+                var resolvedList = [];
+                var probeIndices = [];
+                var probeReqs = [];
+                for (var c1 = 0; c1 < maxCands; c1++) {
+                    var rawU = fsAbs(candidates[c1].src);
+                    var r1 = res1[c1];
+                    var loc = (r1 && r1.headers) ? (r1.headers["Location"] || r1.headers["location"] || "") : "";
+                    var finalU = loc || ((r1 && (r1.finalUrl || r1.url)) ? String(r1.finalUrl || r1.url) : rawU);
+                    if (!/^https?:\/\//i.test(finalU)) finalU = rawU;
+                    var st1 = loc ? 0 : (Number(r1 && (r1.status || r1.statusCode)) || 0);
+                    if (/^https?:\/\/fsharetv\.com\/api\/media\//i.test(finalU)) st1 = 0;
+                    resolvedList.push({ url: finalU, status: st1, cand: candidates[c1] });
+                    if (st1 !== 200 && st1 !== 206 && st1 < 400) {
+                        probeIndices.push(c1);
+                        probeReqs.push({ url: finalU, method: "GET", headers: rangeHdrs, timeout: 3500 });
+                    }
+                }
+                var subEnIdx2 = -1;
+                if (subViIdx >= 0) {
+                    var viBody = (res1[subViIdx] && (res1[subViIdx].isSuccessful || res1[subViIdx].ok)) ? String(res1[subViIdx].body || "") : "";
+                    subs = _parseSubpanda(viBody, "vi", "Vietnamese", "Vietsub");
+                    if (!subs.length && subEnUrl) {
+                        subEnIdx2 = probeReqs.length;
+                        probeReqs.push({ url: subEnUrl, method: "GET", headers: fsAjaxHeaders("https://subpanda.com/"), timeout: 3500 });
+                    }
+                }
+                if (probeReqs.length > 0) {
+                    var res2 = fetchAll(probeReqs) || [];
+                    for (var p2 = 0; p2 < probeIndices.length; p2++) {
+                        var pr = res2[p2];
+                        var item = resolvedList[probeIndices[p2]];
+                        var pf = (pr && (pr.finalUrl || pr.url)) ? String(pr.finalUrl || pr.url) : "";
+                        if (pf && /^https?:\/\//i.test(pf) && !/^https?:\/\/fsharetv\.com\/api\/media\//i.test(pf)) item.url = pf;
+                        item.status = Number(pr && (pr.status || pr.statusCode)) || 0;
+                    }
+                    if (subEnIdx2 >= 0 && res2[subEnIdx2] && (res2[subEnIdx2].isSuccessful || res2[subEnIdx2].ok)) {
+                        subs = _parseSubpanda(String(res2[subEnIdx2].body || ""), "en", "English", "English");
+                    }
+                }
+                for (var k1 = 0; k1 < resolvedList.length; k1++) {
+                    var rl = resolvedList[k1];
+                    fsLog("probe " + fsQualityLabel(fsParseQuality(rl.cand)) + " status=" + rl.status + " url=" + rl.url.slice(0, 80));
+                    if (!firstResolved) firstResolved = { url: rl.url, cand: rl.cand };
+                    if ((rl.status === 200 || rl.status === 206) && !picked) {
+                        picked = { url: rl.url, cand: rl.cand };
+                        seenUrls[rl.url] = true;
+                        for (var rj = 0; rj < resolvedList.length; rj++) {
+                            if (rj === k1) continue;
+                            var ru2 = resolvedList[rj].url;
+                            if (ru2 && !seenUrls[ru2] && (resolvedList[rj].status === 200 || resolvedList[rj].status === 206 || resolvedList[rj].status === 0)) {
+                                seenUrls[ru2] = true;
+                                mirrors.push(ru2);
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (!picked && firstResolved) {
+                    picked = firstResolved;
+                    seenUrls[picked.url] = true;
+                    for (var rm = 1; rm < resolvedList.length; rm++) {
+                        var rmu = resolvedList[rm].url;
+                        if (rmu && !seenUrls[rmu]) { seenUrls[rmu] = true; mirrors.push(rmu); }
+                    }
+                }
+            } catch (eBatchFs) {
+                picked = null;
+                firstResolved = null;
+                mirrors = [];
             }
         }
-        if (!picked) picked = firstResolved;
+        if (!picked) {
+            for (var ci = 0; ci < candidates.length; ci++) {
+                var cand = candidates[ci];
+                var rawUrl = fsAbs(cand.src);
+                var resInfo = fsResolvePlayable(rawUrl, streamReferer);
+                var resolvedUrl = (resInfo && resInfo.url) ? resInfo.url : rawUrl;
+                var status = (resInfo && resInfo.status) ? resInfo.status : fsProbeUrl(resolvedUrl, streamReferer);
+                fsLog("probe " + fsQualityLabel(fsParseQuality(cand)) + " status=" + status + " url=" + resolvedUrl.slice(0, 80));
+                if (!firstResolved) firstResolved = { url: resolvedUrl, cand: cand };
+                if (status === 200 || status === 206) {
+                    if (!picked) {
+                        picked = { url: resolvedUrl, cand: cand };
+                        seenUrls[resolvedUrl] = true;
+                        for (var ri = ci + 1; ri < candidates.length; ri++) {
+                            var remUrl = fsAbs(candidates[ri].src);
+                            if (remUrl && !seenUrls[remUrl]) {
+                                seenUrls[remUrl] = true;
+                                mirrors.push(remUrl);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!picked) picked = firstResolved;
+        }
         var playUrl = picked.url;
         var best = picked.cand;
 
-        var subs = fsFetchSubtitles(d.imdb);
+        if (subs === null) subs = fsFetchSubtitles(d.imdb);
 
         fsLog("play " + fsQualityLabel(fsParseQuality(best)) + " | " + playUrl.slice(0, 80) + " | subs=" + subs.length + " | mirrors=" + mirrors.length);
         var result = {

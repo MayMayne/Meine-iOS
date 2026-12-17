@@ -9943,19 +9943,26 @@ enum StreamResolver {
         }
         if mirrors.isEmpty { return preferred }
         let chain = await MirrorFailoverCache.shared.preferredOrder(primary: preferred, mirrors: mirrors)
-        // Fast path: if preferred/top candidate is a signed/tokenized URL (which can reject probes or burn one-time tokens)
-        // or was already proven healthy in MirrorFailoverCache, start playback immediately with 0ms probe delay.
+        // Fast path: if preferred/top candidate is a signed/tokenized URL (which can reject probes or burn one-time tokens),
+        // was already proven healthy in MirrorFailoverCache, or is a direct non-Google-Drive URL whose host is neither dead
+        // nor in timeout cooldown, start playback immediately with 0ms probe delay instead of sequential 1.8s Range probes.
         if let first = chain.first {
+            if first.isFileURL { return first }
             let lowerQuery = (first.query ?? "").lowercased()
             let hasSignedToken = lowerQuery.contains("token=") || lowerQuery.contains("sign=")
                 || lowerQuery.contains("sig=") || lowerQuery.contains("expires=")
                 || lowerQuery.contains("exp=") || lowerQuery.contains("auth=")
-            if first != preferred || hasSignedToken {
+            let isHealthyDirectPreferred = (first == preferred)
+                && !DrivePublicResolver.isGoogleDriveDownloadURL(first)
+                && !SharedDeadHostCache.shared.isDeadHost(first.host)
+                && !SharedDeadHostCache.shared.isTimeoutCoolingDown(first.host)
+            if first != preferred || hasSignedToken || isHealthyDirectPreferred {
                 return first
             }
         }
         for candidate in chain {
             if candidate.isFileURL { return candidate }
+            if SharedDeadHostCache.shared.isDeadHost(candidate.host) { continue }
             if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
                 let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: candidate)
                 if resolved.errorMessage == nil {
@@ -15341,6 +15348,14 @@ actor WorkDetailCache {
         SourceDiskSnapshotStore.removeSourceBucket(namespace: diskNamespace, sourceID: sourceID)
     }
 
+    func clearEntriesOnly() {
+        entries.removeAll()
+        Self.syncLock.lock()
+        Self.syncEntries.removeAll()
+        Self.syncLock.unlock()
+        SourceDiskSnapshotStore.clearNamespace(diskNamespace)
+    }
+
     func clearAll() {
         entries.removeAll()
         for entry in inFlight.values { entry.task.cancel() }
@@ -16409,16 +16424,31 @@ final class JSCancellationToken: @unchecked Sendable {
 }
 
 /// Lock-backed negative cache for transport-dead hosts (DNS NXDOMAIN, TCP reset/refused, TLS fatal).
-/// Requires 4 consecutive infrastructure failures before blacklisting for `maxTTL = 15.0s`.
-/// Never records strikes for `NSURLErrorTimedOut` (`-1001`), HTTP 403/503 (Cloudflare), 404, 429, or when device is offline.
+/// Requires 2 consecutive DNS/TCP-refused failures (4 for TLS/other permanent errors) before blacklisting for `maxTTL = 15.0s`.
+/// `isDeadHost(_:)` NEVER returns `true` for `NSURLErrorTimedOut` (`-1001`), HTTP 403/503 (Cloudflare), 404, 429, or offline state;
+/// repeated `.timedOut` failures (2 consecutive while another non-loopback host succeeded recently) are tracked separately
+/// via a 20s cooldown queryable with `isTimeoutCoolingDown(_:)`.
 final class SharedDeadHostCache: @unchecked Sendable {
     static let shared = SharedDeadHostCache()
 
     private let lock = NSLock()
     private var deadUntilByHost: [String: Date] = [:]
     private var consecutiveFailuresByHost: [String: Int] = [:]
+    private var timeoutCooldownUntilByHost: [String: Date] = [:]
+    private var consecutiveTimeoutsByHost: [String: Int] = [:]
+    private var recentHealthyHosts: [String: Date] = [:]
     private let maxTTL: TimeInterval = 15.0
     private let requiredConsecutiveFailures: Int = 4
+    private let dnsRefusedRequiredFailures: Int = 2
+    private let timeoutCooldownTTL: TimeInterval = 20.0
+    private let timeoutRequiredFailures: Int = 2
+    private let recentHealthyWindow: TimeInterval = 60.0
+
+    private static let dnsOrRefusedTransportCodes: Set<Int> = [
+        NSURLErrorCannotFindHost,
+        NSURLErrorDNSLookupFailed,
+        NSURLErrorCannotConnectToHost
+    ]
 
     private static let permanentDeadTransportCodes: Set<Int> = [
         NSURLErrorCannotFindHost,
@@ -16430,6 +16460,10 @@ final class SharedDeadHostCache: @unchecked Sendable {
         NSURLErrorServerCertificateNotYetValid,
         NSURLErrorServerCertificateHasUnknownRoot
     ]
+
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
 
     func isDeadHost(_ host: String?) -> Bool {
         guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
@@ -16446,24 +16480,49 @@ final class SharedDeadHostCache: @unchecked Sendable {
         return false
     }
 
+    func isTimeoutCoolingDown(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let until = timeoutCooldownUntilByHost[raw] else { return false }
+        if until > Date() {
+            return true
+        }
+        timeoutCooldownUntilByHost.removeValue(forKey: raw)
+        consecutiveTimeoutsByHost.removeValue(forKey: raw)
+        return false
+    }
+
     func recordHealthyHost(_ rawHost: String?) {
         guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else {
             return
         }
+        let now = Date()
         lock.lock()
         consecutiveFailuresByHost.removeValue(forKey: host)
         deadUntilByHost.removeValue(forKey: host)
+        consecutiveTimeoutsByHost.removeValue(forKey: host)
+        timeoutCooldownUntilByHost.removeValue(forKey: host)
+        if !Self.isLoopbackHost(host) {
+            if recentHealthyHosts.count > 128 {
+                recentHealthyHosts = recentHealthyHosts.filter { now.timeIntervalSince($0.value) <= recentHealthyWindow }
+            }
+            recentHealthyHosts[host] = now
+        }
         lock.unlock()
     }
 
-    func recordInfrastructureFailure(forHost rawHost: String?) {
+    func recordInfrastructureFailure(forHost rawHost: String?, requiredStrikes: Int? = nil) {
         guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty else {
             return
         }
+        let threshold = max(1, requiredStrikes ?? requiredConsecutiveFailures)
         lock.lock()
         let strikes = (consecutiveFailuresByHost[host] ?? 0) + 1
         consecutiveFailuresByHost[host] = strikes
-        if strikes >= requiredConsecutiveFailures {
+        if strikes >= threshold {
             if deadUntilByHost.count > 256 {
                 let now = Date()
                 deadUntilByHost = deadUntilByHost.filter { $0.value > now }
@@ -16480,12 +16539,40 @@ final class SharedDeadHostCache: @unchecked Sendable {
         guard let host = url?.host?.lowercased(), !host.isEmpty else { return }
         let nsErr = error as NSError
         guard nsErr.domain == NSURLErrorDomain else { return }
-        // NEVER record strikes for request timeouts (-1001), task cancellation, or device offline state!
-        if nsErr.code == NSURLErrorTimedOut
-            || nsErr.code == NSURLErrorCancelled
+        // Track repeated timeouts in a separate 20s cooldown ONLY when another non-loopback host succeeded recently
+        // (so `isDeadHost(_:)` remains `false` for `.timedOut` and offline devices never poison hosts).
+        if nsErr.code == NSURLErrorTimedOut {
+            let now = Date()
+            lock.lock()
+            let anotherHostHealthy = recentHealthyHosts.contains { key, ts in
+                key != host && now.timeIntervalSince(ts) <= recentHealthyWindow
+            }
+            if anotherHostHealthy {
+                let strikes = (consecutiveTimeoutsByHost[host] ?? 0) + 1
+                consecutiveTimeoutsByHost[host] = strikes
+                if strikes >= timeoutRequiredFailures {
+                    if timeoutCooldownUntilByHost.count > 256 {
+                        timeoutCooldownUntilByHost = timeoutCooldownUntilByHost.filter { $0.value > now }
+                    }
+                    timeoutCooldownUntilByHost[host] = now.addingTimeInterval(timeoutCooldownTTL)
+                    consecutiveTimeoutsByHost.removeValue(forKey: host)
+                }
+                if consecutiveTimeoutsByHost.count > 320 {
+                    consecutiveTimeoutsByHost.removeAll(keepingCapacity: true)
+                }
+            }
+            lock.unlock()
+            return
+        }
+        // NEVER record strikes for task cancellation or device offline state!
+        if nsErr.code == NSURLErrorCancelled
             || nsErr.code == NSURLErrorNotConnectedToInternet
             || nsErr.code == NSURLErrorNetworkConnectionLost
             || nsErr.code == NSURLErrorDataNotAllowed {
+            return
+        }
+        if Self.dnsOrRefusedTransportCodes.contains(nsErr.code) {
+            recordInfrastructureFailure(forHost: host, requiredStrikes: dnsRefusedRequiredFailures)
             return
         }
         guard Self.permanentDeadTransportCodes.contains(nsErr.code) else { return }
@@ -16498,6 +16585,8 @@ final class SharedDeadHostCache: @unchecked Sendable {
         lock.lock()
         deadUntilByHost.removeValue(forKey: host)
         consecutiveFailuresByHost.removeValue(forKey: host)
+        timeoutCooldownUntilByHost.removeValue(forKey: host)
+        consecutiveTimeoutsByHost.removeValue(forKey: host)
         lock.unlock()
     }
 
@@ -16505,6 +16594,9 @@ final class SharedDeadHostCache: @unchecked Sendable {
         lock.lock()
         deadUntilByHost.removeAll()
         consecutiveFailuresByHost.removeAll()
+        timeoutCooldownUntilByHost.removeAll()
+        consecutiveTimeoutsByHost.removeAll()
+        recentHealthyHosts.removeAll()
         lock.unlock()
     }
 }
@@ -17070,6 +17162,24 @@ enum LiveMangaSourceEngine {
         if detailSchemeURL.hasPrefix("cotruyenday://manga|") {
             let target = String(detailSchemeURL.dropFirst("cotruyenday://manga|".count))
             return await fetchCoTruyenDayDetail(work: work, rawTarget: target)
+        }
+        if detailSchemeURL.hasPrefix("cotruyenday-api://") {
+            let rest = String(detailSchemeURL.dropFirst("cotruyenday-api://".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.hasPrefix("chapter/") {
+                let target: String
+                if rest.hasPrefix("manga|") {
+                    target = String(rest.dropFirst("manga|".count))
+                } else if rest.hasPrefix("manga/") {
+                    target = String(rest.dropFirst("manga/".count))
+                } else {
+                    target = rest
+                }
+                if !target.isEmpty {
+                    let pipeHead = target.split(separator: "|", maxSplits: 1).first.map(String.init) ?? target
+                    return await fetchCoTruyenDayDetail(work: work, rawTarget: pipeHead)
+                }
+            }
         }
         if detailSchemeURL.hasPrefix("wpmanga://manga|") {
             let rawPageURL = String(detailSchemeURL.dropFirst("wpmanga://manga|".count))
@@ -21659,7 +21769,8 @@ enum LiveMangaSourceEngine {
     /// by inspecting known embed hosts, `<video><source>`, inline JS / decrypted stream strings, query-param player embeds, and parallel one-hop player `<iframe>` embeds.
     static func resolveAnimeEpisodeStream(
         detailSchemeURL: String,
-        initialHeaders: [String: String] = [:]
+        initialHeaders: [String: String] = [:],
+        skipKnownHostCheck: Bool = false
     ) async -> (streamURL: String, headers: [String: String])? {
         let pageURLStr = detailSchemeURL.hasPrefix("wpmanga://anime-ep|")
             ? String(detailSchemeURL.dropFirst("wpmanga://anime-ep|".count))
@@ -21795,7 +21906,8 @@ enum LiveMangaSourceEngine {
         let initialReferer = headerValue("Referer", initialHeaders) ?? originReferer
 
         // Fast path: direct known embed host URL (Streamfree, YouTube, Abyss/Hydrax, ViCDN, Ayama, StreamVSMov, StreamC, OK.ru)
-        if let knownPage = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(pageURLStr, headers: initialHeaders),
+        if !skipKnownHostCheck,
+           let knownPage = await VaxUpstreamEngine.resolveKnownEmbedHostIfMatched(pageURLStr, headers: initialHeaders),
            !knownPage.streamURL.isEmpty,
            !isBlockedSentinelStreamURL(knownPage.streamURL) {
             return registerAndReturn(knownPage.streamURL, referer: initialReferer, extraHeaders: knownPage.headers)
@@ -21856,7 +21968,7 @@ enum LiveMangaSourceEngine {
                         if !UniversalNativeStreamDecryptor.isMSEOnlyWebEmbedHost(frameURLStr),
                            !StreamfreeStreamEngine.isStreamfreeURL(frameURLStr),
                            AbyssHydraxStreamEngine.extractSlug(from: frameURLStr) == nil,
-                           let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(frameURLStr, headers: frameHeaders),
+                           let unwrapped = await UniversalNativeStreamDecryptor.shared.unwrapEmbedURL(frameURLStr, headers: frameHeaders, skipKnownHostCheck: true),
                            !unwrapped.streamURL.isEmpty,
                            !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
                             return (unwrapped.streamURL, frameRef, unwrapped.headers)

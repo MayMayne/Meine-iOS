@@ -450,6 +450,8 @@ struct WorkDetailView: View {
                 || d.hasPrefix("otruyen://manga/")
                 || d.hasPrefix("comick://manga|")
                 || d.hasPrefix("wpmanga://manga|")
+                || d.hasPrefix("cotruyenday://manga|")
+                || (d.hasPrefix("cotruyenday-api://") && !d.hasPrefix("cotruyenday-api://chapter/"))
         }()
         let waitingForDetail = loadingDetail && isUnhydratedDetailPlaceholder
 
@@ -1344,12 +1346,16 @@ struct WorkDetailView: View {
             detailLoadFailed = false
             detailFailedReason = nil
             VaxUpstreamEngine.clearDetailDiagnostic()
+            _ = VBookUpstreamEngine.takeLastDetailDiagnostic()
             loadingDetail = true
             defer { loadingDetail = false }
             if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current, forceRefresh: force) {
                 applyHydratedDetail(enriched, source: src)
             } else {
-                detailFailedReason = VaxUpstreamEngine.takeLastDetailDiagnostic()
+                let vaxDiag = VaxUpstreamEngine.takeLastDetailDiagnostic()
+                let vbookDiag = VBookUpstreamEngine.takeLastDetailDiagnostic()
+                detailFailedReason = (vaxDiag?.isEmpty == false ? vaxDiag : nil)
+                    ?? (vbookDiag?.isEmpty == false ? vbookDiag : nil)
                 detailLoadFailed = true
             }
         } else if current.kind == .manga {

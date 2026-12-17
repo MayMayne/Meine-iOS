@@ -1,0 +1,992 @@
+import Foundation
+import SwiftUI
+
+// MARK: - Expanded Lyrics Video Studio Enums (v5.60)
+
+enum LyricsVideoClipTransition: String, CaseIterable, Identifiable, Codable, Sendable {
+    case dissolve
+    case hardCut
+    case whiteFlash
+    case lightLeak
+    case zoomBurst
+    case whipPan
+    case starWipe
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .dissolve: return "Hoà tan"
+        case .hardCut: return "Cắt gắt"
+        case .whiteFlash: return "Chớp trắng"
+        case .lightLeak: return "Loé sáng"
+        case .zoomBurst: return "Zoom giật"
+        case .whipPan: return "Lia nhanh"
+        case .starWipe: return "Xoáy sao"
+        }
+    }
+}
+
+enum LyricsVideoColorGrade: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case bw
+    case burgundyDuotone
+    case tealOrange
+    case darkCyanNoir
+    case duskViolet
+    case roseTint
+    case vhsFaded
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Gốc"
+        case .bw: return "Đen trắng"
+        case .burgundyDuotone: return "Đỏ rượu"
+        case .tealOrange: return "Teal-Cam"
+        case .darkCyanNoir: return "Cyan tối"
+        case .duskViolet: return "Tím hoàng hôn"
+        case .roseTint: return "Hồng phim"
+        case .vhsFaded: return "VHS cổ"
+        }
+    }
+    var swatchHex: String {
+        switch self {
+        case .none: return "#64748B"
+        case .bw: return "#D4D4D8"
+        case .burgundyDuotone: return "#6B122A"
+        case .tealOrange: return "#0E7490"
+        case .darkCyanNoir: return "#0B3B49"
+        case .duskViolet: return "#6D28D9"
+        case .roseTint: return "#BE185D"
+        case .vhsFaded: return "#4C1D95"
+        }
+    }
+}
+
+enum LyricsVideoFrameMask: String, CaseIterable, Identifiable, Codable, Sendable {
+    case full
+    case inset16x9Blur
+    case circle
+    case waterReflection
+    case crtBezel
+    case goldBorder
+    case mirrorTile3x3
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .full: return "Toàn màn"
+        case .inset16x9Blur: return "Khung 16:9"
+        case .circle: return "Vòng tròn"
+        case .waterReflection: return "Mặt nước"
+        case .crtBezel: return "TV CRT"
+        case .goldBorder: return "Viền vàng"
+        case .mirrorTile3x3: return "Gương 3×3"
+        }
+    }
+}
+
+enum LyricsVideoBicolorStrobe: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case perPhrase
+    case perBeat
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Tắt"
+        case .perPhrase: return "Theo câu"
+        case .perBeat: return "Theo nhịp"
+        }
+    }
+}
+
+enum LyricsVideoTextFillMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case solid
+    case hollowOutline
+    case hollowToSolidKaraoke
+    case invertedHighlightBlock
+    case videoInText
+    case slicedBand
+    case echoCopy
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .solid: return "Đặc"
+        case .hollowOutline: return "Rỗng viền"
+        case .hollowToSolidKaraoke: return "Viền→Đặc"
+        case .invertedHighlightBlock: return "Ô đảo màu"
+        case .videoInText: return "Ảnh trong chữ"
+        case .slicedBand: return "Cắt dải màu"
+        case .echoCopy: return "Nhân đôi bóng"
+        }
+    }
+}
+
+enum LyricsVideoTrackCardStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case compactCorner
+    case spotifyCard
+    case blurredUIBackdrop
+    case ccPill
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Ẩn"
+        case .compactCorner: return "Góc gọn"
+        case .spotifyCard: return "Thẻ Spotify"
+        case .blurredUIBackdrop: return "UI mờ nền"
+        case .ccPill: return "Nhãn CC"
+        }
+    }
+}
+
+enum LyricsVideoParticleStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case dustSparks
+    case flyingLetters
+    case rain
+    case snow
+    case stars
+    case bokeh
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Tắt"
+        case .dustSparks: return "Bụi & tia"
+        case .flyingLetters: return "Chữ bay"
+        case .rain: return "Mưa"
+        case .snow: return "Tuyết"
+        case .stars: return "Sao lấp lánh"
+        case .bokeh: return "Bokeh"
+        }
+    }
+}
+
+enum LyricsVideoKeywordMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case lastWord
+    case newestWord
+    case longestWord
+    case customList
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Tắt"
+        case .lastWord: return "Từ cuối"
+        case .newestWord: return "Từ mới nhất"
+        case .longestWord: return "Từ dài nhất"
+        case .customList: return "Tự chọn"
+        }
+    }
+}
+
+enum LyricsVideoWatermarkPosition: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case topLeft
+    case bottomCenter
+    case bottomRight
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Ẩn"
+        case .topLeft: return "Trên trái"
+        case .bottomCenter: return "Dưới giữa"
+        case .bottomRight: return "Dưới phải"
+        }
+    }
+}
+
+enum LyricsVideoContrastVeil: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case leftThird
+    case bottomThird
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Tắt"
+        case .leftThird: return "Dải tối trái"
+        case .bottomThird: return "Dải tối dưới"
+        }
+    }
+}
+
+// MARK: - Auto-Rotate Per-Line Engine ("Anh Chỉ" Dec 11 Reference)
+
+struct LyricsVideoAutoRotateStep: Hashable, Sendable {
+    let fontChoice: String
+    let weight: Double
+    let isItalic: Bool
+    let isUppercase: Bool
+    let sizeMultiplier: Double
+    let motion: LyricsVideoMotionStyle
+    let offsetX: Double
+    let offsetY: Double
+    let rotationDeg: Double
+    let fillMode: LyricsVideoTextFillMode
+}
+
+enum LyricsVideoAutoRotator {
+    static let defaultFonts: [String] = [
+        "Oswald-Regular",
+        "DancingScript-Regular",
+        "PlayfairDisplay-Italic",
+        "Montserrat-Thin",
+        "BeVietnamPro-Black",
+        "Pacifico-Regular"
+    ]
+
+    static let defaultMotions: [LyricsVideoMotionStyle] = [
+        .popBounce,
+        .zAxisSnap,
+        .springDrop,
+        .wordBuild,
+        .squashStretch,
+        .oneWordBeat
+    ]
+
+    static func step(
+        forLineIndex index: Int,
+        fonts: [String],
+        motions: [LyricsVideoMotionStyle],
+        baseFill: LyricsVideoTextFillMode
+    ) -> LyricsVideoAutoRotateStep {
+        let fPool = fonts.isEmpty ? defaultFonts : fonts
+        let mPool = motions.isEmpty ? defaultMotions : motions
+        // Deterministic coprime stride so font + motion + position never repeat awkwardly
+        let h = abs(index &* 2654435761)
+        let font = fPool[index % fPool.count]
+        let motion = mPool[(index + h % 3) % mPool.count]
+        let isScript = font.contains("Dancing") || font.contains("Pacifico") || font.contains("Patrick")
+        let isItalicFont = font.contains("Italic")
+        let isCondensed = font.contains("Oswald") || font.contains("Anton")
+        let isHeavy = font.contains("Black") || font.contains("Montserrat") || isCondensed
+
+        let sizes: [Double] = [1.22, 0.94, 1.38, 1.05, 0.88, 1.28]
+        let oxList: [Double] = [0.0, -0.10, 0.09, -0.05, 0.06, 0.0]
+        let oyList: [Double] = [0.0, -0.12, 0.11, -0.04, 0.08, -0.08]
+        let rotList: [Double] = [0.0, -4.5, 3.8, -2.2, 5.0, 0.0]
+        let fill: LyricsVideoTextFillMode = {
+            if baseFill != .solid { return baseFill }
+            return (index % 5 == 4 && isHeavy) ? .hollowOutline : .solid
+        }()
+        return LyricsVideoAutoRotateStep(
+            fontChoice: font,
+            weight: isHeavy ? 900 : (isScript ? 700 : 700),
+            isItalic: isItalicFont || (index % 4 == 2 && !isCondensed && !isScript),
+            isUppercase: isCondensed || (isHeavy && index % 2 == 0),
+            sizeMultiplier: isScript ? sizes[index % sizes.count] * 1.12 : sizes[index % sizes.count],
+            motion: motion,
+            offsetX: oxList[index % oxList.count],
+            offsetY: oyList[(index + 1) % oyList.count],
+            rotationDeg: isScript ? rotList[(index + 2) % rotList.count] : (index % 3 == 1 ? rotList[index % rotList.count] * 0.6 : 0),
+            fillMode: fill
+        )
+    }
+}
+
+// MARK: - 18 Curated MV Templates (Full MV & Short, from STYLE_LIBRARY.md)
+
+enum LyricsVideoTemplateFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case fullMV
+    case shortMV
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "Tất cả"
+        case .fullMV: return "Full MV"
+        case .shortMV: return "Short"
+        }
+    }
+}
+
+struct LyricsVideoTemplate: Identifiable, Sendable {
+    let id: String
+    let code: String
+    let name: String
+    let subtitle: String
+    let isShort: Bool
+    let aspectLabel: String
+    let previewBGHex: String
+    let previewAccentHex: String
+    let previewTextHex: String
+    let previewFontChoice: String
+    let configure: @Sendable (inout LyricsVideoProject) -> Void
+
+    static func resetStyleFields(_ p: inout LyricsVideoProject) {
+        p.backgroundMotion = .kenBurns
+        p.backgroundFit = .fill
+        p.backgroundBlur = 0
+        p.backgroundDim = 0.35
+        p.vignetteStrength = 0.35
+        p.tintColor = .init(hex: "#000000", alpha: 0.0)
+        p.colorGrade = .none
+        p.frameMask = .full
+        p.clipTransition = .dissolve
+        p.cutOnLineChange = false
+        p.cutOnBeat = false
+        p.contrastVeil = .none
+        p.bicolorStrobe = .off
+        p.strobePrimaryBG = .init(hex: "#0A0A0A")
+        p.strobeSecondaryBG = .init(hex: "#F8F8F8")
+        p.offsetX = 0
+        p.offsetY = 0
+        p.alignment = .center
+        p.rotationZDeg = 0
+        p.perspectiveSkewY = 0
+        p.textFillMode = .solid
+        p.glowRadius = 0
+        p.glowColor = .init(hex: "#FFFFFF", alpha: 0.0)
+        p.baseFont = LyricsVideoFontStyle()
+        p.activeColor = .init(hex: "#FFFFFF")
+        p.inactiveColor = .init(hex: "#FFFFFF", alpha: 0.48)
+        p.accentColor = .init(hex: "#8ECAE6")
+        p.strokeColor = .init(hex: "#000000")
+        p.shadowColor = .init(hex: "#000000", alpha: 0.65)
+        p.keywordMode = .off
+        p.keywordFontChoice = ""
+        p.keywordColor = .init(hex: "#FF6FAE")
+        p.keywordGlowColor = .init(hex: "#FF6FAE", alpha: 0.0)
+        p.keywordItalic = false
+        p.keywordUppercase = false
+        p.keywordScale = 1.25
+        p.autoRotateStylePerLine = false
+        p.showTrackInfo = false
+        p.trackCardStyle = .none
+        p.showVisualizer = false
+        p.showTranslation = true
+        p.particleStyle = .none
+        p.particleIntensity = 0.5
+        p.filmGrain = 0
+        p.lightLeakIntensity = 0
+        p.chromaticAberration = 0
+        p.beatZoomBurst = 0
+        p.beatShake = 0
+        p.introFlashEnabled = false
+        p.outroEnabled = false
+        p.watermarkPosition = .off
+        p.stickerEmoji = ""
+        p.audioMuffleEnabled = false
+        p.stanzaExitEnabled = false
+    }
+
+    static let all: [LyricsVideoTemplate] = [
+        // 1. Anh Chỉ Auto-Mix (User's Dec 11 #1 pick)
+        .init(
+            id: "anhchi_automix", code: "MIX", name: "Auto-Mix Xoay Font", subtitle: "Đổi font & hiệu ứng mỗi câu",
+            isShort: true, aspectLabel: "9:16", previewBGHex: "#0B2C38", previewAccentHex: "#FB923C", previewTextHex: "#FFFFFF", previewFontChoice: "Oswald-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .story9x16
+            p.colorGrade = .tealOrange
+            p.clipTransition = .whipPan
+            p.cutOnBeat = true
+            p.bpm = 118
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .zAxisSnap
+            p.baseFont = .init(fontChoice: "Oswald-Regular", fontSize: 52, weight: 700, isUppercase: true, tracking: 1.5, shadowRadius: 10)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#FB923C")
+            p.keywordMode = .longestWord
+            p.keywordFontChoice = "DancingScript-Regular"
+            p.keywordColor = .init(hex: "#FDBA74")
+            p.keywordScale = 1.32
+            p.autoRotateStylePerLine = true
+            p.autoRotateFonts = LyricsVideoAutoRotator.defaultFonts
+            p.autoRotateMotions = LyricsVideoAutoRotator.defaultMotions
+            p.particleStyle = .dustSparks
+            p.particleIntensity = 0.65
+            p.beatZoomBurst = 0.45
+            p.beatShake = 0.25
+            p.vignetteStrength = 0.50
+            p.gradientTop = .init(hex: "#0E3A47")
+            p.gradientBottom = .init(hex: "#2B1408")
+        },
+
+        // 2. R01 CapCut Photo Beat
+        .init(
+            id: "r01_capcut", code: "R01", name: "CapCut Photo Beat", subtitle: "Đánh máy · Zoom nhịp · Gương",
+            isShort: true, aspectLabel: "4:5", previewBGHex: "#3A2B26", previewAccentHex: "#FF7EB6", previewTextHex: "#FFF5F8", previewFontChoice: "DancingScript-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .post4x5
+            p.backgroundMotion = .beatPulse
+            p.clipTransition = .zoomBurst
+            p.cutOnBeat = true
+            p.frameMask = .mirrorTile3x3
+            p.layoutPreset = .bilingualFocus
+            p.motionStyle = .typewriterBlock
+            p.baseFont = .init(fontChoice: "DancingScript-Regular", fontSize: 42, weight: 700, shadowRadius: 6)
+            p.translationFontChoice = "BeVietnamPro-Light"
+            p.textFillMode = .echoCopy
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#FF7EB6")
+            p.beatZoomBurst = 0.70
+            p.beatShake = 0.20
+            p.offsetY = 0.14
+            p.gradientTop = .init(hex: "#4A342E")
+            p.gradientBottom = .init(hex: "#1C1414")
+        },
+
+        // 3. R02 Mưa Đêm
+        .init(
+            id: "r02_rain_night", code: "R02", name: "Mưa Đêm Lofi", subtitle: "Chữ mảnh · Từ cuối xanh băng",
+            isShort: false, aspectLabel: "3:2", previewBGHex: "#0C1520", previewAccentHex: "#9CC9FF", previewTextHex: "#F1F5F9", previewFontChoice: "BeVietnamPro-Light"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .photo3x2
+            p.backgroundMotion = .kenBurns
+            p.backgroundDim = 0.42
+            p.clipTransition = .dissolve
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .cinemaFade
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Light", fontSize: 34, weight: 300, tracking: 0.4, shadowRadius: 8)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#9CC9FF")
+            p.keywordMode = .lastWord
+            p.keywordColor = .init(hex: "#9CC9FF")
+            p.keywordScale = 1.04
+            p.particleStyle = .rain
+            p.particleIntensity = 0.40
+            p.gradientTop = .init(hex: "#0F1E2E")
+            p.gradientBottom = .init(hex: "#06090F")
+        },
+
+        // 4. R03 Hoàng Hôn Tím
+        .init(
+            id: "r03_dusk_purple", code: "R03", name: "Hoàng Hôn Tím", subtitle: "Xếp từng từ · Script nổi màu",
+            isShort: false, aspectLabel: "4:3", previewBGHex: "#2D1645", previewAccentHex: "#FF6FAE", previewTextHex: "#FFFFFF", previewFontChoice: "DancingScript-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .classic4x3
+            p.colorGrade = .duskViolet
+            p.clipTransition = .hardCut
+            p.cutOnLineChange = true
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .wordBuild
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Light", fontSize: 36, weight: 300, shadowRadius: 6)
+            p.keywordMode = .longestWord
+            p.keywordFontChoice = "DancingScript-Regular"
+            p.keywordColor = .init(hex: "#FF6FAE")
+            p.keywordScale = 1.42
+            p.stickerEmoji = "✨"
+            p.gradientTop = .init(hex: "#4C1D95")
+            p.gradientBottom = .init(hex: "#1A0B2E")
+        },
+
+        // 5. R04 Anime Poster Stack
+        .init(
+            id: "r04_anime_poster", code: "R04", name: "Anime Poster", subtitle: "Caps cao · Glow tím · Nhiễu phim",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#101630", previewAccentHex: "#F472B6", previewTextHex: "#E9D5FF", previewFontChoice: "Anton-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.colorGrade = .vhsFaded
+            p.backgroundDim = 0.44
+            p.vignetteStrength = 0.65
+            p.layoutPreset = .stackedLockup
+            p.motionStyle = .letterStagger
+            p.baseFont = .init(fontChoice: "Anton-Regular", fontSize: 68, weight: 400, isUppercase: true, tracking: 2.0, lineSpacing: 2, shadowRadius: 4)
+            p.activeColor = .init(hex: "#EFE9FF")
+            p.glowRadius = 18
+            p.glowColor = .init(hex: "#C8BEFF", alpha: 0.85)
+            p.keywordMode = .longestWord
+            p.keywordFontChoice = "DancingScript-Regular"
+            p.keywordColor = .init(hex: "#FF7CC3")
+            p.keywordGlowColor = .init(hex: "#FF7CC3", alpha: 0.75)
+            p.keywordScale = 1.10
+            p.filmGrain = 0.32
+            p.particleStyle = .stars
+            p.particleIntensity = 0.38
+            p.gradientTop = .init(hex: "#1A1E45")
+            p.gradientBottom = .init(hex: "#080A1A")
+        },
+
+        // 6. R05 Monochrome Beat
+        .init(
+            id: "r05_monochrome", code: "R05", name: "Đen Trắng Beat", subtitle: "Đảo nền Đen/Trắng · Kéo giãn chữ",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#111111", previewAccentHex: "#FFFFFF", previewTextHex: "#FFFFFF", previewFontChoice: "Montserrat-Thin"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.colorGrade = .bw
+            p.clipTransition = .hardCut
+            p.bicolorStrobe = .perBeat
+            p.strobePrimaryBG = .init(hex: "#0A0A0A")
+            p.strobeSecondaryBG = .init(hex: "#F4F4F5")
+            p.layoutPreset = .oneWordPerBeat
+            p.motionStyle = .squashStretch
+            p.baseFont = .init(fontChoice: "Montserrat-Thin", fontSize: 74, weight: 900, isUppercase: true, tracking: -1.0, shadowRadius: 0)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#111111")
+            p.trackCardStyle = .spotifyCard
+            p.showTrackInfo = true
+            p.outroEnabled = true
+            p.outroText = "MADE BY MEINE"
+            p.watermarkPosition = .topLeft
+            p.watermarkText = "@meine"
+            p.gradientTop = .init(hex: "#18181B")
+            p.gradientBottom = .init(hex: "#050505")
+        },
+
+        // 7. R06 Gold CRT & Light Leaks
+        .init(
+            id: "r06_gold_crt", code: "R06", name: "Vàng CRT Cổ Điển", subtitle: "Khung TV · Serif vàng · Chữ bay",
+            isShort: false, aspectLabel: "4:3", previewBGHex: "#0B0804", previewAccentHex: "#F3D27A", previewTextHex: "#FDE68A", previewFontChoice: "PlayfairDisplay-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .classic4x3
+            p.backgroundDim = 0.65
+            p.frameMask = .crtBezel
+            p.clipTransition = .lightLeak
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .blurSmear
+            p.baseFont = .init(fontChoice: "PlayfairDisplay-Regular", fontSize: 44, weight: 600, tracking: 0.8, shadowRadius: 4)
+            p.activeColor = .init(hex: "#F3D27A")
+            p.accentColor = .init(hex: "#FFCC55")
+            p.glowRadius = 20
+            p.glowColor = .init(hex: "#FFB83C", alpha: 0.82)
+            p.lightLeakIntensity = 0.65
+            p.particleStyle = .flyingLetters
+            p.particleIntensity = 0.55
+            p.filmGrain = 0.28
+            p.vignetteStrength = 0.72
+            p.watermarkPosition = .bottomCenter
+            p.watermarkText = "@meine"
+            p.gradientTop = .init(hex: "#1A1205")
+            p.gradientBottom = .init(hex: "#030201")
+        },
+
+        // 8. R07/R36 Burgundy Strobe
+        .init(
+            id: "r07_burgundy", code: "R36", name: "Đỏ Rượu Strobe", subtitle: "Chớp #5C1226 ↔ Trắng · Script nhấn",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#5C1226", previewAccentHex: "#FFFFFF", previewTextHex: "#FFE4E6", previewFontChoice: "BeVietnamPro-Black"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.colorGrade = .burgundyDuotone
+            p.clipTransition = .hardCut
+            p.bicolorStrobe = .perBeat
+            p.strobePrimaryBG = .init(hex: "#5C1226")
+            p.strobeSecondaryBG = .init(hex: "#FAF5F7")
+            p.layoutPreset = .oneWordPerBeat
+            p.motionStyle = .popBounce
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Black", fontSize: 64, weight: 900, isUppercase: true, tracking: -0.5, shadowRadius: 2)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#B8A3A8")
+            p.keywordMode = .newestWord
+            p.keywordFontChoice = "Pacifico-Regular"
+            p.keywordColor = .init(hex: "#FDA4AF")
+            p.keywordUppercase = false
+            p.keywordScale = 1.18
+            p.outroEnabled = true
+            p.outroText = "MADE BY: @meine"
+            p.gradientTop = .init(hex: "#5C1226")
+            p.gradientBottom = .init(hex: "#2B0510")
+        },
+
+        // 9. R27 Rose Bilingual Short
+        .init(
+            id: "r27_rose_bilingual", code: "R27", name: "Song Ngữ Hồng Phim", subtitle: "EN + VI · Từ nhấn viết tay hồng",
+            isShort: true, aspectLabel: "9:16", previewBGHex: "#3B1028", previewAccentHex: "#FF5CA8", previewTextHex: "#FFFFFF", previewFontChoice: "DancingScript-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .story9x16
+            p.colorGrade = .roseTint
+            p.backgroundDim = 0.36
+            p.layoutPreset = .bilingualFocus
+            p.motionStyle = .wordBuild
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Bold", fontSize: 38, weight: 700, shadowRadius: 8)
+            p.titleFontChoice = "DancingScript-Regular"
+            p.translationFontChoice = "BeVietnamPro-Light"
+            p.showTranslation = true
+            p.showTrackInfo = true
+            p.trackCardStyle = .compactCorner
+            p.keywordMode = .longestWord
+            p.keywordFontChoice = "DancingScript-Regular"
+            p.keywordColor = .init(hex: "#FF66B3")
+            p.keywordGlowColor = .init(hex: "#FF3B9A", alpha: 0.72)
+            p.keywordScale = 1.38
+            p.gradientTop = .init(hex: "#58163A")
+            p.gradientBottom = .init(hex: "#1A0511")
+        },
+
+        // 10. R28 Concert 3D Outline Stack
+        .init(
+            id: "r28_3d_outline", code: "R28", name: "Cột 3D Rỗng Viền", subtitle: "Nghiêng 3D · Từ đang hát tô đặc",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#2A150E", previewAccentHex: "#F59E0B", previewTextHex: "#FFFFFF", previewFontChoice: "Montserrat-Thin"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.backgroundDim = 0.24
+            p.layoutPreset = .leftStackedColumn
+            p.alignment = .leading
+            p.motionStyle = .wordBuild
+            p.textFillMode = .hollowToSolidKaraoke
+            p.baseFont = .init(fontChoice: "Montserrat-Thin", fontSize: 56, weight: 900, isUppercase: true, tracking: -1.0, lineSpacing: -4, strokeWidth: 3.8, shadowRadius: 6)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.inactiveColor = .init(hex: "#FFFFFF", alpha: 0.85)
+            p.strokeColor = .init(hex: "#FFFFFF")
+            p.rotationZDeg = -5.5
+            p.perspectiveSkewY = 0.16
+            p.offsetX = -0.02
+            p.offsetY = -0.04
+            p.gradientTop = .init(hex: "#451A03")
+            p.gradientBottom = .init(hex: "#140A05")
+        },
+
+        // 11. R29 Angel/Devil Glow
+        .init(
+            id: "r29_angel_devil", code: "R29", name: "Angel / Devil Glow", subtitle: "Cyan tối · Từ khoá đỏ nghiêng serif",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#071E26", previewAccentHex: "#C4122E", previewTextHex: "#E0F7FA", previewFontChoice: "PlayfairDisplay-Italic"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.colorGrade = .darkCyanNoir
+            p.clipTransition = .hardCut
+            p.cutOnLineChange = true
+            p.layoutPreset = .stackedLockup
+            p.alignment = .leading
+            p.motionStyle = .wordBuild
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Black", fontSize: 48, weight: 900, isUppercase: false, tracking: -0.6, lineSpacing: 4, shadowRadius: 2)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.glowRadius = 16
+            p.glowColor = .init(hex: "#B4F0FF", alpha: 0.85)
+            p.keywordMode = .longestWord
+            p.keywordFontChoice = "PlayfairDisplay-Italic"
+            p.keywordColor = .init(hex: "#C4122E")
+            p.keywordGlowColor = .init(hex: "#C4122E", alpha: 0.92)
+            p.keywordItalic = true
+            p.keywordUppercase = true
+            p.keywordScale = 1.48
+            p.watermarkPosition = .bottomCenter
+            p.watermarkText = "@meine"
+            p.gradientTop = .init(hex: "#08242E")
+            p.gradientBottom = .init(hex: "#020A0D")
+        },
+
+        // 12. R30 Italic Typewriter Noir
+        .init(
+            id: "r30_noir_typewriter", code: "R30", name: "Noir Đánh Máy", subtitle: "Intro chớp chữ mờ · Serif nghiêng |",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#091B22", previewAccentHex: "#94A3B8", previewTextHex: "#FFFFFF", previewFontChoice: "PlayfairDisplay-Italic"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.colorGrade = .darkCyanNoir
+            p.clipTransition = .hardCut
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .typewriterPipe
+            p.baseFont = .init(fontChoice: "PlayfairDisplay-Italic", fontSize: 38, weight: 500, isItalic: true, isUppercase: false, tracking: 0.3, shadowRadius: 4)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.introFlashEnabled = true
+            p.introFlashWords = "THE,NIGHT,BEGINS,NOW"
+            p.introFlashDuration = 3.2
+            p.gradientTop = .init(hex: "#0B242E")
+            p.gradientBottom = .init(hex: "#030A0D")
+        },
+
+        // 13. R31 Video-in-Text
+        .init(
+            id: "r31_video_in_text", code: "R31", name: "Ảnh Trong Chữ", subtitle: "Chữ khổng lồ lồng ảnh nền bên trong",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#18121E", previewAccentHex: "#F59E0B", previewTextHex: "#FFFFFF", previewFontChoice: "BeVietnamPro-Black"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.backgroundDim = 0.56
+            p.clipTransition = .hardCut
+            p.cutOnBeat = true
+            p.layoutPreset = .oneWordPerBeat
+            p.motionStyle = .oneWordBeat
+            p.textFillMode = .videoInText
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Black", fontSize: 108, weight: 900, isUppercase: true, tracking: -2.0, strokeWidth: 2.0, shadowRadius: 12)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#F59E0B")
+            p.strokeColor = .init(hex: "#FFFFFF", alpha: 0.55)
+            p.keywordMode = .longestWord
+            p.keywordColor = .init(hex: "#38BDF8")
+            p.keywordScale = 1.08
+            p.gradientTop = .init(hex: "#1F1326")
+            p.gradientBottom = .init(hex: "#09060D")
+        },
+
+        // 14. R32 Retro Swash Karaoke
+        .init(
+            id: "r32_retro_karaoke", code: "R32", name: "Retro Karaoke", subtitle: "Đổi nền Đỏ ↔ Đào · Xoáy sao",
+            isShort: false, aspectLabel: "4:3", previewBGHex: "#61161F", previewAccentHex: "#F8C574", previewTextHex: "#F8C574", previewFontChoice: "BricolageGrotesque-96ptExtraBold"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .classic4x3
+            p.backgroundMode = .gradient
+            p.bicolorStrobe = .perPhrase
+            p.strobePrimaryBG = .init(hex: "#61161F")
+            p.strobeSecondaryBG = .init(hex: "#F8C574")
+            p.clipTransition = .starWipe
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .popBounce
+            p.textFillMode = .hollowToSolidKaraoke
+            p.baseFont = .init(fontChoice: "BricolageGrotesque-96ptExtraBold", fontSize: 52, weight: 800, isUppercase: false, tracking: -0.5, lineSpacing: 4, strokeWidth: 3.0, shadowRadius: 0)
+            p.activeColor = .init(hex: "#F8C574")
+            p.inactiveColor = .init(hex: "#F8C574", alpha: 0.9)
+            p.accentColor = .init(hex: "#61161F")
+            p.strokeColor = .init(hex: "#F8C574")
+            p.gradientTop = .init(hex: "#61161F")
+            p.gradientBottom = .init(hex: "#450D14")
+        },
+
+        // 15. R33 Water Reflection Blur UI
+        .init(
+            id: "r33_water_ui", code: "R33", name: "Phản Chiếu Mặt Nước", subtitle: "Nền Spotify mờ · Gợn sóng · RGB",
+            isShort: true, aspectLabel: "4:5", previewBGHex: "#151326", previewAccentHex: "#7DD3FC", previewTextHex: "#FFFFFF", previewFontChoice: "PlayfairDisplay-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .post4x5
+            p.backgroundBlur = 22
+            p.backgroundDim = 0.45
+            p.frameMask = .waterReflection
+            p.trackCardStyle = .blurredUIBackdrop
+            p.showTrackInfo = true
+            p.layoutPreset = .centerSpotlight
+            p.motionStyle = .wordBuild
+            p.baseFont = .init(fontChoice: "PlayfairDisplay-Regular", fontSize: 42, weight: 900, shadowRadius: 8)
+            p.offsetY = 0.04
+            p.keywordMode = .lastWord
+            p.keywordColor = .init(hex: "#7DD3FC")
+            p.chromaticAberration = 0.48
+            p.audioMuffleEnabled = true
+            p.audioMuffleStartFraction = 0.65
+            p.audioMuffleCutoffHz = 950
+            p.gradientTop = .init(hex: "#1E1B3A")
+            p.gradientBottom = .init(hex: "#080712")
+        },
+
+        // 16. R34 B&W Spring Drop Stack
+        .init(
+            id: "r34_spring_drop", code: "R34", name: "Rơi Lò Xo Trái", subtitle: "Đen trắng · Dải tối trái · Trượt khối",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#18181B", previewAccentHex: "#E4E4E7", previewTextHex: "#FFFFFF", previewFontChoice: "Anton-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.colorGrade = .bw
+            p.backgroundDim = 0.18
+            p.contrastVeil = .leftThird
+            p.layoutPreset = .leftStackedColumn
+            p.alignment = .leading
+            p.motionStyle = .springDrop
+            p.textFillMode = .hollowToSolidKaraoke
+            p.stanzaExitEnabled = true
+            p.baseFont = .init(fontChoice: "Anton-Regular", fontSize: 54, weight: 400, isUppercase: true, tracking: 1.0, lineSpacing: 0, strokeWidth: 3.0, shadowRadius: 4)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.strokeColor = .init(hex: "#FFFFFF")
+            p.gradientTop = .init(hex: "#27272A")
+            p.gradientBottom = .init(hex: "#09090B")
+        },
+
+        // 17. R35 Diegetic UI / Kinetic Snap
+        .init(
+            id: "r35_diegetic_snap", code: "R35", name: "Diegetic UI Snap", subtitle: "Bay trục Z · Ô đảo màu · Nhãn CC",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#0F172A", previewAccentHex: "#38BDF8", previewTextHex: "#FFFFFF", previewFontChoice: "SpaceGrotesk-Light"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.clipTransition = .hardCut
+            p.cutOnBeat = true
+            p.layoutPreset = .diegeticUI
+            p.motionStyle = .zAxisSnap
+            p.textFillMode = .invertedHighlightBlock
+            p.trackCardStyle = .ccPill
+            p.showTrackInfo = true
+            p.baseFont = .init(fontChoice: "SpaceGrotesk-Light", fontSize: 44, weight: 700, tracking: -0.6, shadowRadius: 4)
+            p.activeColor = .init(hex: "#0A0A0A")
+            p.accentColor = .init(hex: "#FFFFFF")
+            p.chromaticAberration = 0.25
+            p.filmGrain = 0.20
+            p.gradientTop = .init(hex: "#1E293B")
+            p.gradientBottom = .init(hex: "#020617")
+        },
+
+        // 18. Vietsub YouTube Full (from vietsub_youtube_patterns.md)
+        .init(
+            id: "vietsub_youtube", code: "YT", name: "Vietsub YouTube", subtitle: "16:9 chuẩn kênh sub · Rõ nét · Dễ đọc",
+            isShort: false, aspectLabel: "16:9", previewBGHex: "#10202C", previewAccentHex: "#FDE047", previewTextHex: "#FFFFFF", previewFontChoice: "BeVietnamPro-Bold"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .wide16x9
+            p.backgroundDim = 0.34
+            p.contrastVeil = .bottomThird
+            p.clipTransition = .dissolve
+            p.layoutPreset = .cinemaBottom
+            p.motionStyle = .spotifyFlow
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Bold", fontSize: 38, weight: 700, strokeWidth: 1.6, shadowRadius: 10)
+            p.translationFontChoice = "BeVietnamPro-Light"
+            p.showTranslation = true
+            p.showTrackInfo = true
+            p.trackCardStyle = .compactCorner
+            p.showVisualizer = true
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#FDE047")
+            p.strokeColor = .init(hex: "#000000", alpha: 0.78)
+            p.watermarkPosition = .bottomRight
+            p.watermarkText = "@meine"
+            p.gradientTop = .init(hex: "#162A3A")
+            p.gradientBottom = .init(hex: "#070D12")
+        }
+    ]
+}
+
+// MARK: - YouTube / TikTok Vietsub Metadata Generator (vietsub_youtube_patterns.md)
+
+enum VietsubTitleFormula: String, CaseIterable, Identifiable, Sendable {
+    case vietsubFirst
+    case fallInLuv
+    case bracketPrefix
+    case hookLine
+    case learnEnglish
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .vietsubFirst: return "Vietsub đầu"
+        case .fallInLuv: return "Fall In Luv"
+        case .bracketPrefix: return "Ngoặc [Sub]"
+        case .hookLine: return "Câu hook"
+        case .learnEnglish: return "Học tiếng Anh"
+        }
+    }
+}
+
+struct VietsubYouTubeMetadata: Equatable, Sendable {
+    let title: String
+    let description: String
+    let tags: String
+}
+
+enum VietsubYouTubeMetadataGenerator {
+    static func generate(
+        songTitle: String,
+        artist: String,
+        formula: VietsubTitleFormula,
+        channelHandle: String,
+        feelingNote: String,
+        hookLine: String,
+        includeTikTokHook: Bool,
+        lyrics: [LyricLine]
+    ) -> VietsubYouTubeMetadata {
+        let s = songTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let song = s.isEmpty ? "Tên Bài Hát" : s
+        let art = a.isEmpty ? "Nghệ Sĩ" : a
+        let rawHandle = channelHandle.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+        let handle = rawHandle.isEmpty ? "kenhcuaban" : rawHandle
+        let hook = hookLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenHook = hook.isEmpty ? (lyrics.first?.text ?? song) : hook
+
+        let title: String
+        switch formula {
+        case .vietsubFirst:
+            let mid = includeTikTokHook ? " | Nhạc Hot TikTok" : ""
+            title = "Vietsub | \(song) - \(art)\(mid) | Lyrics Video"
+        case .fallInLuv:
+            title = "\(song) - \(art) (Lyrics & Vietsub)"
+        case .bracketPrefix:
+            title = "[Vietsub + Lyrics] \(song) - \(art)"
+        case .hookLine:
+            let shortHook = chosenHook.count > 44 ? String(chosenHook.prefix(42)) + "…" : chosenHook
+            title = "\"\(shortHook)\" | \(song) - \(art) | Vietsub Lyrics"
+        case .learnEnglish:
+            title = "\(song) - \(art) (Lyrics + Vietsub) | Học Tiếng Anh Qua Bài Hát"
+        }
+
+        let songTag = hashtagSlug(song)
+        let artTag = hashtagSlug(art)
+        let note = feelingNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lyricBlock = lyrics.prefix(80).map(\.text).joined(separator: "\n")
+        let year = Calendar.current.component(.year, from: Date())
+
+        var descLines: [String] = []
+        if formula == .vietsubFirst {
+            descLines.append("Vietsub | \(song) - \(art) | Lyrics:")
+            if !note.isEmpty { descLines.append(note) }
+            descLines.append("")
+            descLines.append(lyricBlock.isEmpty ? "(Dán lời bài hát tại đây)" : lyricBlock)
+        } else {
+            descLines.append("\(song) - \(art) | Lyrics + Vietsub")
+            if !note.isEmpty {
+                descLines.append(note)
+            }
+            descLines.append("")
+            descLines.append("🎤 Nghệ sĩ: \(art) | © \(year)")
+            descLines.append("🔔 Đăng ký kênh: https://www.youtube.com/@\(handle)?sub_confirmation=1")
+            descLines.append("📱 TikTok: @\(handle)")
+            descLines.append("")
+            descLines.append("🎶 Lyrics:")
+            descLines.append(lyricBlock.isEmpty ? "(Dán lời bài hát tại đây)" : lyricBlock)
+        }
+        descLines.append("")
+        descLines.append("⚠️ Bản quyền âm nhạc thuộc về \(art). Video chỉ nhằm chia sẻ âm nhạc và hỗ trợ học ngoại ngữ. Nếu có vấn đề bản quyền, vui lòng liên hệ kênh @\(handle) để được gỡ ngay.")
+        descLines.append("")
+        descLines.append("#vietsub #lyrics #lyricsvideo #\(songTag) #\(artTag)\(includeTikTokHook ? " #nhachottiktok #tiktok" : "")")
+
+        let sLow = song.lowercased()
+        let aLow = art.lowercased()
+        let sAscii = foldASCII(sLow)
+        let aAscii = foldASCII(aLow)
+        var rawTags = [
+            "vietsub \(sLow)",
+            "\(sLow) vietsub",
+            "\(sLow) lyrics",
+            "\(sLow) lyrics vietsub",
+            "vietsub \(aLow)",
+            "\(aLow) \(sLow) vietsub lyrics",
+            "vietsub lyrics \(sLow) \(aLow)",
+            "lời dịch \(sLow)",
+            "nhạc \(aLow)",
+            "vietsub lyrics",
+            "lyrics vietsub",
+            "lyric video",
+            "vietsub",
+            handle
+        ]
+        if includeTikTokHook {
+            rawTags.append(contentsOf: ["nhạc hot tiktok", "hot tiktok", "viral tiktok songs"])
+        }
+        if formula == .learnEnglish {
+            rawTags.append(contentsOf: ["học tiếng anh qua bài hát", "english song", "nhạc âu mỹ"])
+        }
+        if sAscii != sLow { rawTags.append("\(sAscii) vietsub") }
+        if aAscii != aLow { rawTags.append("\(aAscii) \(sAscii) lyrics") }
+
+        var seen = Set<String>()
+        let uniqueTags = rawTags.filter { t in
+            let k = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !k.isEmpty, !seen.contains(k) else { return false }
+            seen.insert(k)
+            return true
+        }
+
+        return VietsubYouTubeMetadata(
+            title: title,
+            description: descLines.joined(separator: "\n"),
+            tags: uniqueTags.joined(separator: ", ")
+        )
+    }
+
+    private static func foldASCII(_ text: String) -> String {
+        text.replacingOccurrences(of: "đ", with: "d")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+    }
+
+    private static func hashtagSlug(_ text: String) -> String {
+        let folded = foldASCII(text).lowercased()
+        let kept = folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let out = String(String.UnicodeScalarView(kept))
+        return out.isEmpty ? "music" : out
+    }
+}

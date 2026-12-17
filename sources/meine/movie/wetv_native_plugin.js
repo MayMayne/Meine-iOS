@@ -526,7 +526,7 @@ function fetchText(url, options) {
     var response = null, text = "", result = null;
     if (typeof httpRequest === "function") {
         try {
-            response = httpRequest(url, { method: options.method || "GET", headers: options.headers, body: options.body, timeout: options.timeout || 20000 });
+            response = httpRequest(url, { method: options.method || "GET", headers: options.headers, body: options.body, timeout: options.timeout || 7000 });
             text = String(response && response.body || "");
             result = { url: String(response && (response.url || response.finalUrl) || url), status: Number(response && response.status || 0), ok: !!(response && (response.isSuccessful || response.ok)), text: text, headers: collectResponseHeaders(response && response.headers), response: response };
         } catch (e0) {}
@@ -1055,8 +1055,8 @@ function fetchVideosByIds(ids, pageUrl) {
     }
     return out;
 }
-function fetchPlayData(cid, vid) {
-    var json = fetchPlayPayload(cid, vid) || {};
+function fetchPlayData(cid, vid, preJson) {
+    var json = (preJson && typeof preJson === "object") ? preJson : (fetchPlayPayload(cid, vid) || {});
     /* API hiện tại trả payload trong data; bản cũ dùng playData. */
     var playData = json.data || json.playData || {};
     if (playData.msg && !playData.coverInfo) throw new Error("WeTV lỗi: " + playData.msg);
@@ -1454,16 +1454,12 @@ function selectFullLengthVideo(info) {
   return best;
 }
 function selectPlayableMediaUrl(vi, pageUrl) {
-    var first = "";
     if (vi && vi.ul && isArray(vi.ul.ui)) {
         for (var i = 0; i < vi.ul.ui.length; i++) {
             var url = normalizeUrl(vi.ul.ui[i] && vi.ul.ui[i].url || "");
-            if (!/^https?:\/\//i.test(url)) continue;
-            if (!first) first = url;
-            if (probePlayableMediaUrl(url, pageUrl)) return url;
+            if (/^https?:\/\//i.test(url)) return url;
         }
     }
-    if (first) throw new Error("WeTV CDN đang trả 403 cho link phát. Hãy mở lại tập hoặc thử chất lượng khác.");
     return "";
 }
 
@@ -1643,7 +1639,7 @@ function buildWetvSubtitleTracks(sfl, pageUrl) {
         if (!url || seen[url]) continue;
         seen[url] = true;
         var headers = buildMediaHeaders(url, pageUrl);
-        var dataUrl = fetchVttDataUrl(url, headers);
+        var dataUrl = /^https?:\/\//i.test(url) ? "" : fetchVttDataUrl(url, headers);
         var source = dataUrl || url;
         var sub = {
             title: subtitleTitle(item),
@@ -1811,9 +1807,9 @@ function getManifest() { return vaxJson({ id: "wetv_native", name: "WeTV", versi
 function getHomeSections() { return vaxJson([{ slug: "1001", title: "Đề xuất", type: "Horizontal" }, { slug: "10274", title: "Phim truyền hình", type: "Horizontal" }, { slug: "10276", title: "Phim điện ảnh", type: "Horizontal" }, { slug: "10277", title: "Anime", type: "Horizontal" }, { slug: "10373", title: "Miễn phí", type: "Grid" }]); }
 function getPrimaryCategories() { return vaxJson([{ name: "Phim truyền hình", slug: "10274" }, { name: "Phim điện ảnh", slug: "10276" }, { name: "Anime", slug: "10277" }, { name: "Miễn phí", slug: "10373" }]); }
 function getFilterConfig() { return vaxJson({}); }
-function getUrlList(slug, filtersJson) { return vaxPipe(VAX_WETV_BASE + "/vi", { mode: "channel", id: String(slug || "1001"), page: 1 }); }
+function getUrlList(slug, filtersJson) { var id = String(slug || "1001").replace(/[^0-9]/g, "") || "1001"; var path = id === "1001" ? "/vi" : ("/vi/channel/" + encodeURIComponent(id) + "?id=" + encodeURIComponent(id)); return vaxPipe(VAX_WETV_BASE + path, { mode: "channel", id: id, page: 1 }); }
 function getUrlSearch(keyword, filtersJson) { return vaxPipe(VAX_WETV_BASE + "/vi/search", { mode: "search", key: String(keyword || ""), page: 1 }); }
-function getUrlDetail(slug, datasend) { var d = datasend || {}; if (typeof d === "string") d = safeJsonParse(d) || {}; var id = String(slug || d.cid || ""); if (/^https?:\/\//i.test(id)) return id; return vaxPipe(VAX_WETV_BASE + "/vi/play/" + encodeURIComponent(id), { mode: "detail", cid: id, vid: d.vid || "" }); }
+function getUrlDetail(slug, datasend) { var d = datasend || {}; if (typeof d === "string") d = safeJsonParse(d) || {}; var id = String(slug || d.cid || ""); if (/^https?:\/\//i.test(id)) return id; return vaxPipe(WETV_API_BASE + "/play?cid=" + encodeURIComponent(id) + (d.vid ? "&vid=" + encodeURIComponent(d.vid) : ""), { mode: "detail", cid: id, vid: d.vid || "" }); }
 function getUrlCategories() { return ""; } function getUrlCountries() { return ""; } function getUrlYears() { return ""; }
 function vaxSharedCard(item) {
   item = item || {};
@@ -1824,7 +1820,22 @@ function vaxSharedCard(item) {
 function parseListResponse(html, apiUrl) {
   var d = vaxPipeData(apiUrl), page = Math.max(1, parseInt(d.page, 10) || 1);
   if (d.mode === "search") return parseSearchResponse(html, apiUrl);
-  var x = fetchWetvList({ mode: "channel", id: d.id || "1001" }, page), cards = [];
+  var chId = String(d.id || "1001").replace(/[^0-9]/g, "") || "1001";
+  var rawHtml = String(html || "");
+  var apiStr = String(apiUrl || "").split("|")[0];
+  var urlMatchesChannel = (chId === "1001") ? (apiStr.indexOf("/channel/") < 0) : (apiStr.indexOf("/channel/" + chId) >= 0);
+  if (page === 1 && urlMatchesChannel && rawHtml.length > 500 && !/^https?:\/\//i.test(rawHtml.trim())) {
+    var rsc = parseWetvRSCChannelHTML(rawHtml, chId);
+    if (rsc && isArray(rsc.modules) && rsc.modules.length) {
+      var rscItems = dedupeCards(buildCardsFromModules(rsc.modules));
+      var rscCards = [];
+      for (var ri = 0; ri < rscItems.length; ri++) { var rc = vaxSharedCard(rscItems[ri]); if (rc) rscCards.push(rc); }
+      if (rscCards.length) {
+        return vaxJson({ items: rscCards, pagination: { currentPage: page, totalPages: (rsc.has_next_page && rsc.page_ctx) ? page + 1 : page } });
+      }
+    }
+  }
+  var x = fetchWetvList({ mode: "channel", id: chId }, page), cards = [];
   for (var i = 0; i < (x.items || []).length; i++) { var c = vaxSharedCard(x.items[i]); if (c) cards.push(c); }
   return vaxJson({ items: cards, pagination: { currentPage: page, totalPages: x.next ? page + 1 : page } });
 }
@@ -1842,7 +1853,14 @@ function vaxEpisode(item, cid, i) {
   return { id: buildPlayUrl(cid, vid), slug: vid, name: name, thumb: normalizeImage(item.pic_1280_720 || item.pic_496_280 || item.pic || ""), datasend: vaxJson({ cid: cid, vid: vid }), ids: [{ name: "1080P", url: "", datasend: vaxJson({ cid: cid, vid: vid, defn: "fhd" }) }, { name: "720P", url: "", datasend: vaxJson({ cid: cid, vid: vid, defn: "shd" }) }, { name: "480P", url: "", datasend: vaxJson({ cid: cid, vid: vid, defn: "hd" }) }] };
 }
 function parseMovieDetail(html, apiUrl, datasend) {
-  var d = vaxPipeData(apiUrl), ids = parseWetvInput(d.cid ? { cid: d.cid, vid: d.vid } : apiUrl); var p = fetchPlayData(ids.cid, ids.vid), c = p.coverInfo || {}, cid = c.cid || ids.cid, videos = p.videoList || [], eps = [];
+  var d = vaxPipeData(apiUrl), ids = parseWetvInput(d.cid ? { cid: d.cid, vid: d.vid } : apiUrl);
+  var raw = String(html || "").trim();
+  var preJson = null;
+  if (raw && raw.charAt(0) === "{") {
+    var pj = safeJsonParse(raw);
+    if (pj && (pj.data || pj.playData)) preJson = pj;
+  }
+  var p = fetchPlayData(ids.cid, ids.vid, preJson), c = p.coverInfo || {}, cid = c.cid || ids.cid, videos = p.videoList || [], eps = [];
   for (var i = 0; i < videos.length; i++) {
     if (isTrailerOrClip(videos[i])) continue;
     var e = vaxEpisode(videos[i], cid, i);
@@ -1897,6 +1915,24 @@ function parseWetvRSCChannelHTML(html, id) {
 function wetvChannelRequest(id, pageCtx) {
   id = String(id || "1001").replace(/[^0-9]/g, "") || "1001";
   var refPath = id === "1001" ? "" : ("/channel/" + encodeURIComponent(id));
+  if (!pageCtx) {
+    var ssrUrls = id === "1001"
+      ? [WETV_BASE + WETV_LANG_PATH]
+      : [WETV_BASE + WETV_LANG_PATH + "/channel/" + encodeURIComponent(id) + "?id=" + encodeURIComponent(id), WETV_BASE + WETV_LANG_PATH];
+    for (var s = 0; s < ssrUrls.length; s++) {
+      try {
+        var r2 = httpRequest(ssrUrls[s], { method: "GET", noCookie: true, timeout: 7000, headers: {
+          "User-Agent": VAX_WETV_UA,
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Referer": WETV_BASE + WETV_LANG_PATH
+        }});
+        if (r2 && r2.isSuccessful && r2.body) {
+          var parsed = parseWetvRSCChannelHTML(r2.body, id);
+          if (parsed) return parsed;
+        }
+      } catch (e2) {}
+    }
+  }
   var q = "id=" + encodeURIComponent(id);
   if (pageCtx) q += "&pageCtx=" + encodeURIComponent(String(pageCtx));
   var urls = [
@@ -1906,7 +1942,7 @@ function wetvChannelRequest(id, pageCtx) {
   var last = null;
   for (var i = 0; i < urls.length; i++) {
     try {
-      var r = httpRequest(urls[i], { method: "GET", noCookie: true, headers: {
+      var r = httpRequest(urls[i], { method: "GET", noCookie: true, timeout: 7000, headers: {
         "User-Agent": VAX_WETV_UA,
         "Accept": "application/json, text/plain, */*",
         "Referer": WETV_BASE + WETV_LANG_PATH + refPath
@@ -1918,24 +1954,6 @@ function wetvChannelRequest(id, pageCtx) {
       }
       last = r && r.status;
     } catch (e) { last = e; }
-  }
-  if (!pageCtx) {
-    var ssrUrls = id === "1001"
-      ? [WETV_BASE + WETV_LANG_PATH]
-      : [WETV_BASE + WETV_LANG_PATH + "/channel/" + encodeURIComponent(id) + "?id=" + encodeURIComponent(id), WETV_BASE + WETV_LANG_PATH];
-    for (var s = 0; s < ssrUrls.length; s++) {
-      try {
-        var r2 = httpRequest(ssrUrls[s], { method: "GET", noCookie: true, headers: {
-          "User-Agent": VAX_WETV_UA,
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Referer": WETV_BASE + WETV_LANG_PATH
-        }});
-        if (r2 && r2.isSuccessful && r2.body) {
-          var parsed = parseWetvRSCChannelHTML(r2.body, id);
-          if (parsed) return parsed;
-        }
-      } catch (e2) {}
-    }
   }
   throw new Error("WeTV API channel HTTP " + String(last || 404));
 }

@@ -505,47 +505,130 @@ function parseChapterPageResponse(html, url) {
 /* ═══════════════════════════════════════════════════════════════
    PARSE DETAIL RESPONSE — nội dung chương
    ═══════════════════════════════════════════════════════════════ */
+/* Strip <div ... class="...matching...">...</div> safely across nested <div>s */
+function _stripDivByClass(html, classRegex) {
+    if (!html) return "";
+    var out = "";
+    var pos = 0;
+    var openRe = /<div\b[^>]*class=["']([^"']*)["'][^>]*>/gi;
+    var m;
+    while ((m = openRe.exec(html)) !== null) {
+        if (!classRegex.test(m[1])) continue;
+        out += html.substring(pos, m.index);
+        var depth = 1;
+        var scanRe = /<\/?div\b[^>]*>/gi;
+        scanRe.lastIndex = openRe.lastIndex;
+        var sm;
+        var endIdx = html.length;
+        while ((sm = scanRe.exec(html)) !== null) {
+            if (sm[0].charAt(1) === "/") {
+                depth--;
+                if (depth === 0) {
+                    endIdx = scanRe.lastIndex;
+                    break;
+                }
+            } else if (sm[0].charAt(sm[0].length - 2) !== "/") {
+                depth++;
+            }
+        }
+        pos = endIdx;
+        openRe.lastIndex = endIdx;
+    }
+    return out + html.substring(pos);
+}
+
+function _cleanChapterHtml(rawHtml) {
+    if (!rawHtml) return "";
+    var h = String(rawHtml)
+        .replace(/<script[\s\S]*?<\/script>/gi, "")
+        .replace(/<style[\s\S]*?<\/style>/gi, "")
+        .replace(/<template[\s\S]*?<\/template>/gi, "")
+        .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
+        .replace(/<form[\s\S]*?<\/form>/gi, "")
+        .replace(/<nav[\s\S]*?<\/nav>/gi, "")
+        .replace(/<h1\b[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>[\s\S]*?<\/h1>/gi, "");
+    h = _stripDivByClass(h, /\b(?:mo-ta-truyen|wp-pagenavi|share|related|comment|navigation|paging|breadcrumb|page-links)\b/i);
+    h = h
+        .replace(/\son[a-z]+\s*=\s*"[^"]*"/gi, "")
+        .replace(/\son[a-z]+\s*=\s*'[^']*'/gi, "")
+        .trim();
+    return h;
+}
+
+function _plainTextLen(html) {
+    return String(html || "")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim().length;
+}
+
 function parseDetailResponse(html, apiUrl, datasend) {
     try {
         var $doc = _$(html);
         var contentHtml = "";
 
-        var selectors = [
+        /* Ưu tiên container nội dung trực tiếp (KHÔNG gộp #content article vì bọc h1 + .mo-ta-truyen) */
+        var primarySelectors = [
             ".entry-content",
             ".post-content",
             ".single-content",
             "article.post .entry-content",
             "article .entry-content",
-            "#content article",
             ".noi-dung-bv"
         ];
 
-        for (var i = 0; i < selectors.length; i++) {
-            var $el = $doc.find(selectors[i]).first();
+        for (var i = 0; i < primarySelectors.length; i++) {
+            var $el = $doc.find(primarySelectors[i]).first();
             if ($el && $el.length) {
-                var h = $el.html() || "";
-                if (h.length > contentHtml.length) contentHtml = h;
+                var cleaned = _cleanChapterHtml($el.html() || "");
+                if (_plainTextLen(cleaned) >= 40 || /<img\b/i.test(cleaned)) {
+                    contentHtml = cleaned;
+                    break;
+                }
             }
         }
 
-        if (!contentHtml || contentHtml.length < 100) {
-            var m = html.match(/<article[^>]*>([\s\S]*?)<\/article>/i);
-            if (m) contentHtml = m[1];
+        /* Regex fallback cho <div class="entry-content"> nếu DOM parser thiếu */
+        if (!contentHtml || (_plainTextLen(contentHtml) < 40 && !/<img\b/i.test(contentHtml))) {
+            var ecStart = html.match(/<div\b[^>]*class=["'][^"']*\bentry-content\b[^"']*["'][^>]*>/i);
+            if (ecStart) {
+                var startIdx = ecStart.index + ecStart[0].length;
+                var depth = 1;
+                var scanRe = /<\/?div\b[^>]*>/gi;
+                scanRe.lastIndex = startIdx;
+                var sm;
+                var endIdx = html.length;
+                while ((sm = scanRe.exec(html)) !== null) {
+                    if (sm[0].charAt(1) === "/") {
+                        depth--;
+                        if (depth === 0) {
+                            endIdx = sm.index;
+                            break;
+                        }
+                    } else if (sm[0].charAt(sm[0].length - 2) !== "/") {
+                        depth++;
+                    }
+                }
+                var ecClean = _cleanChapterHtml(html.substring(startIdx, endIdx));
+                if (_plainTextLen(ecClean) >= 40 || /<img\b/i.test(ecClean)) {
+                    contentHtml = ecClean;
+                }
+            }
         }
 
-        if (contentHtml) {
-            contentHtml = contentHtml
-                .replace(/<script[\s\S]*?<\/script>/gi, "")
-                .replace(/<style[\s\S]*?<\/style>/gi, "")
-                .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
-                .replace(/<form[\s\S]*?<\/form>/gi, "")
-                .replace(/<nav[\s\S]*?<\/nav>/gi, "")
-                .replace(/<div[^>]*class=["'][^"']*(?:share|related|comment|navigation|paging|breadcrumb|wp-pagenavi)[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, "")
-                .replace(/\son[a-z]+\s*=\s*"[^"]*"/gi, "")
-                .replace(/\son[a-z]+\s*=\s*'[^']*'/gi, "");
+        /* Fallback cuối cùng: #content article / <article> (đã strip .mo-ta-truyen + h1.entry-title) */
+        if (!contentHtml || (_plainTextLen(contentHtml) < 40 && !/<img\b/i.test(contentHtml))) {
+            var $art = $doc.find("#content article").first();
+            var rawArt = ($art && $art.length) ? ($art.html() || "") : "";
+            if (!rawArt) {
+                var m = html.match(/<article[^>]*>([\s\S]*?)<\/article>/i);
+                if (m) rawArt = m[1];
+            }
+            contentHtml = _cleanChapterHtml(rawArt);
         }
 
-        if (!contentHtml || contentHtml.length < 50) {
+        if (!contentHtml || (_plainTextLen(contentHtml) < 40 && !/<img\b/i.test(contentHtml))) {
             contentHtml = '<p style="text-align:center;padding:40px;color:#888">' +
                           '🔒 Không tìm thấy nội dung chương</p>';
         }

@@ -6201,6 +6201,7 @@ struct CinemaPlayerView: View {
     }
 
     private func boot(for target: CatalogItem, resumeAt: Double? = nil, forceReload: Bool = false, preserveDiskCache: Bool = false) {
+        LocalMediaHeaderProxy.shared.startListenerInBackground()
         applyCinemaDefaultsIfNeeded()
         bootTask?.cancel()
         skipDetectTask?.cancel()
@@ -6730,7 +6731,8 @@ struct CinemaPlayerView: View {
                 playable = url
                 cachedResolvedPlayURLItemID = targetID
                 cachedResolvedPlayURL = url
-            } else if let detail = target.detailURL, VaxUpstreamEngine.isVideoScheme(detail) {
+            } else if let rawDetail = target.detailURL, VaxUpstreamEngine.isVideoScheme(rawDetail) {
+                let detail = rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
                 var resolvedVaxOpt: VaxResolvedVideoStream? = nil
                 if !forceReload {
                     resolvedVaxOpt = await EpisodeStreamPrewarmCache.shared.joinOrCachedVax(detailURL: detail)
@@ -6834,7 +6836,8 @@ struct CinemaPlayerView: View {
                         playable = directURL
                         cachedResolvedPlayURLItemID = targetID
                         cachedResolvedPlayURL = directURL
-                    } else if let epDetail = firstEp.detailURL, VaxUpstreamEngine.isVideoScheme(epDetail) {
+                    } else if let rawEpDetail = firstEp.detailURL, VaxUpstreamEngine.isVideoScheme(rawEpDetail) {
+                        let epDetail = rawEpDetail.trimmingCharacters(in: .whitespacesAndNewlines)
                         var resolvedVaxOpt: VaxResolvedVideoStream? = nil
                         if !forceReload {
                             resolvedVaxOpt = await EpisodeStreamPrewarmCache.shared.joinOrCachedVax(detailURL: epDetail)

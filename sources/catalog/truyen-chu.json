@@ -592,7 +592,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Khang-ayart/vbook-extensions@main/dist/apptruyenchu.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/apptruyenchu.zip",
         "sourceURL": "https://www.apptruyenchu.app",
         "baseURL": "https://www.apptruyenchu.app",
         "pluginType": "novel",
@@ -1599,7 +1599,7 @@
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/Ivan1hai/ext@main/novel/truyencv.io_ok/plugin.zip",
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/truyencv_io.zip",
         "sourceURL": "https://truyencv.io",
         "baseURL": "https://truyencv.io",
         "pluginType": "novel",
@@ -2531,8 +2531,8 @@
       "enabled": true,
       "config": {
         "pluginZipURL": "https://cdn.jsdelivr.net/gh/SoulGodEve9x9/Vbook-ext@Nahona/ixdzs8.zip",
-        "sourceURL": "https://ixdzs8.com/",
-        "baseURL": "https://ixdzs8.com/",
+        "sourceURL": "https://ixdzs8.tw/",
+        "baseURL": "https://ixdzs8.tw/",
         "pluginType": "novel",
         "pluginName": "ixdzs8",
         "locale": "zh_CN",

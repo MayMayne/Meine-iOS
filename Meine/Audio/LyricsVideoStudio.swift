@@ -46,29 +46,32 @@ struct LyricsVideoStudioView: View {
     let onImportFontURL: (URL) -> Void
 
     private enum InspectorTab: String, CaseIterable, Identifiable {
+        case templates
         case media
         case layout
         case typography
-        case colors
         case effects
+        case exportYT
 
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .media: return "Nền"
+            case .templates: return "Mẫu MV"
+            case .media: return "Nền & Màu"
             case .layout: return "Bố cục"
-            case .typography: return "Chữ & Font"
-            case .colors: return "Màu sắc"
+            case .typography: return "Chữ & Từ"
             case .effects: return "Hiệu ứng"
+            case .exportYT: return "Xuất & YT"
             }
         }
         var symbol: String {
             switch self {
+            case .templates: return "sparkles.rectangle.stack"
             case .media: return "photo.on.rectangle"
             case .layout: return "square.grid.2x2"
             case .typography: return "textformat"
-            case .colors: return "paintpalette"
-            case .effects: return "sparkles"
+            case .effects: return "wand.and.stars"
+            case .exportYT: return "square.and.arrow.up"
             }
         }
     }
@@ -76,6 +79,7 @@ struct LyricsVideoStudioView: View {
     private enum FontEditTarget: String, CaseIterable, Identifiable {
         case global
         case selectedLine
+        case keyword
         case title
         case translation
 
@@ -84,14 +88,15 @@ struct LyricsVideoStudioView: View {
             switch self {
             case .global: return "Toàn bài"
             case .selectedLine: return "Câu chọn"
+            case .keyword: return "Từ khoá"
             case .title: return "Tiêu đề"
-            case .translation: return "Dòng dịch"
+            case .translation: return "Dịch"
             }
         }
     }
 
     @State private var project = LyricsVideoProject()
-    @State private var activeTab: InspectorTab = .media
+    @State private var activeTab: InspectorTab = .templates
     @State private var fontTarget: FontEditTarget = .global
     @State private var selectedLineID: Int? = nil
     @State private var selectedClipID: UUID? = nil
@@ -110,7 +115,7 @@ struct LyricsVideoStudioView: View {
     @State private var dragStartOffset: CGSize? = nil
     @State private var scrubPreviewTime: Double? = nil
 
-    // Export modal state
+    // Export modal & thumbnail state
     @State private var isExporting = false
     @State private var exportProgress: Double = 0
     @State private var exportStatus: String = ""
@@ -119,6 +124,7 @@ struct LyricsVideoStudioView: View {
     @State private var showExportSheet = false
     @State private var showShareSheet = false
     @State private var savedToPhotos = false
+    @State private var thumbnailStatus: String? = nil
     @State private var exportTask: Task<Void, Never>? = nil
 
     private let tealFill = Color(red: 23.0 / 255.0, green: 122.0 / 255.0, blue: 148.0 / 255.0)
@@ -299,7 +305,7 @@ struct LyricsVideoStudioView: View {
                 )
                 .onChange(of: t) { _, newT in
                     let idx = LyricsVideoFrameRenderer.activeLineIndex(at: newT + project.lyricTimeOffset, in: lines, syncMode: syncMode)
-                    if idx >= 0 && idx < lines.count && fontTarget != .selectedLine {
+                    if idx >= 0 && idx < lines.count && fontTarget != .selectedLine && fontTarget != .keyword {
                         selectedLineID = lines[idx].id
                     }
                 }
@@ -370,34 +376,35 @@ struct LyricsVideoStudioView: View {
         .padding(.vertical, 6)
     }
 
-    // MARK: - 5-Tab Bottom Inspector
+    // MARK: - 6-Tab Bottom Inspector
 
     private var inspectorTabBar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(InspectorTab.allCases) { tab in
                 let active = (activeTab == tab)
                 Button {
                     HapticTap.selection()
                     activeTab = tab
                 } label: {
-                    VStack(spacing: 4) {
+                    VStack(spacing: 3) {
                         Image(systemName: tab.symbol)
-                            .font(.subheadline.weight(active ? .bold : .medium))
+                            .font(.caption.weight(active ? .bold : .medium))
                         Text(tab.title)
-                            .font(.caption2.weight(active ? .semibold : .regular))
+                            .font(.system(size: 10, weight: active ? .semibold : .regular))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .foregroundStyle(active ? .white : .white.opacity(0.56))
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .background(
                         active ? tealFill.opacity(0.32) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 6)
         .padding(.vertical, 6)
         .background(panelBG)
         .overlay(alignment: .top) {
@@ -409,23 +416,35 @@ struct LyricsVideoStudioView: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
                 switch activeTab {
+                case .templates:
+                    LyricsVideoTemplatesPanel(project: $project, tealFill: tealFill)
                 case .media:
                     mediaInspector
                 case .layout:
                     layoutInspector
                 case .typography:
                     typographyInspector
-                case .colors:
-                    colorsInspector
                 case .effects:
                     effectsInspector
+                case .exportYT:
+                    LyricsVideoYouTubeExportPanel(
+                        project: $project,
+                        songTitle: displayTitle,
+                        artist: displayArtist,
+                        lines: lines,
+                        trackDuration: trackDuration,
+                        currentPreviewTime: currentPreviewTime,
+                        tealFill: tealFill,
+                        onSaveThumbnail: { saveCurrentThumbnail() },
+                        thumbnailStatus: thumbnailStatus
+                    )
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 290)
+        .frame(height: 300)
         .background(panelBG)
     }
 
@@ -435,22 +454,25 @@ struct LyricsVideoStudioView: View {
     private var mediaInspector: some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("Tỉ lệ khung hình")
-            HStack(spacing: 8) {
-                ForEach(LyricsVideoAspect.allCases) { asp in
-                    let sel = (project.aspect == asp)
-                    Button {
-                        HapticTap.selection()
-                        project.aspect = asp
-                    } label: {
-                        VStack(spacing: 2) {
-                            Text(asp.title).font(.caption.weight(.bold))
-                            Text(asp.subtitle).font(.caption2).opacity(0.75).lineLimit(1)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoAspect.allCases) { asp in
+                        let sel = (project.aspect == asp)
+                        Button {
+                            HapticTap.selection()
+                            project.aspect = asp
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text(asp.title).font(.caption.weight(.bold))
+                                Text(asp.subtitle).font(.caption2).opacity(0.75).lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(minWidth: 66, minHeight: 46)
+                            .padding(.horizontal, 6)
+                            .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -534,6 +556,60 @@ struct LyricsVideoStudioView: View {
             studioSlider(title: "Làm mờ nền", value: $project.backgroundBlur, range: 0...32, valueText: "\(Int(project.backgroundBlur))")
             studioSlider(title: "Phủ tối (tăng độ rõ chữ)", value: $project.backgroundDim, range: 0...0.85, valueText: "\(Int(project.backgroundDim * 100))%")
             studioSlider(title: "Tối 4 góc (Vignette)", value: $project.vignetteStrength, range: 0...1.0, valueText: "\(Int(project.vignetteStrength * 100))%")
+        }
+
+        mediaGradeAndStrobeSection
+        colorsInspector
+    }
+
+    @ViewBuilder
+    private var mediaGradeAndStrobeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Chỉnh màu phim (Color Grade)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoColorGrade.allCases) { g in
+                        pillButton(g.title, selected: project.colorGrade == g) {
+                            project.colorGrade = g
+                        }
+                    }
+                }
+            }
+            sectionTitle("Chuyển cảnh giữa ảnh / video")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoClipTransition.allCases) { tr in
+                        pillButton(tr.title, selected: project.clipTransition == tr) {
+                            project.clipTransition = tr
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                pillButton("Cắt theo câu", selected: project.cutOnLineChange) {
+                    project.cutOnLineChange.toggle()
+                    if project.cutOnLineChange { project.cutOnBeat = false }
+                }
+                pillButton("Cắt theo nhịp", selected: project.cutOnBeat) {
+                    project.cutOnBeat.toggle()
+                    if project.cutOnBeat { project.cutOnLineChange = false }
+                }
+            }
+            if project.cutOnBeat || project.bicolorStrobe == .perBeat || project.beatZoomBurst > 0.05 {
+                studioSlider(title: "Tốc độ nhịp (BPM)", value: $project.bpm, range: 60...180, valueText: "\(Int(project.bpm))")
+            }
+            sectionTitle("Đảo màu 2 tông (Bicolor Strobe)")
+            HStack(spacing: 8) {
+                ForEach(LyricsVideoBicolorStrobe.allCases) { st in
+                    pillButton(st.title, selected: project.bicolorStrobe == st) {
+                        project.bicolorStrobe = st
+                    }
+                }
+            }
+            if project.bicolorStrobe != .off {
+                colorRow("Màu nền chính (Strobe)", binding: rgbaBinding(\.strobePrimaryBG))
+                colorRow("Màu nền đảo (Strobe)", binding: rgbaBinding(\.strobeSecondaryBG))
+            }
         }
     }
 
@@ -642,8 +718,12 @@ struct LyricsVideoStudioView: View {
                 .frame(minHeight: 44)
             }
             studioSlider(title: "Vị trí dọc (Y)", value: $project.offsetY, range: -0.35...0.35, valueText: "\(Int(project.offsetY * 100))%")
-            studioSlider(title: "Vị trí ngang (X)", value: $project.offsetX, range: -0.30...0.30, valueText: "\(Int(project.offsetX * 100))%")
+            studioSlider(title: "Vị trí ngang (X)", value: $project.offsetX, range: -0.35...0.35, valueText: "\(Int(project.offsetX * 100))%")
+            studioSlider(title: "Xoay khối chữ (Z)", value: $project.rotationZDeg, range: -20...20, valueText: String(format: "%.1f°", project.rotationZDeg))
+            studioSlider(title: "Nghiêng phối cảnh 3D", value: $project.perspectiveSkewY, range: -0.35...0.35, valueText: String(format: "%.2f", project.perspectiveSkewY))
         }
+
+        layoutFrameAndCardSection
 
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle("Thành phần hiển thị")
@@ -653,6 +733,41 @@ struct LyricsVideoStudioView: View {
         }
         .font(.subheadline)
         .foregroundStyle(.white)
+    }
+
+    @ViewBuilder
+    private var layoutFrameAndCardSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Khung hiển thị (Frame Mask)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoFrameMask.allCases) { m in
+                        pillButton(m.title, selected: project.frameMask == m) {
+                            project.frameMask = m
+                        }
+                    }
+                }
+            }
+            sectionTitle("Dải tối tăng độ đọc")
+            HStack(spacing: 8) {
+                ForEach(LyricsVideoContrastVeil.allCases) { v in
+                    pillButton(v.title, selected: project.contrastVeil == v) {
+                        project.contrastVeil = v
+                    }
+                }
+            }
+            sectionTitle("Kiểu thẻ bài hát (Diegetic UI)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoTrackCardStyle.allCases) { st in
+                        pillButton(st.title, selected: project.trackCardStyle == st) {
+                            project.trackCardStyle = st
+                            project.showTrackInfo = (st != .none)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Tab 3: Multi-Font & Per-Line Typography
@@ -683,13 +798,15 @@ struct LyricsVideoStudioView: View {
                     Button {
                         HapticTap.selection()
                         fontTarget = target
-                        if target == .selectedLine && selectedLineID == nil {
+                        if (target == .selectedLine || target == .keyword) && selectedLineID == nil {
                             let idx = LyricsVideoFrameRenderer.activeLineIndex(at: currentPreviewTime + project.lyricTimeOffset, in: lines, syncMode: syncMode)
                             selectedLineID = lines.indices.contains(idx) ? lines[idx].id : lines.first?.id
                         }
                     } label: {
                         Text(target.title)
                             .font(.caption.weight(sel ? .bold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 38)
                             .background(sel ? tealFill : Color.white.opacity(0.08), in: Capsule())
@@ -733,33 +850,33 @@ struct LyricsVideoStudioView: View {
                 studioSlider(
                     title: "Cỡ chữ",
                     value: Binding(get: { activeStyle.fontSize }, set: { updateFontStyle { $0.fontSize = $1 }($0) }),
-                    range: 22...76,
+                    range: 20...130,
                     valueText: "\(Int(activeStyle.fontSize))"
                 )
                 studioSlider(
                     title: "Độ đậm (Weight)",
                     value: Binding(get: { activeStyle.weight }, set: { updateFontStyle { $0.weight = $1 }($0) }),
-                    range: 300...900,
+                    range: 100...900,
                     valueText: "\(Int(round(activeStyle.weight / 100) * 100))"
                 )
                 studioSlider(
                     title: "Giãn chữ (Tracking)",
                     value: Binding(get: { activeStyle.tracking }, set: { updateFontStyle { $0.tracking = $1 }($0) }),
-                    range: -3...12,
+                    range: -4...14,
                     valueText: String(format: "%.1f", activeStyle.tracking)
                 )
                 if fontTarget == .global {
                     studioSlider(
                         title: "Giãn dòng",
                         value: $project.baseFont.lineSpacing,
-                        range: 0...28,
+                        range: -6...28,
                         valueText: "\(Int(project.baseFont.lineSpacing))"
                     )
                 }
                 studioSlider(
                     title: "Viền chữ (Stroke)",
                     value: Binding(get: { activeStyle.strokeWidth }, set: { updateFontStyle { $0.strokeWidth = $1 }($0) }),
-                    range: 0...6,
+                    range: 0...7,
                     valueText: String(format: "%.1f", activeStyle.strokeWidth)
                 )
                 if fontTarget == .global {
@@ -769,6 +886,15 @@ struct LyricsVideoStudioView: View {
                         range: 0...18,
                         valueText: "\(Int(project.baseFont.shadowRadius))"
                     )
+                    studioSlider(
+                        title: "Phát sáng chữ (Glow)",
+                        value: $project.glowRadius,
+                        range: 0...28,
+                        valueText: "\(Int(project.glowRadius))"
+                    )
+                    if project.glowRadius > 0.5 {
+                        colorRow("Màu phát sáng (Glow)", binding: rgbaBinding(\.glowColor), supportsOpacity: true)
+                    }
                 }
                 HStack(spacing: 8) {
                     pillButton("In nghiêng", symbol: "italic", selected: activeStyle.isItalic) {
@@ -777,8 +903,39 @@ struct LyricsVideoStudioView: View {
                     pillButton("IN HOA", symbol: "textformat.size.larger", selected: activeStyle.isUppercase) {
                         updateFontStyle { $0.isUppercase = $1 }(!activeStyle.isUppercase)
                     }
+                    if fontTarget == .selectedLine, let sid = selectedLineID {
+                        let isEmph = project.lineOverrides[sid]?.isEmphasis == true
+                        pillButton("Câu nhấn ×1.55", symbol: "star.fill", selected: isEmph) {
+                            var ov = project.lineOverrides[sid] ?? LyricsVideoLineOverride()
+                            ov.isEmphasis.toggle()
+                            project.lineOverrides[sid] = ov.isEmpty ? nil : ov
+                        }
+                    }
+                }
+
+                sectionTitle("Kiểu tô chữ (Text Fill)")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(LyricsVideoTextFillMode.allCases) { fm in
+                            let currentFM = (fontTarget == .selectedLine ? (selectedLineID.flatMap { project.lineOverrides[$0]?.fillMode } ?? project.textFillMode) : project.textFillMode)
+                            pillButton(fm.title, selected: currentFM == fm) {
+                                if fontTarget == .selectedLine, let sid = selectedLineID {
+                                    var ov = project.lineOverrides[sid] ?? LyricsVideoLineOverride()
+                                    ov.fillMode = (fm == project.textFillMode) ? nil : fm
+                                    project.lineOverrides[sid] = ov.isEmpty ? nil : ov
+                                } else {
+                                    project.textFillMode = fm
+                                }
+                            }
+                        }
+                    }
                 }
             }
+        }
+
+        if fontTarget == .keyword || fontTarget == .selectedLine {
+            let selLine = selectedLineID.flatMap { sid in lines.first(where: { $0.id == sid }) }
+            LyricsVideoKeywordControlsPanel(project: $project, selectedLine: selLine, tealFill: tealFill)
         }
     }
 
@@ -981,49 +1138,79 @@ struct LyricsVideoStudioView: View {
             }
         }
 
+        effectsAtmosphereSection
+        effectsBookendsSection
+    }
+
+    @ViewBuilder
+    private var effectsAtmosphereSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Độ phân giải & cắt đoạn xuất")
-            HStack(spacing: 8) {
-                ForEach(LyricsVideoResolution.allCases) { res in
-                    pillButton(res.title, selected: project.resolution == res) {
-                        project.resolution = res
+            sectionTitle("Hiệu ứng hạt & không khí")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoParticleStyle.allCases) { ps in
+                        pillButton(ps.title, selected: project.particleStyle == ps) {
+                            project.particleStyle = ps
+                        }
                     }
                 }
             }
-            Toggle("Chỉ xuất một đoạn (Shorts / Reels)", isOn: $project.useTrim)
-                .font(.subheadline)
-                .foregroundStyle(.white)
-                .tint(tealFill)
-            if project.useTrim {
-                let r = project.effectiveClipRange(trackDuration: trackDuration)
+            if project.particleStyle != .none {
+                studioSlider(title: "Mật độ hạt", value: $project.particleIntensity, range: 0.1...1.0, valueText: "\(Int(project.particleIntensity * 100))%")
+            }
+            studioSlider(title: "Nhiễu phim (Film Grain)", value: $project.filmGrain, range: 0...1.0, valueText: "\(Int(project.filmGrain * 100))%")
+            studioSlider(title: "Loé sáng (Light Leak)", value: $project.lightLeakIntensity, range: 0...1.0, valueText: "\(Int(project.lightLeakIntensity * 100))%")
+            studioSlider(title: "Tách màu RGB (Chromatic)", value: $project.chromaticAberration, range: 0...1.0, valueText: "\(Int(project.chromaticAberration * 100))%")
+            studioSlider(title: "Zoom giật theo nhịp", value: $project.beatZoomBurst, range: 0...1.0, valueText: "\(Int(project.beatZoomBurst * 100))%")
+            studioSlider(title: "Rung nhẹ theo nhịp", value: $project.beatShake, range: 0...1.0, valueText: "\(Int(project.beatShake * 100))%")
+            Toggle("Trượt cả khối chữ ra trái khi đổi câu", isOn: $project.stanzaExitEnabled)
+                .font(.caption).foregroundStyle(.white).tint(tealFill)
+            Toggle("Làm mờ âm thanh (Low-pass) đoạn cuối", isOn: $project.audioMuffleEnabled)
+                .font(.caption).foregroundStyle(.white).tint(tealFill)
+        }
+    }
+
+    @ViewBuilder
+    private var effectsBookendsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Intro · Outro · Watermark · Sticker")
+            Toggle("Intro chớp chữ mờ giữa màn (R30)", isOn: $project.introFlashEnabled)
+                .font(.caption).foregroundStyle(.white).tint(tealFill)
+            if project.introFlashEnabled {
+                TextField("Các từ chớp, cách nhau bằng dấu phẩy", text: $project.introFlashWords)
+                    .font(.caption).foregroundStyle(.white)
+                    .padding(8).background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            }
+            Toggle("Outro \"MADE BY\" cuối video", isOn: $project.outroEnabled)
+                .font(.caption).foregroundStyle(.white).tint(tealFill)
+            if project.outroEnabled {
+                TextField("Chữ Outro (vd: MADE BY @meine)", text: $project.outroText)
+                    .font(.caption).foregroundStyle(.white)
+                    .padding(8).background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Button("Đặt đầu (\(formatTime(r.start)))") {
-                        HapticTap.light()
-                        project.trimStart = min(currentPreviewTime, max(0, trackDuration - 2))
-                        if let e = project.trimEnd, e <= project.trimStart + 1 {
-                            project.trimEnd = min(trackDuration, project.trimStart + 15)
+                    ForEach(LyricsVideoWatermarkPosition.allCases) { pos in
+                        pillButton(pos.title, selected: project.watermarkPosition == pos) {
+                            project.watermarkPosition = pos
                         }
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 40)
-                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-                    .buttonStyle(.plain)
-
-                    Button("Đặt cuối (\(formatTime(r.end)))") {
-                        HapticTap.light()
-                        project.trimEnd = max(currentPreviewTime, project.trimStart + 1)
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 40)
-                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-                    .buttonStyle(.plain)
                 }
-                Text("Độ dài xuất: \(formatTime(r.end - r.start))")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.65))
-                    .monospacedDigit()
+            }
+            if project.watermarkPosition != .off {
+                TextField("Watermark (vd: @ten_kenh)", text: $project.watermarkText)
+                    .font(.caption).foregroundStyle(.white)
+                    .padding(8).background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text("Sticker:").font(.caption).foregroundStyle(.white.opacity(0.75))
+                    ForEach(["", "✨", "🦋", "🌙", "🌹", "💫", "❤️‍🔥"], id: \.self) { em in
+                        pillButton(em.isEmpty ? "Tắt" : em, selected: project.stickerEmoji == em) {
+                            project.stickerEmoji = em
+                        }
+                    }
+                }
             }
         }
     }
@@ -1179,6 +1366,7 @@ struct LyricsVideoStudioView: View {
         case .selectedLine:
             if let sid = selectedLineID, let ov = project.lineOverrides[sid]?.fontChoice { return ov }
             return project.baseFont.fontChoice
+        case .keyword: return project.keywordFontChoice.isEmpty ? project.baseFont.fontChoice : project.keywordFontChoice
         case .title: return project.titleFontChoice
         case .translation: return project.translationFontChoice
         }
@@ -1202,6 +1390,9 @@ struct LyricsVideoStudioView: View {
             ov.fontChoice = id
             ov.weight = defaultWeight
             project.lineOverrides[sid] = ov
+        case .keyword:
+            project.keywordFontChoice = id
+            if project.keywordMode == .off { project.keywordMode = .longestWord }
         case .title:
             project.titleFontChoice = id
         case .translation:
@@ -1287,14 +1478,19 @@ struct LyricsVideoStudioView: View {
         let size = CGSize(width: max(120, canvasSize.width * scale), height: max(120, canvasSize.height * scale))
         let snap = engine.playing ? engine.liveVocalEnergy() : (energy: Float(0), isLiveTap: false)
         let energy: Double = engine.playing ? (snap.isLiveTap ? Double(snap.energy) : 0.42) : 0.28
+        let range = project.effectiveClipRange(trackDuration: trackDuration)
+        let elapsed = max(0, time - range.start)
+        let exportDur = max(1.0, range.end - range.start)
+        let curLineIdx = LyricsVideoFrameRenderer.activeLineIndex(at: time + project.lyricTimeOffset, in: lines, syncMode: syncMode)
         var primaryBG = cachedFallbackBG
         var nextBG: CGImage? = nil
         var cf: Double = 0
         if project.backgroundMode == .userMedia,
-           let info = project.clipIndexAndLocalTime(at: max(0, time - project.effectiveClipRange(trackDuration: trackDuration).start)) {
+           let info = project.clipIndexAndLocalTime(at: elapsed, lineIndex: curLineIdx >= 0 ? curLineIdx : 0) {
             let clip = project.mediaClips[info.index]
             primaryBG = cachedClipImages[clip.id] ?? cachedFallbackBG
-            if let ni = info.nextIndex, info.crossfade > 0.005 {
+            let needsNext = (info.crossfade > 0.005) || (project.textFillMode == .videoInText)
+            if let ni = info.nextIndex, needsNext {
                 nextBG = cachedClipImages[project.mediaClips[ni].id] ?? cachedFallbackBG
                 cf = info.crossfade
             }
@@ -1313,8 +1509,58 @@ struct LyricsVideoStudioView: View {
             nextBackground: nextBG,
             crossfade: cf,
             artwork: cachedArtworkCG,
-            audioEnergy: energy
+            audioEnergy: energy,
+            elapsed: elapsed,
+            exportDuration: exportDur
         )
+    }
+
+    private func saveCurrentThumbnail() {
+        let thumbSize = project.aspect.pixelSize(for: .hd720)
+        let t = currentPreviewTime
+        let projSnap = project
+        let range = projSnap.effectiveClipRange(trackDuration: trackDuration)
+        let elapsed = max(0, t - range.start)
+        let curLineIdx = LyricsVideoFrameRenderer.activeLineIndex(at: t + projSnap.lyricTimeOffset, in: lines, syncMode: syncMode)
+        var primaryBG = (fallbackBackdrop ?? artwork)?.cgImage ?? cachedFallbackBG
+        var nextBG: CGImage? = nil
+        var cf: Double = 0
+        if projSnap.backgroundMode == .userMedia,
+           let info = projSnap.clipIndexAndLocalTime(at: elapsed, lineIndex: curLineIdx >= 0 ? curLineIdx : 0) {
+            primaryBG = cachedClipImages[projSnap.mediaClips[info.index].id] ?? primaryBG
+            if let ni = info.nextIndex, (info.crossfade > 0.005 || projSnap.textFillMode == .videoInText) {
+                nextBG = cachedClipImages[projSnap.mediaClips[ni].id]
+                cf = info.crossfade
+            }
+        }
+        if projSnap.backgroundBlur > 0.5, let p = primaryBG {
+            primaryBG = LyricsVideoFrameRenderer.makeBlurredImage(p, radius: projSnap.backgroundBlur, targetSize: thumbSize) ?? p
+        }
+        guard let img = LyricsVideoFrameRenderer.renderPreviewImage(
+            size: thumbSize, time: t, duration: trackDuration, project: projSnap,
+            lines: lines, syncMode: syncMode, translations: translations,
+            title: displayTitle, artist: displayArtist,
+            primaryBackground: primaryBG, nextBackground: nextBG, crossfade: cf,
+            artwork: artwork?.cgImage ?? cachedArtworkCG, audioEnergy: 0.45,
+            elapsed: elapsed, exportDuration: max(1.0, range.end - range.start)
+        ) else {
+            thumbnailStatus = "Không tạo được ảnh thumbnail"
+            return
+        }
+        thumbnailStatus = "Đang lưu vào Ảnh…"
+        Task {
+            do {
+                try await LyricsVideoExporter.saveThumbnailToPhotos(img)
+                await MainActor.run {
+                    thumbnailStatus = "Đã lưu Thumbnail vào Ảnh ✓"
+                    HapticTap.medium()
+                }
+            } catch {
+                await MainActor.run {
+                    thumbnailStatus = error.localizedDescription
+                }
+            }
+        }
     }
 
     private func loadPickedMedia(_ items: [PhotosPickerItem]) {

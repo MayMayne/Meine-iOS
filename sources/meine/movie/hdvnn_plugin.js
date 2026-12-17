@@ -392,7 +392,7 @@ function hdvnnProxyPost(targetUrl, bodyStr, headers) {
         "X-VAX-YB": HDVNN_PROXY_TOKEN
       },
       body: payload,
-      timeout: 25000
+      timeout: 8000
     });
     var raw = (r && r.body) || "";
     console.log("[hdvnn proxy] status=" + (r ? r.status : "null") + " len=" + raw.length);

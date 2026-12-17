@@ -4,7 +4,253 @@ import Observation
 import SwiftUI
 import UIKit
 
-// MARK: - Vertical TikTok-Style Shorts Feed (2-Player Prewarm Pool + Long-Press Menu + Deep Random Discovery)
+// MARK: - Non-Observable Resolution, Series & Lookahead Store (Zero Background Card Re-Renders)
+
+struct ResolvedShortStream {
+    var url: URL
+    var upstream: URL?
+    var expiresAt: Date?
+    var subtitles: [VaxSubtitleTrack]
+    var mimeType: String? = nil
+    var resolvedAt: Date = Date()
+
+    var isExpired: Bool {
+        if let expiresAt { return Date() >= expiresAt }
+        return false
+    }
+}
+
+@MainActor
+final class ShortsResolutionStore {
+    static let maxEntries = 48
+    static let defaultTTLSeconds: TimeInterval = 75
+    static let inlineHLSTTLSeconds: TimeInterval = 50
+    static let cloudTTLSeconds: TimeInterval = 1200
+
+    struct InFlightResolution {
+        let token: UUID
+        let task: Task<ResolvedShortStream?, Never>
+        let includesWebViewSniff: Bool
+    }
+
+    private struct InFlightPrefetch {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
+    private struct PendingPrefetch {
+        let entryID: String
+        var priority: Int
+        var run: @MainActor () async -> Void
+    }
+
+    private var streams: [String: ResolvedShortStream] = [:]
+    var hydratedSeriesByKey: [String: [CatalogItem]] = [:]
+    var resolvedMirrorsByEntry: [String: [String]] = [:]
+    private var inFlightResolutions: [String: InFlightResolution] = [:]
+    private var inFlightPrefetches: [String: InFlightPrefetch] = [:]
+    private var pendingPrefetches: [PendingPrefetch] = []
+    private var maxConcurrentPrefetches: Int = 2
+    var lookaheadDebounceTask: Task<Void, Never>?
+    var lookaheadCoordinatorTask: Task<Void, Never>?
+    var scrollPhase: ScrollPhase = .idle
+
+    var count: Int { streams.count }
+
+    static func defaultTTL(for url: URL, upstream: URL?) -> TimeInterval? {
+        if url.isFileURL { return nil }
+        let host = (url.host ?? "").lowercased()
+        if (host == "127.0.0.1" || host == "localhost") && url.path.lowercased().contains("/offline-hls/") {
+            return nil
+        }
+        let s1 = (url.scheme ?? "").lowercased()
+        let s2 = (upstream?.scheme ?? "").lowercased()
+        if s1 == "meine-hls-inline" || s2 == "meine-hls-inline" {
+            return inlineHLSTTLSeconds
+        }
+        let isCloud: (URL) -> Bool = { u in
+            DrivePublicResolver.isGoogleDriveDownloadURL(u)
+                || CloudDriveResolver.isDeferredCloudURL(u)
+                || CloudMediaTypeSniffer.isCloudHost(u)
+                || CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(u)
+        }
+        if isCloud(url) || (upstream.map(isCloud) ?? false) {
+            return cloudTTLSeconds
+        }
+        return defaultTTLSeconds
+    }
+
+    static func makeStream(
+        url: URL,
+        upstream: URL?,
+        expiresAt: Date?,
+        subtitles: [VaxSubtitleTrack],
+        mimeType: String?
+    ) -> ResolvedShortStream {
+        let now = Date()
+        let effectiveExpiry: Date? = {
+            guard let ttl = defaultTTL(for: url, upstream: upstream) else { return nil }
+            let cap = now.addingTimeInterval(ttl)
+            if let provided = expiresAt {
+                return min(provided, cap)
+            }
+            return cap
+        }()
+        return ResolvedShortStream(
+            url: url,
+            upstream: upstream,
+            expiresAt: effectiveExpiry,
+            subtitles: subtitles,
+            mimeType: mimeType,
+            resolvedAt: now
+        )
+    }
+
+    func stream(for entryID: String) -> ResolvedShortStream? {
+        guard let entry = streams[entryID] else { return nil }
+        if entry.isExpired {
+            streams.removeValue(forKey: entryID)
+            return nil
+        }
+        return entry
+    }
+
+    func setStream(
+        _ stream: ResolvedShortStream,
+        for entryID: String,
+        indexByID: [String: Int] = [:],
+        anchorIndex: Int? = nil
+    ) {
+        streams[entryID] = stream
+        guard streams.count > Self.maxEntries else { return }
+        let now = Date()
+        streams = streams.filter { !($0.value.expiresAt.map { now >= $0 } ?? false) }
+        while streams.count > Self.maxEntries {
+            let victim = streams.keys
+                .filter { $0 != entryID }
+                .max { lhs, rhs in
+                    if let anchor = anchorIndex {
+                        let dl = indexByID[lhs].map { abs($0 - anchor) } ?? Int.max
+                        let dr = indexByID[rhs].map { abs($0 - anchor) } ?? Int.max
+                        if dl != dr { return dl < dr }
+                    }
+                    let tl = streams[lhs]?.resolvedAt ?? .distantPast
+                    let tr = streams[rhs]?.resolvedAt ?? .distantPast
+                    return tl > tr
+                }
+            guard let victim else { break }
+            streams.removeValue(forKey: victim)
+        }
+    }
+
+    func removeStream(for entryID: String) {
+        streams.removeValue(forKey: entryID)
+    }
+
+    func startOrJoinResolution(
+        entryID: String,
+        allowWebViewSniff: Bool,
+        operation: @escaping @MainActor () async -> ResolvedShortStream?
+    ) -> (task: Task<ResolvedShortStream?, Never>, includesWebViewSniff: Bool) {
+        if let existing = inFlightResolutions[entryID] {
+            return (existing.task, existing.includesWebViewSniff)
+        }
+        let token = UUID()
+        let task = Task<ResolvedShortStream?, Never> { @MainActor [weak self] in
+            defer {
+                if let self, self.inFlightResolutions[entryID]?.token == token {
+                    self.inFlightResolutions.removeValue(forKey: entryID)
+                }
+            }
+            return await operation()
+        }
+        inFlightResolutions[entryID] = InFlightResolution(
+            token: token,
+            task: task,
+            includesWebViewSniff: allowWebViewSniff
+        )
+        return (task, allowWebViewSniff)
+    }
+
+    func setPrefetchConcurrency(_ limit: Int) {
+        maxConcurrentPrefetches = max(0, limit)
+        if maxConcurrentPrefetches == 0 {
+            pendingPrefetches.removeAll()
+        } else {
+            pumpPrefetches()
+        }
+    }
+
+    func enqueuePrefetch(
+        entryID: String,
+        priority: Int,
+        run: @escaping @MainActor () async -> Void
+    ) {
+        guard maxConcurrentPrefetches > 0 else { return }
+        if inFlightPrefetches[entryID] != nil { return }
+        if let idx = pendingPrefetches.firstIndex(where: { $0.entryID == entryID }) {
+            pendingPrefetches[idx].priority = min(pendingPrefetches[idx].priority, priority)
+            pendingPrefetches[idx].run = run
+        } else {
+            pendingPrefetches.append(PendingPrefetch(entryID: entryID, priority: priority, run: run))
+        }
+        pendingPrefetches.sort { $0.priority < $1.priority }
+        pumpPrefetches()
+    }
+
+    private func pumpPrefetches() {
+        while inFlightPrefetches.count < maxConcurrentPrefetches, !pendingPrefetches.isEmpty {
+            let next = pendingPrefetches.removeFirst()
+            if inFlightPrefetches[next.entryID] != nil { continue }
+            let token = UUID()
+            let task = Task<Void, Never>(priority: .utility) { @MainActor [weak self] in
+                defer {
+                    if let self {
+                        if self.inFlightPrefetches[next.entryID]?.token == token {
+                            self.inFlightPrefetches.removeValue(forKey: next.entryID)
+                        }
+                        self.pumpPrefetches()
+                    }
+                }
+                await next.run()
+            }
+            inFlightPrefetches[next.entryID] = InFlightPrefetch(token: token, task: task)
+        }
+    }
+
+    func reconcileTasks(keepIDs: Set<String>, activeID: String?) {
+        for (id, entry) in inFlightResolutions {
+            if !keepIDs.contains(id) || (entry.includesWebViewSniff && id != activeID) {
+                entry.task.cancel()
+                inFlightResolutions.removeValue(forKey: id)
+            }
+        }
+        pendingPrefetches.removeAll { !keepIDs.contains($0.entryID) }
+        for (id, entry) in inFlightPrefetches where !keepIDs.contains(id) {
+            entry.task.cancel()
+            inFlightPrefetches.removeValue(forKey: id)
+        }
+        pumpPrefetches()
+    }
+
+    func cancelAllTasks() {
+        lookaheadDebounceTask?.cancel()
+        lookaheadDebounceTask = nil
+        lookaheadCoordinatorTask?.cancel()
+        lookaheadCoordinatorTask = nil
+        for (_, entry) in inFlightResolutions {
+            entry.task.cancel()
+        }
+        inFlightResolutions.removeAll()
+        pendingPrefetches.removeAll()
+        for (_, entry) in inFlightPrefetches {
+            entry.task.cancel()
+        }
+        inFlightPrefetches.removeAll()
+    }
+}
+
+// MARK: - Vertical TikTok-Style Shorts Feed (4-Slot Warm Pool + Coalesced 3-5 Ahead Lookahead + Deep Discovery)
 
 struct ShortsFeedView: View {
     var sourceID: SourceID
@@ -59,28 +305,12 @@ struct ShortsFeedView: View {
     @State private var isHolding2x = false
     @State private var isDiscoveringMore = false
 
-    // Stream resolution & series caches keyed by `ShortFeedEntry.id`
-    private struct ResolvedShortStream {
-        var url: URL
-        var upstream: URL?
-        var expiresAt: Date?
-        var subtitles: [VaxSubtitleTrack]
-        var mimeType: String? = nil
-
-        var isExpired: Bool {
-            if let expiresAt { return Date() >= expiresAt }
-            return false
-        }
-    }
-
-    @State private var resolvedStreams: [String: ResolvedShortStream] = [:]
-    @State private var hydratedSeriesByKey: [String: [CatalogItem]] = [:]
+    // Stream resolution & series caches stored outside SwiftUI observation so background lookahead never re-renders cards
+    @State private var resolutionStore = ShortsResolutionStore()
+    @State private var activeCardRevision: UInt64 = 0
     @State private var resolutionStatusByID: [String: ShortResolutionStatus] = [:]
     @State private var attemptedMirrorIndexByEntry: [String: Int] = [:]
-    @State private var resolvedMirrorsByEntry: [String: [String]] = [:]
     @State private var resolveTask: Task<Void, Never>?
-    @State private var preResolveTask: Task<Void, Never>?
-    @State private var neighborPreloadTask: Task<Void, Never>?
     @State private var discoveryTask: Task<Void, Never>?
     @State private var resolveGen: UInt64 = 0
     @State private var selectedSeriesEdition: String? = nil
@@ -229,7 +459,7 @@ struct ShortsFeedView: View {
                                         activeModal = .share(entry.item.title)
                                     },
                                     onCommitSeek: { target in
-                                        pool.seek(target)
+                                        pool.seek(target, force: true)
                                         subtitleTTS.handleSeek()
                                     }
                                 )
@@ -241,6 +471,13 @@ struct ShortsFeedView: View {
                     }
                     .scrollTargetBehavior(.paging)
                     .scrollPosition(id: $activeEntryID)
+                    .onScrollPhaseChange { oldPhase, newPhase in
+                        resolutionStore.scrollPhase = newPhase
+                        ScrollMotionGate.shared.isScrolling = newPhase.isScrolling
+                        if newPhase == .idle && oldPhase != .idle, let activeEntryID {
+                            scheduleLookahead(around: activeEntryID, immediate: true)
+                        }
+                    }
                 }
 
                 if !cleanMode {
@@ -305,15 +542,21 @@ struct ShortsFeedView: View {
                 if hardsubOCR.isLiveRunning {
                     hardsubOCR.stopLive()
                 }
+            } else if phase == .active {
+                pool.ensureAudioSessionActive(force: true)
+                if let activeEntryID {
+                    scheduleLookahead(around: activeEntryID, immediate: true)
+                }
             }
         }
         .onDisappear {
             singleTapTask?.cancel()
             resolveTask?.cancel()
-            preResolveTask?.cancel()
-            neighborPreloadTask?.cancel()
+            resolutionStore.cancelAllTasks()
+            ShortsPreloader.cancelPrefetch(exceptKeys: [])
             discoveryTask?.cancel()
             subtitleFetchTask?.cancel()
+            ScrollMotionGate.shared.isScrolling = false
             PlaybackBandwidthGate.setActive(false)
             playbackClockState.clearScrub()
             liveSTT.stop(dsp: pool.audioDSP)
@@ -479,6 +722,7 @@ struct ShortsFeedView: View {
         accentHex: String
     ) -> ShortCardSnapshot {
         let isCurrent = entry.id == activeEntryID
+        if isCurrent { _ = activeCardRevision }
         let item = entry.item
         let eps = seriesEpisodes(for: entry)
         let showBottomPlaylistBar = eps.count > 1 || isVaxShortItem(item)
@@ -791,10 +1035,10 @@ struct ShortsFeedView: View {
             Task { @MainActor in
                 var dlItem = entry.item
                 if dlItem.streamURL == nil {
-                    if let cached = resolvedStreams[entry.id], !cached.isExpired {
+                    if let cached = resolutionStore.stream(for: entry.id) {
                         dlItem.streamURL = (cached.upstream ?? cached.url).absoluteString
-                    } else if let resolved = await resolveConcreteStream(for: entry, updateSeriesCache: false) {
-                        dlItem.streamURL = (resolved.upstream ?? resolved.playable).absoluteString
+                    } else if let resolved = await resolveOrJoinStream(for: entry, updateSeriesCache: false, allowWebViewSniff: true) {
+                        dlItem.streamURL = (resolved.upstream ?? resolved.url).absoluteString
                     }
                 }
                 app.downloads.download(sourceID: entry.sourceID, item: dlItem, source: app.source(byID: entry.sourceID)) { msg in
@@ -1009,7 +1253,7 @@ struct ShortsFeedView: View {
         }
         _ = await pool.attachAudioDSPForLiveSTT()
         let activeStreamURL = (pool.currentActivePlayer.currentItem?.asset as? AVURLAsset)?.url
-            ?? resolvedStreams[entry.id]?.url
+            ?? resolutionStore.stream(for: entry.id)?.url
         await liveSTT.startLiveSubtitles(
             streamURL: activeStreamURL,
             isUsingVLC: false,
@@ -1439,7 +1683,7 @@ struct ShortsFeedView: View {
     private func maybeTriggerDeepDiscovery(around entryID: String) {
         guard lockedSeriesTitle == nil, !isDiscoveringMore else { return }
         guard let idx = feedEntries.firstIndex(where: { $0.id == entryID }) else { return }
-        if idx >= max(0, feedEntries.count - 4) {
+        if idx >= max(0, feedEntries.count - 7) {
             discoverMoreShorts()
         }
     }
@@ -1480,6 +1724,8 @@ struct ShortsFeedView: View {
                     activeEntryID = target.id
                 }
                 app.showHUD("Đã tìm thêm \(fresh.count) phim ngắn ngẫu nhiên từ các nguồn")
+            } else if let current = activeEntryID {
+                scheduleLookahead(around: current, immediate: true)
             }
         }
     }
@@ -1571,7 +1817,7 @@ struct ShortsFeedView: View {
 
     private func seriesEpisodes(for entry: ShortFeedEntry) -> [CatalogItem] {
         let key = seriesCacheKey(for: entry)
-        if let cached = hydratedSeriesByKey[key], !cached.isEmpty {
+        if let cached = resolutionStore.hydratedSeriesByKey[key], !cached.isEmpty {
             return cached
         }
         if let sid = entry.item.seriesID, !sid.isEmpty {
@@ -1605,10 +1851,11 @@ struct ShortsFeedView: View {
         pool.autoLoop = false
         recordPoolContext()
         if isSameClip {
-            preloadNeighbors(of: targetEntry.id)
+            scheduleLookahead(around: targetEntry.id, immediate: true)
         } else {
             skipNextResumeOnAttach = true
             activeEntryID = targetEntry.id
+            scheduleLookahead(around: targetEntry.id, immediate: true)
         }
         app.showHUD("Đang xem trọn bộ: \(title)")
     }
@@ -1620,7 +1867,7 @@ struct ShortsFeedView: View {
         pool.autoLoop = !autoScrollNext
         recordPoolContext()
         if let current, feedEntries.contains(where: { $0.id == current }) {
-            preloadNeighbors(of: current)
+            scheduleLookahead(around: current, immediate: true)
         } else if let first = feedEntries.first {
             activeEntryID = first.id
         }
@@ -1632,7 +1879,7 @@ struct ShortsFeedView: View {
               let idx = feedEntries.firstIndex(where: { $0.id == currentID }) else { return }
         let nextIdx = idx + 1
         guard feedEntries.indices.contains(nextIdx) else {
-            pool.seek(0)
+            pool.seek(0, force: true)
             subtitleTTS.handleSeek()
             pool.play()
             return
@@ -1645,15 +1892,18 @@ struct ShortsFeedView: View {
 
     private func resolvedPlayURL(for entry: ShortFeedEntry) -> URL? {
         if app.downloads.localHLSPlaylistURL(sourceID: entry.sourceID, itemID: entry.item.id) != nil {
-            return resolvedStreams[entry.id]?.url
+            return resolutionStore.stream(for: entry.id)?.url
         }
         if let local = app.downloads.localMediaURL(sourceID: entry.sourceID, itemID: entry.item.id) {
             return local
         }
-        if let cached = resolvedStreams[entry.id], !cached.isExpired {
+        if let cached = resolutionStore.stream(for: entry.id) {
             return cached.url
         }
         guard let raw = entry.item.streamURL, !raw.isEmpty, let url = MediaLocator.url(for: raw) else { return nil }
+        if ShortsPlayerPool.isBlockedUnresolvedScheme(url) {
+            return nil
+        }
         if CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) {
             return nil
         }
@@ -1665,6 +1915,7 @@ struct ShortsFeedView: View {
     }
 
     private func boot() {
+        LocalMediaHeaderProxy.shared.startListenerInBackground()
         if !isFullScreenCover {
             pool.activeNavigationToken = navToken
         }
@@ -1691,17 +1942,17 @@ struct ShortsFeedView: View {
         let resumingLivePiP = (pool.activeItemID == startEntry?.item.id && pool.hasLoadedItem() && (pool.isPiPActive || pool.isPlaying()))
         activeEntryID = targetID
         recordPoolContext()
-        AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
+        pool.ensureAudioSessionActive(force: true)
 
         if resumingLivePiP {
             pool.configurePiPIfNeeded(autoStartFromInline: true)
-            preloadNeighbors(of: targetID)
+            scheduleLookahead(around: targetID, immediate: true)
             if lockedSeriesTitle == nil && feedEntries.count < 12 {
                 discoverMoreShorts()
             }
             return
         }
-        attach(targetID, resume: true)
+        attach(targetID, resume: true, immediateLookahead: true)
         if lockedSeriesTitle == nil && feedEntries.count < 12 {
             discoverMoreShorts()
         }
@@ -1712,7 +1963,7 @@ struct ShortsFeedView: View {
               entryID == activeEntryID,
               let entry = feedEntries.first(where: { $0.id == entryID }) else { return }
 
-        let allMirrors = resolvedMirrorsByEntry[entryID] ?? entry.item.mirrors
+        let allMirrors = resolutionStore.resolvedMirrorsByEntry[entryID] ?? entry.item.mirrors
         let nextMirrorIdx = attemptedMirrorIndexByEntry[entryID] ?? 0
         if nextMirrorIdx < allMirrors.count {
             let rawMirror = allMirrors[nextMirrorIdx]
@@ -1732,6 +1983,7 @@ struct ShortsFeedView: View {
                         mirrors: [],
                         allowWebViewSniff: true
                     ), let parsed = MediaLocator.url(for: res.streamURL) {
+                        pool.ensureAudioSessionActive(force: true)
                         if !res.headers.isEmpty {
                             if let hostName = parsed.host {
                                 CloudHTTPAuthRegistry.shared.register(
@@ -1776,28 +2028,34 @@ struct ShortsFeedView: View {
                     mirrorURL = MediaLocator.url(for: rawMirror)
                 }
                 guard !Task.isCancelled, resolveGen == myGen, activeEntryID == entryID else { return }
-                guard let validURL = mirrorURL else {
+                guard let validURL = mirrorURL, !ShortsPlayerPool.isBlockedUnresolvedScheme(validURL) else {
                     handleActiveShortPlaybackFailure(entryID: entryID, reason: reason)
                     return
                 }
-                resolvedStreams[entryID] = ResolvedShortStream(
+                let wrapped = ShortsResolutionStore.makeStream(
                     url: validURL,
                     upstream: validURL,
                     expiresAt: nil,
                     subtitles: mirrorSubs,
                     mimeType: mirrorMime
                 )
+                let anchorIdx = feedEntries.firstIndex(where: { $0.id == entryID })
+                resolutionStore.setStream(wrapped, for: entryID, indexByID: feedIndexByID(), anchorIndex: anchorIdx)
                 resolutionStatusByID.removeValue(forKey: entryID)
+                activeCardRevision &+= 1
                 if !mirrorSubs.isEmpty {
                     applySubtitlesForActiveEntry(entry, tracks: mirrorSubs)
                 }
+                let hdrs = Self.resolvedHeaders(for: entry.item, url: validURL)
                 pool.attach(
                     url: validURL,
                     upstreamURL: validURL,
                     cacheKey: ShortsPreloader.cacheKey("\(entry.id)_m\(nextMirrorIdx)"),
                     entryID: entry.id,
-                    mimeType: mirrorMime
+                    mimeType: mirrorMime,
+                    headers: hdrs.isEmpty ? nil : hdrs
                 ) {
+                    playbackClockState.isBuffering = false
                     pool.setRate(playbackRate)
                     pool.play()
                     if keepLiveSTTAcrossSwipes {
@@ -1808,52 +2066,62 @@ struct ShortsFeedView: View {
             return
         }
 
-        resolvedStreams.removeValue(forKey: entryID)
+        resolutionStore.removeStream(for: entryID)
+        if let detail = entry.item.detailURL {
+            Task { await EpisodeStreamPrewarmCache.shared.invalidate(detailURL: detail) }
+        }
         resolutionStatusByID[entryID] = .failed(reason.isEmpty ? "Không thể phát luồng video ngắn này." : reason)
     }
 
-    private func attach(_ entryID: String, resume: Bool) {
+    private func attach(_ entryID: String, resume: Bool, immediateLookahead: Bool = false) {
         pausedIndicator = false
         resolveTask?.cancel()
         resolveTask = nil
         resolveGen &+= 1
         let myGen = resolveGen
         playbackClockState.duration = 0
+        playbackClockState.isBuffering = false
         attemptedMirrorIndexByEntry[entryID] = 0
 
-        guard let entry = feedEntries.first(where: { $0.id == entryID }) else {
+        guard let entryIdx = feedEntries.firstIndex(where: { $0.id == entryID }) else {
             if !pool.isPiPActive {
                 pool.attach(url: nil)
             }
             return
         }
+        let entry = feedEntries[entryIdx]
 
-        if let readyURL = resolvedPlayURL(for: entry) {
+        if let readyURL = resolvedPlayURL(for: entry),
+           !ShortsPlayerPool.isBlockedUnresolvedScheme(readyURL) {
             resolutionStatusByID.removeValue(forKey: entryID)
-            let cached = resolvedStreams[entryID]
+            let cached = resolutionStore.stream(for: entryID)
             let upstream = cached?.upstream ?? readyURL
             let tracks = cached?.subtitles ?? []
+            let hdrs = Self.resolvedHeaders(for: entry.item, url: upstream)
             applySubtitlesForActiveEntry(entry, tracks: tracks)
             pool.attach(
                 url: readyURL,
                 upstreamURL: upstream,
                 cacheKey: ShortsPreloader.cacheKey(entry.id),
                 entryID: entry.id,
-                mimeType: cached?.mimeType
+                mimeType: cached?.mimeType,
+                headers: hdrs.isEmpty ? nil : hdrs
             ) {
+                playbackClockState.isBuffering = false
                 if resume {
                     applyResume(entry)
                 } else {
-                    pool.seek(0)
+                    pool.seek(0, force: true)
                     playbackClockState.seconds = 0
                 }
                 pool.setRate(playbackRate)
                 pool.play()
-                preloadNeighbors(of: entryID)
                 if keepLiveSTTAcrossSwipes {
                     Task { @MainActor in await toggleLiveSTT(true) }
                 }
             }
+            // Start coalesced 3-5 ahead lookahead immediately without waiting for onReadyToPlay!
+            scheduleLookahead(around: entryIdx, immediate: immediateLookahead)
             return
         }
 
@@ -1861,50 +2129,51 @@ struct ShortsFeedView: View {
             if !pool.isPiPActive {
                 pool.attach(url: nil)
             }
+            scheduleLookahead(around: entryIdx, immediate: immediateLookahead)
             return
         }
 
         if !pool.isPiPActive {
-            pool.attach(url: nil)
+            pool.pauseForPendingTransition()
         }
         resolutionStatusByID[entryID] = .resolving
+        // Kick off lookahead immediately so neighboring cards warm up in parallel while this card resolves.
+        scheduleLookahead(around: entryIdx, immediate: immediateLookahead)
+
         PlaybackBandwidthGate.setActive(true)
         resolveTask = Task { @MainActor in
-            defer { PlaybackBandwidthGate.setActive(false) }
-            guard let resolved = await resolveConcreteStream(for: entry, updateSeriesCache: true, allowWebViewSniff: true) else {
+            defer {
+                PlaybackBandwidthGate.setActive(false)
+                prefetchWindowCovers()
+            }
+            guard let resolved = await resolveOrJoinStream(for: entry, updateSeriesCache: true, allowWebViewSniff: true) else {
                 guard !Task.isCancelled, resolveGen == myGen, activeEntryID == entryID else { return }
                 resolutionStatusByID[entryID] = .failed("Không thể tải luồng video ngắn từ nguồn này.")
                 return
             }
             guard !Task.isCancelled, resolveGen == myGen, activeEntryID == entryID else { return }
-            resolvedStreams[entryID] = ResolvedShortStream(
-                url: resolved.playable,
-                upstream: resolved.upstream,
-                expiresAt: resolved.expiresAt,
-                subtitles: resolved.subtitles,
-                mimeType: resolved.mimeType
-            )
-            if !resolved.mirrors.isEmpty {
-                resolvedMirrorsByEntry[entryID] = resolved.mirrors
-            }
             resolutionStatusByID.removeValue(forKey: entryID)
+            activeCardRevision &+= 1
             applySubtitlesForActiveEntry(entry, tracks: resolved.subtitles)
+            let upstream = resolved.upstream ?? resolved.url
+            let hdrs = Self.resolvedHeaders(for: entry.item, url: upstream)
             pool.attach(
-                url: resolved.playable,
-                upstreamURL: resolved.upstream ?? resolved.playable,
+                url: resolved.url,
+                upstreamURL: upstream,
                 cacheKey: ShortsPreloader.cacheKey(entry.id),
                 entryID: entry.id,
-                mimeType: resolved.mimeType
+                mimeType: resolved.mimeType,
+                headers: hdrs.isEmpty ? nil : hdrs
             ) {
+                playbackClockState.isBuffering = false
                 if resume {
                     applyResume(entry)
                 } else {
-                    pool.seek(0)
+                    pool.seek(0, force: true)
                     playbackClockState.seconds = 0
                 }
                 pool.setRate(playbackRate)
                 pool.play()
-                preloadNeighbors(of: entryID)
                 if keepLiveSTTAcrossSwipes {
                     Task { @MainActor in await toggleLiveSTT(true) }
                 }
@@ -1926,8 +2195,8 @@ struct ShortsFeedView: View {
         if let local = app.downloads.localMediaURL(sourceID: entry.sourceID, itemID: entry.item.id) {
             return (local, local, nil, [], nil, [])
         }
-        if let cached = resolvedStreams[entry.id], !cached.isExpired {
-            return (cached.url, cached.upstream ?? cached.url, cached.expiresAt, cached.subtitles, cached.mimeType, resolvedMirrorsByEntry[entry.id] ?? entry.item.mirrors)
+        if let cached = resolutionStore.stream(for: entry.id) {
+            return (cached.url, cached.upstream ?? cached.url, cached.expiresAt, cached.subtitles, cached.mimeType, resolutionStore.resolvedMirrorsByEntry[entry.id] ?? entry.item.mirrors)
         }
 
         var workingItem = entry.item
@@ -1955,11 +2224,14 @@ struct ShortsFeedView: View {
                 }
                 if updateSeriesCache {
                     let key = seriesCacheKey(for: entry)
-                    hydratedSeriesByKey[key] = normalizedEpisodes
+                    resolutionStore.hydratedSeriesByKey[key] = normalizedEpisodes
                     if let firstSID = normalizedEpisodes.first?.seriesID, !firstSID.isEmpty {
-                        hydratedSeriesByKey["\(entry.sourceID.rawValue)::\(firstSID)"] = normalizedEpisodes
+                        resolutionStore.hydratedSeriesByKey["\(entry.sourceID.rawValue)::\(firstSID)"] = normalizedEpisodes
                     }
                     app.registerHydratedEpisodes(normalizedEpisodes, sourceID: entry.sourceID, workID: hydrated.id)
+                    if entry.id == activeEntryID {
+                        activeCardRevision &+= 1
+                    }
                 }
                 var resumeEp = normalizedEpisodes[0]
                 var latestDate: Date = .distantPast
@@ -1977,8 +2249,15 @@ struct ShortsFeedView: View {
 
         // 2) Resolve `hentaipark://video|`, `vax://video|`, `meine://video|`, or `vbook://chap|` WITH embedded subtitles!
         if let detail = workingItem.detailURL, detail.hasPrefix("hentaipark://video|") {
-            guard let resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail),
-                  let upstreamURL = MediaLocator.url(for: resolvedHP.streamURL) else {
+            let resolvedHP: (streamURL: String, mirrors: [String], headers: [String: String])?
+            if let pre = await EpisodeStreamPrewarmCache.shared.joinOrCachedHentaiPark(detailURL: detail), !pre.streamURL.isEmpty {
+                resolvedHP = (pre.streamURL, pre.mirrors, pre.headers)
+            } else {
+                resolvedHP = await HentaiParkUpstreamEngine.resolveVideoStream(videoSchemeURL: detail)
+            }
+            guard let resolvedHP,
+                  let upstreamURL = MediaLocator.url(for: resolvedHP.streamURL),
+                  !ShortsPlayerPool.isBlockedUnresolvedScheme(upstreamURL) else {
                 return nil
             }
             if !resolvedHP.headers.isEmpty {
@@ -2001,9 +2280,17 @@ struct ShortsFeedView: View {
         }
 
         if let detail = workingItem.detailURL, detail.hasPrefix("vbook://chap|") {
-            guard let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail),
+            let preVBook = await EpisodeStreamPrewarmCache.shared.joinOrCachedVBook(detailURL: detail)
+            let resolvedVBook: VBookUpstreamEngine.VBookResolvedTrack?
+            if let preVBook, let raw = preVBook.streamURL, !raw.isEmpty {
+                resolvedVBook = preVBook
+            } else {
+                resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: detail)
+            }
+            guard let resolvedVBook,
                   let rawStream = resolvedVBook.streamURL,
-                  let upstreamURL = MediaLocator.url(for: rawStream) else {
+                  let upstreamURL = MediaLocator.url(for: rawStream),
+                  !ShortsPlayerPool.isBlockedUnresolvedScheme(upstreamURL) else {
                 return nil
             }
             if !resolvedVBook.headers.isEmpty {
@@ -2059,16 +2346,26 @@ struct ShortsFeedView: View {
         }
 
         if let detail = workingItem.detailURL, VaxUpstreamEngine.isVideoScheme(detail) {
-            guard let resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
-                videoSchemeURL: detail,
-                mirrors: workingItem.mirrors,
-                allowWebViewSniff: allowWebViewSniff
-            ),
-                  let upstreamURL = MediaLocator.url(for: resolvedVax.streamURL) else {
+            let preVax = await EpisodeStreamPrewarmCache.shared.joinOrCachedVax(detailURL: detail)
+            let resolvedVax: VaxResolvedVideoStream?
+            var didInvokeSniffableResolve = false
+            if let preVax, !preVax.streamURL.isEmpty {
+                resolvedVax = preVax
+            } else {
+                didInvokeSniffableResolve = allowWebViewSniff
+                resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
+                    videoSchemeURL: detail,
+                    mirrors: workingItem.mirrors,
+                    allowWebViewSniff: allowWebViewSniff
+                )
+            }
+            guard let resolvedVax,
+                  let upstreamURL = MediaLocator.url(for: resolvedVax.streamURL),
+                  !ShortsPlayerPool.isBlockedUnresolvedScheme(upstreamURL) else {
                 return nil
             }
-            if allowWebViewSniff {
-                AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .shorts)
+            if didInvokeSniffableResolve {
+                pool.ensureAudioSessionActive(force: true)
             }
             if !resolvedVax.headers.isEmpty {
                 if let hostName = upstreamURL.host {
@@ -2125,8 +2422,13 @@ struct ShortsFeedView: View {
     }
 
     private func applyResume(_ entry: ShortFeedEntry) {
+        let preserved = pool.lastAttachPreservedPosition ? pool.currentTime() : 0
         let ref = app.mediaRef(sourceID: entry.sourceID, item: entry.item)
         guard let snapshot = app.progress(for: ref) else {
+            if preserved > 0.2 {
+                playbackClockState.seconds = preserved
+                return
+            }
             pool.seek(0)
             playbackClockState.seconds = 0
             return
@@ -2136,112 +2438,341 @@ struct ShortsFeedView: View {
         switch decision.action {
         case .resume(let from, _):
             let mark = Double(from.components.seconds) + Double(from.components.attoseconds) / 1e18
+            if preserved > 0.2 && preserved >= mark - 1.0 {
+                playbackClockState.seconds = preserved
+                return
+            }
             pool.seek(mark)
             playbackClockState.seconds = mark
         default:
+            if preserved > 0.2 {
+                playbackClockState.seconds = preserved
+                return
+            }
             pool.seek(0)
             playbackClockState.seconds = 0
         }
     }
 
-    private func preloadNeighbors(of entryID: String) {
-        preResolveTask?.cancel()
-        preResolveTask = nil
-        neighborPreloadTask?.cancel()
-        neighborPreloadTask = nil
-        guard let index = feedEntries.firstIndex(where: { $0.id == entryID }) else { return }
+    private static func isHLSStream(url: URL, upstream: URL?, mimeType: String?) -> Bool {
+        if MeineHLSResourceLoader.isCustomHLSScheme(url) || HLSAdCleaner.isHLSURL(url) {
+            return true
+        }
+        if let upstream, (MeineHLSResourceLoader.isCustomHLSScheme(upstream) || HLSAdCleaner.isHLSURL(upstream)) {
+            return true
+        }
+        if let mime = mimeType?.lowercased(), (mime.contains("mpegurl") || mime.contains("m3u8")) {
+            return true
+        }
+        return false
+    }
 
-        // Debounce heavy neighbor media preloading (350ms) so the active Short gets 100% of
-        // startup bandwidth for its first video frame and rapid swipes cancel stale fetches.
-        let neighborEntries: [ShortFeedEntry] = [index + 1, index + 2, index - 1]
-            .filter { feedEntries.indices.contains($0) }
-            .map { feedEntries[$0] }
-        let nextIdx = index + 1
-        let immediateNextEntry: ShortFeedEntry? = feedEntries.indices.contains(nextIdx) ? feedEntries[nextIdx] : nil
+    private static func resolvedHeaders(for item: CatalogItem, url: URL) -> [String: String] {
+        (item.httpHeaders?.isEmpty == false ? item.httpHeaders : nil)
+            ?? CloudHTTPAuthRegistry.shared.headers(for: url)
+    }
 
-        neighborPreloadTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
+    private func feedIndexByID() -> [String: Int] {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(feedEntries.count)
+        for (idx, entry) in feedEntries.enumerated() {
+            map[entry.id] = idx
+        }
+        return map
+    }
 
-            // Prewarm the NEXT Short directly into `pool.standbyPlayer` for 0-frame instant swipe transitions!
-            if let nextEntry = immediateNextEntry, let ready = resolvedPlayURL(for: nextEntry) {
-                let cached = resolvedStreams[nextEntry.id]
-                let upstream = cached?.upstream ?? ready
-                pool.prewarmNext(
-                    entryID: nextEntry.id,
-                    url: ready,
-                    upstreamURL: upstream,
-                    cacheKey: ShortsPreloader.cacheKey(nextEntry.id),
-                    mimeType: cached?.mimeType
+    private func resolveOrJoinStream(
+        for entry: ShortFeedEntry,
+        updateSeriesCache: Bool,
+        allowWebViewSniff: Bool
+    ) async -> ResolvedShortStream? {
+        if let cached = resolutionStore.stream(for: entry.id) {
+            return cached
+        }
+        let handle = resolutionStore.startOrJoinResolution(
+            entryID: entry.id,
+            allowWebViewSniff: allowWebViewSniff
+        ) {
+            guard let resolved = await resolveConcreteStream(
+                for: entry,
+                updateSeriesCache: updateSeriesCache,
+                allowWebViewSniff: allowWebViewSniff
+            ) else {
+                return nil
+            }
+            let wrapped = ShortsResolutionStore.makeStream(
+                url: resolved.playable,
+                upstream: resolved.upstream,
+                expiresAt: resolved.expiresAt,
+                subtitles: resolved.subtitles,
+                mimeType: resolved.mimeType
+            )
+            let anchorIdx = activeEntryID.flatMap { id in feedEntries.firstIndex(where: { $0.id == id }) }
+            resolutionStore.setStream(wrapped, for: entry.id, indexByID: feedIndexByID(), anchorIndex: anchorIdx)
+            if !resolved.mirrors.isEmpty {
+                resolutionStore.resolvedMirrorsByEntry[entry.id] = resolved.mirrors
+            }
+            return wrapped
+        }
+        if let hit = await handle.task.value {
+            return hit
+        }
+        guard allowWebViewSniff, !handle.includesWebViewSniff, !Task.isCancelled else {
+            return nil
+        }
+        let sniffHandle = resolutionStore.startOrJoinResolution(
+            entryID: entry.id,
+            allowWebViewSniff: true
+        ) {
+            guard let resolved = await resolveConcreteStream(
+                for: entry,
+                updateSeriesCache: updateSeriesCache,
+                allowWebViewSniff: true
+            ) else {
+                return nil
+            }
+            let wrapped = ShortsResolutionStore.makeStream(
+                url: resolved.playable,
+                upstream: resolved.upstream,
+                expiresAt: resolved.expiresAt,
+                subtitles: resolved.subtitles,
+                mimeType: resolved.mimeType
+            )
+            let anchorIdx = activeEntryID.flatMap { id in feedEntries.firstIndex(where: { $0.id == id }) }
+            resolutionStore.setStream(wrapped, for: entry.id, indexByID: feedIndexByID(), anchorIndex: anchorIdx)
+            if !resolved.mirrors.isEmpty {
+                resolutionStore.resolvedMirrorsByEntry[entry.id] = resolved.mirrors
+            }
+            return wrapped
+        }
+        return await sniffHandle.task.value
+    }
+
+    private func prefetchWindowCovers(around explicitIndex: Int? = nil) {
+        let baseIdx: Int
+        if let explicitIndex, feedEntries.indices.contains(explicitIndex) {
+            baseIdx = explicitIndex
+        } else if let activeEntryID, let found = feedEntries.firstIndex(where: { $0.id == activeEntryID }) {
+            baseIdx = found
+        } else {
+            return
+        }
+        let offsets = [0, 1, 2, -1, 3, 4, 5]
+        let urls = offsets.compactMap { off -> String? in
+            let idx = baseIdx + off
+            guard feedEntries.indices.contains(idx) else { return nil }
+            let raw = feedEntries[idx].item.coverURL
+            return (raw?.isEmpty == false) ? raw : nil
+        }
+        if !urls.isEmpty {
+            CoverImagePipeline.prefetch(urls: urls, maxPixelSize: 720)
+        }
+    }
+
+    private func enqueueMediaPrefetch(
+        for entry: ShortFeedEntry,
+        playable: URL,
+        upstream: URL?,
+        mimeType: String?,
+        priority: Int,
+        warmPriority: Int?,
+        maxConcurrentBytePrefetches: Int
+    ) {
+        guard !ShortsPlayerPool.isBlockedUnresolvedScheme(playable) else { return }
+        let effUpstream = upstream ?? playable
+        let key = ShortsPreloader.cacheKey(entry.id)
+        let hdrs = Self.resolvedHeaders(for: entry.item, url: effUpstream)
+
+        if playable.isFileURL || app.downloads.isDownloaded(sourceID: entry.sourceID, itemID: entry.item.id) {
+            if let warmPriority {
+                pool.prewarmSlot(
+                    entryID: entry.id,
+                    url: playable,
+                    upstreamURL: effUpstream,
+                    cacheKey: key,
+                    mimeType: mimeType,
+                    headers: hdrs,
+                    priority: warmPriority
                 )
             }
+            return
+        }
 
-            // Preload 2MB disk prefix for progressive MP4 neighbors OR prewarm HLS Master/Variant/Key/Leading-Segments into RAM!
-            for neighbor in neighborEntries {
-                guard !Task.isCancelled else { return }
-                if app.downloads.isDownloaded(sourceID: neighbor.sourceID, itemID: neighbor.item.id) { continue }
-                if let ready = resolvedPlayURL(for: neighbor) {
-                    let upstream = resolvedStreams[neighbor.id]?.upstream ?? ready
-                    if HLSAdCleaner.isHLSURL(ready) || HLSAdCleaner.isHLSURL(upstream) || MeineHLSResourceLoader.isCustomHLSScheme(ready) {
-                        let hdrs = neighbor.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: upstream)
-                        Task.detached(priority: .utility) {
-                            await MeineHLSResourceLoader.shared.prewarmHLSStream(url: upstream, headers: hdrs)
-                        }
-                    } else {
-                        let key = ShortsPreloader.cacheKey(neighbor.id)
-                        Task(priority: .utility) { await ShortsPreloader.preload(url: ready, key: key) }
-                    }
+        guard maxConcurrentBytePrefetches > 0 else { return }
+        let isHLS = Self.isHLSStream(url: playable, upstream: effUpstream, mimeType: mimeType)
+
+        resolutionStore.enqueuePrefetch(entryID: entry.id, priority: priority) {
+            if isHLS {
+                let target = (playable.scheme?.lowercased() == "meine-hls-inline") ? playable : effUpstream
+                await MeineHLSResourceLoader.shared.prewarmHLSStream(
+                    url: target,
+                    headers: hdrs,
+                    leadingSegmentCount: 3,
+                    allowInLowPowerMode: true
+                )
+            } else {
+                await ShortsPreloader.preload(
+                    url: playable,
+                    key: key,
+                    headers: hdrs,
+                    maxBytes: ShortsPreloader.targetHeadBytes
+                )
+            }
+            guard !Task.isCancelled else { return }
+            if let warmPriority {
+                pool.prewarmSlot(
+                    entryID: entry.id,
+                    url: playable,
+                    upstreamURL: effUpstream,
+                    cacheKey: key,
+                    mimeType: mimeType,
+                    headers: hdrs,
+                    priority: warmPriority
+                )
+            }
+        }
+    }
+
+    private func scheduleLookahead(around entryID: String, immediate: Bool = false) {
+        guard let index = feedEntries.firstIndex(where: { $0.id == entryID }) else { return }
+        scheduleLookahead(around: index, immediate: immediate)
+    }
+
+    private func scheduleLookahead(around index: Int, immediate: Bool = false) {
+        guard feedEntries.indices.contains(index) else { return }
+        resolutionStore.lookaheadDebounceTask?.cancel()
+        resolutionStore.lookaheadDebounceTask = nil
+        resolutionStore.lookaheadCoordinatorTask?.cancel()
+        resolutionStore.lookaheadCoordinatorTask = nil
+
+        let anchorID = feedEntries[index].id
+        let isFlinging = (resolutionStore.scrollPhase == .interacting || resolutionStore.scrollPhase == .decelerating)
+        if !immediate && isFlinging {
+            resolutionStore.lookaheadDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, activeEntryID == anchorID else { return }
+                if let currentIdx = feedEntries.firstIndex(where: { $0.id == anchorID }) {
+                    runLookahead(around: currentIdx, anchorEntryID: anchorID)
                 }
+            }
+            return
+        }
+        runLookahead(around: index, anchorEntryID: anchorID)
+    }
+
+    private func runLookahead(around index: Int, anchorEntryID: String) {
+        guard feedEntries.indices.contains(index) else { return }
+        let policy = ShortsPrefetchPolicy.current()
+        let isFlinging = (resolutionStore.scrollPhase == .interacting || resolutionStore.scrollPhase == .decelerating)
+        let priorityOffsets = [1, 2, -1, 3, 4, 5]
+        let fullOffsets = priorityOffsets.filter { off in
+            off > 0 ? off <= policy.aheadCount : abs(off) <= policy.behindCount
+        }
+        // Pause low-priority i+4 / i+5 resolves while actively flinging; resume once scroll settles.
+        let dispatchOffsets = isFlinging ? fullOffsets.filter { $0 <= 3 } : fullOffsets
+
+        let fullWindowEntries: [ShortFeedEntry] = fullOffsets.compactMap { off in
+            let idx = index + off
+            return feedEntries.indices.contains(idx) ? feedEntries[idx] : nil
+        }
+        let dispatchEntries: [ShortFeedEntry] = dispatchOffsets.compactMap { off in
+            let idx = index + off
+            return feedEntries.indices.contains(idx) ? feedEntries[idx] : nil
+        }
+
+        var keepWindowIDs = Set(fullWindowEntries.map(\.id))
+        keepWindowIDs.insert(anchorEntryID)
+        if let activeEntryID {
+            keepWindowIDs.insert(activeEntryID)
+        }
+
+        // Coalesce overlapping in-window tasks; cancel only tasks outside the new window.
+        resolutionStore.setPrefetchConcurrency(policy.maxConcurrentBytePrefetches)
+        resolutionStore.reconcileTasks(keepIDs: keepWindowIDs, activeID: activeEntryID)
+        ShortsPreloader.cancelPrefetch(exceptKeys: Set(keepWindowIDs.map { ShortsPreloader.cacheKey($0) }))
+
+        // Reconcile warm AVPlayer standby slots to i+1, i+2, i-1 (capped by policy.standbySlots).
+        let warmOffsets = [1, 2, -1].filter { off in
+            let inPolicy = off > 0 ? off <= policy.aheadCount : abs(off) <= policy.behindCount
+            return inPolicy && feedEntries.indices.contains(index + off)
+        }
+        var warmPriorityByID: [String: Int] = [:]
+        for (rank, off) in warmOffsets.prefix(policy.standbySlots).enumerated() {
+            warmPriorityByID[feedEntries[index + off].id] = rank
+        }
+        pool.reconcileWarmSlots(keepEntryIDs: Set(warmPriorityByID.keys))
+
+        prefetchWindowCovers(around: index)
+
+        var resolveQueue: [(priority: Int, entry: ShortFeedEntry)] = []
+        for (rank, entry) in dispatchEntries.enumerated() {
+            if let ready = resolvedPlayURL(for: entry) {
+                let cached = resolutionStore.stream(for: entry.id)
+                enqueueMediaPrefetch(
+                    for: entry,
+                    playable: ready,
+                    upstream: cached?.upstream ?? ready,
+                    mimeType: cached?.mimeType,
+                    priority: rank,
+                    warmPriority: warmPriorityByID[entry.id],
+                    maxConcurrentBytePrefetches: policy.maxConcurrentBytePrefetches
+                )
+            } else if isResolvableShort(entry.item) {
+                resolveQueue.append((rank, entry))
             }
         }
 
-        // Lookahead stream resolution & media prewarm for cards +1, +2, +3 (280ms debounce)
-        let lookaheadEntries = [index + 1, index + 2, index + 3]
-            .filter { feedEntries.indices.contains($0) }
-            .map { feedEntries[$0] }
-            .filter { resolvedPlayURL(for: $0) == nil && isResolvableShort($0.item) }
-        guard !lookaheadEntries.isEmpty else { return }
-        let immediateNextID: String? = immediateNextEntry?.id
+        guard !resolveQueue.isEmpty else { return }
+        let maxResolves = max(1, policy.maxConcurrentResolves)
+        let maxBytePrefetches = policy.maxConcurrentBytePrefetches
+        let queueSnapshot = resolveQueue
+        let warmSnapshot = warmPriorityByID
+        let keepSnapshot = keepWindowIDs
 
-        preResolveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(280))
-            guard !Task.isCancelled else { return }
-            for candEntry in lookaheadEntries {
-                guard !Task.isCancelled else { return }
-                if resolvedPlayURL(for: candEntry) != nil { continue }
-                if let resolved = await resolveConcreteStream(for: candEntry, updateSeriesCache: true, allowWebViewSniff: false) {
-                    guard !Task.isCancelled else { return }
-                    resolvedStreams[candEntry.id] = ResolvedShortStream(
-                        url: resolved.playable,
-                        upstream: resolved.upstream,
-                        expiresAt: resolved.expiresAt,
-                        subtitles: resolved.subtitles,
-                        mimeType: resolved.mimeType
-                    )
-                    if !resolved.mirrors.isEmpty {
-                        resolvedMirrorsByEntry[candEntry.id] = resolved.mirrors
+        resolutionStore.lookaheadCoordinatorTask = Task { @MainActor in
+            await withTaskGroup(of: Void.self) { group in
+                var cursor = 0
+                let initial = min(maxResolves, queueSnapshot.count)
+                while cursor < initial && !Task.isCancelled {
+                    let job = queueSnapshot[cursor]
+                    cursor += 1
+                    group.addTask { @MainActor in
+                        guard let resolved = await resolveOrJoinStream(
+                            for: job.entry,
+                            updateSeriesCache: true,
+                            allowWebViewSniff: false
+                        ) else { return }
+                        guard !Task.isCancelled, keepSnapshot.contains(job.entry.id) else { return }
+                        enqueueMediaPrefetch(
+                            for: job.entry,
+                            playable: resolved.url,
+                            upstream: resolved.upstream ?? resolved.url,
+                            mimeType: resolved.mimeType,
+                            priority: job.priority,
+                            warmPriority: warmSnapshot[job.entry.id],
+                            maxConcurrentBytePrefetches: maxBytePrefetches
+                        )
                     }
-                    let effUpstream = resolved.upstream ?? resolved.playable
-                    let key = ShortsPreloader.cacheKey(candEntry.id)
-                    let isHLS = HLSAdCleaner.isHLSURL(resolved.playable)
-                        || HLSAdCleaner.isHLSURL(effUpstream)
-                        || MeineHLSResourceLoader.isCustomHLSScheme(resolved.playable)
-                        || (resolved.mimeType?.lowercased().contains("mpegurl") == true)
-                    if isHLS {
-                        let hdrs = candEntry.item.httpHeaders ?? CloudHTTPAuthRegistry.shared.headers(for: effUpstream)
-                        Task.detached(priority: .utility) {
-                            await MeineHLSResourceLoader.shared.prewarmHLSStream(url: effUpstream, headers: hdrs)
-                        }
-                    } else {
-                        Task(priority: .utility) { await ShortsPreloader.preload(url: resolved.playable, key: key) }
-                    }
-                    if candEntry.id == immediateNextID {
-                        pool.prewarmNext(
-                            entryID: candEntry.id,
-                            url: resolved.playable,
-                            upstreamURL: effUpstream,
-                            cacheKey: key,
-                            mimeType: resolved.mimeType
+                }
+                while await group.next() != nil {
+                    guard !Task.isCancelled, cursor < queueSnapshot.count else { continue }
+                    let job = queueSnapshot[cursor]
+                    cursor += 1
+                    group.addTask { @MainActor in
+                        guard let resolved = await resolveOrJoinStream(
+                            for: job.entry,
+                            updateSeriesCache: true,
+                            allowWebViewSniff: false
+                        ) else { return }
+                        guard !Task.isCancelled, keepSnapshot.contains(job.entry.id) else { return }
+                        enqueueMediaPrefetch(
+                            for: job.entry,
+                            playable: resolved.url,
+                            upstream: resolved.upstream ?? resolved.url,
+                            mimeType: resolved.mimeType,
+                            priority: job.priority,
+                            warmPriority: warmSnapshot[job.entry.id],
+                            maxConcurrentBytePrefetches: maxBytePrefetches
                         )
                     }
                 }
@@ -2426,8 +2957,14 @@ private struct ShortCardView: View {
             staticPoster
 
             if snapshot.isCurrent && snapshot.playableNow {
-                ShortsVideoSurface(
+                ShortsActiveVideoHost(
                     pool: pool,
+                    videoGravity: snapshot.isLandscape ? .resizeAspect : .resizeAspectFill
+                )
+            } else if !snapshot.isCurrent {
+                ShortsWarmPreviewHost(
+                    pool: pool,
+                    entryID: snapshot.entry.id,
                     videoGravity: snapshot.isLandscape ? .resizeAspect : .resizeAspectFill
                 )
             }
@@ -2470,20 +3007,7 @@ private struct ShortCardView: View {
 
             // Center Resolving / Retry / Pause / Buffering State
             if snapshot.isCurrent, case .resolving = snapshot.resState {
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .tint(.white)
-                        .scaleEffect(1.15)
-                    Text("Đang tải luồng phim ngắn…")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .background(Color.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
-                .allowsHitTesting(false)
+                ShortsResolvingBadge(entryID: snapshot.entry.id)
             } else if snapshot.isCurrent, case .failed(let msg) = snapshot.resState, !snapshot.playableNow {
                 VStack(spacing: 10) {
                     Image(systemName: "wifi.exclamationmark")
@@ -2524,7 +3048,7 @@ private struct ShortCardView: View {
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
                     .allowsHitTesting(false)
             } else if snapshot.isCurrent && snapshot.playableNow {
-                ShortsBufferingBadge(clock: clock)
+                ShortsBufferingBadge(clock: clock, activeID: snapshot.entry.id)
             }
 
             // Isolated Live Subtitle / AI Translate / Hardsub OCR / Live STT Banner Overlay
@@ -3840,17 +4364,60 @@ private final class ShortsPlaybackClock {
 
 private struct ShortsBufferingBadge: View {
     var clock: ShortsPlaybackClock
+    var activeID: String
+    @State private var showSpinner = false
 
     var body: some View {
-        if clock.isBuffering {
-            ProgressView()
-                .progressViewStyle(.circular)
-                .tint(.white)
-                .scaleEffect(1.15)
-                .padding(16)
-                .background(Color.black.opacity(0.45), in: Circle())
-                .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
+        Group {
+            if showSpinner && clock.isBuffering {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(1.15)
+                    .padding(16)
+                    .background(Color.black.opacity(0.45), in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
+                    .allowsHitTesting(false)
+            }
+        }
+        .task(id: "\(activeID)|\(clock.isBuffering)") {
+            showSpinner = false
+            guard clock.isBuffering else { return }
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled, clock.isBuffering else { return }
+            showSpinner = true
+        }
+    }
+}
+
+private struct ShortsResolvingBadge: View {
+    var entryID: String
+    @State private var showSpinner = false
+
+    var body: some View {
+        Group {
+            if showSpinner {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .scaleEffect(1.15)
+                    Text("Đang tải luồng phim ngắn…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(Color.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
                 .allowsHitTesting(false)
+            }
+        }
+        .task(id: entryID) {
+            showSpinner = false
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            showSpinner = true
         }
     }
 }
@@ -4169,6 +4736,30 @@ private struct ShortsRailButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tooltip)
+    }
+}
+
+private struct ShortsActiveVideoHost: View {
+    var pool: ShortsPlayerPool
+    var videoGravity: AVLayerVideoGravity
+
+    var body: some View {
+        ShortsVideoSurface(pool: pool, videoGravity: videoGravity)
+            .opacity(pool.isActiveFrameReady ? 1 : 0)
+    }
+}
+
+private struct ShortsWarmPreviewHost: View {
+    var pool: ShortsPlayerPool
+    var entryID: String
+    var videoGravity: AVLayerVideoGravity
+
+    var body: some View {
+        let _ = pool.warmPreviewRevision
+        if let warmPlayer = pool.warmPreviewPlayer(for: entryID) {
+            WarmShortPreviewSurface(player: warmPlayer, videoGravity: videoGravity)
+                .allowsHitTesting(false)
+        }
     }
 }
 

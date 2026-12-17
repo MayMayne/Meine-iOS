@@ -1393,8 +1393,8 @@ actor EpisodeStreamPrewarmCache {
         guard let result, (!result.streamURL.isEmpty || !result.webCandidates.isEmpty) else {
             return
         }
-        // Never poison prewarm cache with a `prefersWebView` fallback when candidates are sniffable (not explicit iframe-only)!
-        if result.prefersWebView && result.webCandidates.contains(where: { !$0.isExplicitWebView }) {
+        // Never poison prewarm cache with a `prefersWebView` (or empty-stream) fallback when candidates are sniffable (not explicit iframe-only)!
+        if (result.prefersWebView || result.streamURL.isEmpty) && result.webCandidates.contains(where: { !$0.isExplicitWebView }) {
             return
         }
         if cachedVax.count > 24 {
@@ -1428,16 +1428,18 @@ actor EpisodeStreamPrewarmCache {
     /// Joins an in-flight Tier-1 Vax prewarm or consumes a fresh cached result (`< 90s`).
     /// Returns `nil` if the plugin requires Tier-2 `WKWebView` sniffing so `CinemaPlayerView` falls through seamlessly.
     func joinOrCachedVax(detailURL: String) async -> VaxResolvedVideoStream? {
-        if let hit = cachedVax[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
-            if hit.result.prefersWebView && hit.result.webCandidates.contains(where: { !$0.isExplicitWebView }) {
+        let key = detailURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        if let hit = cachedVax[key], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+            if (hit.result.prefersWebView || hit.result.streamURL.isEmpty) && hit.result.webCandidates.contains(where: { !$0.isExplicitWebView }) {
                 return nil
             }
             return hit.result
         }
-        if let task = inFlightVax[detailURL] {
+        if let task = inFlightVax[key] {
             let res = await task.value
             if let res, (!res.streamURL.isEmpty || !res.webCandidates.isEmpty) {
-                if res.prefersWebView && res.webCandidates.contains(where: { !$0.isExplicitWebView }) {
+                if (res.prefersWebView || res.streamURL.isEmpty) && res.webCandidates.contains(where: { !$0.isExplicitWebView }) {
                     return nil
                 }
                 return res
@@ -1448,10 +1450,12 @@ actor EpisodeStreamPrewarmCache {
 
     /// Joins an in-flight Tier-1 VBook prewarm or consumes a fresh cached result (`< 90s`).
     func joinOrCachedVBook(detailURL: String) async -> VBookUpstreamEngine.VBookResolvedTrack? {
-        if let hit = cachedVBook[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+        let key = detailURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        if let hit = cachedVBook[key], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
             return hit.result
         }
-        if let task = inFlightVBook[detailURL] {
+        if let task = inFlightVBook[key] {
             let res = await task.value
             if let res, ((res.streamURL?.isEmpty == false) || !res.webCandidates.isEmpty) {
                 return res
@@ -1462,10 +1466,12 @@ actor EpisodeStreamPrewarmCache {
 
     /// Joins an in-flight HentaiPark video stream prewarm or consumes a fresh cached result (`< 90s`).
     func joinOrCachedHentaiPark(detailURL: String) async -> HentaiParkPrewarmedStream? {
-        if let hit = cachedHP[detailURL], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
+        let key = detailURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        if let hit = cachedHP[key], Date().timeIntervalSince(hit.timestamp) < ttlSeconds {
             return hit.result
         }
-        if let task = inFlightHP[detailURL] {
+        if let task = inFlightHP[key] {
             let res = await task.value
             if let res, !res.streamURL.isEmpty {
                 return res
@@ -1475,9 +1481,10 @@ actor EpisodeStreamPrewarmCache {
     }
 
     func invalidate(detailURL: String) {
-        cachedVax.removeValue(forKey: detailURL)
-        cachedVBook.removeValue(forKey: detailURL)
-        cachedHP.removeValue(forKey: detailURL)
+        let key = detailURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        cachedVax.removeValue(forKey: key)
+        cachedVBook.removeValue(forKey: key)
+        cachedHP.removeValue(forKey: key)
     }
 
     func clearAll() {
