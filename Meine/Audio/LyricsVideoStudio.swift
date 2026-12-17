@@ -1285,7 +1285,8 @@ struct LyricsVideoStudioView: View {
     private func renderedCanvasImage(at time: Double, canvasSize: CGSize) -> UIImage? {
         let scale: CGFloat = 1.4
         let size = CGSize(width: max(120, canvasSize.width * scale), height: max(120, canvasSize.height * scale))
-        let energy = engine.playing ? Double(engine.liveVocalEnergy()) : 0.28
+        let snap = engine.playing ? engine.liveVocalEnergy() : (energy: Float(0), isLiveTap: false)
+        let energy: Double = engine.playing ? (snap.isLiveTap ? Double(snap.energy) : 0.42) : 0.28
         var primaryBG = cachedFallbackBG
         var nextBG: CGImage? = nil
         var cf: Double = 0
