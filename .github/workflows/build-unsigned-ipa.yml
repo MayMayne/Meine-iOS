@@ -67,6 +67,24 @@ jobs:
             sleep 8
           done
 
+      - name: Ensure Metal Toolchain
+        run: |
+          set -euo pipefail
+          if xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Metal Toolchain already installed."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            echo "Download MetalToolchain attempt $attempt..."
+            if xcodebuild -downloadComponent MetalToolchain; then
+              xcrun -sdk iphoneos metal --version || true
+              exit 0
+            fi
+            sleep 8
+          done
+          echo "ERROR: Failed to install MetalToolchain" >&2
+          exit 1
+
       - name: Resolve Swift Package Dependencies (VLCKitSPM)
         run: |
           set -euo pipefail
