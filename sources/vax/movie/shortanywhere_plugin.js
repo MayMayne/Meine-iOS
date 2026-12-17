@@ -90,6 +90,51 @@ function httpGetAnyShort(path) {
   return response ? JSON.stringify(response) : "";
 }
 
+function httpGetAnyShortBatch(paths) {
+  var list = Array.isArray(paths) ? paths : [];
+  if (!list.length) return [];
+  if (typeof fetchAll !== "function") {
+    return list.map(function(p) { return httpGetAnyShort(p); });
+  }
+  if (!ensureSession()) return list.map(function() { return ""; });
+  var out = list.map(function() { return ""; });
+  for (var attempt = 0; attempt < 2; attempt++) {
+    var headers = {
+      "Accept": "application/json",
+      "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+      "Origin": BASEURL,
+      "Referer": BASEURL + "/vi/"
+    };
+    if (ACCESS_TOKEN) headers.Authorization = "Bearer " + ACCESS_TOKEN;
+    var reqs = [];
+    var idxMap = [];
+    for (var i = 0; i < list.length; i++) {
+      if (out[i] || !list[i] || list[i].indexOf("/v1/") === 0) continue;
+      reqs.push({ url: API + list[i], method: "GET", headers: headers, timeout: 8 });
+      idxMap.push(i);
+    }
+    if (!reqs.length) break;
+    var resList = [];
+    try { resList = fetchAll(reqs) || []; } catch (e) { resList = []; }
+    var needAuth = false;
+    for (var j = 0; j < reqs.length; j++) {
+      var r = resList[j];
+      var origIdx = idxMap[j];
+      if (r && r.isSuccessful && r.body) {
+        var parsed = parseJson(r.body, null);
+        if (parsed) out[origIdx] = JSON.stringify(parsed);
+      } else if (r && r.status === 401) {
+        needAuth = true;
+      }
+    }
+    if (!needAuth || attempt > 0) break;
+    ACCESS_TOKEN = "";
+    TOKEN_EXPIRES = 0;
+    if (!ensureSession()) break;
+  }
+  return out;
+}
+
 function ensureSession() {
   if (ACCESS_TOKEN && Date.now() < TOKEN_EXPIRES) return true;
   logAnyShort("creating anonymous session");
@@ -339,10 +384,19 @@ function parseMovieDetail(raw, url) {
     var response = parseJson(raw, null);
     var detailPath = getApiPath(url);
     logAnyShort("detail start url=" + String(url || "").slice(0, 180) + " apiPath=" + detailPath);
-    if (!response || !response.data) response = parseJson(httpGetAnyShort(detailPath), {});
-    else response = response || {};
-    var title = response.data || {};
     var pathTitleId = detailPath.match(/\/titles\/(\d+)/);
+    var episodeRaw = "";
+    if ((!response || !response.data) && pathTitleId && pathTitleId[1]) {
+      var batchEpPath = "/titles/" + pathTitleId[1] + "/episodes?lang=" + LANG + "&limit=200";
+      var batchRes = httpGetAnyShortBatch([detailPath, batchEpPath]);
+      response = parseJson(batchRes[0], {});
+      episodeRaw = batchRes[1] || "";
+    } else if (!response || !response.data) {
+      response = parseJson(httpGetAnyShort(detailPath), {});
+    } else {
+      response = response || {};
+    }
+    var title = response.data || {};
     var titleId = String(title.title_id || (pathTitleId && pathTitleId[1]) || "");
     if (!titleId) {
       logAnyShort("detail missing title_id response=" + String(raw || "").slice(0, 220));
@@ -352,7 +406,7 @@ function parseMovieDetail(raw, url) {
       + " responseKeys=" + Object.keys(title).join(","));
     TITLE_CACHE[titleId] = title;
     var episodePath = "/titles/" + titleId + "/episodes?lang=" + LANG + "&limit=200";
-    var episodeRaw = httpGetAnyShort(episodePath);
+    if (!episodeRaw) episodeRaw = httpGetAnyShort(episodePath);
     var episodeResponse = parseJson(episodeRaw, null);
     var episodes = episodeResponse && Array.isArray(episodeResponse.data) ? episodeResponse.data
       : (episodeResponse && episodeResponse.data && Array.isArray(episodeResponse.data.items) ? episodeResponse.data.items : []);
@@ -415,10 +469,24 @@ function normalizeSubtitles(value) {
 function parseDetailResponse(raw, url, datasend) {
   try {
     var response = parseJson(raw, null);
-    if (!response || !response.data) response = parseJson(httpGetAnyShort(getApiPath(url)), {});
+    var playPath = getApiPath(url);
+    var knownEpId = String(datasend || ((playPath.match(/\/episodes\/(\d+)/) || [])[1] || ""));
+    var subRaw = "";
+    var fetchedSub = false;
+    var fetchedPlay = false;
+    if ((!response || !response.data) && knownEpId) {
+      var batchStream = httpGetAnyShortBatch([playPath, "/episodes/" + knownEpId + "/subtitles?lang=" + LANG]);
+      response = parseJson(batchStream[0], {});
+      subRaw = batchStream[1] || "";
+      fetchedPlay = true;
+      fetchedSub = true;
+    } else if (!response || !response.data) {
+      response = parseJson(httpGetAnyShort(playPath), {});
+      fetchedPlay = true;
+    }
     var data = response.data || response;
-    if (!data.selected && !data.streams && url) {
-      var authorized = parseJson(httpGetAnyShort(getApiPath(url)), null);
+    if (!fetchedPlay && !data.selected && !data.streams && url) {
+      var authorized = parseJson(httpGetAnyShort(playPath), null);
       if (authorized) {
         response = authorized;
         data = response.data || response;
@@ -429,9 +497,9 @@ function parseDetailResponse(raw, url, datasend) {
     var stream = selected.url ? selected : (streams[0] || {});
     if (!stream.url) return JSON.stringify({ url: "", isEmbed: false });
     var subtitles = normalizeSubtitles(data.subtitles || response.subtitles || []);
-    var episodeId = String(data.episode_id || datasend || ((getApiPath(url).match(/\/episodes\/(\d+)/) || [])[1] || ""));
+    var episodeId = String(data.episode_id || knownEpId);
     if (!subtitles.length && episodeId) {
-      var subtitleResponse = parseJson(httpGetAnyShort("/episodes/" + episodeId + "/subtitles?lang=" + LANG), null);
+      var subtitleResponse = fetchedSub ? parseJson(subRaw, null) : parseJson(httpGetAnyShort("/episodes/" + episodeId + "/subtitles?lang=" + LANG), null);
       var subtitleData = subtitleResponse && (subtitleResponse.data || subtitleResponse.subtitles);
       subtitles = normalizeSubtitles(Array.isArray(subtitleData) ? subtitleData : []);
       logAnyShort("subtitles episode=" + episodeId + " count=" + subtitles.length

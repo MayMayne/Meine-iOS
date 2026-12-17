@@ -1468,8 +1468,8 @@ final class VaxJSRuntime: @unchecked Sendable {
     private static let maxKVValueBytes = 256 * 1024
     private static let maxKVTotalBytes = 4 * 1024 * 1024
     private let diskDir: URL
-    private let maxSlotsPerScript = 3
-    private let maxPooledContexts = 18
+    private let maxSlotsPerScript = 4
+    private let maxPooledContexts = 24
     private let noRedirectDelegate = VaxNoRedirectDelegate()
     private let noRedirectSession: URLSession
 
@@ -2251,8 +2251,9 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
     }
 
-    private func acquireOrCreatePoolEntry(script: String) -> PooledContextEntry? {
+    private func acquireOrCreatePoolEntry(script: String, isForeground: Bool = true) -> PooledContextEntry? {
         let key = poolKey(for: script)
+        let slotCap = isForeground ? maxSlotsPerScript : max(1, maxSlotsPerScript - 1)
         var ownedInitGroup: DispatchGroup? = nil
 
         for pass in 0..<2 {
@@ -2264,7 +2265,8 @@ final class VaxJSRuntime: @unchecked Sendable {
 
             let decision: AcquireDecision = lock.withLock {
                 let slots = contextPool[key] ?? []
-                if let idle = slots.first(where: { $0.inFlightCount == 0 }) {
+                let eligible = isForeground ? slots[...] : slots.prefix(slotCap)
+                if let idle = eligible.first(where: { $0.inFlightCount == 0 }) {
                     idle.inFlightCount += 1
                     idle.lastUsedAt = Date()
                     return .picked(idle)
@@ -2272,7 +2274,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                 if slots.isEmpty, pass == 0, let waiter = inFlightContextInit[key] {
                     return .waitForColdInit(waiter)
                 }
-                if slots.count < maxSlotsPerScript {
+                if slots.count < slotCap {
                     if slots.isEmpty && inFlightContextInit[key] == nil {
                         let grp = DispatchGroup()
                         grp.enter()
@@ -2281,7 +2283,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                     }
                     return .createSlot
                 }
-                if let leastBusy = slots.min(by: {
+                if let leastBusy = eligible.min(by: {
                     if $0.inFlightCount != $1.inFlightCount { return $0.inFlightCount < $1.inFlightCount }
                     return $0.lastUsedAt < $1.lastUsedAt
                 }) {
@@ -2296,7 +2298,7 @@ final class VaxJSRuntime: @unchecked Sendable {
             case .picked(let entry):
                 return entry
             case .waitForColdInit(let grp):
-                _ = grp.wait(timeout: .now() + 8.0)
+                _ = grp.wait(timeout: .now() + 6.0)
                 continue
             case .createSlot:
                 break
@@ -2316,7 +2318,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
 
         // Create VM + Context + DOMRegistry outside lock (top-level script eval may fetch `domain.json`/`config.json` once;
-        // concurrent cold callers wait on `inFlightContextInit[key]` so metadata is warmed once then slots 2..3 spin up in <3ms!)
+        // concurrent cold callers wait on `inFlightContextInit[key]` so metadata is warmed once then slots 2..4 spin up in <3ms!)
         let slotTag = UUID().uuidString.prefix(4)
         let queue = DispatchQueue(label: "app.meine.plugin.ctx.\(key.prefix(8)).\(slotTag)", qos: .userInitiated)
         guard let vm = JSVirtualMachine() else { return nil }
@@ -2331,8 +2333,8 @@ final class VaxJSRuntime: @unchecked Sendable {
 
         return lock.withLock {
             var slots = contextPool[key] ?? []
-            if slots.count >= maxSlotsPerScript,
-               let leastBusy = slots.min(by: {
+            if slots.count >= slotCap,
+               let leastBusy = (isForeground ? slots[...] : slots.prefix(slotCap)).min(by: {
                    if $0.inFlightCount != $1.inFlightCount { return $0.inFlightCount < $1.inFlightCount }
                    return $0.lastUsedAt < $1.lastUsedAt
                }) {
@@ -2365,6 +2367,7 @@ final class VaxJSRuntime: @unchecked Sendable {
     /// Evaluates a plugin inside a least-busy pooled isolated `JSContext` slot and invokes `fn(args...)`.
     func invoke(script: String, fn: String, args: [String] = []) async -> String? {
         let token = VaxCancellationToken()
+        let isForeground = (Task.currentPriority >= .medium)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 if token.isCancelled {
@@ -2376,7 +2379,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                         cont.resume(returning: nil)
                         return
                     }
-                    guard let entry = self.acquireOrCreatePoolEntry(script: script) else {
+                    guard let entry = self.acquireOrCreatePoolEntry(script: script, isForeground: isForeground) else {
                         cont.resume(returning: nil)
                         return
                     }
@@ -2404,9 +2407,10 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     /// Invokes multiple calls sequentially inside a least-busy pooled isolated `JSContext` slot.
     func invokeSequence(script: String, steps: [(fn: String, args: [String])]) async -> [String?] {
-        await withCheckedContinuation { cont in
+        let isForeground = (Task.currentPriority >= .medium)
+        return await withCheckedContinuation { cont in
             contextInitQueue.async {
-                guard let entry = self.acquireOrCreatePoolEntry(script: script) else {
+                guard let entry = self.acquireOrCreatePoolEntry(script: script, isForeground: isForeground) else {
                     cont.resume(returning: Array(repeating: nil, count: steps.count))
                     return
                 }

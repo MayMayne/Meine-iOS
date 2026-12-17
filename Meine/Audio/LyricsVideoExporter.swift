@@ -445,10 +445,21 @@ struct LyricsVideoProject: Equatable, Sendable {
     var offsetY: Double = 0.0               // -0.35 ... 0.35
     var rotationZDeg: Double = 0.0          // -20 ... 20
     var perspectiveSkewY: Double = 0.0      // -0.35 ... 0.35
+    var lyricsScale: Double = 1.0           // 0.45 ... 2.2
     var showTrackInfo: Bool = true
     var trackCardStyle: LyricsVideoTrackCardStyle = .compactCorner
+    var trackCardScale: Double = 1.0        // 0.40 ... 2.2
+    var trackCardOffsetX: Double = 0.0      // -0.45 ... 0.45
+    var trackCardOffsetY: Double = 0.0      // -0.45 ... 0.45
     var showVisualizer: Bool = true
+    var visualizerStyle: LyricsVideoVisualizerStyle = .bars
+    var visualizerScale: Double = 1.0       // 0.40 ... 2.4
+    var visualizerOffsetX: Double = 0.0     // -0.45 ... 0.45
+    var visualizerOffsetY: Double = 0.0     // -0.45 ... 0.45
+    var visualizerThickness: Double = 1.0   // 0.50 ... 2.2
+    var visualizerColor: LyricsVideoRGBA? = nil
     var showTranslation: Bool = true
+    var batchSync: LyricsVideoBatchSyncOptions = LyricsVideoBatchSyncOptions()
 
     // Typography (Global + Translation + Title + Keyword + Auto-Rotate + Per-Line Overrides)
     var baseFont: LyricsVideoFontStyle = LyricsVideoFontStyle()
@@ -531,6 +542,49 @@ struct LyricsVideoProject: Equatable, Sendable {
         vocalRemovalStrength = keptStrength
         vocalRemovalPreserveBass = keptBass
         useTrim = keptTrim.0; trimStart = keptTrim.1; trimEnd = keptTrim.2
+    }
+
+    mutating func applyBatchSync(fromLineID sourceID: Int?, options: LyricsVideoBatchSyncOptions? = nil) {
+        let opt = options ?? batchSync
+        let src = sourceID.flatMap { lineOverrides[$0] }
+        if opt.syncFontSize, let sz = src?.fontSize { baseFont.fontSize = sz }
+        if opt.syncFontFamily, let src {
+            if let v = src.fontChoice { baseFont.fontChoice = v }
+            if let v = src.weight { baseFont.weight = v }
+            if let v = src.isItalic { baseFont.isItalic = v }
+            if let v = src.isUppercase { baseFont.isUppercase = v }
+            if let v = src.tracking { baseFont.tracking = v }
+            if let v = src.strokeWidth { baseFont.strokeWidth = v }
+        }
+        if opt.syncPosition, let src {
+            if let v = src.offsetX { offsetX = min(max(offsetX + v, -0.35), 0.35) }
+            if let v = src.offsetY { offsetY = min(max(offsetY + v, -0.35), 0.35) }
+            if let v = src.rotationDeg { rotationZDeg = min(max(rotationZDeg + v, -20), 20) }
+        }
+        if opt.syncColors, let src {
+            if let v = src.activeColor { activeColor = v }
+            if let v = src.accentColor { accentColor = v }
+        }
+        if opt.syncMotionAndFill, let src {
+            if let v = src.motionStyle { motionStyle = v }
+            if let v = src.fillMode { textFillMode = v }
+        }
+        for key in Array(lineOverrides.keys) {
+            guard var ov = lineOverrides[key] else { continue }
+            if opt.syncFontSize { ov.fontSize = nil }
+            if opt.syncFontFamily {
+                ov.fontChoice = nil; ov.weight = nil; ov.isItalic = nil
+                ov.isUppercase = nil; ov.tracking = nil; ov.strokeWidth = nil
+            }
+            if opt.syncPosition { ov.offsetX = nil; ov.offsetY = nil; ov.rotationDeg = nil }
+            if opt.syncColors { ov.activeColor = nil; ov.accentColor = nil }
+            if opt.syncMotionAndFill { ov.motionStyle = nil; ov.fillMode = nil }
+            lineOverrides[key] = ov.isEmpty ? nil : ov
+        }
+    }
+
+    mutating func clearAllLineOverrides() {
+        lineOverrides.removeAll()
     }
 
     func effectiveFontStyle(forLineID id: Int) -> LyricsVideoFontStyle {
@@ -897,13 +951,26 @@ enum LyricsVideoFrameRenderer {
             )
         }()
 
-        // 5) Synced lyrics block (sequential per-line / per-word sweep + all 7 fill modes + 3D tilt)
+        // 4b) Circular waves sit behind the spinning vinyl/CD; player widget sits behind lyrics so text stays readable
+        let isCircleWave = (project.visualizerStyle == .circleRadial || project.visualizerStyle == .circleRing)
+        if project.showVisualizer && isCircleWave {
+            LyricsVideoWidgetsRenderer.drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy)
+        }
+        if !showingIntroFlash && project.showTrackInfo && project.trackCardStyle != .none && project.trackCardStyle != .blurredUIBackdrop {
+            LyricsVideoWidgetsRenderer.drawPlayerWidget(
+                into: ctx, size: size, scale: scale, project: project,
+                title: title, artist: artist, artwork: artwork, time: time, duration: duration
+            )
+        }
+
+        // 5) Synced lyrics block (sequential per-line / per-word sweep + all 7 fill modes + 3D tilt + free pinch scale)
         if !showingIntroFlash {
             let fillTexture = nextBackground ?? primaryBackground ?? artwork
+            let lyricScale = scale * CGFloat(min(max(project.lyricsScale, 0.45), 2.2))
             drawLyrics(
                 into: ctx,
                 size: size,
-                scale: scale,
+                scale: lyricScale,
                 lyricTime: lyricTime,
                 duration: duration,
                 project: project,
@@ -939,25 +1006,9 @@ enum LyricsVideoFrameRenderer {
         }
         LyricsVideoEffectsRenderer.drawFrameMaskOverlay(into: ctx, rect: rect, mask: project.frameMask, scale: scale)
 
-        // 8) Foreground track header / diegetic UI / visualizer / sticker / watermark
-        if project.showTrackInfo {
-            switch project.trackCardStyle {
-            case .none, .blurredUIBackdrop:
-                break
-            case .compactCorner:
-                drawTrackInfo(into: ctx, size: size, scale: scale, project: project, title: title, artist: artist, artwork: artwork)
-            case .spotifyCard:
-                LyricsVideoEffectsRenderer.drawSpotifyCard(
-                    into: ctx, size: size, scale: scale, title: title, artist: artist,
-                    artwork: artwork, time: time, duration: duration, isBlurredBackdrop: false,
-                    titleFontChoice: project.titleFontChoice
-                )
-            case .ccPill:
-                LyricsVideoEffectsRenderer.drawCCPill(into: ctx, size: size, scale: scale, title: title)
-            }
-        }
-        if project.showVisualizer {
-            drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy)
+        // 8) Linear / edge music waves, sticker & watermark
+        if project.showVisualizer && !isCircleWave {
+            LyricsVideoWidgetsRenderer.drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy)
         }
         LyricsVideoEffectsRenderer.drawSticker(into: ctx, size: size, scale: scale, emoji: project.stickerEmoji, time: time)
         let wmFG = strobeInverted ? project.strobePrimaryBG : project.activeColor

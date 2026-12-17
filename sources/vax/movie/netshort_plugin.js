@@ -1325,6 +1325,30 @@ function parseMovieDetail(html, url) {
     return "video/mp4";
   }
 
+  function getStreamLink(epUrl) {
+    var u = String(epUrl || "");
+    var getP = function(p) {
+      var m = u.match(new RegExp("[?&]" + p + "=([^&#]*)", "i"));
+      return m ? m[1] : "";
+    };
+    var idvideo = getP("idvideo");
+    if (!idvideo) {
+      var mId = u.match(/(\d{17,20})(?:-ep-\d+)?(?:[/?#]|$)/i) || u.match(/(\d{7,})/);
+      if (mId) idvideo = mId[1];
+    }
+    if (!idvideo) return "";
+    var qs = "stream=1&idvideo=" + idvideo + "&ep=" + (getP("ep") || "1");
+    var epid = getP("epid");
+    var lock = getP("lock");
+    var sv = getP("sv");
+    var eq = getP("eq");
+    if (epid) qs += "&epid=" + epid;
+    if (lock) qs += "&lock=" + lock;
+    if (sv) qs += "&sv=" + sv;
+    if (eq) qs += "&eq=" + eq;
+    return "https://example.com/?" + qs;
+  }
+
   function parseDetailResponse(html, url) {
     log("parseEmbedResponse [url]: " + url);
     try {

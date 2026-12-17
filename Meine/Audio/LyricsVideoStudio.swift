@@ -48,6 +48,8 @@ struct LyricsVideoStudioView: View {
     private enum InspectorTab: String, CaseIterable, Identifiable {
         case templates
         case media
+        case playerWidget
+        case visualizer
         case layout
         case typography
         case effects
@@ -58,6 +60,8 @@ struct LyricsVideoStudioView: View {
             switch self {
             case .templates: return "Mẫu MV"
             case .media: return "Nền & Màu"
+            case .playerWidget: return "Hình phát"
+            case .visualizer: return "Sóng nhạc"
             case .layout: return "Bố cục"
             case .typography: return "Chữ & Từ"
             case .effects: return "Hiệu ứng"
@@ -68,6 +72,8 @@ struct LyricsVideoStudioView: View {
             switch self {
             case .templates: return "sparkles.rectangle.stack"
             case .media: return "photo.on.rectangle"
+            case .playerWidget: return "opticaldisc"
+            case .visualizer: return "waveform"
             case .layout: return "square.grid.2x2"
             case .typography: return "textformat"
             case .effects: return "wand.and.stars"
@@ -97,6 +103,7 @@ struct LyricsVideoStudioView: View {
 
     @State private var project = LyricsVideoProject()
     @State private var activeTab: InspectorTab = .templates
+    @State private var canvasTarget: LyricsVideoCanvasTarget = .lyrics
     @State private var fontTarget: FontEditTarget = .global
     @State private var selectedLineID: Int? = nil
     @State private var selectedClipID: UUID? = nil
@@ -113,7 +120,9 @@ struct LyricsVideoStudioView: View {
     @State private var clipThumbnails: [UUID: UIImage] = [:]
     @State private var cachedArtworkCG: CGImage? = nil
     @State private var dragStartOffset: CGSize? = nil
+    @State private var pinchStartScale: Double? = nil
     @State private var scrubPreviewTime: Double? = nil
+    @State private var loopTrimPreview: Bool = true
 
     // Export modal & thumbnail state
     @State private var isExporting = false
@@ -224,188 +233,277 @@ struct LyricsVideoStudioView: View {
                 HapticTap.medium()
                 startExport()
             } label: {
+                let r = project.effectiveClipRange(trackDuration: trackDuration)
+                let exportLabel = project.useTrim ? "Xuất \(formatTime(r.end - r.start))" : "Xuất video"
                 HStack(spacing: 6) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.caption.weight(.bold))
-                    Text("Xuất video")
+                    Text(exportLabel)
                         .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .frame(height: 44)
+                .padding(.horizontal, 14)
+                .frame(height: 40)
                 .background(tealFill, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Xuất video hoàn chỉnh")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
-
-    // MARK: - Interactive Live Preview Stage
-
-    private var previewStage: some View {
-        GeometryReader { geo in
-            let availW = max(120, geo.size.width - 32)
-            let availH = max(120, geo.size.height - 12)
-            let ratio = project.aspect.ratio
-            let fitW = min(availW, availH * ratio)
-            let fitH = fitW / ratio
-
-            TimelineView(.periodic(from: .now, by: engine.playing ? 0.055 : 0.45)) { ctx in
-                let t = scrubPreviewTime ?? (engine.playing ? engine.currentLiveSeconds(at: ctx.date) : engine.effectiveAudioSeconds)
-                let frameImg = renderedCanvasImage(at: t, canvasSize: CGSize(width: fitW, height: fitH))
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color.black)
-                    if let frameImg {
-                        Image(uiImage: frameImg)
-                            .resizable()
-                            .scaledToFill()
-                    }
-                    // Subtle center alignment guides while dragging
-                    if dragStartOffset != nil {
-                        if abs(project.offsetX) < 0.015 {
-                            Rectangle()
-                                .fill(Color.cyan.opacity(0.7))
-                                .frame(width: 1)
-                        }
-                        if abs(project.offsetY) < 0.015 {
-                            Rectangle()
-                                .fill(Color.cyan.opacity(0.7))
-                                .frame(height: 1)
-                        }
-                    }
-                }
-                .frame(width: fitW, height: fitH)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
-                )
-                .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
-                .gesture(
-                    DragGesture(minimumDistance: 6)
-                        .onChanged { val in
-                            if dragStartOffset == nil {
-                                dragStartOffset = CGSize(width: project.offsetX, height: project.offsetY)
-                            }
-                            let base = dragStartOffset ?? .zero
-                            var nx = Double(base.width) + Double(val.translation.width / max(1, fitW))
-                            var ny = Double(base.height) + Double(val.translation.height / max(1, fitH))
-                            if abs(nx) < 0.014 { nx = 0 }
-                            if abs(ny) < 0.014 { ny = 0 }
-                            project.offsetX = min(max(nx, -0.30), 0.30)
-                            project.offsetY = min(max(ny, -0.35), 0.35)
-                        }
-                        .onEnded { _ in
-                            dragStartOffset = nil
-                            HapticTap.light()
-                        }
-                )
-                .onChange(of: t) { _, newT in
-                    let idx = LyricsVideoFrameRenderer.activeLineIndex(at: newT + project.lyricTimeOffset, in: lines, syncMode: syncMode)
-                    if idx >= 0 && idx < lines.count && fontTarget != .selectedLine && fontTarget != .keyword {
-                        selectedLineID = lines[idx].id
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(minHeight: 230, maxHeight: 390)
-    }
-
-    // MARK: - Compact Transport & Karaoke Toggle Strip
-
-    private var transportStrip: some View {
-        HStack(spacing: 10) {
-            Button {
-                HapticTap.medium()
-                engine.toggle()
-            } label: {
-                Image(systemName: engine.playing ? "pause.fill" : "play.fill")
-                    .font(.body.weight(.bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .background(Color.white.opacity(0.12), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(engine.playing ? "Tạm dừng xem trước" : "Phát xem trước")
-
-            Text(formatTime(currentPreviewTime))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
-                .monospacedDigit()
-                .frame(width: 40, alignment: .trailing)
-
-            Slider(
-                value: Binding(
-                    get: { currentPreviewTime },
-                    set: { scrubPreviewTime = $0 }
-                ),
-                in: 0...trackDuration,
-                onEditingChanged: { editing in
-                    if !editing, let target = scrubPreviewTime {
-                        onSeek(target)
-                        scrubPreviewTime = nil
-                    }
-                }
-            )
-            .tint(tealFill)
-
-            Text(formatTime(trackDuration))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.55))
-                .monospacedDigit()
-                .frame(width: 40, alignment: .leading)
-
-            Button {
-                HapticTap.selection()
-                toggleStudioVocalRemoval()
-            } label: {
-                Image(systemName: project.vocalRemovalEnabled ? "mic.slash.fill" : "mic")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(project.vocalRemovalEnabled ? .white : .white.opacity(0.75))
-                    .frame(width: 44, height: 44)
-                    .background(project.vocalRemovalEnabled ? tealFill : Color.white.opacity(0.10), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(project.vocalRemovalEnabled ? "Đang tắt tiếng ca sĩ (Karaoke)" : "Bật tắt tiếng ca sĩ (Karaoke)")
-        }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
     }
 
-    // MARK: - 6-Tab Bottom Inspector
+    // MARK: - Interactive Live Preview Stage (Drag + Pinch-to-Zoom on Lời / Hình phát / Sóng nhạc)
 
-    private var inspectorTabBar: some View {
-        HStack(spacing: 2) {
-            ForEach(InspectorTab.allCases) { tab in
-                let active = (activeTab == tab)
+    private var activeCanvasOffset: (x: Double, y: Double) {
+        switch canvasTarget {
+        case .lyrics: return (project.offsetX, project.offsetY)
+        case .playerWidget: return (project.trackCardOffsetX, project.trackCardOffsetY)
+        case .visualizer: return (project.visualizerOffsetX, project.visualizerOffsetY)
+        }
+    }
+
+    private var activeCanvasScale: Double {
+        switch canvasTarget {
+        case .lyrics: return project.lyricsScale
+        case .playerWidget: return project.trackCardScale
+        case .visualizer: return project.visualizerScale
+        }
+    }
+
+    private var previewStage: some View {
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                let availW = max(120, geo.size.width - 28)
+                let availH = max(110, geo.size.height - 6)
+                let ratio = project.aspect.ratio
+                let fitW = min(availW, availH * ratio)
+                let fitH = fitW / ratio
+
+                TimelineView(.periodic(from: .now, by: engine.playing ? 0.055 : 0.45)) { ctx in
+                    let t = scrubPreviewTime ?? (engine.playing ? engine.currentLiveSeconds(at: ctx.date) : engine.effectiveAudioSeconds)
+                    let frameImg = renderedCanvasImage(at: t, canvasSize: CGSize(width: fitW, height: fitH))
+                    let off = activeCanvasOffset
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.black)
+                        if let frameImg {
+                            Image(uiImage: frameImg)
+                                .resizable()
+                                .scaledToFill()
+                        }
+                        if dragStartOffset != nil {
+                            if abs(off.x) < 0.015 {
+                                Rectangle().fill(Color.cyan.opacity(0.75)).frame(width: 1)
+                            }
+                            if abs(off.y) < 0.015 {
+                                Rectangle().fill(Color.cyan.opacity(0.75)).frame(height: 1)
+                            }
+                        }
+                        if dragStartOffset != nil || pinchStartScale != nil {
+                            VStack {
+                                Text("\(canvasTarget.title) · \(String(format: "%.2f×", activeCanvasScale)) · \(Int(off.x * 100))%, \(Int(off.y * 100))%")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.black.opacity(0.72), in: Capsule())
+                                    .padding(.top, 8)
+                                Spacer()
+                            }
+                        }
+                    }
+                    .frame(width: fitW, height: fitH)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                    )
+                    .shadow(color: .black.opacity(0.5), radius: 16, y: 6)
+                    .gesture(canvasDragGesture(fitW: fitW, fitH: fitH))
+                    .simultaneousGesture(canvasPinchGesture)
+                    .onChange(of: t) { _, newT in
+                        if engine.playing && project.useTrim && loopTrimPreview && scrubPreviewTime == nil {
+                            let r = project.effectiveClipRange(trackDuration: trackDuration)
+                            if newT >= r.end - 0.08 {
+                                onSeek(r.start)
+                                return
+                            }
+                        }
+                        let idx = LyricsVideoFrameRenderer.activeLineIndex(at: newT + project.lyricTimeOffset, in: lines, syncMode: syncMode)
+                        if idx >= 0 && idx < lines.count && fontTarget != .selectedLine && fontTarget != .keyword {
+                            selectedLineID = lines[idx].id
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(minHeight: 190, maxHeight: 330)
+
+            canvasTargetPickerBar
+        }
+    }
+
+    private func canvasDragGesture(fitW: CGFloat, fitH: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 5)
+            .onChanged { val in
+                if dragStartOffset == nil {
+                    let o = activeCanvasOffset
+                    dragStartOffset = CGSize(width: o.x, height: o.y)
+                }
+                let base = dragStartOffset ?? .zero
+                var nx = Double(base.width) + Double(val.translation.width / max(1, fitW))
+                var ny = Double(base.height) + Double(val.translation.height / max(1, fitH))
+                if abs(nx) < 0.014 { nx = 0 }
+                if abs(ny) < 0.014 { ny = 0 }
+                switch canvasTarget {
+                case .lyrics:
+                    project.offsetX = min(max(nx, -0.35), 0.35)
+                    project.offsetY = min(max(ny, -0.35), 0.35)
+                case .playerWidget:
+                    project.trackCardOffsetX = min(max(nx, -0.45), 0.45)
+                    project.trackCardOffsetY = min(max(ny, -0.45), 0.45)
+                case .visualizer:
+                    project.visualizerOffsetX = min(max(nx, -0.45), 0.45)
+                    project.visualizerOffsetY = min(max(ny, -0.45), 0.45)
+                }
+            }
+            .onEnded { _ in
+                dragStartOffset = nil
+                if canvasTarget == .lyrics && project.batchSync.autoSyncEnabled && project.batchSync.syncPosition {
+                    project.applyBatchSync(fromLineID: nil, options: LyricsVideoBatchSyncOptions(autoSyncEnabled: true, syncPosition: true, syncFontSize: false, syncFontFamily: false, syncColors: false, syncMotionAndFill: false))
+                }
+                HapticTap.light()
+            }
+    }
+
+    private var canvasPinchGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { val in
+                if pinchStartScale == nil {
+                    pinchStartScale = activeCanvasScale
+                }
+                let start = pinchStartScale ?? 1.0
+                let scaled = start * Double(val.magnification)
+                switch canvasTarget {
+                case .lyrics:
+                    project.lyricsScale = min(max(scaled, 0.45), 2.2)
+                case .playerWidget:
+                    project.trackCardScale = min(max(scaled, 0.40), 2.2)
+                case .visualizer:
+                    project.visualizerScale = min(max(scaled, 0.40), 2.4)
+                }
+            }
+            .onEnded { _ in
+                pinchStartScale = nil
+                HapticTap.light()
+            }
+    }
+
+    private var canvasTargetPickerBar: some View {
+        HStack(spacing: 6) {
+            Text("Kéo / chụm:")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.48))
+            ForEach(LyricsVideoCanvasTarget.allCases) { target in
+                let sel = (canvasTarget == target)
                 Button {
                     HapticTap.selection()
-                    activeTab = tab
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: tab.symbol)
-                            .font(.caption.weight(active ? .bold : .medium))
-                        Text(tab.title)
-                            .font(.system(size: 10, weight: active ? .semibold : .regular))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                    canvasTarget = target
+                    if target == .playerWidget && (!project.showTrackInfo || project.trackCardStyle == .none) {
+                        project.showTrackInfo = true
+                        if project.trackCardStyle == .none { project.trackCardStyle = .vinyl }
+                    } else if target == .visualizer && !project.showVisualizer {
+                        project.showVisualizer = true
                     }
-                    .foregroundStyle(active ? .white : .white.opacity(0.56))
-                    .frame(maxWidth: .infinity, minHeight: 50)
-                    .background(
-                        active ? tealFill.opacity(0.32) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: target.symbol).font(.system(size: 10, weight: .semibold))
+                        Text(target.title).font(.system(size: 10, weight: sel ? .bold : .medium))
+                    }
+                    .foregroundStyle(sel ? .white : .white.opacity(0.62))
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(sel ? tealFill.opacity(0.85) : Color.white.opacity(0.08), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 6)
+        .padding(.bottom, 2)
+    }
+
+    // MARK: - CapCut-Minimalist Trim & Lyric Timeline
+
+    private var transportStrip: some View {
+        LyricsVideoTimelineView(
+            project: $project,
+            selectedLineID: $selectedLineID,
+            scrubPreviewTime: $scrubPreviewTime,
+            loopTrimPreview: $loopTrimPreview,
+            lines: lines,
+            trackDuration: trackDuration,
+            currentTime: currentPreviewTime,
+            isPlaying: engine.playing,
+            tealFill: tealFill,
+            onTogglePlay: {
+                if !engine.playing && project.useTrim {
+                    let r = project.effectiveClipRange(trackDuration: trackDuration)
+                    if currentPreviewTime < r.start || currentPreviewTime >= r.end - 0.15 {
+                        onSeek(r.start)
+                    }
+                }
+                engine.toggle()
+            },
+            onSeek: { t in onSeek(t) },
+            onSelectLine: { line in
+                selectedLineID = line.id
+                fontTarget = .selectedLine
+                onSeek(max(0, line.time - project.lyricTimeOffset + 0.05))
+            },
+            onToggleVocalRemoval: { toggleStudioVocalRemoval() }
+        )
+    }
+
+    // MARK: - 8-Tab CapCut-Minimalist Bottom Inspector
+
+    private var inspectorTabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(InspectorTab.allCases) { tab in
+                    let active = (activeTab == tab)
+                    Button {
+                        HapticTap.selection()
+                        activeTab = tab
+                        switch tab {
+                        case .playerWidget: canvasTarget = .playerWidget
+                        case .visualizer: canvasTarget = .visualizer
+                        case .layout, .typography: canvasTarget = .lyrics
+                        default: break
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: tab.symbol)
+                                .font(.caption.weight(active ? .bold : .medium))
+                            Text(tab.title)
+                                .font(.system(size: 10, weight: active ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(active ? .white : .white.opacity(0.56))
+                        .frame(minWidth: 58, minHeight: 46)
+                        .padding(.horizontal, 6)
+                        .background(
+                            active ? tealFill.opacity(0.32) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+        }
         .background(panelBG)
         .overlay(alignment: .top) {
             Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5)
@@ -420,6 +518,10 @@ struct LyricsVideoStudioView: View {
                     LyricsVideoTemplatesPanel(project: $project, tealFill: tealFill)
                 case .media:
                     mediaInspector
+                case .playerWidget:
+                    LyricsVideoPlayerWidgetPanel(project: $project, tealFill: tealFill)
+                case .visualizer:
+                    LyricsVideoVisualizerPanel(project: $project, tealFill: tealFill)
                 case .layout:
                     layoutInspector
                 case .typography:
@@ -441,10 +543,10 @@ struct LyricsVideoStudioView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 300)
+        .frame(height: 256)
         .background(panelBG)
     }
 
@@ -712,11 +814,13 @@ struct LyricsVideoStudioView: View {
                     HapticTap.light()
                     project.offsetX = 0
                     project.offsetY = 0
+                    project.lyricsScale = 1.0
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.cyan)
                 .frame(minHeight: 44)
             }
+            studioSlider(title: "Phóng to / nhỏ khối lời", value: $project.lyricsScale, range: 0.45...2.2, valueText: "\(Int(round(project.lyricsScale * 100)))%")
             studioSlider(title: "Vị trí dọc (Y)", value: $project.offsetY, range: -0.35...0.35, valueText: "\(Int(project.offsetY * 100))%")
             studioSlider(title: "Vị trí ngang (X)", value: $project.offsetX, range: -0.35...0.35, valueText: "\(Int(project.offsetX * 100))%")
             studioSlider(title: "Xoay khối chữ (Z)", value: $project.rotationZDeg, range: -20...20, valueText: String(format: "%.1f°", project.rotationZDeg))
@@ -834,6 +938,7 @@ struct LyricsVideoStudioView: View {
 
         if fontTarget == .global || fontTarget == .selectedLine {
             let activeStyle = currentEditingFontStyle
+            LyricsVideoBatchSyncSection(project: $project, selectedLineID: selectedLineID, tealFill: tealFill)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     sectionTitle(fontTarget == .selectedLine ? "Tuỳ chỉnh riêng cho câu đang chọn" : "Tuỳ chỉnh kiểu chữ")
@@ -1227,9 +1332,12 @@ struct LyricsVideoStudioView: View {
                         .foregroundStyle(.green)
                     Text("Xuất video thành công")
                         .font(.title3.weight(.bold))
-                    Text("\(project.aspect.title) · \(project.resolution.title)\(project.vocalRemovalEnabled ? " · Đã tắt tiếng ca sĩ" : "")")
+                    let clipR = project.effectiveClipRange(trackDuration: trackDuration)
+                    let trimTag = project.useTrim ? " · Đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))" : ""
+                    Text("\(project.aspect.title) · \(project.resolution.title)\(trimTag)\(project.vocalRemovalEnabled ? " · Đã tắt tiếng ca sĩ" : "")")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                     VStack(spacing: 10) {
                         Button {
                             Task {
@@ -1280,6 +1388,13 @@ struct LyricsVideoStudioView: View {
                     Text("\(Int(exportProgress * 100))%")
                         .font(.title2.weight(.bold))
                         .monospacedDigit()
+                    if project.useTrim {
+                        let clipR = project.effectiveClipRange(trackDuration: trackDuration)
+                        Text("Đang xuất đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                     Text(exportStatus)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -1390,6 +1505,9 @@ struct LyricsVideoStudioView: View {
             ov.fontChoice = id
             ov.weight = defaultWeight
             project.lineOverrides[sid] = ov
+            if project.batchSync.autoSyncEnabled {
+                project.applyBatchSync(fromLineID: sid)
+            }
         case .keyword:
             project.keywordFontChoice = id
             if project.keywordMode == .off { project.keywordMode = .longestWord }
@@ -1414,6 +1532,9 @@ struct LyricsVideoStudioView: View {
                 ov.tracking = merged.tracking == project.baseFont.tracking ? nil : merged.tracking
                 ov.strokeWidth = merged.strokeWidth == project.baseFont.strokeWidth ? nil : merged.strokeWidth
                 project.lineOverrides[sid] = ov.isEmpty ? nil : ov
+                if project.batchSync.autoSyncEnabled {
+                    project.applyBatchSync(fromLineID: sid)
+                }
             } else {
                 mutate(&project.baseFont, newValue)
             }

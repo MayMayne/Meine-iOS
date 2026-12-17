@@ -539,6 +539,21 @@ function parseMovieDetail(html, url) {
 // ===== HÀM TẠO KHỐI CHI TIẾT PHIM END ======
 
 // ===== HÀM TẠO XỬ LÝ STREAM PHIM BEGIN ======
+function getStreamLink(epUrl) {
+    var u = String(epUrl || "");
+    var idM = u.match(/[?&]idvideo=([^&#]+)/i) || u.match(/-(\d+)(?:-ep-\d+)?(?:[?#]|$)/);
+    if (!idM || !idM[1]) return "";
+    var epM = u.match(/[?&]ep=([^&#]+)/i);
+    var svM = u.match(/[?&]sv=([^&#]+)/i);
+    var eqM = u.match(/[?&]eq=([^&#]+)/i);
+    return "https://example.com/?stream=1&idvideo=" + encodeURIComponent(decodeURIComponent(idM[1]))
+      + "&ep=" + encodeURIComponent(epM ? decodeURIComponent(epM[1]) : "1")
+      + "&sv=" + encodeURIComponent(svM ? decodeURIComponent(svM[1]) : "1")
+      + "&eq=" + encodeURIComponent(eqM ? decodeURIComponent(eqM[1]) : "1")
+      + (u.indexOf("join=full") > -1 ? "&join=full" : "")
+      + (u.indexOf("clear=true") > -1 ? "&clear=true" : "");
+}
+
 {
  function parseDetailResponse(html, url) {
     log("parseDetailResponse [url]: " + url); 
@@ -579,6 +594,7 @@ function parseMovieDetail(html, url) {
   
       var response = httpRequest(stream, {
         method: "GET",
+        timeout: 8,
         headers: {
           "Accept": "application/json",
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",

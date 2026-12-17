@@ -1651,7 +1651,7 @@ enum HentaiParkUpstreamEngine {
                     subtitle: work.subtitle,
                     kind: kind,
                     symbol: kind.symbol,
-                    streamURL: (kind == .cinema || kind == .music) ? directMedia : nil,
+                    streamURL: (kind == .cinema || kind == .music || kind == .shorts || kind == .shortFilm) ? directMedia : nil,
                     coverURL: cover,
                     backdropURL: work.backdropURL,
                     synopsis: synopsis,

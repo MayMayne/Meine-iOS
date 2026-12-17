@@ -30,12 +30,13 @@
       "name": "HuangGuoAI",
       "author": "ustaezav",
       "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/huangguoai.zip",
-      "version": 1,
+      "version": 2,
       "source": "https://huangguoai.com",
       "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/icon.png",
       "description": "Xem AI short drama HuangGuo.",
       "type": "short",
-      "locale": "zh_CN"
+      "locale": "zh_CN",
+      "tag": "nsfw"
     },
     {
       "name": "FQ Video",
@@ -63,7 +64,7 @@
       "name": "2048AI",
       "author": "ustaezav",
       "path": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/2048ai.zip",
-      "version": 4,
+      "version": 5,
       "source": "https://2048ai.vip",
       "icon": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/2048ai/icon.png",
       "description": "Xem short drama và video AI từ 2048AI.",

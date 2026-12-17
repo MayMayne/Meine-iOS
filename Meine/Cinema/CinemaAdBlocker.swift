@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -144,6 +145,7 @@ enum HLSAdCleaner {
         _ raw: String,
         baseURL: URL,
         proxySubtitles: Bool = false,
+        preferredFirstVariant: URL? = nil,
         proxyURLBuilder: (URL) -> URL
     ) -> String {
         let lines = raw
@@ -155,11 +157,14 @@ enum HLSAdCleaner {
         var out: [String] = []
         out.reserveCapacity(lines.count)
         var expectVariantURL = false
+        var variantStartIndex: Int? = nil
+        var variantRanges: [(range: Range<Int>, originalURL: URL?)] = []
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("#EXT-X-STREAM-INF") {
                 expectVariantURL = true
+                variantStartIndex = out.count
                 out.append(trimmed)
                 continue
             }
@@ -173,14 +178,46 @@ enum HLSAdCleaner {
             }
             if expectVariantURL && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
                 expectVariantURL = false
-                if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL {
+                let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
+                if let resolved {
                     out.append(proxyURLBuilder(resolved).absoluteString)
                 } else {
                     out.append(trimmed)
                 }
+                if let start = variantStartIndex {
+                    variantRanges.append((start..<out.count, resolved))
+                    variantStartIndex = nil
+                }
                 continue
             }
             out.append(line)
+        }
+
+        if let preferred = preferredFirstVariant, variantRanges.count > 1 {
+            let prefReal = (MeineHLSResourceLoader.decodeOriginalURL(from: preferred) ?? preferred).absoluteString
+            if let matchIdx = variantRanges.firstIndex(where: { entry in
+                guard let u = entry.originalURL else { return false }
+                let real = (MeineHLSResourceLoader.decodeOriginalURL(from: u) ?? u).absoluteString
+                return u.absoluteString == preferred.absoluteString || real == prefReal
+            }), matchIdx > 0 {
+                var blocks = variantRanges.map { Array(out[$0.range]) }
+                let chosen = blocks.remove(at: matchIdx)
+                blocks.insert(chosen, at: 0)
+                var reordered: [String] = []
+                reordered.reserveCapacity(out.count)
+                var cursor = 0
+                for (i, entry) in variantRanges.enumerated() {
+                    if cursor < entry.range.lowerBound {
+                        reordered.append(contentsOf: out[cursor..<entry.range.lowerBound])
+                    }
+                    reordered.append(contentsOf: blocks[i])
+                    cursor = entry.range.upperBound
+                }
+                if cursor < out.count {
+                    reordered.append(contentsOf: out[cursor..<out.count])
+                }
+                return reordered.joined(separator: "\n")
+            }
         }
         return out.joined(separator: "\n")
     }
@@ -1008,8 +1045,240 @@ enum HLSPlaylistSegmentTableParser {
     }
 }
 
-/// Bounded in-memory hot cache for HLS AES-128 keys and leading / `N+1` lookahead media segments.
-/// Eliminates cold CDN round-trips on startup and inter-segment transitions while strictly capping RAM at 20 segments / 48 MB.
+/// Persistent 400 MB LRU disk cache for Shorts VOD HLS segments (`Library/Caches/MeineShortsHLSCache/`, 24h TTL).
+/// Stores raw segment bytes unmodified (preserving AES-128 / SAMPLE-AES CBC alignment) keyed by canonical URL (ephemeral auth params stripped).
+final class ShortsHLSDiskCache: @unchecked Sendable {
+    static let shared = ShortsHLSDiskCache()
+    static let maxDiskBytes: Int64 = 400 * 1024 * 1024
+    static let ttlSeconds: TimeInterval = 24 * 3600
+    private static let maxPendingWriteBytes: Int = 64 * 1024 * 1024
+
+    private struct PendingEntry {
+        let token: UUID
+        let data: Data
+        let contentType: String?
+        let fetchedAt: Date
+    }
+
+    private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "app.meine.shorts.hls.disk", qos: .utility)
+    private var pendingWrites: [String: PendingEntry] = [:]
+    private var pendingBytes: Int = 0
+    private var writesSincePrune: Int = 0
+    private let folderURL: URL
+
+    init(folderURL: URL? = nil) {
+        if let folderURL {
+            self.folderURL = folderURL
+        } else {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            self.folderURL = base.appendingPathComponent("MeineShortsHLSCache", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: self.folderURL, withIntermediateDirectories: true)
+    }
+
+    private static func hashKey(_ canonicalKey: String) -> String {
+        let digest = SHA256.hash(data: Data(canonicalKey.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func segURL(for hash: String) -> URL {
+        folderURL.appendingPathComponent("\(hash).seg")
+    }
+
+    private func metaURL(for hash: String) -> URL {
+        folderURL.appendingPathComponent("\(hash).meta")
+    }
+
+    func contains(canonicalKey: String) -> Bool {
+        let hash = Self.hashKey(canonicalKey)
+        let now = Date()
+        let inPending: Bool? = lock.withLock {
+            guard let p = pendingWrites[hash] else { return nil }
+            if now.timeIntervalSince(p.fetchedAt) <= Self.ttlSeconds {
+                return true
+            }
+            pendingBytes = max(0, pendingBytes - p.data.count)
+            pendingWrites.removeValue(forKey: hash)
+            return false
+        }
+        if let inPending { return inPending }
+
+        let sURL = segURL(for: hash)
+        let mURL = metaURL(for: hash)
+        guard FileManager.default.fileExists(atPath: sURL.path),
+              let metaText = try? String(contentsOf: mURL, encoding: .utf8),
+              let firstLine = metaText.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first,
+              let epoch = TimeInterval(firstLine.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return false
+        }
+        return now.timeIntervalSince1970 - epoch <= Self.ttlSeconds
+    }
+
+    func read(canonicalKey: String) -> (data: Data, contentType: String?, fetchedAt: Date)? {
+        let hash = Self.hashKey(canonicalKey)
+        let now = Date()
+        let pendingHit: (data: Data, contentType: String?, fetchedAt: Date)? = lock.withLock {
+            guard let p = pendingWrites[hash] else { return nil }
+            if now.timeIntervalSince(p.fetchedAt) <= Self.ttlSeconds {
+                return (p.data, p.contentType, p.fetchedAt)
+            }
+            pendingBytes = max(0, pendingBytes - p.data.count)
+            pendingWrites.removeValue(forKey: hash)
+            return nil
+        }
+        if let pendingHit { return pendingHit }
+
+        let sURL = segURL(for: hash)
+        let mURL = metaURL(for: hash)
+        guard let metaText = try? String(contentsOf: mURL, encoding: .utf8),
+              let data = try? Data(contentsOf: sURL),
+              !data.isEmpty else {
+            return nil
+        }
+        let parts = metaText.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first,
+              let epoch = TimeInterval(first.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        if now.timeIntervalSince1970 - epoch > Self.ttlSeconds {
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                try? FileManager.default.removeItem(at: sURL)
+                try? FileManager.default.removeItem(at: mURL)
+                _ = self
+            }
+            return nil
+        }
+        let ctRaw = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let ct = ctRaw.isEmpty ? nil : ctRaw
+        ioQueue.async {
+            var mutableURL = sURL
+            var rv = URLResourceValues()
+            rv.contentModificationDate = now
+            try? mutableURL.setResourceValues(rv)
+        }
+        return (data, ct, Date(timeIntervalSince1970: epoch))
+    }
+
+    func writeAsync(canonicalKey: String, data: Data, contentType: String?, fetchedAt: Date = Date()) {
+        guard !data.isEmpty, Int64(data.count) <= Self.maxDiskBytes else { return }
+        let hash = Self.hashKey(canonicalKey)
+        let token = UUID()
+        lock.withLock {
+            if let old = pendingWrites.removeValue(forKey: hash) {
+                pendingBytes = max(0, pendingBytes - old.data.count)
+            }
+            if pendingBytes + data.count <= Self.maxPendingWriteBytes {
+                pendingWrites[hash] = PendingEntry(token: token, data: data, contentType: contentType, fetchedAt: fetchedAt)
+                pendingBytes += data.count
+            }
+        }
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: self.folderURL.path) {
+                try? fm.createDirectory(at: self.folderURL, withIntermediateDirectories: true)
+            }
+            let sURL = self.segURL(for: hash)
+            let mURL = self.metaURL(for: hash)
+            let metaPayload = "\(fetchedAt.timeIntervalSince1970)\n\(contentType ?? "")"
+            try? data.write(to: sURL, options: .atomic)
+            try? metaPayload.write(to: mURL, atomically: true, encoding: .utf8)
+            self.lock.withLock {
+                if let cur = self.pendingWrites[hash], cur.token == token {
+                    self.pendingBytes = max(0, self.pendingBytes - cur.data.count)
+                    self.pendingWrites.removeValue(forKey: hash)
+                }
+            }
+            self.writesSincePrune += 1
+            if self.writesSincePrune >= 16 {
+                self.writesSincePrune = 0
+                self.pruneOnQueue()
+            }
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            pendingWrites.removeAll()
+            pendingBytes = 0
+        }
+        ioQueue.sync {
+            let fm = FileManager.default
+            try? fm.removeItem(at: folderURL)
+            try? fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
+            writesSincePrune = 0
+        }
+    }
+
+    private func pruneOnQueue() {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
+        guard let urls = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: keys) else { return }
+        let nowEpoch = Date().timeIntervalSince1970
+
+        struct Pair {
+            var seg: URL?
+            var meta: URL?
+            var size: Int64 = 0
+            var modified: Date = .distantPast
+            var expired: Bool = false
+        }
+
+        var pairs: [String: Pair] = [:]
+        var totalBytes: Int64 = 0
+        for u in urls {
+            guard let vals = try? u.resourceValues(forKeys: Set(keys)), vals.isRegularFile == true else { continue }
+            let sz = Int64(vals.fileSize ?? 0)
+            let mod = vals.contentModificationDate ?? .distantPast
+            let ext = u.pathExtension
+            let stem = u.deletingPathExtension().lastPathComponent
+            var rec = pairs[stem] ?? Pair()
+            if ext == "seg" {
+                rec.seg = u
+                rec.modified = max(rec.modified, mod)
+            } else if ext == "meta" {
+                rec.meta = u
+                if let text = try? String(contentsOf: u, encoding: .utf8),
+                   let first = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first,
+                   let epoch = TimeInterval(first.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   nowEpoch - epoch > Self.ttlSeconds {
+                    rec.expired = true
+                }
+            }
+            rec.size += sz
+            totalBytes += sz
+            pairs[stem] = rec
+        }
+
+        var survivors: [Pair] = []
+        survivors.reserveCapacity(pairs.count)
+        for rec in pairs.values {
+            if rec.expired || rec.seg == nil || rec.meta == nil {
+                if let s = rec.seg { try? fm.removeItem(at: s) }
+                if let m = rec.meta { try? fm.removeItem(at: m) }
+                totalBytes = max(0, totalBytes - rec.size)
+            } else {
+                survivors.append(rec)
+            }
+        }
+
+        guard totalBytes > Self.maxDiskBytes else { return }
+        let target = Int64(Double(Self.maxDiskBytes) * 0.80)
+        for rec in survivors.sorted(by: { $0.modified < $1.modified }) {
+            guard totalBytes > target else { break }
+            if let s = rec.seg { try? fm.removeItem(at: s) }
+            if let m = rec.meta { try? fm.removeItem(at: m) }
+            totalBytes = max(0, totalBytes - rec.size)
+        }
+    }
+}
+
+/// Bounded in-memory hot cache for HLS AES-128 keys and leading / `N+1` lookahead media segments,
+/// paired with `ShortsHLSDiskCache` (400 MB LRU, 24h TTL) for opt-in Shorts VOD replay persistence.
+/// RAM tier caps at 64 segments / 64 MB; thermal pressure trims RAM only without wiping disk replay entries.
 final class HLSHotSegmentCache: @unchecked Sendable {
     static let shared = HLSHotSegmentCache()
 
@@ -1024,18 +1293,52 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         case inFlight(Task<CachedSegment?, Never>)
     }
 
-    static let maxSegments = 20
-    static let maxTotalBytes = 48 * 1024 * 1024
-    static let maxSingleSegmentBytes = 5 * 1024 * 1024
+    static let maxSegments = 64
+    static let maxTotalBytes = 64 * 1024 * 1024
+    static let maxSingleSegmentBytes = 16 * 1024 * 1024
     static let segmentTTL: TimeInterval = 90.0
     static let keyTTL: TimeInterval = 600.0
     static let maxKeys = 64
+
+    private static let ephemeralQueryParams: Set<String> = [
+        "auth_key", "token", "sign", "sig", "signature",
+        "expires", "expire", "exp", "e",
+        "hdnts", "policy", "timestamp", "ts",
+        "key", "auth", "st", "h", "t", "md5"
+    ]
+
+    /// Canonicalizes an HLS segment URL by stripping ephemeral signed query params while keeping
+    /// non-auth identity params (`u`, `id`, `seg`, `index`, `range`, `url`, etc.) intact and deterministically ordered.
+    static func canonicalSegmentKey(for url: URL) -> String {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString
+        }
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        comps.fragment = nil
+        if let items = comps.percentEncodedQueryItems, !items.isEmpty {
+            let kept = items
+                .filter { item in
+                    let decodedName = (item.name.removingPercentEncoding ?? item.name).lowercased()
+                    return !ephemeralQueryParams.contains(decodedName)
+                }
+                .sorted { lhs, rhs in
+                    if lhs.name != rhs.name { return lhs.name < rhs.name }
+                    return (lhs.value ?? "") < (rhs.value ?? "")
+                }
+            comps.percentEncodedQueryItems = kept.isEmpty ? nil : kept
+        } else {
+            comps.percentEncodedQueryItems = nil
+        }
+        return comps.string ?? url.absoluteString
+    }
 
     private let lock = NSLock()
     private var segments: [String: CachedSegment] = [:]
     private var lruOrder: [String] = []
     private var totalBytes: Int = 0
     private var inFlightSegments: [String: Task<CachedSegment?, Never>] = [:]
+    private var inFlightPersistKeys: Set<String> = []
 
     private var keyCache: [String: (data: Data, fetchedAt: Date)] = [:]
     private var inFlightKeys: [String: Task<Data?, Never>] = [:]
@@ -1141,12 +1444,53 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         }
     }
 
-    // MARK: - Hot Segment Cache
+    // MARK: - Hot Segment Cache (RAM + Opt-In Disk Tier)
 
-    func lookupCachedOrInFlight(for url: URL) -> SegmentLookup? {
+    func hasCachedOrDiskSegment(for url: URL) -> Bool {
         let key = url.absoluteString
         let now = Date()
-        return lock.withLock {
+        let inRAM: Bool = lock.withLock {
+            if let hit = segments[key], now.timeIntervalSince(hit.fetchedAt) <= Self.segmentTTL {
+                return true
+            }
+            return inFlightSegments[key] != nil
+        }
+        if inRAM { return true }
+        return ShortsHLSDiskCache.shared.contains(canonicalKey: Self.canonicalSegmentKey(for: url))
+    }
+
+    func segment(for url: URL, checkDisk: Bool = true) -> CachedSegment? {
+        let key = url.absoluteString
+        let now = Date()
+        let ramHit: CachedSegment? = lock.withLock {
+            if let hit = segments[key] {
+                if now.timeIntervalSince(hit.fetchedAt) <= Self.segmentTTL {
+                    if let idx = lruOrder.firstIndex(of: key) {
+                        lruOrder.remove(at: idx)
+                    }
+                    lruOrder.append(key)
+                    return hit
+                } else {
+                    segments.removeValue(forKey: key)
+                    totalBytes = max(0, totalBytes - hit.data.count)
+                    lruOrder.removeAll { $0 == key }
+                }
+            }
+            return nil
+        }
+        if let ramHit { return ramHit }
+        guard checkDisk else { return nil }
+        let canon = Self.canonicalSegmentKey(for: url)
+        guard let diskHit = ShortsHLSDiskCache.shared.read(canonicalKey: canon) else { return nil }
+        let promoted = CachedSegment(data: diskHit.data, contentType: diskHit.contentType, fetchedAt: now)
+        storeEntry(key: key, entry: promoted)
+        return promoted
+    }
+
+    func lookupCachedOrInFlight(for url: URL, checkDisk: Bool = true) -> SegmentLookup? {
+        let key = url.absoluteString
+        let now = Date()
+        let ramOrInFlight: SegmentLookup? = lock.withLock {
             if let hit = segments[key] {
                 if now.timeIntervalSince(hit.fetchedAt) <= Self.segmentTTL {
                     if let idx = lruOrder.firstIndex(of: key) {
@@ -1165,31 +1509,61 @@ final class HLSHotSegmentCache: @unchecked Sendable {
             }
             return nil
         }
+        if let ramOrInFlight { return ramOrInFlight }
+        guard checkDisk else { return nil }
+        let canon = Self.canonicalSegmentKey(for: url)
+        guard let diskHit = ShortsHLSDiskCache.shared.read(canonicalKey: canon) else { return nil }
+        let promoted = CachedSegment(data: diskHit.data, contentType: diskHit.contentType, fetchedAt: now)
+        storeEntry(key: key, entry: promoted)
+        return .cached(promoted)
     }
 
-    func prewarmSegment(url: URL, allowInLowPowerMode: Bool = false) {
+    func prewarmSegment(url: URL, allowInLowPowerMode: Bool = false, persistToDisk: Bool = false) {
         if ThermalGovernor.currentTier == .critical { return }
         if !allowInLowPowerMode && ProcessInfo.processInfo.isLowPowerModeEnabled { return }
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
         let host = url.host?.lowercased() ?? ""
         if host == "127.0.0.1" || host == "localhost" { return }
         let key = url.absoluteString
+        let canonKey = Self.canonicalSegmentKey(for: url)
         let now = Date()
 
         lock.lock()
         if let hit = segments[key], now.timeIntervalSince(hit.fetchedAt) <= Self.segmentTTL {
             lock.unlock()
+            if persistToDisk && !ShortsHLSDiskCache.shared.contains(canonicalKey: canonKey) {
+                ShortsHLSDiskCache.shared.writeAsync(canonicalKey: canonKey, data: hit.data, contentType: hit.contentType, fetchedAt: hit.fetchedAt)
+            }
             return
         }
-        if inFlightSegments[key] != nil || inFlightSegments.count >= 8 {
+        if inFlightSegments[key] != nil {
+            if persistToDisk { inFlightPersistKeys.insert(key) }
             lock.unlock()
             return
         }
+        if inFlightSegments.count >= 8 {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        if persistToDisk && ShortsHLSDiskCache.shared.contains(canonicalKey: canonKey) {
+            return
+        }
+
+        lock.lock()
+        if inFlightSegments[key] != nil || inFlightSegments.count >= 8 {
+            if persistToDisk && inFlightSegments[key] != nil { inFlightPersistKeys.insert(key) }
+            lock.unlock()
+            return
+        }
+        if persistToDisk { inFlightPersistKeys.insert(key) }
         let task = Task.detached(priority: .userInitiated) { [weak self] () -> CachedSegment? in
             guard let self else { return nil }
             defer {
                 self.lock.withLock {
                     _ = self.inFlightSegments.removeValue(forKey: key)
+                    self.inFlightPersistKeys.remove(key)
                 }
             }
             var req = URLRequest(url: url)
@@ -1204,6 +1578,7 @@ final class HLSHotSegmentCache: @unchecked Sendable {
             guard let (data, resp) = try? await self.session.data(for: req),
                   let http = resp as? HTTPURLResponse,
                   http.statusCode == 200,
+                  http.value(forHTTPHeaderField: "Content-Range") == nil,
                   data.count >= 188,
                   data.count <= Self.maxSingleSegmentBytes else {
                 return nil
@@ -1214,16 +1589,28 @@ final class HLSHotSegmentCache: @unchecked Sendable {
             }
             let entry = CachedSegment(data: data, contentType: ct, fetchedAt: Date())
             self.storeEntry(key: key, entry: entry)
+            let shouldPersist: Bool = persistToDisk || self.lock.withLock { self.inFlightPersistKeys.contains(key) }
+            if shouldPersist {
+                ShortsHLSDiskCache.shared.writeAsync(canonicalKey: canonKey, data: data, contentType: ct, fetchedAt: entry.fetchedAt)
+            }
             return entry
         }
         inFlightSegments[key] = task
         lock.unlock()
     }
 
-    func storeSegmentDirect(url: URL, data: Data, contentType: String? = "video/mp2t") {
+    func storeSegmentDirect(url: URL, data: Data, contentType: String? = "video/mp2t", persistToDisk: Bool = false) {
         guard !data.isEmpty, data.count <= Self.maxSingleSegmentBytes else { return }
         let entry = CachedSegment(data: data, contentType: contentType, fetchedAt: Date())
         storeEntry(key: url.absoluteString, entry: entry)
+        if persistToDisk {
+            ShortsHLSDiskCache.shared.writeAsync(
+                canonicalKey: Self.canonicalSegmentKey(for: url),
+                data: data,
+                contentType: contentType,
+                fetchedAt: entry.fetchedAt
+            )
+        }
     }
 
     var cachedSegmentCount: Int {
@@ -1264,6 +1651,7 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         }
     }
 
+    /// Trims ONLY the in-memory RAM tier under thermal pressure; persistent disk replay entries stay intact.
     func trimForThermalPressure(keepMaxSegments: Int = 2) {
         let cap = max(0, keepMaxSegments)
         lock.withLock {
@@ -1281,11 +1669,12 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         }
     }
 
-    func clear() {
+    func clear(includeDisk: Bool = true) {
         let tasksToCancel: ([Task<CachedSegment?, Never>], [Task<Data?, Never>]) = lock.withLock {
             let segTasks = Array(inFlightSegments.values)
             let kTasks = Array(inFlightKeys.values)
             inFlightSegments.removeAll()
+            inFlightPersistKeys.removeAll()
             inFlightKeys.removeAll()
             segments.removeAll()
             lruOrder.removeAll()
@@ -1295,6 +1684,9 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         }
         for t in tasksToCancel.0 { t.cancel() }
         for t in tasksToCancel.1 { t.cancel() }
+        if includeDisk {
+            ShortsHLSDiskCache.shared.clear()
+        }
     }
 
     private static func looksLikeHTMLErrorPayload(data: Data, contentType: String?) -> Bool {
@@ -1331,6 +1723,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         var isSyntheticSingleVariantWrapper: Bool
         var wrappedChildInlineID: String?
         var touchedAt: Date
+        var cacheSegmentsToDisk: Bool = false
     }
 
     let loaderQueue = DispatchQueue(label: "app.meine.hls.resourceloader", qos: .userInitiated)
@@ -1341,6 +1734,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     private var vodManifestCache: [String: (rawText: String, effectiveBase: URL, fetchedAt: Date)] = [:]
     private var inFlightPlaylistFetches: [String: Task<(rawText: String, effectiveBase: URL)?, Never>] = [:]
     private var cleanAdsPreferenceByURL: [String: Bool] = [:]
+    private var cacheSegmentsPreferenceByURL: [String: Bool] = [:]
     private var learnedSignaturesByHost: [String: Set<String>] = [:]
     private var statsByPlaylist: [String: (segments: Int, seconds: Double)] = [:]
     private var segmentTablesByURL: [String: ResolvedHLSSegmentTable] = [:]
@@ -1807,9 +2201,44 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         ) ?? url
     }
 
+    static func isVODMediaPlaylist(_ raw: String) -> Bool {
+        guard !HLSAdCleaner.isMasterPlaylist(raw) else { return false }
+        let upper = raw.uppercased()
+        return upper.contains("#EXT-X-ENDLIST") && !upper.contains("#EXT-X-BYTERANGE")
+    }
+
+    private func recordCacheSegmentsPreferenceLocked(for urlKey: String, enabled: Bool) {
+        if enabled {
+            cacheSegmentsPreferenceByURL[urlKey] = true
+        } else {
+            cacheSegmentsPreferenceByURL[urlKey] = false
+        }
+        if cacheSegmentsPreferenceByURL.count > 96 {
+            cacheSegmentsPreferenceByURL.removeAll(keepingCapacity: true)
+            cacheSegmentsPreferenceByURL[urlKey] = enabled
+        }
+    }
+
+    private func setInlineCacheSegmentsFlagLocked(id: String, enabled: Bool, depth: Int = 0) {
+        guard depth < 4, var entry = inlinePlaylists[id] else { return }
+        entry.cacheSegmentsToDisk = enabled
+        inlinePlaylists[id] = entry
+        if let childID = entry.wrappedChildInlineID {
+            setInlineCacheSegmentsFlagLocked(id: childID, enabled: enabled, depth: depth + 1)
+        }
+    }
+
     /// Builds an `AVURLAsset` wired with `MeineHLSResourceLoader.shared` for HLS URLs (`http`/`https` `.m3u8`, MIME-detected HLS via `assumeHLS`, or `meine-hls-inline://`).
-    /// Segments remain real `https://` URLs with segment-safe headers & cookies so background PiP survives socket suspension cleanly.
-    func makeAVURLAsset(for upstreamURL: URL, headers: [String: String], cleanAds: Bool, assumeHLS: Bool = false, isScrub: Bool = false) -> AVURLAsset? {
+    /// Segments remain real `https://` URLs with segment-safe headers & cookies so background PiP survives socket suspension cleanly,
+    /// unless `cacheSegmentsToDisk` is opted in (Shorts only) for VOD playlists.
+    func makeAVURLAsset(
+        for upstreamURL: URL,
+        headers: [String: String],
+        cleanAds: Bool,
+        assumeHLS: Bool = false,
+        isScrub: Bool = false,
+        cacheSegmentsToDisk: Bool = false
+    ) -> AVURLAsset? {
         let rawScheme = (upstreamURL.scheme ?? "").lowercased()
         let isInline = (rawScheme == "meine-hls-inline" || rawScheme == "meine-hls-inline-scrub")
         let normalizedURL = isInline ? upstreamURL : (Self.decodeOriginalURL(from: upstreamURL) ?? upstreamURL)
@@ -1825,6 +2254,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             if let entry = stateLock.withLock({ inlinePlaylists[id] }) {
                 for (k, v) in entry.headers where !effectiveHeaders.keys.contains(where: { $0.lowercased() == k.lowercased() }) {
                     effectiveHeaders[k] = v
+                }
+            }
+            if !isScrub {
+                stateLock.withLock {
+                    setInlineCacheSegmentsFlagLocked(id: id, enabled: cacheSegmentsToDisk)
                 }
             }
         } else if let host = normalizedURL.host?.lowercased(), !effectiveHeaders.isEmpty {
@@ -1850,6 +2284,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         cleanAdsPreferenceByURL.removeAll(keepingCapacity: true)
                         cleanAdsPreferenceByURL[normalizedURL.absoluteString] = cleanAds
                     }
+                    recordCacheSegmentsPreferenceLocked(for: normalizedURL.absoluteString, enabled: cacheSegmentsToDisk)
                 }
             }
         }
@@ -1919,17 +2354,40 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 return entry
             }
             if let entry = hitEntry {
+                let wantsDiskCache = entry.cacheSegmentsToDisk && !isScrubRequest
                 if HLSAdCleaner.isMasterPlaylist(entry.body) {
                     let outBody: String
                     if let base = entry.baseURL {
-                        outBody = HLSAdCleaner.rewriteMasterPlaylist(entry.body, baseURL: base, proxySubtitles: !isScrubRequest) { variantURL in
+                        let preferredInitial = wantsDiskCache
+                            ? HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: entry.body, baseURL: base)
+                            : nil
+                        outBody = HLSAdCleaner.rewriteMasterPlaylist(
+                            entry.body,
+                            baseURL: base,
+                            proxySubtitles: !isScrubRequest,
+                            preferredFirstVariant: preferredInitial
+                        ) { variantURL in
                             let vScheme = (variantURL.scheme ?? "").lowercased()
-                            if vScheme == "meine-hls-inline" && isScrubRequest,
-                               var comps = URLComponents(url: variantURL, resolvingAgainstBaseURL: false) {
-                                comps.scheme = "meine-hls-inline-scrub"
-                                return comps.url ?? variantURL
+                            if vScheme == "meine-hls-inline" {
+                                if wantsDiskCache {
+                                    let childID = variantURL.deletingPathExtension().lastPathComponent
+                                    self.stateLock.withLock {
+                                        self.setInlineCacheSegmentsFlagLocked(id: childID, enabled: true)
+                                    }
+                                }
+                                if isScrubRequest,
+                                   var comps = URLComponents(url: variantURL, resolvingAgainstBaseURL: false) {
+                                    comps.scheme = "meine-hls-inline-scrub"
+                                    return comps.url ?? variantURL
+                                }
+                                return variantURL
                             }
                             if vScheme.hasPrefix("meine-hls") { return variantURL }
+                            if !isScrubRequest {
+                                self.stateLock.withLock {
+                                    self.recordCacheSegmentsPreferenceLocked(for: variantURL.absoluteString, enabled: wantsDiskCache)
+                                }
+                            }
                             if !entry.headers.isEmpty, let vh = variantURL.host?.lowercased() {
                                 var variantHdrs = Self.segmentSafeHeaders(from: entry.headers, for: variantURL)
                                 if let cookie = entry.headers.first(where: { $0.key.lowercased() == "cookie" })?.value, !cookie.isEmpty {
@@ -1946,7 +2404,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     }
                     finishSuccess(box: box, data: Data(outBody.utf8), contentType: UTType.m3uPlaylist.identifier)
                 } else {
-                    let needsRelay = entry.forceSegmentProxy || Self.playlistNeedsSegmentProxy(entry.body, headers: entry.headers)
+                    let shouldDiskCache = wantsDiskCache && Self.isVODMediaPlaylist(entry.body)
+                    let needsRelay = entry.forceSegmentProxy || shouldDiskCache || Self.playlistNeedsSegmentProxy(entry.body, headers: entry.headers)
                     if needsRelay {
                         let task = Task.detached(priority: .userInitiated) { [weak self] in
                             guard let self else { return }
@@ -1959,7 +2418,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                                     baseURL: base,
                                     port: port,
                                     registerHeaders: entry.headers,
-                                    isScrub: isScrubRequest
+                                    isScrub: isScrubRequest,
+                                    cacheSegmentsToDisk: shouldDiskCache
                                 )
                             } else {
                                 outBody = entry.body
@@ -2191,6 +2651,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     ?? cleanAdsPreferenceByURL[effectiveBase.absoluteString]
                     ?? true
             }
+            let wantsDiskCache: Bool = !isScrub && stateLock.withLock {
+                cacheSegmentsPreferenceByURL[originalURL.absoluteString]
+                    ?? cacheSegmentsPreferenceByURL[effectiveBase.absoluteString]
+                    ?? false
+            }
             let hostKey = effectiveBase.host?.lowercased() ?? "default"
             let knownSigs: Set<String> = stateLock.withLock { learnedSignaturesByHost[hostKey] ?? [] }
 
@@ -2214,9 +2679,20 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                         aliasKeys: [originalURL.absoluteString]
                     )
                 }
-                finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(unwrapped, baseURL: effectiveBase, proxySubtitles: !isScrub) { variantURL in
+                let initialVar = !isScrub
+                    ? HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: unwrapped, baseURL: effectiveBase)
+                    : nil
+                finalPlaylist = HLSAdCleaner.rewriteMasterPlaylist(
+                    unwrapped,
+                    baseURL: effectiveBase,
+                    proxySubtitles: !isScrub,
+                    preferredFirstVariant: wantsDiskCache ? initialVar : nil
+                ) { variantURL in
                     self.stateLock.withLock {
                         self.cleanAdsPreferenceByURL[variantURL.absoluteString] = shouldCleanAds
+                        if !isScrub {
+                            self.recordCacheSegmentsPreferenceLocked(for: variantURL.absoluteString, enabled: wantsDiskCache)
+                        }
                     }
                     if !inherited.isEmpty, let vh = variantURL.host?.lowercased() {
                         // Preserve Cookie on variant playlists (only strip pre-signed auth conflicts & control pseudo-headers)
@@ -2228,20 +2704,22 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     }
                     return Self.customVariantPlaylistURL(for: variantURL, isScrub: isScrub) ?? variantURL
                 }
-                if !isScrub, let initialVar = HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: unwrapped, baseURL: effectiveBase) {
-                    let alreadyWarm = lookupReusableVODManifest(for: initialVar) != nil || stateLock.withLock {
+                if !isScrub, let initialVar {
+                    let alreadyWarm = !wantsDiskCache && (lookupReusableVODManifest(for: initialVar) != nil || stateLock.withLock {
                         if let hit = prefetchedRootMediaPlaylists[initialVar.absoluteString],
                            Date().timeIntervalSince(hit.fetchedAt) <= 15.0 {
                             return true
                         }
                         return inFlightPlaylistFetches[initialVar.absoluteString] != nil
-                    }
+                    })
                     if !alreadyWarm {
                         Task.detached(priority: .userInitiated) { [weak self] in
                             await self?.prefetchVariantAndLeadingSegments(
                                 variantURL: initialVar,
                                 inheritedHeaders: inherited,
-                                shouldCleanAds: shouldCleanAds
+                                shouldCleanAds: shouldCleanAds,
+                                allowInLowPowerMode: wantsDiskCache,
+                                cacheSegmentsToDisk: wantsDiskCache
                             )
                         }
                     }
@@ -2251,6 +2729,9 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 // iOS `AVAssetResourceLoaderDelegate` throws `CoreMediaErrorDomain -12642` unless the root response is a Master Playlist!
                 stateLock.withLock {
                     cleanAdsPreferenceByURL[effectiveBase.absoluteString] = shouldCleanAds
+                    if !isScrub {
+                        recordCacheSegmentsPreferenceLocked(for: effectiveBase.absoluteString, enabled: wantsDiskCache)
+                    }
                 }
                 storePrefetchedPlaylist(url: effectiveBase, rawText: rawText, effectiveBase: effectiveBase)
                 storeManifestInCachesIfReusable(url: effectiveBase, rawText: rawText, effectiveBase: effectiveBase)
@@ -2283,9 +2764,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     resolvedMedia = LocalHLSProxyServer.resolveRelativeHLSURIs(unwrapped, baseURL: effectiveBase)
                 }
 
+                let shouldDiskCache = wantsDiskCache && !isSubtitlePlaylist && Self.isVODMediaPlaylist(resolvedMedia)
                 let needsSegmentProxy = hadVaxLocal
                     || san.strippedFakeByteRange
                     || san.unwrappedWorkerProxy
+                    || shouldDiskCache
                     || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: inherited)
 
                 // Record post-ad-strip timeline table (only for primary player, never clobber from scrub player!)
@@ -2301,7 +2784,12 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     if let customRoot = Self.customPlaylistURL(for: originalURL)?.absoluteString { aliases.append(customRoot) }
                     if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { aliases.append(customVar) }
                     recordSegmentTable(table, aliasKeys: aliases)
-                    prewarmLeadingResources(from: table, proxySegments: needsSegmentProxy)
+                    prewarmLeadingResources(
+                        from: table,
+                        proxySegments: needsSegmentProxy,
+                        allowInLowPowerMode: shouldDiskCache,
+                        persistToDisk: shouldDiskCache
+                    )
                 }
 
                 if needsSegmentProxy {
@@ -2315,7 +2803,8 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                             baseURL: effectiveBase,
                             port: port,
                             registerHeaders: inherited,
-                            isScrub: isScrub
+                            isScrub: isScrub,
+                            cacheSegmentsToDisk: shouldDiskCache
                         )
                     } else {
                         finalPlaylist = Self.rewriteKeyURIsInMediaPlaylist(resolvedMedia, baseURL: effectiveBase)
@@ -2372,22 +2861,23 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         from table: ResolvedHLSSegmentTable,
         proxySegments: Bool,
         leadingSegmentCount: Int = 2,
-        allowInLowPowerMode: Bool = false
+        allowInLowPowerMode: Bool = false,
+        persistToDisk: Bool = false
     ) {
         if let firstKey = table.segments.first?.keyURL {
             HLSHotSegmentCache.shared.prewarmKey(url: firstKey)
         }
-        guard proxySegments else { return }
+        guard proxySegments || persistToDisk else { return }
         Task.detached(priority: .userInitiated) {
             _ = await LocalMediaHeaderProxy.shared.ensureStarted()
         }
         if let mapURL = table.segments.first?.initMapURL,
            table.segments.first?.initMapByteRangeLength == nil {
-            HLSHotSegmentCache.shared.prewarmSegment(url: mapURL, allowInLowPowerMode: allowInLowPowerMode)
+            HLSHotSegmentCache.shared.prewarmSegment(url: mapURL, allowInLowPowerMode: allowInLowPowerMode, persistToDisk: persistToDisk)
         }
         let count = max(0, leadingSegmentCount)
         for seg in table.segments.prefix(count) where seg.byteRangeLength == nil {
-            HLSHotSegmentCache.shared.prewarmSegment(url: seg.url, allowInLowPowerMode: allowInLowPowerMode)
+            HLSHotSegmentCache.shared.prewarmSegment(url: seg.url, allowInLowPowerMode: allowInLowPowerMode, persistToDisk: persistToDisk)
         }
     }
 
@@ -2396,31 +2886,52 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         inheritedHeaders: [String: String],
         shouldCleanAds: Bool,
         leadingSegmentCount: Int = 2,
-        allowInLowPowerMode: Bool = false
+        allowInLowPowerMode: Bool = false,
+        cacheSegmentsToDisk: Bool = false
     ) async {
-        let alreadyFresh: Bool = lookupReusableVODManifest(for: variantURL) != nil || stateLock.withLock {
-            if let hit = prefetchedRootMediaPlaylists[variantURL.absoluteString],
-               Date().timeIntervalSince(hit.fetchedAt) <= 12.0 {
-                return true
+        if cacheSegmentsToDisk {
+            stateLock.withLock {
+                recordCacheSegmentsPreferenceLocked(for: variantURL.absoluteString, enabled: true)
             }
-            return false
         }
-        if alreadyFresh { return }
-
-        if !inheritedHeaders.isEmpty, let vh = variantURL.host?.lowercased() {
-            var variantHdrs = Self.segmentSafeHeaders(from: inheritedHeaders, for: variantURL)
-            if let cookie = inheritedHeaders.first(where: { $0.key.lowercased() == "cookie" })?.value, !cookie.isEmpty {
-                variantHdrs["Cookie"] = cookie
+        let cachedManifest: (rawText: String, effectiveBase: URL)? = {
+            if let vod = lookupReusableVODManifest(for: variantURL) {
+                return vod
             }
-            CloudHTTPAuthRegistry.shared.register(host: vh, headers: variantHdrs, allowHTTP: variantURL.scheme?.lowercased() == "http")
-        }
+            return stateLock.withLock {
+                if let hit = prefetchedRootMediaPlaylists[variantURL.absoluteString],
+                   Date().timeIntervalSince(hit.fetchedAt) <= 12.0 {
+                    return (rawText: hit.rawText, effectiveBase: hit.effectiveBase)
+                }
+                return nil
+            }
+        }()
 
-        guard let fetched = await fetchRemotePlaylistCoalesced(url: variantURL, timeout: 8) else {
-            return
+        let rawText: String
+        let effectiveBase: URL
+        if let cachedManifest {
+            rawText = cachedManifest.rawText
+            effectiveBase = cachedManifest.effectiveBase
+        } else {
+            if !inheritedHeaders.isEmpty, let vh = variantURL.host?.lowercased() {
+                var variantHdrs = Self.segmentSafeHeaders(from: inheritedHeaders, for: variantURL)
+                if let cookie = inheritedHeaders.first(where: { $0.key.lowercased() == "cookie" })?.value, !cookie.isEmpty {
+                    variantHdrs["Cookie"] = cookie
+                }
+                CloudHTTPAuthRegistry.shared.register(host: vh, headers: variantHdrs, allowHTTP: variantURL.scheme?.lowercased() == "http")
+            }
+            guard let fetched = await fetchRemotePlaylistCoalesced(url: variantURL, timeout: 8) else {
+                return
+            }
+            rawText = fetched.rawText
+            effectiveBase = fetched.effectiveBase
+            storePrefetchedPlaylist(url: variantURL, rawText: rawText, effectiveBase: effectiveBase)
         }
-        let rawText = fetched.rawText
-        let effectiveBase = fetched.effectiveBase
-        storePrefetchedPlaylist(url: variantURL, rawText: rawText, effectiveBase: effectiveBase)
+        if cacheSegmentsToDisk && effectiveBase.absoluteString != variantURL.absoluteString {
+            stateLock.withLock {
+                recordCacheSegmentsPreferenceLocked(for: effectiveBase.absoluteString, enabled: true)
+            }
+        }
 
         let hadVaxLocal = rawText.lowercased().contains("vax.local/")
         let unwrappedVax = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
@@ -2436,9 +2947,11 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         let resolvedMedia: String = shouldCleanAds
             ? HLSAdCleaner.cleanMediaPlaylist(unwrapped, baseURL: effectiveBase, knownAdSignatures: knownSigs).cleanedPlaylist
             : LocalHLSProxyServer.resolveRelativeHLSURIs(unwrapped, baseURL: effectiveBase)
+        let shouldDiskCache = cacheSegmentsToDisk && Self.isVODMediaPlaylist(resolvedMedia)
         let needsSegmentProxy = hadVaxLocal
             || san.strippedFakeByteRange
             || san.unwrappedWorkerProxy
+            || shouldDiskCache
             || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: effHeaders)
         if !effHeaders.isEmpty && needsSegmentProxy {
             registerPlaylistHosts(in: resolvedMedia, baseURL: effectiveBase, headers: effHeaders)
@@ -2457,21 +2970,125 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 from: table,
                 proxySegments: needsSegmentProxy,
                 leadingSegmentCount: leadingSegmentCount,
-                allowInLowPowerMode: allowInLowPowerMode
+                allowInLowPowerMode: allowInLowPowerMode,
+                persistToDisk: shouldDiskCache
+            )
+        }
+    }
+
+    private func prewarmMediaPlaylistBody(
+        rawText: String,
+        targetURL: URL,
+        effectiveBase: URL,
+        effHeaders: [String: String],
+        leadingSegmentCount: Int,
+        allowInLowPowerMode: Bool,
+        cacheSegmentsToDisk: Bool
+    ) {
+        let hadVaxLocal = rawText.lowercased().contains("vax.local/")
+        let unwrappedVax = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
+        let san = LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist(unwrappedVax)
+        let unwrapped = san.playlist
+        guard !HLSAdCleaner.isMasterPlaylist(unwrapped),
+              !HLSAdCleaner.isSubtitleMediaPlaylist(unwrapped, playlistURL: effectiveBase) else {
+            return
+        }
+        let hostKey = effectiveBase.host?.lowercased() ?? "default"
+        let knownSigs: Set<String> = stateLock.withLock { learnedSignaturesByHost[hostKey] ?? [] }
+        let resolvedMedia = HLSAdCleaner.cleanMediaPlaylist(unwrapped, baseURL: effectiveBase, knownAdSignatures: knownSigs).cleanedPlaylist
+        let shouldDiskCache = cacheSegmentsToDisk && Self.isVODMediaPlaylist(resolvedMedia)
+        let needsSegmentProxy = hadVaxLocal
+            || san.strippedFakeByteRange
+            || san.unwrappedWorkerProxy
+            || shouldDiskCache
+            || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: effHeaders)
+        if !effHeaders.isEmpty && needsSegmentProxy {
+            registerPlaylistHosts(in: resolvedMedia, baseURL: effectiveBase, headers: effHeaders)
+        }
+        if let table = HLSPlaylistSegmentTableParser.buildTable(
+            cleanedPlaylist: resolvedMedia,
+            rawPreCleanPlaylist: unwrapped,
+            playlistURL: effectiveBase,
+            baseURL: effectiveBase,
+            headers: effHeaders
+        ) {
+            var aliases = [targetURL.absoluteString]
+            if let customRoot = Self.customPlaylistURL(for: targetURL)?.absoluteString { aliases.append(customRoot) }
+            if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { aliases.append(customVar) }
+            recordSegmentTable(table, aliasKeys: aliases)
+            prewarmLeadingResources(
+                from: table,
+                proxySegments: needsSegmentProxy,
+                leadingSegmentCount: leadingSegmentCount,
+                allowInLowPowerMode: allowInLowPowerMode,
+                persistToDisk: shouldDiskCache
             )
         }
     }
 
     /// Prewarms an HLS stream end-to-end before `AVPlayer` mounts: Master `.m3u8` -> initial Variant `.m3u8` -> AES-128 `.key`
-    /// -> leading segments in `HLSHotSegmentCache`, turning multi-round-trip cold HLS startup into 0ms RAM hits.
+    /// -> leading segments in `HLSHotSegmentCache`, turning multi-round-trip cold HLS startup into 0ms RAM/disk hits.
     func prewarmHLSStream(
         url: URL,
         headers: [String: String] = [:],
         leadingSegmentCount: Int = 3,
-        allowInLowPowerMode: Bool = false
+        allowInLowPowerMode: Bool = false,
+        cacheSegmentsToDisk: Bool = false
     ) async {
         if ThermalGovernor.currentTier == .critical { return }
         if !allowInLowPowerMode && ProcessInfo.processInfo.isLowPowerModeEnabled { return }
+
+        let rawScheme = (url.scheme ?? "").lowercased()
+        if rawScheme == "meine-hls-inline" || rawScheme == "meine-hls-inline-scrub" {
+            if cacheSegmentsToDisk {
+                let id = url.deletingPathExtension().lastPathComponent
+                stateLock.withLock {
+                    setInlineCacheSegmentsFlagLocked(id: id, enabled: true)
+                }
+            }
+            guard let inline = rawInlinePlaylistEntry(for: url) else { return }
+            let effBase = inline.baseURL ?? URL(string: "https://local.invalid/")!
+            let mergedHeaders = inline.headers.merging(headers, uniquingKeysWith: { _, new in new })
+            if HLSAdCleaner.isMasterPlaylist(inline.body) {
+                if let initialVar = HLSPlaylistSegmentTableParser.pickInitialVideoVariant(fromMaster: inline.body, baseURL: effBase) {
+                    let vScheme = (initialVar.scheme ?? "").lowercased()
+                    if vScheme == "meine-hls-inline" || vScheme == "meine-hls-inline-scrub" {
+                        if let childInline = rawInlinePlaylistEntry(for: initialVar) {
+                            prewarmMediaPlaylistBody(
+                                rawText: childInline.body,
+                                targetURL: initialVar,
+                                effectiveBase: childInline.baseURL ?? effBase,
+                                effHeaders: childInline.headers.merging(mergedHeaders, uniquingKeysWith: { old, _ in old }),
+                                leadingSegmentCount: leadingSegmentCount,
+                                allowInLowPowerMode: allowInLowPowerMode,
+                                cacheSegmentsToDisk: cacheSegmentsToDisk
+                            )
+                        }
+                    } else {
+                        await prefetchVariantAndLeadingSegments(
+                            variantURL: initialVar,
+                            inheritedHeaders: mergedHeaders,
+                            shouldCleanAds: true,
+                            leadingSegmentCount: leadingSegmentCount,
+                            allowInLowPowerMode: allowInLowPowerMode,
+                            cacheSegmentsToDisk: cacheSegmentsToDisk
+                        )
+                    }
+                }
+            } else {
+                prewarmMediaPlaylistBody(
+                    rawText: inline.body,
+                    targetURL: url,
+                    effectiveBase: effBase,
+                    effHeaders: mergedHeaders,
+                    leadingSegmentCount: leadingSegmentCount,
+                    allowInLowPowerMode: allowInLowPowerMode,
+                    cacheSegmentsToDisk: cacheSegmentsToDisk
+                )
+            }
+            return
+        }
+
         let targetURL = Self.decodeOriginalURL(from: url)
             ?? LocalHLSProxyServer.decodeUpstreamURL(from: url)
             ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
@@ -2480,20 +3097,37 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         if !headers.isEmpty, let host = targetURL.host?.lowercased() {
             CloudHTTPAuthRegistry.shared.register(host: host, headers: headers, allowHTTP: scheme == "http")
         }
-        let alreadyWarm: Bool = lookupReusableVODManifest(for: targetURL) != nil || stateLock.withLock {
-            if let hit = prefetchedRootMediaPlaylists[targetURL.absoluteString],
-               Date().timeIntervalSince(hit.fetchedAt) <= 12.0 {
-                return true
+        if cacheSegmentsToDisk {
+            stateLock.withLock {
+                recordCacheSegmentsPreferenceLocked(for: targetURL.absoluteString, enabled: true)
             }
-            return false
         }
-        if alreadyWarm { return }
+        let cachedManifest: (rawText: String, effectiveBase: URL)? = {
+            if let vod = lookupReusableVODManifest(for: targetURL) {
+                return vod
+            }
+            return stateLock.withLock {
+                if let hit = prefetchedRootMediaPlaylists[targetURL.absoluteString],
+                   Date().timeIntervalSince(hit.fetchedAt) <= 12.0 {
+                    return (rawText: hit.rawText, effectiveBase: hit.effectiveBase)
+                }
+                return nil
+            }
+        }()
 
-        guard let fetched = await fetchRemotePlaylistCoalesced(url: targetURL, timeout: 8) else {
-            return
+        let rawText: String
+        let effectiveBase: URL
+        if let cachedManifest {
+            rawText = cachedManifest.rawText
+            effectiveBase = cachedManifest.effectiveBase
+        } else {
+            guard let fetched = await fetchRemotePlaylistCoalesced(url: targetURL, timeout: 8) else {
+                return
+            }
+            rawText = fetched.rawText
+            effectiveBase = fetched.effectiveBase
+            storePrefetchedPlaylist(url: targetURL, rawText: rawText, effectiveBase: effectiveBase)
         }
-        let rawText = fetched.rawText
-        let effectiveBase = fetched.effectiveBase
         let effHeaders = headers.isEmpty ? CloudHTTPAuthRegistry.shared.headers(for: targetURL) : headers
         if !effHeaders.isEmpty,
            let effHost = effectiveBase.host?.lowercased(),
@@ -2501,9 +3135,12 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             let safe = Self.segmentSafeHeaders(from: effHeaders, for: effectiveBase)
             CloudHTTPAuthRegistry.shared.register(host: effHost, headers: safe, allowHTTP: effectiveBase.scheme?.lowercased() == "http")
         }
-        storePrefetchedPlaylist(url: targetURL, rawText: rawText, effectiveBase: effectiveBase)
+        if cacheSegmentsToDisk && effectiveBase.absoluteString != targetURL.absoluteString {
+            stateLock.withLock {
+                recordCacheSegmentsPreferenceLocked(for: effectiveBase.absoluteString, enabled: true)
+            }
+        }
 
-        let hadVaxLocal = rawText.lowercased().contains("vax.local/")
         let unwrappedVax = LocalHLSProxyServer.unwrapVaxLocalHLSURIs(rawText)
         let san = LocalHLSProxyServer.sanitizeDisguisedMediaPlaylist(unwrappedVax)
         let unwrapped = san.playlist
@@ -2515,38 +3152,20 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     inheritedHeaders: effHeaders,
                     shouldCleanAds: true,
                     leadingSegmentCount: leadingSegmentCount,
-                    allowInLowPowerMode: allowInLowPowerMode
+                    allowInLowPowerMode: allowInLowPowerMode,
+                    cacheSegmentsToDisk: cacheSegmentsToDisk
                 )
             }
-        } else if !HLSAdCleaner.isSubtitleMediaPlaylist(unwrapped, playlistURL: effectiveBase) {
-            let hostKey = effectiveBase.host?.lowercased() ?? "default"
-            let knownSigs: Set<String> = stateLock.withLock { learnedSignaturesByHost[hostKey] ?? [] }
-            let resolvedMedia = HLSAdCleaner.cleanMediaPlaylist(unwrapped, baseURL: effectiveBase, knownAdSignatures: knownSigs).cleanedPlaylist
-            let needsSegmentProxy = hadVaxLocal
-                || san.strippedFakeByteRange
-                || san.unwrappedWorkerProxy
-                || Self.playlistNeedsSegmentProxy(resolvedMedia, headers: effHeaders)
-            if !effHeaders.isEmpty && needsSegmentProxy {
-                registerPlaylistHosts(in: resolvedMedia, baseURL: effectiveBase, headers: effHeaders)
-            }
-            if let table = HLSPlaylistSegmentTableParser.buildTable(
-                cleanedPlaylist: resolvedMedia,
-                rawPreCleanPlaylist: unwrapped,
-                playlistURL: effectiveBase,
-                baseURL: effectiveBase,
-                headers: effHeaders
-            ) {
-                var aliases = [targetURL.absoluteString]
-                if let customRoot = Self.customPlaylistURL(for: targetURL)?.absoluteString { aliases.append(customRoot) }
-                if let customVar = Self.customVariantPlaylistURL(for: effectiveBase)?.absoluteString { aliases.append(customVar) }
-                recordSegmentTable(table, aliasKeys: aliases)
-                prewarmLeadingResources(
-                    from: table,
-                    proxySegments: needsSegmentProxy,
-                    leadingSegmentCount: leadingSegmentCount,
-                    allowInLowPowerMode: allowInLowPowerMode
-                )
-            }
+        } else {
+            prewarmMediaPlaylistBody(
+                rawText: rawText,
+                targetURL: targetURL,
+                effectiveBase: effectiveBase,
+                effHeaders: effHeaders,
+                leadingSegmentCount: leadingSegmentCount,
+                allowInLowPowerMode: allowInLowPowerMode,
+                cacheSegmentsToDisk: cacheSegmentsToDisk
+            )
         }
     }
 
@@ -4042,6 +4661,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         let isEncryptedSegment: Bool
         let isFMP4Segment: Bool
         let isKeyRelay: Bool
+        let cacheSegmentToDisk: Bool
         let didRetryDrive: Bool
         let usedHotCDN: Bool
         let didRetryHotCDNFallback: Bool
@@ -4066,10 +4686,12 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var isInspectingHTMLOrError = false
         var isBufferingHLSPlaylist = false
         var isBufferingSniffProbe = false
+        var isCapturingForDiskCache = false
         var responseHTTP: HTTPURLResponse?
         var errorHTMLBuffer = Data()
         var hlsPlaylistBuffer = Data()
         var sniffBuffer = Data()
+        var diskCacheBuffer = Data()
 
         init(
             taskID: Int,
@@ -4083,6 +4705,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             isEncryptedSegment: Bool = false,
             isFMP4Segment: Bool = false,
             isKeyRelay: Bool = false,
+            cacheSegmentToDisk: Bool = false,
             didRetryDrive: Bool,
             usedHotCDN: Bool = false,
             didRetryHotCDNFallback: Bool = false,
@@ -4108,6 +4731,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             self.isEncryptedSegment = isEncryptedSegment
             self.isFMP4Segment = isFMP4Segment
             self.isKeyRelay = isKeyRelay
+            self.cacheSegmentToDisk = cacheSegmentToDisk
             self.didRetryDrive = didRetryDrive
             self.usedHotCDN = usedHotCDN
             self.didRetryHotCDNFallback = didRetryHotCDNFallback
@@ -4143,6 +4767,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if let relay {
                 relay.lock.lock()
                 relay.finished = true
+                relay.isCapturingForDiskCache = false
+                relay.diskCacheBuffer.removeAll(keepingCapacity: false)
                 let wasSuspended = relay.isSuspended
                 relay.isSuspended = false
                 let t = relay.task
@@ -4174,6 +4800,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             for relay in toCancel {
                 relay.lock.lock()
                 relay.finished = true
+                relay.isCapturingForDiskCache = false
+                relay.diskCacheBuffer.removeAll(keepingCapacity: false)
                 let wasSuspended = relay.isSuspended
                 relay.isSuspended = false
                 let t = relay.task
@@ -4349,6 +4977,23 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 } else if let total = CloudStreamResourceLoader.parseTotalContentLength(from: http), total > 0 {
                     let endExcl = relay.requestedEndExclusive ?? total
                     relay.expectedBodyLength = max(0, min(endExcl, total) - relay.requestedStart)
+                }
+            }
+            let hasNoClientRange = (relay.rangeHeader == nil || relay.rangeHeader?.isEmpty == true)
+            let isEligibleForDiskCache = relay.cacheSegmentToDisk
+                && relay.isSegmentRelay
+                && !relay.isKeyRelay
+                && relay.method == "GET"
+                && hasNoClientRange
+                && !relay.skipHeadersOnResume
+                && relay.priorBytesForwarded == 0
+                && http.statusCode == 200
+                && http.value(forHTTPHeaderField: "Content-Range") == nil
+                && (relay.expectedBodyLength == nil || relay.expectedBodyLength! <= Int64(HLSHotSegmentCache.maxSingleSegmentBytes))
+            if isEligibleForDiskCache {
+                relay.isCapturingForDiskCache = true
+                if let exp = relay.expectedBodyLength, exp > 0 {
+                    relay.diskCacheBuffer.reserveCapacity(min(Int(exp), 2_097_152))
                 }
             }
             if needsSniff {
@@ -4538,6 +5183,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
+            if relay.isCapturingForDiskCache {
+                if relay.diskCacheBuffer.count + data.count <= HLSHotSegmentCache.maxSingleSegmentBytes {
+                    relay.diskCacheBuffer.append(data)
+                } else {
+                    relay.isCapturingForDiskCache = false
+                    relay.diskCacheBuffer.removeAll(keepingCapacity: false)
+                }
+            }
+
             var outgoingData = data
             var prefixBlobToSend: Data? = nil
             if !relay.headersSent, let http = relay.responseHTTP {
@@ -4696,6 +5350,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             var hlsData = relay.hlsPlaylistBuffer
             let pendingSniff = relay.sniffBuffer
             relay.sniffBuffer.removeAll(keepingCapacity: false)
+            let capturedDiskData: Data?
+            if relay.isCapturingForDiskCache {
+                relay.isCapturingForDiskCache = false
+                capturedDiskData = relay.diskCacheBuffer
+                relay.diskCacheBuffer.removeAll(keepingCapacity: false)
+            } else {
+                relay.diskCacheBuffer.removeAll(keepingCapacity: false)
+                capturedDiskData = nil
+            }
             if !bufferingHLS && !pendingSniff.isEmpty && Self.looksLikeHLSPlaylistPrefix(pendingSniff) {
                 bufferingHLS = true
                 hlsData = pendingSniff
@@ -4923,6 +5586,19 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         exactContentLength: exactOutLen
                     )
                     if !bodyData.isEmpty { packet.append(bodyData) }
+                    if let rawSeg = capturedDiskData,
+                       rawSeg.count >= 188,
+                       rawSeg.count <= HLSHotSegmentCache.maxSingleSegmentBytes,
+                       httpResp.statusCode == 200,
+                       httpResp.value(forHTTPHeaderField: "Content-Range") == nil,
+                       (expectedLen == nil || expectedLen! <= 0 || Int64(rawSeg.count) == expectedLen!) {
+                        HLSHotSegmentCache.shared.storeSegmentDirect(
+                            url: relay.upstream,
+                            data: rawSeg,
+                            contentType: httpResp.value(forHTTPHeaderField: "Content-Type"),
+                            persistToDisk: true
+                        )
+                    }
                     relay.sessionBox.sendQueue.async {
                         relay.conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                             relay.conn.cancel()
@@ -4932,6 +5608,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
                 }
             } else {
+                if error == nil,
+                   let rawSeg = capturedDiskData,
+                   rawSeg.count >= 188,
+                   rawSeg.count <= HLSHotSegmentCache.maxSingleSegmentBytes,
+                   let resp = httpResp,
+                   resp.statusCode == 200,
+                   resp.value(forHTTPHeaderField: "Content-Range") == nil,
+                   (expectedLen == nil || expectedLen! <= 0 || Int64(rawSeg.count) == expectedLen!) {
+                    HLSHotSegmentCache.shared.storeSegmentDirect(
+                        url: relay.upstream,
+                        data: rawSeg,
+                        contentType: resp.value(forHTTPHeaderField: "Content-Type"),
+                        persistToDisk: true
+                    )
+                }
                 relay.sessionBox.sendQueue.async {
                     relay.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                         relay.conn.cancel()
@@ -5423,7 +6114,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         baseURL: URL,
         port: UInt16,
         registerHeaders: [String: String] = [:],
-        isScrub: Bool = false
+        isScrub: Bool = false,
+        cacheSegmentsToDisk: Bool = false
     ) -> String {
         guard port > 0 else { return raw }
         let isSubtitlePlaylist = HLSAdCleaner.isSubtitleMediaPlaylist(raw, playlistURL: baseURL)
@@ -5467,6 +6159,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if isEncrypted { query += "&enc=1" }
             if isFMP4 { query += "&fmp4=1" }
             if isScrub && isSegment { query += "&scrub=1" }
+            if cacheSegmentsToDisk && isSegment && !isScrub && forcedExt != "vtt" && forcedExt != "m3u8" {
+                query += "&sc=1"
+            }
             return URL(string: "http://127.0.0.1:\(port)/relay.\(ext)?\(query)") ?? target
         }
 
@@ -5925,6 +6620,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let encFlag = comps.queryItems?.first(where: { $0.name == "enc" })?.value == "1"
             let fmp4Flag = comps.queryItems?.first(where: { $0.name == "fmp4" })?.value == "1"
             let scrubFlag = comps.queryItems?.first(where: { $0.name == "scrub" })?.value == "1"
+            let scFlag = comps.queryItems?.first(where: { $0.name == "sc" })?.value == "1"
             let reqPathLow = comps.path.lowercased()
             let isSegRelay = segFlag || reqPathLow.hasSuffix("/relay.ts") || reqPathLow.hasSuffix("/relay.m4s")
             let isKRelay = reqPathLow.hasSuffix("/relay.key")
@@ -5965,9 +6661,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if method == "GET" && isSegRelay {
                 // Scrub preview requests MUST NOT fire N+1 prewarm or evict main playback hot segments!
                 if !scrubFlag, let nextSegURL = MeineHLSResourceLoader.shared.nextSegmentURL(after: upstream) {
-                    HLSHotSegmentCache.shared.prewarmSegment(url: nextSegURL)
+                    HLSHotSegmentCache.shared.prewarmSegment(url: nextSegURL, allowInLowPowerMode: true, persistToDisk: scFlag)
                 }
-                if let lookup = HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: upstream) {
+                if let lookup = HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: upstream, checkDisk: scFlag) {
                     switch lookup {
                     case .cached(let seg):
                         DispatchQueue.global(qos: .userInitiated).async {
@@ -6014,6 +6710,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                                     isEncryptedSegment: encFlag,
                                     isFMP4Segment: fmp4Flag,
                                     isKeyRelay: isKRelay,
+                                    cacheSegmentToDisk: scFlag && !scrubFlag,
                                     didRetryDrive: false,
                                     usedHotCDN: resolved.usedHotCDN,
                                     didRetryHotCDNFallback: false,
@@ -6044,6 +6741,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 isEncryptedSegment: encFlag,
                 isFMP4Segment: fmp4Flag,
                 isKeyRelay: isKRelay,
+                cacheSegmentToDisk: scFlag && !scrubFlag,
                 didRetryDrive: false,
                 usedHotCDN: resolved.usedHotCDN,
                 didRetryHotCDNFallback: false,
@@ -6513,6 +7211,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             isEncryptedSegment: relay.isEncryptedSegment,
             isFMP4Segment: relay.isFMP4Segment,
             isKeyRelay: relay.isKeyRelay,
+            cacheSegmentToDisk: relay.cacheSegmentToDisk,
             didRetryDrive: relay.didRetryDrive,
             usedHotCDN: false,
             didRetryHotCDNFallback: true,
@@ -6699,6 +7398,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         isEncryptedSegment: Bool = false,
         isFMP4Segment: Bool = false,
         isKeyRelay: Bool = false,
+        cacheSegmentToDisk: Bool = false,
         didRetryDrive: Bool,
         usedHotCDN: Bool,
         didRetryHotCDNFallback: Bool,
@@ -6741,6 +7441,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             isEncryptedSegment: isEncryptedSegment,
             isFMP4Segment: isFMP4Segment,
             isKeyRelay: isKeyRelay,
+            cacheSegmentToDisk: cacheSegmentToDisk,
             didRetryDrive: didRetryDrive,
             usedHotCDN: usedHotCDN,
             didRetryHotCDNFallback: didRetryHotCDNFallback,

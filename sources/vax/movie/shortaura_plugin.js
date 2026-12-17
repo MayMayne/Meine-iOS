@@ -48,7 +48,7 @@ function pipeHeaders(url) {
   return headers;
 }
 
-function httpGet(url, extraHeaders) {
+function httpGet(url, extraHeaders, timeout) {
   if (typeof httpRequest !== "function") {
     phLog("httpRequest unavailable");
     return "";
@@ -69,7 +69,8 @@ function httpGet(url, extraHeaders) {
         if (Object.prototype.hasOwnProperty.call(extraHeaders, extra)) headers[extra] = extraHeaders[extra];
       }
     }
-    var response = httpRequest(cleanUrl(url), { method: "GET", headers: headers });
+    var reqTimeout = (typeof timeout === "number" && timeout > 0) ? timeout : 6;
+    var response = httpRequest(cleanUrl(url), { method: "GET", headers: headers, timeout: reqTimeout });
     phLog("HTTP " + (response ? response.status : "none") + " " + cleanUrl(url));
     if (!response || !response.isSuccessful) return "";
     return String(response.body || "");
@@ -410,7 +411,7 @@ function parseMovieDetail(raw, url) {
       var n = serials[i];
       episodes.push({
         id: BASEURL + "/api/episode-source/" + bookId + "/" + n + "?lang=vi&refresh=1"
-          + "|Referer=" + BASEURL + "/&User-Agent=Mozilla/5.0",
+          + "|Referer:" + BASEURL + "/",
         name: "Tập " + n,
         slug: "tap-" + n
       });
@@ -592,8 +593,9 @@ function _saProbeCandidate(candidate, isMp4) {
     }
     if (isMp4) hdrs["Range"] = "bytes=0-63";
     try {
-      var pr = httpRequest(candidate, { method: "GET", headers: hdrs, timeout: 6000 });
+      var pr = httpRequest(candidate, { method: "GET", headers: hdrs, timeout: 3.5 });
       var st = pr ? Number(pr.status || (pr.isSuccessful ? 200 : 0)) : 0;
+      if (st === 0) break;
       if (st === 200 || st === 206) {
         if (!isMp4 && pr.body && String(pr.body).indexOf("#EXTM3U") < 0 && /\.m3u8/i.test(candidate)) {
           continue;
@@ -601,16 +603,33 @@ function _saProbeCandidate(candidate, isMp4) {
         delete hdrs["Range"];
         return hdrs;
       }
-    } catch (eP) {}
+    } catch (eP) { break; }
   }
   return null;
 }
 
+function _saHasSources(res) {
+  return !!(res && ((res.chain && res.chain.length) || (res.sources && res.sources.length)));
+}
+
 function parseDetailResponse(raw, url) {
   var text = String(raw || "");
-  if (!text) text = httpGet(url);
-  var data = parseJson(text);
+  var data = text ? parseJson(text) : null;
   var result = data && (data.descriptor || data.data || data);
+  if (!_saHasSources(result)) {
+    text = httpGet(url, null, 6);
+    data = text ? parseJson(text) : null;
+    result = data && (data.descriptor || data.data || data);
+  }
+  if (!_saHasSources(result)) {
+    var baseClean = cleanUrl(url);
+    if (baseClean && baseClean.indexOf("refresh=1") < 0) {
+      var retryUrl = baseClean + (baseClean.indexOf("?") >= 0 ? "&" : "?") + "refresh=1";
+      text = httpGet(retryUrl, pipeHeaders(url), 6);
+      data = text ? parseJson(text) : null;
+      result = data && (data.descriptor || data.data || data);
+    }
+  }
   var streamUrl = "";
   var mimeType = "video/mp4";
   var subtitles = [];
@@ -635,13 +654,18 @@ function parseDetailResponse(raw, url) {
 
   decodedList.sort(function(a, b) { return (b.isMp4 ? 1 : 0) - (a.isMp4 ? 1 : 0); });
   var chosen = null;
-  for (var ci = 0; ci < decodedList.length; ci++) {
-    var item = decodedList[ci];
-    var okHdrs = _saProbeCandidate(item.url, item.isMp4);
-    if (okHdrs) {
-      chosen = item;
-      streamHeaders = okHdrs;
-      break;
+  if (decodedList.length === 1 && !decodedList[0].isMp4 &&
+      /mydramawave\.com|crazymaplestudios\.com/i.test(decodedList[0].url)) {
+    chosen = decodedList[0];
+  } else {
+    for (var ci = 0; ci < decodedList.length; ci++) {
+      var item = decodedList[ci];
+      var okHdrs = _saProbeCandidate(item.url, item.isMp4);
+      if (okHdrs) {
+        chosen = item;
+        streamHeaders = okHdrs;
+        break;
+      }
     }
   }
   if (!chosen && decodedList.length > 0) {

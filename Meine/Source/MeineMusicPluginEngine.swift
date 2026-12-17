@@ -5109,16 +5109,38 @@ enum MeineMusicUpstreamEngine {
 
     private actor StreamResolutionCache {
         static let shared = StreamResolutionCache()
-        private var entries: [String: (stream: MeineResolvedAudioStream, cachedAt: Date)] = [:]
+        private struct Entry: Sendable {
+            let stream: MeineResolvedAudioStream
+            let cachedAt: Date
+            var lastAccessedAt: Date
+        }
+
+        private let maxEntries = 180
+        private let ttlSeconds: TimeInterval = 720 // 12-minute TTL
+        private var entries: [String: Entry] = [:]
 
         func get(_ key: String) -> MeineResolvedAudioStream? {
-            guard let e = entries[key], Date().timeIntervalSince(e.cachedAt) < 300 else { return nil }
+            guard var e = entries[key] else { return nil }
+            let now = Date()
+            guard now.timeIntervalSince(e.cachedAt) < ttlSeconds else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            e.lastAccessedAt = now
+            entries[key] = e
             return e.stream
         }
 
         func set(_ key: String, stream: MeineResolvedAudioStream) {
-            if entries.count > 120 { entries.removeAll(keepingCapacity: true) }
-            entries[key] = (stream, Date())
+            let now = Date()
+            entries[key] = Entry(stream: stream, cachedAt: now, lastAccessedAt: now)
+            guard entries.count > maxEntries else { return }
+            // Prune expired entries first before evicting least-recently-used live entries.
+            entries = entries.filter { now.timeIntervalSince($0.value.cachedAt) < ttlSeconds }
+            while entries.count > maxEntries,
+                  let oldest = entries.min(by: { $0.value.lastAccessedAt < $1.value.lastAccessedAt })?.key {
+                entries.removeValue(forKey: oldest)
+            }
         }
 
         func invalidate(prefix: String) {

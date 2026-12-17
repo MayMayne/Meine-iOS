@@ -600,13 +600,19 @@ function parseMovieDetail(html, url) {
         var $listepi = $dataVD.data.episodes || [];
         var $items = [];
         for (var $j = 0; $j < $listepi.length; $j++) {
-            var $epinumber = $listepi[$j].episodeNumber;
+            var $epObj = $listepi[$j] || {};
+            var $epinumber = $epObj.episodeNumber;
             var $nameepi = "Tập " + $epinumber;
             var $item = {
                 id: url + "?tap=" + $epinumber,
                 name: $nameepi,
                 slug: "tap-" + $epinumber
             };
+            var $epVer = ($epObj.versions && $epObj.versions[0]) ? $epObj.versions[0] : null;
+            if ($epVer && $epVer.videoUrl) {
+                var $epSub = ($epVer.hardSub === false && $epVer.subtitles && $epVer.subtitles[0] && $epVer.subtitles[0].fileUrl) ? String($epVer.subtitles[0].fileUrl) : "";
+                $item.datasend = JSON.stringify($epSub ? { u: String($epVer.videoUrl), s: $epSub } : { u: String($epVer.videoUrl) });
+            }
             $items.push($item);
         }
         servers.push({
@@ -647,6 +653,43 @@ function parseMovieDetail(html, url) {
             servers: []
         });
     }
+}
+
+function _sfBuildStreamJson(videoUrl, subFileUrl) {
+    var playHeaders = {
+        "Referer": BASEURL + "/",
+        "Origin": BASEURL,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "*/*"
+    };
+    var subtitles = [];
+    if (subFileUrl) {
+        var suburl = "https://trans.alokillgtv02.workers.dev/?sub_b64=" + BASE64.encode(String(subFileUrl)) + "&sl=auto&tl=vi";
+        subtitles.push({
+            "lang": "vi",
+            "url": suburl,
+            "mimeType": "text/vtt"
+        });
+    }
+    var playUrl = String(videoUrl || "").replace(/&amp;/g, "&").replace(/#\.m3u8\s*$/i, "");
+    if (playUrl && !/\.m3u8(?:[?#]|$)/i.test(playUrl)) playUrl += "#.m3u8";
+    return JSON.stringify({
+        "url": playUrl,
+        "isEmbed": false,
+        "mimeType": "application/x-mpegURL",
+        "headers": playHeaders,
+        "subtitles": subtitles
+    });
+}
+
+function getStreamLink(url, datasend) {
+    try {
+        var u = String(url || "");
+        if (u.indexOf("full1tap=true") > -1 || !datasend) return "";
+        var parsed = typeof datasend === "string" ? JSON.parse(datasend) : datasend;
+        if (parsed && parsed.u) return _sfBuildStreamJson(parsed.u, parsed.s || "");
+    } catch (e) {}
+    return "";
 }
 
 function parseDetailResponse(html, url) {
@@ -722,26 +765,15 @@ function parseDetailResponse(html, url) {
       else{
         var playUrl = String($linkstream || "").replace(/&amp;/g, "&").replace(/#\.m3u8\s*$/i, "");
         if (playUrl && !/\.m3u8(?:[?#]|$)/i.test(playUrl)) playUrl += "#.m3u8";
-        var playlistUrl = playUrl.replace(/#.*$/, "");
-        var playlist = "";
-        if (/\.m3u8(?:[?#]|$)/i.test(playUrl)) {
-            playlist = sfFetchText(playlistUrl, playHeaders, 15000);
-        }
         console.log("Subfile\n" + ($subtitle || "none"));
         console.log("stream 1 file\n" + playUrl);
-        var streamOut = {
+        return JSON.stringify({
             "url": playUrl,
             "isEmbed": false,
             "mimeType": "application/x-mpegURL",
             "headers": playHeaders,
             "subtitles": $subtitles
-        };
-        if (playlist && playlist.indexOf("#EXTM3U") >= 0) {
-            streamOut.m3u8Content = playlist;
-            streamOut.baseUrl = playlistUrl;
-            console.log("m3u8 fetched bytes=" + playlist.length);
-        }
-        return JSON.stringify(streamOut);
+        });
       }
     } catch (e) {
         log("parseDetailResponse[err]:\n " + e);

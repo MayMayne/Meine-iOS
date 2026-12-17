@@ -154,6 +154,8 @@ function parseMovieDetail(raw, url) {
   var pageUrl = parseNativePath(url);
   var html = request(pageUrl) || String(raw || "");
   var slug = slugFromUrl(pageUrl);
+  var movieId = (html.match(/data-movie-id=["'](\d+)/i) || [])[1] ||
+                (html.match(/ajax_player\((\d+)/i) || [])[1] || "";
   var episodes = [], seen = {};
   var re = /href=["']([^"']*\/(?:watch|episode)\/[^"']+[?&]sv=([a-zA-Z0-9_-]*ep-(\d+))[^"']*)["']/gi;
   var match;
@@ -163,12 +165,14 @@ function parseMovieDetail(raw, url) {
     var number = parseInt(match[3], 10);
     if (!number || seen[number]) continue;
     seen[number] = 1;
-    episodes.push({
+    var epItem = {
       id: nativeUrl(abs(rawLink)),
       name: "Tập " + number,
       slug: svCode,
       number: number
-    });
+    };
+    if (movieId) epItem.datasend = movieId;
+    episodes.push(epItem);
   }
   episodes.sort(function (a, b) { return a.number - b.number; });
   logPhimMini("detail slug=" + slug + " episodes=" + episodes.length);
@@ -230,24 +234,43 @@ function parseSubtitlesFromM3u8(m3u8Url) {
   return subtitles;
 }
 
-function parseDetailResponse(raw, url) {
+function parseDetailResponse(raw, url, datasend) {
   var source = String(raw || "");
   var actualUrl = parseNativePath(url);
   if (source.indexOf("decrypt(") < 0 && actualUrl.indexOf("/watch/") >= 0) {
-    var page = request(actualUrl);
-    var movieId = (page.match(/data-movie-id=["'](\d+)/i) || [])[1] || "";
-    if (!movieId) {
-      movieId = (page.match(/ajax_player\((\d+)/i) || [])[1] || "";
-    }
+    var dsStr = String(datasend || "").trim();
+    var movieId = /^\d+$/.test(dsStr) ? dsStr : "";
     var sv = (actualUrl.match(/[?&]sv=([^&]+)/i) || [])[1] || "";
-    if (!sv) {
-      sv = (page.match(/ajax_player\(\d+\s*,\s*["']([^"']+)/i) || [])[1] || "sf-ep-1";
+    var fetchedHtml = false;
+    if (!movieId || !sv) {
+      var page = request(actualUrl);
+      fetchedHtml = true;
+      if (!movieId) {
+        movieId = (page.match(/data-movie-id=["'](\d+)/i) || [])[1] || "";
+      }
+      if (!movieId) {
+        movieId = (page.match(/ajax_player\((\d+)/i) || [])[1] || "";
+      }
+      if (!sv) {
+        sv = (page.match(/ajax_player\(\d+\s*,\s*["']([^"']+)/i) || [])[1] || "sf-ep-1";
+      }
     }
     if (movieId) {
       var player = request(BASEURL + "/api/movies/player?id=" + encodeURIComponent(movieId) + "&sv=" + encodeURIComponent(sv), {
         "X-Requested-With": "XMLHttpRequest",
         "Referer": actualUrl
       });
+      if (!player && !fetchedHtml) {
+        var pageFb = request(actualUrl);
+        var fbId = (pageFb.match(/data-movie-id=["'](\d+)/i) || [])[1] || (pageFb.match(/ajax_player\((\d+)/i) || [])[1] || "";
+        if (fbId && fbId !== movieId) {
+          movieId = fbId;
+          player = request(BASEURL + "/api/movies/player?id=" + encodeURIComponent(movieId) + "&sv=" + encodeURIComponent(sv), {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": actualUrl
+          });
+        }
+      }
       if (player) source = player;
       logPhimMini("player movie=" + movieId + " sv=" + sv + " bytes=" + source.length);
     }

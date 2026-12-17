@@ -1404,10 +1404,116 @@ final class AppModel {
     @ObservationIgnored private var privateVaultLoaded = false
     @ObservationIgnored private var activeScopedURLs: [String: URL] = [:]
     @ObservationIgnored private var backgroundAdvanceTask: Task<Void, Never>?
-    @ObservationIgnored private var backgroundPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored var backgroundPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored var activeAudioDSPCacheTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundAutomixTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundAutomixArmedTrackID: String?
+    @ObservationIgnored var audioShuffleOrder: [Int] = []
+    @ObservationIgnored private var peekedNextShuffleIndex: Int? = nil
+    @ObservationIgnored private var peekedShuffleSignature: String = ""
     @ObservationIgnored private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
+
+    func invalidatePeekedShuffleIndex() {
+        peekedNextShuffleIndex = nil
+        peekedShuffleSignature = ""
+    }
+
+    func pinAudioCacheNeighbors(prev: CatalogItem?, current: CatalogItem?, next: CatalogItem?) {
+        let qTag = preferredMusicQuality.rawValue
+        var keys: Set<String> = []
+        for item in [prev, current, next].compactMap({ $0 }) {
+            keys.insert(AudioStreamCache.canonicalCacheKey(for: item, qualityTag: qTag))
+        }
+        Task(priority: .utility) {
+            await AudioStreamCache.shared.pin(keys: keys)
+        }
+    }
+
+    /// Resolves a playable direct URL for `meine-music://`, `vbook://chap|`, or `hentaipark://audio|` tracks
+    /// and registers required HTTP headers in `CloudHTTPAuthRegistry` without interrupting active playback.
+    func resolveDirectStreamURLIfNeeded(for track: CatalogItem, sourceIDKey: String?) async -> URL? {
+        if let raw = track.streamURL, let local = MediaLocator.url(for: raw), local.isFileURL {
+            return local
+        }
+        let musicRaw: String? = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL)
+            ? track.streamURL
+            : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
+        if let musicRaw {
+            guard let resolved = await MeineMusicUpstreamEngine.resolveTrackStream(
+                trackURL: musicRaw,
+                preferredQuality: preferredMusicQuality,
+                installedUpstreams: allInstalledMusicUpstreams(),
+                forceRefresh: false
+            ), let url = MediaLocator.url(for: resolved.streamURL) else {
+                return nil
+            }
+            if !resolved.headers.isEmpty {
+                let allowHTTP = url.scheme?.lowercased() == "http"
+                if let h = url.host {
+                    CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sourceIDKey)
+                }
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sourceIDKey)
+                if HLSAdCleaner.isHLSURL(url) {
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: url.deletingLastPathComponent().absoluteString,
+                        headers: resolved.headers,
+                        sourceID: sourceIDKey
+                    )
+                }
+            }
+            return url
+        }
+        let vbookRaw: String? = {
+            if let s = track.streamURL, s.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(s) { return s }
+            if let d = track.detailURL, d.hasPrefix("vbook://chap|") || VBookUpstreamEngine.isTrackScheme(d) { return d }
+            return nil
+        }()
+        if let vbookRaw {
+            guard let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: vbookRaw),
+                  !resolved.streamURL.isEmpty,
+                  let url = MediaLocator.url(for: resolved.streamURL) else {
+                return nil
+            }
+            if !resolved.headers.isEmpty {
+                let allowHTTP = url.scheme?.lowercased() == "http"
+                if let h = url.host {
+                    CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sourceIDKey)
+                }
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sourceIDKey)
+            }
+            return url
+        }
+        let hpRaw: String? = {
+            if let s = track.streamURL, s.hasPrefix("hentaipark://audio|") { return s }
+            if let d = track.detailURL, d.hasPrefix("hentaipark://audio|") { return d }
+            return nil
+        }()
+        if let hpRaw {
+            guard let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: hpRaw),
+                  !resolved.streamURL.isEmpty,
+                  let url = MediaLocator.url(for: resolved.streamURL) else {
+                return nil
+            }
+            if !resolved.headers.isEmpty {
+                let allowHTTP = url.scheme?.lowercased() == "http"
+                if let h = url.host {
+                    CloudHTTPAuthRegistry.shared.register(host: h, headers: resolved.headers, allowHTTP: allowHTTP, sourceID: sourceIDKey)
+                }
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved.streamURL, headers: resolved.headers, sourceID: sourceIDKey)
+            }
+            return url
+        }
+        if let raw = track.streamURL,
+           let url = MediaLocator.url(for: raw),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            if let hdrs = track.httpHeaders, !hdrs.isEmpty, let h = url.host {
+                CloudHTTPAuthRegistry.shared.register(host: h, headers: hdrs, allowHTTP: scheme == "http", sourceID: sourceIDKey)
+            }
+            return url
+        }
+        return nil
+    }
 
     func tickBackgroundAudio(now: Date) {
         guard let currentTrack = activeAudioItem else { return }
@@ -1421,7 +1527,7 @@ final class AppModel {
             return
         }
         guard audioEngine.playing else { return }
-        let effectiveCrossfade = (isSpoken || audioAutomixEnabled) ? 0 : audioCrossfade
+        let effectiveCrossfade = (isSpoken || audioAutomixEnabled || audioEngine.isAutomixing) ? 0 : audioCrossfade
         audioEngine.tick(date: now, crossfade: effectiveCrossfade, replayGain: audioReplayGainEnabled)
         if !isSpoken {
             audioEngine.syncAutomixState()
@@ -1462,7 +1568,7 @@ final class AppModel {
             return
         }
 
-        // Handle DJ Automix seamlessly ONLY for music tracks (never cross-mix spoken word / audiobooks!)
+        // Handle DJ Automix, equal-power crossfade, and gapless micro-crossfade ONLY for music tracks!
         if !isSpoken {
             let done = audioEngine.consumeAutomixCompleted()
             if done.completed {
@@ -1470,7 +1576,11 @@ final class AppModel {
                 let plannedIdx = activeAutomixNextIndex
                 activeAutomixNextIndex = nil
                 if !sleepTimer.endOfTrack, let nextIdx = plannedIdx ?? resolvedNextBackgroundIndex() {
-                    advanceBackgroundTo(index: nextIdx, seek: max(0, done.elapsedSeconds))
+                    if done.promoted {
+                        completePromotedBackgroundAdvance(to: nextIdx)
+                    } else {
+                        advanceBackgroundTo(index: nextIdx, seek: max(0, done.elapsedSeconds))
+                    }
                 } else {
                     audioEngine.cancelAutomix()
                     advanceBackgroundAudio()
@@ -1478,11 +1588,32 @@ final class AppModel {
                 return
             }
 
-            if audioAutomixEnabled && activeAudioRepeatMode != .one && !sleepTimer.endOfTrack && !audioEngine.isAutomixing {
-                let remaining = audioEngine.duration - audioEngine.seconds
-                let mixDur = min(max(3.5, audioAutomixDuration), max(3.5, audioEngine.duration * 0.25))
-                if audioEngine.duration > 18 && remaining <= mixDur && remaining > 1.2 && backgroundAutomixArmedTrackID != currentTrack.id {
-                    triggerBackgroundAutomix(currentTrack: currentTrack, duration: min(mixDur, max(2.0, remaining - 0.3)))
+            if activeAudioRepeatMode != .one && !sleepTimer.endOfTrack && !audioEngine.isAutomixing && backgroundAutomixArmedTrackID != currentTrack.id {
+                let isDJAutomix = audioAutomixEnabled
+                let isCrossfade = !isDJAutomix && audioCrossfade > 0.1
+                let isGapless = !isDJAutomix && !isCrossfade && audioGaplessEnabled
+                let mixDur: Double
+                if isDJAutomix {
+                    mixDur = min(max(3.5, audioAutomixDuration), max(3.5, audioEngine.duration * 0.25))
+                } else if isCrossfade {
+                    mixDur = min(audioCrossfade, max(0.5, audioEngine.duration * 0.25))
+                } else if isGapless {
+                    mixDur = 0.08
+                } else {
+                    mixDur = 0
+                }
+                if mixDur > 0 {
+                    let minTrackDur = isDJAutomix ? 18.0 : (isCrossfade ? 10.0 : 4.0)
+                    let preArmLead = isDJAutomix ? max(mixDur + 14.0, 20.0) : (isCrossfade ? max(mixDur + 12.0, 16.0) : 6.0)
+                    let remaining = audioEngine.duration - audioEngine.seconds
+                    if audioEngine.duration > minTrackDur && remaining <= preArmLead && remaining > 0.12 {
+                        triggerBackgroundAutomix(
+                            currentTrack: currentTrack,
+                            duration: mixDur,
+                            isDJAutomix: isDJAutomix,
+                            isCrossfade: isCrossfade
+                        )
+                    }
                 }
             }
         }
@@ -1494,13 +1625,32 @@ final class AppModel {
         }
     }
 
-    private func resolvedNextBackgroundIndex() -> Int? {
+    func resolvedNextBackgroundIndex() -> Int? {
         let count = !activeAudioQueueEntries.isEmpty ? activeAudioQueueEntries.count : activeAudioQueue.count
         guard count > 0 else { return nil }
         if activeAudioShuffle && count > 1 {
+            if audioShuffleOrder.count == count, let pos = audioShuffleOrder.firstIndex(of: activeAudioQueueIndex) {
+                let step = pos + 1
+                if audioShuffleOrder.indices.contains(step) {
+                    return audioShuffleOrder[step]
+                }
+                if activeAudioRepeatMode != .all {
+                    return nil
+                }
+            }
+            let sig = "\(activeAudioQueueIndex)|\(count)|\(activeAudioItem?.id ?? "")|\(activeAudioRepeatMode.rawValue)"
+            if peekedShuffleSignature == sig,
+               let peeked = peekedNextShuffleIndex,
+               peeked >= 0 && peeked < count && peeked != activeAudioQueueIndex {
+                return peeked
+            }
             let candidates = (0..<count).filter { $0 != activeAudioQueueIndex }
-            return candidates.randomElement() ?? ((activeAudioQueueIndex + 1) % count)
+            let chosen = candidates.randomElement() ?? ((activeAudioQueueIndex + 1) % count)
+            peekedNextShuffleIndex = chosen
+            peekedShuffleSignature = sig
+            return chosen
         }
+        invalidatePeekedShuffleIndex()
         let nextIdx = activeAudioQueueIndex + 1
         if nextIdx < count { return nextIdx }
         if activeAudioRepeatMode == .all { return 0 }
@@ -1511,6 +1661,16 @@ final class AppModel {
         let count = !activeAudioQueueEntries.isEmpty ? activeAudioQueueEntries.count : activeAudioQueue.count
         guard count > 0 else { return nil }
         if activeAudioShuffle && count > 1 {
+            if audioShuffleOrder.count == count, let pos = audioShuffleOrder.firstIndex(of: activeAudioQueueIndex) {
+                let step = pos - 1
+                if audioShuffleOrder.indices.contains(step) {
+                    return audioShuffleOrder[step]
+                }
+                if activeAudioRepeatMode == .all, let last = audioShuffleOrder.last {
+                    return last
+                }
+                return activeAudioQueueIndex
+            }
             let candidates = (0..<count).filter { $0 != activeAudioQueueIndex }
             return candidates.randomElement() ?? ((activeAudioQueueIndex - 1 + count) % count)
         }
@@ -1530,59 +1690,252 @@ final class AppModel {
         return nil
     }
 
-    private func triggerBackgroundAutomix(currentTrack: CatalogItem, duration mixDuration: Double) {
+    private func triggerBackgroundAutomix(
+        currentTrack: CatalogItem,
+        duration mixDuration: Double,
+        isDJAutomix: Bool = true,
+        isCrossfade: Bool = false
+    ) {
         guard let nextIdx = resolvedNextBackgroundIndex(),
               let nextEntry = backgroundEntry(at: nextIdx),
               nextEntry.item.id != currentTrack.id else { return }
         let trackID = currentTrack.id
         backgroundAutomixArmedTrackID = trackID
         backgroundAutomixTask?.cancel()
-        let currentSrcKey = activeAudioSourceID?.rawValue
-        let nextSrcKey = nextEntry.sourceID.rawValue
-        backgroundAutomixTask = Task {
-            let nextLocalURL: URL? = await {
-                if let raw = nextEntry.item.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
-                    return url
-                }
-                if let cached = await AudioStreamCache.shared.cachedURL(for: nextEntry.item) {
-                    return cached
-                }
-                return await AudioStreamCache.shared.cacheInBackground(item: nextEntry.item, sourceIDKey: nextSrcKey)
-            }()
-            guard !Task.isCancelled,
-                  audioAutomixEnabled,
-                  !sleepTimer.endOfTrack,
-                  audioEngine.playing,
-                  activeAudioItem?.id == trackID,
-                  let nextLocalURL,
-                  !AudioFormatSupport.requiresExtendedDecoder(badge: nextEntry.item.badge, url: nextLocalURL) else { return }
+        let currentSrcID = activeAudioSourceID
+        let currentSrcKey = currentSrcID?.rawValue
+        let nextSrcID = nextEntry.sourceID
+        let nextSrcKey = nextSrcID.rawValue
+        let nextTrack = nextEntry.item
+        let qTag = preferredMusicQuality.rawValue
 
-            if !audioEngine.isUsingLocalDSPEngine {
-                let currentLocal: URL? = await {
-                    if let raw = currentTrack.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
-                        return url
+        backgroundAutomixTask = Task {
+            let offlineNext = downloads.localMediaURL(sourceID: nextSrcID, itemID: nextTrack.id)
+            var nextDirectURL: URL? = nil
+            var nextLocalURL: URL? = offlineNext
+            if nextLocalURL == nil, let raw = nextTrack.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
+                nextLocalURL = url
+            }
+            if nextLocalURL == nil {
+                nextLocalURL = await AudioStreamCache.shared.cachedURL(for: nextTrack, qualityTag: qTag)
+            }
+            if nextLocalURL == nil {
+                nextDirectURL = await resolveDirectStreamURLIfNeeded(for: nextTrack, sourceIDKey: nextSrcKey)
+                guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+                let isDriveOrDeferred = nextDirectURL.map {
+                    DrivePublicResolver.isGoogleDriveDownloadURL($0)
+                        || CloudDriveResolver.isDeferredCloudURL($0)
+                        || CloudMediaTypeSniffer.isGoogleHTTPSHost($0)
+                } ?? false
+                let isCloud = nextDirectURL.map { CloudMediaTypeSniffer.isCloudHost($0) } ?? false
+                let shouldDownloadNext = !isDriveOrDeferred && (isDJAutomix || audioEngine.isUsingLocalDSPEngine || !isCloud)
+                if shouldDownloadNext, let direct = nextDirectURL, !HLSAdCleaner.isHLSURL(direct) {
+                    nextLocalURL = await AudioStreamCache.shared.cacheInBackground(
+                        item: nextTrack,
+                        sourceIDKey: nextSrcKey,
+                        resolvedDirectURL: direct,
+                        qualityTag: qTag
+                    )
+                }
+            }
+            guard !Task.isCancelled,
+                  !sleepTimer.endOfTrack,
+                  activeAudioItem?.id == trackID else { return }
+
+            let nextIsExtended = nextLocalURL.map {
+                AudioFormatSupport.requiresExtendedDecoder(badge: nextTrack.badge, url: $0)
+            } ?? false
+            let usableNextLocal: URL? = nextIsExtended ? nil : nextLocalURL
+
+            // Resolve/upgrade current track onto RingBuffer when DJ Automix is active and a local file is available.
+            var currentLocalURL: URL? = audioEngine.resolvedLocalEngineURL
+            if currentLocalURL == nil, let raw = currentTrack.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
+                currentLocalURL = url
+            }
+            if currentLocalURL == nil, let cSid = currentSrcID {
+                currentLocalURL = downloads.localMediaURL(sourceID: cSid, itemID: currentTrack.id)
+            }
+            if currentLocalURL == nil {
+                currentLocalURL = await AudioStreamCache.shared.cachedURL(for: currentTrack, qualityTag: qTag)
+            }
+            if !audioEngine.isUsingLocalDSPEngine && isDJAutomix && usableNextLocal != nil {
+                if currentLocalURL == nil {
+                    let curDirect = await resolveDirectStreamURLIfNeeded(for: currentTrack, sourceIDKey: currentSrcKey)
+                    if let curDirect, !HLSAdCleaner.isHLSURL(curDirect) {
+                        currentLocalURL = await AudioStreamCache.shared.cacheInBackground(
+                            item: currentTrack,
+                            sourceIDKey: currentSrcKey,
+                            resolvedDirectURL: curDirect,
+                            qualityTag: qTag
+                        )
                     }
-                    if let cached = await AudioStreamCache.shared.cachedURL(for: currentTrack) {
-                        return cached
-                    }
-                    return await AudioStreamCache.shared.cacheInBackground(item: currentTrack, sourceIDKey: currentSrcKey)
-                }()
-                guard !Task.isCancelled, activeAudioItem?.id == trackID, let currentLocal else { return }
-                await audioEngine.ensureLocalStudioEngine(localURL: currentLocal, originalItem: currentTrack)
+                }
+                if let currentLocalURL, !Task.isCancelled, activeAudioItem?.id == trackID {
+                    await audioEngine.ensureLocalStudioEngine(localURL: currentLocalURL, originalItem: currentTrack)
+                }
             }
 
+            // Analyze intro/outro cue points & gated ReplayGain off MainActor for local files.
+            var currentOutroCue: Double = 0
+            if isDJAutomix, let curLocal = currentLocalURL ?? audioEngine.resolvedLocalEngineURL {
+                let cueA = await Task.detached(priority: .utility) {
+                    analyzeAudioCuePoints(at: curLocal)
+                }.value
+                currentOutroCue = cueA.outroCueSeconds
+            }
+            var nextCue = AudioCueAnalysis(introCueSeconds: 0, outroCueSeconds: 0, replayGainLinear: 1.0, rms: 0.24, peak: 0.92, duration: 0)
+            if let localB = usableNextLocal {
+                nextCue = await Task.detached(priority: .utility) {
+                    analyzeAudioCuePoints(at: localB)
+                }.value
+            }
+            let introOffset = isDJAutomix ? nextCue.introCueSeconds : 0
+
+            guard !Task.isCancelled, activeAudioItem?.id == trackID, !sleepTimer.endOfTrack else { return }
+
+            let fallbackStreamTarget: URL? = usableNextLocal ?? nextDirectURL
+            let nextIsDrive = fallbackStreamTarget.map {
+                !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
+            } ?? false
+            // Pre-load dual-AVPlayer fallback when RingBuffer isn't active (skip Drive preload on gapless-only to avoid extra quota calls).
+            if !audioEngine.isUsingLocalDSPEngine {
+                guard let streamTarget = fallbackStreamTarget,
+                      !(nextIsDrive && !isDJAutomix && !isCrossfade) else { return }
+                audioEngine.prepareCrossfadeNext(
+                    url: streamTarget,
+                    itemID: nextTrack.id,
+                    title: nextTrack.title,
+                    badge: nextTrack.badge,
+                    sourceIDKey: nextSrcKey,
+                    startOffset: introOffset
+                )
+            } else if usableNextLocal == nil {
+                return
+            }
+
+            // Wait during the early pre-arm window until we actually reach the mix point.
+            while !Task.isCancelled {
+                guard activeAudioItem?.id == trackID,
+                      !sleepTimer.endOfTrack,
+                      activeAudioRepeatMode != .one,
+                      !audioEngine.isAutomixing else { return }
+                if audioEngine.playing {
+                    let targetEnd = (isDJAutomix && currentOutroCue > 0)
+                        ? min(audioEngine.duration, currentOutroCue)
+                        : audioEngine.duration
+                    let liveRemaining = targetEnd - audioEngine.seconds
+                    if liveRemaining <= mixDuration {
+                        break
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+
+            let modeStillOn = isDJAutomix
+                ? audioAutomixEnabled
+                : (isCrossfade ? (!audioAutomixEnabled && audioCrossfade > 0.1) : (!audioAutomixEnabled && audioCrossfade <= 0.1 && audioGaplessEnabled))
             guard !Task.isCancelled,
-                  audioAutomixEnabled,
+                  modeStillOn,
                   !sleepTimer.endOfTrack,
+                  activeAudioRepeatMode != .one,
                   audioEngine.playing,
                   activeAudioItem?.id == trackID,
-                  audioEngine.isUsingLocalDSPEngine else { return }
+                  !audioEngine.isAutomixing else { return }
 
-            let liveRemaining = max(1.8, audioEngine.duration - audioEngine.seconds - 0.15)
-            activeAutomixNextIndex = nextIdx
-            audioEngine.startAutomix(nextURL: nextLocalURL, nextTitle: nextEntry.item.title, duration: min(mixDuration, liveRemaining))
-            publishBackgroundNowPlaying()
+            let liveRemaining = max(0.06, audioEngine.duration - audioEngine.seconds - 0.05)
+            let safeMix = min(mixDuration, liveRemaining)
+            let showBanner = isDJAutomix || isCrossfade
+            if audioEngine.isUsingLocalDSPEngine, let localB = usableNextLocal {
+                activeAutomixNextIndex = nextIdx
+                audioEngine.startAutomix(
+                    nextURL: localB,
+                    nextTitle: nextTrack.title,
+                    duration: safeMix,
+                    deckBOffsetSeconds: introOffset,
+                    nextItemID: nextTrack.id,
+                    nextRMS: nextCue.rms,
+                    nextPeak: nextCue.peak,
+                    nextReplayGain: nextCue.replayGainLinear,
+                    nextBadge: nextTrack.badge,
+                    nextSourceIDKey: nextSrcKey,
+                    showBanner: showBanner
+                )
+                publishBackgroundNowPlaying()
+            } else if !audioEngine.isUsingLocalDSPEngine, let streamTarget = fallbackStreamTarget {
+                activeAutomixNextIndex = nextIdx
+                audioEngine.startAutomix(
+                    nextURL: streamTarget,
+                    nextTitle: nextTrack.title,
+                    duration: safeMix,
+                    deckBOffsetSeconds: introOffset,
+                    nextItemID: nextTrack.id,
+                    nextRMS: nextCue.rms,
+                    nextPeak: nextCue.peak,
+                    nextReplayGain: nextCue.replayGainLinear,
+                    nextBadge: nextTrack.badge,
+                    nextSourceIDKey: nextSrcKey,
+                    showBanner: showBanner
+                )
+                publishBackgroundNowPlaying()
+            }
         }
+    }
+
+    private func completePromotedBackgroundAdvance(to nextIdx: Int) {
+        saveBackgroundAudioProgressIfNeeded(force: true)
+        guard let entry = backgroundEntry(at: nextIdx) else { return }
+        backgroundAdvanceTask?.cancel()
+        backgroundPrefetchTask?.cancel()
+        backgroundPrefetchTask = nil
+        activeAudioDSPCacheTask?.cancel()
+        activeAudioDSPCacheTask = nil
+        backgroundAutomixTask?.cancel()
+        backgroundAutomixTask = nil
+        backgroundAutomixArmedTrackID = nil
+        activeAutomixNextIndex = nil
+        invalidatePeekedShuffleIndex()
+
+        let track = entry.item
+        let sid = entry.sourceID
+        let trackID = track.id
+        activeAudioQueueIndex = nextIdx
+        activeAudioSourceID = sid
+        activeAudioItem = track
+        activeAudioArtwork = nil
+
+        let experience = resolvedAudioExperience(for: track, in: sid)
+        let isSpoken = experience.isSpokenWord
+        let installedMusic = isSpoken ? [] : allInstalledMusicUpstreams()
+        activeLyrics.hydrateInBackground(
+            track: track,
+            sourceID: sid,
+            downloads: downloads,
+            installedMusicUpstreams: installedMusic,
+            onArtworkLoaded: { [weak self] img, _, _ in
+                guard let self, self.activeAudioItem?.id == trackID else { return }
+                self.activeAudioArtwork = img
+                self.publishBackgroundNowPlaying()
+            },
+            onLyricsLoaded: { [weak self] in
+                guard let self, self.activeAudioItem?.id == trackID else { return }
+                self.syncHomeScreenWidgets()
+            }
+        )
+        publishBackgroundNowPlaying()
+        syncHomeScreenWidgets(forceImmediate: true)
+
+        guard experience != .liveRadio else { return }
+        var playable = track
+        if let activeURL = audioEngine.resolvedLocalEngineURL ?? audioEngine.resolvedActiveStreamURL {
+            playable.streamURL = activeURL.absoluteString
+        }
+        scheduleBackgroundCacheAndPrefetchForTrack(
+            track: track,
+            playable: playable,
+            sourceID: sid,
+            isSpoken: isSpoken,
+            qualityTag: preferredMusicQuality.rawValue
+        )
     }
 
     private func advanceBackgroundAudio() {
@@ -1614,6 +1967,7 @@ final class AppModel {
             publishBackgroundNowPlaying()
             return
         }
+        invalidatePeekedShuffleIndex()
         activeAudioQueueIndex = idx
         activeAudioSourceID = entry.sourceID
         activeAudioItem = entry.item
@@ -1656,6 +2010,8 @@ final class AppModel {
         activeAudioQueue = queue
         activeAudioQueueEntries = queue.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
         activeAudioQueueIndex = idx
+        audioShuffleOrder = []
+        invalidatePeekedShuffleIndex()
         if openPlayer {
             presentMiniPlayer = true
         }
@@ -1958,9 +2314,12 @@ final class AppModel {
         backgroundAdvanceTask?.cancel()
         backgroundPrefetchTask?.cancel()
         backgroundPrefetchTask = nil
+        activeAudioDSPCacheTask?.cancel()
+        activeAudioDSPCacheTask = nil
         backgroundAutomixTask?.cancel()
         backgroundAutomixArmedTrackID = nil
         activeAutomixNextIndex = nil
+        invalidatePeekedShuffleIndex()
         audioEngine.cancelAutomix()
         cinemaSession.stopPiPIfActive()
         ShortsPlayerPool.shared.stopPiPIfActive()
@@ -1994,6 +2353,7 @@ final class AppModel {
         syncHomeScreenWidgets(forceImmediate: true)
 
         backgroundAdvanceTask = Task {
+            let preferredQ = preferredMusicQuality
             let offlineHLS = downloads.localHLSPlaylistURL(sourceID: sid, itemID: trackID)
             let offlineURL = downloads.localMediaURL(sourceID: sid, itemID: trackID)
             let cachedLocal: URL?
@@ -2002,7 +2362,7 @@ final class AppModel {
             } else if let offlineURL {
                 cachedLocal = offlineURL
             } else {
-                cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+                cachedLocal = await AudioStreamCache.shared.cachedURL(for: track, qualityTag: preferredQ.rawValue)
             }
             guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
             var playable = track
@@ -2036,7 +2396,6 @@ final class AppModel {
                 playable.streamURL = cachedLocal.absoluteString
             } else if let musicSchemeRaw {
                 let allMusic = allInstalledMusicUpstreams()
-                let preferredQ = MeineMusicQuality(rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "") ?? .high320
                 guard let resolvedMusic = await MeineMusicUpstreamEngine.resolveTrackStream(
                     trackURL: musicSchemeRaw,
                     preferredQuality: preferredQ,
@@ -2195,45 +2554,86 @@ final class AppModel {
             }
             publishBackgroundNowPlaying()
             guard experience != .liveRadio else { return }
-            let following = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0)?.item }
-            let automixOn = !isSpoken && audioAutomixEnabled
-            let trackURL = playable.streamURL.flatMap(MediaLocator.url)
-            let isGoogleDriveTrack = trackURL.map {
-                !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
-            } ?? false
-            let isCloudTrack = trackURL.map {
-                !$0.isFileURL && (CloudDriveResolver.isDeferredCloudURL($0) || DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isCloudHost($0))
-            } ?? false
-            backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
-                try? await Task.sleep(for: .seconds(4))
+            scheduleBackgroundCacheAndPrefetchForTrack(
+                track: track,
+                playable: playable,
+                sourceID: sid,
+                isSpoken: isSpoken,
+                qualityTag: preferredQ.rawValue
+            )
+        }
+    }
+
+    private func scheduleBackgroundCacheAndPrefetchForTrack(
+        track: CatalogItem,
+        playable: CatalogItem,
+        sourceID sid: SourceID,
+        isSpoken: Bool,
+        qualityTag qTag: String
+    ) {
+        let trackID = track.id
+        let prevItem = resolvedPreviousBackgroundIndex().flatMap { $0 != activeAudioQueueIndex ? backgroundEntry(at: $0)?.item : nil }
+        let followingEntry = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0) }
+        pinAudioCacheNeighbors(prev: prevItem, current: track, next: followingEntry?.item)
+
+        let automixOn = !isSpoken && audioAutomixEnabled
+        let trackURL = playable.streamURL.flatMap(MediaLocator.url)
+        let isGoogleDriveTrack = trackURL.map {
+            !$0.isFileURL && (DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isGoogleHTTPSHost($0))
+        } ?? false
+        let isCloudTrack = trackURL.map {
+            !$0.isFileURL && (CloudDriveResolver.isDeferredCloudURL($0) || DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isCloudHost($0))
+        } ?? false
+        let directURLForCache: URL? = (trackURL?.isFileURL == true) ? nil : trackURL
+
+        backgroundPrefetchTask?.cancel()
+        backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            let (needsLocalFile, tooLongForCache, alreadyLocal) = await MainActor.run { [weak self] () -> (Bool, Bool, Bool) in
+                guard let self, self.activeAudioItem?.id == trackID else { return (false, true, true) }
+                let dur = self.audioEngine.duration
+                let longTrack = isSpoken && (dur <= 0 || dur > 35 * 60)
+                // Never trigger a duplicate whole-file Drive/audiobook download solely for Automix while streaming!
+                let needs = self.audioEngine.requiresLocalEngineFallback || (automixOn && !isGoogleDriveTrack)
+                return (needs, longTrack, self.audioEngine.isUsingLocalDSPEngine)
+            }
+            if !alreadyLocal && !tooLongForCache && (needsLocalFile || (!isSpoken && !isCloudTrack)) {
+                let saved = await AudioStreamCache.shared.cacheInBackground(
+                    item: track,
+                    sourceIDKey: sid.rawValue,
+                    resolvedDirectURL: directURLForCache,
+                    qualityTag: qTag
+                )
                 guard !Task.isCancelled else { return }
-                let (needsLocalFile, tooLongForCache) = await MainActor.run { [weak self] in
-                    guard let self, self.activeAudioItem?.id == trackID else { return (false, true) }
-                    let dur = self.audioEngine.duration
-                    let longTrack = isSpoken && (dur <= 0 || dur > 35 * 60)
-                    // Never trigger a duplicate whole-file Drive/audiobook download solely for Automix while streaming!
-                    let needs = self.audioEngine.requiresLocalEngineFallback || (automixOn && !isGoogleDriveTrack)
-                    return (needs, longTrack)
-                }
-                if !tooLongForCache && (needsLocalFile || (!isSpoken && !isCloudTrack && musicSchemeRaw == nil)) {
-                    let saved = await AudioStreamCache.shared.cacheInBackground(item: playable, sourceIDKey: sid.rawValue)
-                    guard !Task.isCancelled else { return }
-                    if let saved {
-                        await MainActor.run { [weak self] in
-                            guard let self, self.activeAudioItem?.id == trackID else { return }
-                            if self.audioEngine.requiresLocalEngineFallback {
-                                Task { await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: playable) }
-                            } else if automixOn {
-                                Task { await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: playable) }
-                            }
+                if let saved {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.activeAudioItem?.id == trackID else { return }
+                        if self.audioEngine.requiresLocalEngineFallback {
+                            Task { await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: playable) }
+                        } else if automixOn {
+                            Task { await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: playable) }
                         }
                     }
                 }
-                guard !Task.isCancelled, !isSpoken else { return }
-                if let following, following.id != track.id, !MeineMusicUpstreamEngine.isTrackScheme(following.streamURL) {
-                    await AudioStreamCache.shared.prefetchNext(item: following, sourceIDKey: sid.rawValue)
+            }
+            guard !Task.isCancelled, !isSpoken, let followingEntry, followingEntry.item.id != track.id else { return }
+            let nextItem = followingEntry.item
+            let nextSrcKey = followingEntry.sourceID.rawValue
+            var nextResolvedURL: URL? = nil
+            if AudioStreamCache.isVirtualTrackScheme(nextItem.streamURL) || AudioStreamCache.isVirtualTrackScheme(nextItem.detailURL) {
+                let alreadyCached = await AudioStreamCache.shared.cachedURL(for: nextItem, qualityTag: qTag) != nil
+                if !alreadyCached, let self, self.activeAudioItem?.id == trackID {
+                    nextResolvedURL = await self.resolveDirectStreamURLIfNeeded(for: nextItem, sourceIDKey: nextSrcKey)
                 }
             }
+            guard !Task.isCancelled else { return }
+            await AudioStreamCache.shared.prefetchNext(
+                item: nextItem,
+                sourceIDKey: nextSrcKey,
+                resolvedDirectURL: nextResolvedURL,
+                qualityTag: qTag
+            )
         }
     }
 
@@ -6732,6 +7132,8 @@ final class AppModel {
         activeAudioItem = first.item
         activeAudioQueue = resolved.map(\.item)
         activeAudioQueueIndex = safeIdx
+        audioShuffleOrder = []
+        invalidatePeekedShuffleIndex()
         forceResumeOnPlayerOpen = true
         presentMiniPlayer = true
     }

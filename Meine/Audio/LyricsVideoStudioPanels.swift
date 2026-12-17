@@ -446,3 +446,234 @@ struct LyricsVideoYouTubeExportPanel: View {
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 }
+
+// MARK: - Dedicated Tab: Player Widget (Vinyl, CD, Cover, Polaroid, iPhone UI, Cassette, iPod)
+
+struct LyricsVideoPlayerWidgetPanel: View {
+    @Binding var project: LyricsVideoProject
+    let tealFill: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Hình phát nhạc (chạm & chụm ngón tay trên ảnh để phóng to/nhỏ)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.68))
+                Spacer()
+                Toggle("", isOn: $project.showTrackInfo).labelsHidden().tint(tealFill)
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(LyricsVideoTrackCardStyle.allCases) { st in
+                    let sel = (project.trackCardStyle == st && (st == .none || project.showTrackInfo))
+                    Button {
+                        HapticTap.selection()
+                        project.trackCardStyle = st
+                        project.showTrackInfo = (st != .none)
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: st.symbol).font(.subheadline.weight(.semibold))
+                            Text(st.title).font(.system(size: 10, weight: sel ? .bold : .medium)).lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if project.showTrackInfo && project.trackCardStyle != .none {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Kích thước & vị trí hình phát").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.68))
+                        Spacer()
+                        Button("Đặt lại") {
+                            HapticTap.light()
+                            project.trackCardScale = 1.0
+                            project.trackCardOffsetX = 0
+                            project.trackCardOffsetY = 0
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.cyan)
+                    }
+                    sliderRow("Phóng to / nhỏ", value: $project.trackCardScale, range: 0.4...2.2, text: String(format: "%.2f×", project.trackCardScale))
+                    sliderRow("Vị trí dọc (Y)", value: $project.trackCardOffsetY, range: -0.45...0.45, text: "\(Int(project.trackCardOffsetY * 100))%")
+                    sliderRow("Vị trí ngang (X)", value: $project.trackCardOffsetX, range: -0.45...0.45, text: "\(Int(project.trackCardOffsetX * 100))%")
+                }
+            }
+        }
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title).font(.caption).foregroundStyle(.white.opacity(0.78))
+                Spacer()
+                Text(text).font(.caption.weight(.semibold)).foregroundStyle(.white).monospacedDigit()
+            }
+            Slider(value: value, in: range).tint(tealFill)
+        }
+    }
+}
+
+// MARK: - Dedicated Tab: Music Waves (9 Styles + Scale + Offset + Thickness + Color)
+
+struct LyricsVideoVisualizerPanel: View {
+    @Binding var project: LyricsVideoProject
+    let tealFill: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Toggle("Hiện sóng nhạc (Music Waves)", isOn: $project.showVisualizer)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .tint(tealFill)
+
+            if project.showVisualizer {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(LyricsVideoVisualizerStyle.allCases) { st in
+                        let sel = (project.visualizerStyle == st)
+                        Button {
+                            HapticTap.selection()
+                            project.visualizerStyle = st
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: st.symbol).font(.subheadline.weight(.semibold))
+                                Text(st.title).font(.caption2.weight(sel ? .bold : .medium)).lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack {
+                    Text("Kích thước & vị trí sóng").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.68))
+                    Spacer()
+                    Button("Đặt lại") {
+                        HapticTap.light()
+                        project.visualizerScale = 1.0
+                        project.visualizerOffsetX = 0
+                        project.visualizerOffsetY = 0
+                        project.visualizerThickness = 1.0
+                        project.visualizerColor = nil
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.cyan)
+                }
+
+                sliderRow("Phóng to / nhỏ", value: $project.visualizerScale, range: 0.4...2.4, text: String(format: "%.2f×", project.visualizerScale))
+                sliderRow("Độ dày nét sóng", value: $project.visualizerThickness, range: 0.5...2.2, text: String(format: "%.1f×", project.visualizerThickness))
+                sliderRow("Vị trí dọc (Y)", value: $project.visualizerOffsetY, range: -0.45...0.45, text: "\(Int(project.visualizerOffsetY * 100))%")
+                sliderRow("Vị trí ngang (X)", value: $project.visualizerOffsetX, range: -0.45...0.45, text: "\(Int(project.visualizerOffsetX * 100))%")
+
+                ColorPicker("Màu sóng nhạc", selection: Binding(
+                    get: { (project.visualizerColor ?? project.accentColor).swiftUIColor },
+                    set: { project.visualizerColor = LyricsVideoRGBA(color: $0) }
+                ), supportsOpacity: true)
+                .font(.caption)
+                .foregroundStyle(.white)
+            }
+        }
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title).font(.caption).foregroundStyle(.white.opacity(0.78))
+                Spacer()
+                Text(text).font(.caption.weight(.semibold)).foregroundStyle(.white).monospacedDigit()
+            }
+            Slider(value: value, in: range).tint(tealFill)
+        }
+    }
+}
+
+// MARK: - Batch Sync Controls (Sync Position / Size / Font / Color / Motion across all lines)
+
+struct LyricsVideoBatchSyncSection: View {
+    @Binding var project: LyricsVideoProject
+    let selectedLineID: Int?
+    let tealFill: Color
+    @State private var statusBanner: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $project.batchSync.autoSyncEnabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Tự động đồng bộ hàng loạt khi sửa")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text("Bật để mọi chỉnh sửa ở câu chọn tự áp dụng cho cả bài")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.60))
+                }
+            }
+            .tint(tealFill)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    syncPill("Vị trí & xoay", isOn: $project.batchSync.syncPosition)
+                    syncPill("Cỡ chữ", isOn: $project.batchSync.syncFontSize)
+                    syncPill("Font & kiểu", isOn: $project.batchSync.syncFontFamily)
+                    syncPill("Màu sắc", isOn: $project.batchSync.syncColors)
+                    syncPill("Hiệu ứng", isOn: $project.batchSync.syncMotionAndFill)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.medium()
+                    project.applyBatchSync(fromLineID: selectedLineID)
+                    statusBanner = "Đã đồng bộ cho tất cả câu ✓"
+                } label: {
+                    Label(statusBanner ?? "Áp dụng câu này → tất cả", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(tealFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if !project.lineOverrides.isEmpty {
+                    Button {
+                        HapticTap.light()
+                        project.clearAllLineOverrides()
+                        statusBanner = "Đã xoá mọi tuỳ chỉnh riêng ✓"
+                    } label: {
+                        Text("Xoá riêng")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func syncPill(_ title: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            HapticTap.selection()
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 11))
+                Text(title).font(.caption2.weight(isOn.wrappedValue ? .bold : .medium))
+            }
+            .foregroundStyle(isOn.wrappedValue ? .white : .white.opacity(0.65))
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(isOn.wrappedValue ? tealFill.opacity(0.65) : Color.white.opacity(0.08), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}

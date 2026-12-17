@@ -13304,12 +13304,17 @@ enum UpstreamRunner {
                 if let explicit = up.config["webURL"]?.string, let u = URL(string: explicit) { return u }
                 continue
             case .cuutruyen:
+                let validPrimary: String? = {
+                    guard let p = up.config["baseURL"]?.string, !p.isEmpty,
+                          !p.contains("cuutruyen.moe"), !p.contains("cuutruyen5c844.site") else { return nil }
+                    return p
+                }()
                 let explicitMirror = up.config["mirrors"]?.array?.compactMap(\.string).first(where: {
                     !$0.isEmpty && !$0.contains("cuutruyen.moe") && !$0.contains("cuutruyen5c844.site")
                 })
-                let raw = explicitMirror ?? up.config["baseURL"]?.string ?? "https://hetcuutruyen.net"
+                let raw = validPrimary ?? explicitMirror ?? "https://cuutruyen.net"
                 let clean = raw.replacingOccurrences(of: "/api/v2", with: "")
-                return URL(string: clean) ?? URL(string: "https://hetcuutruyen.net")
+                return URL(string: clean) ?? URL(string: "https://cuutruyen.net")
             case .vbookJS:
                 if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
             case .hentaiPark:
@@ -16029,21 +16034,21 @@ actor CuuTruyenGenreCache {
             guard !clean.isEmpty else { return }
             let lower = clean.lowercased()
             let api: String
-            if lower.contains("cuutruyen.moe") || lower.contains("cuutruyen5c844.site") || lower == "https://cuutruyen.net" || lower == "http://cuutruyen.net" {
-                api = "https://hetcuutruyen.net/api/v2"
+            if lower.contains("cuutruyen.moe") || lower.contains("cuutruyen5c844.site") {
+                api = "https://cuutruyen.net/api/v2"
             } else {
                 api = clean.contains("/api/v2") ? clean : "\(clean)/api/v2"
             }
             if !bases.contains(api) { bases.append(api) }
         }
-        appendCuuBase("https://hetcuutruyen.net/api/v2")
+        appendCuuBase("https://cuutruyen.net/api/v2")
         if let primary = config["baseURL"]?.string, !primary.isEmpty {
             appendCuuBase(primary)
         }
         for m in config["mirrors"]?.array?.compactMap(\.string) ?? [] {
             appendCuuBase(m)
         }
-        for fallback in ["https://hetcuutruyen.net/api/v2", "https://cuutruyen.net/api/v2"] where !bases.contains(fallback) {
+        for fallback in ["https://cuutruyen.net/api/v2", "https://hetcuutruyen.net/api/v2"] where !bases.contains(fallback) {
             bases.append(fallback)
         }
         for base in bases {
@@ -17147,7 +17152,7 @@ enum LiveMangaSourceEngine {
         if detailSchemeURL.hasPrefix("cuutruyen://manga/") {
             let rest = String(detailSchemeURL.dropFirst("cuutruyen://manga/".count))
             let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
-            let base = parts.count == 2 ? parts[0] : "https://hetcuutruyen.net/api/v2"
+            let base = parts.count == 2 ? parts[0] : "https://cuutruyen.net/api/v2"
             let mangaID = parts.last ?? ""
             return await fetchCuuTruyenDetail(work: work, baseAPI: base, mangaID: mangaID)
         }
@@ -17190,7 +17195,7 @@ enum LiveMangaSourceEngine {
                 }
             }
             if isCuuTruyenHost(pageURL), let ctID = extractCuuTruyenMangaID(from: pageURL) {
-                return await fetchCuuTruyenDetail(work: work, baseAPI: "https://hetcuutruyen.net/api/v2", mangaID: ctID)
+                return await fetchCuuTruyenDetail(work: work, baseAPI: "https://cuutruyen.net/api/v2", mangaID: ctID)
             }
             if isMangaDexHost(pageURL), let mdID = extractMangaDexUUID(from: pageURL, segmentHint: "title") {
                 let lang = source.upstreams.first(where: { isMangaDexHost($0.config["baseURL"]?.string ?? "") })?.config["lang"]?.string ?? "vi"
@@ -20998,7 +21003,9 @@ enum LiveMangaSourceEngine {
         "收藏", "加入收藏", "取消收藏", "追漫", "追更", "订阅", "訂閱",
         "theo dõi", "theo doi", "bỏ theo dõi", "bo theo doi", "yêu thích", "yeu thich",
         "bookmark", "follow", "subscribe", "bình luận", "binh luan", "chia sẻ", "chia se",
-        "share", "report", "báo lỗi", "bao loi", "tải app", "tai app", "download"
+        "share", "report", "báo lỗi", "bao loi", "tải app", "tai app", "download",
+        "xem thêm", "xem them", "thu gọn", "thu gon", "đăng nhập", "dang nhap",
+        "đăng ký", "dang ky", "đánh dấu", "danh dau"
     ]
 
     private static let readingActionCTALabels: Set<String> = [
@@ -21007,6 +21014,12 @@ enum LiveMangaSourceEngine {
         "xem online", "đọc ngay", "doc ngay", "đọc từ đầu", "doc tu dau",
         "đọc mới nhất", "doc moi nhat", "đọc tiếp", "doc tiep", "bắt đầu đọc", "bat dau doc",
         "đọc truyện", "doc truyen", "xem ngay",
+        "đọc chap mới", "doc chap moi", "đọc chap mới nhất", "doc chap moi nhat",
+        "đọc chương đầu", "doc chuong dau", "đọc chương mới", "doc chuong moi",
+        "đọc chương mới nhất", "doc chuong moi nhat",
+        "đọc từ chương 1", "doc tu chuong 1", "đọc từ chap 1", "doc tu chap 1",
+        "xem từ đầu", "xem tu dau", "xem mới nhất", "xem moi nhat",
+        "xem chương đầu", "xem chuong dau",
         "read first", "read now", "read last", "read latest", "start reading", "continue reading"
     ]
 
@@ -22411,8 +22424,36 @@ enum MangaChapterPageResolver {
         pattern: #"(?s)ts_reader\.run\(\s*(\{.*?\})\s*\)"#
     )
 
+    private static let diagnosticLock = NSLock()
+    private static var _lastDiagnostic: String?
+
+    static func recordDiagnostic(_ message: String?) {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return }
+        diagnosticLock.lock()
+        _lastDiagnostic = trimmed
+        diagnosticLock.unlock()
+    }
+
+    static func clearDiagnostic() {
+        diagnosticLock.lock()
+        _lastDiagnostic = nil
+        diagnosticLock.unlock()
+    }
+
+    static func takeLastDiagnostic() -> String? {
+        diagnosticLock.lock()
+        let val = _lastDiagnostic
+        _lastDiagnostic = nil
+        diagnosticLock.unlock()
+        return val
+    }
+
     private static let staticAssetDirTokens: [String] = [
-        "/wp-content/themes/", "/themes/", "/assets/", "/static/",
+        "/wp-content/themes/", "/themes/", "/static/",
+        "/assets/images/", "/assets/img/", "/assets/css/", "/assets/js/",
+        "/assets/icons/", "/assets/banners/", "/assets/ads/", "/assets/fonts/",
+        "/public/assets/",
         "/avatars/", "/ads/", "/banners/", "/icons/", "/upbia/",
         "/skin/css/images/", "/logos/", "/emojis/", "/stickers/"
     ]
@@ -22461,7 +22502,8 @@ enum MangaChapterPageResolver {
         }()
         let filename = pathOnly.split(separator: "/").last.map(String.init) ?? pathOnly
         let dirPath = String(pathOnly.dropLast(filename.count))
-        if staticAssetDirTokens.contains(where: { dirPath.contains($0) }) {
+        let isExemptAssetDir = dirPath.contains("/api/assets/") || dirPath.contains("/assets/publication/")
+        if !isExemptAssetDir && staticAssetDirTokens.contains(where: { dirPath.contains($0) }) {
             return true
         }
         return filenameBlockedTokens.contains(where: { filename.contains($0) })
@@ -22505,7 +22547,10 @@ enum MangaChapterPageResolver {
             }
             return item.pageURLs
         }
-        guard let detail = item.detailURL else { return [] }
+        guard let detail = item.detailURL else {
+            recordDiagnostic("Chương không có liên kết nguồn.")
+            return []
+        }
         if forceRefresh {
             await MangaChapterPageCache.shared.invalidate(detail)
         }
@@ -22529,23 +22574,41 @@ enum MangaChapterPageResolver {
     ) async -> [String] {
         // 0) vBook JS Extension chapter (`vbook://chap|<zipURL>|<chapURL>`)
         if detail.hasPrefix("vbook://chap|") {
-            return await VBookUpstreamEngine.resolveComicPages(detailSchemeURL: detail)
+            let pages = await VBookUpstreamEngine.resolveComicPages(detailSchemeURL: detail)
+            if pages.isEmpty {
+                recordDiagnostic(VBookUpstreamEngine.takeLastComicPageDiagnostic() ?? "vBook không trả về trang ảnh.")
+            } else {
+                VBookUpstreamEngine.clearComicPageDiagnostic()
+            }
+            return pages
         }
         // 0b) Hentai-Park Plugin chapter (`hentaipark://chap|<key>|<workID>|<chapID>|<scriptURL>`)
         if detail.hasPrefix("hentaipark://chap|") {
-            return await HentaiParkUpstreamEngine.fetchComicPages(chapSchemeURL: detail)
+            let pages = await HentaiParkUpstreamEngine.fetchComicPages(chapSchemeURL: detail)
+            if pages.isEmpty {
+                recordDiagnostic("Không tìm thấy trang ảnh từ Hentai-Park.")
+            }
+            return pages
         }
         // 0c) CoTruyenDay Native REST + AES-256-CBC chapter (`cotruyenday-api://chapter/<id>`)
         if detail.hasPrefix("cotruyenday-api://chapter/") {
-            return await LiveMangaSourceEngine.resolveCoTruyenDayChapterPages(rawTarget: detail)
+            let pages = await LiveMangaSourceEngine.resolveCoTruyenDayChapterPages(rawTarget: detail)
+            if pages.isEmpty {
+                recordDiagnostic("Không tìm thấy trang ảnh từ CoTruyenDay API.")
+            }
+            return pages
         }
 
         // 1) MangaDex at-home server (`mangadex://chapter/<id>`) — ALWAYS cookie-free `ephemeralSession` with 429 retry-after support
         if detail.hasPrefix("mangadex://chapter/") {
             let cid = String(detail.dropFirst("mangadex://chapter/".count))
             let apiBase = LiveMangaSourceEngine.normalizedMangaDexAPIBase(mangaDexBaseURL)
-            guard let url = URL(string: "\(apiBase)/at-home/server/\(cid)?forcePort443=true") else { return [] }
+            guard let url = URL(string: "\(apiBase)/at-home/server/\(cid)?forcePort443=true") else {
+                recordDiagnostic("URL chương MangaDex không hợp lệ.")
+                return []
+            }
             var decoded: JSONValue?
+            var lastStatus: Int?
             for attempt in 0..<2 {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 12
@@ -22553,6 +22616,7 @@ enum MangaChapterPageResolver {
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
                 guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
                       let http = resp as? HTTPURLResponse else { break }
+                lastStatus = http.statusCode
                 if http.statusCode == 429 && attempt == 0 {
                     let retrySec = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 0.65
                     try? await Task.sleep(nanoseconds: UInt64(min(max(retrySec, 0.35), 2.0) * 1_000_000_000))
@@ -22565,7 +22629,16 @@ enum MangaChapterPageResolver {
             }
             guard let json = decoded,
                   let baseURL = json["baseUrl"]?.string?.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
-                  let hash = json["chapter"]?["hash"]?.string else { return [] }
+                  let hash = json["chapter"]?["hash"]?.string else {
+                if let st = lastStatus, !(200..<300).contains(st) {
+                    recordDiagnostic("MangaDex API lỗi HTTP \(st)")
+                } else if lastStatus == nil {
+                    recordDiagnostic("Không thể kết nối MangaDex API.")
+                } else {
+                    recordDiagnostic("Dữ liệu MangaDex không hợp lệ.")
+                }
+                return []
+            }
             if let cdnHost = URL(string: baseURL)?.host {
                 CloudHTTPAuthRegistry.shared.register(host: cdnHost, headers: ["User-Agent": mangaDexUA])
             }
@@ -22574,6 +22647,10 @@ enum MangaChapterPageResolver {
             let fullFiles = json["chapter"]?["data"]?.array?.compactMap(\.string).filter { !$0.isEmpty } ?? []
             let useSaver = preferFullQuality ? fullFiles.isEmpty : !saverFiles.isEmpty
             let files = useSaver ? saverFiles : (fullFiles.isEmpty ? saverFiles : fullFiles)
+            if files.isEmpty {
+                recordDiagnostic("MangaDex không có ảnh (có thể là chương ngoài).")
+                return []
+            }
             let mode = useSaver ? "data-saver" : "data"
             let effectiveBase = baseURL.isEmpty ? "https://uploads.mangadex.org" : baseURL
             return files.map { "\(effectiveBase)/\(mode)/\(hash)/\($0)" }
@@ -22582,19 +22659,32 @@ enum MangaChapterPageResolver {
         // 2) OTruyen chapter API (`otruyen://chapter|<chapter_api_data>`)
         if detail.hasPrefix("otruyen://chapter|") {
             let apiURLStr = String(detail.dropFirst("otruyen://chapter|".count))
-            guard let url = URL(string: apiURLStr) else { return [] }
+            guard let url = URL(string: apiURLStr) else {
+                recordDiagnostic("URL chương OTruyen không hợp lệ.")
+                return []
+            }
             var req = URLRequest(url: url)
             req.timeoutInterval = 12
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue("https://otruyen.cc/", forHTTPHeaderField: "Referer")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                  let json = JSONValue.decodeFast(from: data),
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+                recordDiagnostic("Không thể kết nối OTruyen API.")
+                return []
+            }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                recordDiagnostic("OTruyen API lỗi HTTP \(status)")
+                return []
+            }
+            guard let json = JSONValue.decodeFast(from: data),
                   let domainRaw = json["data"]?["domain_cdn"]?.string,
                   let itemNode = json["data"]?["item"],
                   let chPathRaw = itemNode["chapter_path"]?.string,
-                  let images = itemNode["chapter_image"]?.array else { return [] }
+                  let images = itemNode["chapter_image"]?.array else {
+                recordDiagnostic("Dữ liệu OTruyen không hợp lệ.")
+                return []
+            }
             let cleanDomain = domainRaw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let cleanChPath = chPathRaw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let pages: [String] = images.compactMap { row in
@@ -22608,6 +22698,8 @@ enum MangaChapterPageResolver {
             }
             if !pages.isEmpty {
                 registerImageHosts(pages, referer: "https://otruyen.cc/")
+            } else {
+                recordDiagnostic("OTruyen trả về 0 trang ảnh.")
             }
             return pages
         }
@@ -22616,7 +22708,10 @@ enum MangaChapterPageResolver {
         if detail.hasPrefix("cuutruyen://chapter|") {
             let rest = String(detail.dropFirst("cuutruyen://chapter|".count))
             let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else { return [] }
+            guard parts.count == 2 else {
+                recordDiagnostic("Liên kết chương Cứu Truyện không hợp lệ.")
+                return []
+            }
             var candidateBases: [String] = []
             if !parts[0].isEmpty && !parts[0].contains("cuutruyen.moe") && !parts[0].contains("cuutruyen5c844.site") {
                 let norm = LiveMangaSourceEngine.normalizedCuuTruyenAPIBase(parts[0])
@@ -22695,18 +22790,27 @@ enum MangaChapterPageResolver {
                     return resolvedPages
                 }
             }
+            recordDiagnostic("Cứu Truyện API/WebView không trả về ảnh (có thể bị chặn).")
             return []
         }
 
         // 3b) Comick native REST chapter (`comick://chapter|<hid>`)
         if detail.hasPrefix("comick://chapter|") {
             let hid = String(detail.dropFirst("comick://chapter|".count))
-            return await LiveMangaSourceEngine.resolveComickChapterPages(chapterHID: hid)
+            let pages = await LiveMangaSourceEngine.resolveComickChapterPages(chapterHID: hid)
+            if pages.isEmpty {
+                recordDiagnostic("Comick không trả về trang ảnh.")
+            }
+            return pages
         }
 
         // 4) Suwayomi Server chapter (`suwayomi://chapter|...` or GraphQL `suwayomi://gql-chapter|...`)
         if detail.hasPrefix("suwayomi://chapter|") || detail.hasPrefix("suwayomi://gql-chapter|") {
-            return await SuwayomiEngine.resolveChapterPages(detailSchemeURL: detail)
+            let pages = await SuwayomiEngine.resolveChapterPages(detailSchemeURL: detail)
+            if pages.isEmpty {
+                recordDiagnostic("Suwayomi không trả về trang ảnh.")
+            }
+            return pages
         }
 
         // 5) Universal WP-Manga / Themesia (`ts_reader.run`) / HTML chapter page (`wpmanga://chapter|<chapterURL>`)
@@ -22742,6 +22846,7 @@ enum MangaChapterPageResolver {
             for altURL in LiveMangaSourceEngine.alternateMirrorURLs(for: pageURLStr, scraperConfig: scraperConfig).prefix(2) {
                 let mirrorPages = await resolveHTMLChapterPages(from: altURL)
                 if !mirrorPages.isEmpty {
+                    clearDiagnostic()
                     if let origU = URL(string: pageURLStr), let altU = URL(string: altURL) {
                         _ = RuntimeDomainRedirectRegistry.shared.recordRedirect(from: origU, to: altU)
                     }
@@ -22776,7 +22881,10 @@ enum MangaChapterPageResolver {
                     preferFullQuality: preferFullQuality
                 )
             }
-            guard let url = URL(string: rewrittenDetail) else { return [] }
+            guard let url = URL(string: rewrittenDetail) else {
+                recordDiagnostic("URL chương không hợp lệ.")
+                return []
+            }
             let referer = fullChapterReferer(for: url)
             if let cfg = scraperConfig,
                let sel = cfg["chapterImageSelector"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -22789,8 +22897,15 @@ enum MangaChapterPageResolver {
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue(referer, forHTTPHeaderField: "Referer")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else { return [] }
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+                recordDiagnostic("Không thể kết nối máy chủ.")
+                return []
+            }
+            let httpStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(httpStatus) else {
+                recordDiagnostic("HTTP \(httpStatus)")
+                return []
+            }
 
             // Try JSON payload first (`pages`, `images`, `data.pages`, `data.item.chapter_image`)
             if let json = JSONValue.decodeFast(from: data) {
@@ -22828,10 +22943,17 @@ enum MangaChapterPageResolver {
                 } else {
                     final = []
                 }
-                if !final.isEmpty { registerImageHosts(final, referer: effectiveReferer) }
+                if !final.isEmpty {
+                    registerImageHosts(final, referer: effectiveReferer)
+                } else {
+                    recordDiagnostic("0 ảnh tìm thấy trong trang chương.")
+                }
                 return final
             }
+            recordDiagnostic("Không giải mã được nội dung trang chương.")
+            return []
         }
+        recordDiagnostic("Định dạng liên kết chương không được hỗ trợ.")
         return []
     }
 
@@ -22853,7 +22975,10 @@ enum MangaChapterPageResolver {
 
     private static func resolveHTMLChapterPages(from pageURLStr: String) async -> [String] {
         let rewrittenStr = RuntimeDomainRedirectRegistry.shared.rewriteURLString(pageURLStr)
-        guard let rawURL = URL(string: rewrittenStr) else { return [] }
+        guard let rawURL = URL(string: rewrittenStr) else {
+            recordDiagnostic("URL chương không hợp lệ.")
+            return []
+        }
         let referer = fullChapterReferer(for: rawURL)
         if let host = rawURL.host {
             CloudHTTPAuthRegistry.shared.register(
@@ -22893,6 +23018,7 @@ enum MangaChapterPageResolver {
         var bestMatchedContainer = false
         var sawCloudflare = false
         var sawCanvasOrObfuscated = isDuaLeo
+        var lastHTTPStatus: Int? = nil
         var effectivePageURL: URL = rawURL
         var shouldTryMadaraStyleList = false
 
@@ -22914,6 +23040,7 @@ enum MangaChapterPageResolver {
                     return nil
                 }
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status > 0 { lastHTTPStatus = status }
                 if status == 403 || status == 503 || status == 520 || status == 521 || status == 429 {
                     sawCloudflare = true
                     return nil
@@ -22991,10 +23118,12 @@ enum MangaChapterPageResolver {
         // Escalate to offscreen WKWebView canvas/DOM extractor (`dualeo_hook.js` + `dualeo_pages.js` pattern)
         // whenever HTML scraping hits Cloudflare, canvas/SPA obfuscation, incoherent fallback URLs, or returns <= 2 pages!
         let coherent = looksLikeCoherentChapterSeries(bestPages)
+        var triedWebView = false
         if bestPages.count <= 2
             || sawCloudflare
             || (!bestMatchedContainer && !coherent)
             || (sawCanvasOrObfuscated && (!bestMatchedContainer || bestPages.count <= 3)) {
+            triedWebView = true
             let effectiveRef = fullChapterReferer(for: effectivePageURL)
             let wvPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
                 url: effectivePageURL,
@@ -23006,6 +23135,21 @@ enum MangaChapterPageResolver {
                 registerImageHosts(wvPages, referer: effectiveRef)
                 return wvPages
             }
+        }
+        if bestPages.isEmpty {
+            var parts: [String] = []
+            if let st = lastHTTPStatus, !(200..<300).contains(st) {
+                parts.append("HTTP \(st)")
+            }
+            if sawCloudflare {
+                parts.append("Cloudflare / Yêu cầu xác minh")
+            }
+            if triedWebView {
+                parts.append("WKWebView không thấy ảnh")
+            } else if parts.isEmpty {
+                parts.append("0 ảnh tìm thấy trong trang HTML")
+            }
+            recordDiagnostic(parts.joined(separator: " · "))
         }
         return bestPages
     }

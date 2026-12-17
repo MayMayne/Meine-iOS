@@ -323,13 +323,15 @@ function _decodeBase64Hdc(input) {
     return output;
 }
 
-function _phcsJsonRequest(url, method, body, headers) {
+function _phcsJsonRequest(url, method, body, headers, timeout) {
+    var reqTimeout = (typeof timeout === "number" && timeout > 0) ? timeout : 6;
     if (typeof httpRequest === "function") {
         try {
             var response = httpRequest(url, {
                 method: method || "GET",
                 body: body || undefined,
-                headers: headers || { "User-Agent": "Mozilla/5.0", "Accept": "application/json,*/*" }
+                headers: headers || { "User-Agent": "Mozilla/5.0", "Accept": "application/json,*/*" },
+                timeout: reqTimeout
             });
             return response && response.isSuccessful ? String(response.body || "") : (typeof response === "string" ? response : (response && response.body ? String(response.body) : ""));
         } catch (e) { return ""; }
@@ -564,17 +566,22 @@ function _phcsResolveStreamcDirect(embedUrl, subtitles) {
         "Content-Type": "application/json",
         "Origin": origin,
         "Referer": embedUrl
-    });
+    }, 5);
 
     var bootData = null;
     try { bootData = JSON.parse(bootRaw); } catch (e) {}
-    var rawPlaylist = "";
-    if (bootData && bootData.playlist) {
-        rawPlaylist = bootData.playlist;
-    } else {
-        var issueRaw = _phcsJsonRequest(embedUrl, "POST", JSON.stringify({
-            action: "issue_playback_grant",
-            referrer: "https://embed.streamc.xyz/",
+    if (!bootData || bootData.turnstileEnabled) return null;
+
+    var rawPlaylist = (bootData.preissued && bootData.preissued.playlist) ? bootData.preissued.playlist : (bootData.playlist || "");
+    if (!rawPlaylist && bootData.bootstrap) {
+        var requestApi = bootData.api || embedUrl;
+        var issueRaw = _phcsJsonRequest(requestApi, "POST", JSON.stringify({
+            action: "issue",
+            bootstrap: bootData.bootstrap,
+            turnstile_response: "",
+            playlist_format: "hls",
+            pretty_url: true,
+            path_chunks: true,
             frame_origins: ["https://embed.streamc.xyz"]
         }), {
             "User-Agent": ua,
@@ -582,7 +589,7 @@ function _phcsResolveStreamcDirect(embedUrl, subtitles) {
             "Content-Type": "application/json",
             "Origin": origin,
             "Referer": "https://embed.streamc.xyz/"
-        });
+        }, 5);
 
         var issueData = null;
         try { issueData = JSON.parse(issueRaw); } catch (e) {}
@@ -596,7 +603,7 @@ function _phcsResolveStreamcDirect(embedUrl, subtitles) {
         "Accept": "*/*",
         "Origin": origin,
         "Referer": "https://embed.streamc.xyz/"
-    });
+    }, 5);
     if (!manifestText || manifestText.indexOf("#EXTM3U") === -1) return null;
 
     var rewritten = _phcsRewriteManifestUrls(manifestText, playlistUrl);
@@ -609,7 +616,7 @@ function _phcsResolveStreamcDirect(embedUrl, subtitles) {
         mimeType: "application/x-mpegURL",
         headers: {
             "User-Agent": ua,
-            "Referer": origin + "/",
+            "Referer": "https://embed.streamc.xyz/",
             "Origin": origin
         },
         subtitles: subtitles || []

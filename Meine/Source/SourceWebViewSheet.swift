@@ -966,6 +966,7 @@ final class HeadlessWebViewFetcher: NSObject {
             || lowerTitle.contains("please wait")
             || lowerTitle.contains("xác minh truy cập")
             || lowerTitle.contains("xác thực truy cập")
+            || lowerTitle.contains("đang kiểm tra")
             || lowerTitle.contains("security check") {
             return true
         }
@@ -978,7 +979,9 @@ final class HeadlessWebViewFetcher: NSObject {
             || lowerHTML.contains("one moment, please")
             || lowerHTML.contains("checking your browser")
             || lowerHTML.contains("xác minh truy cập")
-            || lowerHTML.contains("xác thực truy cập") {
+            || lowerHTML.contains("xác thực truy cập")
+            || lowerHTML.contains("wp-manga-images-protection")
+            || lowerHTML.contains("wpmip-silent") {
             return true
         }
         return false

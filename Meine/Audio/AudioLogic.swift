@@ -1,3 +1,4 @@
+import AVFoundation
 import Compression
 import CryptoKit
 import Foundation
@@ -1414,8 +1415,26 @@ enum AudioFormatSupport {
 actor AudioStreamCache {
     static let shared = AudioStreamCache()
 
-    private let maxBytes: Int64 = 450 * 1024 * 1024 // 450 MB rolling audio cache
-    private var inFlightTasks: [String: Task<URL?, Never>] = [:]
+    private struct InFlightEntry: Sendable {
+        let token: UUID
+        let task: Task<URL?, Never>
+    }
+
+    private let maxBytes: Int64 = 500 * 1024 * 1024 // 500 MB rolling audio cache
+    private let maxConcurrentDownloads = 2
+    private static let fallbackUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+    private static let standardMusicQualityTags = ["hires", "super", "flac", "lossless", "high", "320k", "standard", "128k", "low"]
+    private static let ephemeralAuthQueryParams: Set<String> = [
+        "token", "sig", "signature", "expires", "expire", "exp", "e",
+        "key", "auth", "hdnts", "policy", "timestamp", "ts", "sign"
+    ]
+
+    private var cachedDirectoryURL: URL?
+    private var inFlightTasks: [String: InFlightEntry] = [:]
+    private var pinnedKeys: Set<String> = []
+    private var activeDownloadCount = 0
+    private var downloadWaiters: [CheckedContinuation<Void, Never>] = []
+
     private let downloadSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
@@ -1428,65 +1447,318 @@ actor AudioStreamCache {
     }()
 
     private var directoryURL: URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        if let cachedDirectoryURL {
+            return cachedDirectoryURL
+        }
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dir = base.appendingPathComponent("meine-audio-cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var dir = base.appendingPathComponent("meine-audio-cache", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
+        cachedDirectoryURL = dir
         return dir
     }
 
-    private func cacheKey(for item: CatalogItem, qualityTag: String? = nil) -> String {
+    /// Returns true if `raw` is a virtual upstream track scheme that requires resolution before HTTP download.
+    nonisolated static func isVirtualTrackScheme(_ raw: String?) -> Bool {
+        guard let raw, !raw.isEmpty else { return false }
+        let low = raw.lowercased()
+        return MeineMusicUpstreamEngine.isTrackScheme(raw)
+            || VBookUpstreamEngine.isTrackScheme(raw)
+            || low.hasPrefix("vbook://")
+            || low.hasPrefix("hentaipark://")
+    }
+
+    /// Strips ephemeral signed/auth query parameters from `http(s)` URLs so rotated URLs map to the same cache key.
+    nonisolated static func normalizedDirectURLString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.lowercased()
+        guard low.hasPrefix("http://") || low.hasPrefix("https://"),
+              var comps = URLComponents(string: trimmed) else {
+            return trimmed
+        }
+        if let items = comps.queryItems, !items.isEmpty {
+            let filtered = items
+                .filter { !ephemeralAuthQueryParams.contains($0.name.lowercased()) }
+                .sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        return comps.string ?? trimmed
+    }
+
+    /// Computes the deterministic SHA-256 cache key for a track across `meine-music://`, `vbook://`, `hentaipark://`,
+    /// and direct `http(s)` URLs (checking both `streamURL` and `detailURL` and stripping ephemeral auth params).
+    nonisolated static func canonicalCacheKey(for item: CatalogItem, qualityTag: String? = nil) -> String {
+        let streamRaw = item.streamURL ?? ""
+        let detailRaw = item.detailURL ?? ""
+        let streamLow = streamRaw.lowercased()
+        let detailLow = detailRaw.lowercased()
         let raw: String
-        if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) {
+        if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(item.detailURL) {
             let q = qualityTag ?? UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "high"
             raw = "meine-music|\(item.id)|\(q)"
+        } else if streamLow.hasPrefix("vbook://") || VBookUpstreamEngine.isTrackScheme(item.streamURL)
+                    || detailLow.hasPrefix("vbook://") || VBookUpstreamEngine.isTrackScheme(item.detailURL) {
+            let ref = (streamLow.hasPrefix("vbook://") || VBookUpstreamEngine.isTrackScheme(item.streamURL)) ? streamRaw : detailRaw
+            raw = "vbook|\(item.id)|\(ref)"
+        } else if streamLow.hasPrefix("hentaipark://") || detailLow.hasPrefix("hentaipark://") {
+            let ref = streamLow.hasPrefix("hentaipark://") ? streamRaw : detailRaw
+            raw = "hentaipark|\(item.id)|\(ref)"
+        } else if streamLow.hasPrefix("http://") || streamLow.hasPrefix("https://") {
+            raw = "\(item.id)|\(normalizedDirectURLString(streamRaw))"
         } else {
-            raw = "\(item.id)|\(item.streamURL ?? "")"
+            raw = "\(item.id)|\(streamRaw)"
         }
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func cacheKey(for item: CatalogItem, qualityTag: String? = nil) -> String {
+        Self.canonicalCacheKey(for: item, qualityTag: qualityTag)
     }
 
     private func fileURL(cacheKey: String, ext: String) -> URL {
         directoryURL.appendingPathComponent("\(cacheKey).\(ext)")
     }
 
-    func cachedURL(for item: CatalogItem, qualityTag: String? = nil) -> URL? {
-        let remote = item.streamURL.flatMap(MediaLocator.url)
-        let key = cacheKey(for: item, qualityTag: qualityTag)
-        let preferredExt = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
-        var candidateExts = [preferredExt]
-        for fallbackExt in ["mp3", "m4a", "flac", "aac", "wav", "ogg", "aiff", "caf"] where !candidateExts.contains(fallbackExt) {
-            candidateExts.append(fallbackExt)
-        }
+    private func existingFile(forKey key: String, candidateExts: [String]) -> URL? {
+        let fm = FileManager.default
         for ext in candidateExts {
             let candidate = fileURL(cacheKey: key, ext: ext)
-            if FileManager.default.fileExists(atPath: candidate.path),
-               let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+            if fm.fileExists(atPath: candidate.path),
+               let attrs = try? fm.attributesOfItem(atPath: candidate.path),
                let size = attrs[.size] as? Int64, size > 4096 {
-                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: candidate.path)
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: candidate.path)
                 return candidate
             }
         }
         return nil
     }
 
-    /// Downloads remote audio track in background with cooperative cancellation, zero-byte materialization from
-    /// `CloudMediaChunkBuffer`'s NVMe extent cache, deferred/Drive confirm resolution, and magic-byte extension sniffing.
-    /// Hard-skips HLS `.m3u8` playlists and unresolved `meine-music://` schemes.
+    /// Pins active neighbor cache keys (e.g. `i-1`, `i`, `i+1`) so `evictIfNeeded()` never deletes them mid-session.
+    func pin(keys: Set<String>) {
+        pinnedKeys = keys
+    }
+
+    func cachedURL(for item: CatalogItem, qualityTag: String? = nil) -> URL? {
+        let remote = item.streamURL.flatMap(MediaLocator.url)
+        let preferredExt = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
+        var candidateExts = [preferredExt]
+        for fallbackExt in ["mp3", "m4a", "flac", "aac", "wav", "ogg", "aiff", "caf"] where !candidateExts.contains(fallbackExt) {
+            candidateExts.append(fallbackExt)
+        }
+        let primaryKey = cacheKey(for: item, qualityTag: qualityTag)
+        if let hit = existingFile(forKey: primaryKey, candidateExts: candidateExts) {
+            return hit
+        }
+        let isMeineMusic = MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) || MeineMusicUpstreamEngine.isTrackScheme(item.detailURL)
+        if isMeineMusic {
+            let primaryTag = (qualityTag ?? UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? "high").lowercased()
+            for altTag in Self.standardMusicQualityTags where altTag != primaryTag {
+                let altKey = cacheKey(for: item, qualityTag: altTag)
+                if let hit = existingFile(forKey: altKey, candidateExts: candidateExts) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    private func acquireDownloadSlot() async {
+        if activeDownloadCount < maxConcurrentDownloads {
+            activeDownloadCount += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            downloadWaiters.append(cont)
+        }
+    }
+
+    private func finishDownload(forKey key: String, token: UUID, result: URL?) {
+        if !downloadWaiters.isEmpty {
+            let next = downloadWaiters.removeFirst()
+            next.resume()
+        } else {
+            activeDownloadCount = max(0, activeDownloadCount - 1)
+        }
+        if inFlightTasks[key]?.token == token {
+            inFlightTasks.removeValue(forKey: key)
+        }
+        if result != nil {
+            evictIfNeeded()
+        }
+    }
+
+    /// Awaits a shared detached download without cancelling it when this caller's `Task` is cancelled.
+    private nonisolated static func awaitDetached(_ task: Task<URL?, Never>) async -> URL? {
+        if Task.isCancelled { return nil }
+        final class ResumeOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<URL?, Never>?
+            private var finished = false
+            private var pendingValue: URL?
+
+            func install(_ cont: CheckedContinuation<URL?, Never>) {
+                lock.lock()
+                if finished {
+                    let val = pendingValue
+                    lock.unlock()
+                    cont.resume(returning: val)
+                } else {
+                    continuation = cont
+                    lock.unlock()
+                }
+            }
+
+            func resume(_ value: URL?) {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                pendingValue = value
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume(returning: value)
+            }
+        }
+        let gate = ResumeOnce()
+        let observer = Task.detached(priority: .utility) {
+            let value = await task.value
+            gate.resume(value)
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                gate.install(cont)
+            }
+        } onCancel: {
+            observer.cancel()
+            gate.resume(nil)
+        }
+    }
+
+    private nonisolated static func performDownload(
+        baseCandidates: [URL],
+        dir: URL,
+        key: String,
+        sourceIDKey: String?,
+        titleHint: String,
+        badgeHint: String?,
+        session: URLSession
+    ) async -> URL? {
+        let maxCacheableBytes: Int64 = 90_000_000 // 90 MB hard cap protects multi-hour .m4b/.mp3 audiobooks
+        for rawCandidate in baseCandidates {
+            guard !Task.isCancelled else { return nil }
+            var candidate = rawCandidate
+            if CloudDriveResolver.isDeferredCloudURL(candidate) {
+                let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
+                guard !Task.isCancelled, deferred.errorMessage == nil else { continue }
+                candidate = deferred.url
+            }
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
+                let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: candidate,
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint
+                )
+                guard !Task.isCancelled, driveRes.errorMessage == nil else { continue }
+                candidate = driveRes.url
+            }
+            guard !Task.isCancelled, !HLSAdCleaner.isHLSURL(candidate) else { continue }
+
+            // Check NVMe export again after resolving deferred URLs.
+            let resolvedSnapExt = CloudMediaChunkBuffer.shared.cachedSnapshot(for: candidate)?.detectedType?.fileExtension
+                ?? AudioFormatSupport.preferredFileExtension(forBadge: badgeHint, url: candidate)
+            let resolvedExportDest = dir.appendingPathComponent("\(key).\(resolvedSnapExt)")
+            if await CloudMediaChunkBuffer.shared.exportCompleteLocalCopy(for: candidate, to: resolvedExportDest) {
+                return resolvedExportDest
+            }
+
+            let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
+            let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : session
+
+            // Skip HEAD preflight to avoid burning single-use signed URLs; enforce size/type limits on GET response.
+            var req = URLRequest(url: candidate)
+            req.timeoutInterval = 120
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(fallbackUserAgent, forHTTPHeaderField: "User-Agent")
+            }
+
+            do {
+                let (tmpURL, response) = try await activeSession.download(for: req)
+                if useSignedInDrive {
+                    GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
+                }
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                guard !Task.isCancelled else { return nil }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    continue
+                }
+                if http.expectedContentLength > maxCacheableBytes {
+                    return nil
+                }
+                if let fSize = (try? tmpURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   Int64(fSize) > maxCacheableBytes || fSize == 0 {
+                    return nil
+                }
+                if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+                   (ct.contains("text/html") || ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
+                    continue
+                }
+                var sniffedHead = Data()
+                if let handle = try? FileHandle(forReadingFrom: tmpURL) {
+                    sniffedHead = (try? handle.read(upToCount: 384)) ?? Data()
+                    try? handle.close()
+                    if let textHead = String(data: sniffedHead.prefix(64), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       textHead.lowercased().hasPrefix("<!doctype html") || textHead.lowercased().hasPrefix("<html") || textHead.hasPrefix("#EXTM3U") {
+                        continue
+                    }
+                }
+                guard !Task.isCancelled else { return nil }
+                let realExt = CloudMediaTypeSniffer.infer(
+                    dataPrefix: sniffedHead,
+                    serverContentType: http.value(forHTTPHeaderField: "Content-Type"),
+                    contentDisposition: http.value(forHTTPHeaderField: "Content-Disposition"),
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint,
+                    upstreamURL: candidate
+                )?.fileExtension ?? AudioFormatSupport.preferredFileExtension(forBadge: badgeHint, url: candidate)
+                let destination = dir.appendingPathComponent("\(key).\(realExt)")
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: tmpURL, to: destination)
+                return destination
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    /// Downloads remote audio track in background with shared non-cancelling detached tasks (max 2 concurrent),
+    /// zero-byte materialization from `CloudMediaChunkBuffer`'s NVMe extent cache, deferred/Drive confirm resolution,
+    /// and magic-byte extension sniffing. Hard-skips HLS `.m3u8` playlists and unresolved virtual track schemes.
     @discardableResult
     func cacheInBackground(item: CatalogItem, sourceIDKey: String? = nil, resolvedDirectURL: URL? = nil, qualityTag: String? = nil) async -> URL? {
-        // Never attempt full-file background download on unbounded live radio or multi-hour (>90 min) audiobooks!
+        // Never attempt full-file background download on unbounded live radio or multi-hour (>90 min) audiobooks.
         if item.isLiveChannel { return nil }
         if let dur = item.duration, dur > 5_400 { return nil }
         if let existing = cachedURL(for: item, qualityTag: qualityTag) { return existing }
         let primaryURL: URL
         if let resolvedDirectURL {
-            guard !resolvedDirectURL.isFileURL, !HLSAdCleaner.isHLSURL(resolvedDirectURL) else { return nil }
+            guard !resolvedDirectURL.isFileURL,
+                  !HLSAdCleaner.isHLSURL(resolvedDirectURL),
+                  !Self.isVirtualTrackScheme(resolvedDirectURL.absoluteString) else { return nil }
             primaryURL = resolvedDirectURL
         } else {
             guard let raw = item.streamURL,
-                  !MeineMusicUpstreamEngine.isTrackScheme(raw),
+                  !Self.isVirtualTrackScheme(raw),
                   let u = MediaLocator.url(for: raw),
                   !u.isFileURL,
                   !HLSAdCleaner.isHLSURL(u) else { return nil }
@@ -1494,7 +1766,7 @@ actor AudioStreamCache {
         }
         let key = cacheKey(for: item, qualityTag: qualityTag)
 
-        // Zero-network fast path: if the stream engine already cached 100% of this track in NVMe `.seg`, copy locally in <5ms!
+        // Zero-network fast path: if the stream engine already cached 100% of this track in NVMe `.seg`, copy locally in <5ms.
         let snapType = CloudMediaChunkBuffer.shared.cachedSnapshot(for: primaryURL)?.detectedType
         let exportExt = snapType?.fileExtension ?? AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: primaryURL)
         let exportDest = fileURL(cacheKey: key, ext: exportExt)
@@ -1503,146 +1775,49 @@ actor AudioStreamCache {
             return exportDest
         }
 
-        if let existingTask = inFlightTasks[key] {
-            return await withTaskCancellationHandler {
-                await existingTask.value
-            } onCancel: {
-                existingTask.cancel()
-            }
+        if let existing = inFlightTasks[key] {
+            return await Self.awaitDetached(existing.task)
         }
 
         let dir = directoryURL
         let baseCandidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter {
-            !$0.isFileURL && $0 != primaryURL && !HLSAdCleaner.isHLSURL($0) && !MeineMusicUpstreamEngine.isTrackScheme($0.absoluteString)
+            !$0.isFileURL && $0 != primaryURL && !HLSAdCleaner.isHLSURL($0) && !Self.isVirtualTrackScheme($0.absoluteString)
         }
         let session = downloadSession
         let titleHint = item.title
         let badgeHint = item.badge
+        let token = UUID()
 
-        let downloadTask = Task<URL?, Never> {
-            let maxCacheableBytes: Int64 = 90_000_000 // 90 MB hard cap protects multi-hour .m4b/.mp3 audiobooks
-            for rawCandidate in baseCandidates {
-                guard !Task.isCancelled else { return nil }
-                var candidate = rawCandidate
-                if CloudDriveResolver.isDeferredCloudURL(candidate) {
-                    let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
-                    guard !Task.isCancelled, deferred.errorMessage == nil else { continue }
-                    candidate = deferred.url
-                }
-                if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
-                    let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
-                        for: candidate,
-                        filenameHint: titleHint,
-                        badgeHint: badgeHint
-                    )
-                    guard !Task.isCancelled, driveRes.errorMessage == nil else { continue }
-                    candidate = driveRes.url
-                }
-                guard !Task.isCancelled, !HLSAdCleaner.isHLSURL(candidate) else { continue }
-
-                // Check NVMe export again after resolving deferred URLs!
-                let resolvedSnapExt = CloudMediaChunkBuffer.shared.cachedSnapshot(for: candidate)?.detectedType?.fileExtension
-                    ?? AudioFormatSupport.preferredFileExtension(forBadge: badgeHint, url: candidate)
-                let resolvedExportDest = dir.appendingPathComponent("\(key).\(resolvedSnapExt)")
-                if await CloudMediaChunkBuffer.shared.exportCompleteLocalCopy(for: candidate, to: resolvedExportDest) {
-                    return resolvedExportDest
-                }
-
-                let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: candidate)
-                let activeSession = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : session
-
-                // Lightweight HEAD preflight rejects >90 MB audiobooks or infinite chunked radio streams before downloading!
-                var headReq = URLRequest(url: candidate)
-                headReq.httpMethod = "HEAD"
-                headReq.timeoutInterval = 8
-                headReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                CloudHTTPAuthRegistry.shared.apply(to: &headReq)
-                if let (_, headResp) = try? await activeSession.data(for: headReq),
-                   let headHTTP = headResp as? HTTPURLResponse,
-                   (200..<300).contains(headHTTP.statusCode) {
-                    let expected = headHTTP.expectedContentLength
-                    if expected > maxCacheableBytes {
-                        return nil
-                    }
-                    if let ct = headHTTP.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-                       (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-                        return nil
-                    }
-                }
-
-                var req = URLRequest(url: candidate)
-                req.timeoutInterval = 120
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                CloudHTTPAuthRegistry.shared.apply(to: &req)
-
-                do {
-                    let (tmpURL, response) = try await activeSession.download(for: req)
-                    if useSignedInDrive {
-                        GoogleDriveAuthSession.shared.persistCurrentCookiesDebounced()
-                    }
-                    defer { try? FileManager.default.removeItem(at: tmpURL) }
-                    guard !Task.isCancelled else { return nil }
-                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                        continue
-                    }
-                    if http.expectedContentLength > maxCacheableBytes {
-                        return nil
-                    }
-                    if let fSize = (try? tmpURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                       Int64(fSize) > maxCacheableBytes || fSize == 0 {
-                        return nil
-                    }
-                    if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-                       (ct.contains("text/html") || ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-                        continue
-                    }
-                    var sniffedHead = Data()
-                    if let handle = try? FileHandle(forReadingFrom: tmpURL) {
-                        sniffedHead = (try? handle.read(upToCount: 384)) ?? Data()
-                        try? handle.close()
-                        if let textHead = String(data: sniffedHead.prefix(64), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           textHead.lowercased().hasPrefix("<!doctype html") || textHead.lowercased().hasPrefix("<html") || textHead.hasPrefix("#EXTM3U") {
-                            continue
-                        }
-                    }
-                    guard !Task.isCancelled else { return nil }
-                    let realExt = CloudMediaTypeSniffer.infer(
-                        dataPrefix: sniffedHead,
-                        serverContentType: http.value(forHTTPHeaderField: "Content-Type"),
-                        contentDisposition: http.value(forHTTPHeaderField: "Content-Disposition"),
-                        filenameHint: titleHint,
-                        badgeHint: badgeHint,
-                        upstreamURL: candidate
-                    )?.fileExtension ?? AudioFormatSupport.preferredFileExtension(forBadge: badgeHint, url: candidate)
-                    let destination = dir.appendingPathComponent("\(key).\(realExt)")
-                    try? FileManager.default.removeItem(at: destination)
-                    try FileManager.default.moveItem(at: tmpURL, to: destination)
-                    return destination
-                } catch {
-                    continue
-                }
+        let downloadTask = Task.detached(priority: .utility) { [weak self] () -> URL? in
+            guard let self else { return nil }
+            await self.acquireDownloadSlot()
+            let result: URL?
+            if Task.isCancelled {
+                result = nil
+            } else {
+                result = await Self.performDownload(
+                    baseCandidates: baseCandidates,
+                    dir: dir,
+                    key: key,
+                    sourceIDKey: sourceIDKey,
+                    titleHint: titleHint,
+                    badgeHint: badgeHint,
+                    session: session
+                )
             }
-            return nil
+            await self.finishDownload(forKey: key, token: token, result: result)
+            return result
         }
-        inFlightTasks[key] = downloadTask
-        let saved = await withTaskCancellationHandler {
-            await downloadTask.value
-        } onCancel: {
-            downloadTask.cancel()
-        }
-        inFlightTasks.removeValue(forKey: key)
-        if saved != nil {
-            evictIfNeeded()
-        }
-        return saved
+        inFlightTasks[key] = InFlightEntry(token: token, task: downloadTask)
+        return await Self.awaitDetached(downloadTask)
     }
 
-    /// Prefetches the next track's lyrics and (for non-rate-limited or idle links) gently caches audio in the background.
-    func prefetchNext(item: CatalogItem, sourceIDKey: String? = nil) async {
+    /// Prefetches the next track's lyrics and (for non-rate-limited or pre-resolved links) caches audio in the background.
+    func prefetchNext(item: CatalogItem, sourceIDKey: String? = nil, resolvedDirectURL: URL? = nil, qualityTag: String? = nil) async {
         guard !Task.isCancelled, !item.isLiveChannel else { return }
         if let dur = item.duration, dur > 5_400 { return }
         if let rawLyrics = item.lyricsURL, let lURL = MediaLocator.url(for: rawLyrics), !lURL.isFileURL {
-            // Match `AudioPlayerView.fetchLyricData` canonical SHA-256 cache key!
+            // Match `AudioPlayerView.fetchLyricData` canonical SHA-256 cache key.
             let key = "lyrics_\(StableHash.sha256Hex(of: lURL.absoluteString))"
             if await LRUDiskCache.shared.get(key: key) == nil {
                 var target = lURL
@@ -1652,8 +1827,10 @@ actor AudioStreamCache {
                 }
                 var req = URLRequest(url: target)
                 req.timeoutInterval = 14
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
+                if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                    req.setValue(Self.fallbackUserAgent, forHTTPHeaderField: "User-Agent")
+                }
                 let useSignedInDrive = await DrivePublicResolver.shouldUseSignedInSession(for: target)
                 let session = useSignedInDrive ? GoogleDriveAuthSession.shared.dataSession : MeineNetwork.apiSession
                 if let (data, resp) = try? await session.data(for: req),
@@ -1675,11 +1852,24 @@ actor AudioStreamCache {
             }
         }
         guard !Task.isCancelled else { return }
-        // Never eagerly resolve or pre-download plugin `meine-music://` tracks or HLS streams on skip!
-        if MeineMusicUpstreamEngine.isTrackScheme(item.streamURL) { return }
-        // Avoid pre-downloading entire multi-track Google Drive albums in background (prevents 429 quota bans!);
-        // for Drive/Cloud next tracks, only run a lightweight 16 KB metadata prewarm!
-        if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL {
+
+        let targetURL: URL?
+        if let resolvedDirectURL {
+            guard !resolvedDirectURL.isFileURL,
+                  !HLSAdCleaner.isHLSURL(resolvedDirectURL),
+                  !Self.isVirtualTrackScheme(resolvedDirectURL.absoluteString) else { return }
+            targetURL = resolvedDirectURL
+        } else {
+            // Skip unresolved virtual schemes unless the caller supplied a pre-resolved direct URL.
+            if Self.isVirtualTrackScheme(item.streamURL) || Self.isVirtualTrackScheme(item.detailURL) {
+                return
+            }
+            targetURL = item.streamURL.flatMap(MediaLocator.url)
+        }
+
+        // Avoid pre-downloading entire multi-track Google Drive albums in background (prevents 429 quota bans);
+        // for Drive/Cloud next tracks, only run a lightweight 16 KB metadata prewarm.
+        if let url = targetURL, !url.isFileURL {
             if HLSAdCleaner.isHLSURL(url) { return }
             if CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isCloudHost(url) {
                 if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
@@ -1687,8 +1877,10 @@ actor AudioStreamCache {
                 }
                 return
             }
+        } else {
+            return
         }
-        _ = await cacheInBackground(item: item, sourceIDKey: sourceIDKey)
+        _ = await cacheInBackground(item: item, sourceIDKey: sourceIDKey, resolvedDirectURL: targetURL, qualityTag: qualityTag)
     }
 
     func usageBytes() -> Int {
@@ -1702,11 +1894,18 @@ actor AudioStreamCache {
     }
 
     func clearAll() {
-        for task in inFlightTasks.values { task.cancel() }
+        for entry in inFlightTasks.values { entry.task.cancel() }
         inFlightTasks.removeAll()
         let fm = FileManager.default
         if let urls = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) {
             for u in urls { try? fm.removeItem(at: u) }
+        }
+        // Clean up any legacy Caches/meine-audio-cache directory left from prior versions.
+        if let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let legacyDir = cachesBase.appendingPathComponent("meine-audio-cache", isDirectory: true)
+            if legacyDir != directoryURL, fm.fileExists(atPath: legacyDir.path) {
+                try? fm.removeItem(at: legacyDir)
+            }
         }
     }
 
@@ -1726,10 +1925,252 @@ actor AudioStreamCache {
         guard total > maxBytes else { return }
         rows.sort { $0.date < $1.date }
         for row in rows where total > maxBytes {
+            let key = row.url.deletingPathExtension().lastPathComponent
+            if pinnedKeys.contains(key) { continue }
             try? fm.removeItem(at: row.url)
             total -= row.size
         }
     }
+}
+
+/// Fast intro/outro cue point and gated ReplayGain analysis for seamless DJ Automix and loudness matching.
+struct AudioCueAnalysis: Equatable, Sendable {
+    let introCueSeconds: Double
+    let outroCueSeconds: Double
+    let replayGainLinear: Float
+    let rms: Float
+    let peak: Float
+    let duration: Double
+}
+
+private final class AudioCueAnalysisCache: @unchecked Sendable {
+    static let shared = AudioCueAnalysisCache()
+    private struct Entry {
+        let fileSize: Int64
+        let modifiedAt: TimeInterval
+        let analysis: AudioCueAnalysis
+    }
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private let maxEntries = 256
+
+    func get(path: String, fileSize: Int64, modifiedAt: TimeInterval) -> AudioCueAnalysis? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let e = entries[path], e.fileSize == fileSize, abs(e.modifiedAt - modifiedAt) < 0.001 else {
+            return nil
+        }
+        return e.analysis
+    }
+
+    func set(path: String, fileSize: Int64, modifiedAt: TimeInterval, analysis: AudioCueAnalysis) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries.count >= maxEntries && entries[path] == nil {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[path] = Entry(fileSize: fileSize, modifiedAt: modifiedAt, analysis: analysis)
+    }
+}
+
+private func computeAudioWindowRMSPeak(
+    channelData: UnsafePointer<UnsafeMutablePointer<Float>>,
+    channelCount: Int,
+    start: Int,
+    end: Int
+) -> (rms: Float, peak: Float) {
+    let len = end - start
+    guard channelCount > 0, len > 0 else { return (0, 0) }
+    var sumSq: Double = 0
+    var peak: Float = 0
+    for c in 0..<channelCount {
+        let ptr = channelData[c]
+        for i in start..<end {
+            let s = abs(ptr[i])
+            if s > peak { peak = s }
+            sumSq += Double(s) * Double(s)
+        }
+    }
+    let total = Double(channelCount * len)
+    return (Float(sqrt(sumSq / total)), peak)
+}
+
+private func measureGatedLoudness(file: AVAudioFile, buffer: AVAudioPCMBuffer) -> (rms: Float, peak: Float) {
+    let totalFrames = file.length
+    let chCount = Int(file.processingFormat.channelCount)
+    guard totalFrames > 0, chCount > 0 else { return (0.24, 0.92) }
+    let maxWindow: AVAudioFramePosition = min(32_768, AVAudioFramePosition(buffer.frameCapacity))
+    let gateRMS = Float(pow(10.0, -50.0 / 20.0)) // -50 dBFS
+    let fractions: [Double] = [0.20, 0.35, 0.50, 0.65, 0.80]
+    var allRMS: [Float] = []
+    var gatedRMS: [Float] = []
+    var maxPeak: Float = 0
+
+    for frac in fractions {
+        let start = min(max(0, AVAudioFramePosition(Double(totalFrames) * frac)), max(0, totalFrames - 1))
+        let count = AVAudioFrameCount(min(maxWindow, totalFrames - start))
+        guard count > 0 else { continue }
+        file.framePosition = start
+        buffer.frameLength = 0
+        guard (try? file.read(into: buffer, frameCount: count)) != nil,
+              buffer.frameLength > 0,
+              let chData = buffer.floatChannelData else { continue }
+        let (rms, peak) = computeAudioWindowRMSPeak(
+            channelData: chData,
+            channelCount: chCount,
+            start: 0,
+            end: Int(buffer.frameLength)
+        )
+        if peak > maxPeak { maxPeak = peak }
+        allRMS.append(rms)
+        if rms >= gateRMS {
+            gatedRMS.append(rms)
+        }
+    }
+
+    let chosen = gatedRMS.isEmpty ? allRMS : gatedRMS
+    guard !chosen.isEmpty else { return (0.24, 0.92) }
+    let meanSq = chosen.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(chosen.count)
+    let combinedRMS = Float(sqrt(meanSq))
+    return (max(combinedRMS, 0.001), max(maxPeak, 0.001))
+}
+
+/// Measures gated RMS & peak loudness using 5 evenly distributed windows (20%, 35%, 50%, 65%, 80%, up to 32,768 frames each),
+/// ignoring silent windows below -50 dBFS (falling back to all windows if the whole track is quiet).
+func measureGatedLoudness(at url: URL) -> (rms: Float, peak: Float) {
+    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+    let fSize = (attrs?[.size] as? Int64) ?? 0
+    let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    if let cached = AudioCueAnalysisCache.shared.get(path: url.path, fileSize: fSize, modifiedAt: mtime) {
+        return (cached.rms, cached.peak)
+    }
+    guard let file = try? AVAudioFile(forReading: url),
+          file.length > 0,
+          let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32_768) else {
+        return (0.24, 0.92)
+    }
+    return measureGatedLoudness(file: file, buffer: buffer)
+}
+
+/// Analyzes intro/outro silence cue points and gated ReplayGain factor for a local audio file, cached by `url.path`.
+func analyzeAudioCuePoints(at url: URL) -> AudioCueAnalysis {
+    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+    let fSize = (attrs?[.size] as? Int64) ?? 0
+    let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    if let cached = AudioCueAnalysisCache.shared.get(path: url.path, fileSize: fSize, modifiedAt: mtime) {
+        return cached
+    }
+    let chunkCap: AVAudioFrameCount = 32_768
+    guard let file = try? AVAudioFile(forReading: url),
+          file.length > 0,
+          file.processingFormat.channelCount > 0,
+          let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunkCap) else {
+        return AudioCueAnalysis(introCueSeconds: 0, outroCueSeconds: 0, replayGainLinear: 1.0, rms: 0.24, peak: 0.92, duration: 0)
+    }
+
+    let procSR = max(8000.0, file.processingFormat.sampleRate)
+    let fileSR = file.fileFormat.sampleRate > 0 ? max(8000.0, file.fileFormat.sampleRate) : procSR
+    let totalFrames = file.length
+    let duration = max(0.0, Double(totalFrames) / fileSR)
+    let chCount = Int(file.processingFormat.channelCount)
+
+    let loudness = measureGatedLoudness(file: file, buffer: buffer)
+    let rawRG = ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak)
+    let replayGainLinear = min(max(rawRG, 0.35), 2.2)
+
+    let winFrames = max(256, min(Int(fileSR * 0.05), 4096))
+    let quietTrackThresh = Float(pow(10.0, -42.0 / 20.0))
+
+    // Intro cue: first window exceeding -42 dBFS RMS minus 0.04s, clamped to 0...min(14.0, duration * 0.18).
+    let maxIntroSec = min(14.0, duration * 0.18)
+    let introThresh = Float(pow(10.0, -42.0 / 20.0))
+    let introLimitFrame = min(totalFrames, AVAudioFramePosition((maxIntroSec * fileSR).rounded(.up)))
+    var introCue: Double = 0
+    if introLimitFrame > 0 && loudness.rms >= quietTrackThresh {
+        var pos: AVAudioFramePosition = 0
+        var foundIntro = false
+        while pos < introLimitFrame && !foundIntro {
+            let chunk = AVAudioFrameCount(min(AVAudioFramePosition(chunkCap), totalFrames - pos))
+            guard chunk > 0 else { break }
+            file.framePosition = pos
+            buffer.frameLength = 0
+            guard (try? file.read(into: buffer, frameCount: chunk)) != nil,
+                  buffer.frameLength > 0,
+                  let chData = buffer.floatChannelData else { break }
+            let readLen = Int(buffer.frameLength)
+            var offset = 0
+            while offset < readLen {
+                let end = min(readLen, offset + winFrames)
+                let (rms, _) = computeAudioWindowRMSPeak(channelData: chData, channelCount: chCount, start: offset, end: end)
+                if rms > introThresh {
+                    let winStartSec = Double(pos + AVAudioFramePosition(offset)) / fileSR
+                    introCue = min(maxIntroSec, max(0.0, winStartSec - 0.04))
+                    foundIntro = true
+                    break
+                }
+                offset = end
+            }
+            pos += AVAudioFramePosition(readLen)
+        }
+        if !foundIntro {
+            introCue = max(0.0, maxIntroSec)
+        }
+    }
+
+    // Outro cue: last window exceeding -38 dBFS RMS plus 0.15s, scanning backward from EOF up to min(24.0, duration * 0.30).
+    let maxOutroScan = min(24.0, duration * 0.30)
+    let outroThresh = Float(pow(10.0, -38.0 / 20.0))
+    let scanStartFrame = max(0, totalFrames - AVAudioFramePosition((maxOutroScan * fileSR).rounded(.up)))
+    var outroCue: Double = duration
+    if scanStartFrame < totalFrames && loudness.rms >= quietTrackThresh {
+        var blockEnd = totalFrames
+        var foundOutro = false
+        while blockEnd > scanStartFrame && !foundOutro {
+            let blockStart = max(scanStartFrame, blockEnd - AVAudioFramePosition(chunkCap))
+            let chunk = AVAudioFrameCount(blockEnd - blockStart)
+            guard chunk > 0 else { break }
+            file.framePosition = blockStart
+            buffer.frameLength = 0
+            guard (try? file.read(into: buffer, frameCount: chunk)) != nil,
+                  buffer.frameLength > 0,
+                  let chData = buffer.floatChannelData else { break }
+            let readLen = Int(buffer.frameLength)
+            var end = readLen
+            while end > 0 {
+                let start = max(0, end - winFrames)
+                let (rms, _) = computeAudioWindowRMSPeak(channelData: chData, channelCount: chCount, start: start, end: end)
+                if rms > outroThresh {
+                    let winEndSec = Double(blockStart + AVAudioFramePosition(end)) / fileSR
+                    outroCue = winEndSec + 0.15
+                    foundOutro = true
+                    break
+                }
+                end = start
+            }
+            blockEnd = blockStart
+        }
+        if !foundOutro {
+            outroCue = (Double(scanStartFrame) / fileSR) + 0.15
+        }
+    }
+
+    if duration > 1.0 {
+        let minOutro = min(duration, introCue + 1.0)
+        outroCue = min(duration, max(minOutro, outroCue))
+    } else {
+        outroCue = duration
+    }
+
+    let result = AudioCueAnalysis(
+        introCueSeconds: introCue,
+        outroCueSeconds: outroCue,
+        replayGainLinear: replayGainLinear,
+        rms: loudness.rms,
+        peak: loudness.peak,
+        duration: duration
+    )
+    AudioCueAnalysisCache.shared.set(path: url.path, fileSize: fSize, modifiedAt: mtime, analysis: result)
+    return result
 }
 
 /// Decodes binary Kugou `.krc` files (`krc1` magic + 16-byte XOR key + zlib deflate payload).

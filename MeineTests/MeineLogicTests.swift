@@ -9551,7 +9551,7 @@ final class MeineLogicTests: XCTestCase {
 
         // 6) Shorts 2-player prewarm pool + cross-source ShortFeedEntry + ShortsDiscoveryCrawler interleaving + HardsubCropZone
         XCTAssertEqual(ShortsPlayerPool.shared.count, 1)
-        XCTAssertEqual(ShortsPlayerPool.shared.poolSlotCapacity, 4)
+        XCTAssertEqual(ShortsPlayerPool.shared.poolSlotCapacity, 3)
         let e1 = ShortFeedEntry(sourceID: SourceID(rawValue: "s1"), item: CatalogItem(id: "42", title: "A", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
         let e2 = ShortFeedEntry(sourceID: SourceID(rawValue: "s2"), item: CatalogItem(id: "42", title: "B", subtitle: "", kind: .shorts, symbol: "play.rectangle.fill"))
         XCTAssertNotEqual(e1.id, e2.id)
@@ -13514,15 +13514,15 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV560ShortsPreloadLyricsStudioAndChapterLoading() async throws {
-        // 1) ShortsPrefetchPolicy thermal-aware 3-5 ahead window & 4-slot pool invariant
+        // 1) ShortsPrefetchPolicy thermal-aware 3-5 ahead window & 3-slot decoder pool invariant (1 active + i+1 + i-1)
         let nom = ShortsPrefetchPolicy.current(tier: .nominal, isLowPowerMode: false)
         XCTAssertEqual(nom.aheadCount, 5)
-        XCTAssertEqual(nom.standbySlots, 3)
+        XCTAssertEqual(nom.standbySlots, 2)
         XCTAssertEqual(nom.forwardBufferSeconds, 6.0, accuracy: 0.01)
 
         let mod = ShortsPrefetchPolicy.current(tier: .moderate, isLowPowerMode: false)
         XCTAssertEqual(mod.aheadCount, 4)
-        XCTAssertEqual(mod.standbySlots, 3)
+        XCTAssertEqual(mod.standbySlots, 2)
 
         let lpm = ShortsPrefetchPolicy.current(tier: .nominal, isLowPowerMode: true)
         XCTAssertEqual(lpm.aheadCount, 3)
@@ -13538,12 +13538,12 @@ final class MeineLogicTests: XCTestCase {
             (ShortsPlayerPool.shared.count, ShortsPlayerPool.shared.poolSlotCapacity)
         }
         XCTAssertEqual(activeCount, 1)
-        XCTAssertEqual(slotCap, 4)
-        XCTAssertEqual(HLSHotSegmentCache.maxSegments, 20)
+        XCTAssertEqual(slotCap, 3)
+        XCTAssertEqual(HLSHotSegmentCache.maxSegments, 64)
 
-        // 2) LyricsVideoTemplate (18 unique presets), media preservation & auto-rotate per line
-        XCTAssertEqual(LyricsVideoTemplate.all.count, 18)
-        XCTAssertEqual(Set(LyricsVideoTemplate.all.map(\.id)).count, 18)
+        // 2) LyricsVideoTemplate (21 unique presets), media preservation & auto-rotate per line
+        XCTAssertEqual(LyricsVideoTemplate.all.count, 21)
+        XCTAssertEqual(Set(LyricsVideoTemplate.all.map(\.id)).count, 21)
 
         let dummyClip = LyricsVideoMediaClip(kind: .image, fileURL: URL(fileURLWithPath: "/tmp/demo.jpg"), duration: 3.0)
         var proj = LyricsVideoProject()
@@ -13663,6 +13663,212 @@ final class MeineLogicTests: XCTestCase {
         SharedDeadHostCache.shared.recordTransportError(toErr, for: slowURL)
         XCTAssertFalse(SharedDeadHostCache.shared.isDeadHost(slowURL.host))
         XCTAssertTrue(SharedDeadHostCache.shared.isTimeoutCoolingDown(slowURL.host))
+    }
+
+    func testV561ComicFilterShortsDiskCacheMusicAutoMixAndStudioV3() async throws {
+        // 1) Comic banner filter exemptions (KhoTruyen /api/assets/ & MangaDistrict /assets/publication/)
+        XCTAssertFalse(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL(
+                "https://api.khotruyen.site/api/assets/11005526/content?expires=1799999999&signature=abc123&proxy=1"
+            )
+        )
+        XCTAssertFalse(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL(
+                "https://cdn.mangadistrict.com/assets/publication/media/image/000001.jpg"
+            )
+        )
+        XCTAssertTrue(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL(
+                "https://cdn.manga.example/assets/images/banner-promo.jpg"
+            )
+        )
+        XCTAssertTrue(
+            MangaChapterPageResolver.isBannerOrPlaceholderImageURL(
+                "https://cdn.manga.example/assets/icons/loading.gif"
+            )
+        )
+
+        // 2) Comic CTA filtering & VBook TOC deduplication (CTA must never poison real Chapter 0)
+        let bookURL = "https://hentaivnx.live/truyen-tranh/demo-series-123"
+        let ch0URL = try XCTUnwrap(URL(string: "\(bookURL)/chapter-0/946008"))
+        let bookURLObj = try XCTUnwrap(URL(string: bookURL))
+        if case .cta = LiveMangaSourceEngine.classifyChapterLink(rawHref: ch0URL.absoluteString, resolvedURL: ch0URL, rawTitle: "Đọc từ đầu", detailURL: bookURLObj) {
+            // expected
+        } else {
+            XCTFail("Expected 'Đọc từ đầu' to be classified as .cta")
+        }
+        if case .cta = LiveMangaSourceEngine.classifyChapterLink(rawHref: ch0URL.absoluteString, resolvedURL: ch0URL, rawTitle: "Đọc chap mới nhất", detailURL: bookURLObj) {
+            // expected
+        } else {
+            XCTFail("Expected 'Đọc chap mới nhất' to be classified as .cta")
+        }
+        if case .reject = LiveMangaSourceEngine.classifyChapterLink(rawHref: ch0URL.absoluteString, resolvedURL: ch0URL, rawTitle: "Xem thêm", detailURL: bookURLObj) {
+            // expected
+        } else {
+            XCTFail("Expected 'Xem thêm' to be classified as .reject")
+        }
+        if case .primary = LiveMangaSourceEngine.classifyChapterLink(rawHref: ch0URL.absoluteString, resolvedURL: ch0URL, rawTitle: "Chapter 0", detailURL: bookURLObj) {
+            // expected
+        } else {
+            XCTFail("Expected 'Chapter 0' to be classified as .primary")
+        }
+
+        XCTAssertTrue(VBookUpstreamEngine.shouldRejectComicChapterURL(bookURL, bookURL: bookURL))
+        XCTAssertTrue(VBookUpstreamEngine.shouldRejectComicChapterURL("\(bookURL)#", bookURL: bookURL))
+        XCTAssertFalse(VBookUpstreamEngine.shouldRejectComicChapterURL("\(bookURL)#chapter-1", bookURL: bookURL))
+
+        let rawRows: [(title: String, rawURL: String, resolvedURL: String, section: String?, row: JSONValue)] = [
+            ("Đọc từ đầu", ch0URL.absoluteString, ch0URL.absoluteString, nil, .null),
+            ("Đọc mới nhất", "\(bookURL)/chapter-9/986453", "\(bookURL)/chapter-9/986453", nil, .null),
+            ("Bad JS", "javascript:void(0)", "javascript:void(0)", nil, .null),
+            ("Chapter 0", ch0URL.absoluteString, ch0URL.absoluteString, nil, .null),
+            ("Chapter 9", "\(bookURL)/chapter-9/986453", "\(bookURL)/chapter-9/986453", nil, .null),
+        ]
+        let cleaned = VBookUpstreamEngine.collectFilteredTOCRows(rawRows, bookURL: bookURL, isComicWork: true)
+        XCTAssertEqual(cleaned.map(\.title), ["Chapter 0", "Chapter 9"])
+
+        let fallback = VBookUpstreamEngine.resolveFilteredComicPagesWithFallback(
+            filtered: [],
+            rawSanitized: ["https://a.example/1.webp", "https://a.example/2.webp", "https://a.example/3.webp"]
+        )
+        XCTAssertTrue(fallback.usedFallback)
+        XCTAssertEqual(fallback.pages.count, 3)
+
+        XCTAssertTrue(HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: "<html><body>wp-manga-images-protection</body></html>", title: "Đang kiểm tra"))
+
+        // 3) Shorts persistent MP4 sparse store + HLS canonical segment key + VOD detector + TTLs
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v561-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let mp4Store = ShortsMP4DiskStore(folderURL: tmpRoot.appendingPathComponent("mp4", isDirectory: true), maxDiskBytes: 2_000_000)
+        let partA = Data(repeating: 0x11, count: 1024)
+        let partB = Data(repeating: 0x22, count: 1024)
+        mp4Store.write(data: partA, at: 0, forKey: "shorts:demo1", totalLength: 2048, contentType: "video/mp4")
+        XCTAssertFalse(mp4Store.hasCompleteFile(forKey: "shorts:demo1"))
+        mp4Store.write(data: partB, at: 1024, forKey: "shorts:demo1", totalLength: 2048, contentType: "video/mp4")
+        XCTAssertTrue(mp4Store.hasCompleteFile(forKey: "shorts:demo1"))
+        let fullRead = mp4Store.readContiguous(from: 0, maxLength: 4096, forKey: "shorts:demo1")
+        XCTAssertEqual(fullRead?.count, 2048)
+        XCTAssertEqual(mp4Store.metadata(forKey: "shorts:demo1")?.contentType, "video/mp4")
+
+        // Oversized MP4 (> 60 MB) is skipped from disk persistence
+        mp4Store.write(data: partA, at: 0, forKey: "shorts:huge", totalLength: 100_000_000, contentType: "video/mp4")
+        XCTAssertNil(mp4Store.metadata(forKey: "shorts:huge"))
+
+        let hlsU1 = try XCTUnwrap(URL(string: "https://cdn.example/vod/seg0.ts?auth_key=111&token=aaa&expires=999&u=abc"))
+        let hlsU2 = try XCTUnwrap(URL(string: "https://cdn.example/vod/seg0.ts?u=abc&token=bbb&sign=zzz"))
+        let hlsKey1 = HLSHotSegmentCache.canonicalSegmentKey(for: hlsU1)
+        let hlsKey2 = HLSHotSegmentCache.canonicalSegmentKey(for: hlsU2)
+        XCTAssertEqual(hlsKey1, hlsKey2)
+        XCTAssertTrue(hlsKey1.contains("u=abc"))
+        XCTAssertFalse(hlsKey1.contains("auth_key"))
+
+        let hlsDisk = ShortsHLSDiskCache(folderURL: tmpRoot.appendingPathComponent("hls", isDirectory: true))
+        hlsDisk.writeAsync(canonicalKey: hlsKey1, data: partA, contentType: "video/mp2t")
+        XCTAssertTrue(hlsDisk.contains(canonicalKey: hlsKey2))
+        XCTAssertEqual(hlsDisk.read(canonicalKey: hlsKey2)?.data, partA)
+
+        XCTAssertTrue(MeineHLSResourceLoader.isVODMediaPlaylist("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST"))
+        XCTAssertFalse(MeineHLSResourceLoader.isVODMediaPlaylist("#EXTM3U\n#EXTINF:4.0,\nseg0.ts"))
+
+        let origMP4 = try XCTUnwrap(URL(string: "https://cdn.example/video/1.mp4?k=v"))
+        let customMP4 = try XCTUnwrap(ShortsCachingResourceLoader.customSchemeURL(from: origMP4))
+        XCTAssertEqual(ShortsCachingResourceLoader.decodeOriginalURL(from: customMP4), origMP4)
+
+        let (defTTL, inlineTTL) = await MainActor.run {
+            (ShortsResolutionStore.defaultTTLSeconds, ShortsResolutionStore.inlineHLSTTLSeconds)
+        }
+        XCTAssertEqual(defTTL, 600, accuracy: 0.1)
+        XCTAssertEqual(inlineTTL, 300, accuracy: 0.1)
+
+        // 4) Music cache canonicalization (virtual schemes & stripped ephemeral query params) + AutoMix curve
+        let normA = AudioStreamCache.normalizedDirectURLString("https://music.example/t/1.mp3?token=abc&expires=123&id=42")
+        let normB = AudioStreamCache.normalizedDirectURLString("https://music.example/t/1.mp3?id=42&sig=xyz")
+        XCTAssertEqual(normA, normB)
+        XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("meine-music://src|123"))
+        XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("vbook://chap|abc"))
+        XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("hentaipark://audio|xyz"))
+        XCTAssertFalse(AudioStreamCache.isVirtualTrackScheme("https://music.example/1.mp3"))
+
+        let trackWithDetail = CatalogItem(id: "m1", title: "Song", subtitle: "", kind: .music, symbol: "music.note", streamURL: nil, detailURL: "meine-music://src|m1")
+        let trackWithStream = CatalogItem(id: "m1", title: "Song", subtitle: "", kind: .music, symbol: "music.note", streamURL: "meine-music://src|m1", detailURL: nil)
+        XCTAssertEqual(
+            AudioStreamCache.canonicalCacheKey(for: trackWithDetail, qualityTag: "high"),
+            AudioStreamCache.canonicalCacheKey(for: trackWithStream, qualityTag: "high")
+        )
+
+        let cStart = AudioRingBufferCore.automixCurve(progress: 0.0)
+        let cMid = AudioRingBufferCore.automixCurve(progress: 0.5)
+        let cEnd = AudioRingBufferCore.automixCurve(progress: 1.0)
+        XCTAssertEqual(cStart.fadeA, 1.0, accuracy: 0.001)
+        XCTAssertEqual(cStart.fadeB, 0.0, accuracy: 0.001)
+        XCTAssertEqual(cMid.fadeA * cMid.fadeA + cMid.fadeB * cMid.fadeB, 1.0, accuracy: 0.001)
+        XCTAssertEqual(cEnd.fadeA, 0.0, accuracy: 0.001)
+        XCTAssertEqual(cEnd.fadeB, 1.0, accuracy: 0.001)
+        XCTAssertGreaterThan(cStart.bassA, cStart.bassB)
+        XCTAssertGreaterThan(cEnd.bassB, cEnd.bassA)
+
+        // 5) Lyrics Video Studio v3: 12 widgets, 9 waves, batch sync, auto-rotator, & WYSIWYG render
+        XCTAssertEqual(LyricsVideoTrackCardStyle.allCases.count, 12)
+        XCTAssertTrue(LyricsVideoTrackCardStyle.allCases.contains(.vinyl))
+        XCTAssertTrue(LyricsVideoTrackCardStyle.allCases.contains(.cassette))
+        XCTAssertTrue(LyricsVideoTrackCardStyle.allCases.contains(.iphoneNowPlaying))
+        XCTAssertEqual(LyricsVideoVisualizerStyle.allCases.count, 9)
+        XCTAssertTrue(LyricsVideoVisualizerStyle.allCases.contains(.circleRadial))
+        XCTAssertTrue(LyricsVideoVisualizerStyle.allCases.contains(.flatLine))
+
+        var proj = LyricsVideoProject()
+        proj.baseFont.fontSize = 40
+        proj.lineOverrides[0] = LyricsVideoLineOverride(fontChoice: "DancingScript-Regular", fontSize: 58, isUppercase: true)
+        proj.lineOverrides[1] = LyricsVideoLineOverride(fontSize: 32)
+        proj.applyBatchSync(
+            fromLineID: 0,
+            options: LyricsVideoBatchSyncOptions(autoSyncEnabled: true, syncPosition: false, syncFontSize: true, syncFontFamily: true, syncColors: false, syncMotionAndFill: false)
+        )
+        XCTAssertEqual(proj.baseFont.fontSize, 58, accuracy: 0.01)
+        XCTAssertEqual(proj.baseFont.fontChoice, "DancingScript-Regular")
+        XCTAssertEqual(proj.effectiveFontStyle(forLineID: 1).fontSize, 58, accuracy: 0.01)
+        proj.lineOverrides[2] = LyricsVideoLineOverride(fontSize: 66)
+        proj.clearAllLineOverrides()
+        XCTAssertTrue(proj.lineOverrides.isEmpty)
+
+        // Thin font should not be promoted to heavy weight 900, and adjacent motions should stay distinct
+        let thinStep = LyricsVideoAutoRotator.step(forLineIndex: 0, fonts: ["Montserrat-Thin"], motions: LyricsVideoAutoRotator.defaultMotions, baseFill: .solid)
+        XCTAssertEqual(thinStep.weight, 300, accuracy: 0.1)
+        for i in 0..<8 {
+            let a = LyricsVideoAutoRotator.step(forLineIndex: i, fonts: LyricsVideoAutoRotator.defaultFonts, motions: LyricsVideoAutoRotator.defaultMotions, baseFill: .solid)
+            let b = LyricsVideoAutoRotator.step(forLineIndex: i + 1, fonts: LyricsVideoAutoRotator.defaultFonts, motions: LyricsVideoAutoRotator.defaultMotions, baseFill: .solid)
+            XCTAssertNotEqual(a.motion, b.motion)
+        }
+
+        let lines = [
+            LyricLine(id: 0, time: 0.0, endTime: 4.0, text: "Một đoạn nhạc thật êm đềm", words: [])
+        ]
+        for tplID in ["vinyl_circle", "cassette_retro", "iphone_lock"] {
+            var p = LyricsVideoProject()
+            let tpl = try XCTUnwrap(LyricsVideoTemplate.all.first(where: { $0.id == tplID }))
+            p.applyTemplate(tpl)
+            p.lyricsScale = 1.15
+            p.trackCardScale = 0.9
+            p.visualizerScale = 1.1
+            let rendered = LyricsVideoFrameRenderer.renderPreviewImage(
+                size: CGSize(width: 270, height: 480),
+                time: 1.5,
+                duration: 30.0,
+                project: p,
+                lines: lines,
+                syncMode: .lineSynced,
+                translations: [:],
+                title: "Đêm Mưa",
+                artist: "Meine",
+                primaryBackground: nil,
+                nextBackground: nil,
+                crossfade: 0,
+                artwork: nil,
+                audioEnergy: 0.72
+            )
+            XCTAssertNotNil(rendered, "Expected rendered preview for \(tplID)")
+        }
     }
 }
 

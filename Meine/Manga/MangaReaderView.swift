@@ -60,6 +60,7 @@ struct MangaReaderView: View {
         let item: CatalogItem
         let cache: MangaRingBufferCache
         var resolvedPageCount: Int
+        var loadErrorReason: String? = nil
         var id: String { item.id }
         var isRemoteChapter: Bool {
             item.detailURL != nil || (item.streamURL?.isEmpty == false) || !item.pageURLs.isEmpty || (item.localArchivePath?.isEmpty == false)
@@ -771,6 +772,20 @@ struct MangaReaderView: View {
         let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
         let chapterWebURL = UpstreamRunner.webURL(forChapter: chapter.item, in: activeSource)
         let nextChapterIndex: Int? = (chapter.chapterIndex + 1 < seriesChapters.count) ? (chapter.chapterIndex + 1) : nil
+        let diagnosticLine: String? = {
+            let srcName = activeSource?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let reason = chapter.loadErrorReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !srcName.isEmpty && !reason.isEmpty {
+                return "Nguồn: \(srcName) · \(reason)"
+            }
+            if !reason.isEmpty {
+                return reason
+            }
+            if !srcName.isEmpty {
+                return "Nguồn: \(srcName)"
+            }
+            return nil
+        }()
 
         VStack(spacing: 14) {
             Image(systemName: "wifi.exclamationmark")
@@ -785,6 +800,14 @@ struct MangaReaderView: View {
                 .font(.subheadline)
                 .foregroundStyle(inkSecondary)
                 .multilineTextAlignment(.center)
+            if let diagnosticLine {
+                Text(diagnosticLine)
+                    .font(.caption)
+                    .foregroundStyle(inkPrimary.opacity(0.56))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 10) {
                 Button {
                     HapticTap.selection()
@@ -2878,11 +2901,13 @@ struct MangaReaderView: View {
                 seriesChapters[index] = target
             }
         }
+        var loadErrorReason: String? = nil
         if (forceRefresh || target.pageURLs.isEmpty) && target.localArchivePath == nil && target.detailURL != nil {
             if forceRefresh, let detail = target.detailURL {
                 await MangaChapterPageCache.shared.invalidate(detail)
                 target.pageURLs = []
             }
+            MangaChapterPageResolver.clearDiagnostic()
             let resolvedPages = await MangaChapterPageResolver.resolvePages(
                 for: target,
                 source: app.source(byID: sourceID),
@@ -2893,6 +2918,8 @@ struct MangaReaderView: View {
                 if seriesChapters.indices.contains(index) {
                     seriesChapters[index] = target
                 }
+            } else {
+                loadErrorReason = MangaChapterPageResolver.takeLastDiagnostic()
             }
         }
         let cache = MangaRingBufferCache()
@@ -2904,7 +2931,13 @@ struct MangaReaderView: View {
             screenPixelWidth: pixelW,
             prefetchAhead: app.mangaReaderDefaults.preloadPagesAhead
         )
-        return LoadedMangaChapter(chapterIndex: index, item: target, cache: cache, resolvedPageCount: count)
+        return LoadedMangaChapter(
+            chapterIndex: index,
+            item: target,
+            cache: cache,
+            resolvedPageCount: count,
+            loadErrorReason: loadErrorReason
+        )
     }
 
     private func reloadActiveChapter(forceRefresh: Bool = true) async {

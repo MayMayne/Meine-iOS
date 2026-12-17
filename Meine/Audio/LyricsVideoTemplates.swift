@@ -126,6 +126,13 @@ enum LyricsVideoTextFillMode: String, CaseIterable, Identifiable, Codable, Senda
 
 enum LyricsVideoTrackCardStyle: String, CaseIterable, Identifiable, Codable, Sendable {
     case none
+    case vinyl
+    case cdDisc
+    case coverSquare
+    case polaroid
+    case iphoneNowPlaying
+    case cassette
+    case ipodClassic
     case compactCorner
     case spotifyCard
     case blurredUIBackdrop
@@ -135,12 +142,106 @@ enum LyricsVideoTrackCardStyle: String, CaseIterable, Identifiable, Codable, Sen
     var title: String {
         switch self {
         case .none: return "Ẩn"
+        case .vinyl: return "Đĩa than"
+        case .cdDisc: return "Đĩa CD"
+        case .coverSquare: return "Hình bìa"
+        case .polaroid: return "Polaroid"
+        case .iphoneNowPlaying: return "iPhone UI"
+        case .cassette: return "Cassette"
+        case .ipodClassic: return "iPod"
         case .compactCorner: return "Góc gọn"
-        case .spotifyCard: return "Thẻ Spotify"
+        case .spotifyCard: return "Spotify"
         case .blurredUIBackdrop: return "UI mờ nền"
         case .ccPill: return "Nhãn CC"
         }
     }
+    var symbol: String {
+        switch self {
+        case .none: return "eye.slash"
+        case .vinyl: return "opticaldisc.fill"
+        case .cdDisc: return "opticaldisc"
+        case .coverSquare: return "photo.fill"
+        case .polaroid: return "photo.artframe"
+        case .iphoneNowPlaying: return "iphone"
+        case .cassette: return "recordingtape"
+        case .ipodClassic: return "ipod"
+        case .compactCorner: return "rectangle.leadinghalf.inset.filled"
+        case .spotifyCard: return "music.note.list"
+        case .blurredUIBackdrop: return "rectangle.on.rectangle.angled"
+        case .ccPill: return "captions.bubble.fill"
+        }
+    }
+}
+
+enum LyricsVideoVisualizerStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case bars
+    case mirroredBars
+    case flatLine
+    case sineWave
+    case circleRadial
+    case circleRing
+    case dots
+    case capsuleSpectrum
+    case dualEdge
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .bars: return "Cột thẳng"
+        case .mirroredBars: return "Đối xứng"
+        case .flatLine: return "Đường thẳng"
+        case .sineWave: return "Sóng lượn"
+        case .circleRadial: return "Tròn tia"
+        case .circleRing: return "Vòng tròn"
+        case .dots: return "Hạt chấm"
+        case .capsuleSpectrum: return "Viên thuốc"
+        case .dualEdge: return "2 viền"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .bars: return "chart.bar.fill"
+        case .mirroredBars: return "waveform"
+        case .flatLine: return "waveform.path.ecg"
+        case .sineWave: return "water.waves"
+        case .circleRadial: return "sun.max"
+        case .circleRing: return "circle.dashed"
+        case .dots: return "ellipsis"
+        case .capsuleSpectrum: return "align.vertical.bottom.fill"
+        case .dualEdge: return "arrow.left.and.right"
+        }
+    }
+}
+
+enum LyricsVideoCanvasTarget: String, CaseIterable, Identifiable, Sendable {
+    case lyrics
+    case playerWidget
+    case visualizer
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .lyrics: return "Lời"
+        case .playerWidget: return "Hình phát"
+        case .visualizer: return "Sóng nhạc"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .lyrics: return "textformat"
+        case .playerWidget: return "opticaldisc"
+        case .visualizer: return "waveform"
+        }
+    }
+}
+
+struct LyricsVideoBatchSyncOptions: Equatable, Codable, Hashable, Sendable {
+    var autoSyncEnabled: Bool = false
+    var syncPosition: Bool = true
+    var syncFontSize: Bool = true
+    var syncFontFamily: Bool = true
+    var syncColors: Bool = false
+    var syncMotionAndFill: Bool = false
 }
 
 enum LyricsVideoParticleStyle: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -260,32 +361,37 @@ enum LyricsVideoAutoRotator {
         let fPool = fonts.isEmpty ? defaultFonts : fonts
         let mPool = motions.isEmpty ? defaultMotions : motions
         // Deterministic coprime stride so font + motion + position never repeat awkwardly
-        let h = abs(index &* 2654435761)
         let font = fPool[index % fPool.count]
-        let motion = mPool[(index + h % 3) % mPool.count]
+        let motionIdx = mPool.count <= 2 ? (index % max(1, mPool.count)) : ((index + index / mPool.count) % mPool.count)
+        let motion = mPool[motionIdx]
         let isScript = font.contains("Dancing") || font.contains("Pacifico") || font.contains("Patrick")
         let isItalicFont = font.contains("Italic")
         let isCondensed = font.contains("Oswald") || font.contains("Anton")
-        let isHeavy = font.contains("Black") || font.contains("Montserrat") || isCondensed
+        let isLight = font.contains("Thin") || font.contains("Light") || font.contains("ExtraLight")
+        let isHeavy = !isLight && (font.contains("Black") || font.contains("ExtraBold") || font.contains("Montserrat-Bold") || isCondensed)
 
-        let sizes: [Double] = [1.22, 0.94, 1.38, 1.05, 0.88, 1.28]
-        let oxList: [Double] = [0.0, -0.10, 0.09, -0.05, 0.06, 0.0]
-        let oyList: [Double] = [0.0, -0.12, 0.11, -0.04, 0.08, -0.08]
-        let rotList: [Double] = [0.0, -4.5, 3.8, -2.2, 5.0, 0.0]
+        let sizes: [Double] = [1.14, 0.96, 1.24, 1.04, 0.92, 1.18]
+        let oxList: [Double] = [0.0, -0.055, 0.055, -0.03, 0.035, 0.0]
+        let oyList: [Double] = [0.0, -0.08, 0.075, -0.03, 0.055, -0.05]
+        let rotList: [Double] = [0.0, -3.6, 3.0, -1.8, 4.0, 0.0]
         let fill: LyricsVideoTextFillMode = {
             if baseFill != .solid { return baseFill }
-            return (index % 5 == 4 && isHeavy) ? .hollowOutline : .solid
+            switch index % 6 {
+            case 2: return isHeavy ? .slicedBand : .solid
+            case 4: return isHeavy ? .hollowToSolidKaraoke : .echoCopy
+            default: return .solid
+            }
         }()
         return LyricsVideoAutoRotateStep(
             fontChoice: font,
-            weight: isHeavy ? 900 : (isScript ? 700 : 700),
+            weight: isHeavy ? 900 : (isLight ? 300 : 700),
             isItalic: isItalicFont || (index % 4 == 2 && !isCondensed && !isScript),
             isUppercase: isCondensed || (isHeavy && index % 2 == 0),
-            sizeMultiplier: isScript ? sizes[index % sizes.count] * 1.12 : sizes[index % sizes.count],
+            sizeMultiplier: isScript ? sizes[index % sizes.count] * 1.10 : sizes[index % sizes.count],
             motion: motion,
             offsetX: oxList[index % oxList.count],
             offsetY: oyList[(index + 1) % oyList.count],
-            rotationDeg: isScript ? rotList[(index + 2) % rotList.count] : (index % 3 == 1 ? rotList[index % rotList.count] * 0.6 : 0),
+            rotationDeg: isScript ? rotList[(index + 2) % rotList.count] : (index % 3 == 1 ? rotList[index % rotList.count] * 0.55 : 0),
             fillMode: fill
         )
     }
@@ -339,6 +445,7 @@ struct LyricsVideoTemplate: Identifiable, Sendable {
         p.strobeSecondaryBG = .init(hex: "#F8F8F8")
         p.offsetX = 0
         p.offsetY = 0
+        p.lyricsScale = 1.0
         p.alignment = .center
         p.rotationZDeg = 0
         p.perspectiveSkewY = 0
@@ -361,7 +468,16 @@ struct LyricsVideoTemplate: Identifiable, Sendable {
         p.autoRotateStylePerLine = false
         p.showTrackInfo = false
         p.trackCardStyle = .none
+        p.trackCardScale = 1.0
+        p.trackCardOffsetX = 0
+        p.trackCardOffsetY = 0
         p.showVisualizer = false
+        p.visualizerStyle = .bars
+        p.visualizerScale = 1.0
+        p.visualizerOffsetX = 0
+        p.visualizerOffsetY = 0
+        p.visualizerThickness = 1.0
+        p.visualizerColor = nil
         p.showTranslation = true
         p.particleStyle = .none
         p.particleIntensity = 0.5
@@ -837,6 +953,83 @@ struct LyricsVideoTemplate: Identifiable, Sendable {
             p.watermarkText = "@meine"
             p.gradientTop = .init(hex: "#162A3A")
             p.gradientBottom = .init(hex: "#070D12")
+        },
+
+        // 19. Vinyl + Circle Radial Wave (Short)
+        .init(
+            id: "vinyl_circle", code: "VNL", name: "Đĩa Than Sóng Tròn", subtitle: "Vinyl xoay · Tia sóng tròn · 9:16",
+            isShort: true, aspectLabel: "9:16", previewBGHex: "#14101C", previewAccentHex: "#F59E0B", previewTextHex: "#FFF7ED", previewFontChoice: "PlayfairDisplay-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .story9x16
+            p.backgroundBlur = 18
+            p.backgroundDim = 0.48
+            p.showTrackInfo = true
+            p.trackCardStyle = .vinyl
+            p.trackCardScale = 1.12
+            p.showVisualizer = true
+            p.visualizerStyle = .circleRadial
+            p.visualizerScale = 1.12
+            p.layoutPreset = .scrollingThreeLine
+            p.offsetY = 0.17
+            p.motionStyle = .appleGlow
+            p.baseFont = .init(fontChoice: "PlayfairDisplay-Regular", fontSize: 38, weight: 700, shadowRadius: 8)
+            p.activeColor = .init(hex: "#FFF7ED")
+            p.accentColor = .init(hex: "#F59E0B")
+            p.particleStyle = .dustSparks
+            p.particleIntensity = 0.35
+            p.gradientTop = .init(hex: "#29180B")
+            p.gradientBottom = .init(hex: "#0A0708")
+        },
+
+        // 20. Retro Cassette Tape (Short)
+        .init(
+            id: "cassette_retro", code: "CST", name: "Băng Cassette Cổ", subtitle: "2 cuộn băng xoay · Sóng đường thẳng",
+            isShort: true, aspectLabel: "9:16", previewBGHex: "#1C1917", previewAccentHex: "#FB7185", previewTextHex: "#FEF3C7", previewFontChoice: "PatrickHand-Regular"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .story9x16
+            p.colorGrade = .vhsFaded
+            p.backgroundBlur = 10
+            p.backgroundDim = 0.44
+            p.showTrackInfo = true
+            p.trackCardStyle = .cassette
+            p.trackCardScale = 1.15
+            p.showVisualizer = true
+            p.visualizerStyle = .flatLine
+            p.layoutPreset = .centerSpotlight
+            p.offsetY = 0.16
+            p.motionStyle = .typewriterPipe
+            p.baseFont = .init(fontChoice: "PatrickHand-Regular", fontSize: 40, weight: 400, shadowRadius: 6)
+            p.activeColor = .init(hex: "#FEF3C7")
+            p.accentColor = .init(hex: "#FB7185")
+            p.filmGrain = 0.25
+            p.gradientTop = .init(hex: "#2E1C16")
+            p.gradientBottom = .init(hex: "#0D0A09")
+        },
+
+        // 21. iPhone Now Playing Card (Short)
+        .init(
+            id: "iphone_lock", code: "iOS", name: "iPhone Now Playing", subtitle: "Thẻ phát nhạc kính mờ · Sóng đối xứng",
+            isShort: true, aspectLabel: "9:16", previewBGHex: "#0F172A", previewAccentHex: "#38BDF8", previewTextHex: "#FFFFFF", previewFontChoice: "BeVietnamPro-Bold"
+        ) { p in
+            resetStyleFields(&p)
+            p.aspect = .story9x16
+            p.backgroundBlur = 20
+            p.backgroundDim = 0.36
+            p.showTrackInfo = true
+            p.trackCardStyle = .iphoneNowPlaying
+            p.trackCardScale = 1.0
+            p.showVisualizer = true
+            p.visualizerStyle = .mirroredBars
+            p.layoutPreset = .scrollingThreeLine
+            p.offsetY = 0.14
+            p.motionStyle = .spotifyFlow
+            p.baseFont = .init(fontChoice: "BeVietnamPro-Bold", fontSize: 38, weight: 700, shadowRadius: 8)
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#38BDF8")
+            p.gradientTop = .init(hex: "#162A42")
+            p.gradientBottom = .init(hex: "#060B12")
         }
     ]
 }

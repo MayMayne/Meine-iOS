@@ -1947,19 +1947,20 @@ enum StreamingAudioTapBridge {
 
 final class AudioRingBufferCore: @unchecked Sendable {
     let sampleRate: Double
-    let fileSampleRate: Double
-    let totalFrames: AVAudioFramePosition
-    let duration: Double
+    private(set) var fileSampleRate: Double
+    private(set) var totalFrames: AVAudioFramePosition
+    private(set) var duration: Double
     let processor: MeineAudioDSPProcessor
 
     private let lock: UnsafeMutablePointer<os_unfair_lock>
     private let ringCap: Int
     // Separate Deck A & Deck B stereo ring buffers so DJ crossfader mixes at RENDER TIME with 0ms latency!
-    private let ringAL: UnsafeMutablePointer<Float>
-    private let ringAR: UnsafeMutablePointer<Float>
+    private var ringAL: UnsafeMutablePointer<Float>
+    private var ringAR: UnsafeMutablePointer<Float>
     private let ringFrameStep: UnsafeMutablePointer<Int32>
-    private let ringBL: UnsafeMutablePointer<Float>
-    private let ringBR: UnsafeMutablePointer<Float>
+    private var ringAHasVariableStep: Bool = false
+    private var ringBL: UnsafeMutablePointer<Float>
+    private var ringBR: UnsafeMutablePointer<Float>
     private var readPosA: Int = 0
     private var writePosA: Int = 0
     private var availA: Int = 0
@@ -1969,6 +1970,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
     private var isPlayingFlag: Bool = false
     private var eofDecodedA: Bool = false
+    private var eofDecodedB: Bool = false
     private var didFinishFlag: Bool = false
     private var currentPlayedFrame: AVAudioFramePosition = 0
     private var seekGeneration: UInt64 = 0
@@ -1986,21 +1988,36 @@ final class AudioRingBufferCore: @unchecked Sendable {
     private var deckAGain: Float = 1.0
     private var deckBGain: Float = 0.0
     private var hasDeckB: Bool = false
+    private var deckBReady: Bool = false
+    private var deckBLoopEnabled: Bool = true
     private var pendingDeckBChange: Bool = false
     private var pendingDeckBURL: URL? = nil
     private var pendingDeckBOffsetSec: Double = 0
+    private var deckBOffsetSec: Double = 0
+    private var deckBFileSampleRate: Double = 44_100
+    private var deckBProcSampleRate: Double = 44_100
+    private var deckBDuration: Double = 0
+    private var deckBFileLength: AVAudioFramePosition = 0
+    private var pendingPromoteDeckBFile: Bool = false
 
-    // DJ Automix equal-power crossfade + outgoing bass-swap state
+    // DJ Automix S-curve equal-power crossfade + two-sided 160 Hz bass-swap state
     private var automixActive: Bool = false
+    private var automixHoldDeckB: Bool = false
     private var automixElapsedFrames: Int64 = 0
+    private var automixPostMixFramesB: Int64 = 0
     private var automixTotalFrames: Int64 = 1
+    private var automixProgressP: Double = 0
     private var automixCompletedFlag: Bool = false
+    private var automixGainA: Float = 1.0
+    private var automixGainB: Float = 1.0
     private var automixOutHpfL: Float = 0
     private var automixOutHpfR: Float = 0
+    private var automixInHpfL: Float = 0
+    private var automixInHpfR: Float = 0
 
     // Persistent decode thread woken via wait-free DispatchSemaphore.signal() (ZERO GCD dispatch on audio thread!)
     private let wakeSemaphore = DispatchSemaphore(value: 0)
-    private let fileA: AVAudioFile
+    private var fileA: AVAudioFile
     private var fileB: AVAudioFile?
     private var deckBScratch: AVAudioPCMBuffer?
     private var deckBCarryL: Float = 0
@@ -2008,6 +2025,41 @@ final class AudioRingBufferCore: @unchecked Sendable {
     private var deckBHasCarry: Bool = false
     private var deckBFracCursor: Double = 0
     private var deckBValidFrames: Int = 0
+    // Decode-worker-only remainder from deckBScratch preserved across Deck B -> Deck A promotion (zero dropped frames)
+    private var promotedCarrySample: (Float, Float)? = nil
+    private var promotedCarryBuffer: AVAudioPCMBuffer? = nil
+    private var promotedCarryOffset: Int = 0
+    private var promotedCarryEnd: Int = 0
+
+    /// Pure S-curve equal-power crossfade + two-sided 160 Hz bass-swap curve for DJ Automix (`progress` in `0...1`).
+    /// `bassA`/`bassB` represent full-bass retention (`1.0` = full bass, `0.0` = low end rolled off at 160 Hz).
+    @inline(__always)
+    static func automixCurve(progress: Double) -> (fadeA: Float, fadeB: Float, bassA: Float, bassB: Float) {
+        let p = min(max(progress, 0.0), 1.0)
+        let s = 0.5 - 0.5 * cos(Double.pi * p)
+        let angle = s * Double.pi * 0.5
+        let fadeA = Float(cos(angle))
+        let fadeB = Float(sin(angle))
+
+        let bassA: Float
+        if p <= 0.40 {
+            bassA = 1.0
+        } else if p >= 0.55 {
+            bassA = 0.0
+        } else {
+            bassA = Float(1.0 - (p - 0.40) / 0.15)
+        }
+
+        let bassB: Float
+        if p <= 0.45 {
+            bassB = 0.0
+        } else if p >= 0.60 {
+            bassB = 1.0
+        } else {
+            bassB = Float((p - 0.45) / 0.15)
+        }
+        return (fadeA, fadeB, bassA, bassB)
+    }
 
     init(url: URL, processor: MeineAudioDSPProcessor, exactDuration: Double? = nil, trimSilence: Bool = false) throws {
         let f = try AVAudioFile(forReading: url)
@@ -2062,28 +2114,41 @@ final class AudioRingBufferCore: @unchecked Sendable {
         os_unfair_lock_unlock(lock)
     }
 
+    func hasBufferedFrames(_ minFrames: Int = 1024) -> Bool {
+        os_unfair_lock_lock(lock)
+        let ready = availA >= minFrames || eofDecodedA
+        os_unfair_lock_unlock(lock)
+        return ready
+    }
+
     private func fileFramePosition(forSeconds seconds: Double) -> AVAudioFramePosition {
-        let clamped = min(max(0, seconds), max(duration - 0.02, 0))
+        os_unfair_lock_lock(lock)
+        let dur = duration
+        let fSR = fileSampleRate
+        os_unfair_lock_unlock(lock)
+        let clamped = min(max(0, seconds), max(dur - 0.02, 0))
         let maxFileFrame = max(0, fileA.length - 1)
-        let fileDur = Double(fileA.length) / fileSampleRate
+        let fileDur = Double(fileA.length) / max(8000, fSR)
         // If AVAudioFile.length matches real duration closely, map directly via fileSampleRate;
         // on VBR MP3 where fileA.length diverges from AVURLAsset duration, map proportionally so seeks hit the right section!
-        if abs(fileDur - duration) > 1.5 && duration > 1.0 {
-            let ratio = clamped / duration
+        if abs(fileDur - dur) > 1.5 && dur > 1.0 {
+            let ratio = clamped / dur
             return min(max(0, AVAudioFramePosition((ratio * Double(fileA.length)).rounded())), maxFileFrame)
         }
-        return min(max(0, AVAudioFramePosition((clamped * fileSampleRate).rounded())), maxFileFrame)
+        return min(max(0, AVAudioFramePosition((clamped * max(8000, fSR)).rounded())), maxFileFrame)
     }
 
     /// Prefills initial ~0.5s synchronously (call OFF MainActor) and launches the persistent decode loop.
     func startDecodeWorker(initialSeconds: Double) {
-        let clamped = min(max(0, initialSeconds), max(duration - 0.02, 0))
-        let startProcFrame = min(max(0, AVAudioFramePosition((clamped * sampleRate).rounded())), max(0, totalFrames - 1))
-
         os_unfair_lock_lock(lock)
+        let dur = duration
+        let tf = totalFrames
+        let clamped = min(max(0, initialSeconds), max(dur - 0.02, 0))
+        let startProcFrame = min(max(0, AVAudioFramePosition((clamped * sampleRate).rounded())), max(0, tf - 1))
         readPosA = 0; writePosA = 0; availA = 0
         readPosB = 0; writePosB = 0; availB = 0
         eofDecodedA = false
+        eofDecodedB = false
         didFinishFlag = false
         currentPlayedFrame = startProcFrame
         os_unfair_lock_unlock(lock)
@@ -2116,6 +2181,34 @@ final class AudioRingBufferCore: @unchecked Sendable {
         wakeSemaphore.signal()
     }
 
+    private func resetAutomixStateLocked(clearDeckB: Bool) {
+        automixActive = false
+        automixHoldDeckB = false
+        automixCompletedFlag = false
+        automixElapsedFrames = 0
+        automixPostMixFramesB = 0
+        automixProgressP = 0
+        automixGainA = 1.0
+        automixGainB = 1.0
+        automixOutHpfL = 0
+        automixOutHpfR = 0
+        automixInHpfL = 0
+        automixInHpfR = 0
+        if clearDeckB {
+            deckAGain = 1.0
+            deckBGain = 0.0
+            hasDeckB = false
+            deckBReady = false
+            deckBFileLength = 0
+            deckBLoopEnabled = true
+            deckBOffsetSec = 0
+            eofDecodedB = false
+            pendingDeckBURL = nil
+            pendingDeckBChange = true
+            readPosB = 0; writePosB = 0; availB = 0
+        }
+    }
+
     func seek(to seconds: Double) {
         let clamped = min(max(0, seconds), max(effectiveDuration() - 0.02, 0))
         let targetProcFrame = max(0, AVAudioFramePosition((clamped * sampleRate).rounded()))
@@ -2125,18 +2218,8 @@ final class AudioRingBufferCore: @unchecked Sendable {
         readPosA = 0; writePosA = 0; availA = 0
         eofDecodedA = false
         didFinishFlag = false
-        if automixActive {
-            automixActive = false
-            automixCompletedFlag = false
-            automixElapsedFrames = 0
-            automixOutHpfL = 0
-            automixOutHpfR = 0
-            deckAGain = 1.0
-            deckBGain = 0.0
-            hasDeckB = false
-            pendingDeckBURL = nil
-            pendingDeckBChange = true
-            readPosB = 0; writePosB = 0; availB = 0
+        if automixActive || automixHoldDeckB {
+            resetAutomixStateLocked(clearDeckB: true)
         }
         currentPlayedFrame = targetProcFrame
         os_unfair_lock_unlock(lock)
@@ -2144,9 +2227,10 @@ final class AudioRingBufferCore: @unchecked Sendable {
     }
 
     func setLoopRegion(start: Double, end: Double, enabled: Bool) {
-        let sFrame = min(max(0, AVAudioFramePosition(start * sampleRate)), max(0, totalFrames - 1))
-        let eFrame = min(max(sFrame + 1024, AVAudioFramePosition(end * sampleRate)), totalFrames)
         os_unfair_lock_lock(lock)
+        let tf = totalFrames
+        let sFrame = min(max(0, AVAudioFramePosition(start * sampleRate)), max(0, tf - 1))
+        let eFrame = min(max(sFrame + 1024, AVAudioFramePosition(end * sampleRate)), tf)
         loopStartFrame = sFrame
         loopEndFrame = eFrame
         loopEnabled = enabled
@@ -2155,14 +2239,18 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
     func configureDeckB(url: URL?, gainA: Float, gainB: Float, offsetSeconds: Double) {
         os_unfair_lock_lock(lock)
-        automixActive = false
-        automixCompletedFlag = false
+        resetAutomixStateLocked(clearDeckB: false)
         deckAGain = min(max(gainA, 0), 1.5)
         deckBGain = min(max(gainB, 0), 1.5)
+        deckBLoopEnabled = true
         pendingDeckBURL = url
         pendingDeckBOffsetSec = max(0, offsetSeconds)
+        deckBOffsetSec = max(0, offsetSeconds)
         pendingDeckBChange = true
         hasDeckB = (url != nil)
+        deckBReady = false
+        deckBFileLength = 0
+        eofDecodedB = false
         readPosB = 0; writePosB = 0; availB = 0
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
@@ -2175,39 +2263,49 @@ final class AudioRingBufferCore: @unchecked Sendable {
         os_unfair_lock_unlock(lock)
     }
 
-    /// Starts a smooth equal-power DJ Automix crossfade + bass-swap into `nextURL` over `durationSeconds`.
-    func beginAutomix(nextURL: URL, durationSeconds: Double) {
-        let totalMixFrames = max(4096, Int64(max(1.5, durationSeconds) * sampleRate))
+    /// Starts a smooth S-curve equal-power DJ Automix crossfade + two-sided 160 Hz bass-swap into `nextURL`
+    /// over `durationSeconds`. Waits for Deck B frames to buffer before advancing the mix curve.
+    func beginAutomix(
+        nextURL: URL,
+        durationSeconds: Double,
+        deckBOffsetSeconds: Double = 0,
+        deckBGain: Float = 1.0,
+        deckAGain: Float = 1.0
+    ) {
+        let totalMixFrames = max(512, Int64(max(0.04, durationSeconds) * sampleRate))
+        let safeOffset = max(0, deckBOffsetSeconds)
         os_unfair_lock_lock(lock)
         pendingDeckBURL = nextURL
-        pendingDeckBOffsetSec = 0
+        pendingDeckBOffsetSec = safeOffset
+        deckBOffsetSec = safeOffset
+        deckBLoopEnabled = false
         pendingDeckBChange = true
         hasDeckB = true
+        deckBReady = false
+        deckBFileLength = 0
+        eofDecodedB = false
         readPosB = 0; writePosB = 0; availB = 0
         automixActive = true
+        automixHoldDeckB = false
         automixElapsedFrames = 0
+        automixPostMixFramesB = 0
         automixTotalFrames = totalMixFrames
+        automixProgressP = 0
         automixCompletedFlag = false
+        automixGainA = min(max(deckAGain, 0.25), 2.5)
+        automixGainB = min(max(deckBGain, 0.25), 2.5)
         automixOutHpfL = 0
         automixOutHpfR = 0
+        automixInHpfL = 0
+        automixInHpfR = 0
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
     }
 
     func cancelAutomix() {
         os_unfair_lock_lock(lock)
-        if automixActive {
-            automixActive = false
-            automixCompletedFlag = false
-            automixElapsedFrames = 0
-            automixOutHpfL = 0
-            automixOutHpfR = 0
-            deckAGain = 1.0
-            deckBGain = 0.0
-            hasDeckB = false
-            pendingDeckBURL = nil
-            pendingDeckBChange = true
-            readPosB = 0; writePosB = 0; availB = 0
+        if automixActive || automixHoldDeckB || automixCompletedFlag {
+            resetAutomixStateLocked(clearDeckB: true)
         }
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
@@ -2215,46 +2313,100 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
     func hasActiveAutomix() -> Bool {
         os_unfair_lock_lock(lock)
-        let active = automixActive && hasDeckB
+        let active = (automixActive || automixHoldDeckB) && hasDeckB
         os_unfair_lock_unlock(lock)
         return active
     }
 
     func automixProgress() -> Double? {
         os_unfair_lock_lock(lock)
-        let active = automixActive
-        let p = active ? min(1.0, Double(automixElapsedFrames) / Double(max(1, automixTotalFrames))) : 0
+        let active = automixActive || automixHoldDeckB
+        let p = automixHoldDeckB ? 1.0 : min(1.0, automixProgressP)
         os_unfair_lock_unlock(lock)
         return active ? p : nil
     }
 
-    func consumeAutomixCompleted() -> (completed: Bool, elapsedSeconds: Double) {
+    /// Consumes a completed AutoMix transition. When Deck B's processing sample rate matches the engine rate,
+    /// promotes Deck B into Deck A in place with zero glitch (`promoted == true`). When sample rates differ,
+    /// returns `promoted == false` while holding Deck B active so audio never snaps back to Deck A before reload.
+    func consumeAutomixCompleted() -> (completed: Bool, elapsedSeconds: Double, promoted: Bool) {
         os_unfair_lock_lock(lock)
-        let done = automixCompletedFlag
-        let elapsed = Double(automixElapsedFrames) / sampleRate
-        if done {
-            automixCompletedFlag = false
-            automixActive = false
+        guard automixCompletedFlag else {
+            os_unfair_lock_unlock(lock)
+            return (false, 0, false)
+        }
+        let elapsed = deckBOffsetSec + Double(automixElapsedFrames + automixPostMixFramesB) / sampleRate
+        let canPromote = hasDeckB
+            && deckBReady
+            && deckBFileLength > 0
+            && !pendingDeckBChange
+            && !pendingPromoteDeckBFile
+            && abs(deckBProcSampleRate - sampleRate) < 1.0
+
+        if canPromote {
+            swap(&ringAL, &ringBL)
+            swap(&ringAR, &ringBR)
+            readPosA = readPosB
+            writePosA = writePosB
+            availA = availB
+            readPosB = 0
+            writePosB = 0
+            availB = 0
+            eofDecodedA = eofDecodedB
+            eofDecodedB = false
+            didFinishFlag = false
+            if ringAHasVariableStep {
+                ringFrameStep.initialize(repeating: 1, count: ringCap)
+                ringAHasVariableStep = false
+            }
+            fileSampleRate = max(8000, deckBFileSampleRate)
+            let newDur = max(0.1, deckBDuration)
+            duration = newDur
+            let newTotal = max(1, AVAudioFramePosition((newDur * sampleRate).rounded()))
+            totalFrames = newTotal
+            currentPlayedFrame = min(max(0, AVAudioFramePosition((elapsed * sampleRate).rounded())), max(0, newTotal - 1))
+            deckAGain = 1.0
+            deckBGain = 0.0
+            resetAutomixStateLocked(clearDeckB: false)
+            hasDeckB = false
+            deckBReady = false
+            deckBFileLength = 0
+            deckBLoopEnabled = true
+            deckBOffsetSec = 0
+            pendingPromoteDeckBFile = true
+            seekGeneration &+= 1
+            os_unfair_lock_unlock(lock)
+            wakeSemaphore.signal()
+            return (true, elapsed, true)
+        }
+
+        // Cannot promote in place (e.g. different sample rate): keep holding Deck B until caller stops/reloads.
+        automixCompletedFlag = false
+        automixActive = false
+        if hasDeckB && !(eofDecodedB && availB == 0) {
+            automixHoldDeckB = true
         }
         os_unfair_lock_unlock(lock)
-        return (done, elapsed)
+        return (true, elapsed, false)
     }
 
     func effectiveDuration() -> Double {
         os_unfair_lock_lock(lock)
         let f = currentPlayedFrame
+        let dur = duration
         os_unfair_lock_unlock(lock)
-        return max(duration, Double(f) / sampleRate)
+        return max(dur, Double(f) / sampleRate)
     }
 
     func currentSeconds(latencyCompensationSeconds: Double = 0) -> Double {
         os_unfair_lock_lock(lock)
         let f = currentPlayedFrame
+        let dur = duration
         let playingNow = isPlayingFlag
         os_unfair_lock_unlock(lock)
         let rawSec = Double(f) / sampleRate
         let compensated = playingNow ? max(0, rawSec - max(0, latencyCompensationSeconds)) : rawSec
-        return min(max(duration, rawSec), compensated)
+        return min(max(dur, rawSec), compensated)
     }
 
     func consumeDidFinish() -> Bool {
@@ -2269,26 +2421,74 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
     private func runDecodeLoop() {
         let chunkFrames: AVAudioFrameCount = 4096
-        guard let pcmA = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: chunkFrames) else { return }
+        guard var pcmA = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: chunkFrames) else { return }
 
         while true {
             os_unfair_lock_lock(lock)
             let isClosed = closed
+            let promoteDeckBFile = pendingPromoteDeckBFile
+            pendingPromoteDeckBFile = false
             let seekSec = pendingSeekSeconds
             pendingSeekSeconds = nil
             let deckBChange = pendingDeckBChange
             pendingDeckBChange = false
             let nextDeckBURL = pendingDeckBURL
             let nextDeckBOffset = pendingDeckBOffsetSec
+            let nextDeckBLoop = deckBLoopEnabled
+            let prioritizeDeckB = deckBChange || automixActive || automixHoldDeckB
             os_unfair_lock_unlock(lock)
 
             if isClosed { break }
 
+            if promoteDeckBFile {
+                if let fb = fileB {
+                    fileA = fb
+                    fileB = nil
+                    let oldFmt = pcmA.format
+                    let newFmt = fb.processingFormat
+                    let formatChanged = oldFmt.channelCount != newFmt.channelCount
+                        || abs(oldFmt.sampleRate - newFmt.sampleRate) > 0.5
+                        || oldFmt.isInterleaved != newFmt.isInterleaved
+                        || oldFmt.commonFormat != newFmt.commonFormat
+                    if formatChanged, let fresh = AVAudioPCMBuffer(pcmFormat: newFmt, frameCapacity: chunkFrames) {
+                        pcmA = fresh
+                    }
+                }
+                if seekSec == nil, let scratch = deckBScratch {
+                    let totalWindow = (deckBHasCarry ? 1 : 0) + deckBValidFrames
+                    let cursorIdx = Int(deckBFracCursor)
+                    let carrySkip = deckBHasCarry ? 1 : 0
+                    let startInScratch = max(0, cursorIdx - carrySkip)
+                    if cursorIdx < totalWindow {
+                        promotedCarrySample = (deckBHasCarry && cursorIdx == 0) ? (deckBCarryL, deckBCarryR) : nil
+                        promotedCarryBuffer = startInScratch < deckBValidFrames ? scratch : nil
+                        promotedCarryOffset = startInScratch
+                        promotedCarryEnd = deckBValidFrames
+                    } else {
+                        promotedCarrySample = nil
+                        promotedCarryBuffer = nil
+                    }
+                } else {
+                    promotedCarrySample = nil
+                    promotedCarryBuffer = nil
+                }
+                deckBScratch = nil
+                deckBValidFrames = 0
+                deckBFracCursor = 0
+                deckBCarryL = 0
+                deckBCarryR = 0
+                deckBHasCarry = false
+            }
+
             if deckBChange {
-                applyDeckBChangeOnWorker(url: nextDeckBURL, offsetSeconds: nextDeckBOffset)
+                applyDeckBChangeOnWorker(url: nextDeckBURL, offsetSeconds: nextDeckBOffset, loopEnabled: nextDeckBLoop)
             }
 
             if let seekSec {
+                promotedCarrySample = nil
+                promotedCarryBuffer = nil
+                promotedCarryOffset = 0
+                promotedCarryEnd = 0
                 fileA.framePosition = fileFramePosition(forSeconds: seekSec)
                 if let fb = fileB, fb.length > 0 {
                     let fbSR = fb.fileFormat.sampleRate > 0 ? fb.fileFormat.sampleRate : fb.processingFormat.sampleRate
@@ -2300,12 +2500,21 @@ final class AudioRingBufferCore: @unchecked Sendable {
                 }
             }
 
-            fillDeckA(using: pcmA, maxFrames: nil)
-            fillDeckB()
+            if prioritizeDeckB {
+                fillDeckB()
+                if flushPromotedCarryIntoDeckA() {
+                    fillDeckA(using: pcmA, maxFrames: nil)
+                }
+            } else {
+                if flushPromotedCarryIntoDeckA() {
+                    fillDeckA(using: pcmA, maxFrames: nil)
+                }
+                fillDeckB()
+            }
 
             os_unfair_lock_lock(lock)
-            let idlePaused = !closed && !isPlayingFlag && pendingSeekSeconds == nil && !pendingDeckBChange
-            let hasImmediateWork = closed || pendingSeekSeconds != nil || pendingDeckBChange
+            let hasImmediateWork = closed || pendingSeekSeconds != nil || pendingDeckBChange || pendingPromoteDeckBFile
+            let idlePaused = !hasImmediateWork && !isPlayingFlag
             os_unfair_lock_unlock(lock)
 
             if hasImmediateWork { continue }
@@ -2317,7 +2526,51 @@ final class AudioRingBufferCore: @unchecked Sendable {
         }
     }
 
-    private func applyDeckBChangeOnWorker(url: URL?, offsetSeconds: Double) {
+    private func flushPromotedCarryIntoDeckA() -> Bool {
+        guard promotedCarrySample != nil || promotedCarryBuffer != nil else { return true }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        guard !closed, pendingSeekSeconds == nil, !pendingPromoteDeckBFile else { return false }
+        var freeA = ringCap - availA
+        if let s = promotedCarrySample {
+            guard freeA > 0 else { return false }
+            ringAL[writePosA] = s.0
+            ringAR[writePosA] = s.1
+            ringFrameStep[writePosA] = 1
+            writePosA += 1
+            if writePosA >= ringCap { writePosA = 0 }
+            availA += 1
+            freeA -= 1
+            promotedCarrySample = nil
+        }
+        if let buf = promotedCarryBuffer, let ch = buf.floatChannelData {
+            let remaining = promotedCarryEnd - promotedCarryOffset
+            if remaining <= 0 {
+                promotedCarryBuffer = nil
+                return true
+            }
+            guard freeA > 0 else { return false }
+            let n = min(freeA, remaining)
+            let srcL = ch[0]
+            let srcR = buf.format.channelCount > 1 ? ch[1] : ch[0]
+            for i in 0..<n {
+                let idx = promotedCarryOffset + i
+                ringAL[writePosA] = srcL[idx]
+                ringAR[writePosA] = srcR[idx]
+                ringFrameStep[writePosA] = 1
+                writePosA += 1
+                if writePosA >= ringCap { writePosA = 0 }
+            }
+            availA += n
+            promotedCarryOffset += n
+            if promotedCarryOffset >= promotedCarryEnd {
+                promotedCarryBuffer = nil
+            }
+        }
+        return promotedCarrySample == nil && promotedCarryBuffer == nil
+    }
+
+    private func applyDeckBChangeOnWorker(url: URL?, offsetSeconds: Double, loopEnabled: Bool) {
         deckBScratch = nil
         deckBValidFrames = 0
         deckBFracCursor = 0
@@ -2328,23 +2581,39 @@ final class AudioRingBufferCore: @unchecked Sendable {
             fileB = nil
             os_unfair_lock_lock(lock)
             hasDeckB = false
-            if automixActive {
-                automixActive = false
-                automixCompletedFlag = false
-                automixElapsedFrames = 0
-                automixOutHpfL = 0
-                automixOutHpfR = 0
+            deckBReady = false
+            deckBFileLength = 0
+            eofDecodedB = false
+            if automixActive || automixHoldDeckB {
+                resetAutomixStateLocked(clearDeckB: false)
                 deckAGain = 1.0
                 deckBGain = 0.0
             }
             os_unfair_lock_unlock(lock)
             return
         }
-        let fbSR = opened.fileFormat.sampleRate > 0 ? opened.fileFormat.sampleRate : opened.processingFormat.sampleRate
-        let bStart = AVAudioFramePosition(max(0, offsetSeconds) * fbSR) % opened.length
+        let fbProcSR = max(8000, opened.processingFormat.sampleRate)
+        let fbSR = opened.fileFormat.sampleRate > 0 ? max(8000, opened.fileFormat.sampleRate) : fbProcSR
+        let rawTarget = AVAudioFramePosition(max(0, offsetSeconds) * fbSR)
+        let bStart: AVAudioFramePosition
+        if loopEnabled {
+            bStart = rawTarget % opened.length
+        } else {
+            bStart = min(max(0, rawTarget), max(0, opened.length - 1))
+        }
         opened.framePosition = max(0, bStart)
         fileB = opened
         deckBScratch = AVAudioPCMBuffer(pcmFormat: opened.processingFormat, frameCapacity: 8192)
+        os_unfair_lock_lock(lock)
+        if !pendingDeckBChange {
+            deckBFileSampleRate = fbSR
+            deckBProcSampleRate = fbProcSR
+            deckBDuration = max(0.1, Double(opened.length) / fbSR)
+            deckBFileLength = opened.length
+            eofDecodedB = false
+            deckBReady = true
+        }
+        os_unfair_lock_unlock(lock)
     }
 
     private func fillDeckA(using pcm: AVAudioPCMBuffer, maxFrames: Int?) {
@@ -2353,7 +2622,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
         while true {
             os_unfair_lock_lock(lock)
-            let stopNow = closed || pendingSeekSeconds != nil
+            let stopNow = closed || pendingSeekSeconds != nil || pendingPromoteDeckBFile
             let freeA = ringCap - availA
             let isLoop = loopEnabled
             let lStart = loopStartFrame
@@ -2385,7 +2654,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                 try fileA.read(into: pcm, frameCount: toRead)
             } catch {
                 os_unfair_lock_lock(lock)
-                if seekGeneration == gen { eofDecodedA = true }
+                if seekGeneration == gen && !pendingPromoteDeckBFile { eofDecodedA = true }
                 os_unfair_lock_unlock(lock)
                 return
             }
@@ -2398,7 +2667,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                     continue
                 }
                 os_unfair_lock_lock(lock)
-                if seekGeneration == gen { eofDecodedA = true }
+                if seekGeneration == gen && !pendingPromoteDeckBFile { eofDecodedA = true }
                 os_unfair_lock_unlock(lock)
                 return
             }
@@ -2407,11 +2676,11 @@ final class AudioRingBufferCore: @unchecked Sendable {
             let srcR = pcm.format.channelCount > 1 ? channels[1] : channels[0]
 
             os_unfair_lock_lock(lock)
-            guard !closed, seekGeneration == gen else {
+            guard !closed, seekGeneration == gen, !pendingPromoteDeckBFile else {
                 os_unfair_lock_unlock(lock)
                 return
             }
-            let doTrim = trimSilenceEnabled && !isLoop && !automixActive
+            let doTrim = trimSilenceEnabled && !isLoop && !automixActive && !automixHoldDeckB
             if !doTrim {
                 silentHoldFrames = 0
                 for i in 0..<count {
@@ -2450,6 +2719,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                             var k = i
                             while k < blockEnd {
                                 let step = min(4, blockEnd - k)
+                                if step != 1 { ringAHasVariableStep = true }
                                 ringAL[writePosA] = srcL[k] * 0.85
                                 ringAR[writePosA] = srcR[k] * 0.85
                                 ringFrameStep[writePosA] = Int32(step)
@@ -2479,7 +2749,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
         }
     }
 
-    /// Smooth linear-interpolated, wrap-around Deck B decoder with 1-sample boundary carry (ZERO pops at chunk/EOF!).
+    /// Smooth linear-interpolated Deck B decoder with 1-sample boundary carry (wraps at EOF only when `deckBLoopEnabled`).
     private func fillDeckB() {
         guard let fb = fileB, let pcmB = deckBScratch, fb.length >= 2 else { return }
         let ratio = fb.processingFormat.sampleRate / sampleRate
@@ -2487,15 +2757,15 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
         while true {
             os_unfair_lock_lock(lock)
-            let stopNow = closed || pendingDeckBChange
+            let stopNow = closed || pendingDeckBChange || pendingPromoteDeckBFile || eofDecodedB
             let freeB = ringCap - availB
+            let loopB = deckBLoopEnabled && !automixActive && !automixHoldDeckB
             os_unfair_lock_unlock(lock)
             if stopNow || freeB < outChunk { return }
 
             var written = 0
             while written < outChunk {
                 var totalWindow = (deckBHasCarry ? 1 : 0) + deckBValidFrames
-                // Refill scratch from Deck B with 1-sample overlap carry & seamless wrap-around at EOF
                 if Int(deckBFracCursor) + 1 >= totalWindow {
                     if deckBValidFrames > 0, let chPrev = pcmB.floatChannelData {
                         let lastIdx = deckBValidFrames - 1
@@ -2508,15 +2778,35 @@ final class AudioRingBufferCore: @unchecked Sendable {
                         deckBHasCarry = false
                     }
 
-                    if fb.framePosition >= fb.length { fb.framePosition = 0 }
+                    if fb.framePosition >= fb.length {
+                        if loopB {
+                            fb.framePosition = 0
+                        } else {
+                            os_unfair_lock_lock(lock)
+                            if !pendingDeckBChange && !pendingPromoteDeckBFile {
+                                eofDecodedB = true
+                            }
+                            os_unfair_lock_unlock(lock)
+                            return
+                        }
+                    }
                     let remain = fb.length - fb.framePosition
                     let toRead = AVAudioFrameCount(min(AVAudioFramePosition(pcmB.frameCapacity), max(1, remain)))
                     pcmB.frameLength = 0
                     if (try? fb.read(into: pcmB, frameCount: toRead)) == nil || pcmB.frameLength == 0 {
-                        fb.framePosition = 0
-                        deckBValidFrames = 0
-                        deckBFracCursor = 0
-                        deckBHasCarry = false
+                        if loopB {
+                            fb.framePosition = 0
+                            deckBValidFrames = 0
+                            deckBFracCursor = 0
+                            deckBHasCarry = false
+                        } else {
+                            deckBValidFrames = 0
+                            os_unfair_lock_lock(lock)
+                            if !pendingDeckBChange && !pendingPromoteDeckBFile {
+                                eofDecodedB = true
+                            }
+                            os_unfair_lock_unlock(lock)
+                        }
                         return
                     }
                     deckBValidFrames = Int(pcmB.frameLength)
@@ -2537,7 +2827,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                 let carryR = deckBCarryR
 
                 os_unfair_lock_lock(lock)
-                guard !closed, !pendingDeckBChange else {
+                guard !closed, !pendingDeckBChange, !pendingPromoteDeckBFile else {
                     os_unfair_lock_unlock(lock)
                     return
                 }
@@ -2581,64 +2871,144 @@ final class AudioRingBufferCore: @unchecked Sendable {
             return
         }
 
-        let isAutomix = automixActive && hasDeckB
+        let holdingDeckB = automixHoldDeckB && hasDeckB
+        let isAutomix = !holdingDeckB && automixActive && hasDeckB
         let gA = deckAGain
         let gB = deckBGain
-        let mixB = hasDeckB && (isAutomix || gB > 0.002)
-
-        let toCopyA = min(frameCount, availA)
+        let mixB = hasDeckB && (isAutomix || holdingDeckB || gB > 0.002)
         var sourceFramesConsumedA: Int64 = 0
-        if isAutomix {
-            let totalF = Double(max(1, automixTotalFrames))
-            let startF = automixElapsedFrames
-            let sr = max(8000.0, sampleRate)
-            let hpfAlpha = Float(1.0 - exp(-2.0 * Double.pi * 240.0 / sr))
+        var needsRefillA = false
+        var needsRefillB = false
+
+        if holdingDeckB {
+            // Post-mix hold: keep Deck B at full matched gain until promoted or reloaded (never snap back to Deck A).
+            let gHold = automixGainB
             let toCopyB = min(frameCount, availB)
+            for i in 0..<toCopyB {
+                outL[i] = ringBL[readPosB] * gHold
+                outR[i] = ringBR[readPosB] * gHold
+                readPosB += 1
+                if readPosB >= ringCap { readPosB = 0 }
+            }
+            availB -= toCopyB
+            automixPostMixFramesB += Int64(toCopyB)
+            if toCopyB < frameCount {
+                (outL + toCopyB).initialize(repeating: 0, count: frameCount - toCopyB)
+                (outR + toCopyB).initialize(repeating: 0, count: frameCount - toCopyB)
+            }
+            needsRefillB = availB < (ringCap / 2) && !eofDecodedB
+            if eofDecodedB && availB == 0 && toCopyB == 0 {
+                didFinishFlag = true
+                isPlayingFlag = false
+            }
+        } else if isAutomix {
+            let sr = max(8000.0, sampleRate)
+            let hpfAlpha = Float(1.0 - exp(-2.0 * Double.pi * 160.0 / sr))
+            let toCopyA = min(frameCount, availA)
+            let gMixA = automixGainA
+            let gMixB = automixGainB
 
-            for i in 0..<frameCount {
-                let p = min(1.0, Double(startF + Int64(i)) / totalF)
-                let angle = p * Double.pi * 0.5
-                let fadeA = Float(cos(angle))
-                let fadeB = Float(sin(angle))
-
-                var aL: Float = 0
-                var aR: Float = 0
-                if i < toCopyA {
-                    aL = ringAL[readPosA]
-                    aR = ringAR[readPosA]
+            if availB < frameCount && !eofDecodedB {
+                // Pre-fill guard: hold Deck A at unity (fadeA=1, fadeB=0) until Deck B has enough frames buffered.
+                for i in 0..<toCopyA {
+                    let aL = ringAL[readPosA] * gMixA
+                    let aR = ringAR[readPosA] * gMixA
                     sourceFramesConsumedA += Int64(ringFrameStep[readPosA])
                     readPosA += 1
                     if readPosA >= ringCap { readPosA = 0 }
-                    if p > 0.30 {
-                        let swapAmt = Float(min(1.0, (p - 0.30) / 0.55))
+                    // Pre-warm outgoing 160 Hz bass-swap filter state before the curve starts.
+                    automixOutHpfL += hpfAlpha * (aL - automixOutHpfL)
+                    automixOutHpfR += hpfAlpha * (aR - automixOutHpfR)
+                    outL[i] = aL
+                    outR[i] = aR
+                }
+                availA -= toCopyA
+                if toCopyA < frameCount {
+                    (outL + toCopyA).initialize(repeating: 0, count: frameCount - toCopyA)
+                    (outR + toCopyA).initialize(repeating: 0, count: frameCount - toCopyA)
+                }
+                needsRefillA = availA < (ringCap / 2) && !eofDecodedA
+                needsRefillB = true
+            } else {
+                let toCopyB = min(frameCount, availB)
+                var dp = 1.0 / Double(max(1, automixTotalFrames))
+                if eofDecodedA {
+                    let remP = max(0.0, 1.0 - automixProgressP)
+                    let span = max(1, availA > 0 ? availA : toCopyB)
+                    dp = max(dp, remP / Double(span))
+                }
+                let pStart = automixProgressP
+
+                for i in 0..<frameCount {
+                    let p = min(1.0, pStart + dp * Double(i))
+                    let curve = Self.automixCurve(progress: p)
+
+                    var aL: Float = 0
+                    var aR: Float = 0
+                    if i < toCopyA {
+                        aL = ringAL[readPosA] * gMixA
+                        aR = ringAR[readPosA] * gMixA
+                        sourceFramesConsumedA += Int64(ringFrameStep[readPosA])
+                        readPosA += 1
+                        if readPosA >= ringCap { readPosA = 0 }
                         automixOutHpfL += hpfAlpha * (aL - automixOutHpfL)
                         automixOutHpfR += hpfAlpha * (aR - automixOutHpfR)
-                        aL = aL - automixOutHpfL * swapAmt
-                        aR = aR - automixOutHpfR * swapAmt
+                        let cutA = 1.0 - curve.bassA
+                        if cutA > 0.0001 {
+                            aL -= automixOutHpfL * cutA
+                            aR -= automixOutHpfR * cutA
+                        }
                     }
-                }
 
-                var bL: Float = 0
-                var bR: Float = 0
-                if i < toCopyB {
-                    bL = ringBL[readPosB]
-                    bR = ringBR[readPosB]
-                    readPosB += 1
-                    if readPosB >= ringCap { readPosB = 0 }
-                }
+                    var bL: Float = 0
+                    var bR: Float = 0
+                    if i < toCopyB {
+                        bL = ringBL[readPosB] * gMixB
+                        bR = ringBR[readPosB] * gMixB
+                        readPosB += 1
+                        if readPosB >= ringCap { readPosB = 0 }
+                        automixInHpfL += hpfAlpha * (bL - automixInHpfL)
+                        automixInHpfR += hpfAlpha * (bR - automixInHpfR)
+                        let cutB = 1.0 - curve.bassB
+                        if cutB > 0.0001 {
+                            bL -= automixInHpfL * cutB
+                            bR -= automixInHpfR * cutB
+                        }
+                    }
 
-                outL[i] = aL * fadeA + bL * fadeB
-                outR[i] = aR * fadeA + bR * fadeB
-            }
-            availA -= toCopyA
-            availB -= toCopyB
-            if toCopyB > 0 {
-                automixElapsedFrames += Int64(toCopyB)
-                if automixElapsedFrames >= automixTotalFrames {
+                    outL[i] = aL * curve.fadeA + bL * curve.fadeB
+                    outR[i] = aR * curve.fadeA + bR * curve.fadeB
+                }
+                availA -= toCopyA
+                availB -= toCopyB
+
+                if toCopyB > 0 {
+                    automixElapsedFrames += Int64(toCopyB)
+                    automixProgressP = min(1.0, pStart + dp * Double(toCopyB))
+                }
+                let mixReachedEnd = automixProgressP >= 1.0 || automixElapsedFrames >= automixTotalFrames
+                let deckARanDry = eofDecodedA && availA == 0
+                if mixReachedEnd || deckARanDry {
                     automixCompletedFlag = true
+                    automixActive = false
+                    automixProgressP = 1.0
+                    if availB > 0 || !eofDecodedB {
+                        automixHoldDeckB = true
+                        automixPostMixFramesB = 0
+                    } else if deckARanDry && toCopyA == 0 && toCopyB == 0 {
+                        didFinishFlag = true
+                        isPlayingFlag = false
+                    }
+                } else if eofDecodedB && toCopyB == 0 {
+                    automixCompletedFlag = true
+                    automixActive = false
+                    automixHoldDeckB = false
                 }
+                needsRefillA = !automixHoldDeckB && availA < (ringCap / 2) && !eofDecodedA
+                needsRefillB = availB < (ringCap / 2) && !eofDecodedB
             }
         } else {
+            let toCopyA = min(frameCount, availA)
             for i in 0..<toCopyA {
                 outL[i] = ringAL[readPosA] * gA
                 outR[i] = ringAR[readPosA] * gA
@@ -2662,10 +3032,14 @@ final class AudioRingBufferCore: @unchecked Sendable {
                     if readPosB >= ringCap { readPosB = 0 }
                 }
                 availB -= toCopyB
+                needsRefillB = availB < (ringCap / 2) && !eofDecodedB
+            }
+            needsRefillA = availA < (ringCap / 2) && !eofDecodedA
+            if eofDecodedA && availA == 0 && toCopyA == 0 {
+                didFinishFlag = true
+                isPlayingFlag = false
             }
         }
-
-        let needsRefillB = mixB && availB < (ringCap / 2)
 
         if loopEnabled && loopEndFrame > loopStartFrame {
             currentPlayedFrame += AVAudioFramePosition(sourceFramesConsumedA)
@@ -2674,17 +3048,6 @@ final class AudioRingBufferCore: @unchecked Sendable {
             }
         } else {
             currentPlayedFrame += AVAudioFramePosition(sourceFramesConsumedA)
-        }
-
-        let needsRefillA = availA < (ringCap / 2) && !eofDecodedA
-        let finishedNow = eofDecodedA && availA == 0 && toCopyA == 0
-        if finishedNow {
-            if isAutomix {
-                automixCompletedFlag = true
-            } else {
-                didFinishFlag = true
-                isPlayingFlag = false
-            }
         }
         os_unfair_lock_unlock(lock)
 
