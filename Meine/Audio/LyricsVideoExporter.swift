@@ -2689,7 +2689,11 @@ enum LyricsVideoExporter {
         let workerCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount - 1))
         let maxInFlight = workerCount * 2
 
-        let useHEVC = (project.codec == .hevc) && VTIsHardwareEncodeSupported(kCMVideoCodecType_HEVC)
+        #if targetEnvironment(simulator)
+        let useHEVC = false
+        #else
+        let useHEVC = (project.codec == .hevc)
+        #endif
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: useHEVC ? Int(Double(project.resolution.videoBitrate) * 0.72) : project.resolution.videoBitrate,
             AVVideoMaxKeyFrameIntervalKey: Int(fps) * 2,
