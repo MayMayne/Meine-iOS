@@ -13785,13 +13785,13 @@ final class MeineLogicTests: XCTestCase {
         let normA = AudioStreamCache.normalizedDirectURLString("https://music.example/t/1.mp3?token=abc&expires=123&id=42")
         let normB = AudioStreamCache.normalizedDirectURLString("https://music.example/t/1.mp3?id=42&sig=xyz")
         XCTAssertEqual(normA, normB)
-        XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("meine-music://src|123"))
+        XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("meine-music://track?p=soundcloud&q=123"))
         XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("vbook://chap|abc"))
         XCTAssertTrue(AudioStreamCache.isVirtualTrackScheme("hentaipark://audio|xyz"))
         XCTAssertFalse(AudioStreamCache.isVirtualTrackScheme("https://music.example/1.mp3"))
 
-        let trackWithDetail = CatalogItem(id: "m1", title: "Song", subtitle: "", kind: .music, symbol: "music.note", streamURL: nil, detailURL: "meine-music://src|m1")
-        let trackWithStream = CatalogItem(id: "m1", title: "Song", subtitle: "", kind: .music, symbol: "music.note", streamURL: "meine-music://src|m1", detailURL: nil)
+        let trackWithDetail = CatalogItem(id: "m1", title: "Song", subtitle: "", kind: .music, symbol: "music.note", streamURL: nil, detailURL: "meine-music://track?p=soundcloud&q=m1")
+        let trackWithStream = CatalogItem(id: "m1", title: "Song", subtitle: "", kind: .music, symbol: "music.note", streamURL: "meine-music://track?p=soundcloud&q=m1", detailURL: nil)
         XCTAssertEqual(
             AudioStreamCache.canonicalCacheKey(for: trackWithDetail, qualityTag: "high"),
             AudioStreamCache.canonicalCacheKey(for: trackWithStream, qualityTag: "high")
