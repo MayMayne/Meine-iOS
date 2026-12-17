@@ -54,7 +54,7 @@ console.log("[STPhim] BASEURL " + BASE_URL);
 
 function stpAbs(u) {
     if (!u) return "";
-    u = String(u).trim();
+    u = String(u).replace(/&#0*38;/g, "&").replace(/&amp;/gi, "&").trim();
     if (/^https?:/i.test(u)) return u;
     if (u.indexOf("//") === 0) return "https:" + u;
     return BASE_URL + (u.charAt(0) === "/" ? "" : "/") + u;
@@ -677,8 +677,8 @@ function stpResolvePlayer(watchHtml, watchUrl) {
 }
 
 function stpStreamJson(url) {
-    var isM3u8 = /\.m3u8(\?|#|$)/i.test(url);
-    var cleanUrl = String(url || "").trim();
+    var cleanUrl = String(url || "").replace(/&#0*38;/g, "&").replace(/&amp;/gi, "&").trim();
+    var isM3u8 = /\.m3u8(\?|#|$)/i.test(cleanUrl);
     return JSON.stringify({
         url: cleanUrl,
         isEmbed: !isM3u8,
@@ -694,9 +694,10 @@ function stpStreamJson(url) {
 }
 
 function stpDirectJson(url, kind) {
-    var isHls = kind === "hls" || /\.m3u8(\?|#|$)/i.test(url);
+    var cleanUrl = String(url || "").replace(/&#0*38;/g, "&").replace(/&amp;/gi, "&").trim();
+    var isHls = kind === "hls" || /\.m3u8(\?|#|$)/i.test(cleanUrl);
     return JSON.stringify({
-        url: url,
+        url: cleanUrl,
         mimeType: isHls ? "application/x-mpegURL" : "video/mp4",
         isEmbed: false,
         headers: {

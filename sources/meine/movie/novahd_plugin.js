@@ -18,7 +18,6 @@ function getManifest() {
     iconUrl: "https://vaxplugin.alokillgtv.workers.dev/img/icon2/novahd.png",
     isEnabled: true,
     "adblock": false,
-    "author": "Alokillgtv",
     type: "MOVIE",
     "subtitleCat": false,
     playerType: "exoplayer"
@@ -309,10 +308,46 @@ function getGenres(ids = [], baseUrl = '/api/themoviedb?endpoint=discover/movie&
 // =========================================================
 // 1. HÀM PARSE MOVIE DETAIL (XỬ LÝ DỮ LIỆU TMDB & NOVAHD)
 // =========================================================
-function parseMovieDetail(html, url) {
+function parseMovieDetail(html, url, datasend) {
     try {
-        var $data = (typeof html === "object") ? html : JSON.parse(html);
-        var tmdbId = $data.id || "";
+        var rawText = (typeof html === "object" && html !== null) ? JSON.stringify(html) : String(html || "").trim();
+        var $data = null;
+        if (rawText && rawText.charAt(0) === "{") {
+            try { $data = JSON.parse(rawText); } catch (e1) { $data = null; }
+        }
+        if ((!$data || !$data.id) && typeof httpRequest === "function" && url && String(url).indexOf("http") === 0) {
+            try {
+                var retryRes = httpRequest(String(url), {
+                    method: "GET",
+                    headers: {
+                        "X-VAX-YB": "deo_co_gi_de_coi",
+                        "User-Agent": "VaxPlayer",
+                        "Accept": "application/json"
+                    }
+                });
+                var retryBody = retryRes ? String(retryRes.body || retryRes.text || "").trim() : "";
+                if (retryBody && retryBody.charAt(0) === "{") {
+                    $data = JSON.parse(retryBody);
+                }
+            } catch (eRetry) {}
+        }
+        var urlTmdbM = String(url || "").match(/endpoint=(movie|tv)\/(\d+)/i);
+        if (!$data || !$data.id) {
+            if (urlTmdbM && urlTmdbM[1].toLowerCase() === "movie") {
+                var dsObj = null;
+                try { if (datasend) dsObj = JSON.parse(String(datasend)); } catch (eDs) {}
+                $data = {
+                    id: urlTmdbM[2],
+                    title: (dsObj && (dsObj.title || dsObj.name)) || "",
+                    poster_path: "",
+                    backdrop_path: "",
+                    overview: (dsObj && dsObj.description) || ""
+                };
+            } else {
+                return JSON.stringify({ id: url || "", title: "Lỗi", description: "TMDB detail worker unavailable", servers: [], extra: "" });
+            }
+        }
+        var tmdbId = $data.id || (urlTmdbM ? urlTmdbM[2] : "");
         var isTV = (url && url.indexOf("endpoint=tv/") > -1) || $data.first_air_date !== undefined;
 
         var NUM_SERVERS = 10;

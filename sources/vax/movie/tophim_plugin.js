@@ -721,6 +721,21 @@ function parseDetailResponse(html, apiUrl, datasend) {
         }
         log("server failed: " + candidates[ci].label);
       }
+      // Fallback: return first raw direct/embed candidate so the player (or mirror failover) can still load VN-only CDNs
+      for (var fi = 0; fi < candidates.length; fi++) {
+        var rawCand = String(candidates[fi].url || "").split("|")[0].trim();
+        if (!/^https?:\/\//i.test(rawCand)) continue;
+        if (/\.m3u8(?:[?#]|$)/i.test(rawCand) || /oncdn\.vip\/live\/source\//i.test(rawCand)) {
+          return JSON.stringify({ url: rawCand, mimeType: "application/x-mpegURL", isEmbed: false, headers: tpHeaders(REF), subtitles: [] });
+        }
+        if (/streamvsmov\.com\/video\/([^\/?#]+)/i.test(rawCand)) {
+          var fvm = /^(https?:\/\/[^\/]+)\/video\/([^\/?#]+)/i.exec(rawCand);
+          if (fvm) return JSON.stringify({ url: fvm[1] + "/stream/" + fvm[2] + "/master.m3u8", mimeType: "application/x-mpegURL", isEmbed: false, headers: tpHeaders(fvm[1] + "/"), subtitles: [] });
+        }
+        if (/playembed\.vip\/player\/|streamc\.xyz\/embed\.php/i.test(rawCand)) {
+          return JSON.stringify({ url: rawCand, mimeType: "text/html", isEmbed: true, headers: { "User-Agent": UA, "Referer": REF }, subtitles: [] });
+        }
+      }
       throw new Error("all servers failed for episode " + tpQuery(u, "ep"));
     }
     var kind = epKey(u);

@@ -16,6 +16,7 @@ struct WorkDetailView: View {
     @State private var hydratedWork: CatalogWork?
     @State private var loadingDetail = false
     @State private var detailLoadFailed = false
+    @State private var detailFailedReason: String? = nil
     @State private var expandSynopsis = false
     @State private var sortAscending = true
     @State private var selectedEdition: String? = nil
@@ -186,11 +187,17 @@ struct WorkDetailView: View {
         let authInfo = fallbackWebURL.flatMap { VaxUpstreamEngine.lastAuthChallenge(forURL: $0) }
         let authTargetURL = authInfo?.loginURL ?? fallbackWebURL
         let iconName: String = authInfo != nil ? "lock.shield.fill" : "wifi.exclamationmark"
+        let genericDetailFail: String = {
+            if let reason = detailFailedReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                return "Không thể tải chi tiết tập/chương từ nguồn (\(reason))."
+            }
+            return "Không thể tải chi tiết tập/chương từ nguồn."
+        }()
         let statusText: String = authInfo?.requiresAccountLogin == true
             ? "Nguồn này yêu cầu đăng nhập tài khoản để tải danh sách tập."
             : (authInfo != nil
                 ? "Nguồn đang bật xác thực chống bot / Cloudflare."
-                : "Không thể tải chi tiết tập/chương từ nguồn.")
+                : genericDetailFail)
         let actionLabel: String = authInfo?.requiresAccountLogin == true
             ? "Đăng nhập nguồn"
             : "Xác thực / Mở WebView"
@@ -1273,6 +1280,7 @@ struct WorkDetailView: View {
     private func applyHydratedDetail(_ enriched: CatalogWork, source src: SourceManifest) {
         hydratedWork = enriched
         detailLoadFailed = false
+        detailFailedReason = nil
         app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
         if selectedEdition == nil {
             let editions = AppModel.distinctEditions(in: enriched.episodes)
@@ -1334,11 +1342,14 @@ struct WorkDetailView: View {
             }
 
             detailLoadFailed = false
+            detailFailedReason = nil
+            VaxUpstreamEngine.clearDetailDiagnostic()
             loadingDetail = true
             defer { loadingDetail = false }
             if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current, forceRefresh: force) {
                 applyHydratedDetail(enriched, source: src)
             } else {
+                detailFailedReason = VaxUpstreamEngine.takeLastDetailDiagnostic()
                 detailLoadFailed = true
             }
         } else if current.kind == .manga {

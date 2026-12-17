@@ -96,7 +96,7 @@ function log(msg) {
 // [verify] ✅ m3u8/mp4, [yanRange] đã chèn BYTERANGE@271, [playlist] m3u8Content len=...
 // =============================================================================
 var YAN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-var YAN_REF = "https://yanhh3d.mom";
+var YAN_REF = (typeof BASEURL === "string" && BASEURL.indexOf("http") === 0) ? BASEURL.replace(/\/+$/, "") : "https://yanhh3d.you";
 
 function yanFetchPage(target, referer) {
     var ref = referer || YAN_REF;
@@ -831,22 +831,28 @@ function parseDetailResponse(html, url) {
         // ================================================================
         // [3] Phân pool theo quality
         // ================================================================
-        var pool = { "4K": [], "1080+": [], "1080-": [], "Khác": [], abyss: [] };
+        var pool = { "4K": [], "1080+": [], "1080-": [], "Khác": [], embeds: [], abyss: [] };
 
         allLink.forEach(function(item) {
             if (!item.link) return;
-            if (item.link.indexOf('abysscdn') > -1 || item.link.indexOf('abyss') > -1) {
-                pool.abyss.push(item.link);
+            var cleanLink = String(item.link).replace(/\\\//g, "/").replace(/&amp;/gi, "&").trim();
+            if (!cleanLink) return;
+            if (cleanLink.indexOf('abysscdn') > -1 || cleanLink.indexOf('abyss') > -1) {
+                pool.abyss.push(cleanLink);
+                return;
+            }
+            if (/dailymotion\.com|dai\.ly|streamc\.xyz/i.test(cleanLink)) {
+                pool.embeds.push(cleanLink);
                 return;
             }
             /* Link quality .m3u8 (PNG-polyglot) HOẶC fb-v8 mp4 (tab HD/"Khác").
                Trước đây chỉ nhận .m3u8 nên HD (play-fb-v8 -> mp4) bị bỏ hoàn toàn
                → option "Khác" không bao giờ phát đúng HD. */
-            var isM3u8 = /\.m3u8([\s?#%]|$)/i.test(item.link);
-            var isFbMp4 = /play-fb|\/play\/\d+/i.test(item.link);
+            var isM3u8 = /\.m3u8([\s?#%]|$)/i.test(cleanLink);
+            var isFbMp4 = /play-fb|\/play\/\d+/i.test(cleanLink);
             if (!isM3u8 && !isFbMp4) return;
             var q = classifyQualityFromName(item.name);
-            pool[q].push(item.link);
+            pool[q].push(cleanLink);
         });
 
         log("[pool] 4K=" + pool["4K"].length
@@ -881,7 +887,7 @@ function parseDetailResponse(html, url) {
             });
         });
 
-        if (orderedCandidates.length === 0 && pool.abyss.length === 0) {
+        if (orderedCandidates.length === 0 && pool.embeds.length === 0 && pool.abyss.length === 0) {
             log("[fallback] Không có link nào trong pool");
             toast("Link stream tập này toàn bộ bị lỗi, vui lòng xem tập khác");
             return JSON.stringify({
@@ -893,7 +899,7 @@ function parseDetailResponse(html, url) {
         }
 
         // ================================================================
-        // [5] Helper: resolve link (decode data-obf / var cccc)
+        // [5] Helper: resolve link (decode data-obf / var cccc / data-stream-url / data-stream)
         // ================================================================
         function resolveLink(candidateLink) {
             var page = yanFetchPage(candidateLink, YAN_REF);
@@ -905,7 +911,7 @@ function parseDetailResponse(html, url) {
 
             var resolved = candidateLink;
 
-            if (body.indexOf("body") > -1) {
+            if (body.indexOf("body") > -1 || body.indexOf("<div") > -1 || body.indexOf("<script") > -1) {
                 if (body.indexOf("data-obf") > -1) {
                     var $doc = _$(body);
                     var key = $doc.find("#player").attr("data-obf");
@@ -931,15 +937,18 @@ function parseDetailResponse(html, url) {
                     }
                 }
 
-                /* ⭐ MỚI: trang .m3u8 giờ trả HTML JW Player với
-                   <div id="player" data-stream=".../<uuid>.m3u8/stream">
-                   Link THẬT = data-stream (đã kèm hậu tố /stream).
-                   Trước đây plugin chỉ đọc data-obf/var cccc nên fail. */
-                if (body.indexOf("data-stream") > -1) {
+                /* ⭐ MỚI (v5.58): streamrpt2.site & trang .m3u8 trả HTML JW Player với
+                   data-stream-url="https://.../stream/m3u8/<uuid>.m3u8" (trước đây là data-stream=".../stream").
+                   KHÔNG nối thêm /stream nếu URL đã là /stream/m3u8/*.m3u8! */
+                var mStreamUrl = body.match(/data-stream-url\s*=\s*["']([^"']+)["']/i);
+                if (mStreamUrl && mStreamUrl[1]) {
+                    resolved = mStreamUrl[1].replace(/&amp;/gi, "&").replace(/\\\//g, "/").trim();
+                    log("[resolve] data-stream-url -> " + resolved);
+                } else if (body.indexOf("data-stream") > -1) {
                     var mStream = body.match(/data-stream\s*=\s*["']([^"']+)["']/i);
                     if (mStream && mStream[1]) {
-                        resolved = mStream[1].replace(/&amp;/g, "&");
-                        if (!/\/stream\/?$/.test(resolved)) {
+                        resolved = mStream[1].replace(/&amp;/gi, "&").replace(/\\\//g, "/").trim();
+                        if (!/\/stream\/?$/i.test(resolved) && !/\/stream\/m3u8\//i.test(resolved)) {
                             resolved = resolved.replace(/\/+$/, "") + "/stream";
                         }
                         log("[resolve] data-stream -> " + resolved);
@@ -948,17 +957,22 @@ function parseDetailResponse(html, url) {
             }
 
             /* ⭐ Fallback: nếu page là HTML nhưng có .m3u8 trong URL gốc và
-               chưa bóc được gì → thử hậu tố /stream (server trả playlist thật) */
+               chưa bóc được gì → thử cả hậu tố /stream lẫn rewrite /stream/m3u8/<uuid>.m3u8 */
             if (resolved === candidateLink && /\.m3u8(\/|$)/i.test(candidateLink)) {
                 var alt = candidateLink.replace(/\/+$/, "");
-                if (!/\/stream$/.test(alt)) {
-                    var altStream = alt + "/stream";
-                    log("[resolve] thử hậu tố /stream -> " + altStream);
+                var tryAlts = [];
+                if (!/\/stream\/?$/i.test(alt)) tryAlts.push(alt + "/stream");
+                var m3u8NameM = alt.match(/^(https?:\/\/[^\/]+)\/.*?\/([^\/]+\.m3u8)$/i);
+                if (m3u8NameM && alt.indexOf("/stream/m3u8/") === -1) {
+                    tryAlts.push(m3u8NameM[1] + "/stream/m3u8/" + m3u8NameM[2]);
+                }
+                for (var ai = 0; ai < tryAlts.length; ai++) {
                     try {
-                        var altBody = yanFetchPage(altStream, YAN_REF);
+                        var altBody = yanFetchPage(tryAlts[ai], YAN_REF);
                         if (altBody && altBody.indexOf("#EXTM3U") > -1) {
-                            resolved = altStream;
-                            log("[resolve] /stream ✅ m3u8");
+                            resolved = tryAlts[ai];
+                            log("[resolve] fallback ✅ m3u8 -> " + resolved);
+                            break;
                         }
                     } catch (eAlt) {}
                 }
@@ -1024,6 +1038,28 @@ function parseDetailResponse(html, url) {
                 break;
             }
             log("[try] ❌ fail, thử tiếp...");
+        }
+
+        // ================================================================
+        // [6b] Fallback Dailymotion / StreamC (app có extractor native!)
+        // ================================================================
+        if (!finalStream && pool.embeds.length > 0) {
+            pool.embeds.sort(function(a, b) {
+                var sa = /streamc\.xyz/i.test(a) ? 0 : 1;
+                var sb = /streamc\.xyz/i.test(b) ? 0 : 1;
+                return sa - sb;
+            });
+            var emb = pool.embeds[0];
+            log("[fallback] embed native -> " + emb);
+            return JSON.stringify({
+                url: emb,
+                mimeType: "text/html",
+                isEmbed: true,
+                headers: {
+                    "Referer": YAN_REF + "/",
+                    "User-Agent": YAN_UA
+                }
+            });
         }
 
         // ================================================================

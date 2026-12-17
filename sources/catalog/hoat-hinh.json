@@ -611,7 +611,8 @@
         "nsfw": false,
         "category": "anime",
         "isAnime": true,
-        "description": "Xem hoạt hình Trung Quốc (donghua) trên YanHH3D"
+        "description": "Xem hoạt hình Trung Quốc (donghua) trên YanHH3D",
+        "version": 4
       }
     },
     {

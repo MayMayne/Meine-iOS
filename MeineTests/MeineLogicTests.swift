@@ -13275,6 +13275,67 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: localM3U8File.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: compFile.path))
     }
+
+    func testV558EpisodeDescriptorFilterAndDetailDiagnostics() async {
+        // 1) Synthetic example.com plugin episode descriptors must NOT be dropped during detail hydration
+        let allowedSynthetic = [
+            "https://example.com/clbpx?v=lg81HUxiT",
+            "https://example.com?aid=123&server=1&type=mv",
+            "https://example.com/?pinedrama_ep=42",
+            "https://example.com/?phimmini=x",
+            "https://example.com/?anyshort=x",
+            "https://example.com/?anydrama=x"
+        ]
+        for ref in allowedSynthetic {
+            XCTAssertFalse(
+                VaxUpstreamEngine.isBlockedEpisodeDescriptorRef(ref),
+                "Synthetic episode descriptor must remain allowed: \(ref)"
+            )
+        }
+
+        // 2) Genuine sentinel/placeholder episode refs must still be blocked
+        let blockedRefs = [
+            "",
+            "about:blank",
+            "https://vaxplugin.alokillgtv.workers.dev/blankvd.mp4",
+            "https://example.com/qa.mp4",
+            "https://www.google.com/"
+        ]
+        for ref in blockedRefs {
+            XCTAssertTrue(
+                VaxUpstreamEngine.isBlockedEpisodeDescriptorRef(ref),
+                "Sentinel ref must be blocked: \(ref)"
+            )
+        }
+
+        // 3) Detail diagnostic round-trip (record -> take -> empty, clear -> empty)
+        VaxUpstreamEngine.clearDetailDiagnostic()
+        XCTAssertNil(VaxUpstreamEngine.takeLastDetailDiagnostic())
+        VaxUpstreamEngine.recordDetailDiagnostic("HTTP 502")
+        XCTAssertEqual(VaxUpstreamEngine.takeLastDetailDiagnostic(), "HTTP 502")
+        XCTAssertNil(VaxUpstreamEngine.takeLastDetailDiagnostic())
+        VaxUpstreamEngine.recordDetailDiagnostic("Trang đang chặn Cloudflare (HTTP 403)")
+        VaxUpstreamEngine.clearDetailDiagnostic()
+        XCTAssertNil(VaxUpstreamEngine.takeLastDetailDiagnostic())
+
+        // 4) Custom meine-hls / meine-hlss schemes decode back to http/https for offline downloader
+        let httpsHLS = URL(string: "meine-hlss://cdn.example.net/a/index.m3u8")!
+        let httpHLS = URL(string: "meine-hls://cdn.example.net/a/index.m3u8")!
+        XCTAssertEqual(MeineHLSResourceLoader.decodeOriginalURL(from: httpsHLS)?.absoluteString, "https://cdn.example.net/a/index.m3u8")
+        XCTAssertEqual(MeineHLSResourceLoader.decodeOriginalURL(from: httpHLS)?.absoluteString, "http://cdn.example.net/a/index.m3u8")
+
+        // 5) Missing Abyss session token fails cleanly without writing a file
+        let tmpDest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meine_v558_missing_abyss_\(UUID().uuidString).mp4")
+        let missingURL = URL(string: "meine-abyss://stream/missing.mp4")!
+        let written = await AbyssHydraxStreamEngine.shared.downloadToFile(
+            url: missingURL,
+            destination: tmpDest,
+            onProgress: { _ in }
+        )
+        XCTAssertNil(written)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tmpDest.path))
+    }
 }
 
 

@@ -5269,6 +5269,129 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
         return asset
     }
 
+    /// Streams a resolved `meine-abyss://` session (`.sora` chunked MP4 or `.direct` encrypted-prefix MP4)
+    /// directly to `destination` for offline playback, returning total bytes written or `nil` on failure.
+    func downloadToFile(
+        url: URL,
+        destination: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async -> Int64? {
+        guard Self.isAbyssScheme(url),
+              let tok = token(from: url),
+              let session = session(forToken: tok),
+              session.totalSize > 0 else {
+            return nil
+        }
+
+        let parentDir = destination.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: destination)
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        guard let fh = try? FileHandle(forWritingTo: destination) else {
+            return nil
+        }
+        func cleanup() {
+            try? fh.close()
+            try? FileManager.default.removeItem(at: destination)
+        }
+
+        let totalSize = session.totalSize
+        var cursor: Int64 = 0
+        var lastReported = 0.0
+
+        func report() {
+            let ratio = 0.06 + (Double(cursor) / Double(max(1, totalSize))) * 0.90
+            if ratio - lastReported >= 0.015 || cursor >= totalSize {
+                lastReported = ratio
+                onProgress(min(0.96, ratio))
+            }
+        }
+
+        switch session.mode {
+        case .sora(let cand):
+            guard cand.chunkSize > 0 else { cleanup(); return nil }
+            while cursor < totalSize {
+                if Task.isCancelled { cleanup(); return nil }
+                let part = Int(cursor / cand.chunkSize)
+                var offsetInChunk = Int(cursor % cand.chunkSize)
+                let expectedChunkLen = Int(min(cand.chunkSize, max(0, totalSize - Int64(part) * cand.chunkSize)))
+
+                if let chunkData = session.cachedChunk(part) {
+                    guard offsetInChunk < chunkData.count else { cleanup(); return nil }
+                    prefetchProgressiveSoraChunk(session: session, cand: cand, partIndex: part + 1)
+                    let slice = chunkData.subdata(in: offsetInChunk..<chunkData.count)
+                    do { try fh.write(contentsOf: slice) } catch { cleanup(); return nil }
+                    cursor += Int64(slice.count)
+                    report()
+                    continue
+                }
+
+                let prog = getOrStartProgressiveSoraChunk(session: session, cand: cand, partIndex: part)
+                prefetchProgressiveSoraChunk(session: session, cand: cand, partIndex: part + 1)
+                while offsetInChunk < expectedChunkLen {
+                    if Task.isCancelled { cleanup(); return nil }
+                    let snap = prog.slice(from: offsetInChunk, maxCount: min(expectedChunkLen - offsetInChunk, 524_288))
+                    if !snap.data.isEmpty {
+                        do { try fh.write(contentsOf: snap.data) } catch { cleanup(); return nil }
+                        offsetInChunk += snap.data.count
+                        cursor += Int64(snap.data.count)
+                        report()
+                    } else if snap.isFinished {
+                        if !snap.succeeded || offsetInChunk < expectedChunkLen {
+                            cleanup()
+                            return nil
+                        }
+                        break
+                    } else {
+                        await prog.waitForMoreData(after: offsetInChunk)
+                    }
+                }
+            }
+
+        case .direct(let cand, let encryptedPrefix):
+            _ = encryptedPrefix
+            let windowSize: Int64 = 1_048_576
+            while cursor < totalSize {
+                if Task.isCancelled { cleanup(); return nil }
+                if cursor < Self.directEncryptedHeaderBytes {
+                    guard let prefix = session.getPrefix64K(), Int(cursor) < prefix.count else {
+                        cleanup()
+                        return nil
+                    }
+                    let startInt = Int(cursor)
+                    let endInt = min(prefix.count, Int(min(totalSize, Self.directEncryptedHeaderBytes)))
+                    guard startInt < endInt else { cleanup(); return nil }
+                    let slice = prefix.subdata(in: startInt..<endInt)
+                    do { try fh.write(contentsOf: slice) } catch { cleanup(); return nil }
+                    cursor += Int64(slice.count)
+                    report()
+                    continue
+                }
+                let winIdx = cursor / windowSize
+                let offsetInWin = Int(cursor % windowSize)
+                guard let winData = await fetchDirectWindow(
+                    session: session,
+                    cand: cand,
+                    windowIndex: winIdx,
+                    windowSize: windowSize
+                ), offsetInWin < winData.count else {
+                    cleanup()
+                    return nil
+                }
+                let remaining = totalSize - cursor
+                let take = min(Int(remaining), winData.count - offsetInWin)
+                guard take > 0 else { cleanup(); return nil }
+                let slice = winData.subdata(in: offsetInWin..<(offsetInWin + take))
+                do { try fh.write(contentsOf: slice) } catch { cleanup(); return nil }
+                cursor += Int64(take)
+                report()
+            }
+        }
+
+        try? fh.close()
+        return cursor > 0 ? cursor : nil
+    }
+
     private static func isValidSlug(_ raw: String) -> Bool {
         guard raw.count >= 4 && raw.count <= 64 else { return false }
         for scalar in raw.unicodeScalars {
@@ -7843,6 +7966,7 @@ enum VaxUpstreamEngine {
 
     private static let diagnosticLock = NSLock()
     private static var _lastResolveDiagnostic: String?
+    private static var _lastDetailDiagnostic: String?
     private static var _authChallengesByHost: [String: VaxAuthChallengeInfo] = [:]
     private static var _knownLoginURLByHost: [String: String] = [:]
     private static let ytVisitorLock = NSLock()
@@ -7921,6 +8045,51 @@ enum VaxUpstreamEngine {
             _lastResolveDiagnostic = nil
             return val
         }
+    }
+
+    static func recordDetailDiagnostic(_ message: String?) {
+        diagnosticLock.withLock {
+            if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                _lastDetailDiagnostic = message
+            }
+        }
+    }
+
+    static func clearDetailDiagnostic() {
+        diagnosticLock.withLock { _lastDetailDiagnostic = nil }
+    }
+
+    static func takeLastDetailDiagnostic() -> String? {
+        diagnosticLock.withLock {
+            let val = _lastDetailDiagnostic
+            _lastDetailDiagnostic = nil
+            return val
+        }
+    }
+
+    /// Filters genuine placeholder/error episode references (`blankvd.mp4`, `example.com/qa.mp4`, `about:blank`)
+    /// while ALLOWING synthetic `example.com` plugin episode descriptors (e.g. `CLB Phim Xưa VIP`, `Blu Phim` D1,
+    /// `Bilibili Anime`, `PineDrama`, `MiniDrama`, `ShortAnywhere`, `All Short`) that plugins resolve via JS!
+    static func isBlockedEpisodeDescriptorRef(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        if lower == "about:blank" || lower.hasPrefix("about:") {
+            return true
+        }
+        let sentinelTokens = [
+            "blankvd.mp4", "example.com/qa.mp4", "/blank.mp4",
+            "/error.mp4", "/blocked.mp4", "/placeholder.mp4",
+            "/no-video.mp4", "/notfound.mp4"
+        ]
+        if sentinelTokens.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if let u = URL(string: raw), let host = u.host?.lowercased() {
+            if host == "google.com" || host == "www.google.com" {
+                return true
+            }
+        }
+        return false
     }
 
     static func isSyntheticPluginURL(_ urlStr: String) -> Bool {
@@ -8012,9 +8181,13 @@ enum VaxUpstreamEngine {
             }
             let hostLower = (url.host ?? "").lowercased()
             let isVaxWorker = hostLower.contains("vaxplugin") || hostLower.contains("alokillgtv")
+            let hasCustomAuthHeader = isVaxWorker || mergedHeaders.keys.contains { key in
+                let lk = key.lowercased()
+                return lk.hasPrefix("x-") || lk == "authorization" || lk == "api-key"
+            }
             var req = URLRequest(url: url)
             req.httpMethod = effectiveMethod
-            req.timeoutInterval = isVaxWorker ? 9.5 : 7.5
+            req.timeoutInterval = isVaxWorker ? 10.5 : 8.5
             for (k, v) in mergedHeaders where !VaxHTTPReqSpec.isVaxPseudoHeader(k) {
                 if k.caseInsensitiveCompare("Accept-Encoding") == .orderedSame,
                    v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "identity" {
@@ -8053,71 +8226,94 @@ enum VaxUpstreamEngine {
                 req.setValue(nil, forHTTPHeaderField: "Accept-Encoding")
             }
 
-            do {
-                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
-                if let http = resp as? HTTPURLResponse {
-                    SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? url.host)
-                    if let reqHost = url.host, reqHost != http.url?.host {
-                        SharedDeadHostCache.shared.recordHealthyHost(reqHost)
+            for attempt in 0..<2 {
+                if Task.isCancelled {
+                    return .failed(statusCode: nil, reason: "Đã huỷ yêu cầu")
+                }
+                var attemptReq = req
+                if attempt == 1 {
+                    attemptReq.assumesHTTP3Capable = false
+                    attemptReq.timeoutInterval = 14.0
+                }
+                do {
+                    let (data, resp) = try await MeineNetwork.apiSession.data(for: attemptReq)
+                    if let http = resp as? HTTPURLResponse {
+                        SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? url.host)
+                        if let reqHost = url.host, reqHost != http.url?.host {
+                            SharedDeadHostCache.shared.recordHealthyHost(reqHost)
+                        }
+                        lastStatus = http.statusCode
+                        let text = TextEncodingDecoder.decode(data)
+                            ?? String(data: data, encoding: .utf8)
+                            ?? String(data: data, encoding: .isoLatin1)
+                            ?? ""
+                        let looksCF = (http.statusCode == 403 || http.statusCode == 503)
+                            || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: text, title: "")
+                        if (200..<300).contains(http.statusCode), !text.isEmpty, !looksCF {
+                            return .ok(text)
+                        }
+                        if attempt == 0 && (http.statusCode == 429 || (500...599).contains(http.statusCode)) {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            continue
+                        }
+                        if http.statusCode == 401, !isVaxWorker {
+                            recordAuthChallenge(
+                                host: hostLower,
+                                statusCode: 401,
+                                loginURL: nil,
+                                message: "Nguồn yêu cầu đăng nhập tài khoản (HTTP 401)."
+                            )
+                        }
+                        if looksCF, !hasCustomAuthHeader, effectiveMethod == "GET", candidate == candidateURLs.first {
+                            let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                                url: url,
+                                referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
+                                timeout: 6.5
+                            )
+                            if case .html(let html, _) = rendered, !html.isEmpty {
+                                return .ok(html)
+                            }
+                            if !isVaxWorker {
+                                recordAuthChallenge(
+                                    host: hostLower,
+                                    statusCode: http.statusCode,
+                                    loginURL: nil,
+                                    message: "Trang đang yêu cầu xác minh truy cập (HTTP \(http.statusCode))."
+                                )
+                            }
+                            lastReason = "Trang đang chặn Cloudflare (HTTP \(http.statusCode))"
+                        } else {
+                            lastReason = "HTTP \(http.statusCode)"
+                        }
                     }
-                    lastStatus = http.statusCode
-                    let text = TextEncodingDecoder.decode(data)
-                        ?? String(data: data, encoding: .utf8)
-                        ?? String(data: data, encoding: .isoLatin1)
-                        ?? ""
-                    let looksCF = (http.statusCode == 403 || http.statusCode == 503)
-                        || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: text, title: "")
-                    if (200..<300).contains(http.statusCode), !text.isEmpty, !looksCF {
-                        return .ok(text)
+                    break
+                } catch {
+                    if let urlErr = error as? URLError,
+                       attempt == 0,
+                       (urlErr.code == .timedOut || urlErr.code == .networkConnectionLost || urlErr.code == .cannotConnectToHost) {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        continue
                     }
-                    if http.statusCode == 401, !isVaxWorker {
-                        recordAuthChallenge(
-                            host: hostLower,
-                            statusCode: 401,
-                            loginURL: nil,
-                            message: "Nguồn yêu cầu đăng nhập tài khoản (HTTP 401)."
-                        )
-                    }
-                    if looksCF, effectiveMethod == "GET", candidate == candidateURLs.first {
+                    if let urlErr = error as? URLError,
+                       !hasCustomAuthHeader,
+                       (urlErr.code == .timedOut || urlErr.code == .networkConnectionLost),
+                       effectiveMethod == "GET",
+                       candidate == candidateURLs.first {
+                        let headlessTimeout: TimeInterval = (urlErr.code == .timedOut) ? 3.5 : 6.5
                         let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                             url: url,
                             referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
-                            timeout: 6.5
+                            timeout: headlessTimeout
                         )
                         if case .html(let html, _) = rendered, !html.isEmpty {
+                            SharedDeadHostCache.shared.recordHealthyHost(url.host)
                             return .ok(html)
                         }
-                        if !isVaxWorker {
-                            recordAuthChallenge(
-                                host: hostLower,
-                                statusCode: http.statusCode,
-                                loginURL: nil,
-                                message: "Trang đang yêu cầu xác minh truy cập (HTTP \(http.statusCode))."
-                            )
-                        }
-                        lastReason = "Trang đang chặn Cloudflare (HTTP \(http.statusCode))"
-                    } else {
-                        lastReason = "HTTP \(http.statusCode)"
                     }
+                    SharedDeadHostCache.shared.recordTransportError(error, for: url)
+                    lastReason = error.localizedDescription
+                    break
                 }
-            } catch {
-                if let urlErr = error as? URLError,
-                   (urlErr.code == .timedOut || urlErr.code == .networkConnectionLost),
-                   effectiveMethod == "GET",
-                   candidate == candidateURLs.first {
-                    let headlessTimeout: TimeInterval = (urlErr.code == .timedOut) ? 3.5 : 6.5
-                    let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
-                        url: url,
-                        referer: mergedHeaders.first(where: { $0.key.lowercased() == "referer" })?.value,
-                        timeout: headlessTimeout
-                    )
-                    if case .html(let html, _) = rendered, !html.isEmpty {
-                        SharedDeadHostCache.shared.recordHealthyHost(url.host)
-                        return .ok(html)
-                    }
-                }
-                SharedDeadHostCache.shared.recordTransportError(error, for: url)
-                lastReason = error.localizedDescription
             }
         }
         return .failed(statusCode: lastStatus, reason: lastReason)
@@ -8710,6 +8906,7 @@ enum VaxUpstreamEngine {
             activeOverride = VaxDomainOverrideRegistry.shared.overrideURL(key: parsed.key, scriptURL: parsed.scriptURL)
         }
         guard let script = await VaxJSRuntime.shared.loadScript(from: parsed.scriptURL) else {
+            recordDetailDiagnostic("Không tải được script plugin nguồn")
             return nil
         }
 
@@ -8728,34 +8925,51 @@ enum VaxUpstreamEngine {
 
         guard let detailTarget = await VaxJSRuntime.shared.invoke(script: script, fn: "getUrlDetail", args: [parsed.itemID, parsed.datasend]),
               !detailTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            recordDetailDiagnostic("Plugin không trả về liên kết chi tiết")
             return nil
         }
 
         let trimmedTarget = detailTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        var detailFetchError: String? = nil
         let primaryDetail: JSONValue
         let effectiveDetailURL: String
         if trimmedTarget.hasPrefix("{") || trimmedTarget.hasPrefix("[") {
-            guard let direct = decodeJSONObjectOrArray(trimmedTarget), direct.object != nil else { return nil }
+            guard let direct = decodeJSONObjectOrArray(trimmedTarget), direct.object != nil else {
+                recordDetailDiagnostic("Dữ liệu chi tiết từ plugin không hợp lệ")
+                return nil
+            }
             primaryDetail = direct
             effectiveDetailURL = parsed.itemID
         } else {
             let detPipe = VaxHTTPReqSpec.parsePipeSpec(trimmedTarget)
             effectiveDetailURL = VaxHTTPReqSpec.resolveRelativeURL(detPipe.url, baseOrigin: manifestMeta.origin)
-            let rawDetailBody: String = isSyntheticPluginURL(effectiveDetailURL)
-                ? ""
-                : (await fetchHTTPText(
+            let rawDetailBody: String
+            if isSyntheticPluginURL(effectiveDetailURL) {
+                rawDetailBody = ""
+            } else {
+                switch await fetchHTTPTextDetailed(
                     trimmedTarget,
                     referer: manifestMeta.origin,
                     baseOrigin: manifestMeta.origin,
                     manifestHeaders: manifestMeta.headers
-                ) ?? "")
+                ) {
+                case .ok(let text):
+                    rawDetailBody = text
+                case .failed(_, let reason):
+                    rawDetailBody = ""
+                    detailFetchError = reason
+                }
+            }
             let detDS = detPipe.dataSend.isEmpty ? parsed.datasend : detPipe.dataSend
             let detailJSONStr = await VaxJSRuntime.shared.invoke(
                 script: script,
                 fn: "parseMovieDetail",
                 args: [rawDetailBody, trimmedTarget, detDS]
             )
-            guard let dec = decodeJSONObjectOrArray(detailJSONStr), dec.object != nil else { return nil }
+            guard let dec = decodeJSONObjectOrArray(detailJSONStr), dec.object != nil else {
+                recordDetailDiagnostic(detailFetchError ?? "Plugin không phân tích được dữ liệu chi tiết")
+                return nil
+            }
             primaryDetail = dec
         }
 
@@ -8775,12 +8989,18 @@ enum VaxUpstreamEngine {
             if extraURLRaw.hasPrefix("{") || extraURLRaw.hasPrefix("[") {
                 extraBody = extraURLRaw
             } else {
-                extraBody = await fetchHTTPText(
+                switch await fetchHTTPTextDetailed(
                     extraURLRaw,
                     referer: effectiveDetailURL.isEmpty ? manifestMeta.origin : effectiveDetailURL,
                     baseOrigin: manifestMeta.origin,
                     manifestHeaders: manifestMeta.headers
-                ) ?? ""
+                ) {
+                case .ok(let text):
+                    extraBody = text
+                case .failed(_, let reason):
+                    extraBody = ""
+                    if detailFetchError == nil { detailFetchError = reason }
+                }
             }
             let effectiveExtraDS = extraPipe.dataSend.isEmpty ? extraDatasend : extraPipe.dataSend
             if let extraJSONStr = await VaxJSRuntime.shared.invoke(
@@ -9072,7 +9292,7 @@ enum VaxUpstreamEngine {
                     for k in ["id", "link_m3u8", "link_embed", "url", "slug"] {
                         if let s = ep[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !s.isEmpty,
-                           !LiveMangaSourceEngine.isBlockedSentinelStreamURL(s) {
+                           !Self.isBlockedEpisodeDescriptorRef(s) {
                             primaryCandidate = s
                             break
                         }
@@ -9086,7 +9306,7 @@ enum VaxUpstreamEngine {
                         if let s = ep[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !s.isEmpty,
                            (s.lowercased().hasPrefix("http://") || s.lowercased().hasPrefix("https://")),
-                           !LiveMangaSourceEngine.isBlockedSentinelStreamURL(s),
+                           !Self.isBlockedEpisodeDescriptorRef(s),
                            seenKeys.insert("\(s)||\(epDatasend)").inserted {
                             rawRefs.append((s, epDatasend))
                         }
@@ -9104,7 +9324,7 @@ enum VaxUpstreamEngine {
                                     }
                                 }
                             }
-                            if !cand.isEmpty && LiveMangaSourceEngine.isBlockedSentinelStreamURL(cand) {
+                            if !cand.isEmpty && Self.isBlockedEpisodeDescriptorRef(cand) {
                                 continue
                             }
                             let midDS = (mid["datasend"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9184,6 +9404,7 @@ enum VaxUpstreamEngine {
                 return false
             }
             guard !existingPlayable.isEmpty else {
+                recordDetailDiagnostic(detailFetchError ?? "Nguồn không trả về danh sách tập/chương")
                 return nil
             }
             episodes = existingPlayable

@@ -908,6 +908,7 @@ final class OfflineDownloadManager {
                         }
                     }
                 } else if let vbookRaw = (rawDetail?.hasPrefix("vbook://chap|") == true || VBookUpstreamEngine.isTrackScheme(rawDetail ?? "") ? rawDetail : (rawStream?.hasPrefix("vbook://chap|") == true || VBookUpstreamEngine.isTrackScheme(rawStream ?? "") ? rawStream : nil)) {
+                    VaxUpstreamEngine.clearResolveDiagnostic()
                     if let resolvedVB = await VBookUpstreamEngine.resolvePlayableTrackDetailed(detailSchemeURL: vbookRaw) {
                         if let s = resolvedVB.streamURL, !s.isEmpty {
                             appendCandidate(s, headers: resolvedVB.headers)
@@ -922,11 +923,35 @@ final class OfflineDownloadManager {
                                 appendCandidate(m, headers: resolvedVB.mirrorHeaders[m] ?? resolvedVB.headers)
                             }
                         }
+                        if resolvedCandidates.isEmpty && !resolvedVB.webCandidates.isEmpty {
+                            for wc in resolvedVB.webCandidates.prefix(2) {
+                                guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
+                                guard let wcStr = wc.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      let wcURL = URL(string: wcStr),
+                                      wcURL.scheme?.lowercased() == "http" || wcURL.scheme?.lowercased() == "https" else { continue }
+                                if let sniffed = await VaxUpstreamEngine.sniffPlayableMedia(
+                                    embedURL: wcURL,
+                                    headers: wc.headers,
+                                    timeoutSeconds: 6.5
+                                ), !sniffed.streamURL.isEmpty {
+                                    let hdrs = sniffed.headers.isEmpty ? wc.headers : sniffed.headers
+                                    appendCandidate(sniffed.streamURL, headers: hdrs)
+                                    break
+                                }
+                            }
+                            if resolvedCandidates.isEmpty {
+                                self.failedMessages[key] = VaxUpstreamEngine.takeLastResolveDiagnostic()
+                                    ?? "Nguồn chỉ phát qua trình phát web (chưa hỗ trợ tải trực tiếp)"
+                            }
+                        }
                         if discoveredSubtitleURL == nil, let firstSub = resolvedVB.subtitles.first?.url, !firstSub.isEmpty {
                             discoveredSubtitleURL = firstSub
                         }
+                    } else if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
+                        self.failedMessages[key] = diag
                     }
                 } else if let vaxVideo = (VaxUpstreamEngine.isVideoScheme(rawDetail) ? rawDetail : (VaxUpstreamEngine.isVideoScheme(rawStream) ? rawStream : nil)) {
+                    VaxUpstreamEngine.clearResolveDiagnostic()
                     if let resolvedVax = await VaxUpstreamEngine.resolveVideoStreamWithSubtitles(
                         videoSchemeURL: vaxVideo,
                         mirrors: workingItem.mirrors,
@@ -934,6 +959,8 @@ final class OfflineDownloadManager {
                     ) {
                         if !resolvedVax.streamURL.isEmpty && !resolvedVax.prefersWebView {
                             appendCandidate(resolvedVax.streamURL, headers: resolvedVax.headers)
+                        } else if resolvedVax.prefersWebView {
+                            self.failedMessages[key] = "Nguồn chỉ phát qua trình phát web (chưa hỗ trợ tải trực tiếp)"
                         }
                         if discoveredSubtitleURL == nil && discoveredInlineSubtitle == nil,
                            let firstSub = resolvedVax.subtitles.first {
@@ -943,6 +970,8 @@ final class OfflineDownloadManager {
                                 discoveredSubtitleURL = firstSub.url
                             }
                         }
+                    } else if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
+                        self.failedMessages[key] = diag
                     }
                 }
 
@@ -1028,6 +1057,23 @@ final class OfflineDownloadManager {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
 
                     let schemeLow = effectiveCandidate.scheme?.lowercased() ?? ""
+                    if AbyssHydraxStreamEngine.isAbyssScheme(effectiveCandidate) {
+                        if preferredExt != "mp4" && workingItem.kind != .music {
+                            mediaFileName = "\(hash).mp4"
+                            mediaDest = filesDir.appendingPathComponent(mediaFileName)
+                        }
+                        if let abyssBytes = await AbyssHydraxStreamEngine.shared.downloadToFile(
+                            url: effectiveCandidate,
+                            destination: mediaDest,
+                            onProgress: { progress in reportProgress(progress) }
+                        ), abyssBytes > 0 {
+                            downloadedBytes = abyssBytes
+                            succeeded = true
+                            break
+                        }
+                        self.failedMessages[key] = "Không tải được luồng video AbyssPlayer từ nguồn"
+                        continue
+                    }
                     let isInlineHLS = (schemeLow == "meine-hls-inline" || schemeLow == "meine-hls-inline-scrub")
                     if isInlineHLS || HLSAdCleaner.isHLSURL(effectiveCandidate) {
                         let hlsResult = await Self.downloadHLSVODToLocal(
@@ -1055,6 +1101,10 @@ final class OfflineDownloadManager {
                     }
 
                     // Direct HTTP/HTTPS download (with automatic promotion to HLS VOD if response turns out to be extensionless #EXTM3U!)
+                    guard schemeLow == "http" || schemeLow == "https" else {
+                        self.failedMessages[key] = "Định dạng liên kết (\(schemeLow.isEmpty ? "không rõ" : schemeLow)) chưa hỗ trợ tải trực tiếp"
+                        continue
+                    }
                     var req = URLRequest(url: effectiveCandidate)
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                     for (hk, hv) in candHeaders where !hv.isEmpty {
@@ -1080,10 +1130,12 @@ final class OfflineDownloadManager {
                             finalRespURL = http.url ?? effectiveCandidate
                             respCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                             guard (200..<300).contains(http.statusCode) else {
+                                self.failedMessages[key] = "Máy chủ trả về lỗi HTTP \(http.statusCode)"
                                 try? FileManager.default.removeItem(at: tmpURL)
                                 continue
                             }
                             if respCT.contains("text/html") {
+                                self.failedMessages[key] = "Nguồn trả về trang web thay vì tệp media"
                                 try? FileManager.default.removeItem(at: tmpURL)
                                 continue
                             }
@@ -1141,11 +1193,15 @@ final class OfflineDownloadManager {
                                 return (false, 0)
                             }
                         }.value
-                        guard moveResult.ok else { continue }
+                        guard moveResult.ok else {
+                            self.failedMessages[key] = "Tệp tải về không hợp lệ hoặc bị rỗng"
+                            continue
+                        }
                         downloadedBytes = moveResult.bytes
                         succeeded = true
                         break
                     } catch {
+                        self.failedMessages[key] = error.localizedDescription
                         continue
                     }
                 }
@@ -1161,7 +1217,10 @@ final class OfflineDownloadManager {
             guard succeeded else {
                 let errMsg = self.failedMessages[key] ?? "Không tải được tệp từ nguồn"
                 self.failedMessages[key] = errMsg
-                onNotice?("Không tải được \(item.title)")
+                let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isNumericOnly = !trimmedTitle.isEmpty && trimmedTitle.allSatisfy(\.isNumber)
+                let displayLabel = isNumericOnly ? "Tập \(trimmedTitle)" : (trimmedTitle.isEmpty ? "mục này" : trimmedTitle)
+                onNotice?("Không tải được \(displayLabel): \(errMsg)")
                 return
             }
 
@@ -1917,10 +1976,12 @@ final class OfflineDownloadManager {
         url: URL,
         headers: [String: String],
         byteRange: (offset: Int64, length: Int64)? = nil,
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 30
     ) async -> (data: Data, finalURL: URL)? {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
+        let fetchURL = MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
+        let isLoopback = (fetchURL.host == "127.0.0.1" || fetchURL.host?.lowercased() == "localhost")
+        var req = URLRequest(url: fetchURL)
+        req.timeoutInterval = isLoopback ? max(timeout, 40) : timeout
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         for (hk, hv) in headers where !hv.isEmpty {
             let lk = hk.lowercased()
@@ -1944,9 +2005,9 @@ final class OfflineDownloadManager {
                         }
                         return nil
                     }
-                    return (data, http.url ?? url)
+                    return (data, http.url ?? fetchURL)
                 }
-                if !data.isEmpty { return (data, url) }
+                if !data.isEmpty { return (data, fetchURL) }
             } catch {
                 if attempt == 0 && !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 250_000_000)
@@ -1963,7 +2024,8 @@ final class OfflineDownloadManager {
         extraHeaders: [String: String]
     ) async -> (text: String, baseURL: URL, headers: [String: String])? {
         if let preloadedText, !preloadedText.isEmpty {
-            return (preloadedText, url, extraHeaders)
+            let resolvedBase = MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
+            return (preloadedText, resolvedBase, extraHeaders)
         }
         let schemeLow = url.scheme?.lowercased() ?? ""
         if schemeLow == "meine-hls-inline" || schemeLow == "meine-hls-inline-scrub" {
@@ -1972,7 +2034,8 @@ final class OfflineDownloadManager {
             for (k, v) in extraHeaders { merged[k] = v }
             return (entry.body, entry.baseURL ?? url, merged)
         }
-        guard let fetched = await fetchHLSPayload(url: url, headers: extraHeaders),
+        let decodedURL = MeineHLSResourceLoader.decodeOriginalURL(from: url) ?? url
+        guard let fetched = await fetchHLSPayload(url: decodedURL, headers: extraHeaders),
               let text = String(data: fetched.data, encoding: .utf8) ?? String(data: fetched.data, encoding: .isoLatin1),
               text.contains("#EXTM3U") else {
             return nil
