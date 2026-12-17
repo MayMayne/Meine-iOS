@@ -2327,10 +2327,10 @@ enum ShortsPreloader {
             var taskID: Int = 0
             var done = false
             var cancelled = false
-            var continuation: CheckedContinuation<(Data, Int64)?, Never>?
+            var continuation: CheckedContinuation<(data: Data, totalLength: Int64)?, Never>?
 
-            func finish(_ val: (Data, Int64)?) {
-                let cont: CheckedContinuation<(Data, Int64)?, Never>? = lock.withLock {
+            func finish(_ val: (data: Data, totalLength: Int64)?) {
+                let cont: CheckedContinuation<(data: Data, totalLength: Int64)?, Never>? = lock.withLock {
                     if done { return nil }
                     done = true
                     let c = continuation
@@ -2414,7 +2414,7 @@ enum ShortsPreloader {
                         }
                         if reachedBudget.0 {
                             ShortsResourceLoaderSession.shared.cancel(taskID: id)
-                            state.finish((reachedBudget.1, reachedBudget.2))
+                            state.finish((data: reachedBudget.1, totalLength: reachedBudget.2))
                         }
                     },
                     onComplete: { _, err in
@@ -2423,7 +2423,7 @@ enum ShortsPreloader {
                         }
                         if err == nil, !snap.0.isEmpty, snap.1 > 0,
                            (snap.2 != 200 || Int64(snap.0.count) == snap.1) {
-                            state.finish((snap.0, snap.1))
+                            state.finish((data: snap.0, totalLength: snap.1))
                         } else {
                             state.finish(nil)
                         }
