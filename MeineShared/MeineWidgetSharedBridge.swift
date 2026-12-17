@@ -34,7 +34,7 @@ struct MeineWidgetPlaybackSnapshot: Codable, Equatable, Sendable {
     static let placeholder = MeineWidgetPlaybackSnapshot(
         trackID: "",
         title: "Chưa phát bài hát nào",
-        artist: "Mở Meine để bắt đầu nghe nhạc",
+        artist: "Mở Meine",
         album: "Meine Music",
         sourceName: "Meine",
         isPlaying: false,
@@ -46,7 +46,7 @@ struct MeineWidgetPlaybackSnapshot: Codable, Equatable, Sendable {
         hasArtworkFile: false,
         artworkRevision: 0,
         lyricCues: [],
-        currentLyricLine: "Chạm để mở trình phát nhạc Meine",
+        currentLyricLine: "Chưa phát nhạc",
         nextLyricLine: "Lời bài hát đồng bộ thời gian thực",
         currentLyricTranslation: "",
         activeCardStyleRaw: "cd"

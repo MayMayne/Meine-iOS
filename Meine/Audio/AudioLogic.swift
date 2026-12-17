@@ -132,7 +132,7 @@ enum SpatialAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .normal: return "Bình thường"
-        case .eightD: return "8D (xoay quanh đầu)"
+        case .eightD: return "Âm thanh 8D"
         case .concertHall: return "Phòng hoà nhạc"
         case .stadiumLive: return "Sân vận động Live"
         case .intimateStudio: return "Phòng thu ấm"
@@ -348,10 +348,10 @@ enum SpokenWordDSPPreset: String, Codable, CaseIterable, Identifiable, Sendable 
 
     var subtitle: String {
         switch self {
-        case .off: return "Giữ nguyên âm sắc tự nhiên của bản thu"
+        case .off: return "Âm thanh gốc"
         case .voiceClarity: return "Lọc ù trầm 95Hz · nâng độ rõ lời nói 2.6kHz"
-        case .warmNight: return "Êm ấm dịu tai · giảm chói âm s/x 6.5kHz khi nghe tối"
-        case .radioBroadcast: return "Đầm dày chuẩn phòng thu FM · rõ chữ mọi mức âm lượng"
+        case .warmNight: return "Ấm dịu, nghe ban đêm"
+        case .radioBroadcast: return "Đầm dày kiểu FM"
         case .asmrWhisper: return "Mở rộng không gian binaural · giữ trọn chi tiết nhỏ"
         }
     }
@@ -2287,6 +2287,7 @@ struct LyricParseResult: Equatable, Sendable {
 /// - Line-synced (`theo câu`): `.lrc`, `.srt`, line-only `.ttml`, plain `.ass` (NEVER fabricates fake word timings!)
 /// - Word-synced (`từng chữ` karaoke): `.elrc` (`<mm:ss.xx>`), word-span `.ttml`, NetEase `.yrc`, Kugou `.krc` (plaintext & binary `krc1`), QQ Music `.qrc`, and `.ass` `{\k}`/`{\kf}`/`{\ko}` karaoke.
 enum LyricParser {
+    private static let lyricifyLineDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?:^|\n)\[\d+,\d+\]"#, options: [])
     private static let ttmlDetectTTRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?tt\b"#, options: [.caseInsensitive])
     private static let ttmlDetectPRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9_]+:)?p\b"#, options: [.caseInsensitive])
     private static let krcDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[\d+,\d+\]\s*<\d+,\d+,\d+>"#, options: [])
@@ -2369,6 +2370,18 @@ enum LyricParser {
             return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
         }
 
+        // 0) KPoe / LyricsPlus JSON (`{"lyrics": [{"time": ms, "duration": ms, "syllabus": [...]}]}`)
+        if trimmed.hasPrefix("{") && trimmed.contains("\"lyrics\"") {
+            let kpoe = parseKPoeLyricsJSON(trimmed)
+            if !kpoe.isEmpty {
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(kpoe)
+                    ? (hasRealWordLevelSync(kpoe) ? .wordSynced : .lineSynced)
+                    : .unsynced
+                let fmt: LyricFormat = mode == .wordSynced ? .elrc : (mode == .lineSynced ? .lrc : .plain)
+                return LyricParseResult(lines: kpoe, syncMode: mode, format: fmt)
+            }
+        }
+
         // 1) QQ Music QRC XML container (<Lyric_1 LyricContent="..." />)
         if trimmed.contains("LyricContent=") {
             if let extracted = extractQRCXMLContent(trimmed) {
@@ -2447,6 +2460,15 @@ enum LyricParser {
             if !srt.isEmpty {
                 let mode: LyricSyncMode = hasRealAdvancingTimestamps(srt) ? .lineSynced : .unsynced
                 return LyricParseResult(lines: srt, syncMode: mode, format: .srt)
+            }
+        }
+
+        // 7.5) LyricifyLines (`[type:LyricifyLines]` or `[startMs,endMs]text`, line-synced with end times)
+        if headLower.contains("[type:lyricifylines]") || looksLikeLyricifyLines(trimmed) {
+            let lyl = parseLyricifyLines(trimmed)
+            if !lyl.isEmpty {
+                let mode: LyricSyncMode = hasRealAdvancingTimestamps(lyl) ? .lineSynced : .unsynced
+                return LyricParseResult(lines: lyl, syncMode: mode, format: mode == .lineSynced ? .lrc : .plain)
             }
         }
 
@@ -2557,6 +2579,14 @@ enum LyricParser {
 
     private static func looksLikeQRC(_ raw: String) -> Bool {
         qrcDetectRegex?.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) != nil
+    }
+
+    private static func looksLikeLyricifyLines(_ raw: String) -> Bool {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard lyricifyLineDetectRegex?.firstMatch(in: normalized, range: NSRange(location: 0, length: (normalized as NSString).length)) != nil else {
+            return false
+        }
+        return !looksLikeKRC(normalized) && !looksLikeYRC(normalized) && !looksLikeQRC(normalized)
     }
 
     // MARK: - Plain Unsynced Lyrics
@@ -2953,6 +2983,195 @@ enum LyricParser {
             let cleaned = stripTags(text)
             lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: cleaned, words: []))
         }
+        return finalizeOrder(lines, mergeBilingual: true)
+    }
+
+    // MARK: - KPoe / LyricsPlus JSON (Word-Synced & Line-Synced with Background Vocals + Translation)
+
+    private static func kpoeDouble(_ value: Any?) -> Double? {
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            let d = num.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String {
+            return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    static func parseKPoeLyricsJSON(_ raw: String) -> [LyricLine] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let items = root["lyrics"] as? [[String: Any]],
+              !items.isEmpty else {
+            return []
+        }
+
+        var lines: [LyricLine] = []
+        lines.reserveCapacity(items.count)
+
+        func appendWord(_ word: LyricWord, isSpaceOnly: Bool, to target: inout [LyricWord]) {
+            if isSpaceOnly {
+                if !target.isEmpty {
+                    target[target.count - 1].trailingSpace = true
+                }
+                return
+            }
+            target.append(word)
+        }
+
+        for item in items {
+            let timeMs = kpoeDouble(item["time"]) ?? 0
+            let durMs = kpoeDouble(item["duration"]) ?? 0
+            let endMs = kpoeDouble(item["endTime"])
+            let startSec = max(0, timeMs / 1000.0)
+            let endSec: Double? = durMs > 0
+                ? (startSec + durMs / 1000.0)
+                : endMs.map { max(startSec, $0 / 1000.0) }
+
+            let element = item["element"] as? [String: Any]
+            let rawSinger = (element?["singer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let singer = (rawSinger?.isEmpty == false) ? rawSinger : nil
+            let lineIsBG = (element?["isBackground"] as? Bool) ?? (item["isBackground"] as? Bool) ?? false
+
+            let rawTrans = ((item["translation"] as? String) ?? (item["translatedText"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let translation = (rawTrans?.isEmpty == false) ? rawTrans : nil
+
+            let rawLineText = ((item["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let syllabus = item["syllabus"] as? [[String: Any]] ?? []
+
+            var mainWords: [LyricWord] = []
+            var bgGroups: [[LyricWord]] = []
+            var currentBG: [LyricWord] = []
+
+            for syl in syllabus {
+                let rawW = (syl["text"] as? String) ?? ""
+                let hasTrailingSpace = rawW.hasSuffix(" ") || rawW.hasSuffix("\t")
+                let cleanW = rawW.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isSpaceOnly = cleanW.isEmpty && !rawW.isEmpty
+                if cleanW.isEmpty && !isSpaceOnly { continue }
+
+                let wTimeMs = kpoeDouble(syl["time"]) ?? timeMs
+                let wDurMs = kpoeDouble(syl["duration"]) ?? 0
+                let wStart = max(0, wTimeMs / 1000.0)
+                let wEnd: Double? = wDurMs > 0 ? (wStart + wDurMs / 1000.0) : nil
+                let word = LyricWord(time: wStart, endTime: wEnd, text: cleanW, trailingSpace: hasTrailingSpace)
+
+                let sylIsBG = (syl["isBackground"] as? Bool) ?? false
+                if sylIsBG && !lineIsBG {
+                    appendWord(word, isSpaceOnly: isSpaceOnly, to: &currentBG)
+                } else {
+                    if !currentBG.isEmpty {
+                        bgGroups.append(currentBG)
+                        currentBG = []
+                    }
+                    appendWord(word, isSpaceOnly: isSpaceOnly, to: &mainWords)
+                }
+            }
+            if !currentBG.isEmpty {
+                bgGroups.append(currentBG)
+            }
+
+            var resolvedRole: LyricAgentRole = {
+                if lineIsBG { return .secondary }
+                guard let low = singer?.lowercased() else { return .primary }
+                if low == "v2" || low == "v2000" { return .secondary }
+                if low == "v1000" || low == "both" || low.contains("chorus") { return .chorus }
+                return .primary
+            }()
+
+            var backgroundLines: [LyricLine] = []
+            var finalWords = mainWords
+            if finalWords.isEmpty && !bgGroups.isEmpty {
+                // Line contains only background syllables — promote them onto the line itself as secondary vocal.
+                finalWords = bgGroups.flatMap { $0 }
+                resolvedRole = .secondary
+            } else if !bgGroups.isEmpty {
+                for (bgIdx, group) in bgGroups.enumerated() {
+                    let bgText = group.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !bgText.isEmpty else { continue }
+                    let bgStart = group.first?.time ?? startSec
+                    let bgEnd = group.last?.endTime ?? endSec
+                    backgroundLines.append(LyricLine(
+                        id: bgIdx,
+                        time: bgStart,
+                        endTime: bgEnd,
+                        text: bgText,
+                        words: group,
+                        agent: singer ?? "bg",
+                        agentRole: .secondary
+                    ))
+                }
+            }
+
+            let finalText: String
+            if !finalWords.isEmpty && !backgroundLines.isEmpty {
+                let rebuilt = finalWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                finalText = rebuilt.isEmpty ? rawLineText : rebuilt
+            } else if !rawLineText.isEmpty {
+                finalText = rawLineText
+            } else {
+                finalText = finalWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            guard !finalText.isEmpty || !finalWords.isEmpty || !backgroundLines.isEmpty else { continue }
+            lines.append(LyricLine(
+                id: lines.count,
+                time: startSec,
+                endTime: endSec,
+                text: finalText,
+                words: finalWords,
+                translation: translation,
+                agent: singer ?? (lineIsBG ? "bg" : nil),
+                agentRole: resolvedRole,
+                backgroundLines: backgroundLines
+            ))
+        }
+
+        return finalizeOrder(lines, mergeBilingual: false)
+    }
+
+    // MARK: - LyricifyLines (`[type:LyricifyLines]` / `[startMs,endMs]text`, Line-Synced with End Times)
+
+    static func parseLyricifyLines(_ raw: String) -> [LyricLine] {
+        guard let lineRx = msLineRegex else { return [] }
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rows = normalized.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        var offsetSeconds: Double = 0.0
+        var lines: [LyricLine] = []
+        lines.reserveCapacity(rows.count)
+
+        for row in rows {
+            let trimmed = row.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.lowercased() == "[type:lyricifylines]" { continue }
+            let ns = trimmed as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            if let offMatch = lrcOffsetRegex?.firstMatch(in: trimmed, range: fullRange),
+               offMatch.numberOfRanges >= 2,
+               let offMs = Double(ns.substring(with: offMatch.range(at: 1))) {
+                offsetSeconds = offMs / 1000.0
+                continue
+            }
+            guard let m = lineRx.firstMatch(in: trimmed, range: fullRange),
+                  m.numberOfRanges >= 4,
+                  let startMs = Double(ns.substring(with: m.range(at: 1))),
+                  let endMs = Double(ns.substring(with: m.range(at: 2))) else {
+                continue
+            }
+            let body = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespaces)
+            guard !body.isEmpty else { continue }
+            let startSec = max(0, startMs / 1000.0 + offsetSeconds)
+            let endSec: Double? = endMs > startMs ? max(startSec, endMs / 1000.0 + offsetSeconds) : nil
+            lines.append(LyricLine(id: lines.count, time: startSec, endTime: endSec, text: body, words: []))
+        }
+
         return finalizeOrder(lines, mergeBilingual: true)
     }
 
@@ -5124,6 +5343,15 @@ enum PlayerCustomArtStore {
 
 // MARK: - Universal Music Lyrics API Resolver (LRCLIB · NetEase · Subsonic/Navidrome · Plain LRC)
 
+struct LRCLIBHit: Sendable, Hashable {
+    var title: String
+    var artist: String
+    var duration: Double?
+    var text: String
+    var isSynced: Bool
+    var score: Double
+}
+
 actor LRCLIBCache {
     static let shared = LRCLIBCache()
 
@@ -5132,8 +5360,15 @@ actor LRCLIBCache {
         var expiresAt: Date? // nil = positive hit; non-nil = 404 negative cache TTL
     }
 
+    private struct MultiEntry {
+        var hits: [LRCLIBHit]
+        var expiresAt: Date
+    }
+
     private var cache: [String: Entry] = [:] // key -> lyrics text (empty string = 404 negative cache)
+    private var multiCache: [String: MultiEntry] = [:]
     private static let negativeTTL: TimeInterval = 120
+    private static let multiTTL: TimeInterval = 600
 
     func get(_ key: String) -> String? {
         guard let entry = cache[key] else { return nil }
@@ -5155,12 +5390,34 @@ actor LRCLIBCache {
         cache[key] = Entry(lyrics: "", expiresAt: Date().addingTimeInterval(ttl))
     }
 
+    func getMulti(_ key: String) -> [LRCLIBHit]? {
+        guard let entry = multiCache[key] else { return nil }
+        if Date() >= entry.expiresAt {
+            multiCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.hits
+    }
+
+    func setMulti(_ key: String, hits: [LRCLIBHit]) {
+        pruneIfNeeded()
+        let ttl: TimeInterval = hits.isEmpty ? Self.negativeTTL : Self.multiTTL
+        multiCache[key] = MultiEntry(hits: hits, expiresAt: Date().addingTimeInterval(ttl))
+    }
+
     private func pruneIfNeeded() {
-        guard cache.count > 200 else { return }
         let now = Date()
-        cache = cache.filter { $0.value.expiresAt.map { $0 > now } ?? true }
         if cache.count > 200 {
-            cache.removeAll(keepingCapacity: true)
+            cache = cache.filter { $0.value.expiresAt.map { $0 > now } ?? true }
+            if cache.count > 200 {
+                cache.removeAll(keepingCapacity: true)
+            }
+        }
+        if multiCache.count > 200 {
+            multiCache = multiCache.filter { $0.value.expiresAt > now }
+            if multiCache.count > 200 {
+                multiCache.removeAll(keepingCapacity: true)
+            }
         }
     }
 }
@@ -5228,6 +5485,7 @@ enum LyricsAPIResolver {
             // 0) Prefer rich word-synced formats first (Apple Music TTML, NetEase YRC, Kugou KRC, QQ QRC, ELRC)
             for wordKey in [
                 "ttml", "data.ttml",
+                "richSyncLyrics", "data.richSyncLyrics",
                 "yrc.lyric", "data.yrc.lyric", "yrc", "data.yrc",
                 "krc", "data.krc",
                 "qrc", "data.qrc",
@@ -5237,6 +5495,10 @@ enum LyricsAPIResolver {
                 if let rich = cleanNonEmpty(value(atKeyPath: wordKey, in: dict)) {
                     return rich
                 }
+            }
+            // 0b) KPoe / LyricsPlus structured JSON (`{"lyrics": [...]}`) — return verbatim for `LyricParser.parseKPoeLyricsJSON`
+            if let kpoeLines = dict["lyrics"] as? [[String: Any]], !kpoeLines.isEmpty {
+                return rawText
             }
             // 1) LRCLIB single-track object or `data` wrapper
             if let synced = cleanNonEmpty(dict["syncedLyrics"]) ?? cleanNonEmpty(value(atKeyPath: "data.syncedLyrics", in: dict)) {
@@ -5291,6 +5553,157 @@ enum LyricsAPIResolver {
         }
 
         return nil
+    }
+
+    static func fetchMultiFromLRCLIB(
+        title: String,
+        artist: String?,
+        album: String? = nil,
+        duration: Double? = nil,
+        maxSynced: Int = 5,
+        bypassCache: Bool = false
+    ) async -> [LRCLIBHit] {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return [] }
+        let cleanArtist = MeineNativeMusicEngine.cleanArtistForLyrics(artist)
+        let durBucket = duration.map { "\(Int(($0 / 5.0).rounded() * 5))" } ?? ""
+        let cacheKey = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(durBucket)"
+        if !bypassCache, let cached = await LRCLIBCache.shared.getMulti(cacheKey) {
+            return cached
+        }
+
+        func fetchExact() async -> (hit: LRCLIBHit?, saw404: Bool, transient: Bool) {
+            guard !cleanArtist.isEmpty,
+                  var comps = URLComponents(string: "https://lrclib.net/api/get") else {
+                return (nil, false, false)
+            }
+            var q: [URLQueryItem] = [
+                URLQueryItem(name: "track_name", value: cleanTitle),
+                URLQueryItem(name: "artist_name", value: cleanArtist)
+            ]
+            if let album, !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                q.append(URLQueryItem(name: "album_name", value: album))
+            }
+            if let duration, duration > 10 {
+                q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))"))
+            }
+            comps.queryItems = q
+            guard let url = comps.url else { return (nil, false, false) }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 5.5
+            req.setValue("Meine/5.62 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { return (nil, false, true) }
+                if (200..<300).contains(http.statusCode),
+                   let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? cleanTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rArtist = (row["artistName"] as? String ?? cleanArtist).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rDur = row["duration"] as? Double
+                    if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !synced.isEmpty {
+                        let parsed = LyricParser.parseWithMode(synced)
+                        if parsed.isSynced && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
+                            return (LRCLIBHit(title: rTitle, artist: rArtist, duration: rDur, text: synced, isSynced: true, score: 200), false, false)
+                        }
+                    }
+                    if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !plain.isEmpty {
+                        return (LRCLIBHit(title: rTitle, artist: rArtist, duration: rDur, text: plain, isSynced: false, score: 150), false, false)
+                    }
+                    return (nil, false, false)
+                }
+                return http.statusCode == 404 ? (nil, true, false) : (nil, false, true)
+            } catch {
+                return (nil, false, true)
+            }
+        }
+
+        func fetchSearch() async -> (hits: [LRCLIBHit], saw404: Bool, transient: Bool) {
+            guard var searchComps = URLComponents(string: "https://lrclib.net/api/search") else {
+                return ([], false, false)
+            }
+            let qStr = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+            searchComps.queryItems = [URLQueryItem(name: "q", value: qStr)]
+            guard let sURL = searchComps.url else { return ([], false, false) }
+            var req = URLRequest(url: sURL)
+            req.timeoutInterval = 5.5
+            req.setValue("Meine/5.62 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+            MeineFastCDN.applyFastTransport(to: &req)
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { return ([], false, true) }
+                if (200..<300).contains(http.statusCode),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], !arr.isEmpty {
+                    var found: [LRCLIBHit] = []
+                    for row in arr {
+                        let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rArtist = (row["artistName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rDur = row["duration"] as? Double
+                        guard let score = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+                            targetTitle: cleanTitle,
+                            targetArtist: cleanArtist,
+                            targetDuration: duration,
+                            candidateTitle: rTitle,
+                            candidateArtist: rArtist,
+                            candidateDuration: rDur
+                        ) else { continue }
+                        if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !synced.isEmpty {
+                            let parsed = LyricParser.parseWithMode(synced)
+                            if parsed.isSynced && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
+                                found.append(LRCLIBHit(title: rTitle.isEmpty ? cleanTitle : rTitle, artist: rArtist, duration: rDur, text: synced, isSynced: true, score: score))
+                                continue
+                            }
+                        }
+                        if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !plain.isEmpty {
+                            found.append(LRCLIBHit(title: rTitle.isEmpty ? cleanTitle : rTitle, artist: rArtist, duration: rDur, text: plain, isSynced: false, score: score))
+                        }
+                    }
+                    return (found, false, false)
+                }
+                return http.statusCode == 404 ? ([], true, false) : ([], false, true)
+            } catch {
+                return ([], false, true)
+            }
+        }
+
+        async let exactTask = fetchExact()
+        async let searchTask = fetchSearch()
+        let exact = await exactTask
+        let search = await searchTask
+
+        var all = search.hits
+        if let eHit = exact.hit {
+            all.insert(eHit, at: 0)
+        }
+        all.sort { lhs, rhs in
+            if lhs.isSynced != rhs.isSynced { return lhs.isSynced }
+            return lhs.score > rhs.score
+        }
+
+        var seenHashes: Set<String> = []
+        var syncedOut: [LRCLIBHit] = []
+        var bestPlain: LRCLIBHit?
+        let cap = max(1, maxSynced)
+        for item in all {
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenHashes.insert(StableHash.sha256Hex(of: trimmed)).inserted else { continue }
+            if item.isSynced {
+                if syncedOut.count < cap {
+                    syncedOut.append(item)
+                }
+            } else if bestPlain == nil {
+                bestPlain = item
+            }
+        }
+        let result: [LRCLIBHit] = !syncedOut.isEmpty ? syncedOut : (bestPlain.map { [$0] } ?? [])
+        if !result.isEmpty || ((exact.saw404 || search.saw404) && !exact.transient && !search.transient) {
+            await LRCLIBCache.shared.setMulti(cacheKey, hits: result)
+        }
+        return result
     }
 
     static func fetchFromLRCLIB(

@@ -42,7 +42,7 @@
       "baseUrl": "https://truyendich.space",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyendich.png",
       "author": "VAAPP Plugin",
-      "description": "Truyện chữ dịch mượt mà bằng AI, cập nhật sát bản gốc Trung/Hàn.",
+      "description": "Truyện chữ dịch AI, cập nhật sát bản gốc Trung/Hàn.",
       "isNSFW": false
     },
     {
@@ -120,7 +120,7 @@
       "baseUrl": "https://apptruyenchu.app",
       "iconUrl": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/apptruyenchu.png",
       "author": "VAAPP Plugin",
-      "description": "Kho truyện chữ tổng hợp đa thể loại, tải chương mượt mà.",
+      "description": "Kho truyện chữ tổng hợp đa thể loại, tải nhanh.",
       "isNSFW": false
     },
     {

@@ -2712,10 +2712,6 @@ struct DownloadsManagerSectionView: View {
                     Text("Chưa có mục tải về")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(app.theme.inkColor)
-                    Text("Tải phim, nhạc, truyện tranh (.cbz) hoặc truyện chữ để xem offline hoặc đẩy lên kho lưu trữ liên kết.")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 36)

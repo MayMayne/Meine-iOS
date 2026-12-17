@@ -238,7 +238,7 @@ struct LiveTVHubView: View {
                 .font(.headline)
                 .foregroundStyle(app.theme.inkColor)
                 .multilineTextAlignment(.center)
-            Text("Nạp liên kết M3U, M3U8, hoặc Xtream Codes để xem kênh LIVE kèm lịch phát sóng EPG Now/Next.")
+            Text("Thêm link M3U/M3U8 hoặc Xtream.")
                 .font(.subheadline)
                 .foregroundStyle(app.theme.secondaryInkColor)
                 .multilineTextAlignment(.center)

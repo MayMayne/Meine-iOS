@@ -165,12 +165,12 @@ enum SourceEditorialPreset: String, Codable, CaseIterable, Identifiable, Sendabl
 
     var subtitle: String {
         switch self {
-        case .autoDomain: return "Bố cục đặc trưng riêng cho Phim, Anime, Truyện, Sách nói, Nhạc, Clip & TV"
+        case .autoDomain: return "Tự động theo loại nguồn"
         case .cinemaMagazine: return "Banner tiêu điểm · Top 10 số lớn · Kệ ngang · Lưới poster 2 cột"
         case .bookshelf3Col: return "Bento 1+2 tiêu điểm · Nhảy nhanh chương mới · Kệ bìa sách 3 cột"
         case .chartRanking: return "Tâm điểm BXH · Bảng xếp hạng 3 hàng vuốt ngang · Danh sách gọn"
         case .widescreen16x9: return "Thẻ ngang 16:9 chuẩn video clip & phát sóng · Lưới ngang 2 cột"
-        case .minimalPure: return "Bỏ qua kệ tiêu điểm trên, vào thẳng kho nội dung cuộn vô tận"
+        case .minimalPure: return "Vào thẳng danh sách"
         }
     }
 
@@ -1639,8 +1639,8 @@ enum MangaMaskStyle: String, CaseIterable, Identifiable, Codable, Hashable, Send
 
     var label: String {
         switch self {
-        case .tightTextFit: return "Chế độ 1: Che chữ gốc (+1–2px) & đè bản dịch"
-        case .adaptive, .cleanWhite, .translucent: return "Chế độ 2: Lấp ô thoại theo màu nền & đè bản dịch"
+        case .tightTextFit: return "Che sát chữ (+1–2px)"
+        case .adaptive, .cleanWhite, .translucent: return "Lấp ô thoại"
         }
     }
 }

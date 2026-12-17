@@ -147,6 +147,7 @@ struct AudioPlayerView: View {
     @State private var lyricFontScale: Double = 1.0
     @State private var lyricTimeOffset: Double = 0
     @State private var isSearchingAllLyricsAPIs = false
+    @State private var lastAutoSearchedLyricsTrackID: String? = nil
     @State private var lyricsSearchQuery = ""
     @State private var userPinnedLyricOptionForTrack: Bool = false
     @State private var backdropMode: AudioBackdropMode = .blurredArtwork
@@ -385,7 +386,7 @@ struct AudioPlayerView: View {
             }
 
             if showFullScreenExitHint {
-                Text("\(fsStyle.title) · Chạm màn hình để về trình phát nhạc")
+                Text("\(fsStyle.title)")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(stageInk.opacity(0.88))
                     .padding(.horizontal, 14)
@@ -855,6 +856,15 @@ struct AudioPlayerView: View {
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         case .lyricsSettings:
             DrawerChrome { lyricsSettingsDrawer }
+                .onAppear {
+                    if availableLyricOptions.count <= 1,
+                       !isSearchingAllLyricsAPIs,
+                       !isSpokenWordStage,
+                       lastAutoSearchedLyricsTrackID != current.id {
+                        lastAutoSearchedLyricsTrackID = current.id
+                        searchAllLyricsAPIsForCurrentTrack(customQuery: nil, silent: true)
+                    }
+                }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .meineSheetPresentation()
@@ -2760,7 +2770,7 @@ struct AudioPlayerView: View {
             Button {
                 activeModal = .audioMode
             } label: {
-                Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
+                Label("Chế độ nhạc", systemImage: "headphones")
             }
             Button {
                 toggleAutomix()
@@ -3836,13 +3846,7 @@ struct AudioPlayerView: View {
                             Text("Chưa có lời bài hát")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(stageSecondaryInk)
-                            if fullScreenFlow {
-                                Text(onTapBackground != nil ? "Chạm màn hình để hiện hoặc ẩn điều khiển" : "Chạm màn hình để quay lại trình phát")
-                                    .font(.caption)
-                                    .foregroundStyle(stageSecondaryInk.opacity(0.78))
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 20)
-                            } else {
+                            if !fullScreenFlow {
                                 Button {
                                     HapticTap.light()
                                     activeModal = .lyricImport
@@ -5093,14 +5097,10 @@ struct AudioPlayerView: View {
                             Image(systemName: "wand.and.stars")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(app.theme.filledAccentColor)
-                            Text("Tự động hiệu ứng theo định dạng")
+                            Text("Tự chọn hiệu ứng")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(app.theme.inkColor)
                         }
-                        Text("Tự chuyển \(bestSuggested.title) cho \(lyricFormat.precisionBadge(syncMode: lyricSyncMode))")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                 }
                 .tint(app.theme.filledAccentColor)
@@ -5391,7 +5391,7 @@ struct AudioPlayerView: View {
                             .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                     } else {
-                        Text("Hỗ trợ ảnh PNG/WebP đã tách nền (giữ nguyên độ trong suốt). Có thể thêm nhiều khung hình để chạy hoạt ảnh.")
+                        Text("Ảnh PNG/WebP tách nền.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -5872,9 +5872,6 @@ struct AudioPlayerView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Karaoke · Tắt tiếng ca sĩ")
                             .font(.subheadline.weight(.semibold))
-                        Text("Lọc giọng hát trung tâm, giữ lại beat & bass")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Toggle("", isOn: Binding(
@@ -5883,7 +5880,7 @@ struct AudioPlayerView: View {
                             HapticTap.selection()
                             engine.applyVocalRemoval(enabled: enabled)
                             if enabled && engine.isCurrentStreamHLS {
-                                app.showHUD("Luồng HLS (.m3u8) chưa hỗ trợ tách giọng trực tiếp; hãy đổi nguồn MP3/M4A.")
+                                app.showHUD("HLS chưa hỗ trợ tách giọng")
                             } else if enabled && engine.needsAutoFallbackUpgrade {
                                 triggerLocalDSPFallbackUpgrade()
                             }
@@ -6692,9 +6689,9 @@ struct AudioPlayerView: View {
         engine.applyVocalRemoval(enabled: next)
         if next {
             if engine.isCurrentStreamHLS {
-                app.showHUD("Luồng HLS (.m3u8) chưa hỗ trợ tách giọng trực tiếp; hãy đổi nguồn MP3/M4A.")
+                app.showHUD("HLS chưa hỗ trợ tách giọng")
             } else {
-                app.showHUD("Đã bật tắt tiếng ca sĩ (\(Int(engine.vocalRemovalStrength * 100))%) · Nhấn giữ để chỉnh")
+                app.showHUD("Đã tắt tiếng ca sĩ (\(Int(engine.vocalRemovalStrength * 100))%)")
                 if engine.needsAutoFallbackUpgrade {
                     triggerLocalDSPFallbackUpgrade()
                 }
@@ -6750,7 +6747,7 @@ struct AudioPlayerView: View {
             .tint(app.theme.filledAccentColor)
 
             if engine.isMonoTrackDetected {
-                Text("Bản nhạc dạng Mono — không thể tách giọng ca sĩ (chỉ hỗ trợ nhạc Stereo).")
+                Text("Nhạc Mono không tách được giọng.")
                     .font(.caption2)
                     .foregroundStyle(app.theme.warningColor)
             } else if engine.isCurrentStreamHLS {
@@ -7302,7 +7299,7 @@ struct AudioPlayerView: View {
         if let first = added.first {
             selectLyricOption(first)
         }
-        app.showHUD("Đã thêm \(added.count) định dạng lời · Có thể đổi định dạng bất cứ lúc nào")
+        app.showHUD("Đã thêm \(added.count) định dạng lời")
     }
 
     private static func normalizeLineForTranslationRemap(_ text: String) -> String {
@@ -7865,6 +7862,7 @@ struct AudioPlayerView: View {
         availableLyricOptions = []
         selectedLyricOptionID = nil
         userPinnedLyricOptionForTrack = false
+        lastAutoSearchedLyricsTrackID = nil
         parsedLines = []
         trackedActiveLineIndex = -1
         aiTranslatedLines = [:]
@@ -8309,14 +8307,18 @@ struct AudioPlayerView: View {
                         if let rawData = await Self.fetchLyricData(from: url, sourceIDKey: sid.rawValue),
                            let unwrapped = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: cfg.lyricsPath) {
                             guard !Task.isCancelled, current.id == trackID else { return }
-                            let gotWordSync = registerAPILyrics(unwrapped, idPrefix: "api-lyrics", sourceLabel: "Lyrics API")
+                            let gotWordSync = registerAPILyrics(
+                                unwrapped,
+                                idPrefix: "api-lyrics:\(up.id)",
+                                sourceLabel: (up.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? up.name! : "Lyrics API"
+                            )
                             if gotWordSync { break }
                         }
                     }
                 }
 
                 if parsedLines.isEmpty || lyricSyncMode != .wordSynced {
-                    let installedMusic = app.allInstalledMusicUpstreams()
+                    let installedMusic = app.allInstalledMusicUpstreams(includeDisabled: true)
                     let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
                         : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
                     let candidates = await MeineMusicUpstreamEngine.resolveTrackLyrics(
@@ -8361,10 +8363,18 @@ struct AudioPlayerView: View {
                     }.value
                     guard !Task.isCancelled, current.id == trackID, !parsedBatch.isEmpty else { return }
 
-                    // Batch-insert all candidates before running cross-provider fusion & single O(N) sort!
+                    // Batch-insert all candidates deduplicating by both ID and normalized raw-text SHA-256!
+                    var existingHashes = Set(availableLyricOptions.compactMap { opt -> String? in
+                        guard let raw = opt.inlineText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+                        return StableHash.sha256Hex(of: raw)
+                    })
                     for entry in parsedBatch {
                         if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == entry.option.id }) {
                             availableLyricOptions[existingIdx] = entry.option
+                        } else if let raw = entry.option.inlineText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !raw.isEmpty,
+                                  !existingHashes.insert(StableHash.sha256Hex(of: raw)).inserted {
+                            continue
                         } else {
                             availableLyricOptions.append(entry.option)
                         }
@@ -8399,69 +8409,152 @@ struct AudioPlayerView: View {
         }
     }
 
-    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs (Apple Music TTML, Paxsenix, Boidu, LRCMux, QQ QRC, NetEase YRC, LRCLIB, KuGou KRC, lrc.red…)
-    /// so the user can pick any API result directly inside the Lyrics Settings sheet (matching IMG_5168).
-    private func searchAllLyricsAPIsForCurrentTrack(customQuery: String? = nil) {
+    private static func fetchCustomUpstreamLyricsTemplates(
+        upstreams: [UpstreamDescriptor],
+        sourceIDKey: String,
+        trackID: String,
+        title: String,
+        artist: String?,
+        album: String?,
+        duration: Double?
+    ) async -> [MeineResolvedLyricCandidate] {
+        guard !upstreams.isEmpty else { return [] }
+        return await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
+            for up in upstreams {
+                let cfg = DynamicAPIConfig.parse(from: up.config)
+                guard let tpl = cfg.lyricsURL, !tpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(
+                          tpl,
+                          id: trackID,
+                          slug: trackID,
+                          title: title,
+                          artist: artist,
+                          album: album,
+                          duration: duration.map { Int($0.rounded()) }
+                      ) else { continue }
+                let upID = up.id
+                let upLabel = (up.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? up.name! : "Lyrics API"
+                let lyricsPath = cfg.lyricsPath
+                group.addTask {
+                    guard let rawData = await Self.fetchLyricData(from: url, sourceIDKey: sourceIDKey),
+                          let unwrapped = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: lyricsPath) else {
+                        return nil
+                    }
+                    let parsed = LyricParser.parseWithMode(unwrapped)
+                    guard !parsed.lines.isEmpty else { return nil }
+                    let wordSynced = parsed.syncMode == .wordSynced
+                    return MeineResolvedLyricCandidate(
+                        id: "api-lyrics:\(upID)",
+                        provider: upLabel,
+                        label: upLabel,
+                        formatRaw: parsed.format.rawValue,
+                        text: unwrapped,
+                        isWordSynced: wordSynced,
+                        hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+                        priority: wordSynced ? 95 : (parsed.isSynced ? 68 : 24)
+                    )
+                }
+            }
+            var out: [MeineResolvedLyricCandidate] = []
+            for await c in group {
+                if let c { out.append(c) }
+            }
+            return out
+        }
+    }
+
+    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs in parallel plus custom query search & upstream `lyricsURL` templates.
+    private func searchAllLyricsAPIsForCurrentTrack(customQuery: String? = nil, silent: Bool = false) {
         guard !isSearchingAllLyricsAPIs else { return }
+        if !silent {
+            MeineNativeMusicEngine.LyricsEndpointCircuitBreaker.shared.resetAll()
+        }
         let track = current
         let trackID = track.id
+        let sid = currentSourceID
+        let activeSourceUpstreams = app.source(byID: sid)?.activeUpstreams(includeNSFW: true) ?? []
         let resolvedTitle = embeddedTitle ?? track.title
         let resolvedArtist = embeddedArtist ?? track.artist
         let trackDuration: Double? = (track.duration ?? 0) > 10
             ? track.duration
             : ((engine.loadedItemID == track.id && engine.duration > 10) ? engine.duration : nil)
-        let installedMusic = app.allInstalledMusicUpstreams()
+        let installedMusic = app.allInstalledMusicUpstreams(includeDisabled: true)
         let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
             : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
         let trimmedCustom = (customQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         isSearchingAllLyricsAPIs = true
+        lastAutoSearchedLyricsTrackID = trackID
         Task { @MainActor in
             defer { isSearchingAllLyricsAPIs = false }
-            let candidates: [MeineResolvedLyricCandidate]
+            let cleanTitle = MeineNativeMusicEngine.stripTrackNoise(resolvedTitle)
+            let cleanArtist = MeineNativeMusicEngine.cleanArtistForLyrics(resolvedArtist)
+            let queryTitle: String
+            let queryArtist: String?
+            let customSearchString: String
+            let effectiveSchemeRef: String?
             if !trimmedCustom.isEmpty {
-                candidates = await MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
-                    query: trimmedCustom,
-                    installedUpstreams: installedMusic,
-                    trackDuration: trackDuration
-                )
+                let parts = trimmedCustom.components(separatedBy: " - ")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                queryTitle = parts.first ?? trimmedCustom
+                queryArtist = parts.count >= 2 ? parts.dropFirst().joined(separator: " ") : nil
+                customSearchString = trimmedCustom
+                effectiveSchemeRef = nil
             } else {
-                let strictHits = await MeineMusicUpstreamEngine.resolveTrackLyrics(
-                    title: resolvedTitle,
-                    artist: resolvedArtist,
-                    album: track.album,
-                    duration: trackDuration,
-                    trackURL: musicSchemeRef,
-                    installedUpstreams: installedMusic,
-                    includeAllStages: true
-                )
-                if strictHits.isEmpty {
-                    let fallbackQ = [MeineNativeMusicEngine.stripTrackNoise(resolvedTitle), resolvedArtist ?? ""]
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " ")
-                    candidates = await MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
-                        query: fallbackQ.isEmpty ? resolvedTitle : fallbackQ,
-                        installedUpstreams: installedMusic,
-                        trackDuration: trackDuration
-                    )
-                } else {
-                    candidates = strictHits
-                }
+                queryTitle = resolvedTitle
+                queryArtist = cleanArtist.isEmpty ? nil : cleanArtist
+                let baseT = cleanTitle.isEmpty ? resolvedTitle : cleanTitle
+                customSearchString = cleanArtist.isEmpty ? baseT : "\(baseT) - \(cleanArtist)"
+                effectiveSchemeRef = musicSchemeRef
             }
+
+            async let strictTask = MeineMusicUpstreamEngine.resolveTrackLyrics(
+                title: queryTitle,
+                artist: queryArtist,
+                album: trimmedCustom.isEmpty ? track.album : nil,
+                duration: trackDuration,
+                trackURL: effectiveSchemeRef,
+                installedUpstreams: installedMusic,
+                includeAllStages: true
+            )
+            async let customTask = MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
+                query: customSearchString,
+                installedUpstreams: installedMusic,
+                trackDuration: trackDuration
+            )
+            async let templateTask = Self.fetchCustomUpstreamLyricsTemplates(
+                upstreams: activeSourceUpstreams,
+                sourceIDKey: sid.rawValue,
+                trackID: trackID,
+                title: queryTitle,
+                artist: queryArtist,
+                album: trimmedCustom.isEmpty ? track.album : nil,
+                duration: trackDuration
+            )
+
+            let combined = (await strictTask) + (await templateTask) + (await customTask)
             guard current.id == trackID else { return }
 
             let parsedSearchBatch: [ParsedLyricBatchCandidate] = await Task.detached(priority: .userInitiated) {
                 var out: [ParsedLyricBatchCandidate] = []
-                out.reserveCapacity(candidates.count)
-                for cand in candidates {
+                out.reserveCapacity(combined.count)
+                var seenIDs: Set<String> = []
+                var seenHashes: Set<String> = []
+                for cand in combined {
+                    let trimmed = cand.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let optID = "\(cand.id):\(trackID)"
+                    let textHash = StableHash.sha256Hex(of: trimmed)
+                    guard !seenIDs.contains(optID), seenHashes.insert(textHash).inserted else { continue }
+                    seenIDs.insert(optID)
                     let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
-                    let parsed = LyricParser.parseWithMode(cand.text, formatHint: hint)
+                    let parsed = LyricParser.parseWithMode(trimmed, formatHint: hint)
                     guard !parsed.lines.isEmpty else { continue }
                     let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
                     let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
                     let opt = LyricTrackOption(
-                        id: "\(cand.id):\(trackID)",
+                        id: optID,
                         label: cand.label,
                         formatRaw: parsed.format.rawValue,
                         url: nil,
@@ -8479,10 +8572,18 @@ struct AudioPlayerView: View {
             }.value
             guard current.id == trackID else { return }
 
+            var existingHashes = Set(availableLyricOptions.compactMap { opt -> String? in
+                guard let raw = opt.inlineText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+                return StableHash.sha256Hex(of: raw)
+            })
             var added = 0
             for item in parsedSearchBatch {
                 if let existingIdx = availableLyricOptions.firstIndex(where: { $0.id == item.option.id }) {
                     availableLyricOptions[existingIdx] = item.option
+                } else if let raw = item.option.inlineText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !raw.isEmpty,
+                          !existingHashes.insert(StableHash.sha256Hex(of: raw)).inserted {
+                    continue
                 } else {
                     availableLyricOptions.append(item.option)
                     added += 1
@@ -8525,11 +8626,13 @@ struct AudioPlayerView: View {
                     )
                 }
             }
-            if candidates.isEmpty {
-                let searchedLabel = trimmedCustom.isEmpty ? MeineNativeMusicEngine.stripTrackNoise(resolvedTitle) : trimmedCustom
-                app.showHUD("Không tìm thấy lời cho \"\(searchedLabel)\"")
-            } else {
-                app.showHUD("Đã tìm thấy \(availableLyricOptions.count) bản lời từ Kho Lyrics (\(added) mới)")
+            if !silent {
+                if combined.isEmpty {
+                    let searchedLabel = trimmedCustom.isEmpty ? MeineNativeMusicEngine.stripTrackNoise(resolvedTitle) : trimmedCustom
+                    app.showHUD("Không tìm thấy lời cho \"\(searchedLabel)\"")
+                } else {
+                    app.showHUD("Đã tìm thấy \(availableLyricOptions.count) bản lời (\(added) mới)")
+                }
             }
         }
     }
@@ -8768,7 +8871,7 @@ struct AudioPlayerView: View {
                     installedUpstreams: installedMusic,
                     forceRefresh: false
                 ), let resolvedURL = MediaLocator.url(for: resolvedMusic.streamURL) else {
-                    let msg = "Không lấy được luồng phát nhạc từ plugin. Hãy thử đổi chất lượng hoặc nguồn khác."
+                    let msg = "Không lấy được luồng nhạc."
                     engine.lastPlaybackErrorMessage = msg
                     app.showHUD(msg)
                     return
@@ -10011,7 +10114,7 @@ struct AudioPlayerView: View {
         return NavigationStack {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
-                    Text("Tốc độ đọc (Giữ chuẩn cao độ giọng)")
+                    Text("Tốc độ đọc")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Text(String(format: "%.2f×", app.spokenWordPlaybackRate))
@@ -10114,7 +10217,7 @@ struct AudioPlayerView: View {
                     }
                 }
 
-                Section("Tối ưu thông minh") {
+                Section("Giọng nói") {
                     Toggle(isOn: Binding(
                         get: { app.spokenWordSmartVoiceBoost },
                         set: { next in
@@ -10123,11 +10226,8 @@ struct AudioPlayerView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Tăng giọng thông minh")
+                            Text("Tăng giọng nói")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Nâng các đoạn thoại nhỏ mà không khuếch đại tiếng xì nền khi ngừng nói")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                     }
                     .tint(app.theme.filledAccentColor)
@@ -10146,9 +10246,6 @@ struct AudioPlayerView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Rút gọn khoảng lặng dài")
                                     .font(.subheadline.weight(.semibold))
-                                Text("Lướt nhanh khoảng nghỉ dài nhưng vẫn giữ nhịp thở tự nhiên & đúng mốc thời gian")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             }
                         }
                         .tint(app.theme.filledAccentColor)
@@ -14224,7 +14321,7 @@ private struct LyricsAPICandidatePickerCard: View {
             }
 
             if options.isEmpty {
-                Text("Chưa có lời từ API — nhấn \"Tìm lời\" ở trên để quét Apple TTML, Paxsenix, LRCLIB, NetEase, KuGou…")
+                Text("Chưa có lời bài hát.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
@@ -14235,7 +14332,7 @@ private struct LyricsAPICandidatePickerCard: View {
                         let optFormat = LyricFormat(rawValue: opt.formatRaw.lowercased()) ?? .lrc
                         let optSyncMode: LyricSyncMode = opt.isWordSynced
                             ? .wordSynced
-                            : (optFormat == .plain ? .unsynced : .lineSynced)
+                            : (LyricOptionSyncModeCache.shared.syncMode(for: opt) ?? (optFormat == .plain ? .unsynced : .lineSynced))
                         Button {
                             HapticTap.selection()
                             onSelectOption(opt)

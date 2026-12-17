@@ -87,9 +87,9 @@ enum MusicWidgetStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         case .infoCard: return "Thẻ thông tin bìa album & nút điều khiển"
         case .retroDAP: return "Máy nghe nhạc kim loại có vòng xoay"
         case .compactBar: return "Thẻ gọn kèm cột sóng âm chuyển động"
-        case .lyricKaraoke: return "Quét sáng từng chữ theo nhạc (TTML/KRC/QRC)"
+        case .lyricKaraoke: return "Quét từng chữ theo nhạc"
         case .lyricThreeLine: return "3 dòng lời đồng bộ: trước · hiện tại · sau"
-        case .lyricSpotlight: return "1 dòng tiêu điểm cỡ lớn cực rõ nét"
+        case .lyricSpotlight: return "1 dòng cỡ lớn"
         case .lyricBilingual: return "Lời gốc đồng bộ kèm dòng dịch phía dưới"
         case .lyricArtSplit: return "Ảnh bìa nhỏ bên trái, lời chạy bên phải"
         }
@@ -1341,10 +1341,12 @@ private struct MusicWidgetLiveLyricsBody: View {
                 .font(.system(.subheadline, design: fontDesign).weight(.semibold))
                 .foregroundStyle(palette.primaryInkColor)
                 .lineLimit(1)
-            Text("Chạm phát để hiện lời đồng bộ")
-                .font(.system(.caption, design: fontDesign))
-                .foregroundStyle(palette.secondaryInkColor)
-                .lineLimit(2)
+            if !snapshot.title.isEmpty {
+                Text("Chưa phát nhạc")
+                    .font(.system(.caption, design: fontDesign))
+                    .foregroundStyle(palette.secondaryInkColor)
+                    .lineLimit(2)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
@@ -1456,7 +1458,7 @@ struct MusicWidgetCardView: View {
             sourceID: nil,
             item: nil,
             title: isPreviewMode ? "Blue Bird · Demo" : "Sẵn sàng phát nhạc",
-            artist: isPreviewMode ? "Meine Hi-Fi Studio" : "Chọn một bài hát để bắt đầu",
+            artist: isPreviewMode ? "Meine Hi-Fi Studio" : "Chưa phát",
             artwork: nil,
             coverURL: nil,
             isPlaying: false,
@@ -2092,7 +2094,7 @@ struct MusicWidgetHomeShelfView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "plus.circle.fill")
                             .foregroundStyle(accent)
-                        Text("Thêm Widget Âm Nhạc (Đĩa CD · Cassette · Lời đồng bộ)")
+                        Text("Thêm Widget âm nhạc")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
@@ -2261,7 +2263,7 @@ struct MusicWidgetStudioSheet: View {
                             let msg = app.forceWidgetSyncNow()
                             app.showHUD(msg)
                         } label: {
-                            Label("Đồng bộ bài hát hiện tại ra Widget ngay", systemImage: "arrow.triangle.2.circlepath")
+                            Label("Đồng bộ ra Widget", systemImage: "arrow.triangle.2.circlepath")
                                 .font(.subheadline.weight(.semibold))
                         }
                     }
@@ -2399,13 +2401,13 @@ struct MusicWidgetStudioSheet: View {
                         }
                         if draft.family == .musicCard {
                             Toggle("Nút điều khiển nhạc", isOn: $draft.showControls)
-                            Toggle("Nhãn chất lượng (320k/FLAC)", isOn: $draft.showQualityBadge)
+                            Toggle("Nhãn chất lượng", isOn: $draft.showQualityBadge)
                         }
                         if draft.size != .small || draft.family == .musicCard {
                             Toggle("Thanh tiến độ bài hát", isOn: $draft.showProgress)
                         }
                         if draft.style.supportsSpinAnimation {
-                            Toggle("Hiệu ứng xoay đĩa / cuộn băng", isOn: $draft.animateSpin)
+                            Toggle("Xoay đĩa / cuộn băng", isOn: $draft.animateSpin)
                         }
                         if draft.family == .timeSyncedLyrics && !draft.style.requiresTranslation {
                             Toggle("Hiện bản dịch song ngữ", isOn: $draft.showTranslation)

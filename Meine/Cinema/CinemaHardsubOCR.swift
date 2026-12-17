@@ -1808,9 +1808,9 @@ final class CinemaHardsubOCREngine {
             if Task.isCancelled {
                 self.statusMessage = "Đã dừng quét Hardsub (\(extracted.count) câu)."
             } else if extracted.isEmpty {
-                self.statusMessage = "Không phát hiện phụ đề cứng trong vùng \(zone.title). Hãy thử vùng rộng hơn hoặc dùng Quét trực tiếp."
+                self.statusMessage = "Không thấy phụ đề trong vùng \(zone.title)."
             } else {
-                self.statusMessage = "Đã trích xuất \(extracted.count) câu SRT từ Hardsub — có thể dịch AI hoặc chỉnh sửa tay."
+                self.statusMessage = "Đã tạo \(extracted.count) câu SRT."
                 onComplete(extracted)
             }
         }
@@ -1949,7 +1949,7 @@ struct CinemaSubtitleEditorSheet: View {
                     ContentUnavailableView {
                         Label("Chưa có dòng phụ đề SRT", systemImage: "captions.bubble")
                     } description: {
-                        Text("Nạp tệp SRT, quét Hardsub OCR, hoặc chạm \"Thêm câu\" để tự tạo phụ đề.")
+                        Text("Nạp SRT hoặc quét Hardsub.")
                     } actions: {
                         Button("Thêm câu tại \(TimeCodes.format(currentPlaybackSeconds))") {
                             addCueAtCurrentTime()

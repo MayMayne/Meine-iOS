@@ -242,7 +242,7 @@ struct SourceManagerView: View {
 
             Section {
                 Toggle(isOn: $autoImportClipboardOnForeground) {
-                    Label("Tự động nạp nguồn từ bộ nhớ tạm khi mở ứng dụng", systemImage: "clipboard.fill")
+                    Label("Tự nạp từ bộ nhớ tạm", systemImage: "clipboard.fill")
                 }
                 .tint(app.theme.filledAccentColor)
 
@@ -264,8 +264,6 @@ struct SourceManagerView: View {
                 .disabled(pastingClipboard)
             } header: {
                 Text("Bộ nhớ tạm")
-            } footer: {
-                Text("Mẹo: Mở Cài đặt › Meine › Dán từ ứng dụng khác › Cho phép để iOS tự động nạp mượt mà không hiện hộp thoại hỏi lại.")
             }
 
             Section("Nguồn") {
@@ -404,8 +402,6 @@ struct SourceManagerView: View {
                 }
             } header: {
                 Text("Quản lý tất cả nguồn (\(app.sources.count))")
-            } footer: {
-                Text("Bật/tắt 18+, đổi link hoặc xoá trang không dùng.")
             }
 
             if !app.localBookmarks.isEmpty {
@@ -936,7 +932,7 @@ struct SourceDetailManagementView: View {
             }
             Button("Hủy", role: .cancel) {}
         } message: {
-            Text("Dán tên miền hoặc URL mới để thay thế link cũ mà không cần đợi chủ nguồn.")
+            Text("Nhập tên miền hoặc URL mới.")
         }
         .alert(passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu nguồn", isPresented: $showPasswordAlert) {
             SecureField("Nhập mật khẩu", text: $passwordDraft)
@@ -1129,7 +1125,7 @@ struct SourceDetailManagementView: View {
                 }
 
                 Toggle(
-                    "Tạm dừng nguồn (ẩn khỏi Trang chủ)",
+                    "Tạm dừng nguồn",
                     isOn: Binding(
                         get: { runtime.isPaused },
                         set: { paused in
@@ -1158,8 +1154,8 @@ struct SourceDetailManagementView: View {
                                 .font(.subheadline.weight(.semibold))
                             Text(
                                 googleDriveSignedIn
-                                    ? "Phiên đăng nhập được lưu riêng trong Keychain để vượt giới hạn lượt tải 24 giờ."
-                                    : "Đăng nhập tài khoản Google để giảm tối đa lỗi giới hạn tải 24 giờ cho tệp lớn."
+                                    ? "Lưu trong Keychain · tăng hạn mức 24 giờ."
+                                    : "Đăng nhập để tăng hạn mức tải 24 giờ."
                             )
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1906,7 +1902,7 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
 
-                    Toggle("Lọc quảng cáo HLS tự động (VOD)", isOn: $app.cinemaHLSAdBlockEnabled)
+                    Toggle("Lọc quảng cáo HLS", isOn: $app.cinemaHLSAdBlockEnabled)
                         .tint(app.theme.filledAccentColor)
 
                     Toggle("Tự bỏ qua Intro & chuyển tập", isOn: $app.cinemaDefaults.smartSkipEnabled)
@@ -1974,8 +1970,6 @@ struct PlayerReaderSettingsView: View {
                     }
                 } header: {
                     Label("Trình phát Phim & IPTV", systemImage: "film.stack")
-                } footer: {
-                    Text("Tự động áp dụng mỗi khi mở phim hoặc chuyển kênh IPTV trực tiếp.")
                 }
 
                 Section {
@@ -2119,7 +2113,7 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("Dùng chung cho nguồn torrent / magnet và Stremio / Nuvio P2P. Mật khẩu mã hoá trong Keychain.")
+                    Text("Dùng cho torrent, magnet và Stremio.")
                 }
             }
 
@@ -2152,7 +2146,7 @@ struct PlayerReaderSettingsView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("Chuyển bài mượt (Crossfade)")
+                            Text("Crossfade")
                             Spacer()
                             Text(app.audioCrossfade <= 0.1 ? "Tắt" : "\(Int(app.audioCrossfade)) giây")
                                 .font(.caption.monospacedDigit())
@@ -2162,13 +2156,13 @@ struct PlayerReaderSettingsView: View {
                             .tint(app.theme.filledAccentColor)
                     }
 
-                    Toggle("Phát liền mạch (Gapless)", isOn: $app.audioGaplessEnabled)
+                    Toggle("Phát liên tục (Gapless)", isOn: $app.audioGaplessEnabled)
                         .tint(app.theme.filledAccentColor)
 
-                    Toggle("Cân bằng âm lượng (ReplayGain)", isOn: $app.audioReplayGainEnabled)
+                    Toggle("Cân bằng âm lượng", isOn: $app.audioReplayGainEnabled)
                         .tint(app.theme.filledAccentColor)
 
-                    Toggle("AutoMix chuyển nhịp thông minh", isOn: $app.audioAutomixEnabled)
+                    Toggle("AutoMix", isOn: $app.audioAutomixEnabled)
                         .tint(app.theme.filledAccentColor)
 
                     DisclosureGroup("Tuỳ chỉnh lời bài hát") {
@@ -2263,9 +2257,9 @@ struct PlayerReaderSettingsView: View {
                                 .tint(app.theme.filledAccentColor)
                         }
 
-                        Toggle("Đảo màu thông minh ban đêm", isOn: $app.mangaReaderDefaults.smartInvert)
+                        Toggle("Đảo màu ban đêm", isOn: $app.mangaReaderDefaults.smartInvert)
                             .tint(app.theme.filledAccentColor)
-                        Toggle("Làm nét ảnh truyện (Unsharp)", isOn: $app.mangaReaderDefaults.enhanceUnsharp)
+                        Toggle("Làm nét ảnh", isOn: $app.mangaReaderDefaults.enhanceUnsharp)
                             .tint(app.theme.filledAccentColor)
                         Toggle("Tự cắt viền trắng", isOn: $app.mangaReaderDefaults.autoCrop)
                             .tint(app.theme.filledAccentColor)
@@ -2293,12 +2287,12 @@ struct PlayerReaderSettingsView: View {
                         .tint(app.theme.filledAccentColor)
 
                     Picker("Bộ dịch mặc định", selection: $app.mangaTranslationSettings.backendRaw) {
-                        Text("AI Gateway (theo bối cảnh & bảng tên)").tag("aiGateway")
-                        Text("Google Dịch miễn phí (nhanh)").tag("googleFree")
+                        Text("AI Gateway").tag("aiGateway")
+                        Text("Google Dịch").tag("googleFree")
                     }
 
                     Picker("Tốc độ nhận diện OCR", selection: $app.mangaTranslationSettings.ocrSpeedRaw) {
-                        Text("Chuẩn xác (Khuyên dùng)").tag("accurate")
+                        Text("Chuẩn xác").tag("accurate")
                         Text("Siêu tốc").tag("fast")
                     }
 
@@ -2357,8 +2351,6 @@ struct PlayerReaderSettingsView: View {
                     }
                 } header: {
                     Label("Dịch Truyện tranh OCR & Font AI", systemImage: "character.bubble")
-                } footer: {
-                    Text("Chế độ Che sát chữ +1–2px chỉ phủ gọn đúng vùng chữ OCR mà không làm mất tranh nền.")
                 }
             }
 
@@ -2377,7 +2369,7 @@ struct PlayerReaderSettingsView: View {
                             .tint(app.theme.filledAccentColor)
                     }
 
-                    Toggle("Lật trang ngang (tắt = Cuộn liên tục Wattpad)", isOn: $app.novelReaderDefaults.pageMode)
+                    Toggle("Lật trang ngang", isOn: $app.novelReaderDefaults.pageMode)
                         .tint(app.theme.filledAccentColor)
 
                     Picker("Công cụ dịch mặc định", selection: $app.novelReaderDefaults.translateEngineRaw) {
@@ -2475,8 +2467,6 @@ struct PlayerReaderSettingsView: View {
                 } label: {
                     Label("Khôi phục mặc định tất cả trình phát", systemImage: "arrow.counterclockwise")
                 }
-            } footer: {
-                Text("Mọi thay đổi tự động lưu tức thì. Chọn AI mặc định và TTS tại mục AI & Giọng nói.")
             }
         }
         .scrollContentBackground(.hidden)
@@ -2741,12 +2731,6 @@ struct LinkedStorageSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                Text("Liên kết Google Drive, OneDrive, Dropbox, PikPak (hỗ trợ Torrent), Yandex Disk, pCloud, Nextcloud, WebDAV, Alist/OpenList (MEGA/TeraBox), S3/R2 hoặc Thư mục máy để xem trực tuyến và tự động đồng bộ tải về. Mọi mật khẩu & khóa OAuth được mã hóa an toàn trong iOS Keychain.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             if !app.linkedStorageProfiles.isEmpty {
                 Section("Kho đang liên kết (\(app.linkedStorageProfiles.count))") {
                     ForEach(app.linkedStorageProfiles) { profile in
@@ -2912,9 +2896,6 @@ struct LinkedStorageSettingsView: View {
                             .autocorrectionDisabled()
 
                     case .yandexDisk:
-                        Text("Hỗ trợ cả WebDAV (Mật khẩu ứng dụng từ id.yandex.com) hoặc REST API (OAuth Token).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                         TextField("Endpoint (mặc định: https://webdav.yandex.com)", text: $draftEndpoint)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
@@ -3002,11 +2983,6 @@ struct LinkedStorageSettingsView: View {
                         SecureField("Hoặc Bearer Token (tuỳ chọn)", text: $draftToken)
 
                     case .alist, .megaAlist:
-                        if draftKind == .megaAlist {
-                            Text("Kết nối MEGA, TeraBox, Baidu, 115, Quark… an toàn & tốc độ cao thông qua cầu nối Alist / OpenList tự lưu trữ.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
                         TextField("URL Alist / OpenList (VD: https://drive.example.com)", text: $draftEndpoint)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
@@ -3046,7 +3022,7 @@ struct LinkedStorageSettingsView: View {
                     }
 
                     if editingProfileID != nil {
-                        Text("Mẹo: Để trống mật khẩu/token nếu muốn giữ nguyên khóa cũ đã lưu trong Keychain.")
+                        Text("Để trống để giữ mật khẩu cũ.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -3231,26 +3207,26 @@ struct LinkedStorageSettingsView: View {
     private func saveDraftProfile() {
         let (profile, secret) = buildDraft()
         if profile.kind.requiresEndpoint, (profile.endpointURL ?? "").isEmpty {
-            testFeedback = (false, "Vui lòng nhập URL máy chủ kho lưu trữ.")
+            testFeedback = (false, "Nhập URL máy chủ.")
             return
         }
         if profile.kind == .localBookmark, profile.bookmarkBase64 == nil {
-            testFeedback = (false, "Vui lòng chọn một thư mục trong Tệp trước khi lưu.")
+            testFeedback = (false, "Chọn một thư mục.")
             return
         }
         if profile.kind == .s3 {
             if (profile.bucket ?? "").isEmpty {
-                testFeedback = (false, "Vui lòng nhập tên Bucket S3/R2.")
+                testFeedback = (false, "Nhập tên Bucket.")
                 return
             }
             if (secret.accessKeyID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || (secret.secretAccessKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                testFeedback = (false, "Vui lòng nhập Access Key ID và Secret Access Key.")
+                testFeedback = (false, "Nhập Access Key và Secret Key.")
                 return
             }
         }
         if profile.kind == .pikpak && !PikPakAuthSession.shared.hasSignedInSession {
-            testFeedback = (false, "Vui lòng nhấn Đăng nhập PikPak trước khi lưu.")
+            testFeedback = (false, "Cần đăng nhập PikPak.")
             return
         }
         app.saveLinkedStorageProfile(profile, secret: secret, activate: true)
@@ -3315,7 +3291,7 @@ struct BackupRestoreView: View {
             } header: {
                 Text("Bảo vệ bản sao lưu (AES-256-GCM · 600k vòng)")
             } footer: {
-                Text("Kho riêng tư chỉ được đóng gói vào bản sao lưu khi bạn đã mở khóa Kho riêng trước đó.")
+                Text("Chỉ sao lưu Kho riêng tư khi đã mở khóa.")
             }
 
             Section {
@@ -3367,14 +3343,12 @@ struct BackupRestoreView: View {
                 if let data = incomingData { restore(data, merge: false) }
             }
             Button("Hủy", role: .cancel) { incomingData = nil }
-        } message: {
-            Text("Hãy đảm bảo bạn đã nhập đúng mã PIN sao lưu ở phía trên trước khi chọn.")
         }
     }
 
     private func exportNow() {
         guard pin.count >= 6 else {
-            app.showError("Mã PIN sao lưu cần tối thiểu 6 ký tự để đảm bảo an toàn.")
+            app.showError("Mã PIN tối thiểu 6 ký tự.")
             return
         }
         do {

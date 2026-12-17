@@ -810,7 +810,7 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
             if LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
                 installedRows.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "Đã tải · 22kHz Offline"))
             } else {
-                downloadableRows.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "Bấm tải ~64 MB · Offline"))
+                downloadableRows.append(AIVoicePreset(id: v.id, name: shortName, subtitle: "~64 MB · Offline"))
             }
         }
         return installedRows + downloadableRows
@@ -859,7 +859,7 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
         case .gemini, .antigravity:
             return [
                 AIVoicePreset(id: "Kore", name: "Kore", subtitle: "Nữ · Rõ ràng, cân bằng"),
-                AIVoicePreset(id: "Puck", name: "Puck", subtitle: "Nam · Tự nhiên, linh hoạt"),
+                AIVoicePreset(id: "Puck", name: "Puck", subtitle: "Nam · Tự nhiên"),
                 AIVoicePreset(id: "Zephyr", name: "Zephyr", subtitle: "Nữ · Sáng và nhẹ"),
                 AIVoicePreset(id: "Aoede", name: "Aoede", subtitle: "Nữ · Kể chuyện êm"),
                 AIVoicePreset(id: "Charon", name: "Charon", subtitle: "Nam · Trầm ấm"),

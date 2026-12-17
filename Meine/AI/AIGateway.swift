@@ -120,7 +120,7 @@ enum AIGatewayError: Error, LocalizedError, Equatable {
     var hudText: String {
         switch self {
         case .rateLimited(let code):
-            return "Hết hạn ngạch API (HTTP \(code)). Đã dừng ngay — hãy đổi provider thủ công hoặc kiểm tra hạn mức."
+            return "Hết hạn ngạch API (HTTP \(code)). Đổi provider hoặc kiểm tra hạn mức."
         case .unauthorized(let code):
             return "API key không hợp lệ hoặc hết quyền truy cập (HTTP \(code))."
         case .httpError(_, let message):
@@ -696,7 +696,7 @@ actor AIGatewayClient {
         if let urlErr = error as? URLError {
             switch urlErr.code {
             case .timedOut:
-                return "Hết thời gian chờ phản hồi từ \(host) (URLError \(urlErr.errorCode)). Hãy thử lại hoặc thu gọn số khung."
+                return "Hết thời gian chờ phản hồi từ \(host) (URLError \(urlErr.errorCode)). Thử lại hoặc giảm số khung."
             case .notConnectedToInternet, .dataNotAllowed:
                 return "Thiết bị đang mất kết nối mạng khi gửi tới \(host)."
             case .cannotFindHost, .dnsLookupFailed:
@@ -900,7 +900,7 @@ actor AIGatewayClient {
         }
 
         if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
-            throw AIGatewayError.transport("Model hiện tại (\(cfg.model)) là model giọng nói (TTS), không dùng để dịch chữ. Hãy chọn model văn bản trong AI Gateway.")
+            throw AIGatewayError.transport("Model \(cfg.model) là TTS, không dùng để dịch chữ. Chọn model văn bản trong AI Gateway.")
         }
 
         let prompts = Self.buildMangaTranslationPrompts(
@@ -1874,7 +1874,7 @@ actor AIGatewayClient {
         guard !lines.isEmpty else { return [] }
         let cfg = overrideConfig ?? config
         if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
-            throw AIGatewayError.transport("Model hiện tại là model giọng nói (TTS). Vui lòng chọn model văn bản trong AI & Giọng nói để dịch lời.")
+            throw AIGatewayError.transport("Model hiện tại là TTS. Chọn model văn bản trong AI & Giọng nói để dịch lời.")
         }
         let metaArtist = artist?.isEmpty == false ? " — \(artist!)" : ""
         let ctx = StoryAIContext(
@@ -2702,7 +2702,7 @@ actor AIGatewayClient {
         if path.hasSuffix("/") { path.removeLast() }
         switch cfg.provider {
         case .antigravity:
-            throw AIGatewayError.transport("Antigravity hiện chỉ hỗ trợ dịch văn bản. Hãy chọn Gemini, OpenAI, ElevenLabs hoặc Giọng máy để đọc truyện.")
+            throw AIGatewayError.transport("Antigravity chỉ hỗ trợ dịch văn bản. Chọn Gemini, OpenAI, ElevenLabs hoặc Giọng máy.")
         case .gemini:
             let m = Self.normalizedGeminiModelID(cfg.model)
             let speechModel = AIModelCapability.classify(modelID: m, providerKind: .gemini) == .speech && !m.isEmpty

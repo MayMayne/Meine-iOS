@@ -87,7 +87,7 @@ enum LocalAIModelCatalog {
         let vieNeuPack = LocalAIModelPack(
             id: "vieneu-tts-v3-nano",
             name: "VieNeu-TTS v3 Nano (ONNX)",
-            subtitle: "11 giọng tiếng Việt tự nhiên · 24kHz Flow-Matching · Chạy offline hoàn toàn",
+            subtitle: "11 giọng Việt · 24kHz · Offline",
             category: .tts,
             engineLabel: "ONNX · 24kHz",
             licenseOrSource: "pnnbao-ump/VieNeu-TTS-v3-Nano",
@@ -105,7 +105,7 @@ enum LocalAIModelCatalog {
         let ttsvnStarterPack = LocalAIModelPack(
             id: "ttsvn-vi-starter",
             name: "TTSVN Giọng Việt Chọn Lọc (ONNX)",
-            subtitle: "2 giọng thuyết minh kinh điển: Việt Thảo & Ngọc Huyền (có thể tải lẻ từng giọng bên dưới)",
+            subtitle: "Việt Thảo & Ngọc Huyền",
             category: .tts,
             engineLabel: "Piper/VITS ONNX · 22kHz",
             licenseOrSource: "dinhphuongvn/ttsvn",
@@ -137,8 +137,8 @@ enum LocalAIModelCatalog {
 
         let sileroPack = LocalAIModelPack(
             id: "silero-vad-onnx",
-            name: "Silero VAD (Cắt khoảng lặng thông minh)",
-            subtitle: "Phát hiện đoạn có tiếng người trước khi đẩy vào STT — giảm 60% tải CPU",
+            name: "Silero VAD (Lọc khoảng lặng)",
+            subtitle: "Lọc giọng nói trước STT",
             category: .vadAudio,
             engineLabel: "ONNX · 2.2 MB",
             licenseOrSource: "snakers4/silero-vad",
@@ -156,7 +156,7 @@ enum LocalAIModelCatalog {
         let genderPack = LocalAIModelPack(
             id: "voice-gender-q8",
             name: "Phân loại Giới tính Giọng nói (q8)",
-            subtitle: "Tự động phân biệt giọng Nam/Nữ trong phim để gán giọng thuyết minh khớp nhân vật",
+            subtitle: "Phân biệt giọng Nam/Nữ",
             category: .vadAudio,
             engineLabel: "ONNX q8 · 15.8 MB",
             licenseOrSource: "Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8",
@@ -202,7 +202,7 @@ enum LocalAIModelCatalog {
         let samplesPack = LocalAIModelPack(
             id: "vax-voice-samples",
             name: "Bộ 200 Mẫu Giọng Nghe Thử (MP3)",
-            subtitle: "Nghe thử nhanh chất giọng thuyết minh trực tiếp trong ứng dụng",
+            subtitle: "Mẫu MP3 nghe thử",
             category: .samples,
             engineLabel: "Audio Pack · 9.6 MB",
             licenseOrSource: "youngbi/vaxapp",
@@ -717,7 +717,7 @@ struct LocalAIModelsView: View {
                                 if let err = manager.lastErrorByVoice[voice.id] {
                                     Text(err).font(.caption2).foregroundStyle(.red)
                                 } else {
-                                    Text(installed ? "Đã tải · Sẵn sàng đọc truyện & thuyết minh phim" : "63.5 MB · Piper VITS 22kHz")
+                                    Text(installed ? "Đã tải" : "63.5 MB · Piper VITS 22kHz")
                                         .font(.caption2)
                                         .foregroundStyle(installed ? app.theme.successColor : .secondary)
                                 }

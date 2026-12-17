@@ -27,7 +27,7 @@ enum LocalSourceTemplate: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .musicLossless: return "MP3/M4A/FLAC/WAV · Tự ghép .lrc/.yrc/.krc/.qrc/.ttml & bìa"
         case .mangaShelf: return "CBZ/ZIP/Ảnh · Lưới 3 cột đọc trực tiếp không giải nén"
-        case .novelLibrary: return "EPUB/TXT · Tách chương thông minh + dịch AI theo thể loại"
+        case .novelLibrary: return "EPUB/TXT · Tự tách chương"
         case .cinemaVault: return "MP4/MKV/MOV · Tự gom tập SxxEyy & phụ đề ASS/SRT"
         case .universalPersonal: return "Gom toàn bộ nhạc, truyện, phim trong cùng thư mục"
         }
@@ -353,7 +353,7 @@ enum MeineSourceMarkdownGuide {
     - `workGrid`: Lưới tác phẩm tự động gom bộ (`columns`, `kind`, `tag`, `limit`).
     - `continueRail`: Dải tiếp tục xem/đọc từ lịch sử của nguồn (`title`).
     - `customBanner`: Banner quảng bá tùy biến màu/ảnh/chữ (`title`, `subtitle`, `imageURL`, `accentHex`, `actionItemID`).
-    - `genreStrip`: Dải thể loại bấm để lọc tức thì (`genres`).
+    - `genreStrip`: Dải lọc theo thể loại (`genres`).
     - Cùng toàn bộ khối SDUI v1 (`vStack`, `hStack`, `heroCarousel`, `deckCarousel`, `trackList`, `editorialHeader`, `sectionHeader`, `statBar`, `segmentedPills`, `parallaxBanner`, `glassCard`, `grid`, `mediaCard`, `divider`).
 
     ```json
@@ -1183,11 +1183,6 @@ struct SourceImportSheet: View {
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                     }
 
-                    Text("Mẹo: Chạm vào thư mục để mở bên trong rồi bấm Mở ở góc phải, hoặc nén thư mục thành .ZIP để nhập ngay 1 chạm.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
                     HStack(spacing: 10) {
                         Button {
                             HapticTap.light()
@@ -1417,7 +1412,7 @@ struct SourceImportSheet: View {
                     index: 1,
                     icon: "network",
                     title: "1. Nguồn REST API / Cloud R2 / S3 / WebDAV",
-                    summary: "Đặt tệp JSON lên GitHub Gist, Cloudflare Pages, R2, S3 hoặc VPS bất kỳ. Hỗ trợ HTTP Range tua tức thì, nhiều mirror dự phòng và nhiều định dạng lời nhạc song song.",
+                    summary: "Lưu JSON trên Gist, R2, S3 hoặc VPS.",
                     codeTitle: "source.json (REST / Direct Storage)",
                     code: MeineSourceMarkdownGuide.sampleStarterJSON
                 )
@@ -1425,7 +1420,7 @@ struct SourceImportSheet: View {
                 guideSectionCard(
                     index: 2,
                     icon: "globe",
-                    title: "2. Nguồn Web HTML Scraper (không cần API)",
+                    title: "2. HTML Scraper",
                     summary: "Khai báo upstream loại \"scraper\" kèm biểu thức regex để trích xuất tiêu đề và liên kết trực tiếp từ trang web bất kỳ.",
                     codeTitle: "scraper-source.json",
                     code: """
@@ -1453,10 +1448,8 @@ struct SourceImportSheet: View {
                     icon: "externaldrive.badge.icloud",
                     title: "3. 13 Dịch vụ Cloud Drive, NAS WebDAV, Alist & S3",
                     summary: """
-                    • Hỗ trợ tự nhận diện 13 nền tảng lưu trữ: Google Drive, OneDrive / SharePoint, Dropbox, WebDAV / NAS (Synology, QNAP, InfiniCLOUD, Koofr, TeraCloud), Nextcloud / OwnCloud, Alist / OpenList, S3 / Cloudflare R2 / Backblaze B2 / MinIO, HTTP Autoindex, pCloud, Pixeldrain, Gofile, Yandex Disk và MediaFire.
-                    • Tự giữ nguyên cấu trúc thư mục con thành từng tác phẩm/phim riêng biệt + hỗ trợ kho Keiyoushi/Mihon (`index.pb`) và Stremio Addon (`manifest.json`).
-                    • Ghép lời tự động: Đặt trùng tên file nhạc (`Song.flac` + `Song.yrc` / `Song.ttml` / `Song.vi.lrc`). Hỗ trợ LRC, ELRC, YRC, KRC, QRC, TTML, ASS, SRT.
-                    • Các mã `kind` hợp lệ trong JSON: `googleDrivePublic`, `oneDrive`, `dropbox`, `webdav`, `nextcloud`, `alist`, `s3Public`, `httpIndex`, `pcloud`, `pixeldrain`, `gofile`, `yandexDisk`, `mediaFire`.
+                    • Ghép lời theo tên tệp (`Song.flac` + `.lrc`/`.elrc`/`.yrc`/`.krc`/`.qrc`/`.ttml`/`.ass`/`.srt`); giữ thư mục con, hỗ trợ `index.pb` và `manifest.json`.
+                    • Mã `kind`: `googleDrivePublic`, `oneDrive`, `dropbox`, `webdav`, `nextcloud`, `alist`, `s3Public`, `httpIndex`, `pcloud`, `pixeldrain`, `gofile`, `yandexDisk`, `mediaFire`.
                     """,
                     codeTitle: "cloud-source.json (WebDAV / Alist / S3 / OneDrive)",
                     code: """
@@ -2284,7 +2277,7 @@ struct SourceImportSheet: View {
                                         .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
                                 }
                             }
-                            Text("Hỗ trợ dán 1 link hoặc cả đoạn văn chứa nhiều link JSON/YAML, Meine, Nhạc, vBook, Mihon, Stremio, OPDS, M3U, Xtream, RSS, Cloud.")
+                            Text("JSON, YAML, vBook, Mihon, Stremio, M3U, Cloud.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2467,7 +2460,7 @@ struct SourceImportSheet: View {
                         Text("Kho nguồn tiện ích (JSON / PB)")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text("Dán URL kho nguồn bên thứ ba (index.json, index.pb hoặc tachiyomi://) để tự duyệt và chọn trang bạn muốn cài.")
+                    Text("index.json, index.pb hoặc tachiyomi://")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2991,7 +2984,7 @@ struct SourceImportSheet: View {
                                 }
                             }
 
-                            Text("Hỗ trợ 13 dịch vụ: Google Drive, OneDrive, Dropbox, WebDAV/NAS, Nextcloud, Alist, S3/R2, HTTP Index, pCloud, Pixeldrain, Gofile, Yandex Disk, MediaFire.")
+                            Text("Google Drive, OneDrive, Dropbox, WebDAV, Alist, S3/R2…")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -3901,7 +3894,7 @@ struct SourceImportSheet: View {
         let creds = currentCloudCredentials()
         guard let detection = await resolveCloudDetection(raw: raw, creds: creds) else {
             cloudTestSucceeded = false
-            cloudTestSummary = "Không tự nhận diện được máy chủ. Hãy chọn thủ công dịch vụ (WebDAV / Alist / S3 / HTTP Index…) ở góc trên và nhập thông tin xác thực nếu cần."
+            cloudTestSummary = "Không nhận diện được máy chủ. Chọn dịch vụ thủ công."
             return
         }
 
@@ -3930,7 +3923,7 @@ struct SourceImportSheet: View {
             cloudTestSucceeded = true
             cloudPreviewItems = fetched.items
             let sample = fetched.items.prefix(3).map(\.title).joined(separator: ", ")
-            cloudTestSummary = "\(detection.kind.displayName): Tìm thấy \(fetched.items.count) mục (\(sample)). Bấm Tạo nguồn để hiển thị ngay lập tức!"
+            cloudTestSummary = "\(detection.kind.displayName): Tìm thấy \(fetched.items.count) mục (\(sample))."
         }
     }
 
@@ -3990,7 +3983,7 @@ struct SourceImportSheet: View {
                 _ = await runHeadlessBatchImport(candidates: candidates)
                 return
             }
-            inlineError = "Không nhận diện được liên kết Cloud/NAS. Hãy chọn đúng dịch vụ ở góc trên hoặc kiểm tra lại URL."
+            inlineError = "Liên kết Cloud/NAS không hợp lệ."
             return
         }
         let manifest = CloudDriveDetector.makeManifest(
@@ -4193,7 +4186,7 @@ struct SourceImportSheet: View {
         rawLargeJSONPayload = text
         let kb = max(1, text.utf8.count / 1024)
         let preview = String(trimmed.prefix(1_200))
-        jsonText = "// Đã dán trọn vẹn \(kb) KB dữ liệu nguồn — nhấn \"Nạp nguồn\" để xử lý ngay.\n\n\(preview)\n…"
+        jsonText = "// Đã dán \(kb) KB.\n\n\(preview)\n…"
     }
 
     private func paste() {
@@ -5461,9 +5454,6 @@ struct HentaiParkRepoBrowserSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Hiển thị nguồn 18+ (NSFW)")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Các nguồn 18+ luôn được tách riêng vào gói Hentai-Park, không gộp chung nguồn an toàn.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
                     }
                     .tint(Color(hex: "#EC4899"))
@@ -5472,9 +5462,6 @@ struct HentaiParkRepoBrowserSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Khóa gói nguồn bằng FaceID / Mật khẩu")
                                 .font(.subheadline.weight(.medium))
-                            Text("Ẩn khỏi trang chủ cho đến khi bạn mở khóa trong Kho riêng tư.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
                     }
                     .tint(app.theme.filledAccentColor)
@@ -5813,9 +5800,6 @@ struct VaxRepoBrowserSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Hiển thị nguồn 18+ (NSFW)")
                                     .font(.subheadline.weight(.semibold))
-                                Text("Mặc định ẩn nguồn 18+; chỉ hiện khi bạn chủ động bật.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
                             }
                         }
                         .tint(Color(hex: repo.category.accentHex))
@@ -6049,13 +6033,13 @@ struct MeineMusicRepoBrowserSheet: View {
                                 Text("Gói Nhạc Chuẩn (\(recommendedList.count) nguồn)")
                                     .font(.subheadline.weight(.bold))
                             }
-                            Text("Tự động cài đặt SoundCloud, Audius 320k, Deezer, NetEase & các nguồn nhạc đã kiểm thử. API lời bài hát (Apple TTML, Paxsenix, LRCLIB, KuGou…) được tự động tích hợp sẵn trong trình phát nhạc.")
+                            Text("Gồm SoundCloud, Audius, Deezer, NetEase… kèm lời tự động.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Button {
                                 install(entries: recommendedList, closeAfter: true)
                             } label: {
-                                Label("Cài gói Nhạc Chuẩn (1 chạm)", systemImage: "arrow.down.circle.fill")
+                                Label("Cài gói Nhạc Chuẩn", systemImage: "arrow.down.circle.fill")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(MeineButtonStyle(.primary, fullWidth: true, compact: true))

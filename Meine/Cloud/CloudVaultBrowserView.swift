@@ -117,7 +117,7 @@ struct CloudVaultBrowserView: View {
         .sheet(isPresented: $showPikPakSignIn) {
             PikPakWebAuthSheet(
                 title: "Đăng nhập PikPak",
-                subtitle: "Đăng nhập để tải torrent, lưu trữ và phát trực tuyến trên PikPak",
+                subtitle: "Đăng nhập PikPak",
                 startURL: URL(string: "https://mypikpak.com/drive/all")!
             ) { succeeded in
                 guard succeeded else { return }
@@ -257,12 +257,9 @@ struct CloudVaultBrowserView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(app.theme.filledAccentColor)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("PikPak Torrent → Xem ngay & Lưu mây")
+                    Text("PikPak Torrent")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(app.theme.inkColor)
-                    Text("Dán link magnet:? hoặc mở tệp .torrent — PikPak tải lên mây và phát tức thì không tốn bộ nhớ máy.")
-                        .font(.caption2)
-                        .foregroundStyle(app.theme.secondaryInkColor)
                 }
                 Spacer(minLength: 4)
             }
@@ -545,8 +542,8 @@ struct CloudVaultBrowserView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(app.theme.inkColor)
                 Text(profile.kind == .pikpak
-                     ? "Dán link magnet:? ở trên để tải phim/anime/nhạc lên PikPak và xem trực tiếp."
-                     : "Tải tệp lên bằng nút mũi tên hoặc đồng bộ các mục đã tải từ Meine.")
+                     ? "Dán link magnet:? hoặc mở .torrent."
+                     : "Chưa có tệp nào.")
                     .font(.caption)
                     .foregroundStyle(app.theme.secondaryInkColor)
                     .multilineTextAlignment(.center)
@@ -690,7 +687,7 @@ struct CloudVaultBrowserView: View {
             Text("Đăng nhập PikPak Cloud")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(app.theme.inkColor)
-            Text("Đăng nhập bằng tài khoản PikPak của bạn để tải torrent tức thì trên mây, xem phim 4K/HDR và đồng bộ tệp.")
+            Text("Đăng nhập PikPak để tải và xem torrent.")
                 .font(.caption)
                 .foregroundStyle(app.theme.secondaryInkColor)
                 .multilineTextAlignment(.center)
@@ -720,7 +717,7 @@ struct CloudVaultBrowserView: View {
             Text("Kết nối Kho Lưu Trữ Đám Mây")
                 .font(.headline.weight(.bold))
                 .foregroundStyle(app.theme.inkColor)
-            Text("Hỗ trợ Google Drive, OneDrive, Dropbox, PikPak (Torrent → Xem ngay), Yandex Disk, pCloud, WebDAV/Nextcloud, Alist (MEGA/TeraBox) và S3/R2.")
+            Text("Drive, OneDrive, Dropbox, PikPak, WebDAV, S3…")
                 .font(.caption)
                 .foregroundStyle(app.theme.secondaryInkColor)
                 .multilineTextAlignment(.center)

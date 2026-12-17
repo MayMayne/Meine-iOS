@@ -1,5 +1,4 @@
 import CoreGraphics
-import CoreImage
 import CoreText
 import Foundation
 import UIKit
@@ -8,10 +7,79 @@ import UIKit
 // Keeps LyricsVideoExporter.swift lean and fast to compile on Xcode 26.
 
 enum LyricsVideoEffectsRenderer {
-    static let ciContext = CIContext(options: [
-        .useSoftwareRenderer: false,
-        .cacheIntermediates: false
-    ])
+    // MARK: - Pre-Computed Palette & Gradient Constants (Zero Scanner / CGColorSpace per frame)
+
+    private static let fallbackGrainCache = LyricsVideoRenderCache()
+    private static let particleGlyphs = ["A", "E", "I", "O", "M", "Y", "N", "H", "S", "T", "L", "R"]
+
+    private static let burgundyMultiplyColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 122.0 / 255.0, g: 22.0 / 255.0, b: 50.0 / 255.0, a: 0.88))
+    private static let burgundyScreenColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 56.0 / 255.0, g: 7.0 / 255.0, b: 22.0 / 255.0, a: 0.45))
+    private static let tealOrangeColorTint = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 13.0 / 255.0, g: 78.0 / 255.0, b: 89.0 / 255.0, a: 0.16))
+    private static let darkCyanMultiplyColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 75.0 / 255.0, g: 140.0 / 255.0, b: 153.0 / 255.0, a: 0.58))
+    private static let darkCyanNormalColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 3.0 / 255.0, g: 22.0 / 255.0, b: 28.0 / 255.0, a: 0.24))
+    private static let roseSoftLightColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 236.0 / 255.0, g: 72.0 / 255.0, b: 153.0 / 255.0, a: 0.36))
+    private static let roseNormalColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 74.0 / 255.0, g: 14.0 / 255.0, b: 46.0 / 255.0, a: 0.18))
+    private static let vhsScreenColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 28.0 / 255.0, g: 20.0 / 255.0, b: 48.0 / 255.0, a: 0.42))
+
+    private static let goldOuterColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 245.0 / 255.0, g: 196.0 / 255.0, b: 81.0 / 255.0, a: 0.90))
+    private static let goldInnerColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 253.0 / 255.0, g: 230.0 / 255.0, b: 138.0 / 255.0, a: 0.45))
+    private static let chromaticRedColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 1.0, g: 42.0 / 255.0, b: 95.0 / 255.0, a: 1.0))
+    private static let chromaticCyanColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0.0, g: 229.0 / 255.0, b: 1.0, a: 1.0))
+    private static let clearBlackColor = LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0))
+
+    private static let lightLeakPalette: [LyricsVideoRGBA] = [
+        LyricsVideoRGBA(r: 1.0, g: 138.0 / 255.0, b: 43.0 / 255.0),
+        LyricsVideoRGBA(r: 1.0, g: 61.0 / 255.0, b: 139.0 / 255.0),
+        LyricsVideoRGBA(r: 45.0 / 255.0, g: 212.0 / 255.0, b: 191.0 / 255.0),
+        LyricsVideoRGBA(r: 251.0 / 255.0, g: 191.0 / 255.0, b: 36.0 / 255.0)
+    ]
+    private static let dustWarmRGBA = LyricsVideoRGBA(r: 1.0, g: 228.0 / 255.0, b: 181.0 / 255.0)
+    private static let flyingLetterRGBA = LyricsVideoRGBA(r: 246.0 / 255.0, g: 211.0 / 255.0, b: 101.0 / 255.0)
+    private static let rainRGBA = LyricsVideoRGBA(r: 207.0 / 255.0, g: 228.0 / 255.0, b: 1.0)
+    private static let whiteRGBA = LyricsVideoRGBA(r: 1.0, g: 1.0, b: 1.0)
+
+    private static let tealOrangeGradient: CGGradient? = CGGradient(
+        colorsSpace: LyricsVideoRenderCache.sharedColorSpace,
+        colors: [
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 10.0 / 255.0, g: 108.0 / 255.0, b: 122.0 / 255.0, a: 0.34)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 194.0 / 255.0, g: 89.0 / 255.0, b: 24.0 / 255.0, a: 0.28))
+        ] as CFArray,
+        locations: [0, 1]
+    )
+    private static let duskVioletGradient: CGGradient? = CGGradient(
+        colorsSpace: LyricsVideoRenderCache.sharedColorSpace,
+        colors: [
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 124.0 / 255.0, g: 58.0 / 255.0, b: 237.0 / 255.0, a: 0.30)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 190.0 / 255.0, g: 24.0 / 255.0, b: 93.0 / 255.0, a: 0.22))
+        ] as CFArray,
+        locations: [0, 1]
+    )
+    private static let leftThirdVeilGradient: CGGradient? = CGGradient(
+        colorsSpace: LyricsVideoRenderCache.sharedColorSpace,
+        colors: [
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.88)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.46)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.0))
+        ] as CFArray,
+        locations: [0, 0.28, 0.52]
+    )
+    private static let bottomThirdVeilGradient: CGGradient? = CGGradient(
+        colorsSpace: LyricsVideoRenderCache.sharedColorSpace,
+        colors: [
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.0)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.52)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.86))
+        ] as CFArray,
+        locations: [0.52, 0.78, 1.0]
+    )
+    private static let waterReflectionGradient: CGGradient? = CGGradient(
+        colorsSpace: LyricsVideoRenderCache.sharedColorSpace,
+        colors: [
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 10.0 / 255.0, g: 18.0 / 255.0, b: 36.0 / 255.0, a: 0.22)),
+            LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 4.0 / 255.0, g: 7.0 / 255.0, b: 18.0 / 255.0, a: 0.72))
+        ] as CFArray,
+        locations: [0, 1]
+    )
 
     // MARK: - Color Grading (CoreGraphics blend overlays — ultra-fast & zero-allocation per frame)
 
@@ -33,55 +101,47 @@ enum LyricsVideoEffectsRenderer {
             ctx.setFillColor(UIColor(white: 0.0, alpha: 1.0).cgColor)
             ctx.fill(rect)
             ctx.setBlendMode(.multiply)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#7A1632", alpha: 0.88).cgColor)
+            ctx.setFillColor(burgundyMultiplyColor)
             ctx.fill(rect)
             ctx.setBlendMode(.screen)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#380716", alpha: 0.45).cgColor)
+            ctx.setFillColor(burgundyScreenColor)
             ctx.fill(rect)
         case .tealOrange:
-            let colors = [
-                LyricsVideoRGBA(hex: "#0A6C7A", alpha: 0.34).cgColor,
-                LyricsVideoRGBA(hex: "#C25918", alpha: 0.28).cgColor
-            ] as CFArray
             ctx.setBlendMode(.softLight)
-            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+            if let g = tealOrangeGradient {
                 ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0), end: CGPoint(x: rect.width, y: rect.height), options: [])
             }
             ctx.setBlendMode(.color)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#0D4E59", alpha: 0.16).cgColor)
+            ctx.setFillColor(tealOrangeColorTint)
             ctx.fill(rect)
         case .darkCyanNoir:
             ctx.setBlendMode(.saturation)
             ctx.setFillColor(UIColor(white: 0.0, alpha: 0.35).cgColor)
             ctx.fill(rect)
             ctx.setBlendMode(.multiply)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#4B8C99", alpha: 0.58).cgColor)
+            ctx.setFillColor(darkCyanMultiplyColor)
             ctx.fill(rect)
             ctx.setBlendMode(.normal)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#03161C", alpha: 0.24).cgColor)
+            ctx.setFillColor(darkCyanNormalColor)
             ctx.fill(rect)
         case .duskViolet:
-            let colors = [
-                LyricsVideoRGBA(hex: "#7C3AED", alpha: 0.30).cgColor,
-                LyricsVideoRGBA(hex: "#BE185D", alpha: 0.22).cgColor
-            ] as CFArray
             ctx.setBlendMode(.softLight)
-            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+            if let g = duskVioletGradient {
                 ctx.drawLinearGradient(g, start: CGPoint(x: rect.midX, y: 0), end: CGPoint(x: rect.midX, y: rect.height), options: [])
             }
         case .roseTint:
             ctx.setBlendMode(.softLight)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#EC4899", alpha: 0.36).cgColor)
+            ctx.setFillColor(roseSoftLightColor)
             ctx.fill(rect)
             ctx.setBlendMode(.normal)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#4A0E2E", alpha: 0.18).cgColor)
+            ctx.setFillColor(roseNormalColor)
             ctx.fill(rect)
         case .vhsFaded:
             ctx.setBlendMode(.saturation)
             ctx.setFillColor(UIColor(white: 0.0, alpha: 0.28).cgColor)
             ctx.fill(rect)
             ctx.setBlendMode(.screen)
-            ctx.setFillColor(LyricsVideoRGBA(hex: "#1C1430", alpha: 0.42).cgColor)
+            ctx.setFillColor(vhsScreenColor)
             ctx.fill(rect)
         }
         ctx.restoreGState()
@@ -92,30 +152,61 @@ enum LyricsVideoEffectsRenderer {
     static func drawContrastVeil(into ctx: CGContext, rect: CGRect, veil: LyricsVideoContrastVeil) {
         guard veil != .none else { return }
         ctx.saveGState()
-        let cs = CGColorSpaceCreateDeviceRGB()
         switch veil {
         case .none:
             break
         case .leftThird:
-            let cols = [
-                LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.88).cgColor,
-                LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.46).cgColor,
-                LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.0).cgColor
-            ] as CFArray
-            if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0, 0.28, 0.52]) {
+            if let g = leftThirdVeilGradient {
                 ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: rect.midY), end: CGPoint(x: rect.width, y: rect.midY), options: [])
             }
         case .bottomThird:
-            let cols = [
-                LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.0).cgColor,
-                LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.52).cgColor,
-                LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.86).cgColor
-            ] as CFArray
-            if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0.52, 0.78, 1.0]) {
+            if let g = bottomThirdVeilGradient {
                 ctx.drawLinearGradient(g, start: CGPoint(x: rect.midX, y: 0), end: CGPoint(x: rect.midX, y: rect.height), options: [])
             }
         }
         ctx.restoreGState()
+    }
+
+    // MARK: - Pre-Baked Static Overlay (Vignette + Contrast Veil + CRT/Gold Frame Mask)
+
+    static func bakeStaticOverlay(
+        size: CGSize,
+        scale: CGFloat,
+        vignetteStrength: Double,
+        contrastVeil: LyricsVideoContrastVeil,
+        frameMask: LyricsVideoFrameMask
+    ) -> CGImage? {
+        let hasVignette = vignetteStrength > 0.01
+        let hasVeil = contrastVeil != .none
+        let hasMaskOverlay = (frameMask == .crtBezel || frameMask == .goldBorder)
+        guard hasVignette || hasVeil || hasMaskOverlay else { return nil }
+
+        let w = Int(size.width.rounded())
+        let h = Int(size.height.rounded())
+        guard let ctx = LyricsVideoRenderCache.makeBitmapContext(width: w, height: h) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        let rect = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
+
+        if hasVignette {
+            let colors = [
+                clearBlackColor,
+                LyricsVideoRenderCache.cgColor(from: LyricsVideoRGBA(r: 0, g: 0, b: 0, a: vignetteStrength * 0.72))
+            ] as CFArray
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let inner = min(rect.width, rect.height) * 0.28
+            let outer = hypot(rect.width, rect.height) * 0.56
+            if let grad = CGGradient(colorsSpace: LyricsVideoRenderCache.sharedColorSpace, colors: colors, locations: [0, 1]) {
+                ctx.drawRadialGradient(grad, startCenter: center, startRadius: inner, endCenter: center, endRadius: outer, options: [.drawsAfterEndLocation])
+            }
+        }
+        if hasVeil {
+            drawContrastVeil(into: ctx, rect: rect, veil: contrastVeil)
+        }
+        if hasMaskOverlay {
+            drawFrameMaskOverlay(into: ctx, rect: rect, mask: frameMask, scale: scale, cache: nil)
+        }
+        return ctx.makeImage()
     }
 
     // MARK: - Mirror 3x3 Kaleidoscope Tile Background (R01)
@@ -197,49 +288,47 @@ enum LyricsVideoEffectsRenderer {
         }
     }
 
-    static func drawFrameMaskOverlay(into ctx: CGContext, rect: CGRect, mask: LyricsVideoFrameMask, scale: CGFloat) {
+    static func drawFrameMaskOverlay(
+        into ctx: CGContext,
+        rect: CGRect,
+        mask: LyricsVideoFrameMask,
+        scale: CGFloat,
+        cache: LyricsVideoRenderCache? = nil
+    ) {
         switch mask {
         case .crtBezel:
-            ctx.saveGState()
-            let inset = min(rect.width, rect.height) * 0.048
-            let inner = rect.insetBy(dx: inset, dy: inset)
-            let radius = 38 * scale
-            let outerPath = UIBezierPath(rect: rect)
-            let innerPath = UIBezierPath(roundedRect: inner, cornerRadius: radius)
-            outerPath.append(innerPath)
-            outerPath.usesEvenOddFillRule = true
-            ctx.addPath(outerPath.cgPath)
-            ctx.setFillColor(UIColor.black.withAlphaComponent(0.92).cgColor)
-            ctx.fillPath(using: .evenOdd)
-
-            ctx.addPath(innerPath.cgPath)
-            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.12).cgColor)
-            ctx.setLineWidth(max(1.5, 2.2 * scale))
-            ctx.strokePath()
-
-            // Subtle analog CRT scanlines
-            ctx.addPath(innerPath.cgPath)
-            ctx.clip()
-            ctx.setFillColor(UIColor.black.withAlphaComponent(0.14).cgColor)
-            let step = max(3, Int(4 * scale))
-            var y = Int(inner.minY)
-            while y < Int(inner.maxY) {
-                ctx.fill(CGRect(x: inner.minX, y: CGFloat(y), width: inner.width, height: max(1, 1.2 * scale)))
-                y += step
+            let w = Int(rect.width)
+            let h = Int(rect.height)
+            if let cache, w > 0, h > 0, w <= 8192, h <= 8192 {
+                let key = "crt|\(w)|\(h)"
+                let localRect = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
+                if let box = cache.sprite(forKey: key, originOffset: .zero, logicalSize: localRect.size, build: {
+                    guard let off = LyricsVideoRenderCache.makeBitmapContext(width: w, height: h) else { return nil }
+                    off.translateBy(x: 0, y: CGFloat(h))
+                    off.scaleBy(x: 1, y: -1)
+                    drawCRTBezelDirect(into: off, rect: localRect, scale: scale)
+                    return off.makeImage()
+                }) {
+                    ctx.saveGState()
+                    ctx.translateBy(x: 0, y: rect.minY + rect.maxY)
+                    ctx.scaleBy(x: 1, y: -1)
+                    ctx.draw(box.image, in: rect)
+                    ctx.restoreGState()
+                    return
+                }
             }
-            ctx.restoreGState()
+            drawCRTBezelDirect(into: ctx, rect: rect, scale: scale)
         case .goldBorder:
             ctx.saveGState()
             let inset = 18 * scale
             let r = rect.insetBy(dx: inset, dy: inset)
-            let path = UIBezierPath(roundedRect: r, cornerRadius: 16 * scale).cgPath
-            ctx.addPath(path)
-            ctx.setStrokeColor(LyricsVideoRGBA(hex: "#F5C451", alpha: 0.90).cgColor)
+            ctx.addPath(LyricsVideoRenderCache.roundedRectPath(r, radius: 16 * scale))
+            ctx.setStrokeColor(goldOuterColor)
             ctx.setLineWidth(max(2.5, 4.0 * scale))
             ctx.strokePath()
             let innerR = r.insetBy(dx: 6 * scale, dy: 6 * scale)
-            ctx.addPath(UIBezierPath(roundedRect: innerR, cornerRadius: 12 * scale).cgPath)
-            ctx.setStrokeColor(LyricsVideoRGBA(hex: "#FDE68A", alpha: 0.45).cgColor)
+            ctx.addPath(LyricsVideoRenderCache.roundedRectPath(innerR, radius: 12 * scale))
+            ctx.setStrokeColor(goldInnerColor)
             ctx.setLineWidth(max(1, 1.2 * scale))
             ctx.strokePath()
             ctx.restoreGState()
@@ -248,27 +337,76 @@ enum LyricsVideoEffectsRenderer {
         }
     }
 
+    private static func drawCRTBezelDirect(into ctx: CGContext, rect: CGRect, scale: CGFloat) {
+        ctx.saveGState()
+        let inset = min(rect.width, rect.height) * 0.048
+        let inner = rect.insetBy(dx: inset, dy: inset)
+        let radius = 38 * scale
+        let innerPath = LyricsVideoRenderCache.roundedRectPath(inner, radius: radius)
+        let outerPath = CGMutablePath()
+        outerPath.addRect(rect)
+        outerPath.addPath(innerPath)
+        ctx.addPath(outerPath)
+        ctx.setFillColor(UIColor.black.withAlphaComponent(0.92).cgColor)
+        ctx.fillPath(using: .evenOdd)
+
+        ctx.addPath(innerPath)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.12).cgColor)
+        ctx.setLineWidth(max(1.5, 2.2 * scale))
+        ctx.strokePath()
+
+        // Subtle analog CRT scanlines (batched fill)
+        ctx.addPath(innerPath)
+        ctx.clip()
+        let step = max(3, Int(4 * scale))
+        let startY = Int(inner.minY)
+        let endY = Int(inner.maxY)
+        if endY > startY {
+            let lineH = max(1, 1.2 * scale)
+            var scanlines: [CGRect] = []
+            scanlines.reserveCapacity((endY - startY) / step + 1)
+            var y = startY
+            while y < endY {
+                scanlines.append(CGRect(x: inner.minX, y: CGFloat(y), width: inner.width, height: lineH))
+                y += step
+            }
+            ctx.setFillColor(UIColor.black.withAlphaComponent(0.14).cgColor)
+            ctx.fill(scanlines)
+        }
+        ctx.restoreGState()
+    }
+
     // MARK: - Water Reflection (R33 — bottom third rippled mirror of rendered frame)
 
-    static func applyWaterReflection(into ctx: CGContext, size: CGSize, time: Double, scale: CGFloat) {
-        guard let snap = ctx.makeImage() else { return }
+    static func applyWaterReflection(
+        into ctx: CGContext,
+        size: CGSize,
+        time: Double,
+        scale: CGFloat,
+        existingSnapshot: CGImage? = nil
+    ) {
         let horizonY = size.height * 0.67
         let reflH = size.height - horizonY
-        guard reflH > 8 else { return }
+        guard reflH > 8, size.height > 0, let snap = existingSnapshot ?? ctx.makeImage() else { return }
 
         ctx.saveGState()
         ctx.clip(to: CGRect(x: 0, y: horizonY, width: size.width, height: reflH))
-        // Draw flipped horizontal strips with animated sine wave displacement
-        let stripH = max(2.0, 3.0 * scale)
+        ctx.interpolationQuality = .medium
+        // Draw flipped horizontal strips with animated sine wave displacement (~48-60 strips)
+        let step = max(3, Int(round(6.0 * scale)))
+        let stripH = CGFloat(step)
+        let sy = CGFloat(snap.height) / size.height
+        let snapW = CGFloat(snap.width)
+        let snapH = CGFloat(snap.height)
         var dy: CGFloat = 0
         while dy < reflH {
             let norm = dy / reflH // 0 at horizon -> 1 at bottom
-            let srcYTop = max(0, horizonY - dy - stripH)
-            let srcRect = CGRect(x: 0, y: srcYTop, width: CGFloat(snap.width), height: min(stripH, CGFloat(snap.height) - srcYTop))
-            if let slice = snap.cropping(to: srcRect) {
+            let srcYTop = max(0, (horizonY - dy - stripH) * sy)
+            let srcH = min(stripH * sy, snapH - srcYTop)
+            if srcH > 0.5, let slice = snap.cropping(to: CGRect(x: 0, y: srcYTop, width: snapW, height: srcH)) {
                 let amp = (2.0 + 14.0 * norm) * scale
                 let wave = CGFloat(sin(Double(norm) * 28.0 - time * 4.4)) * amp
-                let dst = CGRect(x: wave, y: horizonY + dy, width: size.width, height: stripH + 0.6)
+                let dst = CGRect(x: wave, y: horizonY + dy, width: size.width, height: stripH + 0.8)
                 ctx.setAlpha(CGFloat(0.62 * (1.0 - 0.58 * norm)))
                 // Note: ctx is already top-left flipped; drawing slice without extra flip mirrors it vertically!
                 ctx.draw(slice, in: dst)
@@ -276,13 +414,8 @@ enum LyricsVideoEffectsRenderer {
             dy += stripH
         }
         // Dark watery blue-violet gradient + shimmer line at horizon
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let cols = [
-            LyricsVideoRGBA(hex: "#0A1224", alpha: 0.22).cgColor,
-            LyricsVideoRGBA(hex: "#040712", alpha: 0.72).cgColor
-        ] as CFArray
         ctx.setAlpha(1.0)
-        if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0, 1]) {
+        if let g = waterReflectionGradient {
             ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: horizonY), end: CGPoint(x: 0, y: size.height), options: [])
         }
         ctx.setFillColor(UIColor.white.withAlphaComponent(0.16).cgColor)
@@ -292,8 +425,14 @@ enum LyricsVideoEffectsRenderer {
 
     // MARK: - Chromatic Aberration RGB Split (R33 / R35)
 
-    static func applyChromaticAberration(into ctx: CGContext, size: CGSize, strength: Double, scale: CGFloat) {
-        guard strength > 0.04, let snap = ctx.makeImage() else { return }
+    static func applyChromaticAberration(
+        into ctx: CGContext,
+        size: CGSize,
+        strength: Double,
+        scale: CGFloat,
+        existingSnapshot: CGImage? = nil
+    ) {
+        guard strength > 0.03, let snap = existingSnapshot ?? ctx.makeImage() else { return }
         let shift = CGFloat(strength) * 7.5 * scale
         let rect = CGRect(origin: .zero, size: size)
         ctx.saveGState()
@@ -305,9 +444,9 @@ enum LyricsVideoEffectsRenderer {
         ctx.draw(snap, in: rect.offsetBy(dx: shift, dy: 0))
         ctx.setBlendMode(.plusLighter)
         ctx.setAlpha(CGFloat(min(0.18, strength * 0.16)))
-        ctx.setFillColor(LyricsVideoRGBA(hex: "#FF2A5F", alpha: 1.0).cgColor)
+        ctx.setFillColor(chromaticRedColor)
         ctx.fill(CGRect(x: size.width - shift * 2, y: 0, width: shift * 2, height: size.height))
-        ctx.setFillColor(LyricsVideoRGBA(hex: "#00E5FF", alpha: 1.0).cgColor)
+        ctx.setFillColor(chromaticCyanColor)
         ctx.fill(CGRect(x: 0, y: 0, width: shift * 2, height: size.height))
         ctx.restoreGState()
     }
@@ -337,7 +476,7 @@ enum LyricsVideoEffectsRenderer {
                 UIColor.white.withAlphaComponent(0).cgColor,
                 UIColor.white.withAlphaComponent(CGFloat(peak * 0.35)).cgColor
             ] as CFArray
-            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cols, locations: [0.35, 1.0]) {
+            if let g = CGGradient(colorsSpace: LyricsVideoRenderCache.sharedColorSpace, colors: cols, locations: [0.35, 1.0]) {
                 ctx.setBlendMode(.screen)
                 ctx.drawRadialGradient(g, startCenter: CGPoint(x: rect.midX, y: rect.midY), startRadius: 20, endCenter: CGPoint(x: rect.midX, y: rect.midY), endRadius: hypot(rect.width, rect.height) * 0.55, options: [.drawsAfterEndLocation])
             }
@@ -367,11 +506,10 @@ enum LyricsVideoEffectsRenderer {
         let rOuter = max(2, maxR * CGFloat(pow(t, 1.9)))
         let rInner = rOuter * 0.42
         ctx.saveGState()
-        let outer = UIBezierPath(rect: rect)
-        let star = UIBezierPath(cgPath: starPath(center: CGPoint(x: rect.midX, y: rect.midY), outerRadius: rOuter, innerRadius: rInner, points: 5, rotation: CGFloat((1 - t) * 0.4)))
-        outer.append(star)
-        outer.usesEvenOddFillRule = true
-        ctx.addPath(outer.cgPath)
+        let outer = CGMutablePath()
+        outer.addRect(rect)
+        outer.addPath(starPath(center: CGPoint(x: rect.midX, y: rect.midY), outerRadius: rOuter, innerRadius: rInner, points: 5, rotation: CGFloat((1 - t) * 0.4)))
+        ctx.addPath(outer)
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fillPath(using: .evenOdd)
         ctx.restoreGState()
@@ -396,34 +534,39 @@ enum LyricsVideoEffectsRenderer {
         guard intensity > 0.02 else { return }
         ctx.saveGState()
         ctx.setBlendMode(.screen)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let palette: [String] = ["#FF8A2B", "#FF3D8B", "#2DD4BF", "#FBBF24"]
-        let idx = Int(floor(time * 0.9)) % palette.count
-        let c1 = LyricsVideoRGBA(hex: palette[abs(idx)], alpha: min(0.75, intensity * 0.65)).cgColor
-        let c2 = LyricsVideoRGBA(hex: palette[abs((idx + 1) % palette.count)], alpha: 0.0).cgColor
+        let count = lightLeakPalette.count
+        let idx = ((Int(floor(time * 0.9)) % count) + count) % count
+        let c1 = LyricsVideoRenderCache.cgColor(from: lightLeakPalette[idx].withAlpha(min(0.75, intensity * 0.65)))
+        let c2 = LyricsVideoRenderCache.cgColor(from: lightLeakPalette[(idx + 1) % count].withAlpha(0.0))
         let cx = rect.width * CGFloat(0.2 + 0.6 * (0.5 + 0.5 * sin(time * 1.7)))
         let cy = rect.height * CGFloat(0.15 + 0.7 * (0.5 + 0.5 * cos(time * 1.1)))
-        if let g = CGGradient(colorsSpace: cs, colors: [c1, c2] as CFArray, locations: [0, 1]) {
+        if let g = CGGradient(colorsSpace: LyricsVideoRenderCache.sharedColorSpace, colors: [c1, c2] as CFArray, locations: [0, 1]) {
             ctx.drawRadialGradient(g, startCenter: CGPoint(x: cx, y: cy), startRadius: 10, endCenter: CGPoint(x: cx, y: cy), endRadius: max(rect.width, rect.height) * 0.65, options: [.drawsAfterEndLocation])
         }
         ctx.restoreGState()
     }
 
-    static func drawFilmGrain(into ctx: CGContext, rect: CGRect, intensity: Double, time: Double, scale: CGFloat) {
-        guard intensity > 0.02 else { return }
-        let count = Int(min(900, max(120, intensity * 680)))
-        var seed = UInt64(max(1, Int(time * 24.0))) &* 6364136223846793005 &+ 1442695040888963407
-        let dot = max(1.0, 1.8 * scale)
+    static func drawFilmGrain(
+        into ctx: CGContext,
+        rect: CGRect,
+        intensity: Double,
+        time: Double,
+        scale: CGFloat,
+        cache: LyricsVideoRenderCache? = nil
+    ) {
+        guard intensity > 0.02, rect.width > 0, rect.height > 0 else { return }
+        let frameTick = time.isFinite ? Int(floor(time * 24.0)) : 0
+        let tile = (cache ?? fallbackGrainCache).grainTile(variant: frameTick)
+        let tileSide = max(32, 256 * scale)
+        var seed = UInt64(bitPattern: Int64(frameTick)) &* 6364136223846793005 &+ 1442695040888963407
+        seed = seed &* 2862933555777941757 &+ 3037000493
+        let jitterX = CGFloat(Double((seed >> 16) & 0xFFFF) / 65535.0) * tileSide
+        let jitterY = CGFloat(Double((seed >> 32) & 0xFFFF) / 65535.0) * tileSide
         ctx.saveGState()
-        for i in 0..<count {
-            seed = seed &* 2862933555777941757 &+ 3037000493
-            let rx = CGFloat((seed >> 16) & 0xFFFF) / 65535.0
-            let ry = CGFloat((seed >> 32) & 0xFFFF) / 65535.0
-            let bright = (i & 1) == 0 ? 1.0 : 0.0
-            let a = CGFloat(intensity * 0.22 * (0.4 + 0.6 * Double((seed >> 48) & 0xFF) / 255.0))
-            ctx.setFillColor(UIColor(white: bright, alpha: a).cgColor)
-            ctx.fill(CGRect(x: rx * rect.width, y: ry * rect.height, width: dot, height: dot))
-        }
+        ctx.clip(to: rect)
+        ctx.interpolationQuality = .low
+        ctx.setAlpha(CGFloat(min(1.0, max(0.0, intensity))))
+        ctx.draw(tile, in: CGRect(x: rect.minX - jitterX, y: rect.minY - jitterY, width: tileSide, height: tileSide), byTiling: true)
         ctx.restoreGState()
     }
 
@@ -438,7 +581,7 @@ enum LyricsVideoEffectsRenderer {
     ) {
         guard style != .none, intensity > 0.02 else { return }
         let count = Int(min(64, max(10, intensity * 46)))
-        let glyphs = ["A", "E", "I", "O", "M", "Y", "N", "H", "S", "T", "L", "R"]
+        let glyphs = particleGlyphs
         ctx.saveGState()
         for i in 0..<count {
             let fi = Double(i)
@@ -452,8 +595,8 @@ enum LyricsVideoEffectsRenderer {
                 let x = CGFloat(fract(s1 + time * (0.04 + s3 * 0.09))) * rect.width
                 let y = CGFloat(fract(s2 - time * (0.05 + s1 * 0.07))) * rect.height
                 let r = CGFloat(1.4 + s3 * 3.2) * scale
-                let col = (i % 3 == 0) ? accentColor : LyricsVideoRGBA(hex: "#FFE4B5")
-                ctx.setFillColor(col.withAlpha(0.35 + 0.55 * s3).cgColor)
+                let col = (i % 3 == 0) ? accentColor : dustWarmRGBA
+                ctx.setFillColor(LyricsVideoRenderCache.cgColor(from: col.withAlpha(0.35 + 0.55 * s3)))
                 ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
             case .flyingLetters:
                 let x = CGFloat(fract(s1 + time * (0.07 + s3 * 0.14))) * rect.width
@@ -462,7 +605,7 @@ enum LyricsVideoEffectsRenderer {
                 let font = CustomFontManager.resolvedStudioUIFont(choice: "PlayfairDisplay-Italic", size: pt, weight: 600, italic: true)
                 let attr = NSAttributedString(string: glyphs[i % glyphs.count], attributes: [
                     .font: font,
-                    .foregroundColor: LyricsVideoRGBA(hex: "#F6D365", alpha: 0.25 + 0.45 * s3).uiColor
+                    .foregroundColor: flyingLetterRGBA.withAlpha(0.25 + 0.45 * s3).uiColor
                 ])
                 let line = CTLineCreateWithAttributedString(attr)
                 ctx.saveGState()
@@ -476,7 +619,7 @@ enum LyricsVideoEffectsRenderer {
                 let x = CGFloat(fract(s1 - time * 0.18)) * rect.width
                 let y = CGFloat(fract(s2 + time * (0.75 + s3 * 0.55))) * rect.height
                 let len = CGFloat(24 + s3 * 36) * scale
-                ctx.setStrokeColor(LyricsVideoRGBA(hex: "#CFE4FF", alpha: 0.18 + 0.28 * s3).cgColor)
+                ctx.setStrokeColor(LyricsVideoRenderCache.cgColor(from: rainRGBA.withAlpha(0.18 + 0.28 * s3)))
                 ctx.setLineWidth(max(1, 1.2 * scale))
                 ctx.move(to: CGPoint(x: x, y: y))
                 ctx.addLine(to: CGPoint(x: x - len * 0.22, y: y + len))
@@ -500,8 +643,8 @@ enum LyricsVideoEffectsRenderer {
                 let x = CGFloat(fract(s1 + time * (0.015 * (s3 - 0.5)))) * rect.width
                 let y = CGFloat(fract(s2 - time * (0.012 + s1 * 0.02))) * rect.height
                 let r = CGFloat(14 + s3 * 44) * scale
-                let col = (i % 2 == 0) ? accentColor : LyricsVideoRGBA(hex: "#FFFFFF")
-                ctx.setFillColor(col.withAlpha(0.08 + 0.12 * s2).cgColor)
+                let col = (i % 2 == 0) ? accentColor : whiteRGBA
+                ctx.setFillColor(LyricsVideoRenderCache.cgColor(from: col.withAlpha(0.08 + 0.12 * s2)))
                 ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
             }
         }
@@ -535,7 +678,7 @@ enum LyricsVideoEffectsRenderer {
 
         ctx.saveGState()
         if isBlurredBackdrop { ctx.setAlpha(0.28) }
-        let bgPath = UIBezierPath(roundedRect: cardR, cornerRadius: 18 * scale).cgPath
+        let bgPath = LyricsVideoRenderCache.roundedRectPath(cardR, radius: 18 * scale)
         ctx.addPath(bgPath)
         ctx.setFillColor(UIColor(white: 0.08, alpha: 0.84).cgColor)
         ctx.fillPath()
@@ -574,11 +717,12 @@ enum LyricsVideoEffectsRenderer {
         let w = min(size.width * 0.7, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) + 28 * scale)
         let h = 30 * scale
         let r = CGRect(x: 28 * scale, y: 28 * scale, width: w, height: h)
+        let pillPath = LyricsVideoRenderCache.roundedRectPath(r, radius: h * 0.5)
         ctx.saveGState()
-        ctx.addPath(UIBezierPath(roundedRect: r, cornerRadius: h * 0.5).cgPath)
+        ctx.addPath(pillPath)
         ctx.setFillColor(UIColor.black.withAlphaComponent(0.78).cgColor)
         ctx.fillPath()
-        ctx.addPath(UIBezierPath(roundedRect: r, cornerRadius: h * 0.5).cgPath)
+        ctx.addPath(pillPath)
         ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.32).cgColor)
         ctx.setLineWidth(max(1, 1.0 * scale))
         ctx.strokePath()
@@ -619,7 +763,7 @@ enum LyricsVideoEffectsRenderer {
         let t = min(1, max(0, (elapsed - (exportDuration - outroDur)) / 0.28))
         ctx.saveGState()
         ctx.setAlpha(CGFloat(t))
-        ctx.setFillColor(bg.cgColor)
+        ctx.setFillColor(LyricsVideoRenderCache.cgColor(from: bg))
         ctx.fill(CGRect(origin: .zero, size: size))
         let display = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "MADE BY MEINE" : text
         let font = CustomFontManager.resolvedStudioUIFont(choice: "Montserrat-Thin", size: 30 * scale, weight: 800)
@@ -677,7 +821,7 @@ enum LyricsVideoEffectsRenderer {
 
     private static func drawArtwork(_ art: CGImage?, in rect: CGRect, radius: CGFloat, into ctx: CGContext) {
         ctx.saveGState()
-        let p = UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath
+        let p = LyricsVideoRenderCache.roundedRectPath(rect, radius: radius)
         ctx.addPath(p)
         ctx.clip()
         if let art {
@@ -692,12 +836,13 @@ enum LyricsVideoEffectsRenderer {
     }
 
     private static func drawProgressBar(in rect: CGRect, progress: Double, into ctx: CGContext) {
+        let radius = rect.height * 0.5
         ctx.setFillColor(UIColor.white.withAlphaComponent(0.24).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: rect, cornerRadius: rect.height * 0.5).cgPath)
+        ctx.addPath(LyricsVideoRenderCache.roundedRectPath(rect, radius: radius))
         ctx.fillPath()
         let fillR = CGRect(x: rect.minX, y: rect.minY, width: max(rect.height, rect.width * CGFloat(progress)), height: rect.height)
         ctx.setFillColor(UIColor.white.cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: fillR, cornerRadius: rect.height * 0.5).cgPath)
+        ctx.addPath(LyricsVideoRenderCache.roundedRectPath(fillR, radius: radius))
         ctx.fillPath()
     }
 

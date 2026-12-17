@@ -13870,6 +13870,152 @@ final class MeineLogicTests: XCTestCase {
             XCTAssertNotNil(rendered, "Expected rendered preview for \(tplID)")
         }
     }
+
+    func testV562LyricsStudioV4FastExportAndSyncedLyrics() throws {
+        // 1) Lyrics Video Studio v4 counts & unchanged legacy invariants
+        XCTAssertEqual(LyricsVideoTemplate.all.count, 21)
+        XCTAssertEqual(LyricsVideoTrackCardStyle.allCases.count, 12)
+        XCTAssertEqual(LyricsVideoVisualizerStyle.allCases.count, 9)
+        XCTAssertEqual(LyricsVideoTextFillMode.allCases.count, 19)
+        XCTAssertEqual(LyricsVideoMotionStyle.allCases.count, 27)
+        XCTAssertEqual(LyricsVideoCanvasTarget.allCases.count, 4)
+        XCTAssertEqual(LyricsVideoTextLabelShape.allCases.count, 12)
+        XCTAssertEqual(LyricsVideoBadgePreset.allCases.count, 12)
+        XCTAssertEqual(LyricsVideoOverlayAnimation.allCases.count, 6)
+        XCTAssertEqual(LyricsVideoExitStyle.allCases.count, 7)
+        XCTAssertEqual(LyricsVideoCodec.allCases.count, 2)
+        XCTAssertEqual(LyricsVideoTextEffectPreset.all.count, 18)
+        XCTAssertEqual(Set(LyricsVideoTextEffectPreset.all.map(\.id)).count, 18)
+
+        // 2) Text effect preset application + static background baking + cached render with labels/overlays/new fills
+        let cache = LyricsVideoRenderCache()
+        var proj = LyricsVideoProject()
+        proj.backgroundMode = .gradient
+        proj.backgroundMotion = .none
+        let origFont = proj.baseFont.fontChoice
+        let neonPreset = try XCTUnwrap(LyricsVideoTextEffectPreset.all.first(where: { $0.id.contains("neon") }) ?? LyricsVideoTextEffectPreset.all.first)
+        neonPreset.apply(to: &proj)
+        XCTAssertEqual(proj.baseFont.fontChoice, origFont, "Text effect preset must preserve chosen font family")
+        proj.textLabel = LyricsVideoTextLabelStyle(shape: .roundedPill, opacity: 0.78, cornerRadius: 16)
+        proj.exitStyle = .fadeOut
+        proj.overlays = [
+            LyricsVideoOverlayItem(kind: .textBadge(text: "REC", subtitle: nil, style: .liveDot), x: -0.32, y: -0.38, animation: .pulse),
+            LyricsVideoOverlayItem(kind: .emoji("✨"), x: 0.30, y: -0.30, animation: .float),
+            LyricsVideoOverlayItem(kind: .symbol("music.note"), x: 0.0, y: 0.36)
+        ]
+
+        let size = CGSize(width: 270, height: 480)
+        LyricsVideoFrameRenderer.bakeStaticBackground(size: size, project: proj, primaryBackground: nil, into: cache)
+        XCTAssertNotNil(cache.bakedStaticBackground)
+        XCTAssertNotNil(cache.bakedStaticBackgroundBGRA)
+        XCTAssertEqual(cache.grainTile(variant: 0).width, 256)
+        XCTAssertEqual(cache.grainTile(variant: 3).height, 256)
+
+        let sampleLines = [
+            LyricLine(id: 0, time: 0.0, endTime: 4.0, text: "Người theo hương hoa mây mù giăng lối", words: []),
+            LyricLine(id: 1, time: 4.2, endTime: 8.0, text: "Làn sương khói phôi phai đưa bước ai xa rồi", words: [])
+        ]
+        for fill: LyricsVideoTextFillMode in [.linearGradient, .metallicGold, .extrude3D, .glitchRGB, .stickerCutout, .neonTube] {
+            proj.textFillMode = fill
+            let img = LyricsVideoFrameRenderer.renderPreviewImage(
+                size: size,
+                time: 1.4,
+                duration: 20.0,
+                project: proj,
+                lines: sampleLines,
+                syncMode: .lineSynced,
+                translations: [:],
+                title: "Lạc Trôi",
+                artist: "Sơn Tùng M-TP",
+                primaryBackground: nil,
+                nextBackground: nil,
+                crossfade: 0,
+                artwork: nil,
+                audioEnergy: 0.68,
+                cache: cache
+            )
+            XCTAssertNotNil(img, "Expected preview render for fill \(fill.rawValue)")
+        }
+
+        // 3) Synced lyrics circuit breaker ignores HTTP 404 (no ban, no soft-failure increment)
+        let cb = MeineNativeMusicEngine.LyricsEndpointCircuitBreaker()
+        let t0 = Date()
+        for i in 0..<5 {
+            cb.recordHTTPStatus(404, for: "unison", now: t0.addingTimeInterval(Double(i)))
+        }
+        XCTAssertTrue(cb.shouldAllow("unison", now: t0.addingTimeInterval(10)), "404 must never trip lyrics circuit breaker")
+
+        // 4) Matching fixes: - Topic stripping, form encoding, short slash artist W/n, ±45s duration gate
+        XCTAssertEqual(MeineNativeMusicEngine.cleanArtistForLyrics("MONO - Topic"), "MONO")
+        XCTAssertEqual(MeineNativeMusicEngine.cleanArtistForLyrics("Sơn Tùng M-TP - topic"), "Sơn Tùng M-TP")
+        XCTAssertTrue(MeineNativeMusicEngine.formURLEncoded("A & B + C=1").contains("%26"))
+        XCTAssertTrue(MeineNativeMusicEngine.formURLEncoded("A & B + C=1").contains("%2B"))
+        XCTAssertGreaterThan(MeineNativeMusicEngine.artistMatchScore(target: "W/n", candidate: "W/n"), 0.5)
+        let mvIntroScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Lạc Trôi",
+            targetArtist: "Sơn Tùng M-TP",
+            targetDuration: 272,
+            candidateTitle: "Lạc Trôi",
+            candidateArtist: "Sơn Tùng M-TP",
+            candidateDuration: 233
+        )
+        XCTAssertNotNil(mvIntroScore, "39s MV intro delta should still pass relaxed ±45s gate")
+
+        // 5) KPoe / LyricsPlus JSON & LyricifyLines parsers
+        let kpoeRaw = """
+        {"lyrics":[{"time":1000,"duration":2400,"text":"Xin chào","syllabus":[{"time":1000,"duration":900,"text":"Xin "},{"time":1900,"duration":1500,"text":"chào"}],"translation":"Hello"}]}
+        """
+        let kpoeRes = LyricParser.parseWithMode(kpoeRaw)
+        XCTAssertEqual(kpoeRes.syncMode, .wordSynced)
+        XCTAssertEqual(kpoeRes.lines.count, 1)
+        XCTAssertEqual(kpoeRes.lines[0].words.count, 2)
+        XCTAssertEqual(kpoeRes.lines[0].translation, "Hello")
+
+        let lyricifyRaw = "[type:LyricifyLines]\n[1500,3200]Dòng đầu tiên\n[3500,6000]Dòng thứ hai"
+        let lyricifyRes = LyricParser.parseWithMode(lyricifyRaw)
+        XCTAssertEqual(lyricifyRes.syncMode, .lineSynced)
+        XCTAssertEqual(lyricifyRes.lines.count, 2)
+        XCTAssertEqual(lyricifyRes.lines[0].time, 1.5, accuracy: 0.001)
+        XCTAssertEqual(lyricifyRes.lines[0].endTime ?? 0, 3.2, accuracy: 0.001)
+        XCTAssertEqual(lyricifyRes.lines[0].text, "Dòng đầu tiên")
+
+        // 6) User-installed custom lyrics plugins sort before built-ins; disabled built-ins stay excluded
+        let customUp = UpstreamDescriptor(
+            id: "custom-lrc",
+            kind: .meineMusic,
+            config: .object([
+                "engine": .string("musicfree"),
+                "role": .string("lyrics"),
+                "key": .string("my_custom_lrc"),
+                "scriptURL": .string("https://example.com/my_custom_lrc.js")
+            ]),
+            name: "My Custom Lyrics",
+            enabled: true
+        )
+        let disabledBuiltIn = UpstreamDescriptor(
+            id: "builtin-a",
+            kind: .meineMusic,
+            config: .object([
+                "engine": .string("musicfree"),
+                "role": .string("lyrics"),
+                "key": .string("builtin_a"),
+                "scriptURL": .string("https://example.com/a.js")
+            ]),
+            name: "BuiltIn A",
+            enabled: false
+        )
+        let ordered = MeineMusicUpstreamEngine.orderedMusicFreeLyricsTargets(
+            installedUpstreams: [customUp, disabledBuiltIn],
+            builtInDefaults: [
+                ("builtin_a", "BuiltIn A", "https://example.com/a.js"),
+                ("builtin_b", "BuiltIn B", "https://example.com/b.js")
+            ],
+            cap: 5
+        )
+        XCTAssertEqual(ordered.first?.key, "my_custom_lrc")
+        XCTAssertFalse(ordered.contains(where: { $0.key == "builtin_a" }))
+        XCTAssertTrue(ordered.contains(where: { $0.key == "builtin_b" }))
+    }
 }
 
 

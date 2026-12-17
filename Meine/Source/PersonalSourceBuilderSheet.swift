@@ -279,7 +279,7 @@ struct PersonalSourceBuilderSheet: View {
     // MARK: - Section 2: Add Multi-Type Upstream
 
     private var addChannelSection: some View {
-        Section("Thêm thể loại từ bất kỳ đâu") {
+        Section("Thêm nguồn") {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(AddChannelTab.allCases) { tab in
@@ -454,15 +454,9 @@ struct PersonalSourceBuilderSheet: View {
 
     @ViewBuilder
     private var pluginQuickAddFields: some View {
-        Text("Dán URL kho nguồn (.json / index.pb / tachiyomi://) để nạp trực tiếp plugin vào nguồn cá nhân này:")
+        Text("URL kho nguồn (.json, index.pb, tachiyomi://)")
             .font(.caption)
             .foregroundStyle(.secondary)
-
-        if existingSourceID == nil {
-            Text("Mẹo: Hãy nhấn \"Tạo nguồn\" trước hoặc thêm ít nhất 1 mục, sau đó bạn có thể dán URL kho nguồn để nạp hàng loạt vào đúng nguồn cá nhân này.")
-                .font(.caption2)
-                .foregroundStyle(.orange)
-        }
 
         TextField("https://.../movie.json, music.json hoặc index.json", text: $entryURL)
             .textInputAutocapitalization(.never)

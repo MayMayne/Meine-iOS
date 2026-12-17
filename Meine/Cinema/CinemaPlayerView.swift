@@ -1056,7 +1056,7 @@ struct CinemaPlayerView: View {
             webRawControlsMode = true
             webBridge.requiresInteractiveWebControls = true
             webBridge.setChromeless(false)
-            app.showHUD("Chạm vào video để bắt đầu phát · Nhấn \"Meine\" để về giao diện gọn")
+            app.showHUD("Chạm video để phát")
         }
 
         if let reasonHUD, !reasonHUD.isEmpty {
@@ -2273,7 +2273,7 @@ struct CinemaPlayerView: View {
                             if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty {
                                 Divider()
                             }
-                            Label("Âm thanh (Audio Track)", systemImage: "waveform")
+                            Label("Âm thanh", systemImage: "waveform")
                                 .font(.subheadline.weight(.semibold))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -2310,7 +2310,7 @@ struct CinemaPlayerView: View {
                                    ? "Đã dịch \(subtitleTranslator.translatedCount)/\(activeCues.count) câu"
                                    : "\(activeCues.count) câu sẵn sàng")
                                 : (hasEmbeddedSelected
-                                   ? "Phụ đề tích hợp đang bật (hỗ trợ dịch song ngữ trực tiếp)"
+                                   ? "Phụ đề tích hợp đang bật"
                                    : "Chưa có phụ đề")
                             )
                             .font(.caption)
@@ -2369,10 +2369,12 @@ struct CinemaPlayerView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Dịch Hardsub bằng OCR → SRT")
                                 .font(.subheadline.weight(.semibold))
-                            Text(hardsubOCR.statusMessage ?? "Nhận diện chữ cứng trong video, chuyển thành SRT để sửa tay & thuyết minh.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                            if let status = hardsubOCR.statusMessage, !status.isEmpty {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
                         }
                         Spacer()
                     }
@@ -2737,11 +2739,8 @@ struct CinemaPlayerView: View {
                         Image(systemName: "waveform.and.mic")
                             .foregroundStyle(app.theme.filledAccentColor)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Thuyết minh Phụ đề (AI & Giọng thường)")
+                            Text("Thuyết minh phụ đề")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Đọc phụ đề SRT, Hardsub OCR hoặc nghe trực tiếp bằng giọng AI / Offline.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
                         Spacer()
                         Toggle("", isOn: Binding(
@@ -2814,7 +2813,7 @@ struct CinemaPlayerView: View {
                             let localMgr = LocalAIModelManager.shared
                             let ttsProviders = app.ttsCapableAIProviders
                             if ttsProviders.isEmpty {
-                                Text("Chưa có AI TTS — tự động đọc bằng giọng thường iOS. Thêm model TTS trong Cài đặt › AI & Giọng nói.")
+                                Text("Đang dùng giọng iOS. Thêm AI TTS trong Cài đặt.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
@@ -3055,7 +3054,7 @@ struct CinemaPlayerView: View {
                     }
 
                     HStack {
-                        Text("Độ lệch thời gian (Sync)")
+                        Text("Độ trễ phụ đề")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text(String(format: "%+.1fs", cueTimeOffsetSeconds))
@@ -3286,7 +3285,7 @@ struct CinemaPlayerView: View {
                         }
                         capturedSearchFrame = captured
                         if captured == nil {
-                            app.showHUD("Không chụp được khung hình — bạn có thể chọn hoặc dán ảnh thủ công")
+                            app.showHUD("Không chụp được khung hình")
                         }
                         presentModal(.reverseImageSearch)
                     }
@@ -3526,7 +3525,7 @@ struct CinemaPlayerView: View {
                     let audioTracks = host.availableAudioTracks()
                     if !audioTracks.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Label("Âm thanh (Audio Track)", systemImage: "waveform")
+                            Label("Âm thanh", systemImage: "waveform")
                                 .font(.subheadline.weight(.semibold))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -3958,7 +3957,7 @@ struct CinemaPlayerView: View {
                     }
                     .listStyle(.plain)
                 } else {
-                    Text("Tìm theo tên phim hoặc dán phụ đề.")
+                    Text("Chưa có kết quả.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -5081,7 +5080,7 @@ struct CinemaPlayerView: View {
                 runBatchHardsubExtraction(asset: asset, duration: dur)
                 return
             }
-            app.showHUD("Hãy đợi video phát ổn định hoặc dùng Quét trực tiếp.")
+            app.showHUD("Chờ video tải xong rồi thử lại.")
             return
         }
         let dur = clock.length > 2 ? clock.length : (activeItem.duration ?? 0)
@@ -5096,7 +5095,7 @@ struct CinemaPlayerView: View {
             subtitleTranslator.translatedByCueID = cleaned.translatedByCueID
             SubtitleEditStore.save(mediaKey: mediaKey, cues: cleaned.cues, translatedByCueID: [:])
             syncSubtitleTranslator()
-            app.showHUD("Đã tạo \(cleaned.cues.count) câu SRT từ Hardsub — có thể dịch AI hoặc sửa tay!")
+            app.showHUD("Đã tạo \(cleaned.cues.count) câu SRT")
         }
     }
 
@@ -6196,7 +6195,7 @@ struct CinemaPlayerView: View {
             if !needsVLC {
                 app.cinemaSession.configurePiPIfNeeded()
             }
-            app.showHUD("Đã chuyển luồng phát gốc mượt mà")
+            app.showHUD("Đã chuyển luồng gốc")
         }
     }
 
@@ -6603,9 +6602,9 @@ struct CinemaPlayerView: View {
                         return
                     }
                     if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
-                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook (\(diag)). Vui lòng thử lại hoặc đổi server khác."
+                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook (\(diag)). Đổi server hoặc thử lại."
                     } else {
-                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook. Vui lòng thử lại hoặc đổi server khác."
+                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin vBook. Đổi server hoặc thử lại."
                     }
                     return
                 }
@@ -6685,7 +6684,7 @@ struct CinemaPlayerView: View {
                     resolvedHPOpt = await HentaiParkUpstreamEngine.resolveVideoStreamDetailed(videoSchemeURL: detail)
                 }
                 guard let resolvedHP = resolvedHPOpt else {
-                    playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này. Vui lòng thử lại."
+                    playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này."
                     return
                 }
                 if !resolvedHP.webCandidates.isEmpty {
@@ -6710,7 +6709,7 @@ struct CinemaPlayerView: View {
                 }
                 guard let rawStream = resolvedHP.streamURL,
                       let url = MediaLocator.url(for: rawStream) else {
-                    playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này. Vui lòng thử lại."
+                    playbackErrorMessage = "Không thể trích xuất luồng video từ nguồn này."
                     return
                 }
                 if !resolvedHP.headers.isEmpty {
@@ -6750,9 +6749,9 @@ struct CinemaPlayerView: View {
                         return
                     }
                     if let diag = VaxUpstreamEngine.takeLastResolveDiagnostic(), !diag.isEmpty {
-                        playbackErrorMessage = "Không thể trích xuất luồng video (\(diag)). Vui lòng thử lại hoặc chọn server/tập khác."
+                        playbackErrorMessage = "Không thể trích xuất luồng video (\(diag)). Đổi server hoặc tập khác."
                     } else {
-                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin nguồn. Vui lòng thử lại hoặc chọn server/tập khác."
+                        playbackErrorMessage = "Không thể trích xuất luồng video từ plugin nguồn. Đổi server hoặc tập khác."
                     }
                     return
                 }
@@ -6774,7 +6773,7 @@ struct CinemaPlayerView: View {
                 if (resolvedVax.prefersWebView || resolvedVax.streamURL.isEmpty), !resolvedVax.webCandidates.isEmpty {
                     let hasActiveChallenge = VaxUpstreamEngine.lastAuthChallenge(forURL: URL(string: resolvedVax.streamURL)) != nil
                     activateWebPlayerFallback(
-                        reasonHUD: hasActiveChallenge ? "Trang nguồn cần xác minh · Chạm vào trình phát để tiếp tục" : nil
+                        reasonHUD: hasActiveChallenge ? "Trang nguồn cần xác minh" : nil
                     )
                     if hasActiveChallenge {
                         webRawControlsMode = true
@@ -6788,7 +6787,7 @@ struct CinemaPlayerView: View {
                     if tryTerminalWebOrSiblingFailover(resumeSec: resumeAt ?? clock.seconds) {
                         return
                     }
-                    playbackErrorMessage = "URL luồng không hợp lệ (\(resolvedVax.streamURL.prefix(48))). Vui lòng thử lại hoặc chọn server/tập khác."
+                    playbackErrorMessage = "URL luồng không hợp lệ (\(resolvedVax.streamURL.prefix(48))). Đổi server hoặc tập khác."
                     return
                 }
                 AudioSessionCoordinator.shared.applySynchronously(.videoExclusive, owner: .cinema)
@@ -6875,7 +6874,7 @@ struct CinemaPlayerView: View {
                         if (resolvedVax.prefersWebView || resolvedVax.streamURL.isEmpty), !resolvedVax.webCandidates.isEmpty {
                             let hasActiveChallenge = VaxUpstreamEngine.lastAuthChallenge(forURL: URL(string: resolvedVax.streamURL)) != nil
                             activateWebPlayerFallback(
-                                reasonHUD: hasActiveChallenge ? "Trang nguồn cần xác minh · Chạm vào trình phát để tiếp tục" : nil
+                                reasonHUD: hasActiveChallenge ? "Trang nguồn cần xác minh" : nil
                             )
                             if hasActiveChallenge {
                                 webRawControlsMode = true
@@ -6917,7 +6916,7 @@ struct CinemaPlayerView: View {
                         return
                     }
                 } else {
-                    playbackErrorMessage = "Không tải được danh sách tập từ plugin nguồn. Vui lòng thử lại."
+                    playbackErrorMessage = "Không tải được danh sách tập từ plugin nguồn."
                     return
                 }
             } else if let detail = target.detailURL, detail.hasPrefix("vbook://detail|") {
@@ -6925,7 +6924,7 @@ struct CinemaPlayerView: View {
                 guard let src = app.source(byID: sourceID),
                       let hydrated = await VBookUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
                       let firstEp = hydrated.episodes.first else {
-                    playbackErrorMessage = "Không tải được danh sách tập từ plugin vBook. Vui lòng thử lại."
+                    playbackErrorMessage = "Không tải được danh sách tập từ plugin vBook."
                     return
                 }
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
@@ -7200,7 +7199,7 @@ struct CinemaPlayerView: View {
                     if effectiveTag == nil && isEmbeddedSubContainer
                         && !app.cinemaSession.shownDriveMKVHintSeriesKeys.contains(activeSeriesKey) {
                         app.cinemaSession.shownDriveMKVHintSeriesKeys.insert(activeSeriesKey)
-                        app.showHUD("Phát nhanh Drive \(fastOpt.qualityBadge) · Chọn 'Bản gốc' ở góc trên nếu cần phụ đề nhúng MKV")
+                        app.showHUD("Đang phát Drive \(fastOpt.qualityBadge)")
                     }
                 } else if DrivePublicResolver.isGoogleDriveDownloadURL(playable) {
                     let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
@@ -8737,9 +8736,9 @@ struct CinemaPlayerView: View {
                         }
                         PlaybackBandwidthGate.setActive(false)
                         if isCloudDriveURL {
-                            playbackErrorMessage = "Không thể phát tệp video từ nguồn đám mây này. Hãy thử chuyển sang Luồng nhanh hoặc Mở trình phát Drive."
+                            playbackErrorMessage = "Không thể phát video này. Chuyển sang Luồng nhanh hoặc mở Drive."
                         } else {
-                            playbackErrorMessage = "Không thể phát luồng video này. Hãy kiểm tra kết nối hoặc đổi server khác."
+                            playbackErrorMessage = "Không thể phát video này. Đổi server hoặc thử lại."
                         }
                         host.stopAll()
                     }
@@ -8751,9 +8750,9 @@ struct CinemaPlayerView: View {
                     if let detail = avMsg, !detail.isEmpty {
                         playbackErrorMessage = detail
                     } else if vlcFailed {
-                        playbackErrorMessage = "Không thể phát luồng video này. Hãy kiểm tra kết nối hoặc chạm Thử lại."
+                        playbackErrorMessage = "Không thể phát video này."
                     } else {
-                        playbackErrorMessage = "Không thể phát nguồn video hiện tại. Hãy thử lại hoặc đổi server khác."
+                        playbackErrorMessage = "Không thể phát video này. Đổi server hoặc thử lại."
                     }
                     host.stopAll()
                 }
@@ -9024,7 +9023,7 @@ struct CinemaPlayerView: View {
             return
         }
         guard !host.usingVLC else {
-            app.showHUD("Trình phát mở rộng hỗ trợ Mini-Player góc màn hình · Chuyển sang AVPlayer để dùng PiP hệ thống")
+            app.showHUD("Chuyển sang Mặc định để dùng PiP.")
             return
         }
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
@@ -10374,7 +10373,7 @@ private struct CinemaIntroTimestampButtons: View {
                 Image(systemName: "clock")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Text("Đang phát: \(TimeCodes.format(sec))\(len > 1 ? " / \(TimeCodes.format(len))" : "") · Chạm để khóa mốc tại đây")
+                Text("Đang phát: \(TimeCodes.format(sec))\(len > 1 ? " / \(TimeCodes.format(len))" : "")")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -10483,7 +10482,7 @@ private struct CinemaSkipMarkersEditor: View {
         case .atTimestamp(let ts):
             if episodeDuration > ts + 5 {
                 let offset = episodeDuration - ts
-                return "↳ Tự quy đổi thành -\(TimeCodes.format(offset)) cuối tập (khớp mọi tập dài/ngắn khác nhau)"
+                return "↳ -\(TimeCodes.format(offset)) cuối tập"
             }
             return "↳ Khóa mốc Outro cố định lúc \(TimeCodes.format(ts))"
         }
@@ -10643,7 +10642,7 @@ private struct CinemaSkipMarkersEditor: View {
         let rawOutro = outroDraft.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if rawStart.isEmpty && rawEnd.isEmpty && rawOutro.isEmpty {
-            validationError = "Hãy nhập ít nhất mốc Intro hoặc mốc Outro (VD: 01:30)."
+            validationError = "Nhập mốc Intro hoặc Outro."
             return
         }
 

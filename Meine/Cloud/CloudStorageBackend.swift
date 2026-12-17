@@ -122,7 +122,7 @@ final class CloudOAuthPKCECoordinator: NSObject, ASWebAuthenticationPresentation
     func authorize(kind: LinkedStorageTargetKind, clientID: String, includeReadAllGoogleDrive: Bool = true) async throws -> OAuthResult {
         let cleanClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanClientID.isEmpty else {
-            throw LinkedStorageExporter.ExportError.missingCredentials("Vui lòng nhập Client ID / App Key để đăng nhập OAuth PKCE")
+            throw LinkedStorageExporter.ExportError.missingCredentials("Nhập Client ID / App Key")
         }
         let pkce = makePKCE()
         let state = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -424,7 +424,7 @@ actor CloudStorageRouter {
             }
             return try await LinkedStorageExporter.shared.uploadWebDAV(localFileURL: localFileURL, relativePath: relativePath, profile: profile, secret: secret, onProgress: onProgress)
         case .pikpak:
-            throw LinkedStorageExporter.ExportError.remoteRejected(501, "PikPak hỗ trợ tải trực tiếp từ Magnet / .torrent về mây. Hãy dán link Magnet vào Kho Cloud → PikPak.")
+            throw LinkedStorageExporter.ExportError.remoteRejected(501, "PikPak chỉ nhận Magnet / .torrent trong Kho Cloud.")
         default:
             return try await LinkedStorageExporter.shared.upload(localFileURL: localFileURL, relativePath: relativePath, profile: profile, secret: secret, onProgress: onProgress)
         }

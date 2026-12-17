@@ -21,7 +21,7 @@ enum MeineDiscStyleOption: String, AppEnum {
 
 struct MeineDiscWidgetConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Tùy chỉnh Thẻ Đĩa Nhạc"
-    static let description = IntentDescription("Chọn kiểu dáng đĩa CD, đĩa than Vinyl hoặc bìa album.")
+    static let description = IntentDescription("Kiểu đĩa CD, Vinyl hoặc bìa.")
 
     @Parameter(title: "Kiểu dáng", default: .cd)
     var style: MeineDiscStyleOption
@@ -118,7 +118,7 @@ private func resolveWidgetSnapshot() -> MeineWidgetPlaybackSnapshot {
         var diag = MeineWidgetPlaybackSnapshot.placeholder
         diag.title = "Chưa đồng bộ App Group"
         diag.artist = "Bật App Group khi ký IPA (ESign / SideStore)"
-        diag.currentLyricLine = "Mở Meine → Widget Âm Nhạc để kiểm tra đồng bộ"
+        diag.currentLyricLine = "Mở Meine để đồng bộ"
         return diag
     }
     return .placeholder
@@ -941,7 +941,7 @@ struct MeineDiscPlayerWidget: Widget {
             MeineDiscWidgetView(entry: entry)
         }
         .configurationDisplayName("Đĩa Nhạc CD & Vinyl")
-        .description("Thẻ đĩa CD ánh kim, đĩa than Vinyl hoặc bìa album tràn viền với nút phát trực tiếp.")
+        .description("Đĩa CD, Vinyl hoặc bìa album.")
         .supportedFamilies([.systemSmall, .systemMedium])
         .contentMarginsDisabled()
     }
@@ -955,7 +955,7 @@ struct MeineRetroDeckWidget: Widget {
             MeineRetroDeckWidgetView(entry: entry)
         }
         .configurationDisplayName("Cassette & Máy DAP Retro")
-        .description("Phong cách băng Cassette cổ điển hoặc máy nghe nhạc Hi-Fi DAP điều khiển ngay ngoài màn hình chính.")
+        .description("Cassette hoặc máy DAP.")
         .supportedFamilies([.systemSmall, .systemMedium])
         .contentMarginsDisabled()
     }
@@ -969,7 +969,7 @@ struct MeineNowPlayingCardWidget: Widget {
             MeineNowPlayingCardWidgetView(entry: entry)
         }
         .configurationDisplayName("Thẻ Thông Tin Đang Phát")
-        .description("Hiển thị bìa nhạc, thanh tiến độ thời gian thực, lời bài hát và nút điều khiển nhanh.")
+        .description("Bìa nhạc, tiến độ và điều khiển.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .contentMarginsDisabled()
     }
@@ -983,7 +983,7 @@ struct MeineSyncedLyricsWidget: Widget {
             MeineSyncedLyricsWidgetView(entry: entry)
         }
         .configurationDisplayName("Lời Bài Hát Đồng Bộ (Lyrics)")
-        .description("Hiển thị lời bài hát chạy theo thời gian thực kèm bản dịch ngay trên màn hình chính iPhone.")
+        .description("Lời bài hát đồng bộ.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .contentMarginsDisabled()
     }

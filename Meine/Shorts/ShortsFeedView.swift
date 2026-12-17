@@ -927,7 +927,7 @@ struct ShortsFeedView: View {
             cleanMode = enabled
         }
         if enabled {
-            app.showHUD("Chế độ sạch · Chụm 2 ngón hoặc chạm biểu tượng mắt để hiện lại")
+            app.showHUD("Chế độ tối giản")
         }
     }
 
@@ -1241,7 +1241,7 @@ struct ShortsFeedView: View {
 
     private func startAISubtitleTranslation() {
         guard !cues.isEmpty else {
-            app.showHUD("Chưa có phụ đề gốc — hãy bật OCR Hardsub hoặc Live STT")
+            app.showHUD("Chưa có phụ đề")
             return
         }
         syncSubtitleTranslator()
@@ -3455,12 +3455,12 @@ private struct ShortCardView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.72))
                         } else if snapshot.totalEps > 1 {
-                            Text("Tập \(snapshot.epNumber)/\(snapshot.totalEps) · Nhấn để chọn tập")
+                            Text("Tập \(snapshot.epNumber)/\(snapshot.totalEps)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.76))
                                 .lineLimit(1)
                         } else {
-                            Text("Phóng 2 ngón ẩn menu · Nhấn mở Playlist")
+                            Text("Playlist")
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.74))
                                 .lineLimit(1)
@@ -3713,9 +3713,6 @@ private struct ShortsActionMenuSheet: View {
                                 Text("Phụ đề, Dịch thuật & Thuyết minh")
                                     .font(.subheadline.weight(.bold))
                                     .foregroundStyle(.white)
-                                Text("Phụ đề AI · Dịch Hardsub OCR · Live STT · Giọng đọc TTS")
-                                    .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.72))
                             }
                             Spacer()
                             if hasActiveSubtitles {
@@ -3823,7 +3820,7 @@ private struct ShortsActionMenuSheet: View {
                                 } else {
                                     Image(systemName: "shuffle")
                                 }
-                                Text("Khám phá ngẫu nhiên toàn bộ nguồn")
+                                Text("Phát ngẫu nhiên")
                                     .font(.subheadline.weight(.semibold))
                             }
                             .foregroundStyle(.white)
@@ -4198,7 +4195,7 @@ private struct ShortsSubtitleSettingsSheet: View {
             .tint(accent)
 
             if subtitleTTS.isEnabled {
-                Toggle("Dùng giọng AI / AI Cục bộ (lùi về giọng iOS nếu lỗi)", isOn: Binding(
+                Toggle("Dùng giọng AI", isOn: Binding(
                     get: { subtitleTTS.useAI },
                     set: {
                         subtitleTTS.useAI = $0

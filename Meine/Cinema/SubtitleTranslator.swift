@@ -899,7 +899,7 @@ final class MovieSubtitleTranslator {
         if isTranslating {
             isTranslating = false
             persistCheckpoint()
-            statusMessage = "Đã tạm dừng & lưu \(translatedByCueID.count)/\(totalCueCount) câu. Chạm Tiếp tục bất cứ lúc nào."
+            statusMessage = "Đã tạm dừng (\(translatedByCueID.count)/\(totalCueCount) câu)."
         }
         endBackgroundExecution()
     }
@@ -1036,7 +1036,7 @@ final class MovieSubtitleTranslator {
                 // STRICT ERROR TRANSPARENCY: halt immediately on 429 / 401 / 403 / unreachable host.
                 lastError = gwError.hudText
                 recordBatchError(batchIndex: index + 1, batch: batch, reason: gwError.hudText)
-                statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu — Chạm Tiếp tục sau khi xử lý API."
+                statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu."
                 persistCheckpoint()
                 return
             } catch {
@@ -1044,7 +1044,7 @@ final class MovieSubtitleTranslator {
                 let msg = "Lỗi kết nối lô \(index + 1): \(error.localizedDescription)"
                 lastError = msg
                 recordBatchError(batchIndex: index + 1, batch: batch, reason: msg)
-                statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu — Chạm Tiếp tục để dịch tiếp."
+                statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu."
                 persistCheckpoint()
                 return
             }
@@ -1055,7 +1055,7 @@ final class MovieSubtitleTranslator {
         if translatedByCueID.count >= cues.count {
             statusMessage = "Hoàn tất dịch \(cues.count)/\(cues.count) câu phụ đề (\(targetLanguage.title))."
         } else {
-            statusMessage = "Đã dịch \(translatedByCueID.count)/\(cues.count) câu. Chạm Tiếp tục để bổ sung \(cues.count - translatedByCueID.count) câu còn thiếu."
+            statusMessage = "Đã dịch \(translatedByCueID.count)/\(cues.count) câu (còn \(cues.count - translatedByCueID.count))."
         }
     }
 

@@ -310,7 +310,7 @@ struct SpotifyStageView: View {
                                 .foregroundStyle(.white.opacity(0.92))
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
-                            Text("Chạm để đọc toàn bộ lời")
+                            Text("Xem toàn bộ lời")
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.66))
                         }

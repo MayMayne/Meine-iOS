@@ -81,7 +81,7 @@ struct LyricsVideoTimelineView: View {
                         .foregroundStyle(goldAccent)
                         .monospacedDigit()
                 } else {
-                    Text("Nguyên bài · kéo 2 đầu để cắt")
+                    Text("Nguyên bài")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.5))
                 }

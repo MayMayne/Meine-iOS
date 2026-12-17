@@ -257,7 +257,7 @@ struct SecurityHardeningSettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(report.summaryLabel)
                             .font(.headline)
-                        Text("Chống đóng gói nhái (Anti-Clone) · Tương thích Sideload")
+                        Text("Bảo vệ ứng dụng")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

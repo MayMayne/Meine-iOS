@@ -218,13 +218,10 @@ struct ReverseImageSearchView: View {
                         Image(systemName: "camera.viewfinder")
                             .font(.system(size: 36, weight: .light))
                             .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Chọn ảnh, dán ảnh hoặc nhập URL để tìm nguồn")
+                        Text("Chọn hoặc dán ảnh")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        Text("Hỗ trợ cắt khung hình & tra cứu song song 9 công cụ")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
                     }
                     .padding(.horizontal, 20)
                 }
@@ -688,7 +685,7 @@ struct ReverseImageSearchView: View {
                 } header: {
                     Text("SauceNAO API Key")
                 } footer: {
-                    Text("Lưu an toàn trong Keychain của thiết bị. Để trống để dùng hạn mức miễn phí công khai.")
+                    Text("Lưu trong Keychain. Để trống dùng bản miễn phí.")
                 }
             }
             .navigationTitle("Cài đặt tìm ảnh")

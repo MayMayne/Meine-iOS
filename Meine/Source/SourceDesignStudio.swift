@@ -247,7 +247,7 @@ struct SourceDesignStudioSheet: View {
 
                 Section {
                     if layoutPreset == .minimalPure {
-                        Label("Chế độ Tối giản bỏ qua các kệ tiêu điểm trên để vào thẳng kho nội dung chính.", systemImage: "sparkles.rectangle.stack")
+                        Label("Ẩn kệ tiêu điểm, vào thẳng danh sách.", systemImage: "sparkles.rectangle.stack")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 4)
@@ -272,8 +272,6 @@ struct SourceDesignStudioSheet: View {
                     }
                 } header: {
                     Text("Sắp xếp & Bật/Tắt khu vực")
-                } footer: {
-                    Text("Dùng nút Lên/Xuống để đổi thứ tự kệ Tiêu điểm, Bảng xếp hạng, Mới cập nhật và Kho nội dung chính, hoặc đặt tên tiêu đề riêng.")
                 }
 
                 Section("Phong cách màu nhanh") {

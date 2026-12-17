@@ -632,7 +632,7 @@ struct MangaReaderView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Chuyển nhanh kiểu che chữ (không dịch lại)")
+                            Text("Kiểu che chữ")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 8) {
@@ -1879,9 +1879,6 @@ struct MangaReaderView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Dịch thoại truyện tranh").font(.headline)
-                    Text("OCR chia dải webtoon · Che thoại khớp màu · AI tự chọn font")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -1893,7 +1890,7 @@ struct MangaReaderView: View {
             }
 
             if bubbleTranslateEnabled {
-                Toggle("Xem tạm bản gốc (nhấn giữ trang để bật/tắt)", isOn: $peekOriginal)
+                Toggle("Xem bản gốc", isOn: $peekOriginal)
                     .tint(app.theme.filledAccentColor)
             }
 
@@ -1913,8 +1910,8 @@ struct MangaReaderView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                         Text(model.mangaTranslationSettings.autoSelectRoleFonts
-                             ? "Tự động phân 8 sắc thái · \(CustomFontManager.bundledComicFonts().count) font sẵn + \(model.customFonts.count) font riêng"
-                             : "Đang khoá 1 font cố định · Chạm để đổi hoặc nhập .ttf/.zip")
+                             ? "\(CustomFontManager.bundledComicFonts().count + model.customFonts.count) font"
+                             : "1 font cố định")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1949,7 +1946,7 @@ struct MangaReaderView: View {
                         Text(
                             (nameCount > 0 || fixCount > 0)
                                 ? "\(nameCount) tên nhân vật · \(fixCount) quy tắc sửa lỗi · Giữ mạch 8 câu thoại trước"
-                                : "Thiết lập tên nhân vật, xưng hô, bối cảnh & sửa lỗi dịch lặp"
+                                : "Tên nhân vật & xưng hô"
                         )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -1971,11 +1968,8 @@ struct MangaReaderView: View {
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Dịch siêu tốc cả chương (Turbo)")
+                        Text("Dịch cả chương (Turbo)")
                             .font(.subheadline.weight(.semibold))
-                        Text("Đa luồng OCR · Bộ nhớ cụm từ · Gộp lô AI song song")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
@@ -2106,12 +2100,6 @@ struct MangaReaderView: View {
                         }
                     }
                     .padding(.top, 2)
-
-                    if app.textCapableAIProviders.isEmpty && !localActive && app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
-                        Text("Mẹo: Chưa có API key đám mây? Chạm \"AI Cục bộ (Dịch Offline)\" hoặc \"Google Dịch miễn phí\" để dịch ngay.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
             }
 
@@ -2337,7 +2325,7 @@ struct MangaReaderView: View {
                 Image(systemName: "waveform.slash")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Tự động bỏ qua SFX (chỉ dịch lời thoại)")
+                Text("Bỏ qua SFX")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2542,7 +2530,7 @@ struct MangaReaderView: View {
     private var zoneDrawerContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Bản đồ vùng chạm").font(.headline)
-            Text("Trong chế độ Webtoon, chạm vào giữa trang sẽ ẩn/hiện menu đọc. Các preset dưới đây áp dụng cho chế độ lật trang.")
+            Text("Áp dụng cho chế độ lật trang.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -2598,7 +2586,7 @@ struct MangaReaderView: View {
     private var scrollDrawerContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Tự cuộn & Hẹn giờ").font(.headline)
-            Toggle(mode == .webtoon ? "Bật tự cuộn mượt" : "Bật tự lật trang", isOn: $autoscroll)
+            Toggle(mode == .webtoon ? "Tự cuộn" : "Tự lật trang", isOn: $autoscroll)
                 .tint(app.theme.filledAccentColor)
 
             if mode == .webtoon {
@@ -4055,7 +4043,7 @@ struct MangaFontRoleStudioSheet: View {
                 } header: {
                     Text("Tự động chọn & Nhập font")
                 } footer: {
-                    Text("Sẵn \(CustomFontManager.bundledComicFonts().count) font Việt hóa chuyên dụng. Hỗ trợ .ttf, .otf, .zip.")
+                    Text("Hỗ trợ .ttf, .otf, .zip.")
                 }
 
                 Section("Phân bổ font theo 8 loại lời thoại") {
@@ -4300,7 +4288,7 @@ struct MangaGlossaryContextSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(seriesTitle)
                             .font(.subheadline.weight(.bold))
-                        Text("Dữ liệu lưu riêng theo từng bộ truyện và tự động gửi kèm 8 câu thoại liền trước để AI nắm trọn bối cảnh, tên riêng và xưng hô xuyên suốt các chương.")
+                        Text("Lưu riêng cho từng bộ truyện.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -4486,8 +4474,6 @@ struct MangaGlossaryContextSheet: View {
                     }
                 } header: {
                     Text("Bảng sửa lỗi nhân vật & Quy tắc cấm (\(draft.negative.count))")
-                } footer: {
-                    Text("Các dòng dạng \"Sai => Đúng\" được tự động áp dụng để sửa chuẩn tên nhân vật, xưng hô hoặc thuật ngữ bị OCR/máy dịch nhầm.")
                 }
 
                 Section {

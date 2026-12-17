@@ -62,9 +62,9 @@ enum PikPakError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .notSignedIn:
-            return "Chưa đăng nhập tài khoản PikPak. Hãy đăng nhập PikPak trong Kho lưu trữ hoặc Cài đặt."
+            return "Chưa đăng nhập PikPak."
         case .verificationRequired(let msg):
-            return msg.isEmpty ? "PikPak yêu cầu xác minh phiên làm việc. Vui lòng hoàn tất xác minh trên màn hình." : msg
+            return msg.isEmpty ? "PikPak yêu cầu xác minh." : msg
         case .quotaExceeded(let rem):
             return "Dung lượng trống PikPak không đủ (còn \(rem) MB). Hãy xoá bớt tệp cũ trong PikPak hoặc nâng cấp dung lượng."
         case .apiError(_, let msg):

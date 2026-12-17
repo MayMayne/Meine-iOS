@@ -1824,7 +1824,7 @@ struct NovelReaderView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(dlProg != nil ? "Đang tải giọng Việt Thảo (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải giọng đọc AI Cục bộ")
                                                 .font(.caption.weight(.semibold))
-                                            Text("Tải 1 lần (~64 MB) để nghe thuyết minh hoàn toàn offline")
+                                            Text("~64 MB · Offline")
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -1959,7 +1959,7 @@ struct NovelReaderView: View {
             }
 
             if !ttsUseGateway {
-                Toggle("Đổi giọng tự nhiên cho câu thoại", isOn: $ttsDialogueModulation)
+                Toggle("Biến điệu lời thoại", isOn: $ttsDialogueModulation)
                     .tint(app.theme.filledAccentColor)
             }
             Toggle("Hòa cùng nhạc nền", isOn: $ttsMixMusic)
@@ -2796,7 +2796,7 @@ struct NovelReaderView: View {
                 appleText = rawParts.prefix(6).joined(separator: "\n\n")
                 showAppleSheet = true
             }
-            app.showHUD("Apple Offline chỉ hỗ trợ dịch từng đoạn qua bảng hệ thống. Chọn AI Gateway hoặc Google Dịch để dịch hàng loạt.")
+            app.showHUD("Apple Offline chỉ dịch từng đoạn.")
             return
         }
         BackgroundTranslateScheduler.syncPolicy(enabled: app.allowBackgroundTranslate)

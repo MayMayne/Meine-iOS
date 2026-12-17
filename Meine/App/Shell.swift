@@ -1241,7 +1241,7 @@ struct HomeView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     IconButton(
                         systemName: searchExpanded ? "xmark" : "magnifyingglass",
-                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm nguồn này (nhấn giữ: tìm toàn nguồn)",
+                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm",
                         isActive: searchExpanded,
                         onLongPress: {
                             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
@@ -1773,7 +1773,6 @@ struct HomeView: View {
             ?? scopedAllWorks.first(where: { $0.kind == .shorts })?.primaryItem
         if let firstShort = quickShortLaunchItem,
            (selectedCategory == "Tất cả" || selectedCategory == "Shorts") {
-            let shortCount = max(shortsItems.count, browseState.items.filter { $0.kind == .shorts }.count)
             Button {
                 HapticTap.medium()
                 homePath.append(Route.item(source.id.rawValue, firstShort.id, nil))
@@ -1791,10 +1790,6 @@ struct HomeView: View {
                         Text("Lướt Shorts ngay")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(app.theme.inkColor)
-                        Text("Dạng lướt dọc liên tục · Kèm danh sách tập phía dưới\(shortCount > 1 ? " (\(shortCount) mục)" : "")")
-                            .font(.caption2)
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                            .lineLimit(1)
                     }
                     Spacer()
                     Image(systemName: "chevron.right")
@@ -1913,9 +1908,6 @@ struct HomeView: View {
                     if !siblingSites.isEmpty {
                         Divider()
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Chuyển nhanh sang các trang web / nguồn khác")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.secondary)
                             ForEach(siblingSites, id: \.id) { site in
                                 let siteURL = UpstreamRunner.webURL(forSource: source, upstreamID: site.id)
                                 HStack(spacing: 10) {
@@ -4751,7 +4743,7 @@ private struct SourceSearchOverlayView: View {
             if trimmed.isEmpty {
                 if !quickGenres.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Khám phá nhanh theo thể loại")
+                        Text("Thể loại")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(app.theme.secondaryInkColor)
                             .padding(.horizontal, 4)
@@ -6922,7 +6914,7 @@ struct VaultView: View {
                         if app.privateVaultPINHash != nil {
                             showPINAlert = true
                         } else {
-                            app.showHUD("Xác thực thất bại. Bạn có thể đặt mã PIN.")
+                            app.showHUD("Xác thực thất bại.")
                         }
                     }
                 } else if app.privateVaultPINHash != nil {
@@ -7883,9 +7875,6 @@ private struct SourceSitePickerSheet: View {
                                             Text("Đang ẩn +\(hiddenNSFWCount) nguồn 18+")
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.primary)
-                                            Text("Chạm để hiện thêm trong danh sách trang của nguồn này")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
                                         }
                                         Spacer()
                                         Text("Bật")
@@ -7976,8 +7965,6 @@ private struct SourceSitePickerSheet: View {
                             }
                         } header: {
                             Text("Trang web & API (\(filteredUpstreams.count))")
-                        } footer: {
-                            Text("Chọn 1 hoặc nhiều trang / API để hiển thị, hoặc bấm biểu tượng la bàn để mở trực tiếp trang web.")
                         }
                     }
                     .listStyle(.insetGrouped)

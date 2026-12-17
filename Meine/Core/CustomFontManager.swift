@@ -311,14 +311,31 @@ enum CustomFontManager {
 
     private static let lyricFontRegLock = NSLock()
     private static var lyricFontsRegistered = false
+    private static let curatedLyricFontByKey: [String: CuratedLyricFont] = {
+        var map: [String: CuratedLyricFont] = [:]
+        map.reserveCapacity(curatedLyricFonts.count * 2)
+        for spec in curatedLyricFonts {
+            map[spec.id] = spec
+            if map[spec.postScriptName] == nil {
+                map[spec.postScriptName] = spec
+            }
+        }
+        return map
+    }()
+    private static let studioFontCache: NSCache<NSString, UIFont> = {
+        let c = NSCache<NSString, UIFont>()
+        c.countLimit = 256
+        return c
+    }()
+
+    static func clearStudioFontCache() {
+        studioFontCache.removeAllObjects()
+    }
 
     static func registerBundledLyricFonts() {
         lyricFontRegLock.lock()
-        if lyricFontsRegistered {
-            lyricFontRegLock.unlock()
-            return
-        }
-        lyricFontRegLock.unlock()
+        defer { lyricFontRegLock.unlock() }
+        if lyricFontsRegistered { return }
 
         let bundle = Bundle.main
         for spec in curatedLyricFonts {
@@ -332,10 +349,7 @@ enum CustomFontManager {
             var regErr: Unmanaged<CFError>?
             _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
         }
-
-        lyricFontRegLock.lock()
         lyricFontsRegistered = true
-        lyricFontRegLock.unlock()
     }
 
     static func uiFontWeight(fromNumeric w: Double) -> UIFont.Weight {
@@ -359,66 +373,79 @@ enum CustomFontManager {
         weight: Double = 700,
         italic: Bool = false
     ) -> UIFont {
-        registerBundledLyricFonts()
         let pt = max(10, min(size, 260))
+        let qPt = (pt * 4.0).rounded() * 0.25
         let clampedW = min(max(weight, 100), 900)
-        let uiWeight = uiFontWeight(fromNumeric: clampedW)
+        let qW = (clampedW / 25.0).rounded() * 25.0
+        let cacheKey = "\(choice)|\(Int(qPt * 4))|\(Int(qW))|\(italic ? 1 : 0)" as NSString
+        if let cached = studioFontCache.object(forKey: cacheKey) {
+            return cached
+        }
+        registerBundledLyricFonts()
+        let uiWeight = uiFontWeight(fromNumeric: qW)
         let base: UIFont
+        var isCustomFallback = false
         switch choice {
         case "", "system-sans":
-            base = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            base = UIFont.systemFont(ofSize: qPt, weight: uiWeight)
         case "system-rounded":
-            let sys = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            let sys = UIFont.systemFont(ofSize: qPt, weight: uiWeight)
             if let desc = sys.fontDescriptor.withDesign(.rounded) {
-                base = UIFont(descriptor: desc, size: pt)
+                base = UIFont(descriptor: desc, size: qPt)
             } else {
                 base = sys
             }
         case "system-serif":
-            let sys = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            let sys = UIFont.systemFont(ofSize: qPt, weight: uiWeight)
             if let desc = sys.fontDescriptor.withDesign(.serif) {
-                base = UIFont(descriptor: desc, size: pt)
+                base = UIFont(descriptor: desc, size: qPt)
             } else {
                 base = sys
             }
         case "system-mono":
-            base = UIFont.monospacedSystemFont(ofSize: pt, weight: uiWeight)
+            base = UIFont.monospacedSystemFont(ofSize: qPt, weight: uiWeight)
         case "Georgia":
-            base = UIFont(name: clampedW >= 600 ? (italic ? "Georgia-BoldItalic" : "Georgia-Bold") : (italic ? "Georgia-Italic" : "Georgia"), size: pt)
-                ?? UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            base = UIFont(name: qW >= 600 ? (italic ? "Georgia-BoldItalic" : "Georgia-Bold") : (italic ? "Georgia-Italic" : "Georgia"), size: qPt)
+                ?? UIFont.systemFont(ofSize: qPt, weight: uiWeight)
         case "Palatino":
-            base = UIFont(name: clampedW >= 600 ? (italic ? "Palatino-BoldItalic" : "Palatino-Bold") : (italic ? "Palatino-Italic" : "Palatino-Roman"), size: pt)
-                ?? UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            base = UIFont(name: qW >= 600 ? (italic ? "Palatino-BoldItalic" : "Palatino-Bold") : (italic ? "Palatino-Italic" : "Palatino-Roman"), size: qPt)
+                ?? UIFont.systemFont(ofSize: qPt, weight: uiWeight)
         default:
             let effectiveChoice: String = {
                 if choice == "PlayfairDisplay-Regular" && italic { return "PlayfairDisplay-Italic" }
-                if choice == "BeVietnamPro-Bold" && clampedW < 400 { return "BeVietnamPro-Light" }
-                if choice == "BeVietnamPro-Bold" && clampedW >= 850 { return "BeVietnamPro-Black" }
+                if choice == "BeVietnamPro-Bold" && qW < 400 { return "BeVietnamPro-Light" }
+                if choice == "BeVietnamPro-Bold" && qW >= 850 { return "BeVietnamPro-Black" }
                 return choice
             }()
-            let psName = curatedLyricFonts.first(where: { $0.id == effectiveChoice })?.postScriptName ?? effectiveChoice
-            if let custom = resolveCustomUIFont(postScriptName: psName, size: pt) {
-                let spec = curatedLyricFonts.first(where: { $0.id == effectiveChoice || $0.postScriptName == effectiveChoice })
+            let spec = curatedLyricFontByKey[effectiveChoice]
+            let psName = spec?.postScriptName ?? effectiveChoice
+            if let custom = resolveCustomUIFont(postScriptName: psName, size: qPt) {
                 if spec?.isVariable == true {
                     let wghtAxis = NSNumber(value: UInt32(0x77676874)) // 'wght'
                     let attrs: [CFString: Any] = [
-                        kCTFontVariationAttribute: [wghtAxis: NSNumber(value: clampedW)]
+                        kCTFontVariationAttribute: [wghtAxis: NSNumber(value: qW)]
                     ]
                     let desc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
-                    base = CTFontCreateCopyWithAttributes(custom as CTFont, pt, nil, desc) as UIFont
+                    base = CTFontCreateCopyWithAttributes(custom as CTFont, qPt, nil, desc) as UIFont
                 } else {
                     base = custom
                 }
             } else {
-                base = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+                isCustomFallback = (spec == nil)
+                base = UIFont.systemFont(ofSize: qPt, weight: uiWeight)
             }
         }
-        if italic && !base.fontDescriptor.symbolicTraits.contains(.traitItalic) {
-            if let itDesc = base.fontDescriptor.withSymbolicTraits(base.fontDescriptor.symbolicTraits.union(.traitItalic)) {
-                return UIFont(descriptor: itDesc, size: pt)
-            }
+        let finalFont: UIFont
+        if italic && !base.fontDescriptor.symbolicTraits.contains(.traitItalic),
+           let itDesc = base.fontDescriptor.withSymbolicTraits(base.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+            finalFont = UIFont(descriptor: itDesc, size: qPt)
+        } else {
+            finalFont = base
         }
-        return base
+        if !isCustomFallback {
+            studioFontCache.setObject(finalFont, forKey: cacheKey)
+        }
+        return finalFont
     }
 
     static func defaultBundledComicFont(for role: MangaFontRole) -> CustomFontRecord? {

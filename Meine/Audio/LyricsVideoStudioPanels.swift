@@ -20,14 +20,9 @@ struct LyricsVideoTemplatesPanel: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle(isOn: $project.autoRotateStylePerLine) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Tự động xoay font & hiệu ứng mỗi câu")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                        Text("Đổi liên tục font, cỡ chữ, vị trí và kiểu xuất hiện")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.62))
-                    }
+                    Text("Đổi font mỗi câu")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
                 }
                 .tint(tealFill)
                 .padding(12)
@@ -133,7 +128,7 @@ struct LyricsVideoKeywordControlsPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Chế độ nhấn từ khoá (màu & font riêng)")
+            Text("Nhấn từ khoá")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.68))
 
@@ -158,7 +153,7 @@ struct LyricsVideoKeywordControlsPanel: View {
             }
 
             if project.keywordMode == .customList {
-                TextField("Nhập từ khoá, cách nhau bởi dấu phẩy (vd: yêu, đêm, mưa)", text: $project.keywordCustomWords)
+                TextField("Từ khoá (cách bằng dấu phẩy)", text: $project.keywordCustomWords)
                     .font(.caption)
                     .foregroundStyle(.white)
                     .padding(10)
@@ -202,7 +197,7 @@ struct LyricsVideoKeywordControlsPanel: View {
         let currentSet = project.lineOverrides[line.id]?.keywordWordIndices ?? []
         if !words.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Chạm từ trong câu đang chọn để đánh dấu nổi bật:")
+                Text("Chọn từ cần nhấn:")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.62))
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -278,9 +273,26 @@ struct LyricsVideoYouTubeExportPanel: View {
 
     private var qualityAndTrimSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Chất lượng & FPS xuất video")
+            Text("Chất lượng & FPS")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.68))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    chipButton("Nhanh 720p", selected: project.resolution == .hd720 && project.fps == 30) {
+                        project.resolution = .hd720
+                        project.fps = 30
+                    }
+                    chipButton("Chuẩn 1080p", selected: project.resolution == .fhd1080 && project.fps == 30) {
+                        project.resolution = .fhd1080
+                        project.fps = 30
+                    }
+                    chipButton("Nét 60fps", selected: project.resolution == .fhd1080 && project.fps == 60) {
+                        project.resolution = .fhd1080
+                        project.fps = 60
+                    }
+                }
+            }
 
             HStack(spacing: 8) {
                 ForEach(LyricsVideoResolution.allCases) { res in
@@ -297,7 +309,19 @@ struct LyricsVideoYouTubeExportPanel: View {
                 }
             }
 
-            Toggle("Chỉ xuất một đoạn (Shorts / Reels)", isOn: $project.useTrim)
+            HStack(spacing: 8) {
+                Text("Bộ mã hoá")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.68))
+                Spacer()
+                ForEach(LyricsVideoCodec.allCases) { codec in
+                    chipButton(codec.title, selected: project.codec == codec) {
+                        project.codec = codec
+                    }
+                }
+            }
+
+            Toggle("Chỉ xuất một đoạn", isOn: $project.useTrim)
                 .font(.subheadline)
                 .foregroundStyle(.white)
                 .tint(tealFill)
@@ -333,14 +357,14 @@ struct LyricsVideoYouTubeExportPanel: View {
 
     private var thumbnailSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Ảnh bìa (Thumbnail)")
+            Text("Ảnh bìa")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.68))
             Button {
                 HapticTap.medium()
                 onSaveThumbnail()
             } label: {
-                Label(thumbnailStatus ?? "Lưu khung hình hiện tại làm Thumbnail", systemImage: "photo.badge.arrow.down")
+                Label(thumbnailStatus ?? "Lưu khung hình hiện tại", systemImage: "photo.badge.arrow.down")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -352,7 +376,7 @@ struct LyricsVideoYouTubeExportPanel: View {
 
     private var youtubeMetadataSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Tạo Tiêu đề · Mô tả · Tag (YouTube / TikTok)")
+            Text("Tiêu đề · Mô tả · Tag")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.68))
 
@@ -386,7 +410,7 @@ struct LyricsVideoYouTubeExportPanel: View {
                 .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
 
             if formula == .hookLine {
-                TextField("Câu hook (để trống = câu đầu tiên)", text: $hookLine)
+                TextField("Câu mở đầu (tuỳ chọn)", text: $hookLine)
                     .font(.caption)
                     .foregroundStyle(.white)
                     .padding(8)
@@ -456,7 +480,7 @@ struct LyricsVideoPlayerWidgetPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Hình phát nhạc (chạm & chụm ngón tay trên ảnh để phóng to/nhỏ)")
+                Text("Hình phát nhạc")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.68))
                 Spacer()
@@ -525,7 +549,7 @@ struct LyricsVideoVisualizerPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Toggle("Hiện sóng nhạc (Music Waves)", isOn: $project.showVisualizer)
+            Toggle("Sóng nhạc", isOn: $project.showVisualizer)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .tint(tealFill)
@@ -603,14 +627,9 @@ struct LyricsVideoBatchSyncSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: $project.batchSync.autoSyncEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Tự động đồng bộ hàng loạt khi sửa")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                    Text("Bật để mọi chỉnh sửa ở câu chọn tự áp dụng cho cả bài")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.60))
-                }
+                Text("Áp dụng cho cả bài")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
             }
             .tint(tealFill)
 

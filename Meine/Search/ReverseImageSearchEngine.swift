@@ -355,7 +355,7 @@ enum ReverseImageSearchEngine {
                 if status == 403 || status == 429 || isYandexCaptchaHTML(html) {
                     return .interactiveRequired(
                         url: directURL,
-                        reason: "Yandex yêu cầu xác minh SmartCaptcha — nhấn để hoàn tất trực tiếp."
+                        reason: "Yandex cần xác minh Captcha."
                     )
                 }
                 let hits = parseYandexHTML(html)
@@ -504,7 +504,7 @@ enum ReverseImageSearchEngine {
             let html = String(data: pageData, encoding: .utf8) ?? ""
             let hits = parseBaiduResultsHTML(html, fallbackPageURL: pageURL.absoluteString)
             if !hits.isEmpty { return .results(hits) }
-            return .interactiveRequired(url: pageURL, reason: "Baidu đã nhận ảnh — nhấn để xem toàn bộ kết quả trên trang Baidu.")
+            return .interactiveRequired(url: pageURL, reason: "Mở Baidu để xem kết quả.")
         } catch {
             return .failed("Baidu lỗi kết nối: \(error.localizedDescription)")
         }

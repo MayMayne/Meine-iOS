@@ -128,9 +128,9 @@ enum LinkedStoragePolicy: String, Codable, CaseIterable, Identifiable, Sendable 
     var subtitle: String {
         switch self {
         case .mirror:
-            return "Giữ bản offline trong Meine để phát tức thì và đồng bộ bản sao lên kho."
+            return "Lưu cả trên máy và kho."
         case .linkedOnly:
-            return "Sau khi đẩy lên kho thành công, tự giải phóng tệp tạm trong máy."
+            return "Xoá bản máy sau khi tải lên kho."
         }
     }
 }

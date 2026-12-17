@@ -18,7 +18,7 @@ enum CinemaAspectMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .fit: return "Vừa khung"
-        case .smartCrop: return "Khử viền đen thông minh"
+        case .smartCrop: return "Khử viền đen"
         case .fill: return "Phủ đầy màn hình"
         }
     }

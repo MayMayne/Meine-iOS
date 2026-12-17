@@ -31,7 +31,7 @@ enum LocalOnDeviceTextAIError: LocalizedError, Sendable {
         case .languagePairUnsupported(let src, let dst):
             return "Hệ điều hành iOS chưa hỗ trợ dịch trực tiếp cặp ngôn ngữ \(src) → \(dst) offline."
         case .languagePackNotInstalled(let src, let dst):
-            return "Chưa tải gói ngôn ngữ Offline iOS (\(src) → \(dst)). Vào Cài đặt iOS › Ứng dụng › Dịch thuật › Ngôn ngữ đã tải về để dùng khi mất mạng."
+            return "Chưa tải gói \(src) → \(dst) trong Cài đặt › Dịch thuật."
         case .sessionTimedOut:
             return "Quá thời gian chờ phiên dịch cục bộ trên thiết bị."
         }

@@ -376,7 +376,7 @@ struct AudioMixStudioSheet: View {
 
     enum StudioTab: String, CaseIterable, Identifiable {
         case cutSplice = "Cắt & Ghép"
-        case liveMix = "Tự Mix (DJ)"
+        case liveMix = "Mix DJ"
         var id: String { rawValue }
     }
 
@@ -729,7 +729,7 @@ struct AudioMixStudioSheet: View {
                     }
 
                     HStack {
-                        Text("Chuyển mượt nối đoạn")
+                        Text("Chuyển đoạn")
                             .font(.caption)
                         Spacer()
                         Text(String(format: "%.1fs", spliceCrossfade))
@@ -1138,7 +1138,7 @@ struct AudioMixStudioSheet: View {
             waveform = await AudioStudioEngine.extractWaveform(url: resolved, bucketCount: 64)
             await engine.ensureLocalStudioEngine(localURL: resolved, originalItem: currentTrack)
         } else {
-            loadErrorMessage = "Không tải được tệp âm thanh gốc để xử lý. Kiểm tra kết nối mạng hoặc thử lại."
+            loadErrorMessage = "Không tải được tệp âm thanh."
         }
         loadingLocal = false
     }

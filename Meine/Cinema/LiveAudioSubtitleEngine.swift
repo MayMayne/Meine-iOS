@@ -2453,7 +2453,7 @@ final class LiveAudioSubtitleEngine {
         // VLC on raw MKV/AVI non-HLS streams: NEVER activate iOS Microphone (.playAndRecord), keeping full movie volume!
         if isUsingVLC && !isHLS && !isLocalFile {
             isRunning = false
-            statusMessage = "Luồng VLC (MKV/AVI) không dùng Micro để giữ 100% âm lượng phim — hãy dùng Dịch Hardsub OCR hoặc nạp .SRT"
+            statusMessage = "VLC chưa hỗ trợ nghe thoại. Dùng OCR hoặc SRT."
             return
         }
 
@@ -4025,7 +4025,7 @@ final class LiveAudioSubtitleEngine {
                     self.bufferedEndProvider = bep
                     await self.startStreamLookahead(streamURL: url, isHLS: !url.isFileURL)
                 } else {
-                    self.statusMessage = "Luồng này mã hóa âm thanh cứng (không dùng Micro để giữ âm lượng gốc) — gợi ý bật Dịch Hardsub OCR"
+                    self.statusMessage = "Không tách được âm thanh. Dùng OCR hoặc SRT."
                 }
             }
         }

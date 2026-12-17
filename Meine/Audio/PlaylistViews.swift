@@ -52,7 +52,7 @@ struct AddToPlaylistSheet: View {
 
                 Section("Thêm vào Playlist có sẵn (\(app.musicPlaylists.count))") {
                     if app.musicPlaylists.isEmpty {
-                        Text("Chưa có Playlist nhạc nào — hãy nhập tên ở trên để tạo ngay.")
+                        Text("Chưa có playlist nào.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -205,7 +205,7 @@ struct MusicPlaylistShelfView: View {
                                             HapticTap.light()
                                             app.downloads.downloadPlaylist(entries: resolved) { app.showHUD($0) }
                                         } label: {
-                                            Label("Tải toàn bộ Playlist từ nguồn về", systemImage: "arrow.down.circle")
+                                            Label("Tải toàn bộ playlist", systemImage: "arrow.down.circle")
                                         }
                                     }
                                 }

@@ -1376,7 +1376,7 @@ function runVideo(){
         if (video.paused) {
             video.play().then(function() {
                 isPlaying = true; btnPlay.textContent = '⏸';
-                showToast('🎉 Đã bọc Player thành công lên video gốc! Xem phim mượt mà, sạch quảng cáo.', 5000, true, true);
+                showToast('Đã chuyển sang trình phát gốc.', 5000, true, true);
             }).catch(function() {
                 video.muted = true; isMuted = true; btnMute.textContent = '🔇';
                 video.play();

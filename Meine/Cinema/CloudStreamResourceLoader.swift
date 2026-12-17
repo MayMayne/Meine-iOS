@@ -5392,7 +5392,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
     static func diagnosticErrorMessage(status: Int, html: String) -> String {
         let lower = html.lowercased()
         if DrivePublicResolver.isQuotaExceededHTML(html) || status == 429 {
-            return "Nguồn đám mây đã vượt giới hạn lượt tải (HTTP \(status)). Hãy thử lại sau hoặc đổi đường truyền."
+            return "Vượt giới hạn tải (HTTP \(status))."
         }
         if status == 401 || status == 403 || lower.contains("servicelogin") {
             return "Không có quyền truy cập tệp đám mây (HTTP \(status)). Hãy kiểm tra quyền chia sẻ công khai hoặc token."

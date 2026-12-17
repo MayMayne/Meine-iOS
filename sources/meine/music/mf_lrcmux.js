@@ -1,136 +1,72 @@
 "use strict";
 const axios = require("axios");
 
-const UA = "Meine-iOS/5.54 (https://github.com/MayMayne/Meine-iOS)";
+const UA = "MeineiOS/5.62 (https://github.com/MayMayne/Meine-iOS)";
 const LRCCX_BASE = "https://api.lrc.cx";
 
-function fmtTime(ms) {
-  const total = Math.max(0, Number(ms) || 0);
-  const mins = Math.floor(total / 60000);
-  const secs = Math.floor((total % 60000) / 1000);
-  const cs = Math.floor((total % 1000) / 10);
-  return (
-    String(mins).padStart(2, "0") +
-    ":" +
-    String(secs).padStart(2, "0") +
-    "." +
-    String(cs).padStart(2, "0")
-  );
-}
-
-async function search(query, page, type) {
-  const q = String(query || "").trim();
-  if (!q || (page && page > 1)) return { isEnd: true, data: [] };
-
-  const out = [];
-  const seen = {};
-
-  // 0) Direct LrcApi JSON catalog (includes Apple Music Syllable TTML + LRC)
-  try {
-    const res = await axios.get(LRCCX_BASE + "/jsonapi", {
-      params: { title: q },
-      headers: { "User-Agent": UA },
-      timeout: 6000
-    });
-    const list = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-    if (Array.isArray(list)) {
-      for (let i = 0; i < list.length; i++) {
-        const it = list[i];
-        if (!it || (!it.lrc_ttml && !it.lrc)) continue;
-        const title = String(it.title || q);
-        const artist = String(it.artist || "");
-        const key = (title + "|" + artist).toLowerCase();
-        if (seen[key]) continue;
-        seen[key] = true;
-        out.push({
-          id: "lrcmux_cx_" + String(it.id || i),
-          title: title,
-          artist: artist,
-          album: String(it.album || ""),
-          duration: it.duration ? (Number(it.duration) > 1000 ? Math.round(Number(it.duration) / 1000) : Math.round(Number(it.duration))) : 0,
-          artwork: String(it.cover || ""),
-          isrc: it.isrc ? String(it.isrc) : "",
-          _raw: it.lrc_ttml ? String(it.lrc_ttml) : String(it.lrc || "")
-        });
-      }
-    }
-  } catch (e) {}
-
-  // 1) Resolve canonical artist + title + ISRC via Deezer public search
-  if (out.length < 4) {
-    try {
-      const res = await axios.get("https://api.deezer.com/search", {
-        params: { q: q, limit: 6 },
-        headers: { "User-Agent": UA },
-        timeout: 6500
-      });
-      const list = (res && res.data && res.data.data) || [];
-      for (let i = 0; i < list.length; i++) {
-        const it = list[i];
-        if (!it || !it.title) continue;
-        const artist = (it.artist && it.artist.name) || "";
-        const key = (it.title + "|" + artist).toLowerCase();
-        if (seen[key]) continue;
-        seen[key] = true;
-        out.push({
-          id: "lrcmux_" + String(it.id || i),
-          title: String(it.title),
-          artist: String(artist),
-          album: (it.album && it.album.title) || "",
-          duration: Number(it.duration) || 0,
-          artwork: (it.album && (it.album.cover_medium || it.album.cover)) || "",
-          isrc: it.isrc ? String(it.isrc) : ""
-        });
-      }
-    } catch (e) {}
-  }
-
-  // 2) Fallback: Apple iTunes Search API if still empty
-  if (out.length === 0) {
-    try {
-      const res = await axios.get("https://itunes.apple.com/search", {
-        params: { term: q, entity: "song", limit: 6 },
-        headers: { "User-Agent": UA },
-        timeout: 6500
-      });
-      const list = (res && res.data && res.data.results) || [];
-      for (let i = 0; i < list.length; i++) {
-        const it = list[i];
-        if (!it || !it.trackName) continue;
-        const artist = it.artistName || "";
-        const key = (it.trackName + "|" + artist).toLowerCase();
-        if (seen[key]) continue;
-        seen[key] = true;
-        out.push({
-          id: "lrcmux_it_" + String(it.trackId || i),
-          title: String(it.trackName),
-          artist: String(artist),
-          album: String(it.collectionName || ""),
-          duration: it.trackTimeMillis ? Math.round(it.trackTimeMillis / 1000) : 0,
-          artwork: String(it.artworkUrl100 || ""),
-          isrc: ""
-        });
-      }
-    } catch (e) {}
-  }
-
-  return { isEnd: true, data: out.slice(0, 10) };
-}
-
-function foldVi(s) {
+function foldVN(s) {
   return String(s || "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[đĐ]/g, "d")
     .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+    .replace(/[^a-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g, " ")
     .trim();
+}
+
+function clean(s) {
+  return String(s || "")
+    .replace(/\.(mp3|flac|m4a|wav|aac|ogg|opus)$/i, "")
+    .replace(/^\d{1,3}\s*[-._)]\s*/, "")
+    .replace(/\s*[\(\[](?:official\s*(?:music\s*)?(?:video|mv|audio|lyrics?)|lyrics?\s*video|hd|4k|320\s*kbps|lossless|flac)[^\)\]]*[\)\]]/gi, "")
+    .replace(/\s+-\s+topic$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitTitleArtist(raw) {
+  const q = clean(raw);
+  const p = q.split(/\s+[-–—|]\s+/);
+  if (p.length >= 2) return { title: p[0].trim(), artist: p.slice(1).join(" ").trim(), explicit: true };
+  return { title: q, artist: "", explicit: false };
+}
+
+function tokensMatch(q, title, artist) {
+  const comb = foldVN(title + " " + artist);
+  const toks = foldVN(q).split(/\s+/).filter(function (w) { return w.length >= 2; });
+  if (!toks.length) return comb.indexOf(foldVN(q)) >= 0;
+  let hit = 0;
+  for (let i = 0; i < toks.length; i++) if (comb.indexOf(toks[i]) >= 0) hit++;
+  return hit >= Math.ceil(toks.length * 0.5);
+}
+
+async function resolvePair(raw) {
+  const sp = splitTitleArtist(raw);
+  if (sp.explicit) return { title: sp.title, artist: sp.artist };
+  try {
+    const r = await axios.get("https://api.deezer.com/search", {
+      params: { q: sp.title, limit: 3 },
+      headers: { "User-Agent": UA },
+      timeout: 3500,
+      validateStatus: function () { return true; }
+    });
+    const list = (r.status === 200 && r.data && Array.isArray(r.data.data)) ? r.data.data : [];
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (!it || !it.title) continue;
+      const art = (it.artist && it.artist.name) || "";
+      if (tokensMatch(sp.title, it.title, art)) return { title: String(it.title), artist: String(art) };
+    }
+  } catch (e) {}
+  const w = sp.title.split(/\s+/);
+  if (w.length >= 2) return { title: w.slice(0, Math.floor(w.length / 2)).join(" "), artist: w.slice(Math.floor(w.length / 2)).join(" ") };
+  return { title: sp.title, artist: "" };
 }
 
 function artistMatches(targetArtist, candidateArtist) {
   const cleanTarget = String(targetArtist || "").replace(/\b(feat|ft|prod)\b.*$/i, "");
-  const t = foldVi(cleanTarget);
-  const c = foldVi(candidateArtist || "");
+  const t = foldVN(cleanTarget);
+  const c = foldVN(candidateArtist || "");
   if (!t) return true;
   if (!c) return false;
   if (c.indexOf(t) >= 0 || t.indexOf(c) >= 0) return true;
@@ -139,68 +75,87 @@ function artistMatches(targetArtist, candidateArtist) {
   return tTokens.length > 0 && tTokens.every(function (tok) { return cTokens.indexOf(tok) >= 0; });
 }
 
-async function fetchLrcMux(params) {
-  const qParams = {};
-  if (params && params.title) qParams.title = params.title;
-  if (params && params.artist) qParams.artist = params.artist;
-  if (!qParams.title) return "";
-  const wantArtist = (params && params.artist) ? String(params.artist).trim() : "";
-
+async function queryCx(title, artist) {
+  if (!title) return [];
+  const params = { title: clean(title) };
+  if (artist) params.artist = String(artist).trim();
   try {
     const res = await axios.get(LRCCX_BASE + "/jsonapi", {
-      params: qParams,
+      params: params,
       headers: { "User-Agent": UA },
-      timeout: 5500
+      timeout: 5000,
+      validateStatus: function () { return true; }
     });
-    const rawArr = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-    const arr = Array.isArray(rawArr)
-      ? rawArr.filter(function (r) { return r && artistMatches(wantArtist, r.artist); })
-      : [];
-    if (arr.length > 0) {
-      const wordSync = arr.find(function (r) { return r.lrc_ttml && String(r.lrc_ttml).indexOf("<tt") >= 0; });
-      if (wordSync) return String(wordSync.lrc_ttml).trim();
-      const lineSync = arr.find(function (r) { return r.lrc && String(r.lrc).trim().length > 15; });
-      if (lineSync) return String(lineSync.lrc).trim();
-    }
-  } catch (e) {}
+    if (res.status !== 200) return [];
+    const list = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+    return Array.isArray(list) ? list : [];
+  } catch (e) { return []; }
+}
 
-  if (!wantArtist) {
-    try {
-      const res = await axios.get(LRCCX_BASE + "/lyrics", {
-        params: qParams,
-        headers: { "User-Agent": UA },
-        timeout: 5000
-      });
-      const text = typeof res.data === "string" ? res.data.trim() : "";
-      if (text && text.length > 15 && text.indexOf("<!DOCTYPE") < 0) return text;
-    } catch (e) {}
+function mapCx(list, wantTitle, wantArtist) {
+  const out = [];
+  const seen = {};
+  const filtered = list.filter(function (it) {
+    return it && (it.lrc_ttml || it.lrc) && artistMatches(wantArtist, it.artist);
+  });
+  filtered.sort(function (a, b) {
+    const at = a.lrc_ttml && String(a.lrc_ttml).indexOf("<tt") >= 0 ? 1 : 0;
+    const bt = b.lrc_ttml && String(b.lrc_ttml).indexOf("<tt") >= 0 ? 1 : 0;
+    return bt - at;
+  });
+  for (let i = 0; i < filtered.length; i++) {
+    const it = filtered[i];
+    const t = String(it.title || wantTitle);
+    const a = String(it.artist || wantArtist || "");
+    const dur = it.duration ? (Number(it.duration) > 1000 ? Math.round(Number(it.duration) / 1000) : Math.round(Number(it.duration))) : 0;
+    const key = (t + "|" + a + "|" + dur).toLowerCase();
+    if (seen[key]) continue;
+    seen[key] = true;
+    out.push({
+      id: "lrcmux_cx_" + String(it.id || i),
+      title: t,
+      artist: a,
+      album: String(it.album || ""),
+      duration: dur,
+      artwork: String(it.cover || ""),
+      _raw: String(it.lrc_ttml || it.lrc || "").trim()
+    });
   }
+  return out;
+}
 
-  return "";
+async function search(query, page, type) {
+  const q = clean(query);
+  if (!q || (page && page > 1)) return { isEnd: true, data: [] };
+  const p = await resolvePair(q);
+  let out = mapCx(await queryCx(p.title, p.artist), p.title, p.artist);
+  if (!out.length && p.artist) out = mapCx(await queryCx(p.title, ""), p.title, p.artist);
+  if (!out.length && p.title !== q) out = mapCx(await queryCx(q, ""), q, "");
+  return { isEnd: true, data: out.slice(0, 8) };
 }
 
 async function getLyric(musicItem) {
   if (!musicItem) return { rawLrc: "" };
-  if (musicItem._raw && String(musicItem._raw).trim()) {
-    return { rawLrc: String(musicItem._raw).trim() };
+  if (musicItem._raw && String(musicItem._raw).trim()) return { rawLrc: String(musicItem._raw).trim() };
+  let title = clean(musicItem.title || musicItem.name || "");
+  let artist = String(musicItem.artist || musicItem.singer || "").trim();
+  if (!artist && title) {
+    const sp = splitTitleArtist(title);
+    title = sp.title;
+    artist = sp.artist;
   }
-  const title = String(musicItem.title || "").trim();
-  const artist = String(musicItem.artist || "").trim();
-
-  let lrc = "";
-  if (title && artist) {
-    lrc = await fetchLrcMux({ artist: artist, title: title });
-  } else if (title) {
-    lrc = await fetchLrcMux({ title: title });
-  }
-  return { rawLrc: lrc || "" };
+  if (!title) return { rawLrc: "" };
+  let out = mapCx(await queryCx(title, artist), title, artist);
+  if (!out.length && artist) out = mapCx(await queryCx(title, ""), title, artist);
+  return { rawLrc: out.length ? out[0]._raw : "" };
 }
 
 module.exports = {
   platform: "LrcMux (Word-Synced)",
-  version: "1.0.0",
+  version: "1.2.0",
   author: "Meine",
-  supportedSearchType: ["lyric", "music"],
+  srcUrl: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrcmux.js",
+  supportedSearchType: ["music", "lyric"],
   search: search,
   getLyric: getLyric
 };

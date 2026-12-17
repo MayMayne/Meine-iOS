@@ -44,7 +44,7 @@ enum SampleCatalog {
                             .mediaCard(itemID: "shortfilm-mountain-mist")
                         ]
                     ),
-                    .sectionHeader(indexLabel: "03", title: "Truyện tranh & Thử dịch OCR", subtitle: "Bản Việt 5 tập + bản Anh/Nhật thử AI dịch & chọn font"),
+                    .sectionHeader(indexLabel: "03", title: "Truyện tranh & Thử dịch OCR", subtitle: "Bản Việt · Anh · Nhật"),
                     .grid(
                         columns: 2,
                         children: [
@@ -63,7 +63,7 @@ enum SampleCatalog {
                             .mediaCard(itemID: "novel-alice-en")
                         ]
                     ),
-                    .sectionHeader(indexLabel: "05", title: "Nhạc · Lời đồng bộ TTML & LRC", subtitle: "Xoay ngang để trải nghiệm Fullscreen 6 phong cách"),
+                    .sectionHeader(indexLabel: "05", title: "Nhạc · Lời đồng bộ TTML & LRC", subtitle: "TTML & LRC đồng bộ"),
                     .trackList(
                         itemIDs: [
                             "music-dem-mua",
@@ -553,7 +553,7 @@ enum SampleCatalog {
                 symbol: "book.pages",
                 coverURL: "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/ja_Pepper-and-Carrot_by-David-Revoy_E06P00.jpg",
                 backdropURL: "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/ja_Pepper-and-Carrot_by-David-Revoy_E06P00.jpg",
-                synopsis: "Tập 6 bản tiếng Nhật giúp bạn kiểm tra ngay khả năng nhận diện chữ Nhật (OCR chính xác cao), che thoại tự nhiên và chọn font truyện tranh tiếng Việt theo ngữ cảnh.",
+                synopsis: "Tập 6 bản tiếng Nhật (mẫu dịch OCR).",
                 year: "2015",
                 status: "Bản thử OCR JP",
                 author: "David Revoy",
@@ -741,7 +741,7 @@ enum SampleCatalog {
                 symbol: "text.book.closed",
                 coverURL: "https://images.unsplash.com/photo-1507842217343-583bb7270b66?auto=format&fit=crop&w=640&q=80",
                 backdropURL: "https://images.unsplash.com/photo-1507842217343-583bb7270b66?auto=format&fit=crop&w=1080&q=80",
-                synopsis: "Tác phẩm kinh điển của Lewis Carroll (Public Domain) — hoàn hảo để đọc song ngữ hoặc kiểm tra tính năng cuộn liền mạch Wattpad và dịch truyện chữ bằng AI.",
+                synopsis: "Tác phẩm kinh điển của Lewis Carroll (Public Domain).",
                 year: "1865",
                 status: "Public Domain",
                 author: "Lewis Carroll",

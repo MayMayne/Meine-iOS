@@ -6251,7 +6251,7 @@ enum CloudDriveDetector {
             return "TeraBox chặn truy cập không có phiên đăng nhập trình duyệt. Hãy kết nối TeraBox qua Alist/OpenList rồi dán link Alist vào Meine."
         }
         if host.contains("pan.baidu.com") || host.contains("pan.quark.cn") || host.contains("alipan.com") || host.contains("aliyundrive.com") || host.contains("115.com") {
-            return "Kho lưu trữ này yêu cầu cookie/API riêng. Hãy thêm qua Alist/OpenList hoặc WebDAV trung gian để Meine tải danh sách phim/nhạc tức thì."
+            return "Kho này cần cookie/API riêng. Thêm qua Alist hoặc WebDAV."
         }
         if host == "box.com" || host.hasSuffix(".box.com") {
             return "Box.com không mở danh sách tệp công khai qua API không xác thực. Hãy dùng WebDAV (dav.box.com/dav) kèm tài khoản hoặc Alist."
@@ -7466,7 +7466,7 @@ enum CloudDriveResolver {
                 if !grouped.isEmpty { await onBatch(grouped) }
             }
             let items = MediaFolderGrouper.group(entries: entries, seriesID: prefix, sourceLabel: "Dropbox")
-            let err = items.isEmpty ? "Không đọc được liên kết Dropbox. Hãy đảm bảo link chia sẻ công khai (/scl/fo/ hoặc /scl/fi/) hoặc thêm Access Token." : nil
+            let err = items.isEmpty ? "Không đọc được Dropbox. Kiểm tra link công khai hoặc Token." : nil
             return (prefix, items, err)
 
         case .webdav:

@@ -15,7 +15,7 @@ enum MangaTranslateBackend: String, CaseIterable, Identifiable, Codable, Sendabl
 
     var label: String {
         switch self {
-        case .aiGateway: return "AI thông minh (Tự chọn font & văn phong)"
+        case .aiGateway: return "AI Gateway"
         case .googleFree: return "Google Dịch miễn phí (0 token)"
         }
     }

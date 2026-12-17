@@ -346,11 +346,11 @@ final class AppModel {
     }
 
     /// Collects all enabled `.meineMusic` upstreams across every installed source (for shared LX failover & MusicFree lyrics waterfall).
-    func allInstalledMusicUpstreams() -> [UpstreamDescriptor] {
+    func allInstalledMusicUpstreams(includeDisabled: Bool = false) -> [UpstreamDescriptor] {
         var out: [UpstreamDescriptor] = []
         var seen: Set<String> = []
         for src in sources {
-            for up in src.upstreams where up.enabled && up.kind == .meineMusic {
+            for up in src.upstreams where (includeDisabled || up.enabled) && up.kind == .meineMusic {
                 if seen.insert(up.id).inserted {
                     out.append(up)
                 }
@@ -4812,13 +4812,13 @@ final class AppModel {
                 if accessed { folderURL.stopAccessingSecurityScopedResource() }
                 let msg: String
                 if report.permissionDenied {
-                    msg = "iOS chưa cấp quyền đọc thư mục \"\(manifest.name)\". Hãy nén thư mục thành tệp .ZIP rồi chọn 'Nhập thư mục nén (.ZIP)' hoặc chọn 'Chọn nhiều tệp media'."
+                    msg = "Chưa có quyền đọc \"\(manifest.name)\". Thử nhập dạng .ZIP."
                 } else if report.totalFilesSeen > 0 {
                     let exts = report.unsupportedExtensions.prefix(4).map { ".\($0)" }.joined(separator: ", ")
                     let extHint = exts.isEmpty ? "" : " (\(exts))"
                     msg = "Thư mục \"\(manifest.name)\" có \(report.totalFilesSeen) tệp\(extHint) nhưng chưa có phim, nhạc, truyện hoặc sách hỗ trợ."
                 } else {
-                    msg = "Thư mục \"\(manifest.name)\" hiện đang trống. Hãy chép tệp phim, nhạc, truyện hoặc sách vào rồi quét lại."
+                    msg = "Thư mục \"\(manifest.name)\" đang trống."
                 }
                 showError(msg)
                 completion?(false, msg)
@@ -5730,7 +5730,7 @@ final class AppModel {
         let v554NewLyricsPlugins: [(id: String, key: String, name: String, file: String, desc: String)] = [
             ("meine.lyrics.mf_lrc_apple_ttml", "mf_lrc_apple_ttml", "LrcApi · Apple Syllable TTML (Từng chữ)", "mf_lrc_apple_ttml.js", "Lời bài hát Karaoke đồng bộ từng âm tiết chuẩn Apple Music TTML & LRC cho nhạc Việt, US-UK, K-Pop, J-Pop, C-Pop."),
             ("meine.lyrics.mf_lrc_vpop", "mf_lrc_vpop", "V-Pop Lyrics · Nhạc Việt (Zing & TTML)", "mf_lrc_vpop.js", "Kho lời bài hát chuyên biệt cho Nhạc Việt (#zingchart LRC chính chủ + Apple Syllable TTML tiếng Việt + LRCLIB)."),
-            ("meine.lyrics.mf_lrc_lrclib", "mf_lrc_lrclib", "LRCLIB · Synced LRC (V-Pop & Quốc tế)", "mf_lrc_lrclib.js", "Cơ sở dữ liệu lời bài hát mã nguồn mở LRCLIB.net — khớp thông minh không dấu tiếng Việt và độ dài bài hát."),
+            ("meine.lyrics.mf_lrc_lrclib", "mf_lrc_lrclib", "LRCLIB · Synced LRC (V-Pop & Quốc tế)", "mf_lrc_lrclib.js", "Kho lời mở LRCLIB.net."),
             ("meine.lyrics.mf_lrc_qqmusic", "mf_lrc_qqmusic", "QQ Music · Song Ngữ & LRC", "mf_lrc_qqmusic.js", "Lời bài hát đồng bộ kèm bản dịch song ngữ trực tiếp từ QQ Music MusicU."),
             ("meine.lyrics.mf_lrc_kugou_pro", "mf_lrc_kugou_pro", "KuGou Pro · Synced LRC", "mf_lrc_kugou_pro.js", "Giải mã lời bài hát đồng bộ chính xác theo mã Hash & thời lượng từ máy chủ KuGou KRCS."),
             ("meine.lyrics.mf_lrc_lyricsovh", "mf_lrc_lyricsovh", "Lyrics.ovh · US-UK & Global", "mf_lrc_lyricsovh.js", "Kho lời bài hát quốc tế US-UK, Pop & Indie từ Lyrics.ovh (tự động nâng cấp lên bản đồng bộ LRCLIB nếu có)."),
@@ -6667,7 +6667,7 @@ final class AppModel {
                 rec.consecutiveFailures += 1
             }
         } else if finalCount == 0 && !current.upstreams.isEmpty {
-            rec.health = .degraded(message: "Chưa tải được mục nào — hãy thử mở WebView hoặc Chẩn đoán")
+            rec.health = .degraded(message: "Chưa tải được mục nào")
             rec.lastError = "0 mục trả về từ nguồn"
             rec.consecutiveFailures += 1
         } else {

@@ -931,7 +931,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
     private static let cheerioEqRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #":eq\((\d+)\)\s*$"#)
 
     private let lock = NSLock()
-    private let maxPoolWeight = 12
+    private let maxPoolWeight = 28
     private var pool: [String: PooledContext] = [:]
     private var scriptCache: [String: (script: String, sha256Hash: String, fetchedAt: Date)] = [:]
     private let initQueue = DispatchQueue(label: "meine.musicfree.init", qos: .userInitiated)
@@ -3333,15 +3333,56 @@ enum MeineNativeMusicEngine {
         var duration: Double?
     }
 
+    private static let formURLEncodeAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
+
+    static func formURLEncoded(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: formURLEncodeAllowed) ?? raw
+    }
+
+    private static let topicSuffixRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\s*-\s*topic\s*$"#,
+        options: [.caseInsensitive]
+    )
+
+    static func cleanArtistForLyrics(_ artist: String?) -> String {
+        let trimmed = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let rx = topicSuffixRegex else { return trimmed }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return rx.stringByReplacingMatches(in: trimmed, range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func foldVietnameseDiacritics(_ text: String) -> String {
+        text.folding(options: .diacriticInsensitive, locale: .current)
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "D")
+    }
+
+    static func primaryArtistForLyrics(_ artist: String?) -> String {
+        let cleaned = cleanArtistForLyrics(artist)
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.count <= 4 { return cleaned }
+        let replaced = cleaned.replacingOccurrences(of: " / ", with: ",")
+        let first = replaced
+            .components(separatedBy: CharacterSet(charactersIn: "&,×、;"))
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? cleaned
+        return first.isEmpty ? cleaned : first
+    }
+
     static func searchNetEaseRaw(query: String, limit: Int = 25, offset: Int = 0) async -> [NetEaseRawSong] {
-        guard let url = URL(string: "https://music.163.com/api/search/get/web") else { return [] }
+        guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc") else { return [] }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let encoded = formURLEncoded(query)
         req.httpBody = "s=\(encoded)&type=1&offset=\(offset)&limit=\(limit)".data(using: .utf8)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
@@ -3349,10 +3390,13 @@ enum MeineNativeMusicEngine {
         return songs.compactMap { row -> NetEaseRawSong? in
             guard let id = row["id"]?.stringified, !id.isEmpty,
                   let title = row["name"]?.string, !title.isEmpty else { return nil }
-            let artists = (row["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
-            let album = row["album"]?["name"]?.string
-            let pic = row["album"]?["picUrl"]?.string?.replacingOccurrences(of: "http://", with: "https://")
-            let dur = (row["duration"]?.double ?? 0) / 1000.0
+            let artistArr = row["ar"]?.array ?? row["artists"]?.array ?? []
+            let artists = artistArr.compactMap { $0["name"]?.string }.joined(separator: ", ")
+            let albumObj = row["al"] ?? row["album"]
+            let album = albumObj?["name"]?.string
+            let pic = albumObj?["picUrl"]?.string?.replacingOccurrences(of: "http://", with: "https://")
+            let rawDur = row["dt"]?.double ?? row["duration"]?.double ?? 0
+            let dur = rawDur / 1000.0
             return NetEaseRawSong(id: id, title: title, artist: artists.isEmpty ? "NetEase" : artists, album: album, artwork: pic, duration: dur > 0 ? dur : nil)
         }
     }
@@ -3418,7 +3462,7 @@ enum MeineNativeMusicEngine {
         }
     }
 
-    // MARK: Fast Circuit Breaker for Lyrics APIs (0ms skip on 401/403/404/410/5xx or repeated timeouts)
+    // MARK: Fast Circuit Breaker for Lyrics APIs (0ms skip on 401/403/410/5xx or repeated timeouts; 404 = clean miss)
     final class LyricsEndpointCircuitBreaker: @unchecked Sendable {
         static let shared = LyricsEndpointCircuitBreaker()
         private struct State {
@@ -3427,8 +3471,8 @@ enum MeineNativeMusicEngine {
         }
         private let lock = NSLock()
         private var states: [String: State] = [:]
-        private let hardStatusCodes: Set<Int> = [401, 402, 403, 404, 410, 451]
-        private let softCooldownSeconds: TimeInterval = 600
+        private let hardStatusCodes: Set<Int> = [401, 402, 403, 410, 451]
+        private let softCooldownSeconds: TimeInterval = 180
         private let hardCooldownSeconds: TimeInterval = 1800
 
         func shouldAllow(_ key: String, now: Date = Date()) -> Bool {
@@ -3439,6 +3483,7 @@ enum MeineNativeMusicEngine {
         }
 
         func recordHTTPStatus(_ statusCode: Int, for key: String, now: Date = Date()) {
+            guard statusCode != 404 else { return }
             lock.lock()
             defer { lock.unlock() }
             if (200..<300).contains(statusCode) {
@@ -3481,107 +3526,176 @@ enum MeineNativeMusicEngine {
         }
     }
 
-    // MARK: LrcApi (`api.lrc.cx`) Official Apple Music Word-Synced Syllable TTML + Synced LRC Engine
-    static func fetchLrcCxAppleTTMLAndLRC(title: String, artist: String?, durationSec: Double? = nil) async -> MeineResolvedLyricCandidate? {
-        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("lrccx") else { return nil }
-        let cleanTitle = stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTitle.isEmpty else { return nil }
+    /// Serializes requests to SimpMusic Lyrics API (max 1 concurrent call, min 350ms gap, 15s local backoff on HTTP 429).
+    actor SimpMusicThrottle {
+        static let shared = SimpMusicThrottle()
+        private let minGap: TimeInterval = 0.35
+        private let rateLimitBackoff: TimeInterval = 15.0
+        private var isBusy: Bool = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var lastRequestEnd: Date = .distantPast
+        private var backoffUntil: Date = .distantPast
 
-        // 1) Query `/jsonapi` for `lrc_ttml` (Apple Syllable TTML) & `lrc` (Synced LRC)
-        if var comps = URLComponents(string: "https://api.lrc.cx/jsonapi") {
-            var q = [URLQueryItem(name: "title", value: cleanTitle)]
-            if !cleanArtist.isEmpty {
-                q.append(URLQueryItem(name: "artist", value: cleanArtist))
+        func acquire(now: Date = Date()) async -> Bool {
+            if now < backoffUntil { return false }
+            while isBusy {
+                await withCheckedContinuation { cont in
+                    waiters.append(cont)
+                }
             }
-            comps.queryItems = q
-            if let url = comps.url {
-                var req = URLRequest(url: url)
-                req.timeoutInterval = 4.5
-                req.setValue("MeineiOS/5.54", forHTTPHeaderField: "User-Agent")
-                if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                   let http = resp as? HTTPURLResponse {
-                    LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "lrccx")
-                    if (200..<300).contains(http.statusCode),
-                       let rows = JSONValue.decodeFast(from: data)?.array,
-                       !rows.isEmpty {
-                        struct RankedRow {
-                            var row: [String: JSONValue]
-                            var score: Double
-                        }
-                        var ranked: [RankedRow] = []
-                        for item in rows {
-                            guard let obj = item.object else { continue }
-                            let rTitle = obj["title"]?.string ?? ""
-                            let rArtist = obj["artist"]?.string ?? ""
-                            let rawDur = obj["duration"]?.double ?? 0
-                            let rDur: Double? = rawDur > 1000 ? (rawDur / 1000.0) : (rawDur > 0 ? rawDur : nil)
-                            guard !rTitle.isEmpty else { continue }
-                            guard var sc = strictLyricsTrackMatchScore(
-                                targetTitle: title,
-                                targetArtist: cleanArtist,
-                                targetDuration: durationSec,
-                                candidateTitle: rTitle,
-                                candidateArtist: rArtist,
-                                candidateDuration: rDur
-                            ) else { continue }
-                            if let ttml = obj["lrc_ttml"]?.string, ttml.contains("<tt") {
-                                sc += 25.0
-                            } else if let lrc = obj["lrc"]?.string, !lrc.isEmpty {
-                                sc += 8.0
-                            } else {
-                                continue
-                            }
-                            ranked.append(RankedRow(row: obj, score: sc))
-                        }
-                        ranked.sort { $0.score > $1.score }
-                        for cand in ranked.prefix(4) {
-                            if let rawTTML = cand.row["lrc_ttml"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                               rawTTML.contains("<tt") && rawTTML.contains("<p") {
-                                let parsed = LyricParser.parseWithMode(rawTTML, formatHint: .ttml)
-                                if parsed.syncMode != .unsynced,
-                                   LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
-                                    let wordSync = parsed.syncMode == .wordSynced
-                                    let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
-                                    return MeineResolvedLyricCandidate(
-                                        id: "lrccx-ttml:\(cand.row["id"]?.stringified ?? StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10).description)",
-                                        provider: "LrcApi",
-                                        label: wordSync ? "Apple Syllable · Từng chữ (TTML)" : "Apple Lyrics · Theo câu (TTML)",
-                                        formatRaw: "ttml",
-                                        text: rawTTML,
-                                        isWordSynced: wordSync,
-                                        hasTranslation: hasTrans,
-                                        priority: wordSync ? 99 : 70
-                                    )
-                                }
-                            }
-                            if let rawLRC = cand.row["lrc"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                               !rawLRC.isEmpty {
-                                let parsed = LyricParser.parseWithMode(rawLRC)
-                                if parsed.syncMode != .unsynced,
-                                   LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
-                                    let wordSync = parsed.syncMode == .wordSynced
-                                    let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
-                                    return MeineResolvedLyricCandidate(
-                                        id: "lrccx-lrc:\(cand.row["id"]?.stringified ?? StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10).description)",
-                                        provider: "LrcApi",
-                                        label: wordSync ? "LrcApi · Từng chữ (ELRC)" : "LrcApi · Đồng bộ (LRC)",
-                                        formatRaw: parsed.format.rawValue,
-                                        text: rawLRC,
-                                        isWordSynced: wordSync,
-                                        hasTranslation: hasTrans,
-                                        priority: wordSync ? 91 : 65
-                                    )
-                                }
-                            }
-                        }
+            if Date() < backoffUntil {
+                if !waiters.isEmpty {
+                    let next = waiters.removeFirst()
+                    next.resume()
+                }
+                return false
+            }
+            isBusy = true
+            let elapsed = Date().timeIntervalSince(lastRequestEnd)
+            if elapsed < minGap {
+                let waitNs = UInt64((minGap - elapsed) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: waitNs)
+            }
+            if Date() < backoffUntil || Task.isCancelled {
+                release(hitRateLimit: false)
+                return false
+            }
+            return true
+        }
+
+        func release(hitRateLimit: Bool) {
+            let now = Date()
+            lastRequestEnd = now
+            if hitRateLimit {
+                backoffUntil = now.addingTimeInterval(rateLimitBackoff)
+            }
+            isBusy = false
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            }
+        }
+    }
+
+    // MARK: LrcApi (`api.lrc.cx`) Official Apple Music Word-Synced Syllable TTML + Synced LRC Engine (Up to 4 Distinct Matches)
+    static func fetchLrcCxAppleTTMLAndLRC(title: String, artist: String?, durationSec: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        await fetchLrcCxCandidates(title: title, artist: artist, durationSec: durationSec, maxResults: 1).first
+    }
+
+    static func fetchLrcCxCandidates(title: String, artist: String?, durationSec: Double? = nil, maxResults: Int = 4) async -> [MeineResolvedLyricCandidate] {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("lrccx") else { return [] }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://api.lrc.cx/jsonapi") else { return [] }
+
+        var q = [URLQueryItem(name: "title", value: cleanTitle)]
+        if !cleanArtist.isEmpty {
+            q.append(URLQueryItem(name: "artist", value: cleanArtist))
+        }
+        comps.queryItems = q
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.5
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrccx")
+            return []
+        }
+        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "lrccx")
+        guard (200..<300).contains(http.statusCode),
+              let rows = JSONValue.decodeFast(from: data)?.array,
+              !rows.isEmpty else { return [] }
+
+        struct RankedRow {
+            var row: [String: JSONValue]
+            var score: Double
+            var title: String
+            var artist: String
+        }
+        var ranked: [RankedRow] = []
+        for item in rows {
+            guard let obj = item.object else { continue }
+            let rTitle = (obj["title"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rArtist = (obj["artist"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawDur = obj["duration"]?.double ?? 0
+            let rDur: Double? = rawDur > 1000 ? (rawDur / 1000.0) : (rawDur > 0 ? rawDur : nil)
+            guard !rTitle.isEmpty else { continue }
+            guard var sc = strictLyricsTrackMatchScore(
+                targetTitle: title,
+                targetArtist: cleanArtist,
+                targetDuration: durationSec,
+                candidateTitle: rTitle,
+                candidateArtist: rArtist,
+                candidateDuration: rDur
+            ) else { continue }
+            if let ttml = obj["lrc_ttml"]?.string, ttml.contains("<tt") {
+                sc += 25.0
+            } else if let lrc = obj["lrc"]?.string, !lrc.isEmpty {
+                sc += 8.0
+            } else {
+                continue
+            }
+            ranked.append(RankedRow(row: obj, score: sc, title: rTitle, artist: rArtist))
+        }
+        ranked.sort { $0.score > $1.score }
+
+        let cap = max(1, maxResults)
+        var out: [MeineResolvedLyricCandidate] = []
+        var seenHashes: Set<String> = []
+        for (idx, cand) in ranked.prefix(10).enumerated() {
+            if out.count >= cap { break }
+            let suffix = cand.artist.isEmpty ? "" : " — \(cand.artist)"
+            let rowID = cand.row["id"]?.stringified ?? "\(idx)-\(StableHash.sha256Hex(of: cand.title + cand.artist).prefix(8))"
+            if let rawTTML = cand.row["lrc_ttml"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               rawTTML.contains("<tt") && rawTTML.contains("<p") {
+                let h = StableHash.sha256Hex(of: rawTTML)
+                if seenHashes.insert(h).inserted {
+                    let parsed = LyricParser.parseWithMode(rawTTML, formatHint: .ttml)
+                    if parsed.syncMode != .unsynced,
+                       LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
+                        let wordSync = parsed.syncMode == .wordSynced
+                        let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
+                        let baseLabel = wordSync ? "LrcApi · Apple TTML" : "LrcApi · TTML"
+                        out.append(MeineResolvedLyricCandidate(
+                            id: "lrccx-ttml:\(rowID)",
+                            provider: "LrcApi",
+                            label: idx == 0 ? "\(baseLabel)\(suffix)" : "\(baseLabel) · \(cand.title)\(suffix)",
+                            formatRaw: "ttml",
+                            text: rawTTML,
+                            isWordSynced: wordSync,
+                            hasTranslation: hasTrans,
+                            priority: (wordSync ? 99 : 70) - min(idx, 3)
+                        ))
                     }
-                } else {
-                    LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrccx")
+                }
+            }
+            if out.count >= cap { break }
+            if let rawLRC = cand.row["lrc"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawLRC.isEmpty {
+                let h = StableHash.sha256Hex(of: rawLRC)
+                if seenHashes.insert(h).inserted {
+                    let parsed = LyricParser.parseWithMode(rawLRC)
+                    if parsed.syncMode != .unsynced,
+                       LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: durationSec) {
+                        let wordSync = parsed.syncMode == .wordSynced
+                        let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
+                        out.append(MeineResolvedLyricCandidate(
+                            id: "lrccx-lrc:\(rowID)",
+                            provider: "LrcApi",
+                            label: "LrcApi · \(cand.title)\(suffix)",
+                            formatRaw: parsed.format.rawValue,
+                            text: rawLRC,
+                            isWordSynced: wordSync,
+                            hasTranslation: hasTrans,
+                            priority: (wordSync ? 91 : 65) - min(idx, 3)
+                        ))
+                    }
                 }
             }
         }
-        return nil
+        return out
     }
 
     static func searchLrcCxCatalog(query: String, limit: Int = 6) async -> [MeineResolvedLyricCandidate] {
@@ -3593,7 +3707,7 @@ enum MeineNativeMusicEngine {
         if dashParts.count >= 2 {
             comps.queryItems = [
                 URLQueryItem(name: "title", value: dashParts[0]),
-                URLQueryItem(name: "artist", value: dashParts.dropFirst().joined(separator: " "))
+                URLQueryItem(name: "artist", value: cleanArtistForLyrics(dashParts.dropFirst().joined(separator: " ")))
             ]
         } else {
             comps.queryItems = [URLQueryItem(name: "title", value: cleanQ)]
@@ -3601,7 +3715,7 @@ enum MeineNativeMusicEngine {
         guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.8
-        req.setValue("MeineiOS/5.54", forHTTPHeaderField: "User-Agent")
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrccx")
@@ -3611,6 +3725,7 @@ enum MeineNativeMusicEngine {
         guard (200..<300).contains(http.statusCode),
               let rows = JSONValue.decodeFast(from: data)?.array else { return [] }
         var out: [MeineResolvedLyricCandidate] = []
+        var seenHashes: Set<String> = []
         for (idx, item) in rows.enumerated() {
             if out.count >= limit { break }
             guard let obj = item.object else { continue }
@@ -3618,14 +3733,15 @@ enum MeineNativeMusicEngine {
             let rArtist = (obj["artist"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let artistTag = rArtist.isEmpty ? "" : " — \(rArtist)"
             if let ttml = obj["lrc_ttml"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-               ttml.contains("<tt") && ttml.contains("<p") {
+               ttml.contains("<tt") && ttml.contains("<p"),
+               seenHashes.insert(StableHash.sha256Hex(of: ttml)).inserted {
                 let parsed = LyricParser.parseWithMode(ttml, formatHint: .ttml)
                 if !parsed.lines.isEmpty {
                     let wordSync = parsed.syncMode == .wordSynced
                     out.append(MeineResolvedLyricCandidate(
                         id: "lrccx-q-ttml:\(obj["id"]?.stringified ?? "\(idx)")",
                         provider: "LrcApi",
-                        label: "Apple TTML · \(rTitle)\(artistTag) · \(wordSync ? "Từng chữ" : "Đồng bộ")",
+                        label: "Apple TTML · \(rTitle)\(artistTag)",
                         formatRaw: "ttml",
                         text: ttml,
                         isWordSynced: wordSync,
@@ -3636,14 +3752,15 @@ enum MeineNativeMusicEngine {
                 }
             }
             if let lrc = obj["lrc"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !lrc.isEmpty {
+               !lrc.isEmpty,
+               seenHashes.insert(StableHash.sha256Hex(of: lrc)).inserted {
                 let parsed = LyricParser.parseWithMode(lrc)
                 if !parsed.lines.isEmpty {
                     let wordSync = parsed.syncMode == .wordSynced
                     out.append(MeineResolvedLyricCandidate(
                         id: "lrccx-q-lrc:\(obj["id"]?.stringified ?? "\(idx)")",
                         provider: "LrcApi",
-                        label: "LrcApi · \(rTitle)\(artistTag) · \(wordSync ? "Từng chữ" : (parsed.isSynced ? "Đồng bộ" : "Văn bản"))",
+                        label: "LrcApi · \(rTitle)\(artistTag)",
                         formatRaw: parsed.format.rawValue,
                         text: lrc,
                         isWordSynced: wordSync,
@@ -3659,17 +3776,14 @@ enum MeineNativeMusicEngine {
     static func fetchLyricsOvhPlain(title: String, artist: String?) async -> MeineResolvedLyricCandidate? {
         guard LyricsEndpointCircuitBreaker.shared.shouldAllow("lyricsovh") else { return nil }
         let cleanTitle = stripTrackNoise(title)
-        let primaryArtist = (artist ?? "")
-            .components(separatedBy: CharacterSet(charactersIn: "&,/×"))
-            .first?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let primaryArtist = primaryArtistForLyrics(artist)
         guard !cleanTitle.isEmpty, !primaryArtist.isEmpty else { return nil }
         let encA = primaryArtist.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? primaryArtist
         let encT = cleanTitle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanTitle
         guard let url = URL(string: "https://api.lyrics.ovh/v1/\(encA)/\(encT)") else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.2
-        req.setValue("MeineiOS/5.54", forHTTPHeaderField: "User-Agent")
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lyricsovh")
@@ -3686,7 +3800,7 @@ enum MeineNativeMusicEngine {
         return MeineResolvedLyricCandidate(
             id: "lyricsovh:\(StableHash.sha256Hex(of: cleanTitle + primaryArtist).prefix(10))",
             provider: "Lyrics.ovh",
-            label: "Lyrics.ovh · Văn bản (Quốc tế)",
+            label: "Lyrics.ovh",
             formatRaw: "plain",
             text: txt,
             isWordSynced: false,
@@ -3695,36 +3809,32 @@ enum MeineNativeMusicEngine {
         )
     }
 
-    // MARK: Paxsenix Apple Music Syllable TTML (Strict Artist+Title+Duration Gate + Zero-Timestamp Static Guard)
+    // MARK: Paxsenix Apple Music Syllable TTML (Strict Artist+Title+Duration Gate + Parallel VN/US Storefronts)
     static func fetchPaxsenixAppleTTML(title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
         guard LyricsEndpointCircuitBreaker.shared.shouldAllow("paxsenix") else { return nil }
         let cleanTitle = stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = cleanArtistForLyrics(artist)
         guard !cleanTitle.isEmpty else { return nil }
 
-        let hasVietnamese = containsVietnameseDiacritics(cleanTitle + " " + cleanArtist)
-        let storefrontOrder: [String?] = hasVietnamese ? ["vn", nil] : [nil]
         let term = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
 
-        var bestMatch: (id: String, score: Double)? = nil
-        for country in storefrontOrder {
-            guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { continue }
-            var items = [
+        func searchITunesStorefront(_ country: String) async -> (id: String, score: Double)? {
+            guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { return nil }
+            comps.queryItems = [
                 URLQueryItem(name: "term", value: term),
                 URLQueryItem(name: "media", value: "music"),
                 URLQueryItem(name: "entity", value: "song"),
+                URLQueryItem(name: "country", value: country),
                 URLQueryItem(name: "limit", value: "10")
             ]
-            if let country {
-                items.append(URLQueryItem(name: "country", value: country))
-            }
-            comps.queryItems = items
-            guard let searchURL = comps.url,
-                  let (sData, sResp) = try? await MeineNetwork.apiSession.data(from: searchURL),
+            guard let searchURL = comps.url else { return nil }
+            var sReq = URLRequest(url: searchURL)
+            sReq.timeoutInterval = 4.0
+            guard let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
                   (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0),
                   let results = JSONValue.decodeFast(from: sData)?["results"]?.array,
-                  !results.isEmpty else { continue }
-
+                  !results.isEmpty else { return nil }
+            var best: (id: String, score: Double)? = nil
             for row in results {
                 guard let tid = row["trackId"]?.stringified, !tid.isEmpty,
                       let rTitle = row["trackName"]?.string else { continue }
@@ -3738,13 +3848,17 @@ enum MeineNativeMusicEngine {
                     candidateArtist: rArtist,
                     candidateDuration: rDur > 0 ? rDur : nil
                 ) else { continue }
-                if bestMatch == nil || score > bestMatch!.score {
-                    bestMatch = (tid, score)
+                if best == nil || score > best!.score {
+                    best = (tid, score)
                 }
             }
-            if bestMatch != nil { break }
+            return best
         }
-        guard let best = bestMatch else { return nil }
+
+        async let vnMatch = searchITunesStorefront("vn")
+        async let usMatch = searchITunesStorefront("us")
+        let candidates = [await vnMatch, await usMatch].compactMap { $0 }
+        guard let best = candidates.max(by: { $0.score < $1.score }) else { return nil }
 
         // Fetch Apple Music Syllable Lyrics from Paxsenix (with 1 fast retry on transient 503 "Lyrics service busy")
         guard let pURL = URL(string: "https://lyrics.paxsenix.org/apple-music/lyrics?id=\(best.id)") else { return nil }
@@ -4010,140 +4124,797 @@ enum MeineNativeMusicEngine {
         return (ttml, trueWordSynced, true)
     }
 
-    // MARK: Boidu Apple Music TTML Fallback (Strict Metadata + Timing Sanity Gate)
+    // MARK: BetterLyrics / Boidu Apple Music TTML (401/404 = Clean Uncached Miss)
     static func fetchBoiduAppleTTML(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
-        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("boidu") else { return nil }
         let cleanTitle = stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = cleanArtistForLyrics(artist)
         guard !cleanTitle.isEmpty else { return nil }
-        guard var comps = URLComponents(string: "https://lyrics-api.boidu.dev/getLyrics") else { return nil }
-        var q = [URLQueryItem(name: "s", value: cleanTitle)]
-        if !cleanArtist.isEmpty {
-            q.append(URLQueryItem(name: "a", value: cleanArtist))
-        }
-        if let duration, duration > 10 {
-            q.append(URLQueryItem(name: "d", value: "\(Int(duration.rounded()))"))
-        }
-        comps.queryItems = q
-        guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 3.2
-        req.setValue("MeineiOS/5.54", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "boidu")
-            return nil
-        }
-        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "boidu")
-        guard (200..<300).contains(http.statusCode),
-              let root = JSONValue.decodeFast(from: data)?.object else { return nil }
 
-        // If response includes returned track metadata, enforce strict artist/title/duration match!
-        let echoedTitle = root["title"]?.string ?? root["trackName"]?.string ?? root["name"]?.string
-        let echoedArtist = root["artist"]?.string ?? root["artistName"]?.string
-        let echoedDur = root["duration"]?.double ?? ((root["durationMs"]?.double ?? 0) > 0 ? (root["durationMs"]!.double! / 1000.0) : nil)
-        if let echoedTitle, !echoedTitle.isEmpty {
-            guard strictLyricsTrackMatchScore(
-                targetTitle: title,
-                targetArtist: cleanArtist,
-                targetDuration: duration,
-                candidateTitle: echoedTitle,
-                candidateArtist: echoedArtist ?? "",
-                candidateDuration: echoedDur
-            ) != nil else { return nil }
-        }
+        let endpoints: [(key: String, url: String, provider: String)] = [
+            ("betterlyrics", "https://api.betterlyrics.org/getLyrics", "BetterLyrics"),
+            ("boidu", "https://lyrics-api.boidu.dev/getLyrics", "Boidu")
+        ]
+        for ep in endpoints {
+            guard LyricsEndpointCircuitBreaker.shared.shouldAllow(ep.key),
+                  var comps = URLComponents(string: ep.url) else { continue }
+            var q = [URLQueryItem(name: "s", value: cleanTitle)]
+            if !cleanArtist.isEmpty {
+                q.append(URLQueryItem(name: "a", value: cleanArtist))
+            }
+            if let duration, duration > 10 {
+                q.append(URLQueryItem(name: "d", value: "\(Int(duration.rounded()))"))
+            }
+            comps.queryItems = q
+            guard let url = comps.url else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+            req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: ep.key)
+                continue
+            }
+            if http.statusCode != 401 && http.statusCode != 404 {
+                LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: ep.key)
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let root = JSONValue.decodeFast(from: data)?.object else { continue }
 
-        if let ttml = (root["ttml"]?.string ?? root["ttmlContent"]?.string), ttml.contains("<p") {
-            let parsed = LyricParser.parseWithMode(ttml, formatHint: .ttml)
+            let echoedTitle = root["title"]?.string ?? root["trackName"]?.string ?? root["name"]?.string
+            let echoedArtist = root["artist"]?.string ?? root["artistName"]?.string
+            let echoedDur = root["duration"]?.double ?? ((root["durationMs"]?.double ?? 0) > 0 ? (root["durationMs"]!.double! / 1000.0) : nil)
+            if let echoedTitle, !echoedTitle.isEmpty {
+                guard strictLyricsTrackMatchScore(
+                    targetTitle: title,
+                    targetArtist: cleanArtist,
+                    targetDuration: duration,
+                    candidateTitle: echoedTitle,
+                    candidateArtist: echoedArtist ?? "",
+                    candidateDuration: echoedDur
+                ) != nil else { continue }
+            }
+
+            if let rawText = (root["ttml"]?.string ?? root["ttmlContent"]?.string ?? root["lyrics"]?.string)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawText.isEmpty {
+                let hint: LyricFormat? = (rawText.contains("<tt") || rawText.contains("<p")) ? .ttml : nil
+                let parsed = LyricParser.parseWithMode(rawText, formatHint: hint)
+                guard parsed.syncMode != .unsynced,
+                      LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+                    continue
+                }
+                let wordSynced = parsed.syncMode == .wordSynced
+                let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
+                return MeineResolvedLyricCandidate(
+                    id: "\(ep.key):\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
+                    provider: ep.provider,
+                    label: "\(ep.provider) · Apple",
+                    formatRaw: parsed.format.rawValue,
+                    text: rawText,
+                    isWordSynced: wordSynced,
+                    hasTranslation: hasTrans,
+                    priority: wordSynced ? 94 : 66
+                )
+            }
+        }
+        return nil
+    }
+
+    // MARK: BetterLyrics Portato (Decrypted QQ QRC) & Legato (KuGou LRC) — 401/404 = Clean Miss
+    static func fetchBetterLyricsPortatoQRC(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty else { return nil }
+
+        let urls = [
+            "https://api.betterlyrics.org/qq/getLyrics",
+            "https://lyrics-api.boidu.dev/qq/getLyrics"
+        ]
+        for baseURL in urls {
+            guard LyricsEndpointCircuitBreaker.shared.shouldAllow("portato"),
+                  var comps = URLComponents(string: baseURL) else { return nil }
+            var q = [URLQueryItem(name: "s", value: cleanTitle)]
+            if !cleanArtist.isEmpty { q.append(URLQueryItem(name: "a", value: cleanArtist)) }
+            if let duration, duration > 10 { q.append(URLQueryItem(name: "d", value: "\(Int(duration.rounded()))")) }
+            comps.queryItems = q
+            guard let url = comps.url else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+            req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "portato")
+                continue
+            }
+            if http.statusCode != 401 && http.statusCode != 404 {
+                LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "portato")
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let root = JSONValue.decodeFast(from: data)?.object,
+                  let raw = (root["lyrics"]?.string ?? root["qrc"]?.string ?? root["ttml"]?.string ?? root["lyric"]?.string)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { continue }
+            let hint: LyricFormat = raw.contains("<tt") ? .ttml : .qrc
+            let parsed = LyricParser.parseWithMode(raw, formatHint: hint)
             guard parsed.syncMode != .unsynced,
                   LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
-                return nil
+                continue
             }
             let wordSynced = parsed.syncMode == .wordSynced
             return MeineResolvedLyricCandidate(
-                id: "boidu:\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
-                provider: "Boidu",
-                label: wordSynced ? "Boidu Apple · Từng chữ (TTML)" : "Boidu Apple · Theo câu (TTML)",
-                formatRaw: "ttml",
-                text: ttml,
+                id: "portato-qq:\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
+                provider: "Portato QQ",
+                label: "Portato · QQ Music",
+                formatRaw: parsed.format.rawValue,
+                text: raw,
                 isWordSynced: wordSynced,
-                hasTranslation: false,
-                priority: wordSynced ? 93 : 66
+                hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+                priority: wordSynced ? 95 : 64
             )
         }
         return nil
     }
 
-    // MARK: NetEase YRC + tlyric Merged Bilingual TTML (±350ms timestamp alignment)
-    static func fetchNetEaseYRCWithTranslation(songID: String?, title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
-        var resolvedID = songID
-        if resolvedID == nil || resolvedID!.isEmpty {
-            let q = "\(stripTrackNoise(title)) \(artist ?? "")".trimmingCharacters(in: .whitespacesAndNewlines)
-            let hits = await searchNetEaseRaw(query: q, limit: 8)
-            if let best = bestDurationMatch(candidates: hits.map { ($0.title, $0.artist, $0.duration, $0) }, targetTitle: title, targetArtist: artist ?? "", targetDuration: duration) {
-                resolvedID = best.id
+    static func fetchBetterLyricsLegatoLRC(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("legato") else { return nil }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://api.betterlyrics.org/kugou/getLyrics") else { return nil }
+        var q = [URLQueryItem(name: "s", value: cleanTitle)]
+        if !cleanArtist.isEmpty { q.append(URLQueryItem(name: "a", value: cleanArtist)) }
+        if let duration, duration > 10 { q.append(URLQueryItem(name: "d", value: "\(Int(duration.rounded()))")) }
+        comps.queryItems = q
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.5
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "legato")
+            return nil
+        }
+        if http.statusCode != 401 && http.statusCode != 404 {
+            LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "legato")
+        }
+        guard (200..<300).contains(http.statusCode),
+              let root = JSONValue.decodeFast(from: data)?.object,
+              let raw = (root["lyrics"]?.string ?? root["krc"]?.string ?? root["lyric"]?.string)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let parsed = LyricParser.parseWithMode(raw)
+        guard parsed.syncMode != .unsynced,
+              LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+            return nil
+        }
+        return MeineResolvedLyricCandidate(
+            id: "legato-kg:\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
+            provider: "Legato KuGou",
+            label: "Legato · KuGou",
+            formatRaw: parsed.format.rawValue,
+            text: raw,
+            isWordSynced: parsed.syncMode == .wordSynced,
+            hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+            priority: parsed.syncMode == .wordSynced ? 88 : 62
+        )
+    }
+
+    // MARK: LyricsPlus / KPoe JSON (`lyricsplus.binimum.org`)
+    static func fetchLyricsPlusKPoe(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("lyricsplus") else { return nil }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://lyricsplus.binimum.org/v2/lyrics/get") else { return nil }
+        var q = [
+            URLQueryItem(name: "title", value: cleanTitle),
+            URLQueryItem(name: "source", value: "apple")
+        ]
+        if !cleanArtist.isEmpty { q.append(URLQueryItem(name: "artist", value: cleanArtist)) }
+        if let duration, duration > 10 { q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))")) }
+        comps.queryItems = q
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.5
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lyricsplus")
+            return nil
+        }
+        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "lyricsplus")
+        guard (200..<300).contains(http.statusCode),
+              let rawJSON = TextEncodingDecoder.decode(data)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              rawJSON.hasPrefix("{") else { return nil }
+        let parsed = LyricParser.parseWithMode(rawJSON)
+        guard parsed.syncMode != .unsynced,
+              LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+            return nil
+        }
+        let wordSynced = parsed.syncMode == .wordSynced
+        let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
+        return MeineResolvedLyricCandidate(
+            id: "lyricsplus:\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
+            provider: "LyricsPlus",
+            label: "LyricsPlus · Apple",
+            formatRaw: parsed.format.rawValue,
+            text: rawJSON,
+            isWordSynced: wordSynced,
+            hasTranslation: hasTrans,
+            priority: wordSynced ? 98 : 68
+        )
+    }
+
+    // MARK: SimpMusic Lyrics API (Throttled: 1 concurrent, 350ms gap, 15s backoff on 429)
+    static func fetchSimpMusicCandidates(title: String, artist: String?, duration: Double? = nil) async -> [MeineResolvedLyricCandidate] {
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://api-lyrics.simpmusic.org/v1/search") else { return [] }
+        let qStr = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: qStr),
+            URLQueryItem(name: "limit", value: "10")
+        ]
+        guard let searchURL = comps.url else { return [] }
+
+        func throttledGET(_ url: URL) async -> Data? {
+            guard await SimpMusicThrottle.shared.acquire() else { return nil }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.5
+            req.setValue("SimpMusicLyrics/1.0", forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                await SimpMusicThrottle.shared.release(hitRateLimit: false)
+                return nil
+            }
+            let hit429 = http.statusCode == 429
+            await SimpMusicThrottle.shared.release(hitRateLimit: hit429)
+            guard (200..<300).contains(http.statusCode) else { return nil }
+            return data
+        }
+
+        guard let sData = await throttledGET(searchURL),
+              let rows = JSONValue.decodeFast(from: sData)?["data"]?.array,
+              !rows.isEmpty else { return [] }
+
+        var ranked: [(videoId: String, title: String, artist: String, score: Double)] = []
+        var seenVideoIDs: Set<String> = []
+        for row in rows {
+            guard let vid = row["videoId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !vid.isEmpty,
+                  seenVideoIDs.insert(vid).inserted else { continue }
+            let rTitle = (row["songTitle"]?.string ?? row["title"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rArtist = (row["artistName"]?.string ?? row["artist"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rDur = row["durationSeconds"]?.double ?? row["duration"]?.double
+            guard !rTitle.isEmpty,
+                  let sc = strictLyricsTrackMatchScore(
+                      targetTitle: title,
+                      targetArtist: cleanArtist,
+                      targetDuration: duration,
+                      candidateTitle: rTitle,
+                      candidateArtist: rArtist,
+                      candidateDuration: rDur
+                  ) else { continue }
+            ranked.append((vid, rTitle, rArtist, sc))
+        }
+        ranked.sort { $0.score > $1.score }
+        guard !ranked.isEmpty else { return [] }
+
+        var out: [MeineResolvedLyricCandidate] = []
+        var seenHashes: Set<String> = []
+        for (idx, match) in ranked.prefix(2).enumerated() {
+            let encVID = match.videoId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? match.videoId
+            guard let detailURL = URL(string: "https://api-lyrics.simpmusic.org/v1/\(encVID)"),
+                  let dData = await throttledGET(detailURL),
+                  let root = JSONValue.decodeFast(from: dData)?["data"] else { continue }
+            let detailObj = root.array?.first?.object ?? root.object
+            guard let obj = detailObj else { continue }
+            let artistTag = match.artist.isEmpty ? "" : " — \(match.artist)"
+
+            if let rich = obj["richSyncLyrics"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rich.isEmpty,
+               seenHashes.insert(StableHash.sha256Hex(of: rich)).inserted {
+                let parsed = LyricParser.parseWithMode(rich)
+                if parsed.isSynced && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
+                    let wordSynced = parsed.syncMode == .wordSynced
+                    out.append(MeineResolvedLyricCandidate(
+                        id: "simpmusic-rich:\(match.videoId)",
+                        provider: "SimpMusic",
+                        label: "SimpMusic · \(match.title)\(artistTag)",
+                        formatRaw: parsed.format.rawValue,
+                        text: rich,
+                        isWordSynced: wordSynced,
+                        hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+                        priority: (wordSynced ? 96 : 68) - idx
+                    ))
+                }
+            }
+            if let synced = obj["syncedLyrics"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !synced.isEmpty,
+               seenHashes.insert(StableHash.sha256Hex(of: synced)).inserted {
+                let parsed = LyricParser.parseWithMode(synced)
+                if parsed.isSynced && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
+                    let wordSynced = parsed.syncMode == .wordSynced
+                    out.append(MeineResolvedLyricCandidate(
+                        id: "simpmusic-lrc:\(match.videoId)",
+                        provider: "SimpMusic",
+                        label: "SimpMusic · \(match.title)\(artistTag)",
+                        formatRaw: parsed.format.rawValue,
+                        text: synced,
+                        isWordSynced: wordSynced,
+                        hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+                        priority: (wordSynced ? 92 : 66) - idx
+                    ))
+                }
             }
         }
-        guard let id = resolvedID, !id.isEmpty,
-              let url = URL(string: "https://music.163.com/api/song/lyric?id=\(id)&lv=-1&kv=-1&tv=-1&yv=-1") else { return nil }
+        return out
+    }
+
+    // MARK: AMLL TTML DB (`api.amll.dev`) — Hand-Timed Word TTML + Translation
+    static func fetchAMLLTTML(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("amll") else { return nil }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://api.amll.dev/v1/lyrics/search") else { return nil }
+        var q = [URLQueryItem(name: "musicName", value: cleanTitle)]
+        if !cleanArtist.isEmpty { q.append(URLQueryItem(name: "artistName", value: cleanArtist)) }
+        comps.queryItems = q
+        guard let searchURL = comps.url else { return nil }
+        var sReq = URLRequest(url: searchURL)
+        sReq.timeoutInterval = 4.5
+        sReq.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        sReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
+              let sHTTP = sResp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "amll")
+            return nil
+        }
+        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(sHTTP.statusCode, for: "amll")
+        guard (200..<300).contains(sHTTP.statusCode),
+              let items = JSONValue.decodeFast(from: sData)?["data"]?["items"]?.array,
+              !items.isEmpty else { return nil }
+
+        var bestItem: (id: String, score: Double)? = nil
+        for it in items {
+            guard let id = it["id"]?.stringified, !id.isEmpty else { continue }
+            let names = (it["musicNames"]?.array ?? []).compactMap(\.string)
+            let artists = (it["artistNames"]?.array ?? []).compactMap(\.string).joined(separator: ", ")
+            for n in names {
+                guard let sc = strictLyricsTrackMatchScore(
+                    targetTitle: title,
+                    targetArtist: cleanArtist,
+                    targetDuration: duration,
+                    candidateTitle: n,
+                    candidateArtist: artists,
+                    candidateDuration: nil
+                ) else { continue }
+                if bestItem == nil || sc > bestItem!.score {
+                    bestItem = (id, sc)
+                }
+            }
+        }
+        guard let best = bestItem,
+              var gComps = URLComponents(string: "https://api.amll.dev/v1/lyrics/get") else { return nil }
+        gComps.queryItems = [
+            URLQueryItem(name: "id", value: best.id),
+            URLQueryItem(name: "format", value: "ttml")
+        ]
+        guard let gURL = gComps.url else { return nil }
+        var gReq = URLRequest(url: gURL)
+        gReq.timeoutInterval = 4.5
+        gReq.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (gData, gResp) = try? await MeineNetwork.apiSession.data(for: gReq),
+              let gHTTP = gResp as? HTTPURLResponse,
+              (200..<300).contains(gHTTP.statusCode) else { return nil }
+        let rawTTML: String? = {
+            if let fromJSON = JSONValue.decodeFast(from: gData)?["data"]?["lyrics"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !fromJSON.isEmpty {
+                return fromJSON
+            }
+            if let raw = TextEncodingDecoder.decode(gData)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               raw.hasPrefix("<") {
+                return raw
+            }
+            return nil
+        }()
+        guard let ttml = rawTTML else { return nil }
+        let parsed = LyricParser.parseWithMode(ttml, formatHint: .ttml)
+        guard parsed.isSynced,
+              LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+            return nil
+        }
+        let wordSynced = parsed.syncMode == .wordSynced
+        let hasTrans = parsed.lines.contains { ($0.translation?.isEmpty == false) }
+        return MeineResolvedLyricCandidate(
+            id: "amll:\(best.id)",
+            provider: "AMLL TTML DB",
+            label: "AMLL TTML DB",
+            formatRaw: parsed.format.rawValue,
+            text: ttml,
+            isWordSynced: wordSynced,
+            hasTranslation: hasTrans,
+            priority: wordSynced ? (hasTrans ? 100 : 97) : 68
+        )
+    }
+
+    // MARK: Unison (`unison.betterlyrics.org`) — Requires ToS Attribution ("Lyrics from Unison")
+    static func fetchUnisonLyrics(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("unison") else { return nil }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://unison.betterlyrics.org/lyrics") else { return nil }
+        var q = [URLQueryItem(name: "song", value: cleanTitle)]
+        if !cleanArtist.isEmpty { q.append(URLQueryItem(name: "artist", value: cleanArtist)) }
+        if let duration, duration > 10 { q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))")) }
+        comps.queryItems = q
+        guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 8
+        req.timeoutInterval = 4.5
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "unison")
+            return nil
+        }
+        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "unison")
+        guard (200..<300).contains(http.statusCode),
+              let d = JSONValue.decodeFast(from: data)?["data"]?.object else { return nil }
+
+        if let echoedSong = d["song"]?.string, !echoedSong.isEmpty {
+            let echoedArtist = d["artist"]?.string ?? ""
+            guard strictLyricsTrackMatchScore(
+                targetTitle: title,
+                targetArtist: cleanArtist,
+                targetDuration: duration,
+                candidateTitle: echoedSong,
+                candidateArtist: echoedArtist,
+                candidateDuration: nil
+            ) != nil else { return nil }
+        }
+
+        guard let raw = (d["ttml"]?.string ?? d["lyrics"]?.string ?? d["content"]?.string ?? d["syncedLyrics"]?.string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let hint: LyricFormat? = raw.contains("<tt") ? .ttml : nil
+        let parsed = LyricParser.parseWithMode(raw, formatHint: hint)
+        guard parsed.isSynced,
+              LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+            return nil
+        }
+        let submitter = (d["submitter"]?["displayName"]?.string ?? d["submitter"]?["name"]?.string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let credit = (submitter?.isEmpty == false) ? "Lyrics from Unison · \(submitter!)" : "Lyrics from Unison"
+        let wordSynced = parsed.syncMode == .wordSynced
+        let itemID = d["id"]?.stringified ?? StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10).description
+        return MeineResolvedLyricCandidate(
+            id: "unison:\(itemID)",
+            provider: credit,
+            label: credit,
+            formatRaw: parsed.format.rawValue,
+            text: raw,
+            isWordSynced: wordSynced,
+            hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+            priority: wordSynced ? 95 : 65
+        )
+    }
+
+    // MARK: Zing MP3 (`ac.zingmp3.vn`) — Official V-Pop LRC via Autocomplete `lyricLink`
+    static func fetchZingMP3Lyrics(title: String, artist: String?, duration: Double? = nil) async -> [MeineResolvedLyricCandidate] {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("zingmp3") else { return [] }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://ac.zingmp3.vn/v1/web/ac-suggestions") else { return [] }
+        comps.queryItems = [URLQueryItem(name: "query", value: cleanTitle)]
+        guard let searchURL = comps.url else { return [] }
+        var sReq = URLRequest(url: searchURL)
+        sReq.timeoutInterval = 5.0
+        sReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
+        sReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
+              let sHTTP = sResp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "zingmp3")
+            return []
+        }
+        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(sHTTP.statusCode, for: "zingmp3")
+        guard (200..<300).contains(sHTTP.statusCode),
+              let items = JSONValue.decodeFast(from: sData)?["data"]?["items"]?.array else { return [] }
+
+        var songs: [JSONValue] = []
+        for it in items {
+            if let suggs = it["suggestions"]?.array {
+                songs.append(contentsOf: suggs.filter { $0["type"]?.int == 1 })
+            } else if it["type"]?.int == 1 {
+                songs.append(it)
+            }
+        }
+        var ranked: [(id: String, title: String, artist: String, lyricLink: String, score: Double)] = []
+        var seenLinks: Set<String> = []
+        for s in songs {
+            guard let link = s["lyricLink"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  link.hasPrefix("http"),
+                  seenLinks.insert(link).inserted else { continue }
+            let rTitle = (s["title"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rArtist = (s["artists"]?.array ?? []).compactMap { $0["name"]?.string }.joined(separator: ", ")
+            let rDur = s["duration"]?.double
+            guard !rTitle.isEmpty,
+                  let sc = strictLyricsTrackMatchScore(
+                      targetTitle: title,
+                      targetArtist: cleanArtist,
+                      targetDuration: duration,
+                      candidateTitle: rTitle,
+                      candidateArtist: rArtist,
+                      candidateDuration: rDur
+                  ) else { continue }
+            let sid = s["id"]?.stringified ?? StableHash.sha256Hex(of: link).prefix(8).description
+            ranked.append((sid, rTitle, rArtist, link, sc))
+        }
+        ranked.sort { $0.score > $1.score }
+        let topMatches = Array(ranked.prefix(2))
+        guard !topMatches.isEmpty else { return [] }
+
+        return await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
+            for (idx, match) in topMatches.enumerated() {
+                group.addTask {
+                    guard let lURL = URL(string: match.lyricLink) else { return nil }
+                    var lReq = URLRequest(url: lURL)
+                    lReq.timeoutInterval = 4.5
+                    lReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
+                    lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                    guard let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
+                          (200..<300).contains((lResp as? HTTPURLResponse)?.statusCode ?? 0),
+                          let raw = TextEncodingDecoder.decode(lData)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !raw.isEmpty else { return nil }
+                    let parsed = LyricParser.parseWithMode(raw, formatHint: .lrc)
+                    guard parsed.isSynced,
+                          LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+                        return nil
+                    }
+                    let artistTag = match.artist.isEmpty ? "" : " — \(match.artist)"
+                    return MeineResolvedLyricCandidate(
+                        id: "zingmp3:\(match.id)",
+                        provider: "Zing MP3",
+                        label: "Zing MP3 · \(match.title)\(artistTag)",
+                        formatRaw: parsed.format.rawValue,
+                        text: raw,
+                        isWordSynced: parsed.syncMode == .wordSynced,
+                        hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+                        priority: (parsed.syncMode == .wordSynced ? 90 : 69) - idx
+                    )
+                }
+            }
+            var out: [MeineResolvedLyricCandidate] = []
+            for await c in group {
+                if let c { out.append(c) }
+            }
+            return out
+        }
+    }
+
+    // MARK: Lyricify (`api.lyricify.app`) via Deezer ISRC — 403/404 = Clean Miss
+    static func fetchLyricifyLyrics(title: String, artist: String?, duration: Double? = nil) async -> MeineResolvedLyricCandidate? {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("lyricify") else { return nil }
+        let cleanTitle = stripTrackNoise(title)
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var dzComps = URLComponents(string: "https://api.deezer.com/search") else { return nil }
+        let qStr = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        dzComps.queryItems = [
+            URLQueryItem(name: "q", value: qStr),
+            URLQueryItem(name: "limit", value: "5")
+        ]
+        guard let dzURL = dzComps.url else { return nil }
+        var dzReq = URLRequest(url: dzURL)
+        dzReq.timeoutInterval = 4.0
+        guard let (dzData, dzResp) = try? await MeineNetwork.apiSession.data(for: dzReq),
+              (200..<300).contains((dzResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let rows = JSONValue.decodeFast(from: dzData)?["data"]?.array,
+              !rows.isEmpty else { return nil }
+
+        var bestTrack: (id: String, score: Double)? = nil
+        for row in rows {
+            guard let tid = row["id"]?.stringified, !tid.isEmpty,
+                  let rTitle = row["title"]?.string else { continue }
+            let rArtist = row["artist"]?["name"]?.string ?? ""
+            let rDur = row["duration"]?.double
+            guard let sc = strictLyricsTrackMatchScore(
+                targetTitle: title,
+                targetArtist: cleanArtist,
+                targetDuration: duration,
+                candidateTitle: rTitle,
+                candidateArtist: rArtist,
+                candidateDuration: rDur
+            ) else { continue }
+            if bestTrack == nil || sc > bestTrack!.score {
+                bestTrack = (tid, sc)
+            }
+        }
+        guard let best = bestTrack,
+              let trackURL = URL(string: "https://api.deezer.com/track/\(best.id)") else { return nil }
+        var trReq = URLRequest(url: trackURL)
+        trReq.timeoutInterval = 4.0
+        guard let (trData, trResp) = try? await MeineNetwork.apiSession.data(for: trReq),
+              (200..<300).contains((trResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let isrc = JSONValue.decodeFast(from: trData)?["isrc"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !isrc.isEmpty else { return nil }
+
+        let b64ISRC = Data(isrc.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        let randUser = "m" + String(format: "%08d", Int.random(in: 0...99_999_999))
+        guard var lComps = URLComponents(string: "https://api.lyricify.app/lyrics/get/mobile/new") else { return nil }
+        lComps.queryItems = [
+            URLQueryItem(name: "username", value: randUser),
+            URLQueryItem(name: "isrc", value: b64ISRC)
+        ]
+        guard let lURL = lComps.url else { return nil }
+        var lReq = URLRequest(url: lURL)
+        lReq.timeoutInterval = 4.5
+        lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        lReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
+              let lHTTP = lResp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lyricify")
+            return nil
+        }
+        if lHTTP.statusCode != 403 && lHTTP.statusCode != 404 {
+            LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(lHTTP.statusCode, for: "lyricify")
+        }
+        guard (200..<300).contains(lHTTP.statusCode),
+              let txt = JSONValue.decodeFast(from: lData)?["text"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !txt.isEmpty else { return nil }
+        let parsed = LyricParser.parseWithMode(txt)
+        guard parsed.isSynced,
+              LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+            return nil
+        }
+        return MeineResolvedLyricCandidate(
+            id: "lyricify:\(isrc)",
+            provider: "Lyricify",
+            label: "Lyricify",
+            formatRaw: parsed.format.rawValue,
+            text: txt,
+            isWordSynced: parsed.syncMode == .wordSynced,
+            hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+            priority: parsed.syncMode == .wordSynced ? 90 : 67
+        )
+    }
+
+    // MARK: NetEase YRC + LRC + tlyric Merged Bilingual TTML (Top 2 Matches)
+    static func fetchNetEaseLyricsForSongID(
+        _ id: String,
+        titleHint: String? = nil,
+        artistHint: String? = nil,
+        duration: Double? = nil,
+        rankOffset: Int = 0
+    ) async -> [MeineResolvedLyricCandidate] {
+        guard !id.isEmpty,
+              let url = URL(string: "https://music.163.com/api/song/lyric?id=\(id)&lv=-1&tv=-1&yv=-1&ytv=-1&rv=-1") else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5.5
         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let root = JSONValue.decodeFast(from: data)?.object else { return nil }
+              let root = JSONValue.decodeFast(from: data)?.object else { return [] }
 
         let yrcText = root["yrc"]?["lyric"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let lrcText = root["lrc"]?["lyric"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let tlyricText = root["tlyric"]?["lyric"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let metaTag: String = {
+            let t = (titleHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let a = (artistHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty { return "" }
+            return a.isEmpty ? " · \(t)" : " · \(t) — \(a)"
+        }()
 
+        var out: [MeineResolvedLyricCandidate] = []
         if !yrcText.isEmpty && yrcText.contains("[") && yrcText.contains("(") {
             let parsedYRC = LyricParser.parseWithMode(yrcText, formatHint: .yrc)
             if parsedYRC.syncMode != .unsynced,
                LyricParser.isTimingCompatible(lines: parsedYRC.lines, syncMode: parsedYRC.syncMode, trackDuration: duration) {
                 if !tlyricText.isEmpty, let bilingualTTML = mergeNetEaseYRCAndTLyricToTTML(yrc: yrcText, tlyric: tlyricText) {
-                    return MeineResolvedLyricCandidate(
+                    out.append(MeineResolvedLyricCandidate(
                         id: "netease-yrc-bi:\(id)",
                         provider: "NetEase",
-                        label: "NetEase · Từng chữ + Song ngữ (YRC)",
+                        label: "NetEase YRC\(metaTag)",
                         formatRaw: "ttml",
                         text: bilingualTTML,
                         isWordSynced: parsedYRC.syncMode == .wordSynced,
                         hasTranslation: true,
-                        priority: 98
-                    )
+                        priority: 98 - rankOffset
+                    ))
+                } else {
+                    out.append(MeineResolvedLyricCandidate(
+                        id: "netease-yrc:\(id)",
+                        provider: "NetEase",
+                        label: "NetEase YRC\(metaTag)",
+                        formatRaw: "yrc",
+                        text: yrcText,
+                        isWordSynced: parsedYRC.syncMode == .wordSynced,
+                        hasTranslation: false,
+                        priority: 92 - rankOffset
+                    ))
                 }
-                return MeineResolvedLyricCandidate(
-                    id: "netease-yrc:\(id)",
-                    provider: "NetEase",
-                    label: "NetEase · Từng chữ (YRC)",
-                    formatRaw: "yrc",
-                    text: yrcText,
-                    isWordSynced: parsedYRC.syncMode == .wordSynced,
-                    hasTranslation: false,
-                    priority: 92
-                )
             }
         }
         if !lrcText.isEmpty {
             let combined = tlyricText.isEmpty ? lrcText : "\(lrcText)\n\(tlyricText)"
             let parsedLRC = LyricParser.parseWithMode(combined, formatHint: .lrc)
-            guard LyricParser.isTimingCompatible(lines: parsedLRC.lines, syncMode: parsedLRC.syncMode, trackDuration: duration) else {
-                return nil
+            if LyricParser.isTimingCompatible(lines: parsedLRC.lines, syncMode: parsedLRC.syncMode, trackDuration: duration) {
+                out.append(MeineResolvedLyricCandidate(
+                    id: "netease-lrc:\(id)",
+                    provider: "NetEase",
+                    label: "NetEase\(metaTag)",
+                    formatRaw: "lrc",
+                    text: combined,
+                    isWordSynced: false,
+                    hasTranslation: !tlyricText.isEmpty,
+                    priority: (parsedLRC.isSynced ? (tlyricText.isEmpty ? 62 : 66) : 14) - rankOffset
+                ))
             }
-            return MeineResolvedLyricCandidate(
-                id: "netease-lrc:\(id)",
-                provider: "NetEase",
-                label: tlyricText.isEmpty ? "NetEase · Đồng bộ (LRC)" : "NetEase · Song ngữ (LRC)",
-                formatRaw: "lrc",
-                text: combined,
-                isWordSynced: false,
-                hasTranslation: !tlyricText.isEmpty,
-                priority: parsedLRC.isSynced ? (tlyricText.isEmpty ? 62 : 66) : 14
-            )
         }
-        return nil
+        return out
+    }
+
+    static func fetchNetEaseCandidates(
+        songID: String?,
+        title: String,
+        artist: String?,
+        duration: Double?,
+        maxSongs: Int = 2
+    ) async -> [MeineResolvedLyricCandidate] {
+        let cap = max(1, maxSongs)
+        var targets: [(id: String, title: String, artist: String)] = []
+        var seenIDs: Set<String> = []
+        if let sid = songID, !sid.isEmpty, seenIDs.insert(sid).inserted {
+            targets.append((sid, stripTrackNoise(title), cleanArtistForLyrics(artist)))
+        }
+        if targets.count < cap {
+            let cleanTitle = stripTrackNoise(title)
+            let cleanArtist = cleanArtistForLyrics(artist)
+            let q = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+            if !q.isEmpty {
+                let hits = await searchNetEaseRaw(query: q, limit: 10)
+                let scored: [(song: NetEaseRawSong, score: Double)] = hits.compactMap { s in
+                    guard seenIDs.insert(s.id).inserted else { return nil }
+                    guard let sc = strictLyricsTrackMatchScore(
+                        targetTitle: title,
+                        targetArtist: cleanArtist,
+                        targetDuration: duration,
+                        candidateTitle: s.title,
+                        candidateArtist: s.artist,
+                        candidateDuration: s.duration
+                    ) else { return nil }
+                    return (s, sc)
+                }.sorted { $0.score > $1.score }
+                for item in scored.prefix(cap - targets.count) {
+                    targets.append((item.song.id, item.song.title, item.song.artist))
+                }
+            }
+        }
+        guard !targets.isEmpty else { return [] }
+        return await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
+            for (idx, t) in targets.enumerated() {
+                group.addTask {
+                    await fetchNetEaseLyricsForSongID(t.id, titleHint: t.title, artistHint: t.artist, duration: duration, rankOffset: idx * 2)
+                }
+            }
+            var out: [MeineResolvedLyricCandidate] = []
+            for await batch in group {
+                out.append(contentsOf: batch)
+            }
+            return out
+        }
+    }
+
+    static func fetchNetEaseYRCWithTranslation(songID: String?, title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
+        await fetchNetEaseCandidates(songID: songID, title: title, artist: artist, duration: duration, maxSongs: 1).first
     }
 
     static func mergeNetEaseYRCAndTLyricToTTML(yrc: String, tlyric: String) -> String? {
@@ -4191,13 +4962,18 @@ enum MeineNativeMusicEngine {
         """
     }
 
-    // MARK: lrc.red Word-Synced TTML (Strict Timing Sanity Gate)
+    // MARK: lrc.red `/api/v1` Word-Synced TTML (Follows Top 2 `results[].lyricsUrl`)
     static func fetchLRCRedTTML(title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
+        await fetchLRCRedCandidates(title: title, artist: artist, duration: duration).first
+    }
+
+    static func fetchLRCRedCandidates(title: String, artist: String?, duration: Double?) async -> [MeineResolvedLyricCandidate] {
+        guard LyricsEndpointCircuitBreaker.shared.shouldAllow("lrcred") else { return [] }
         let cleanTitle = stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTitle.isEmpty else { return nil }
-        guard var comps = URLComponents(string: "https://lrc.red/api/lyrics") else { return nil }
-        var q = [URLQueryItem(name: "title", value: cleanTitle)]
+        let cleanArtist = cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty,
+              var comps = URLComponents(string: "https://lrc.red/api/v1") else { return [] }
+        var q = [URLQueryItem(name: "track", value: cleanTitle)]
         if !cleanArtist.isEmpty {
             q.append(URLQueryItem(name: "artist", value: cleanArtist))
         }
@@ -4205,57 +4981,100 @@ enum MeineNativeMusicEngine {
             q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))"))
         }
         comps.queryItems = q
-        guard let url = comps.url else { return nil }
+        guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 7
-        req.setValue("MeineiOS/5.35", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 5.0
+        req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let text = TextEncodingDecoder.decode(data)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else { return nil }
+              let http = resp as? HTTPURLResponse else {
+            LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrcred")
+            return []
+        }
+        LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "lrcred")
+        guard (200..<300).contains(http.statusCode),
+              let decoded = JSONValue.decodeFast(from: data) else { return [] }
 
-        if text.contains("<tt") || text.contains("<p ") {
-            let parsed = LyricParser.parseWithMode(text, formatHint: .ttml)
-            guard parsed.syncMode != .unsynced,
-                  LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
-                return nil
+        let rows: [JSONValue] = decoded["results"]?.array
+            ?? decoded.array
+            ?? (decoded["lyricsUrl"] != nil ? [decoded] : [])
+        guard !rows.isEmpty else { return [] }
+
+        var ranked: [(url: String, id: String, title: String, artist: String, score: Double)] = []
+        var seenURLs: Set<String> = []
+        for (idx, row) in rows.enumerated() {
+            guard let lURL = row["lyricsUrl"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  lURL.hasPrefix("http"),
+                  seenURLs.insert(lURL).inserted else { continue }
+            let rTitle = (row["track_name"]?.string ?? row["title"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rArtist = (row["artist_name"]?.string ?? row["artist"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rDur = row["duration"]?.double
+            let score: Double
+            if !rTitle.isEmpty {
+                guard let sc = strictLyricsTrackMatchScore(
+                    targetTitle: title,
+                    targetArtist: cleanArtist,
+                    targetDuration: duration,
+                    candidateTitle: rTitle,
+                    candidateArtist: rArtist,
+                    candidateDuration: rDur
+                ) else { continue }
+                let timingBonus = (row["timing_type"]?.string?.lowercased() == "word") ? 20.0 : 0.0
+                score = sc + timingBonus
+            } else {
+                score = 80.0 - Double(idx)
             }
-            let wordSynced = parsed.syncMode == .wordSynced
-            return MeineResolvedLyricCandidate(
-                id: "lrcred:\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
-                provider: "lrc.red",
-                label: wordSynced ? "lrc.red · Từng chữ (TTML)" : "lrc.red · Đồng bộ (TTML)",
-                formatRaw: "ttml",
-                text: text,
-                isWordSynced: wordSynced,
-                hasTranslation: false,
-                priority: wordSynced ? 91 : 65
-            )
+            let rid = row["isrc"]?.string ?? row["id"]?.stringified ?? "\(idx)-\(StableHash.sha256Hex(of: lURL).prefix(8))"
+            ranked.append((lURL, rid, rTitle, rArtist, score))
         }
-        if let extracted = LyricsAPIResolver.extractLyrics(from: data) {
-            let parsed = LyricParser.parseWithMode(extracted)
-            if parsed.isSynced,
-               LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
-                return MeineResolvedLyricCandidate(
-                    id: "lrcred-lrc:\(StableHash.sha256Hex(of: cleanTitle + cleanArtist).prefix(10))",
-                    provider: "lrc.red",
-                    label: parsed.syncMode == .wordSynced ? "lrc.red · Từng chữ" : "lrc.red · Đồng bộ (LRC)",
-                    formatRaw: parsed.format.rawValue,
-                    text: extracted,
-                    isWordSynced: parsed.syncMode == .wordSynced,
-                    hasTranslation: false,
-                    priority: parsed.syncMode == .wordSynced ? 89 : 63
-                )
+        ranked.sort { $0.score > $1.score }
+        let topRows = Array(ranked.prefix(2))
+        guard !topRows.isEmpty else { return [] }
+
+        return await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
+            for (idx, item) in topRows.enumerated() {
+                group.addTask {
+                    guard let fetchURL = URL(string: item.url) else { return nil }
+                    var dlReq = URLRequest(url: fetchURL)
+                    dlReq.timeoutInterval = 5.0
+                    dlReq.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
+                    guard let (dlData, dlResp) = try? await MeineNetwork.apiSession.data(for: dlReq),
+                          (200..<300).contains((dlResp as? HTTPURLResponse)?.statusCode ?? 0),
+                          let text = TextEncodingDecoder.decode(dlData)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty else { return nil }
+                    let hint: LyricFormat? = (text.contains("<tt") || text.contains("<p ")) ? .ttml : nil
+                    let parsed = LyricParser.parseWithMode(text, formatHint: hint)
+                    guard parsed.isSynced,
+                          LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+                        return nil
+                    }
+                    let wordSynced = parsed.syncMode == .wordSynced
+                    let meta = item.title.isEmpty ? "" : " · \(item.title)"
+                    return MeineResolvedLyricCandidate(
+                        id: "lrcred:\(item.id)",
+                        provider: "lrc.red",
+                        label: "lrc.red\(meta)",
+                        formatRaw: parsed.format.rawValue,
+                        text: text,
+                        isWordSynced: wordSynced,
+                        hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
+                        priority: (wordSynced ? 97 : 67) - idx
+                    )
+                }
             }
+            var out: [MeineResolvedLyricCandidate] = []
+            for await c in group {
+                if let c { out.append(c) }
+            }
+            return out
         }
-        return nil
     }
 
     // MARK: KuGou KRC Word-Synced Binary Decoder (2-Step Hash+Duration Resolution + Strict Match)
     static func fetchKuGouKRC(title: String, artist: String?, duration: Double?) async -> MeineResolvedLyricCandidate? {
         guard LyricsEndpointCircuitBreaker.shared.shouldAllow("kugou") else { return nil }
         let cleanTitle = stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = cleanArtistForLyrics(artist)
         guard !cleanTitle.isEmpty else { return nil }
         let keyword = !cleanArtist.isEmpty ? "\(cleanTitle) \(cleanArtist)" : cleanTitle
 
@@ -4304,10 +5123,10 @@ enum MeineNativeMusicEngine {
         if let duration, duration > 10 {
             candidates = await queryKRCS(kw: keyword, durSec: duration, hash: nil)
         }
-        // Automatic 2-step `mobilecdn.kugou.com` song hash + exact duration lookup when `duration` is unknown or direct KRCS returned 0 hits
+        // Automatic 2-step `mobileservice.kugou.com` song hash + exact duration lookup when `duration` is unknown or direct KRCS returned 0 hits
         if candidates.isEmpty,
            LyricsEndpointCircuitBreaker.shared.shouldAllow("kugou"),
-           var mComps = URLComponents(string: "https://mobilecdn.kugou.com/api/v3/search/song") {
+           var mComps = URLComponents(string: "https://mobileservice.kugou.com/api/v3/search/song") {
             mComps.queryItems = [
                 URLQueryItem(name: "format", value: "json"),
                 URLQueryItem(name: "keyword", value: keyword),
@@ -4523,7 +5342,7 @@ enum MeineNativeMusicEngine {
         #"^\s*\d{1,3}\s*[.\-_]\s+"#,
         #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]*[\)\]]"#,
         #"\s*[\(\[]\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+[^\)\]]*[\)\]]"#,
-        #"\s*[\(\[](official|mv|music video|lyric|lyrics|audio|hd|4k|hq|visualizer|video|320\s*kbps|128\s*kbps|lossless|hi-?res|flac)[^\)\]]*[\)\]]"#,
+        #"\s*[\(\[](official(?:\s+audio)?|mv|music video|lyric|lyrics|audio|remix|sped\s*up|slowed(?:\s*[+&]\s*reverb)?|hd|4k|hq|visualizer|video|320\s*kbps|128\s*kbps|lossless|hi-?res|flac)[^\)\]]*[\)\]]"#,
         #"\s*(?:-\s*)?\b(?:feat\.?|ft\.?|featuring)\s+.*$"#,
         #"\s*-\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+.*$"#,
         #"\s*-\s*(official|mv|audio|lyrics).*$"#
@@ -4810,7 +5629,7 @@ enum MeineNativeMusicEngine {
     static func fetchQQMusicQRC(title: String, artist: String?, durationSec: Double? = nil) async -> MeineResolvedLyricCandidate? {
         guard LyricsEndpointCircuitBreaker.shared.shouldAllow("qqmusic") else { return nil }
         let cleanTitle = stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = cleanArtistForLyrics(artist)
         guard !cleanTitle.isEmpty else { return nil }
         let keyword = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
 
@@ -4865,32 +5684,51 @@ enum MeineNativeMusicEngine {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func containsVietnameseDiacritics(_ text: String) -> Bool {
+    static func containsVietnameseDiacritics(_ text: String) -> Bool {
         let vietChars = CharacterSet(charactersIn: "ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ")
         return text.unicodeScalars.contains { vietChars.contains($0) }
     }
+
+    private static let shortSlashArtistRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b([a-z0-9])\s*/\s*([a-z0-9])\b"#,
+        options: [.caseInsensitive]
+    )
 
     private static func normalizeTokens(_ s: String) -> Set<String> {
         let folded = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .replacingOccurrences(of: "đ", with: "d")
             .replacingOccurrences(of: "Đ", with: "d")
-        let parts = folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
-        return Set(parts)
+        let rawParts = folded.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        let parts = rawParts.filter { $0.count >= 2 }
+        if !parts.isEmpty {
+            return Set(parts)
+        }
+        return Set(rawParts.filter { $0.count >= 1 })
     }
 
     private static func splitArtistSegments(_ raw: String) -> [String] {
-        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let cleaned = cleanArtistForLyrics(raw)
+        var folded = cleaned.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "d")
             .replacingOccurrences(of: "feat.", with: ",")
             .replacingOccurrences(of: "ft.", with: ",")
             .replacingOccurrences(of: "featuring", with: ",")
             .replacingOccurrences(of: " và ", with: ",")
             .replacingOccurrences(of: " x ", with: ",")
             .replacingOccurrences(of: " × ", with: ",")
-        return folded
+        if let rx = shortSlashArtistRegex {
+            let range = NSRange(folded.startIndex..., in: folded)
+            folded = rx.stringByReplacingMatches(in: folded, range: range, withTemplate: "$1$2")
+        }
+        let rawSegs = folded
             .components(separatedBy: CharacterSet(charactersIn: "&,/、;+()[]"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 2 }
+        let longSegs = rawSegs.filter { $0.count >= 2 }
+        if !longSegs.isEmpty {
+            return longSegs
+        }
+        return rawSegs.filter { $0.count >= 1 }
     }
 
     static func titleMatchScore(target: String, candidate: String) -> Double {
@@ -4964,7 +5802,8 @@ enum MeineNativeMusicEngine {
     ) -> Double? {
         let featuredArtists = extractFeaturedArtists(from: targetTitle)
         var cleanTargetTitle = stripTrackNoise(targetTitle)
-        let cleanTargetArtist = targetArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTargetArtist = cleanArtistForLyrics(targetArtist)
+        let cleanCandidateArtist = cleanArtistForLyrics(candidateArtist)
 
         // Strip trailing " - <Artist>" suffix if embedded directly inside a combined YouTube/upload title
         var inferredDashArtist: String? = nil
@@ -5000,11 +5839,11 @@ enum MeineNativeMusicEngine {
 
         var aScore = 0.0
         if !cleanTargetArtist.isEmpty {
-            aScore = artistMatchScore(target: unionedTargetArtists, candidate: candidateArtist)
+            aScore = artistMatchScore(target: unionedTargetArtists, candidate: cleanCandidateArtist)
             // HARD GATE: never allow 0% artist match just because two songs share the same title!
             guard aScore >= 0.40 else { return nil }
         } else if !unionedTargetArtists.isEmpty {
-            aScore = artistMatchScore(target: unionedTargetArtists, candidate: candidateArtist)
+            aScore = artistMatchScore(target: unionedTargetArtists, candidate: cleanCandidateArtist)
             if !featuredArtists.isEmpty || inferredDashArtist != nil {
                 guard aScore >= 0.40 else { return nil }
             }
@@ -5014,11 +5853,12 @@ enum MeineNativeMusicEngine {
 
         if let td = targetDuration, let cd = candidateDuration, td > 15, cd > 15 {
             let diff = abs(td - cd)
-            // HARD GATE: reject tracks >15s off in length (remixes / extended / wrong cover!)
-            guard diff <= 15.0 else { return nil }
+            // Relaxed hard gate (±45s) so YouTube MVs with intros/skits still surface, while ranking ≤10s matches much higher.
+            guard diff <= 45.0 else { return nil }
             if diff <= 3.5 { score += 28.0 - diff * 3.0 }
-            else if diff <= 8.0 { score += 10.0 }
-            else { score -= diff * 1.2 }
+            else if diff <= 10.0 { score += 10.0 - (diff - 3.5) * 0.8 }
+            else if diff <= 15.0 { score -= (diff - 10.0) * 1.5 }
+            else { score -= 7.5 + (diff - 15.0) * 0.9 }
         }
 
         let qLower = (targetTitle + " " + unionedTargetArtists).lowercased()
@@ -5480,7 +6320,184 @@ enum MeineMusicUpstreamEngine {
         return resolved
     }
 
-    // MARK: Two-Stage Parallel Lyrics Waterfall (Paxsenix, Boidu, LRCMux, NetEase YRC+tlyric, QQ Music QRC, lrc.red, KuGou KRC, LRCLIB, MusicFree Plugins)
+    // MARK: Ordered MusicFree Lyrics Plugins (User-Added First, Never Re-Adding Explicitly Disabled Built-Ins)
+    static let defaultBuiltInLyricsAPIs: [(key: String, name: String, scriptURL: String)] = {
+        let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
+        return [
+            ("mf_lrc_apple_ttml", "LrcApi · Apple Syllable TTML", "\(lyricsBase)/mf_lrc_apple_ttml.js"),
+            ("mf_lrc_vpop", "V-Pop Lyrics · Nhạc Việt", "\(lyricsBase)/mf_lrc_vpop.js"),
+            ("mf_lrc_lrclib", "LRCLIB · Synced LRC", "\(lyricsBase)/mf_lrc_lrclib.js"),
+            ("mf_lrc_qqmusic", "QQ Music · Song Ngữ & LRC", "\(lyricsBase)/mf_lrc_qqmusic.js"),
+            ("mf_lrc_kugou_pro", "KuGou Pro · Synced LRC", "\(lyricsBase)/mf_lrc_kugou_pro.js"),
+            ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
+            ("mf_lrcmux", "LrcMux (Word-Synced)", "\(lyricsBase)/mf_lrcmux.js"),
+            ("mf_megalobiz", "Megalobiz LRC (Quốc tế)", "\(lyricsBase)/mf_megalobiz.js"),
+            ("mf_lrc_lyricsovh", "Lyrics.ovh · US-UK & Global", "\(lyricsBase)/mf_lrc_lyricsovh.js"),
+            ("mf_lrc_xiaogou", "XiaoGou Lyrics API", "\(lyricsBase)/mf_lrc_xiaogou.js"),
+            ("mf_lrc_xiaoyun", "XiaoYun Lyrics API", "\(lyricsBase)/mf_lrc_xiaoyun.js"),
+            ("mf_lrc_migu", "MiGu Lyrics API", "\(lyricsBase)/mf_lrc_migu.js"),
+            ("mf_lrc_qishui", "QiShui Lyrics API", "\(lyricsBase)/mf_lrc_qishui.js"),
+            ("mf_lrc_streetvoice", "StreetVoice Lyrics API", "\(lyricsBase)/mf_lrc_streetvoice.js"),
+            ("mf_lrc_zongzi", "ZongZi Lyrics API", "\(lyricsBase)/mf_lrc_zongzi.js"),
+            ("mf_lrc_wangyi", "WangYi Lyrics API", "\(lyricsBase)/mf_lrc_wangyi.js"),
+            ("mf_lrc_udio", "Udio Lyrics API", "\(lyricsBase)/mf_lrc_udio.js"),
+            ("mf_geciwang", "GeciWang Lyrics (歌词网)", "\(lyricsBase)/mf_geciwang.js"),
+            ("mf_geciqianxun", "GeciQianXun Lyrics (歌词千寻)", "\(lyricsBase)/mf_geciqianxun.js")
+        ]
+    }()
+
+    static func orderedMusicFreeLyricsTargets(
+        installedUpstreams: [UpstreamDescriptor],
+        builtInDefaults: [(key: String, name: String, scriptURL: String)] = defaultBuiltInLyricsAPIs,
+        cap: Int
+    ) -> [(key: String, name: String, scriptURL: String)] {
+        guard cap > 0 else { return [] }
+        let builtInKeySet = Set(builtInDefaults.map { $0.key.lowercased() })
+        var enabledKeys: Set<String> = []
+        var disabledKeys: Set<String> = []
+        for u in installedUpstreams where u.kind == .meineMusic {
+            let key = (u.config["key"]?.string ?? u.id).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            if u.enabled {
+                enabledKeys.insert(key)
+            } else {
+                disabledKeys.insert(key)
+            }
+        }
+        disabledKeys.subtract(enabledKeys)
+
+        var seenKeys: Set<String> = []
+        var seenURLs: Set<String> = []
+        var customLyrics: [(key: String, name: String, scriptURL: String)] = []
+        var enabledBuiltInLyrics: [(key: String, name: String, scriptURL: String)] = []
+        var hybridTargets: [(key: String, name: String, scriptURL: String)] = []
+
+        func canAdd(key: String, url: String) -> Bool {
+            let nk = key.lowercased()
+            let nu = url.lowercased()
+            guard !nk.isEmpty, !nu.isEmpty, !seenKeys.contains(nk), !seenURLs.contains(nu) else { return false }
+            seenKeys.insert(nk)
+            seenURLs.insert(nu)
+            return true
+        }
+
+        for u in installedUpstreams where u.enabled && u.kind == .meineMusic {
+            let eng = (u.config["engine"]?.string ?? "").lowercased()
+            let role = (u.config["role"]?.string ?? "").lowercased()
+            let sURL = (u.config["scriptURL"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = (u.config["key"]?.string ?? u.id).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard eng == "musicfree", !sURL.isEmpty, !key.isEmpty else { continue }
+            let name = u.name ?? u.config["name"]?.string ?? key
+            if role == "lyrics" {
+                if !builtInKeySet.contains(key.lowercased()) {
+                    if canAdd(key: key, url: sURL) {
+                        customLyrics.append((key, name, sURL))
+                    }
+                } else if canAdd(key: key, url: sURL) {
+                    enabledBuiltInLyrics.append((key, name, sURL))
+                }
+            } else if role == "hybrid" {
+                if canAdd(key: key, url: sURL) {
+                    hybridTargets.append((key, name, sURL))
+                }
+            }
+        }
+
+        var remainingBuiltIns: [(key: String, name: String, scriptURL: String)] = []
+        for api in builtInDefaults {
+            let nk = api.key.lowercased()
+            if disabledKeys.contains(nk) { continue }
+            if canAdd(key: api.key, url: api.scriptURL) {
+                remainingBuiltIns.append(api)
+            }
+        }
+
+        let ordered = customLyrics + enabledBuiltInLyrics + remainingBuiltIns + hybridTargets
+        return Array(ordered.prefix(cap))
+    }
+
+    private static func preferMusicFirstForLyricsPlugin(key: String, name: String) -> Bool {
+        let lk = key.lowercased()
+        let ln = name.lowercased()
+        return lk.contains("netease") || lk.contains("wangyi") || lk == "wy" || lk.hasSuffix("_wy")
+            || ln.contains("netease") || ln.contains("wangyi")
+    }
+
+    private static func dedupeAndRankLyricsCandidates(
+        _ raw: [MeineResolvedLyricCandidate],
+        duration: Double?,
+        enforceTiming: Bool
+    ) -> [MeineResolvedLyricCandidate] {
+        struct Scored {
+            var candidate: MeineResolvedLyricCandidate
+            var trimmed: String
+            var tier: Int // 2 = wordSynced, 1 = lineSynced, 0 = unsynced
+        }
+        var scored: [Scored] = []
+        scored.reserveCapacity(raw.count)
+        for var cand in raw {
+            let trimmed = cand.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
+            let parsed = LyricParser.parseWithMode(trimmed, formatHint: hint)
+            if enforceTiming {
+                guard LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
+                    continue
+                }
+            } else {
+                guard !parsed.lines.isEmpty else { continue }
+            }
+            let tier: Int = parsed.syncMode == .wordSynced ? 2 : (parsed.syncMode == .lineSynced ? 1 : 0)
+            cand.isWordSynced = parsed.syncMode == .wordSynced
+            if !cand.hasTranslation {
+                cand.hasTranslation = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+            }
+            scored.append(Scored(candidate: cand, trimmed: trimmed, tier: tier))
+        }
+        // Sort BEFORE deduplicating so the highest-priority source label is kept for byte-identical payloads.
+        scored.sort { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
+            if lhs.candidate.priority != rhs.candidate.priority { return lhs.candidate.priority > rhs.candidate.priority }
+            if lhs.candidate.hasTranslation != rhs.candidate.hasTranslation { return lhs.candidate.hasTranslation }
+            return lhs.candidate.provider < rhs.candidate.provider
+        }
+        var seen: Set<String> = []
+        var out: [MeineResolvedLyricCandidate] = []
+        out.reserveCapacity(scored.count)
+        for item in scored {
+            let h = StableHash.sha256Hex(of: item.trimmed)
+            if seen.insert(h).inserted {
+                out.append(item.candidate)
+            }
+        }
+        return out
+    }
+
+    private static func mapLRCLIBHitsToCandidates(_ hits: [LRCLIBHit], idPrefix: String) -> [MeineResolvedLyricCandidate] {
+        hits.enumerated().map { idx, hit in
+            let parsed = LyricParser.parseWithMode(hit.text)
+            let artistTag = hit.artist.isEmpty ? "" : " — \(hit.artist)"
+            let durTag: String = {
+                guard let d = hit.duration, d > 1 else { return "" }
+                let m = Int(d) / 60
+                let s = Int(d) % 60
+                return String(format: " (%d:%02d)", m, s)
+            }()
+            let wordSynced = parsed.syncMode == .wordSynced
+            return MeineResolvedLyricCandidate(
+                id: "\(idPrefix):\(StableHash.sha256Hex(of: hit.text).prefix(10))",
+                provider: "LRCLIB",
+                label: "LRCLIB · \(hit.title)\(artistTag)\(durTag)",
+                formatRaw: parsed.format.rawValue,
+                text: hit.text,
+                isWordSynced: wordSynced,
+                hasTranslation: false,
+                priority: (wordSynced ? 88 : (parsed.isSynced ? 64 : 18)) - min(idx, 5)
+            )
+        }
+    }
+
+    // MARK: Parallel Lyrics Waterfall (lrc.red, LyricsPlus, LrcApi, SimpMusic, BetterLyrics, Portato QQ, AMLL, Unison, Paxsenix, NetEase, Zing MP3, Lyricify, LRCLIB, KuGou, QQ, Legato, Lyrics.ovh, MusicFree Plugins)
     static func resolveTrackLyrics(
         title: String,
         artist: String?,
@@ -5492,154 +6509,210 @@ enum MeineMusicUpstreamEngine {
     ) async -> [MeineResolvedLyricCandidate] {
         let payload = trackURL.flatMap(parseTrackURL)
         let neSongID: String? = (payload?.pluginKey == "netease-native" || payload?.platform == "wy") ? payload?.trackID : nil
+        let rawTrimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedArtistStr = MeineNativeMusicEngine.cleanArtistForLyrics(artist)
+        let cleanedArtist: String? = cleanedArtistStr.isEmpty ? nil : cleanedArtistStr
 
-        // Stage 1 (Fast Parallel): Owning Plugin getLyric + LrcApi Apple Syllable TTML + Paxsenix + Boidu + LRCMux + NetEase YRC+tlyric + LRCLIB
-        var stage1: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
-            // 1a) Owning MusicFree plugin `getLyric`
-            if let payload, payload.engine == .musicfree, let scriptURL = payload.scriptURL, let rawJSON = payload.rawItemJSON {
+        let stage2Targets = orderedMusicFreeLyricsTargets(
+            installedUpstreams: installedUpstreams,
+            builtInDefaults: defaultBuiltInLyricsAPIs,
+            cap: includeAllStages ? 30 : 10
+        )
+
+        func addStage1Tasks(to group: inout TaskGroup<[MeineResolvedLyricCandidate]>, qTitle: String, qArtist: String?, includeOwner: Bool) {
+            if includeOwner, let payload, payload.engine == .musicfree, let scriptURL = payload.scriptURL, let rawJSON = payload.rawItemJSON {
                 group.addTask {
-                    await fetchMusicFreePluginLyric(pluginKey: payload.pluginKey, label: payload.pluginKey, scriptURL: scriptURL, rawItemJSON: rawJSON)
-                }
-            }
-            // 1a-2) LrcApi (`api.lrc.cx`) Official Apple Music Word-Synced Syllable TTML + Synced LRC (V-Pop & Global)
-            group.addTask {
-                await MeineNativeMusicEngine.fetchLrcCxAppleTTMLAndLRC(title: title, artist: artist, durationSec: duration)
-            }
-            // 1b) Paxsenix Apple Music Syllable TTML (with 450ms 503 retry)
-            group.addTask {
-                await MeineNativeMusicEngine.fetchPaxsenixAppleTTML(title: title, artist: artist, duration: duration)
-            }
-            // 1c) NetEase YRC + tlyric bilingual TTML
-            group.addTask {
-                await MeineNativeMusicEngine.fetchNetEaseYRCWithTranslation(songID: neSongID, title: title, artist: artist, duration: duration)
-            }
-            // 1f) LRCLIB synced LRC (with automatic cleaned-title fallback for Official MV / Remix / feat. suffixes)
-            group.addTask {
-                var fetched = await LyricsAPIResolver.fetchFromLRCLIB(title: title, artist: artist, album: album, duration: duration)
-                if fetched == nil {
-                    let cleanT = MeineNativeMusicEngine.stripTrackNoise(title)
-                    let primaryArtist = artist?
-                        .components(separatedBy: CharacterSet(charactersIn: "&,/×"))
-                        .first?
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if cleanT != title || primaryArtist != artist {
-                        fetched = await LyricsAPIResolver.fetchFromLRCLIB(title: cleanT, artist: primaryArtist, album: nil, duration: duration)
+                    if let c = await fetchMusicFreePluginLyric(pluginKey: payload.pluginKey, label: payload.pluginKey, scriptURL: scriptURL, rawItemJSON: rawJSON, trackDuration: duration) {
+                        return [c]
                     }
+                    return []
                 }
-                guard let text = fetched else { return nil }
-                let parsed = LyricParser.parseWithMode(text)
-                guard LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
-                    return nil
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchLRCRedCandidates(title: qTitle, artist: qArtist, duration: duration)
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchLyricsPlusKPoe(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
                 }
-                return MeineResolvedLyricCandidate(
-                    id: "lrclib:\(StableHash.sha256Hex(of: title + (artist ?? "")).prefix(10))",
-                    provider: "LRCLIB",
-                    label: parsed.syncMode == .wordSynced ? "LRCLIB · Từng chữ" : (parsed.isSynced ? "LRCLIB · Đồng bộ (LRC)" : "LRCLIB · Văn bản"),
-                    formatRaw: parsed.format.rawValue,
-                    text: text,
-                    isWordSynced: parsed.syncMode == .wordSynced,
-                    hasTranslation: false,
-                    priority: parsed.syncMode == .wordSynced ? 85 : (parsed.isSynced ? 60 : 18)
+                return []
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchLrcCxCandidates(title: qTitle, artist: qArtist, durationSec: duration, maxResults: 4)
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchSimpMusicCandidates(title: qTitle, artist: qArtist, duration: duration)
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchBoiduAppleTTML(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchBetterLyricsPortatoQRC(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchAMLLTTML(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchUnisonLyrics(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchPaxsenixAppleTTML(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchNetEaseCandidates(songID: includeOwner ? neSongID : nil, title: qTitle, artist: qArtist, duration: duration, maxSongs: 2)
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchZingMP3Lyrics(title: qTitle, artist: qArtist, duration: duration)
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchLyricifyLyrics(title: qTitle, artist: qArtist, duration: duration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                let cleanT = MeineNativeMusicEngine.stripTrackNoise(qTitle)
+                let primaryA = MeineNativeMusicEngine.primaryArtistForLyrics(qArtist)
+                var hits = await LyricsAPIResolver.fetchMultiFromLRCLIB(
+                    title: cleanT.isEmpty ? qTitle : cleanT,
+                    artist: qArtist,
+                    album: album,
+                    duration: duration,
+                    maxSynced: 5,
+                    bypassCache: includeAllStages
                 )
+                if hits.isEmpty && (cleanT != qTitle || (!primaryA.isEmpty && primaryA != qArtist)) {
+                    hits = await LyricsAPIResolver.fetchMultiFromLRCLIB(
+                        title: cleanT.isEmpty ? qTitle : cleanT,
+                        artist: primaryA.isEmpty ? nil : primaryA,
+                        album: nil,
+                        duration: duration,
+                        maxSynced: 5,
+                        bypassCache: includeAllStages
+                    )
+                }
+                if hits.isEmpty && !cleanT.isEmpty && cleanT != qTitle {
+                    hits = await LyricsAPIResolver.fetchMultiFromLRCLIB(
+                        title: qTitle,
+                        artist: qArtist,
+                        album: nil,
+                        duration: duration,
+                        maxSynced: 5,
+                        bypassCache: includeAllStages
+                    )
+                }
+                return mapLRCLIBHitsToCandidates(hits, idPrefix: "lrclib")
             }
-
-            var out: [MeineResolvedLyricCandidate] = []
-            for await cand in group {
-                if let cand { out.append(cand) }
-            }
-            return out
         }
 
-        // Stage 2: Runs automatically if Stage 1 had no word-synced lyrics, OR always when `includeAllStages == true` (manual API picker!)
-        let hasWordSynced = stage1.contains(where: \.isWordSynced)
-        if includeAllStages || !hasWordSynced {
-            let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
-            let autoWiredLyricsAPIs: [(key: String, name: String, scriptURL: String)] = [
-                ("mf_lrc_apple_ttml", "LrcApi · Apple Syllable TTML", "\(lyricsBase)/mf_lrc_apple_ttml.js"),
-                ("mf_lrc_vpop", "V-Pop Lyrics · Nhạc Việt", "\(lyricsBase)/mf_lrc_vpop.js"),
-                ("mf_lrc_lrclib", "LRCLIB · Synced LRC", "\(lyricsBase)/mf_lrc_lrclib.js"),
-                ("mf_lrc_qqmusic", "QQ Music · Song Ngữ & LRC", "\(lyricsBase)/mf_lrc_qqmusic.js"),
-                ("mf_lrc_kugou_pro", "KuGou Pro · Synced LRC", "\(lyricsBase)/mf_lrc_kugou_pro.js"),
-                ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
-                ("mf_lrcmux", "LrcMux (Word-Synced)", "\(lyricsBase)/mf_lrcmux.js"),
-                ("mf_megalobiz", "Megalobiz LRC (Quốc tế)", "\(lyricsBase)/mf_megalobiz.js"),
-                ("mf_lrc_lyricsovh", "Lyrics.ovh · US-UK & Global", "\(lyricsBase)/mf_lrc_lyricsovh.js"),
-                ("mf_lrc_xiaogou", "XiaoGou Lyrics API", "\(lyricsBase)/mf_lrc_xiaogou.js"),
-                ("mf_lrc_xiaoyun", "XiaoYun Lyrics API", "\(lyricsBase)/mf_lrc_xiaoyun.js"),
-                ("mf_lrc_migu", "MiGu Lyrics API", "\(lyricsBase)/mf_lrc_migu.js"),
-                ("mf_lrc_qishui", "QiShui Lyrics API", "\(lyricsBase)/mf_lrc_qishui.js"),
-                ("mf_lrc_streetvoice", "StreetVoice Lyrics API", "\(lyricsBase)/mf_lrc_streetvoice.js"),
-                ("mf_lrc_zongzi", "ZongZi Lyrics API", "\(lyricsBase)/mf_lrc_zongzi.js"),
-                ("mf_lrc_wangyi", "WangYi Lyrics API", "\(lyricsBase)/mf_lrc_wangyi.js"),
-                ("mf_lrc_udio", "Udio Lyrics API", "\(lyricsBase)/mf_lrc_udio.js"),
-                ("mf_geciwang", "GeciWang Lyrics (歌词网)", "\(lyricsBase)/mf_geciwang.js"),
-                ("mf_geciqianxun", "GeciQianXun Lyrics (歌词千寻)", "\(lyricsBase)/mf_geciqianxun.js")
-            ]
-
-            var seenLyricsKeys: Set<String> = []
-            var stage2Targets: [(key: String, name: String, scriptURL: String)] = []
-            for api in autoWiredLyricsAPIs {
-                if seenLyricsKeys.insert(api.key).inserted {
-                    stage2Targets.append(api)
+        func addStage2Tasks(to group: inout TaskGroup<[MeineResolvedLyricCandidate]>) {
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchKuGouKRC(title: title, artist: cleanedArtist, duration: duration) {
+                    return [c]
                 }
+                return []
             }
-            for u in installedUpstreams where u.enabled && u.kind == .meineMusic {
-                let eng = (u.config["engine"]?.string ?? "").lowercased()
-                let role = (u.config["role"]?.string ?? "").lowercased()
-                let sURL = u.config["scriptURL"]?.string ?? ""
-                let key = u.config["key"]?.string ?? u.id
-                if eng == "musicfree" && (role == "lyrics" || role == "hybrid") && !sURL.isEmpty && seenLyricsKeys.insert(key).inserted {
-                    stage2Targets.append((key, u.name ?? u.config["name"]?.string ?? key, sURL))
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchQQMusicQRC(title: title, artist: cleanedArtist, durationSec: duration) {
+                    return [c]
                 }
+                return []
             }
-            let cappedTargets = Array(stage2Targets.prefix(includeAllStages ? 19 : 6))
-
-            let stage2: [MeineResolvedLyricCandidate] = await withTaskGroup(of: MeineResolvedLyricCandidate?.self) { group in
-                group.addTask {
-                    await MeineNativeMusicEngine.fetchKuGouKRC(title: title, artist: artist, duration: duration)
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchBetterLyricsLegatoLRC(title: title, artist: cleanedArtist, duration: duration) {
+                    return [c]
                 }
-                group.addTask {
-                    await MeineNativeMusicEngine.fetchQQMusicQRC(title: title, artist: artist, durationSec: duration)
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchLyricsOvhPlain(title: title, artist: cleanedArtist) {
+                    return [c]
                 }
+                return []
+            }
+            for lp in stage2Targets {
                 group.addTask {
-                    await MeineNativeMusicEngine.fetchLyricsOvhPlain(title: title, artist: artist)
-                }
-                for lp in cappedTargets {
-                    group.addTask {
-                        await searchAndFetchMusicFreeLyricPlugin(pluginKey: lp.key, pluginName: lp.name, scriptURL: lp.scriptURL, title: title, artist: artist, duration: duration)
+                    if let c = await searchAndFetchMusicFreeLyricPlugin(pluginKey: lp.key, pluginName: lp.name, scriptURL: lp.scriptURL, title: title, artist: cleanedArtist, duration: duration) {
+                        return [c]
                     }
+                    return []
                 }
+            }
+        }
+
+        var collected: [MeineResolvedLyricCandidate] = []
+        if includeAllStages {
+            // Manual picker / full scan: gather ALL Stage 1 & Stage 2 providers concurrently (never skip on 1 hit!).
+            collected = await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
+                addStage1Tasks(to: &group, qTitle: rawTrimmedTitle, qArtist: cleanedArtist, includeOwner: true)
+                addStage2Tasks(to: &group)
                 var out: [MeineResolvedLyricCandidate] = []
-                for await cand in group {
-                    if let cand { out.append(cand) }
+                for await batch in group {
+                    out.append(contentsOf: batch)
                 }
                 return out
             }
-            stage1.append(contentsOf: stage2)
+        } else {
+            collected = await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
+                addStage1Tasks(to: &group, qTitle: rawTrimmedTitle, qArtist: cleanedArtist, includeOwner: true)
+                var out: [MeineResolvedLyricCandidate] = []
+                for await batch in group {
+                    out.append(contentsOf: batch)
+                }
+                return out
+            }
         }
 
-        // Deduplicate by text hash, enforce universal timing-sanity filter, and rank highest-fidelity synced first!
-        var seen: Set<String> = []
-        let unique = stage1.filter { cand in
-            let trimmed = cand.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
-            let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
-            let parsed = LyricParser.parseWithMode(trimmed, formatHint: hint)
-            guard LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) else {
-                return false
+        // Diacritic-folded fallback when Vietnamese track returns 0 hits in Stage 1.
+        if collected.isEmpty && MeineNativeMusicEngine.containsVietnameseDiacritics(rawTrimmedTitle + " " + cleanedArtistStr) {
+            let foldedTitle = MeineNativeMusicEngine.foldVietnameseDiacritics(rawTrimmedTitle)
+            let foldedArtistStr = MeineNativeMusicEngine.foldVietnameseDiacritics(cleanedArtistStr)
+            let foldedArtist: String? = foldedArtistStr.isEmpty ? nil : foldedArtistStr
+            if foldedTitle != rawTrimmedTitle || foldedArtist != cleanedArtist {
+                let foldedHits = await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
+                    addStage1Tasks(to: &group, qTitle: foldedTitle, qArtist: foldedArtist, includeOwner: false)
+                    var out: [MeineResolvedLyricCandidate] = []
+                    for await batch in group {
+                        out.append(contentsOf: batch)
+                    }
+                    return out
+                }
+                collected.append(contentsOf: foldedHits)
             }
-            let h = StableHash.sha256Hex(of: trimmed)
-            return seen.insert(h).inserted
         }
-        return unique.sorted { lhs, rhs in
-            if lhs.isWordSynced != rhs.isWordSynced { return lhs.isWordSynced }
-            if lhs.hasTranslation != rhs.hasTranslation { return lhs.hasTranslation }
-            return lhs.priority > rhs.priority
+
+        // Stage 2 for background playback when Stage 1 had no word-synced result.
+        if !includeAllStages && !collected.contains(where: \.isWordSynced) {
+            let stage2 = await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
+                addStage2Tasks(to: &group)
+                var out: [MeineResolvedLyricCandidate] = []
+                for await batch in group {
+                    out.append(contentsOf: batch)
+                }
+                return out
+            }
+            collected.append(contentsOf: stage2)
         }
+
+        return dedupeAndRankLyricsCandidates(collected, duration: duration, enforceTiming: true)
     }
 
-    /// Manual custom-keyword search across the entire Kho Lyrics (LrcApi Apple TTML, LRCLIB catalog, NetEase YRC, QQ Music Song Ngữ, KuGou KRC, and active MusicFree Lyrics JS plugins).
-    /// Unlike automatic track matching, this never rejects results for missing artist or different duration, so any music source can search & attach lyrics freely.
+    /// Manual custom-keyword search across the entire Kho Lyrics (all native 2026 APIs + MusicFree Lyrics JS plugins).
     static func searchLyricsByCustomQuery(
         query: String,
         installedUpstreams: [UpstreamDescriptor],
@@ -5648,106 +6721,146 @@ enum MeineMusicUpstreamEngine {
         let cleanQ = MeineNativeMusicEngine.stripTrackNoise(query)
         guard !cleanQ.isEmpty else { return [] }
 
-        let lyricsBase = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music"
-        var targets: [(key: String, name: String, scriptURL: String)] = [
-            ("mf_lrc_apple_ttml", "LrcApi · Apple Syllable TTML", "\(lyricsBase)/mf_lrc_apple_ttml.js"),
-            ("mf_lrc_vpop", "V-Pop Lyrics · Nhạc Việt", "\(lyricsBase)/mf_lrc_vpop.js"),
-            ("mf_lrc_lrclib", "LRCLIB · Synced LRC", "\(lyricsBase)/mf_lrc_lrclib.js"),
-            ("mf_lrc_qqmusic", "QQ Music · Song Ngữ & LRC", "\(lyricsBase)/mf_lrc_qqmusic.js"),
-            ("mf_lrc_kugou_pro", "KuGou Pro · Synced LRC", "\(lyricsBase)/mf_lrc_kugou_pro.js"),
-            ("mf_lrc_netease", "NetEase Lyrics API", "\(lyricsBase)/mf_lrc_netease.js"),
-            ("mf_lrc_lyricsovh", "Lyrics.ovh · US-UK & Global", "\(lyricsBase)/mf_lrc_lyricsovh.js"),
-            ("mf_lrc_xiaogou", "XiaoGou Lyrics API", "\(lyricsBase)/mf_lrc_xiaogou.js"),
-            ("mf_lrc_xiaoyun", "XiaoYun Lyrics API", "\(lyricsBase)/mf_lrc_xiaoyun.js")
-        ]
-        var seenKeys = Set(targets.map(\.key))
-        for u in installedUpstreams where u.enabled && u.kind == .meineMusic {
-            let eng = (u.config["engine"]?.string ?? "").lowercased()
-            let role = (u.config["role"]?.string ?? "").lowercased()
-            let sURL = u.config["scriptURL"]?.string ?? ""
-            let key = u.config["key"]?.string ?? u.id
-            if eng == "musicfree" && (role == "lyrics" || role == "hybrid") && !sURL.isEmpty && seenKeys.insert(key).inserted {
-                targets.append((key, u.name ?? u.config["name"]?.string ?? key, sURL))
-            }
-        }
-        let cappedTargets = Array(targets.prefix(10))
+        let dashParts = cleanQ.components(separatedBy: " - ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let qTitle = dashParts.first ?? cleanQ
+        let qArtistRaw = dashParts.count >= 2 ? dashParts.dropFirst().joined(separator: " ") : ""
+        let qArtistClean = MeineNativeMusicEngine.cleanArtistForLyrics(qArtistRaw)
+        let qArtist: String? = qArtistClean.isEmpty ? nil : qArtistClean
+
+        let cappedTargets = orderedMusicFreeLyricsTargets(
+            installedUpstreams: installedUpstreams,
+            builtInDefaults: defaultBuiltInLyricsAPIs,
+            cap: 18
+        )
 
         let rawResults: [MeineResolvedLyricCandidate] = await withTaskGroup(of: [MeineResolvedLyricCandidate].self) { group in
-            // 0) LrcApi multi-hit search (Apple Music Word-Synced TTML + Synced LRC)
             group.addTask {
                 await MeineNativeMusicEngine.searchLrcCxCatalog(query: cleanQ, limit: 6)
             }
-
-            // 1) LRCLIB multi-hit search
             group.addTask {
-                let hits = await LyricsAPIResolver.searchLRCLIBCatalog(query: cleanQ, limit: 8)
-                return hits.map { hit in
+                await MeineNativeMusicEngine.fetchLRCRedCandidates(title: qTitle, artist: qArtist, duration: trackDuration)
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchLyricsPlusKPoe(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchSimpMusicCandidates(title: qTitle, artist: qArtist, duration: trackDuration)
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchBoiduAppleTTML(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchBetterLyricsPortatoQRC(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchAMLLTTML(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchUnisonLyrics(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                await MeineNativeMusicEngine.fetchZingMP3Lyrics(title: qTitle, artist: qArtist, duration: trackDuration)
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchLyricifyLyrics(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                if let c = await MeineNativeMusicEngine.fetchPaxsenixAppleTTML(title: qTitle, artist: qArtist, duration: trackDuration) {
+                    return [c]
+                }
+                return []
+            }
+            group.addTask {
+                let hits = await LyricsAPIResolver.searchLRCLIBCatalog(query: cleanQ, limit: 10)
+                return hits.enumerated().map { idx, hit in
                     let parsed = LyricParser.parseWithMode(hit.text)
                     let artistTag = hit.artist.isEmpty ? "" : " — \(hit.artist)"
-                    let syncTag = parsed.syncMode == .wordSynced ? "Từng chữ" : (parsed.isSynced ? "Đồng bộ" : "Văn bản")
+                    let wordSynced = parsed.syncMode == .wordSynced
                     return MeineResolvedLyricCandidate(
                         id: "lrclib-q:\(StableHash.sha256Hex(of: hit.text).prefix(10))",
                         provider: "LRCLIB",
-                        label: "LRCLIB · \(hit.title)\(artistTag) · \(syncTag)",
+                        label: "LRCLIB · \(hit.title)\(artistTag)",
                         formatRaw: parsed.format.rawValue,
                         text: hit.text,
-                        isWordSynced: parsed.syncMode == .wordSynced,
+                        isWordSynced: wordSynced,
                         hasTranslation: false,
-                        priority: parsed.syncMode == .wordSynced ? 88 : (parsed.isSynced ? 64 : 20)
+                        priority: (wordSynced ? 86 : (parsed.isSynced ? 62 : 20)) - min(idx, 5)
                     )
                 }
             }
-
-            // 2) NetEase YRC + translation search (top 3 songs)
             group.addTask {
                 let hits = await MeineNativeMusicEngine.searchNetEaseRaw(query: cleanQ, limit: 3)
                 var out: [MeineResolvedLyricCandidate] = []
-                for h in hits {
-                    if var cand = await MeineNativeMusicEngine.fetchNetEaseYRCWithTranslation(songID: h.id, title: h.title, artist: h.artist, duration: nil) {
-                        let artistTag = h.artist.isEmpty ? "" : " — \(h.artist)"
-                        cand.label = "NetEase · \(h.title)\(artistTag) · \(cand.isWordSynced ? "Từng chữ" : "Đồng bộ")"
-                        out.append(cand)
-                    }
+                for (idx, h) in hits.enumerated() {
+                    let batch = await MeineNativeMusicEngine.fetchNetEaseLyricsForSongID(h.id, titleHint: h.title, artistHint: h.artist, duration: nil, rankOffset: idx * 2)
+                    out.append(contentsOf: batch)
                 }
                 return out
             }
-
-            // 3) KuGou KRC 2-step search + QQ Music Bilingual search
             group.addTask {
-                if let cand = await MeineNativeMusicEngine.fetchKuGouKRC(title: cleanQ, artist: nil, duration: trackDuration) {
+                if let cand = await MeineNativeMusicEngine.fetchKuGouKRC(title: qTitle, artist: qArtist, duration: trackDuration) {
                     return [cand]
                 }
                 return []
             }
             group.addTask {
-                if let cand = await MeineNativeMusicEngine.fetchQQMusicQRC(title: cleanQ, artist: nil, durationSec: trackDuration) {
+                if let cand = await MeineNativeMusicEngine.fetchQQMusicQRC(title: qTitle, artist: qArtist, durationSec: trackDuration) {
+                    return [cand]
+                }
+                return []
+            }
+            group.addTask {
+                if let cand = await MeineNativeMusicEngine.fetchLyricsOvhPlain(title: qTitle, artist: qArtist) {
                     return [cand]
                 }
                 return []
             }
 
-            // 4) MusicFree Lyrics JS plugins (relaxed match for manual query)
+            // MusicFree Lyrics JS plugins (relaxed match for manual query; NetEase/WangYi uses type="music" first)
             for lp in cappedTargets {
                 group.addTask {
                     guard let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: lp.scriptURL) else { return [] }
-                    let lyricSearch = await MusicFreeJSRuntime.shared.invoke(
+                    let musicFirst = preferMusicFirstForLyricsPlugin(key: lp.key, name: lp.name)
+                    let primaryType = musicFirst ? "music" : "lyric"
+                    let fallbackType = musicFirst ? "lyric" : "music"
+                    let primaryRes = await MusicFreeJSRuntime.shared.invoke(
                         pluginKey: lp.key,
                         script: loaded.script,
                         scriptHash: loaded.sha256Hash,
                         method: "search",
-                        args: [.string(cleanQ), .number(1), .string("lyric")],
+                        args: [.string(cleanQ), .number(1), .string(primaryType)],
                         budgetSeconds: 6.5
                     )
                     let searchRes: JSONValue?
-                    if let lyricSearch, !(lyricSearch["data"]?.array ?? lyricSearch.array ?? []).isEmpty {
-                        searchRes = lyricSearch
+                    if let primaryRes, !(primaryRes["data"]?.array ?? primaryRes.array ?? []).isEmpty {
+                        searchRes = primaryRes
                     } else {
                         searchRes = await MusicFreeJSRuntime.shared.invoke(
                             pluginKey: lp.key,
                             script: loaded.script,
                             scriptHash: loaded.sha256Hash,
                             method: "search",
-                            args: [.string(cleanQ), .number(1), .string("music")],
+                            args: [.string(cleanQ), .number(1), .string(fallbackType)],
                             budgetSeconds: 6.5
                         )
                     }
@@ -5781,20 +6894,7 @@ enum MeineMusicUpstreamEngine {
             return collected
         }
 
-        var seenHashes: Set<String> = []
-        let unique = rawResults.filter { cand in
-            let trimmed = cand.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
-            let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
-            let parsed = LyricParser.parseWithMode(trimmed, formatHint: hint)
-            guard !parsed.lines.isEmpty else { return false }
-            return seenHashes.insert(StableHash.sha256Hex(of: trimmed)).inserted
-        }
-        return unique.sorted { lhs, rhs in
-            if lhs.isWordSynced != rhs.isWordSynced { return lhs.isWordSynced }
-            if lhs.hasTranslation != rhs.hasTranslation { return lhs.hasTranslation }
-            return lhs.priority > rhs.priority
-        }
+        return dedupeAndRankLyricsCandidates(rawResults, duration: nil, enforceTiming: false)
     }
 
     private static func fetchMusicFreePluginLyric(
@@ -5821,7 +6921,7 @@ enum MeineMusicUpstreamEngine {
         return MeineResolvedLyricCandidate(
             id: "mf-lyric:\(pluginKey):\(StableHash.sha256Hex(of: rawLrc).prefix(8))",
             provider: label,
-            label: "\(label) · \(parsed.syncMode == .wordSynced ? "Từng chữ" : (parsed.isSynced ? "Đồng bộ" : "Văn bản"))",
+            label: label,
             formatRaw: parsed.format.rawValue,
             text: combined,
             isWordSynced: parsed.syncMode == .wordSynced,
@@ -5840,54 +6940,60 @@ enum MeineMusicUpstreamEngine {
     ) async -> MeineResolvedLyricCandidate? {
         guard let loaded = await MusicFreeJSRuntime.shared.loadScriptWithHash(from: scriptURL) else { return nil }
         let cleanTitle = MeineNativeMusicEngine.stripTrackNoise(title)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let q = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
-        guard !q.isEmpty else { return nil }
-        let lyricSearch = await MusicFreeJSRuntime.shared.invoke(
-            pluginKey: pluginKey,
-            script: loaded.script,
-            scriptHash: loaded.sha256Hash,
-            method: "search",
-            args: [.string(q), .number(1), .string("lyric")],
-            budgetSeconds: 6.5
-        )
-        let searchRes: JSONValue?
-        if let lyricSearch, !(lyricSearch["data"]?.array ?? lyricSearch.array ?? []).isEmpty {
-            searchRes = lyricSearch
-        } else {
-            searchRes = await MusicFreeJSRuntime.shared.invoke(
-                pluginKey: pluginKey,
-                script: loaded.script,
-                scriptHash: loaded.sha256Hash,
-                method: "search",
-                args: [.string(q), .number(1), .string("music")],
-                budgetSeconds: 6.5
-            )
-        }
-        guard let searchRes,
-              let rows = (searchRes["data"]?.array ?? searchRes.array),
-              !rows.isEmpty else { return nil }
+        let cleanArtist = MeineNativeMusicEngine.cleanArtistForLyrics(artist)
+        guard !cleanTitle.isEmpty else { return nil }
 
-        // STRICT artist + title + duration scoring across all plugin search hits (never grab `.first` blindly!)
-        var bestRow: (score: Double, row: JSONValue)? = nil
-        for row in rows.prefix(8) {
-            let rTitle = (row["title"]?.string ?? row["name"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let rArtist = (row["artist"]?.string ?? row["singer"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            var rDur = row["duration"]?.double
-            if let d = rDur, d > 36000 { rDur = d / 1000.0 }
-            guard let score = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
-                targetTitle: title,
-                targetArtist: cleanArtist,
-                targetDuration: duration,
-                candidateTitle: rTitle,
-                candidateArtist: rArtist,
-                candidateDuration: rDur
-            ) else { continue }
-            if bestRow == nil || score > bestRow!.score {
-                bestRow = (score, row)
+        let musicFirst = preferMusicFirstForLyricsPlugin(key: pluginKey, name: pluginName)
+        let typeOrder = musicFirst ? ["music", "lyric"] : ["lyric", "music"]
+        let queryVariants: [String] = {
+            if cleanArtist.isEmpty { return [cleanTitle] }
+            let dashQ = "\(cleanTitle) - \(cleanArtist)"
+            let spaceQ = "\(cleanTitle) \(cleanArtist)"
+            return musicFirst ? [spaceQ, cleanTitle] : [dashQ, cleanTitle, spaceQ]
+        }()
+
+        func scoreBestRow(from rows: [JSONValue]) -> JSONValue? {
+            var bestRow: (score: Double, row: JSONValue)? = nil
+            for row in rows.prefix(12) {
+                let rTitle = (row["title"]?.string ?? row["name"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rArtist = (row["artist"]?.string ?? row["singer"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                var rDur = row["duration"]?.double
+                if let d = rDur, d > 36000 { rDur = d / 1000.0 }
+                guard let score = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+                    targetTitle: title,
+                    targetArtist: cleanArtist,
+                    targetDuration: duration,
+                    candidateTitle: rTitle,
+                    candidateArtist: rArtist,
+                    candidateDuration: rDur
+                ) else { continue }
+                if bestRow == nil || score > bestRow!.score {
+                    bestRow = (score, row)
+                }
+            }
+            return bestRow?.row
+        }
+
+        var matched: JSONValue? = nil
+        outer: for q in queryVariants {
+            for searchType in typeOrder {
+                guard let res = await MusicFreeJSRuntime.shared.invoke(
+                    pluginKey: pluginKey,
+                    script: loaded.script,
+                    scriptHash: loaded.sha256Hash,
+                    method: "search",
+                    args: [.string(q), .number(1), .string(searchType)],
+                    budgetSeconds: 6.5
+                ) else { continue }
+                let rows = res["data"]?.array ?? res.array ?? []
+                if rows.isEmpty { continue }
+                if let best = scoreBestRow(from: rows) {
+                    matched = best
+                    break outer
+                }
             }
         }
-        guard let matched = bestRow?.row,
+        guard let matched,
               let matchedObj = matched.toSwiftFoundationObject(),
               let rawData = try? JSONSerialization.data(withJSONObject: matchedObj),
               let rawJSON = String(data: rawData, encoding: .utf8) else { return nil }

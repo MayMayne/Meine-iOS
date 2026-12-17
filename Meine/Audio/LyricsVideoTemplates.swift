@@ -109,6 +109,18 @@ enum LyricsVideoTextFillMode: String, CaseIterable, Identifiable, Codable, Senda
     case videoInText
     case slicedBand
     case echoCopy
+    case linearGradient
+    case verticalGradient
+    case metallicGold
+    case chromeSilver
+    case rainbowGradient
+    case neonTube
+    case extrude3D
+    case doubleOutline
+    case glitchRGB
+    case retroShadow
+    case stickerCutout
+    case halftone
 
     var id: String { rawValue }
     var title: String {
@@ -120,6 +132,18 @@ enum LyricsVideoTextFillMode: String, CaseIterable, Identifiable, Codable, Senda
         case .videoInText: return "Ảnh trong chữ"
         case .slicedBand: return "Cắt dải màu"
         case .echoCopy: return "Nhân đôi bóng"
+        case .linearGradient: return "Gradient chéo"
+        case .verticalGradient: return "Gradient dọc"
+        case .metallicGold: return "Vàng kim"
+        case .chromeSilver: return "Bạc chrome"
+        case .rainbowGradient: return "Cầu vồng"
+        case .neonTube: return "Ống neon"
+        case .extrude3D: return "Khối 3D"
+        case .doubleOutline: return "Viền kép"
+        case .glitchRGB: return "Glitch RGB"
+        case .retroShadow: return "Bóng cứng"
+        case .stickerCutout: return "Sticker viền"
+        case .halftone: return "Chấm bi"
         }
     }
 }
@@ -217,6 +241,7 @@ enum LyricsVideoCanvasTarget: String, CaseIterable, Identifiable, Sendable {
     case lyrics
     case playerWidget
     case visualizer
+    case overlay
 
     var id: String { rawValue }
     var title: String {
@@ -224,6 +249,7 @@ enum LyricsVideoCanvasTarget: String, CaseIterable, Identifiable, Sendable {
         case .lyrics: return "Lời"
         case .playerWidget: return "Hình phát"
         case .visualizer: return "Sóng nhạc"
+        case .overlay: return "Nhãn"
         }
     }
     var symbol: String {
@@ -231,8 +257,319 @@ enum LyricsVideoCanvasTarget: String, CaseIterable, Identifiable, Sendable {
         case .lyrics: return "textformat"
         case .playerWidget: return "opticaldisc"
         case .visualizer: return "waveform"
+        case .overlay: return "tag.fill"
         }
     }
+}
+
+// MARK: - Text Labels, Floating Overlays, Exit Styles, Codec & 18 Text Effect Presets (v5.62)
+
+enum LyricsVideoTextLabelShape: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case roundedPill
+    case roundedBox
+    case sharpCinema
+    case speechBubble
+    case tapeStrip
+    case underlineBar
+    case frostedGlass
+    case neonFrame
+    case brutalistOffset
+    case highlighter
+    case bracketFrame
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Không"
+        case .roundedPill: return "Viên thuốc"
+        case .roundedBox: return "Hộp bo"
+        case .sharpCinema: return "Hộp vuông"
+        case .speechBubble: return "Thoại"
+        case .tapeStrip: return "Băng dính"
+        case .underlineBar: return "Gạch chân"
+        case .frostedGlass: return "Kính mờ"
+        case .neonFrame: return "Khung neon"
+        case .brutalistOffset: return "Bóng khối"
+        case .highlighter: return "Dạ quang"
+        case .bracketFrame: return "Khung ngoặc"
+        }
+    }
+}
+
+struct LyricsVideoTextLabelStyle: Codable, Hashable, Equatable, Sendable {
+    var shape: LyricsVideoTextLabelShape = .none
+    var fillColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 1)
+    var opacity: Double = 0.72
+    var borderColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 1, g: 1, b: 1, a: 0.45)
+    var borderWidth: Double = 0
+    var cornerRadius: Double = 14
+    var paddingX: Double = 18
+    var paddingY: Double = 10
+    var perWord: Bool = false
+    var shadowEnabled: Bool = true
+}
+
+enum LyricsVideoBadgePreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case pill
+    case liveDot
+    case tagSticker
+    case nowPlaying
+    case verified
+    case vietsubStamp
+    case dateStamp
+    case ribbon
+    case neonTag
+    case glassChip
+    case outlineBox
+    case tape
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .pill: return "Viên thuốc"
+        case .liveDot: return "Chấm REC"
+        case .tagSticker: return "Thẻ giá"
+        case .nowPlaying: return "Đang phát"
+        case .verified: return "Tích xanh"
+        case .vietsubStamp: return "Con dấu"
+        case .dateStamp: return "Ngày VHS"
+        case .ribbon: return "Ruy băng"
+        case .neonTag: return "Thẻ neon"
+        case .glassChip: return "Kính mờ"
+        case .outlineBox: return "Viền mảnh"
+        case .tape: return "Băng dính"
+        }
+    }
+}
+
+enum LyricsVideoOverlayAnimation: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case float
+    case pulse
+    case wobble
+    case spin
+    case beatPop
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Tĩnh"
+        case .float: return "Lơ lửng"
+        case .pulse: return "Nhịp thở"
+        case .wobble: return "Lắc nhẹ"
+        case .spin: return "Xoay tròn"
+        case .beatPop: return "Nảy nhịp"
+        }
+    }
+}
+
+enum LyricsVideoOverlayKind: Codable, Hashable, Equatable, Sendable {
+    case emoji(String)
+    case textBadge(text: String, subtitle: String?, style: LyricsVideoBadgePreset)
+    case symbol(String)
+}
+
+struct LyricsVideoOverlayItem: Identifiable, Codable, Hashable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var kind: LyricsVideoOverlayKind
+    var x: Double = 0.0
+    var y: Double = -0.32
+    var scale: Double = 1.0
+    var rotationDeg: Double = 0.0
+    var opacity: Double = 1.0
+    var zIndex: Int = 0
+    var bgColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 0.08, g: 0.08, b: 0.12, a: 0.86)
+    var fgColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 1, g: 1, b: 1, a: 1)
+    var borderColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 1, g: 1, b: 1, a: 0.28)
+    var fontChoice: String = "BeVietnamPro-Bold"
+    var animation: LyricsVideoOverlayAnimation = .none
+    var startTime: Double? = nil
+    var endTime: Double? = nil
+}
+
+enum LyricsVideoExitStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case fadeOut
+    case slideLeft
+    case slideDown
+    case zoomOut
+    case blurFade
+    case scaleShrink
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "Tắt"
+        case .fadeOut: return "Mờ dần"
+        case .slideLeft: return "Trượt trái"
+        case .slideDown: return "Trượt xuống"
+        case .zoomOut: return "Phóng tan"
+        case .blurFade: return "Nhòe tan"
+        case .scaleShrink: return "Thu nhỏ"
+        }
+    }
+}
+
+enum LyricsVideoCodec: String, CaseIterable, Identifiable, Codable, Sendable {
+    case h264
+    case hevc
+
+    var id: String { rawValue }
+    var title: String { self == .h264 ? "H.264" : "HEVC" }
+}
+
+struct LyricsVideoTextEffectPreset: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let previewBG: LyricsVideoRGBA
+    let previewFG: LyricsVideoRGBA
+    let previewAccent: LyricsVideoRGBA
+    private let configure: @Sendable (inout LyricsVideoProject) -> Void
+
+    init(
+        id: String,
+        name: String,
+        previewBG: LyricsVideoRGBA,
+        previewFG: LyricsVideoRGBA,
+        previewAccent: LyricsVideoRGBA,
+        configure: @escaping @Sendable (inout LyricsVideoProject) -> Void
+    ) {
+        self.id = id
+        self.name = name
+        self.previewBG = previewBG
+        self.previewFG = previewFG
+        self.previewAccent = previewAccent
+        self.configure = configure
+    }
+
+    func apply(to project: inout LyricsVideoProject) {
+        project.textFillMode = .solid
+        project.glowRadius = 0
+        project.glowColor = LyricsVideoRGBA(hex: "#FFFFFF", alpha: 0.0)
+        project.glowIntensity = 1.0
+        project.baseFont.strokeWidth = 0
+        project.baseFont.shadowRadius = 6
+        project.strokeColor = LyricsVideoRGBA(hex: "#000000")
+        project.shadowColor = LyricsVideoRGBA(hex: "#000000", alpha: 0.65)
+        project.shadowOffsetX = 0
+        project.shadowOffsetY = 3
+        project.outerStrokeWidth = 0
+        project.outerStrokeColor = LyricsVideoRGBA(r: 0, g: 0, b: 0, a: 0.92)
+        project.extrudeDepth = 6
+        project.extrudeColor = LyricsVideoRGBA(r: 0.12, g: 0.12, b: 0.18, a: 0.95)
+        project.gradientTextStart = LyricsVideoRGBA(r: 1.0, g: 0.45, b: 0.78, a: 1.0)
+        project.gradientTextEnd = LyricsVideoRGBA(r: 0.35, g: 0.85, b: 1.0, a: 1.0)
+        project.gradientAngleDeg = 90
+        project.textLabel = LyricsVideoTextLabelStyle()
+        configure(&project)
+    }
+
+    static let all: [LyricsVideoTextEffectPreset] = [
+        .init(id: "clean", name: "Gọn nhẹ", previewBG: .init(hex: "#18181B"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#94A3B8")) { p in
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.baseFont.shadowRadius = 6
+        },
+        .init(id: "capcut_pop", name: "CapCut Pop", previewBG: .init(hex: "#1F2937"), previewFG: .init(hex: "#FDE047"), previewAccent: .init(hex: "#000000")) { p in
+            p.activeColor = .init(hex: "#FDE047")
+            p.textFillMode = .doubleOutline
+            p.baseFont.strokeWidth = 2.8
+            p.strokeColor = .init(hex: "#000000")
+            p.outerStrokeWidth = 3.2
+            p.outerStrokeColor = .init(hex: "#FFFFFF")
+        },
+        .init(id: "neon_cyber", name: "Neon Cyber", previewBG: .init(hex: "#090B1A"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#22D3EE")) { p in
+            p.textFillMode = .neonTube
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.glowColor = .init(hex: "#22D3EE", alpha: 0.95)
+            p.glowRadius = 18
+            p.glowIntensity = 1.4
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .neonFrame, fillColor: .init(hex: "#020617"), opacity: 0.55, borderColor: .init(hex: "#22D3EE"), borderWidth: 2.0)
+        },
+        .init(id: "gold_metal", name: "Vàng Kim", previewBG: .init(hex: "#1C1406"), previewFG: .init(hex: "#FDE68A"), previewAccent: .init(hex: "#D97706")) { p in
+            p.textFillMode = .metallicGold
+            p.baseFont.strokeWidth = 1.4
+            p.baseFont.shadowRadius = 8
+        },
+        .init(id: "chrome", name: "Bạc Chrome", previewBG: .init(hex: "#111827"), previewFG: .init(hex: "#E2E8F0"), previewAccent: .init(hex: "#64748B")) { p in
+            p.textFillMode = .chromeSilver
+            p.baseFont.strokeWidth = 1.2
+            p.baseFont.shadowRadius = 8
+        },
+        .init(id: "vhs_glitch", name: "VHS Glitch", previewBG: .init(hex: "#0F0A1E"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#EC4899")) { p in
+            p.textFillMode = .glitchRGB
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.baseFont.shadowRadius = 0
+        },
+        .init(id: "cinema_sub", name: "Phụ đề Phim", previewBG: .init(hex: "#000000"), previewFG: .init(hex: "#FEF08A"), previewAccent: .init(hex: "#52525B")) { p in
+            p.activeColor = .init(hex: "#FEF08A")
+            p.baseFont.strokeWidth = 1.5
+            p.strokeColor = .init(hex: "#000000")
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .sharpCinema, fillColor: .init(hex: "#000000"), opacity: 0.68, cornerRadius: 0, paddingX: 20, paddingY: 8)
+        },
+        .init(id: "retro_3d", name: "3D Retro", previewBG: .init(hex: "#2B102F"), previewFG: .init(hex: "#FF7EB6"), previewAccent: .init(hex: "#311042")) { p in
+            p.textFillMode = .extrude3D
+            p.activeColor = .init(hex: "#FF7EB6")
+            p.extrudeDepth = 8
+            p.extrudeColor = .init(hex: "#311042")
+            p.baseFont.strokeWidth = 1.6
+            p.strokeColor = .init(hex: "#FFFFFF")
+        },
+        .init(id: "frosted", name: "Kính Mờ", previewBG: .init(hex: "#1E293B"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#CBD5E1")) { p in
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .frostedGlass, fillColor: .init(hex: "#FFFFFF"), opacity: 0.32, borderColor: .init(hex: "#FFFFFF", alpha: 0.45), borderWidth: 1.4, cornerRadius: 18)
+        },
+        .init(id: "sticker_cut", name: "Sticker Viền", previewBG: .init(hex: "#1F122B"), previewFG: .init(hex: "#FB7185"), previewAccent: .init(hex: "#FFFFFF")) { p in
+            p.textFillMode = .stickerCutout
+            p.activeColor = .init(hex: "#FB7185")
+            p.outerStrokeWidth = 4.5
+            p.outerStrokeColor = .init(hex: "#FFFFFF")
+        },
+        .init(id: "highlighter", name: "Bút Dạ Quang", previewBG: .init(hex: "#18181B"), previewFG: .init(hex: "#111827"), previewAccent: .init(hex: "#FDE047")) { p in
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .highlighter, fillColor: .init(hex: "#FACC15"), opacity: 0.85, paddingX: 14, paddingY: 8)
+        },
+        .init(id: "double_shadow", name: "Bóng Đôi", previewBG: .init(hex: "#0F172A"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#38BDF8")) { p in
+            p.textFillMode = .retroShadow
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.accentColor = .init(hex: "#38BDF8")
+            p.extrudeColor = .init(hex: "#0C4A6E")
+            p.shadowOffsetX = 6
+            p.shadowOffsetY = 6
+        },
+        .init(id: "rainbow", name: "Cầu Vồng", previewBG: .init(hex: "#141422"), previewFG: .init(hex: "#F472B6"), previewAccent: .init(hex: "#34D399")) { p in
+            p.textFillMode = .rainbowGradient
+            p.baseFont.strokeWidth = 1.6
+            p.strokeColor = .init(hex: "#000000")
+        },
+        .init(id: "magazine", name: "Tạp Chí", previewBG: .init(hex: "#F5F5F4"), previewFG: .init(hex: "#18181B"), previewAccent: .init(hex: "#E11D48")) { p in
+            p.activeColor = .init(hex: "#18181B")
+            p.baseFont.shadowRadius = 0
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .roundedBox, fillColor: .init(hex: "#FFFFFF"), opacity: 0.94, cornerRadius: 4, paddingX: 20, paddingY: 10)
+        },
+        .init(id: "tape", name: "Băng Dính", previewBG: .init(hex: "#292524"), previewFG: .init(hex: "#1C1917"), previewAccent: .init(hex: "#FDE68A")) { p in
+            p.activeColor = .init(hex: "#1C1917")
+            p.baseFont.shadowRadius = 0
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .tapeStrip, fillColor: .init(hex: "#FDE68A"), opacity: 0.92, paddingX: 22, paddingY: 10)
+        },
+        .init(id: "brackets", name: "Khung Ngoặc", previewBG: .init(hex: "#090D16"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#38BDF8")) { p in
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .bracketFrame, fillColor: .init(hex: "#000000"), opacity: 0.35, borderColor: .init(hex: "#38BDF8"), borderWidth: 2.6, paddingX: 22, paddingY: 12)
+        },
+        .init(id: "double_outline", name: "Viền Kép", previewBG: .init(hex: "#1E1B4B"), previewFG: .init(hex: "#FFFFFF"), previewAccent: .init(hex: "#A855F7")) { p in
+            p.textFillMode = .doubleOutline
+            p.activeColor = .init(hex: "#FFFFFF")
+            p.baseFont.strokeWidth = 2.4
+            p.strokeColor = .init(hex: "#A855F7")
+            p.outerStrokeWidth = 3.0
+            p.outerStrokeColor = .init(hex: "#0F172A")
+        },
+        .init(id: "brutalist", name: "Đổ Bóng Cứng", previewBG: .init(hex: "#111111"), previewFG: .init(hex: "#111111"), previewAccent: .init(hex: "#FB923C")) { p in
+            p.activeColor = .init(hex: "#111111")
+            p.baseFont.shadowRadius = 0
+            p.textLabel = LyricsVideoTextLabelStyle(shape: .brutalistOffset, fillColor: .init(hex: "#FB923C"), opacity: 1.0, borderColor: .init(hex: "#FFFFFF"), borderWidth: 2.4, paddingX: 18, paddingY: 10, shadowEnabled: false)
+        }
+    ]
 }
 
 struct LyricsVideoBatchSyncOptions: Equatable, Codable, Hashable, Sendable {
@@ -492,6 +829,18 @@ struct LyricsVideoTemplate: Identifiable, Sendable {
         p.stickerEmoji = ""
         p.audioMuffleEnabled = false
         p.stanzaExitEnabled = false
+        p.textLabel = LyricsVideoTextLabelStyle()
+        p.exitStyle = .none
+        p.gradientTextStart = LyricsVideoRGBA(r: 1.0, g: 0.45, b: 0.78, a: 1.0)
+        p.gradientTextEnd = LyricsVideoRGBA(r: 0.35, g: 0.85, b: 1.0, a: 1.0)
+        p.gradientAngleDeg = 90.0
+        p.shadowOffsetX = 0.0
+        p.shadowOffsetY = 3.0
+        p.outerStrokeWidth = 0.0
+        p.outerStrokeColor = LyricsVideoRGBA(r: 0.0, g: 0.0, b: 0.0, a: 0.92)
+        p.extrudeDepth = 6.0
+        p.extrudeColor = LyricsVideoRGBA(r: 0.12, g: 0.12, b: 0.18, a: 0.95)
+        p.glowIntensity = 1.0
     }
 
     static let all: [LyricsVideoTemplate] = [
@@ -907,7 +1256,7 @@ struct LyricsVideoTemplate: Identifiable, Sendable {
 
         // 17. R35 Diegetic UI / Kinetic Snap
         .init(
-            id: "r35_diegetic_snap", code: "R35", name: "Diegetic UI Snap", subtitle: "Bay trục Z · Ô đảo màu · Nhãn CC",
+            id: "r35_diegetic_snap", code: "R35", name: "UI Snap", subtitle: "Bay trục Z · Ô đảo màu · Nhãn CC",
             isShort: false, aspectLabel: "16:9", previewBGHex: "#0F172A", previewAccentHex: "#38BDF8", previewTextHex: "#FFFFFF", previewFontChoice: "SpaceGrotesk-Light"
         ) { p in
             resetStyleFields(&p)
@@ -930,7 +1279,7 @@ struct LyricsVideoTemplate: Identifiable, Sendable {
 
         // 18. Vietsub YouTube Full (from vietsub_youtube_patterns.md)
         .init(
-            id: "vietsub_youtube", code: "YT", name: "Vietsub YouTube", subtitle: "16:9 chuẩn kênh sub · Rõ nét · Dễ đọc",
+            id: "vietsub_youtube", code: "YT", name: "Vietsub YouTube", subtitle: "16:9 · Rõ nét",
             isShort: false, aspectLabel: "16:9", previewBGHex: "#10202C", previewAccentHex: "#FDE047", previewTextHex: "#FFFFFF", previewFontChoice: "BeVietnamPro-Bold"
         ) { p in
             resetStyleFields(&p)

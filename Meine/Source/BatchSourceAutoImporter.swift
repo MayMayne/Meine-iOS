@@ -1111,12 +1111,12 @@ final class ClipboardAutoImportCoordinator {
     func pasteAndImportManually(app: AppModel) async {
         app.loadPersisted()
         guard let raw = UIPasteboard.general.string else {
-            app.showHUD("Bộ nhớ tạm đang trống — hãy sao chép liên kết hoặc đoạn văn chứa nguồn trước", duration: 3.5)
+            app.showHUD("Bộ nhớ tạm trống", duration: 3.5)
             return
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            app.showHUD("Bộ nhớ tạm đang trống — hãy sao chép liên kết hoặc đoạn văn chứa nguồn trước", duration: 3.5)
+            app.showHUD("Bộ nhớ tạm trống", duration: 3.5)
             return
         }
 
@@ -2012,12 +2012,23 @@ enum BatchSourceAutoImporter {
         return .resolved(BatchResolvedManifestEntry(manifest: manifest))
     }
 
-    private static func buildMeineMusicBundleOutcome(from repo: MeineMusicRepoIndex) -> BatchSourceOutcome {
-        let installableEntries = repo.plugins.filter { $0.role != .lyrics }
-        let lyricsOnlyEntries = repo.plugins.filter { $0.role == .lyrics }
-
-        if installableEntries.isEmpty && !lyricsOnlyEntries.isEmpty {
-            return .lyricsIntegratedNote(repoName: repo.name, count: lyricsOnlyEntries.count)
+    static func buildMeineMusicBundleOutcome(from repo: MeineMusicRepoIndex) -> BatchSourceOutcome {
+        var seenKeys: Set<String> = []
+        var seenURLs: Set<String> = []
+        var installableEntries: [MeineMusicPluginEntry] = []
+        installableEntries.reserveCapacity(repo.plugins.count)
+        for entry in repo.plugins {
+            let normKey = entry.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normURL = (entry.resolvedScriptURL(repoRawBase: repo.rawBaseURL) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !normKey.isEmpty && !seenKeys.insert(normKey).inserted {
+                continue
+            }
+            if !normURL.isEmpty && !seenURLs.insert(normURL).inserted {
+                continue
+            }
+            installableEntries.append(entry)
         }
         guard !installableEntries.isEmpty else {
             return .failed(label: repo.name, reason: "Kho nhạc không có plugin hợp lệ.")

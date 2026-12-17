@@ -3,7 +3,7 @@
   "category": "lyrics",
   "name": "Meine Lyrics APIs (Auto-Wired)",
   "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
-  "verifiedAt": "2026-12-15",
+  "verifiedAt": "2026-12-17",
   "plugins": [
     {
       "key": "mf_lrc_apple_ttml",
@@ -13,14 +13,14 @@
       "tab": "lyrics",
       "recommended": true,
       "origin": "API · LrcApi TTML",
-      "version": "1.0.0",
+      "version": "1.2.0",
       "file": "mf_lrc_apple_ttml.js",
       "badges": [
         "Word-Sync",
         "Apple TTML",
         "V-Pop & Global"
       ],
-      "description": "Lời bài hát Karaoke đồng bộ từng âm tiết chuẩn Apple Music TTML & LRC cho nhạc Việt, US-UK, K-Pop, J-Pop, C-Pop."
+      "description": "Lời TTML từng chữ và LRC từ api.lrc.cx."
     },
     {
       "key": "mf_lrc_vpop",
@@ -30,14 +30,14 @@
       "tab": "lyrics",
       "recommended": true,
       "origin": "Meine · V-Pop Lyrics",
-      "version": "1.0.0",
+      "version": "1.2.0",
       "file": "mf_lrc_vpop.js",
       "badges": [
         "Nhạc Việt",
         "Zing LRC",
         "Word-Sync"
       ],
-      "description": "Kho lời bài hát chuyên biệt cho Nhạc Việt (#zingchart LRC chính chủ + Apple Syllable TTML tiếng Việt + LRCLIB)."
+      "description": "Lời LRC từ Zing MP3, dự phòng lrc.red và LRCLIB."
     },
     {
       "key": "mf_lrc_lrclib",
@@ -54,7 +54,7 @@
         "Open Source",
         "Global"
       ],
-      "description": "Cơ sở dữ liệu lời bài hát mã nguồn mở LRCLIB.net — khớp thông minh không dấu tiếng Việt và độ dài bài hát."
+      "description": "Kho lời mở LRCLIB.net, khớp không dấu tiếng Việt và thời lượng."
     },
     {
       "key": "mf_lrc_qqmusic",
@@ -71,7 +71,7 @@
         "Synced LRC",
         "C-Pop & OST"
       ],
-      "description": "Lời bài hát đồng bộ kèm bản dịch song ngữ trực tiếp từ QQ Music MusicU."
+      "description": "Lời LRC đồng bộ và bản dịch từ QQ Music."
     },
     {
       "key": "mf_lrc_kugou_pro",
@@ -81,13 +81,13 @@
       "tab": "lyrics",
       "recommended": true,
       "origin": "API · KuGou KRCS",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "file": "mf_lrc_kugou_pro.js",
       "badges": [
         "Hash Match",
         "Synced LRC"
       ],
-      "description": "Giải mã lời bài hát đồng bộ chính xác theo mã Hash & thời lượng từ máy chủ KuGou KRCS."
+      "description": "Lời LRC đồng bộ theo mã hash từ KuGou KRCS."
     },
     {
       "key": "mf_lrc_lyricsovh",
@@ -103,7 +103,7 @@
         "US-UK",
         "Indie & Pop"
       ],
-      "description": "Kho lời bài hát quốc tế US-UK, Pop & Indie từ Lyrics.ovh (tự động nâng cấp lên bản đồng bộ LRCLIB nếu có)."
+      "description": "Lời bài hát quốc tế từ Lyrics.ovh, dự phòng LRCLIB."
     },
     {
       "key": "mf_lrcmux",
@@ -113,14 +113,14 @@
       "tab": "lyrics",
       "recommended": true,
       "origin": "API · LrcApi",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "file": "mf_lrcmux.js",
       "badges": [
         "Word-Sync",
         "TTML/ELRC",
         "Global"
       ],
-      "description": "API lời bài hát đồng bộ từng chữ (Word-Synced TTML/ELRC) hỗ trợ nhạc Việt, US-UK, K-Pop, J-Pop."
+      "description": "Lời TTML từng chữ và LRC qua api.lrc.cx."
     },
     {
       "key": "mf_megalobiz",
@@ -136,7 +136,7 @@
         "Synced LRC",
         "Global"
       ],
-      "description": "Kho lời bài hát LRC đồng bộ thời gian chính xác đa ngôn ngữ (V-Pop & Quốc tế)."
+      "description": "Kho lời LRC đồng bộ đa ngôn ngữ từ LRCLIB."
     },
     {
       "key": "mf_geciqianxun",
@@ -146,12 +146,12 @@
       "tab": "lyrics",
       "recommended": false,
       "origin": "MusicFree · Lyrics",
-      "version": "0.0.0",
+      "version": "1.2.0",
       "file": "mf_geciqianxun.js",
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát đồng bộ thời gian (ưu tiên Megalobiz & LrcMux)."
+      "description": "Lời TTML và LRC từ api.lrc.cx, dự phòng LRCLIB."
     },
     {
       "key": "mf_geciwang",
@@ -161,12 +161,12 @@
       "tab": "lyrics",
       "recommended": false,
       "origin": "MusicFree · Lyrics",
-      "version": "0.0.0",
+      "version": "1.2.0",
       "file": "mf_geciwang.js",
       "badges": [
         "Synced LRC"
       ],
-      "description": "API lời bài hát tự động (ưu tiên LrcMux Word-Sync & dự phòng Lyrics API)."
+      "description": "Lời TTML và LRC đồng bộ từ api.lrc.cx."
     },
     {
       "key": "mf_lrc_migu",
@@ -176,12 +176,12 @@
       "tab": "lyrics",
       "recommended": false,
       "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "file": "mf_lrc_migu.js",
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời bài hát đồng bộ LRC từ MiGu Music."
+      "description": "Lời TTML và LRC qua api.lrc.cx."
     },
     {
       "key": "mf_lrc_netease",
@@ -191,12 +191,14 @@
       "tab": "lyrics",
       "recommended": false,
       "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "file": "mf_lrc_netease.js",
       "badges": [
-        "Synced LRC"
+        "Word-Sync",
+        "YRC/LRC",
+        "Song Ngữ"
       ],
-      "description": "Lời bài hát song ngữ (LRC + dịch nghĩa) trực tiếp từ NetEase Cloud Music."
+      "description": "Lời YRC từng chữ, LRC và bản dịch từ NetEase."
     },
     {
       "key": "mf_lrc_qishui",
@@ -211,7 +213,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời bài hát đồng bộ LRC từ QiShui Music."
+      "description": "Kho lời LRC đồng bộ từ QiShui Music."
     },
     {
       "key": "mf_lrc_streetvoice",
@@ -226,7 +228,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời bài hát Indie & châu Á đồng bộ từ StreetVoice."
+      "description": "Lời bài hát indie châu Á từ StreetVoice."
     },
     {
       "key": "mf_lrc_udio",
@@ -241,7 +243,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời bài hát đồng bộ tự động từ Udio."
+      "description": "Lời bài hát đồng bộ từ Udio."
     },
     {
       "key": "mf_lrc_xiaogou",
@@ -256,7 +258,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời bài hát đồng bộ LRC từ KuGou (XiaoGou)."
+      "description": "Kho lời LRC đồng bộ từ KuGou (XiaoGou)."
     },
     {
       "key": "mf_lrc_xiaoyun",
@@ -271,7 +273,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời bài hát đồng bộ LRC từ XiaoYun."
+      "description": "Kho lời LRC đồng bộ từ XiaoYun."
     },
     {
       "key": "mf_lrc_zongzi",
@@ -286,7 +288,7 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời bài hát tổng hợp đa nguồn từ ZongZi."
+      "description": "Kho lời bài hát tổng hợp từ ZongZi."
     },
     {
       "key": "mf_lrc_wangyi",
@@ -296,13 +298,165 @@
       "tab": "lyrics",
       "recommended": false,
       "origin": "MusicFree · Lyrics",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "file": "mf_lrc_wangyi.js",
       "badges": [
-        "Synced LRC",
+        "Word-Sync",
+        "YRC/LRC",
         "Song Ngữ"
       ],
-      "description": "Lời bài hát đồng bộ LRC & bản dịch từ WangYi Cloud."
+      "description": "Lời YRC từng chữ, LRC và bản dịch từ WangYi Cloud."
+    },
+    {
+      "key": "mf_lrc_lrcred",
+      "name": "LRC.red (Apple TTML)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · LRC.red",
+      "version": "1.0.0",
+      "file": "mf_lrc_lrcred.js",
+      "badges": [
+        "Word-Sync",
+        "Apple TTML",
+        "Global"
+      ],
+      "description": "Kho lời TTML từng chữ từ lrc.red."
+    },
+    {
+      "key": "mf_lrc_lyricsplus",
+      "name": "LyricsPlus (KPoe Word-Sync)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · LyricsPlus",
+      "version": "1.0.0",
+      "file": "mf_lrc_lyricsplus.js",
+      "badges": [
+        "Word-Sync",
+        "ELRC",
+        "Global"
+      ],
+      "description": "Lời ELRC từng chữ chuyển từ KPoe LyricsPlus."
+    },
+    {
+      "key": "mf_lrc_simpmusic",
+      "name": "SimpMusic Lyrics (V-Pop ELRC)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · SimpMusic",
+      "version": "1.0.0",
+      "file": "mf_lrc_simpmusic.js",
+      "badges": [
+        "Word-Sync",
+        "ELRC",
+        "Nhạc Việt"
+      ],
+      "description": "Lời ELRC từng chữ và LRC từ SimpMusic."
+    },
+    {
+      "key": "mf_lrc_betterlyrics",
+      "name": "BetterLyrics (Apple TTML)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · BetterLyrics",
+      "version": "1.0.0",
+      "file": "mf_lrc_betterlyrics.js",
+      "badges": [
+        "Word-Sync",
+        "Apple TTML",
+        "Cache"
+      ],
+      "description": "Lời TTML từng chữ từ bộ nhớ đệm BetterLyrics."
+    },
+    {
+      "key": "mf_lrc_portato_qq",
+      "name": "BetterLyrics Portato (QQ QRC)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · Portato QQ",
+      "version": "1.0.0",
+      "file": "mf_lrc_portato_qq.js",
+      "badges": [
+        "Word-Sync",
+        "QQ QRC",
+        "Global"
+      ],
+      "description": "Lời QQ QRC từng chữ đã giải mã từ Portato."
+    },
+    {
+      "key": "mf_lrc_amll",
+      "name": "AMLL TTML DB (Hand-Timed)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "Open Source · AMLL",
+      "version": "1.0.0",
+      "file": "mf_lrc_amll.js",
+      "badges": [
+        "Word-Sync",
+        "TTML",
+        "Song Ngữ"
+      ],
+      "description": "Lời TTML từng chữ kèm bản dịch từ AMLL DB."
+    },
+    {
+      "key": "mf_lrc_unison",
+      "name": "Unison Lyrics (TTML)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": false,
+      "origin": "Community · Unison",
+      "version": "1.0.0",
+      "file": "mf_lrc_unison.js",
+      "badges": [
+        "Word-Sync",
+        "TTML"
+      ],
+      "description": "Lyrics from Unison — lời TTML từng chữ cộng đồng."
+    },
+    {
+      "key": "mf_lrc_zingmp3",
+      "name": "Zing MP3 Lyrics (V-Pop LRC)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · Zing MP3",
+      "version": "1.0.0",
+      "file": "mf_lrc_zingmp3.js",
+      "badges": [
+        "Nhạc Việt",
+        "Zing LRC"
+      ],
+      "description": "Lời LRC nhạc Việt trực tiếp từ Zing MP3."
+    },
+    {
+      "key": "mf_lrc_lyricify",
+      "name": "Lyricify (ISRC Synced)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · Lyricify",
+      "version": "1.0.0",
+      "file": "mf_lrc_lyricify.js",
+      "badges": [
+        "Synced LRC",
+        "ISRC",
+        "Global"
+      ],
+      "description": "Lời LRC đồng bộ tra cứu theo mã ISRC."
     }
   ]
 }

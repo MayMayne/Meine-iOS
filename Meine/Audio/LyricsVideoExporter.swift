@@ -6,8 +6,10 @@ import CoreText
 import Foundation
 import ImageIO
 import Photos
+import QuartzCore
 import SwiftUI
 import UIKit
+import VideoToolbox
 
 // MARK: - Sendable Color Helper (Hex <-> CGColor / SwiftUI Color)
 
@@ -56,8 +58,7 @@ struct LyricsVideoRGBA: Codable, Hashable, Equatable, Sendable {
     }
 
     var cgColor: CGColor {
-        CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [CGFloat(r), CGFloat(g), CGFloat(b), CGFloat(a)])
-            ?? UIColor.white.cgColor
+        LyricsVideoRenderCache.cgColor(from: self)
     }
 
     var uiColor: UIColor {
@@ -221,7 +222,7 @@ enum LyricsVideoLayoutPreset: String, CaseIterable, Identifiable, Codable, Senda
         case .leftStackedColumn: return "Cột xếp trái"
         case .oneWordPerBeat: return "1 từ / nhịp"
         case .stackedLockup: return "Poster chồng"
-        case .diegeticUI: return "Diegetic UI"
+        case .diegeticUI: return "Thẻ nổi"
         }
     }
     var symbol: String {
@@ -258,13 +259,23 @@ enum LyricsVideoMotionStyle: String, CaseIterable, Identifiable, Codable, Sendab
     case typewriterBlock
     case typewriterPipe
     case popBounce
+    case slideUp
+    case slideLeft
+    case zoomIn
+    case flipX
+    case swingIn
+    case glitchIn
+    case elasticPop
+    case riseFade
+    case revealMask
+    case karaokePill
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .appleGlow: return "Apple Glow"
         case .karaokeSweep: return "Karaoke Quét"
-        case .spotifyFlow: return "Spotify Mượt"
+        case .spotifyFlow: return "Spotify"
         case .cinemaFade: return "Điện ảnh"
         case .typewriter: return "Đánh máy"
         case .waveBounce: return "Nảy nhịp"
@@ -279,6 +290,16 @@ enum LyricsVideoMotionStyle: String, CaseIterable, Identifiable, Codable, Sendab
         case .typewriterBlock: return "Đánh máy ▌"
         case .typewriterPipe: return "Đánh máy |"
         case .popBounce: return "Bật nảy"
+        case .slideUp: return "Trượt lên"
+        case .slideLeft: return "Trượt ngang"
+        case .zoomIn: return "Phóng vào"
+        case .flipX: return "Lật ngang"
+        case .swingIn: return "Lắc vào"
+        case .glitchIn: return "Glitch vào"
+        case .elasticPop: return "Đàn hồi"
+        case .riseFade: return "Nổi dần"
+        case .revealMask: return "Hé mở"
+        case .karaokePill: return "Nền từng từ"
         }
     }
     var symbol: String {
@@ -298,6 +319,16 @@ enum LyricsVideoMotionStyle: String, CaseIterable, Identifiable, Codable, Sendab
         case .squashStretch: return "arrow.left.and.right"
         case .springDrop: return "arrow.down.to.line"
         case .zAxisSnap: return "cube.transparent"
+        case .slideUp: return "arrow.up"
+        case .slideLeft: return "arrow.left"
+        case .zoomIn: return "plus.magnifyingglass"
+        case .flipX: return "arrow.up.and.down.righttriangle.up.righttriangle.down"
+        case .swingIn: return "arrow.trianglehead.counterclockwise"
+        case .glitchIn: return "bolt.horizontal.fill"
+        case .elasticPop: return "circle.circle"
+        case .riseFade: return "sun.horizon"
+        case .revealMask: return "rectangle.lefthalf.inset.filled"
+        case .karaokePill: return "capsule.fill"
         }
     }
 }
@@ -373,6 +404,7 @@ struct LyricsVideoLineOverride: Codable, Hashable, Equatable, Sendable {
     var motionStyle: LyricsVideoMotionStyle? = nil
     var isEmphasis: Bool = false
     var keywordWordIndices: Set<Int> = []
+    var textLabel: LyricsVideoTextLabelStyle? = nil
 
     var isEmpty: Bool {
         fontChoice == nil && fontSize == nil && weight == nil && isItalic == nil
@@ -381,6 +413,7 @@ struct LyricsVideoLineOverride: Codable, Hashable, Equatable, Sendable {
             && offsetX == nil && offsetY == nil && rotationDeg == nil
             && fillMode == nil && motionStyle == nil
             && !isEmphasis && keywordWordIndices.isEmpty
+            && textLabel == nil
     }
 }
 
@@ -413,6 +446,7 @@ struct LyricsVideoProject: Equatable, Sendable {
     var aspect: LyricsVideoAspect = .story9x16
     var resolution: LyricsVideoResolution = .fhd1080
     var fps: Int32 = 30
+    var codec: LyricsVideoCodec = .h264
     var activeTemplateID: String = ""
 
     // Background & Grade
@@ -468,6 +502,19 @@ struct LyricsVideoProject: Equatable, Sendable {
     var textFillMode: LyricsVideoTextFillMode = .solid
     var glowRadius: Double = 0              // 0...28
     var glowColor: LyricsVideoRGBA = .init(hex: "#FFFFFF", alpha: 0.0)
+    var textLabel: LyricsVideoTextLabelStyle = LyricsVideoTextLabelStyle()
+    var overlays: [LyricsVideoOverlayItem] = []
+    var exitStyle: LyricsVideoExitStyle = .none
+    var gradientTextStart: LyricsVideoRGBA = LyricsVideoRGBA(r: 1.0, g: 0.45, b: 0.78, a: 1.0)
+    var gradientTextEnd: LyricsVideoRGBA = LyricsVideoRGBA(r: 0.35, g: 0.85, b: 1.0, a: 1.0)
+    var gradientAngleDeg: Double = 90.0
+    var shadowOffsetX: Double = 0.0
+    var shadowOffsetY: Double = 3.0
+    var outerStrokeWidth: Double = 0.0
+    var outerStrokeColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 0.0, g: 0.0, b: 0.0, a: 0.92)
+    var extrudeDepth: Double = 6.0
+    var extrudeColor: LyricsVideoRGBA = LyricsVideoRGBA(r: 0.12, g: 0.12, b: 0.18, a: 0.95)
+    var glowIntensity: Double = 1.0
     var keywordMode: LyricsVideoKeywordMode = .off
     var keywordFontChoice: String = ""
     var keywordColor: LyricsVideoRGBA = .init(hex: "#FF6FAE")
@@ -564,10 +611,12 @@ struct LyricsVideoProject: Equatable, Sendable {
         if opt.syncColors, let src {
             if let v = src.activeColor { activeColor = v }
             if let v = src.accentColor { accentColor = v }
+            if let v = src.textLabel { textLabel = v }
         }
         if opt.syncMotionAndFill, let src {
             if let v = src.motionStyle { motionStyle = v }
             if let v = src.fillMode { textFillMode = v }
+            if let v = src.textLabel { textLabel = v }
         }
         for key in Array(lineOverrides.keys) {
             guard var ov = lineOverrides[key] else { continue }
@@ -577,8 +626,8 @@ struct LyricsVideoProject: Equatable, Sendable {
                 ov.isUppercase = nil; ov.tracking = nil; ov.strokeWidth = nil
             }
             if opt.syncPosition { ov.offsetX = nil; ov.offsetY = nil; ov.rotationDeg = nil }
-            if opt.syncColors { ov.activeColor = nil; ov.accentColor = nil }
-            if opt.syncMotionAndFill { ov.motionStyle = nil; ov.fillMode = nil }
+            if opt.syncColors { ov.activeColor = nil; ov.accentColor = nil; ov.textLabel = nil }
+            if opt.syncMotionAndFill { ov.motionStyle = nil; ov.fillMode = nil; ov.textLabel = nil }
             lineOverrides[key] = ov.isEmpty ? nil : ov
         }
     }
@@ -714,7 +763,7 @@ struct LyricsVideoProject: Equatable, Sendable {
 // MARK: - Shared WYSIWYG CoreGraphics + CoreText Frame Renderer
 
 enum LyricsVideoFrameRenderer {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static var ciContext: CIContext { LyricsVideoRenderCache.sharedCIContext }
 
     static func activeLineIndex(at time: Double, in lines: [LyricLine], syncMode: LyricSyncMode) -> Int {
         guard !lines.isEmpty else { return -1 }
@@ -757,6 +806,61 @@ enum LyricsVideoFrameRenderer {
         return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
     }
 
+    /// Pre-bakes a fully static background (base + image + frame mask + grade + dim + tint + vignette + veil + static mask overlay)
+    /// into a flat BGRA byte buffer and CGImage once before the parallel export loop.
+    static func bakeStaticBackground(
+        size: CGSize,
+        project: LyricsVideoProject,
+        primaryBackground: CGImage?,
+        into cache: LyricsVideoRenderCache
+    ) {
+        let w = Int(size.width.rounded())
+        let h = Int(size.height.rounded())
+        guard w > 0, h > 0, let ctx = LyricsVideoRenderCache.makeBitmapContext(width: w, height: h) else { return }
+        let rect = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
+        let scale = min(rect.width, rect.height) / 720.0
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.interpolationQuality = .medium
+
+        let hasOpaqueFullBG = (project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur)
+            && primaryBackground != nil
+            && project.backgroundFit == .fill
+            && (project.frameMask == .full || project.frameMask == .crtBezel || project.frameMask == .goldBorder || project.frameMask == .waterReflection)
+        if !hasOpaqueFullBG {
+            drawBaseGradient(into: ctx, rect: rect, project: project)
+        }
+        if project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur {
+            LyricsVideoEffectsRenderer.drawFrameMaskBackground(
+                primaryBackground, into: ctx, rect: rect, mask: project.frameMask, scale: scale, beatPhase: 0
+            ) { cg, target in
+                drawBackgroundImage(cg, into: ctx, rect: target, fit: project.backgroundFit, motion: .none, time: 0, duration: 1, energy: 0, alpha: 1.0)
+            }
+        }
+        LyricsVideoEffectsRenderer.drawColorGrade(into: ctx, rect: rect, grade: project.colorGrade)
+        if project.backgroundDim > 0.005 {
+            ctx.setFillColor(LyricsVideoRGBA(r: 0, g: 0, b: 0, a: project.backgroundDim).cgColor)
+            ctx.fill(rect)
+        }
+        if project.tintColor.a > 0.005 {
+            ctx.setFillColor(project.tintColor.cgColor)
+            ctx.fill(rect)
+        }
+        if project.vignetteStrength > 0.01 {
+            drawVignette(into: ctx, rect: rect, strength: project.vignetteStrength)
+        }
+        LyricsVideoEffectsRenderer.drawContrastVeil(into: ctx, rect: rect, veil: project.contrastVeil)
+        ctx.restoreGState()
+
+        if let raw = ctx.data {
+            let bpr = ctx.bytesPerRow
+            cache.bakedStaticBackgroundBGRA = Data(bytes: raw, count: bpr * h)
+            cache.bakedStaticBackgroundBytesPerRow = bpr
+        }
+        cache.bakedStaticBackground = ctx.makeImage()
+    }
+
     static func renderPreviewImage(
         size: CGSize,
         time: Double,
@@ -773,20 +877,12 @@ enum LyricsVideoFrameRenderer {
         artwork: CGImage?,
         audioEnergy: Double,
         elapsed: Double? = nil,
-        exportDuration: Double? = nil
+        exportDuration: Double? = nil,
+        cache: LyricsVideoRenderCache? = nil
     ) -> UIImage? {
         let w = max(64, Int(size.width))
         let h = max(64, Int(size.height))
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
+        guard let ctx = LyricsVideoRenderCache.makeBitmapContext(width: w, height: h) else { return nil }
         renderFrame(
             into: ctx,
             size: CGSize(width: w, height: h),
@@ -804,7 +900,9 @@ enum LyricsVideoFrameRenderer {
             artwork: artwork,
             audioEnergy: audioEnergy,
             elapsed: elapsed,
-            exportDuration: exportDuration
+            exportDuration: exportDuration,
+            skipBackgroundIfBaked: false,
+            cache: cache
         )
         guard let cg = ctx.makeImage() else { return nil }
         return UIImage(cgImage: cg)
@@ -827,7 +925,9 @@ enum LyricsVideoFrameRenderer {
         artwork: CGImage?,
         audioEnergy: Double,
         elapsed: Double? = nil,
-        exportDuration: Double? = nil
+        exportDuration: Double? = nil,
+        skipBackgroundIfBaked: Bool = false,
+        cache: LyricsVideoRenderCache? = nil
     ) {
         let shortSide = min(size.width, size.height)
         let scale = shortSide / 720.0
@@ -854,7 +954,7 @@ enum LyricsVideoFrameRenderer {
         // Flip into top-left UIKit coordinates
         ctx.translateBy(x: 0, y: size.height)
         ctx.scaleBy(x: 1, y: -1)
-        ctx.interpolationQuality = .high
+        ctx.interpolationQuality = .medium
 
         // Optional beat zoom burst & micro-shake on the whole camera
         let camZoom = 1.0 + CGFloat(project.beatZoomBurst * beatHit * 0.08)
@@ -870,66 +970,91 @@ enum LyricsVideoFrameRenderer {
             ctx.translateBy(x: -rect.midX, y: -rect.midY)
         }
 
-        // 1) Base background fill / gradient (or bicolor strobe card base)
-        if project.bicolorStrobe != .off && (project.backgroundMode == .gradient || project.backgroundMode == .solidOLED) {
-            let bg = strobeInverted ? project.strobeSecondaryBG : project.strobePrimaryBG
-            ctx.setFillColor(bg.cgColor)
-            ctx.fill(rect)
+        let usedBakedBG: Bool
+        if skipBackgroundIfBaked && cache?.bakedStaticBackground != nil {
+            usedBakedBG = true
+        } else if let baked = cache?.bakedStaticBackground {
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: rect.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(baked, in: rect)
+            ctx.restoreGState()
+            usedBakedBG = true
         } else {
-            drawBaseGradient(into: ctx, rect: rect, project: project)
+            usedBakedBG = false
         }
 
-        // 2) Photo / video / blurred artwork background with frame mask & transition
-        if project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur {
-            if project.clipTransition == .whipPan && crossfade > 0.005, let bg = primaryBackground, let nextBG = nextBackground {
-                let eased = 1.0 - pow(1.0 - crossfade, 3.0)
-                let shift = rect.width * CGFloat(eased)
-                drawBackgroundImage(bg, into: ctx, rect: rect.offsetBy(dx: -shift, dy: 0), fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: 1.0)
-                drawBackgroundImage(nextBG, into: ctx, rect: rect.offsetBy(dx: rect.width - shift, dy: 0), fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: 1.0)
-            } else {
-                LyricsVideoEffectsRenderer.drawFrameMaskBackground(
-                    primaryBackground,
-                    into: ctx,
-                    rect: rect,
-                    mask: project.frameMask,
-                    scale: scale,
-                    beatPhase: beatPhase
-                ) { cg, target in
-                    drawBackgroundImage(cg, into: ctx, rect: target, fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: 1.0)
-                }
-                if let nextBG = nextBackground, crossfade > 0.005, project.clipTransition == .dissolve {
+        let bakedOverlay = cache?.bakedStaticOverlay
+
+        if !usedBakedBG {
+            let coversFullOpaque = project.bicolorStrobe == .off
+                && (project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur)
+                && primaryBackground != nil
+                && project.backgroundFit == .fill
+                && !(project.clipTransition == .whipPan && crossfade > 0.005 && nextBackground != nil)
+                && (project.frameMask == .full || project.frameMask == .crtBezel || project.frameMask == .goldBorder || project.frameMask == .waterReflection)
+
+            // 1) Base background fill / gradient (or bicolor strobe card base)
+            if project.bicolorStrobe != .off && (project.backgroundMode == .gradient || project.backgroundMode == .solidOLED) {
+                let bg = strobeInverted ? project.strobeSecondaryBG : project.strobePrimaryBG
+                ctx.setFillColor(bg.cgColor)
+                ctx.fill(rect)
+            } else if !coversFullOpaque {
+                drawBaseGradient(into: ctx, rect: rect, project: project)
+            }
+
+            // 2) Photo / video / blurred artwork background with frame mask & transition
+            if project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur {
+                if project.clipTransition == .whipPan && crossfade > 0.005, let bg = primaryBackground, let nextBG = nextBackground {
+                    let eased = 1.0 - pow(1.0 - crossfade, 3.0)
+                    let shift = rect.width * CGFloat(eased)
+                    drawBackgroundImage(bg, into: ctx, rect: rect.offsetBy(dx: -shift, dy: 0), fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: 1.0)
+                    drawBackgroundImage(nextBG, into: ctx, rect: rect.offsetBy(dx: rect.width - shift, dy: 0), fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: 1.0)
+                } else {
                     LyricsVideoEffectsRenderer.drawFrameMaskBackground(
-                        nextBG,
+                        primaryBackground,
                         into: ctx,
                         rect: rect,
                         mask: project.frameMask,
                         scale: scale,
                         beatPhase: beatPhase
                     ) { cg, target in
-                        drawBackgroundImage(cg, into: ctx, rect: target, fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: crossfade)
+                        drawBackgroundImage(cg, into: ctx, rect: target, fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: 1.0)
+                    }
+                    if let nextBG = nextBackground, crossfade > 0.005, project.clipTransition == .dissolve {
+                        LyricsVideoEffectsRenderer.drawFrameMaskBackground(
+                            nextBG,
+                            into: ctx,
+                            rect: rect,
+                            mask: project.frameMask,
+                            scale: scale,
+                            beatPhase: beatPhase
+                        ) { cg, target in
+                            drawBackgroundImage(cg, into: ctx, rect: target, fit: project.backgroundFit, motion: project.backgroundMotion, time: time, duration: duration, energy: audioEnergy, alpha: crossfade)
+                        }
                     }
                 }
             }
-        }
 
-        // 3) Color grade + dim scrim + tint + vignette + contrast veil + strobe wash
-        LyricsVideoEffectsRenderer.drawColorGrade(into: ctx, rect: rect, grade: project.colorGrade)
-        if project.bicolorStrobe != .off && (project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur) {
-            let wash = strobeInverted ? project.strobeSecondaryBG.withAlpha(0.84) : project.strobePrimaryBG.withAlpha(0.68)
-            ctx.setFillColor(wash.cgColor)
-            ctx.fill(rect)
-        } else if project.backgroundDim > 0.005 {
-            ctx.setFillColor(LyricsVideoRGBA(r: 0, g: 0, b: 0, a: project.backgroundDim).cgColor)
-            ctx.fill(rect)
+            // 3) Color grade + dim scrim + tint + vignette + contrast veil + strobe wash
+            LyricsVideoEffectsRenderer.drawColorGrade(into: ctx, rect: rect, grade: project.colorGrade)
+            if project.bicolorStrobe != .off && (project.backgroundMode == .userMedia || project.backgroundMode == .artworkBlur) {
+                let wash = strobeInverted ? project.strobeSecondaryBG.withAlpha(0.84) : project.strobePrimaryBG.withAlpha(0.68)
+                ctx.setFillColor(wash.cgColor)
+                ctx.fill(rect)
+            } else if project.backgroundDim > 0.005 {
+                ctx.setFillColor(LyricsVideoRGBA(r: 0, g: 0, b: 0, a: project.backgroundDim).cgColor)
+                ctx.fill(rect)
+            }
+            if project.tintColor.a > 0.005 {
+                ctx.setFillColor(project.tintColor.cgColor)
+                ctx.fill(rect)
+            }
+            if bakedOverlay == nil && project.vignetteStrength > 0.01 {
+                drawVignette(into: ctx, rect: rect, strength: project.vignetteStrength)
+            }
+            LyricsVideoEffectsRenderer.drawContrastVeil(into: ctx, rect: rect, veil: project.contrastVeil)
         }
-        if project.tintColor.a > 0.005 {
-            ctx.setFillColor(project.tintColor.cgColor)
-            ctx.fill(rect)
-        }
-        if project.vignetteStrength > 0.01 {
-            drawVignette(into: ctx, rect: rect, strength: project.vignetteStrength)
-        }
-        LyricsVideoEffectsRenderer.drawContrastVeil(into: ctx, rect: rect, veil: project.contrastVeil)
 
         // Optional blurred Spotify UI backdrop (R33)
         if project.showTrackInfo && project.trackCardStyle == .blurredUIBackdrop {
@@ -954,16 +1079,16 @@ enum LyricsVideoFrameRenderer {
         // 4b) Circular waves sit behind the spinning vinyl/CD; player widget sits behind lyrics so text stays readable
         let isCircleWave = (project.visualizerStyle == .circleRadial || project.visualizerStyle == .circleRing)
         if project.showVisualizer && isCircleWave {
-            LyricsVideoWidgetsRenderer.drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy)
+            LyricsVideoWidgetsRenderer.drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy, cache: cache)
         }
         if !showingIntroFlash && project.showTrackInfo && project.trackCardStyle != .none && project.trackCardStyle != .blurredUIBackdrop {
             LyricsVideoWidgetsRenderer.drawPlayerWidget(
                 into: ctx, size: size, scale: scale, project: project,
-                title: title, artist: artist, artwork: artwork, time: time, duration: duration
+                title: title, artist: artist, artwork: artwork, time: time, duration: duration, cache: cache
             )
         }
 
-        // 5) Synced lyrics block (sequential per-line / per-word sweep + all 7 fill modes + 3D tilt + free pinch scale)
+        // 5) Synced lyrics block
         if !showingIntroFlash {
             let fillTexture = nextBackground ?? primaryBackground ?? artwork
             let lyricScale = scale * CGFloat(min(max(project.lyricsScale, 0.45), 2.2))
@@ -971,6 +1096,7 @@ enum LyricsVideoFrameRenderer {
                 into: ctx,
                 size: size,
                 scale: lyricScale,
+                time: time,
                 lyricTime: lyricTime,
                 duration: duration,
                 project: project,
@@ -979,13 +1105,17 @@ enum LyricsVideoFrameRenderer {
                 translations: translations,
                 strobeInverted: strobeInverted,
                 beatPhase: beatPhase,
-                fillTexture: fillTexture
+                fillTexture: fillTexture,
+                cache: cache
             )
         }
 
-        // 6) Water reflection (R33 — reflects background + lyrics in bottom third)
-        if project.frameMask == .waterReflection {
-            LyricsVideoEffectsRenderer.applyWaterReflection(into: ctx, size: size, time: time, scale: scale)
+        // 6) Water reflection & chromatic aberration (share a single snapshot when both active)
+        let needsWater = (project.frameMask == .waterReflection)
+        let needsChromatic = (project.chromaticAberration > 0.04)
+        let sharedSnap: CGImage? = (needsWater && needsChromatic) ? ctx.makeImage() : nil
+        if needsWater {
+            LyricsVideoEffectsRenderer.applyWaterReflection(into: ctx, size: size, time: time, scale: scale, existingSnapshot: sharedSnap)
         }
 
         // 7) Atmospheric particles, light leaks, clip transitions, grain & chromatic aberration
@@ -1000,17 +1130,29 @@ enum LyricsVideoFrameRenderer {
         if crossfade > 0.005 {
             LyricsVideoEffectsRenderer.drawTransitionOverlay(into: ctx, rect: rect, transition: project.clipTransition, progress: crossfade, scale: scale)
         }
-        LyricsVideoEffectsRenderer.drawFilmGrain(into: ctx, rect: rect, intensity: project.filmGrain, time: time, scale: scale)
-        if project.chromaticAberration > 0.04 {
-            LyricsVideoEffectsRenderer.applyChromaticAberration(into: ctx, size: size, strength: project.chromaticAberration, scale: scale)
+        LyricsVideoEffectsRenderer.drawFilmGrain(into: ctx, rect: rect, intensity: project.filmGrain, time: time, scale: scale, cache: cache)
+        if needsChromatic {
+            LyricsVideoEffectsRenderer.applyChromaticAberration(into: ctx, size: size, strength: project.chromaticAberration, scale: scale, existingSnapshot: sharedSnap)
         }
-        LyricsVideoEffectsRenderer.drawFrameMaskOverlay(into: ctx, rect: rect, mask: project.frameMask, scale: scale)
+        if !usedBakedBG, let bakedOverlay {
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: rect.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(bakedOverlay, in: rect)
+            ctx.restoreGState()
+        } else {
+            LyricsVideoEffectsRenderer.drawFrameMaskOverlay(into: ctx, rect: rect, mask: project.frameMask, scale: scale, cache: cache)
+        }
 
-        // 8) Linear / edge music waves, sticker & watermark
+        // 8) Linear / edge music waves, sticker, floating overlays & watermark
         if project.showVisualizer && !isCircleWave {
-            LyricsVideoWidgetsRenderer.drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy)
+            LyricsVideoWidgetsRenderer.drawVisualizer(into: ctx, size: size, scale: scale, project: project, time: time, energy: audioEnergy, cache: cache)
         }
         LyricsVideoEffectsRenderer.drawSticker(into: ctx, size: size, scale: scale, emoji: project.stickerEmoji, time: time)
+        LyricsVideoOverlaysRenderer.drawOverlays(
+            into: ctx, size: size, scale: scale, overlays: project.overlays,
+            time: time, audioEnergy: audioEnergy, bpm: project.bpm, cache: cache
+        )
         let wmFG = strobeInverted ? project.strobePrimaryBG : project.activeColor
         LyricsVideoEffectsRenderer.drawWatermark(into: ctx, size: size, scale: scale, position: project.watermarkPosition, text: project.watermarkText, fgColor: wmFG)
 
@@ -1035,7 +1177,7 @@ enum LyricsVideoFrameRenderer {
             return
         }
         let colors = [project.gradientTop.cgColor, project.gradientBottom.cgColor] as CFArray
-        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+        if let grad = CGGradient(colorsSpace: LyricsVideoRenderCache.sharedColorSpace, colors: colors, locations: [0, 1]) {
             ctx.drawLinearGradient(grad, start: CGPoint(x: rect.midX, y: 0), end: CGPoint(x: rect.midX, y: rect.height), options: [])
         } else {
             ctx.setFillColor(project.gradientBottom.cgColor)
@@ -1062,12 +1204,10 @@ enum LyricsVideoFrameRenderer {
         var extraScale: CGFloat = 1.0
         var tx: CGFloat = 0
         var ty: CGFloat = 0
-        let normT = duration > 0 ? min(1, max(0, time / duration)) : 0
         switch motion {
         case .none:
             break
         case .kenBurns:
-            extraScale = 1.0 + CGFloat(0.10 * sin(normT * .pi * 2.0 * max(1, round(duration / 18.0)) * 0.5 + normT * 0.6))
             extraScale = max(1.02, min(1.14, 1.02 + CGFloat(0.10 * (0.5 - 0.5 * cos(time * 0.22)))))
             tx = CGFloat(sin(time * 0.14)) * rect.width * 0.018
             ty = CGFloat(cos(time * 0.11)) * rect.height * 0.014
@@ -1090,6 +1230,7 @@ enum LyricsVideoFrameRenderer {
         ctx.scaleBy(x: 1, y: -1)
         ctx.draw(cg, in: drawRect)
         ctx.restoreGState()
+        _ = duration
     }
 
     private static func drawVignette(into ctx: CGContext, rect: CGRect, strength: Double) {
@@ -1100,104 +1241,16 @@ enum LyricsVideoFrameRenderer {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let inner = min(rect.width, rect.height) * 0.28
         let outer = hypot(rect.width, rect.height) * 0.56
-        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+        if let grad = CGGradient(colorsSpace: LyricsVideoRenderCache.sharedColorSpace, colors: colors, locations: [0, 1]) {
             ctx.drawRadialGradient(grad, startCenter: center, startRadius: inner, endCenter: center, endRadius: outer, options: [.drawsAfterEndLocation])
         }
-    }
-
-    private static func drawTrackInfo(
-        into ctx: CGContext,
-        size: CGSize,
-        scale: CGFloat,
-        project: LyricsVideoProject,
-        title: String,
-        artist: String,
-        artwork: CGImage?
-    ) {
-        let placeBottom = (project.layoutPreset == .minimalTop)
-        let padX = 36 * scale
-        let artSize: CGFloat = (project.aspect == .wide16x9 ? 54 : 64) * scale
-        let yTop = placeBottom ? (size.height - artSize - 44 * scale) : (48 * scale)
-        let textX = artwork != nil ? (padX + artSize + 14 * scale) : padX
-        let maxTextW = size.width - textX - padX
-
-        if let art = artwork {
-            let artRect = CGRect(x: padX, y: yTop, width: artSize, height: artSize)
-            ctx.saveGState()
-            let path = UIBezierPath(roundedRect: artRect, cornerRadius: 12 * scale).cgPath
-            ctx.addPath(path)
-            ctx.clip()
-            ctx.translateBy(x: 0, y: artRect.minY + artRect.maxY)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(art, in: artRect)
-            ctx.restoreGState()
-
-            ctx.saveGState()
-            ctx.setStrokeColor(project.activeColor.withAlpha(0.22).cgColor)
-            ctx.setLineWidth(max(1, 1.2 * scale))
-            ctx.addPath(path)
-            ctx.strokePath()
-            ctx.restoreGState()
-        }
-
-        let titleFont = CustomFontManager.resolvedStudioUIFont(choice: project.titleFontChoice, size: 22 * scale, weight: 700)
-        let artistFont = CustomFontManager.resolvedStudioUIFont(choice: project.titleFontChoice, size: 17 * scale, weight: 500)
-        let titleAttr = NSAttributedString(string: title, attributes: [
-            .font: titleFont,
-            .foregroundColor: project.activeColor.uiColor
-        ])
-        let artistAttr = NSAttributedString(string: artist, attributes: [
-            .font: artistFont,
-            .foregroundColor: project.activeColor.withAlpha(0.72).uiColor
-        ])
-        let tLine = CTLineCreateWithAttributedString(titleAttr)
-        let aLine = CTLineCreateWithAttributedString(artistAttr)
-        let truncToken = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [.font: titleFont, .foregroundColor: project.activeColor.uiColor]))
-        let tDrawn = CTLineCreateTruncatedLine(tLine, Double(maxTextW), .end, truncToken) ?? tLine
-        let aDrawn = CTLineCreateTruncatedLine(aLine, Double(maxTextW), .end, truncToken) ?? aLine
-
-        drawCTLine(tDrawn, at: CGPoint(x: textX, y: yTop + artSize * 0.44), into: ctx, shadow: project.shadowColor.withAlpha(0.45), shadowRadius: 4 * scale)
-        drawCTLine(aDrawn, at: CGPoint(x: textX, y: yTop + artSize * 0.80), into: ctx, shadow: project.shadowColor.withAlpha(0.35), shadowRadius: 3 * scale)
-    }
-
-    private static func drawVisualizer(
-        into ctx: CGContext,
-        size: CGSize,
-        scale: CGFloat,
-        project: LyricsVideoProject,
-        time: Double,
-        energy: Double
-    ) {
-        let bars = 22
-        let barW = 4.2 * scale
-        let gap = 5.5 * scale
-        let totalW = CGFloat(bars) * barW + CGFloat(bars - 1) * gap
-        let startX = (size.width - totalW) * 0.5
-        let baseY = (project.layoutPreset == .cinemaBottom) ? (size.height - 32 * scale) : (size.height - 54 * scale)
-        let maxH = 34 * scale
-        let e = min(1.0, max(0.14, energy))
-
-        ctx.saveGState()
-        for i in 0..<bars {
-            let norm = Double(i) / Double(bars - 1)
-            let arch = sin(norm * .pi)
-            let wave = 0.5 + 0.5 * sin(time * (5.2 + Double(i % 5) * 0.9) + Double(i) * 0.55)
-            let h = max(4 * scale, maxH * CGFloat(arch * (0.28 + 0.72 * wave) * e))
-            let x = startX + CGFloat(i) * (barW + gap)
-            let r = CGRect(x: x, y: baseY - h * 0.5, width: barW, height: h)
-            let alpha = 0.42 + 0.50 * arch
-            ctx.setFillColor(project.accentColor.withAlpha(alpha).cgColor)
-            let p = UIBezierPath(roundedRect: r, cornerRadius: barW * 0.5).cgPath
-            ctx.addPath(p)
-            ctx.fillPath()
-        }
-        ctx.restoreGState()
     }
 
     private static func drawLyrics(
         into ctx: CGContext,
         size: CGSize,
         scale: CGFloat,
+        time: Double,
         lyricTime: Double,
         duration: Double,
         project: LyricsVideoProject,
@@ -1206,7 +1259,8 @@ enum LyricsVideoFrameRenderer {
         translations: [Int: String],
         strobeInverted: Bool,
         beatPhase: Double,
-        fillTexture: CGImage?
+        fillTexture: CGImage?,
+        cache: LyricsVideoRenderCache?
     ) {
         guard !lines.isEmpty else {
             let font = CustomFontManager.resolvedStudioUIFont(choice: project.baseFont.fontChoice, size: 28 * scale, weight: 600)
@@ -1227,13 +1281,13 @@ enum LyricsVideoFrameRenderer {
         let remaining = max(0, lineEnd - lyricTime)
         let lineProgress = min(1.0, max(0.0, elapsed / lineDur))
 
-        // Auto-rotate per-line ("Anh Chỉ" Dec 11 ref)
         let rotStep: LyricsVideoAutoRotateStep? = project.autoRotateStylePerLine
             ? LyricsVideoAutoRotator.step(forLineIndex: currentIdx, fonts: project.autoRotateFonts, motions: project.autoRotateMotions, baseFill: project.textFillMode)
             : nil
         let ov = project.lineOverrides[activeLine.id]
         let effectiveMotion = ov?.motionStyle ?? rotStep?.motion ?? project.motionStyle
         let effectiveFill = ov?.fillMode ?? rotStep?.fillMode ?? project.textFillMode
+        let effectiveLabel = ov?.textLabel ?? project.textLabel
 
         let isLeftCol = (project.layoutPreset == .leftStackedColumn)
         let maxTextW = size.width * (isLeftCol ? (project.aspect.isLandscape ? 0.52 : 0.78) : (project.aspect.isLandscape ? 0.78 : 0.86))
@@ -1254,12 +1308,10 @@ enum LyricsVideoFrameRenderer {
         let anchorY = baseAnchorY + CGFloat(project.offsetY + extraOY) * size.height
         let boxLeft = isLeftCol ? (size.width * 0.06 + CGFloat(project.offsetX + extraOX) * size.width) : (centerX - maxTextW * 0.5)
 
-        // Effective colors (inverting automatically on bicolor strobe)
         let activeBaseCol: LyricsVideoRGBA = strobeInverted ? project.strobePrimaryBG : project.effectiveActiveColor(forLineID: activeLine.id)
         let strokeBaseCol: LyricsVideoRGBA = strobeInverted ? project.strobePrimaryBG : project.strokeColor
         let accentBaseCol: LyricsVideoRGBA = strobeInverted ? project.strobePrimaryBG.withAlpha(0.72) : project.effectiveAccentColor(forLineID: activeLine.id)
 
-        // Resolve active line font style
         var actStyle = project.effectiveFontStyle(forLineID: activeLine.id)
         if let rotStep, ov?.fontChoice == nil {
             actStyle.fontChoice = rotStep.fontChoice
@@ -1272,29 +1324,39 @@ enum LyricsVideoFrameRenderer {
             actStyle.fontChoice = "PlayfairDisplay-Regular"
         }
 
-        // Apply optional grouped stanza exit slide-left (R34 #55) + 3D perspective/tilt (R28 #32)
         let exitWindow = min(0.28, lineDur * 0.24)
-        let exitOffsetX: CGFloat = (project.stanzaExitEnabled && activeIdx >= 0 && remaining < exitWindow && exitWindow > 0.05)
+        let exitOffsetX: CGFloat = (project.stanzaExitEnabled && project.exitStyle == .none && activeIdx >= 0 && remaining < exitWindow && exitWindow > 0.05)
             ? -size.width * 0.55 * CGFloat(pow(1.0 - remaining / exitWindow, 2.6))
+            : 0
+        let styleExitProgress: Double = (project.exitStyle != .none && activeIdx >= 0 && remaining < 0.35 && lineDur > 0.45)
+            ? min(1.0, max(0.0, 1.0 - remaining / 0.35))
             : 0
         let totalRotDeg = project.rotationZDeg + (ov?.rotationDeg ?? rotStep?.rotationDeg ?? 0)
         let skewY = project.perspectiveSkewY
+        let customShadowOffset = CGSize(width: CGFloat(project.shadowOffsetX) * scale, height: CGFloat(project.shadowOffsetY) * scale)
 
-        // Tokenized kinetic rendering path (used by R03, R04, R05, R06, R07, R28, R29, R31, R32, R33, R34, R35, R36, Auto-Mix, or whenever keywords/special fill are active)
         let needsTokenized: Bool = {
             if project.layoutPreset == .leftStackedColumn || project.layoutPreset == .oneWordPerBeat || project.layoutPreset == .stackedLockup || project.layoutPreset == .diegeticUI { return true }
             if effectiveFill != .solid { return true }
+            if effectiveLabel.shape != .none && effectiveLabel.perWord { return true }
+            if project.outerStrokeWidth > 0.1 { return true }
             if project.keywordMode != .off || !(ov?.keywordWordIndices.isEmpty ?? true) { return true }
             switch effectiveMotion {
-            case .wordBuild, .blurSmear, .letterStagger, .oneWordBeat, .squashStretch, .springDrop, .zAxisSnap, .popBounce:
+            case .wordBuild, .blurSmear, .letterStagger, .oneWordBeat, .squashStretch, .springDrop, .zAxisSnap, .popBounce,
+                 .flipX, .swingIn, .glitchIn, .elasticPop, .revealMask, .karaokePill:
                 return true
-            default:
+            case .appleGlow, .karaokeSweep, .spotifyFlow, .cinemaFade, .typewriter, .waveBounce, .editorialSerif,
+                 .typewriterBlock, .typewriterPipe, .slideUp, .slideLeft, .zoomIn, .riseFade:
                 return false
             }
         }()
 
         if needsTokenized {
             ctx.saveGState()
+            if styleExitProgress > 0.001 {
+                let exitAlpha = LyricsVideoTextEffects.applyExitTransform(into: ctx, style: project.exitStyle, progress: styleExitProgress, size: size, scale: scale)
+                ctx.setAlpha(exitAlpha)
+            }
             applyBlockTransform(ctx: ctx, pivot: CGPoint(x: isLeftCol ? boxLeft : centerX, y: anchorY), rotationDeg: totalRotDeg, skewY: skewY, tx: exitOffsetX, ty: 0)
             drawTokenizedActiveLine(
                 into: ctx,
@@ -1302,6 +1364,7 @@ enum LyricsVideoFrameRenderer {
                 lineIndex: currentIdx,
                 isActive: activeIdx >= 0,
                 syncMode: syncMode,
+                time: time,
                 lyricTime: lyricTime,
                 elapsed: elapsed,
                 lineDur: lineDur,
@@ -1309,6 +1372,7 @@ enum LyricsVideoFrameRenderer {
                 style: actStyle,
                 motion: effectiveMotion,
                 fillMode: effectiveFill,
+                labelStyle: effectiveLabel,
                 project: project,
                 scale: scale,
                 boxLeft: boxLeft,
@@ -1318,14 +1382,16 @@ enum LyricsVideoFrameRenderer {
                 activeColor: activeBaseCol,
                 strokeColor: strokeBaseCol,
                 accentColor: accentBaseCol,
+                shadowOffset: customShadowOffset,
                 fillTexture: fillTexture,
-                translation: translations[activeLine.id] ?? activeLine.translation
+                translation: translations[activeLine.id] ?? activeLine.translation,
+                cache: cache
             )
             ctx.restoreGState()
             return
         }
 
-        // Standard smooth line / sweep / typewriter path (keeps v5.59 scrolling 3-line & sequential karaoke identical!)
+        // Standard smooth line / sweep / typewriter path
         let indicesToDraw: [(idx: Int, role: Int)]
         switch project.layoutPreset {
         case .centerSpotlight, .cinemaBottom, .minimalTop, .bilingualFocus, .leftStackedColumn, .oneWordPerBeat, .stackedLockup, .diegeticUI:
@@ -1346,6 +1412,7 @@ enum LyricsVideoFrameRenderer {
             let role: Int
             let text: String
             let font: UIFont
+            let ctLines: [CTLine]
             let lineHeight: CGFloat
             let totalHeight: CGFloat
             let style: LyricsVideoFontStyle
@@ -1366,7 +1433,14 @@ enum LyricsVideoFrameRenderer {
                 italic: style.isItalic
             )
             let rawText = style.isUppercase ? l.text.uppercased() : l.text
-            let ctLines = layoutCTLines(text: rawText, font: font, tracking: CGFloat(style.tracking) * scale, maxWidth: maxTextW, alignment: project.alignment.ctAlignment, color: activeBaseCol.uiColor)
+            let ctLines = layoutCTLines(
+                text: rawText, font: font, tracking: CGFloat(style.tracking) * scale,
+                maxWidth: maxTextW, alignment: project.alignment.ctAlignment,
+                color: isAct ? activeBaseCol : project.inactiveColor.withAlpha(1.0),
+                strokeColor: (isAct && style.strokeWidth > 0.05) ? strokeBaseCol : nil,
+                strokeWidth: isAct ? CGFloat(style.strokeWidth) : 0,
+                cache: cache
+            )
             let lh = (font.ascender - font.descender + font.leading) + CGFloat(style.lineSpacing) * scale * sizeFactor
             let totalH = max(lh, CGFloat(ctLines.count) * lh)
 
@@ -1376,11 +1450,11 @@ enum LyricsVideoFrameRenderer {
                let tr = (translations[l.id] ?? l.translation)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !tr.isEmpty {
                 let tFont = CustomFontManager.resolvedStudioUIFont(choice: project.translationFontChoice, size: pt * 0.52, weight: 500, italic: true)
-                transLines = layoutCTLines(text: tr, font: tFont, tracking: 0, maxWidth: maxTextW, alignment: project.alignment.ctAlignment, color: activeBaseCol.withAlpha(0.78).uiColor)
+                transLines = layoutCTLines(text: tr, font: tFont, tracking: 0, maxWidth: maxTextW, alignment: project.alignment.ctAlignment, color: activeBaseCol.withAlpha(0.78), cache: cache)
                 let tlh = tFont.ascender - tFont.descender + 4 * scale
                 transH = CGFloat(transLines.count) * tlh + 10 * scale
             }
-            return MeasuredRow(idx: entry.idx, role: entry.role, text: rawText, font: font, lineHeight: lh, totalHeight: totalH, style: style, translationCTLines: transLines, translationHeight: transH)
+            return MeasuredRow(idx: entry.idx, role: entry.role, text: rawText, font: font, ctLines: ctLines, lineHeight: lh, totalHeight: totalH, style: style, translationCTLines: transLines, translationHeight: transH)
         }
 
         let rowGap: CGFloat = 24 * scale
@@ -1407,7 +1481,8 @@ enum LyricsVideoFrameRenderer {
 
         let entryT = min(1.0, elapsed / 0.34)
         let entryEase = 1.0 - pow(1.0 - entryT, 3.0)
-        let effectiveShadow = project.glowRadius > 0.5 ? project.glowColor.withAlpha(max(0.55, project.glowColor.a)) : project.shadowColor
+        let glowAlpha = min(1.0, max(0.55, project.glowColor.a) * project.glowIntensity)
+        let effectiveShadow = project.glowRadius > 0.5 ? project.glowColor.withAlpha(glowAlpha) : project.shadowColor
 
         for (i, row) in rows.enumerated() {
             let lineObj = lines[row.idx]
@@ -1419,12 +1494,15 @@ enum LyricsVideoFrameRenderer {
                 let alpha = row.role == -1 ? 0.34 : (row.role == 1 ? 0.52 : 0.30)
                 ctx.setAlpha(CGFloat(alpha))
                 drawWrappedCTLines(
+                    precomputed: row.ctLines,
                     text: row.text, font: row.font, style: row.style, scale: scale,
                     boxLeft: boxLeft, maxWidth: maxTextW, topY: topY, lineHeight: row.lineHeight,
                     alignment: project.alignment, color: project.inactiveColor.withAlpha(1.0),
-                    strokeColor: nil, shadowColor: project.shadowColor.withAlpha(0.35), into: ctx
+                    strokeColor: nil, shadowColor: project.shadowColor.withAlpha(0.35),
+                    shadowOffset: customShadowOffset, cache: cache, into: ctx
                 )
             } else {
+                var dx: CGFloat = 0
                 var dy: CGFloat = 0
                 var sc: CGFloat = 1.0
                 var fade: Double = 1.0
@@ -1440,17 +1518,45 @@ enum LyricsVideoFrameRenderer {
                     let bounce = sin(min(1.0, elapsed / 0.42) * .pi)
                     dy = CGFloat(-6.0 * bounce) * scale
                     sc = CGFloat(1.0 + 0.03 * bounce)
-                default:
+                case .slideUp:
+                    dy = CGFloat(36.0 * (1.0 - entryEase)) * scale
+                    fade = entryEase
+                case .slideLeft:
+                    dx = CGFloat(48.0 * (1.0 - entryEase)) * scale
+                    fade = entryEase
+                case .zoomIn:
+                    sc = CGFloat(0.72 + 0.28 * entryEase)
+                    fade = entryEase
+                case .riseFade:
+                    dy = CGFloat(24.0 * (1.0 - entryEase)) * scale
+                    sc = CGFloat(0.96 + 0.04 * entryEase)
+                    fade = entryEase
+                case .karaokeSweep, .typewriter, .typewriterBlock, .typewriterPipe,
+                     .wordBuild, .blurSmear, .letterStagger, .oneWordBeat, .squashStretch,
+                     .springDrop, .zAxisSnap, .popBounce, .flipX, .swingIn, .glitchIn,
+                     .elasticPop, .revealMask, .karaokePill:
                     break
                 }
-                applyBlockTransform(ctx: ctx, pivot: CGPoint(x: centerX, y: topY + row.totalHeight * 0.5), rotationDeg: totalRotDeg, skewY: skewY, tx: exitOffsetX, ty: dy, scaleX: sc, scaleY: sc)
+                if styleExitProgress > 0.001 {
+                    let exitAlpha = LyricsVideoTextEffects.applyExitTransform(into: ctx, style: project.exitStyle, progress: styleExitProgress, size: size, scale: scale)
+                    fade *= Double(exitAlpha)
+                }
+                applyBlockTransform(ctx: ctx, pivot: CGPoint(x: centerX, y: topY + row.totalHeight * 0.5), rotationDeg: totalRotDeg, skewY: skewY, tx: exitOffsetX + dx, ty: dy, scaleX: sc, scaleY: sc)
                 ctx.setAlpha(CGFloat(fade))
+
+                if effectiveLabel.shape != .none && !effectiveLabel.perWord {
+                    let widths = row.ctLines.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil)) }
+                    let maxW = widths.max() ?? maxTextW * 0.4
+                    let lx = alignedX(lineWidth: maxW, boxLeft: boxLeft, maxWidth: maxTextW, alignment: project.alignment)
+                    let blockRect = CGRect(x: lx, y: topY, width: maxW, height: row.totalHeight + row.translationHeight * (row.translationCTLines.isEmpty ? 0 : 0.9))
+                    LyricsVideoTextEffects.drawTextLabel(into: ctx, rect: blockRect, style: effectiveLabel, scale: scale, isLit: true)
+                }
 
                 if effectiveMotion == .editorialSerif {
                     let barX = (project.alignment == .trailing) ? (boxLeft + maxTextW + 10 * scale) : (boxLeft - 14 * scale)
                     let barRect = CGRect(x: barX, y: topY + 6 * scale, width: 4 * scale, height: max(12, row.totalHeight - 12 * scale))
                     ctx.setFillColor(accentBaseCol.cgColor)
-                    ctx.addPath(UIBezierPath(roundedRect: barRect, cornerRadius: 2 * scale).cgPath)
+                    ctx.addPath(LyricsVideoRenderCache.roundedRectPath(barRect, radius: 2 * scale))
                     ctx.fillPath()
                 }
 
@@ -1466,11 +1572,12 @@ enum LyricsVideoFrameRenderer {
                     var st = row.style
                     if project.glowRadius > 0.5 { st.shadowRadius = project.glowRadius }
                     drawWrappedCTLines(
+                        precomputed: nil,
                         text: drawnText, font: row.font, style: st, scale: scale,
                         boxLeft: boxLeft, maxWidth: maxTextW, topY: topY, lineHeight: row.lineHeight,
                         alignment: project.alignment, color: activeBaseCol,
                         strokeColor: st.strokeWidth > 0.05 ? strokeBaseCol : nil,
-                        shadowColor: effectiveShadow, into: ctx
+                        shadowColor: effectiveShadow, shadowOffset: customShadowOffset, cache: cache, into: ctx
                     )
                 } else if usesSweep {
                     let litCharFrac = sequentialCharUTF16Progress(text: row.text, line: lineObj, syncMode: syncMode, lyricTime: lyricTime, lineProgress: lineProgress)
@@ -1481,17 +1588,18 @@ enum LyricsVideoFrameRenderer {
                         unlitColor: project.inactiveColor,
                         litColor: effectiveMotion == .karaokeSweep ? accentBaseCol : activeBaseCol,
                         strokeColor: row.style.strokeWidth > 0.05 ? strokeBaseCol : nil,
-                        shadowColor: effectiveShadow, into: ctx
+                        shadowColor: effectiveShadow, shadowOffset: customShadowOffset, cache: cache, into: ctx
                     )
                 } else {
                     var st = row.style
                     if project.glowRadius > 0.5 { st.shadowRadius = project.glowRadius }
                     drawWrappedCTLines(
+                        precomputed: row.ctLines,
                         text: row.text, font: row.font, style: st, scale: scale,
                         boxLeft: boxLeft, maxWidth: maxTextW, topY: topY, lineHeight: row.lineHeight,
                         alignment: project.alignment, color: activeBaseCol,
                         strokeColor: st.strokeWidth > 0.05 ? strokeBaseCol : nil,
-                        shadowColor: effectiveShadow, into: ctx
+                        shadowColor: effectiveShadow, shadowOffset: customShadowOffset, cache: cache, into: ctx
                     )
                 }
 
@@ -1499,11 +1607,13 @@ enum LyricsVideoFrameRenderer {
                     let tTop = topY + row.totalHeight + 8 * scale
                     let tFont = CustomFontManager.resolvedStudioUIFont(choice: project.translationFontChoice, size: row.font.pointSize * 0.52, weight: 500, italic: true)
                     let tlh = tFont.ascender - tFont.descender + 4 * scale
+                    let trShadow = project.shadowColor.withAlpha(0.45)
                     for (ti, tl) in row.translationCTLines.enumerated() {
                         let w = CGFloat(CTLineGetTypographicBounds(tl, nil, nil, nil))
                         let x = alignedX(lineWidth: w, boxLeft: boxLeft, maxWidth: maxTextW, alignment: project.alignment)
                         let by = tTop + CGFloat(ti) * tlh + tFont.ascender
-                        drawCTLine(tl, at: CGPoint(x: x, y: by), into: ctx, shadow: project.shadowColor.withAlpha(0.45), shadowRadius: 4 * scale)
+                        let tKey = "tr|\(lineObj.id)|\(ti)|\(Int((tFont.pointSize * 2).rounded()))|\(LyricsVideoRenderCache.colorKey(activeBaseCol))"
+                        drawCTLine(tl, at: CGPoint(x: x, y: by), into: ctx, shadow: trShadow, shadowRadius: 4 * scale, cacheKey: tKey, cache: cache)
                     }
                 }
             }
@@ -1569,6 +1679,7 @@ enum LyricsVideoFrameRenderer {
         lineIndex: Int,
         isActive: Bool,
         syncMode: LyricSyncMode,
+        time: Double,
         lyricTime: Double,
         elapsed: Double,
         lineDur: Double,
@@ -1576,6 +1687,7 @@ enum LyricsVideoFrameRenderer {
         style: LyricsVideoFontStyle,
         motion: LyricsVideoMotionStyle,
         fillMode: LyricsVideoTextFillMode,
+        labelStyle: LyricsVideoTextLabelStyle,
         project: LyricsVideoProject,
         scale: CGFloat,
         boxLeft: CGFloat,
@@ -1585,8 +1697,10 @@ enum LyricsVideoFrameRenderer {
         activeColor: LyricsVideoRGBA,
         strokeColor: LyricsVideoRGBA,
         accentColor: LyricsVideoRGBA,
+        shadowOffset: CGSize,
         fillTexture: CGImage?,
-        translation: String?
+        translation: String?,
+        cache: LyricsVideoRenderCache?
     ) {
         let tokens = splitWordsWithTiming(line: line, lineEnd: line.time + lineDur, syncMode: syncMode)
         guard !tokens.isEmpty else { return }
@@ -1598,13 +1712,13 @@ enum LyricsVideoFrameRenderer {
         let keywords = project.resolvedKeywordIndices(forLineID: line.id, words: tokens.map(\.text), activeWordIndex: currentWordIdx)
         let isOneWordMode = (project.layoutPreset == .oneWordPerBeat || motion == .oneWordBeat)
 
-        // Optional Diegetic UI mock track-list / article frame (R35)
+        // Optional mock track-list / article frame (R35)
         if project.layoutPreset == .diegeticUI {
             let boxW = min(maxWidth + 44 * scale, maxWidth * 1.12)
             let boxH = 180 * scale
             let r = CGRect(x: centerX - boxW * 0.5, y: anchorY - boxH * 0.5, width: boxW, height: boxH)
             ctx.saveGState()
-            ctx.addPath(UIBezierPath(roundedRect: r, cornerRadius: 16 * scale).cgPath)
+            ctx.addPath(LyricsVideoRenderCache.roundedRectPath(r, radius: 16 * scale))
             ctx.setFillColor(UIColor(white: 0.96, alpha: 0.92).cgColor)
             ctx.fillPath()
             let dotColors: [UIColor] = [.systemRed, .systemYellow, .systemGreen]
@@ -1613,6 +1727,17 @@ enum LyricsVideoFrameRenderer {
                 ctx.fillEllipse(in: CGRect(x: r.minX + 16 * scale + CGFloat(di) * 16 * scale, y: r.minY + 14 * scale, width: 9 * scale, height: 9 * scale))
             }
             ctx.restoreGState()
+        }
+
+        let measureWordWidth: (String, UIFont, CGFloat) -> CGFloat = { str, fnt, kern in
+            if let cache {
+                let k = "mw|\(fnt.fontName)|\(Int((fnt.pointSize * 4).rounded()))|\(Int((kern * 4).rounded()))|\(str.utf8.count):\(str)"
+                return cache.ctLine(forKey: k) {
+                    CTLineCreateWithAttributedString(NSAttributedString(string: str, attributes: [.font: fnt, .kern: kern]))
+                }.width
+            }
+            let ct = CTLineCreateWithAttributedString(NSAttributedString(string: str, attributes: [.font: fnt, .kern: kern]))
+            return CGFloat(CTLineGetTypographicBounds(ct, nil, nil, nil))
         }
 
         // Single-word-per-beat mode (R05 / R07 / R31)
@@ -1627,41 +1752,47 @@ enum LyricsVideoFrameRenderer {
             let basePt = CGFloat(style.fontSize) * scale * (isKW ? CGFloat(project.keywordScale) : 1.0)
             let fontChoice = (isKW && !project.keywordFontChoice.isEmpty) ? project.keywordFontChoice : style.fontChoice
             var font = CustomFontManager.resolvedStudioUIFont(choice: fontChoice, size: basePt, weight: style.weight, italic: isKW ? (project.keywordItalic || style.isItalic) : style.isItalic)
-            let measuredW = CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(NSAttributedString(string: wordStr, attributes: [.font: font, .kern: CGFloat(style.tracking) * scale])), nil, nil, nil))
+            let kern = CGFloat(style.tracking) * scale
+            let measuredW = measureWordWidth(wordStr, font, kern)
             if measuredW > maxWidth && measuredW > 1 {
                 let shrink = max(0.35, maxWidth / measuredW)
                 font = CustomFontManager.resolvedStudioUIFont(choice: fontChoice, size: basePt * shrink, weight: style.weight, italic: isKW ? (project.keywordItalic || style.isItalic) : style.isItalic)
             }
             let col = isKW ? project.keywordColor : activeColor
-            let glow = isKW && project.keywordGlowColor.a > 0.05 ? project.keywordGlowColor : (project.glowRadius > 0.5 ? project.glowColor : project.shadowColor)
-            let motionTF = wordMotionTransform(motion: motion, wordElapsed: wElapsed, scale: scale)
-            // Subtle beat-synced X jitter on R07/R05
+            let glowAlpha = min(1.0, max(0.55, project.glowColor.a) * project.glowIntensity)
+            let glow = isKW && project.keywordGlowColor.a > 0.05 ? project.keywordGlowColor : (project.glowRadius > 0.5 ? project.glowColor.withAlpha(glowAlpha) : project.shadowColor)
+            let motionTF = wordMotionTransform(motion: motion, wordElapsed: wElapsed, wordIndex: tok.index, scale: scale)
             let jumpX: CGFloat = (project.bicolorStrobe == .perBeat && tokens.count > 2) ? CGFloat([-0.08, 0.0, 0.08][tok.index % 3]) * maxWidth : 0
-            let wAttr = NSAttributedString(string: wordStr, attributes: [.font: font, .foregroundColor: col.uiColor, .kern: CGFloat(style.tracking) * scale])
-            let ct = CTLineCreateWithAttributedString(wAttr)
-            let w = CGFloat(CTLineGetTypographicBounds(ct, nil, nil, nil))
+            let w = measureWordWidth(wordStr, font, kern)
             ctx.saveGState()
             ctx.setAlpha(CGFloat(motionTF.alpha))
             let piv = CGPoint(x: centerX + jumpX, y: anchorY)
             ctx.translateBy(x: piv.x + motionTF.dx, y: piv.y + motionTF.dy)
+            if abs(motionTF.rot) > 0.0005 { ctx.rotate(by: motionTF.rot) }
             ctx.scaleBy(x: motionTF.sx, y: motionTF.sy)
+            if labelStyle.shape != .none {
+                let lr = CGRect(x: -w * 0.5, y: font.capHeight * 0.5 - font.ascender, width: w, height: font.ascender - font.descender)
+                LyricsVideoTextEffects.drawTextLabel(into: ctx, rect: lr, style: labelStyle, scale: scale, isLit: true)
+            }
             ctx.translateBy(x: -w * 0.5, y: font.capHeight * 0.5)
             drawStyledWord(
-                text: wordStr, font: font, tracking: CGFloat(style.tracking) * scale,
+                text: wordStr, font: font, tracking: kern,
                 fillMode: fillMode, isSung: true, isKeyword: isKW,
                 fillColor: col, strokeColor: strokeColor, strokeWidth: max(style.strokeWidth, fillMode == .hollowOutline ? 3.0 : 0),
                 accentColor: accentColor, glowColor: glow, glowRadius: max(project.glowRadius, style.shadowRadius) * Double(scale),
-                fillTexture: fillTexture, into: ctx, scale: scale
+                shadowOffset: shadowOffset, project: project, time: time,
+                fillTexture: fillTexture, cache: cache, into: ctx, scale: scale
             )
             ctx.restoreGState()
             return
         }
 
-        // Multi-word stacked/wrapped flow layout (handles leftStackedColumn, stackedLockup, wordBuild, R03, R04, R28, R29, R32, R33, R34, R35)
+        // Multi-word stacked/wrapped flow layout
         let forceOnePerLine = (project.layoutPreset == .leftStackedColumn)
         let forceTightStack = (project.layoutPreset == .stackedLockup)
         let wrapW = forceTightStack ? (maxWidth * 0.56) : maxWidth
         let spaceW = CGFloat(style.fontSize) * scale * 0.28
+        let kern = CGFloat(style.tracking) * scale
 
         struct PlacedWord {
             let tok: TimedWordToken
@@ -1670,11 +1801,10 @@ enum LyricsVideoFrameRenderer {
             let width: CGFloat
             let height: CGFloat
             let isKW: Bool
-            var x: CGFloat = 0
-            var y: CGFloat = 0
         }
 
         var items: [PlacedWord] = []
+        items.reserveCapacity(tokens.count)
         for tok in tokens {
             let isKW = keywords.contains(tok.index)
             let isType = (motion == .typewriter || motion == .typewriterBlock || motion == .typewriterPipe)
@@ -1700,8 +1830,7 @@ enum LyricsVideoFrameRenderer {
                 weight: isKW ? max(style.weight, 700) : style.weight,
                 italic: isKW ? (project.keywordItalic || style.isItalic) : style.isItalic
             )
-            let ct = CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.font: font, .kern: CGFloat(style.tracking) * scale]))
-            let w = CGFloat(CTLineGetTypographicBounds(ct, nil, nil, nil))
+            let w = measureWordWidth(s, font, kern)
             let h = (font.ascender - font.descender) + CGFloat(style.lineSpacing) * scale
             items.append(PlacedWord(tok: tok, text: s, font: font, width: w, height: h, isKW: isKW))
         }
@@ -1725,15 +1854,24 @@ enum LyricsVideoFrameRenderer {
 
         let rowHeights = visualRows.map { r in r.map(\.height).max() ?? (CGFloat(style.fontSize) * scale) }
         let totalBlockH = rowHeights.reduce(0, +)
-        var yCursor = anchorY - totalBlockH * 0.5
+        let blockTopY = anchorY - totalBlockH * 0.5
+        var yCursor = blockTopY
         let effectiveAlign: LyricsVideoAlignment = forceOnePerLine ? .leading : project.alignment
         let hidesUpcoming = (motion == .wordBuild || motion == .blurSmear || motion == .letterStagger || motion == .springDrop) && fillMode != .hollowToSolidKaraoke
 
+        if labelStyle.shape != .none && !labelStyle.perWord && !visualRows.isEmpty {
+            let maxRowW = visualRows.map { r in
+                r.reduce(CGFloat(0)) { $0 + $1.width } + spaceW * CGFloat(max(0, r.count - 1))
+            }.max() ?? maxWidth * 0.4
+            let lx = alignedX(lineWidth: maxRowW, boxLeft: boxLeft, maxWidth: maxWidth, alignment: effectiveAlign)
+            LyricsVideoTextEffects.drawTextLabel(into: ctx, rect: CGRect(x: lx, y: blockTopY, width: maxRowW, height: totalBlockH), style: labelStyle, scale: scale, isLit: true)
+        }
+
+        let glowAlpha = min(1.0, max(0.55, project.glowColor.a) * project.glowIntensity)
         for (ri, rItems) in visualRows.enumerated() {
             let rh = rowHeights[ri]
             let rowW = rItems.reduce(CGFloat(0)) { $0 + $1.width } + spaceW * CGFloat(max(0, rItems.count - 1))
             var xCursor = alignedX(lineWidth: rowW, boxLeft: boxLeft, maxWidth: maxWidth, alignment: effectiveAlign)
-            // Optional R28 horizontal perspective depth shrink toward the right/bottom
             let rowDepthScale: CGFloat = (forceOnePerLine && abs(project.perspectiveSkewY) > 0.02) ? max(0.76, 1.0 - CGFloat(ri) * 0.045) : 1.0
 
             for item in rItems {
@@ -1744,9 +1882,9 @@ enum LyricsVideoFrameRenderer {
                     continue
                 }
                 let wElapsed = isActive ? max(0, lyricTime - item.tok.startTime) : 1.0
-                let mTF: (dx: CGFloat, dy: CGFloat, sx: CGFloat, sy: CGFloat, alpha: Double) = isSung
-                    ? wordMotionTransform(motion: (motion == .wordBuild ? .popBounce : motion), wordElapsed: wElapsed, scale: scale)
-                    : (dx: 0, dy: 0, sx: 1, sy: 1, alpha: fillMode == .hollowToSolidKaraoke ? 0.92 : 0.45)
+                let mTF: (dx: CGFloat, dy: CGFloat, sx: CGFloat, sy: CGFloat, rot: CGFloat, alpha: Double) = isSung
+                    ? wordMotionTransform(motion: (motion == .wordBuild ? .popBounce : motion), wordElapsed: wElapsed, wordIndex: item.tok.index, scale: scale)
+                    : (dx: 0, dy: 0, sx: 1, sy: 1, rot: 0, alpha: (fillMode == .hollowToSolidKaraoke || motion == .karaokePill) ? 0.92 : 0.45)
 
                 let col: LyricsVideoRGBA = {
                     if item.isKW { return project.keywordColor }
@@ -1756,14 +1894,13 @@ enum LyricsVideoFrameRenderer {
                 }()
                 let glowCol: LyricsVideoRGBA = {
                     if item.isKW && project.keywordGlowColor.a > 0.05 { return project.keywordGlowColor }
-                    if project.glowRadius > 0.5 && project.glowColor.a > 0.05 { return project.glowColor }
+                    if project.glowRadius > 0.5 && project.glowColor.a > 0.05 { return project.glowColor.withAlpha(glowAlpha) }
                     return project.shadowColor
                 }()
                 let glowRad = (item.isKW && project.keywordGlowColor.a > 0.05) ? max(16.0, project.glowRadius) : max(project.glowRadius, style.shadowRadius)
                 let effectiveWordFill: LyricsVideoTextFillMode = {
                     if fillMode == .invertedHighlightBlock && !item.isKW && !isCurrent { return .solid }
                     if forceOnePerLine && fillMode == .hollowToSolidKaraoke {
-                        // R28: active word is solid white; R34: sung words snap to solid white
                         if project.activeTemplateID == "r28_3d_outline" { return isCurrent ? .solid : .hollowOutline }
                         return isSung ? .solid : .hollowOutline
                     }
@@ -1776,15 +1913,26 @@ enum LyricsVideoFrameRenderer {
                 let pivX = xCursor + item.width * 0.5
                 let pivY = yCursor + rh * 0.5
                 ctx.translateBy(x: pivX + mTF.dx, y: pivY + mTF.dy)
+                if abs(mTF.rot) > 0.0005 { ctx.rotate(by: mTF.rot) }
                 ctx.scaleBy(x: mTF.sx * rowDepthScale, y: mTF.sy * rowDepthScale)
+                let wordBox = CGRect(x: -item.width * 0.5, y: (baselineY - pivY) - item.font.ascender, width: item.width, height: item.font.ascender - item.font.descender)
+                if labelStyle.shape != .none && labelStyle.perWord {
+                    LyricsVideoTextEffects.drawTextLabel(into: ctx, rect: wordBox, style: labelStyle, scale: scale, isLit: isCurrent || !isActive)
+                } else if motion == .karaokePill && isCurrent {
+                    let pill = wordBox.insetBy(dx: -10 * scale, dy: -4 * scale)
+                    ctx.addPath(LyricsVideoRenderCache.roundedRectPath(pill, radius: pill.height * 0.5))
+                    ctx.setFillColor(LyricsVideoRenderCache.cgColor(from: accentColor.withAlpha(0.88)))
+                    ctx.fillPath()
+                }
                 ctx.translateBy(x: -item.width * 0.5, y: baselineY - pivY)
                 drawStyledWord(
-                    text: item.text, font: item.font, tracking: CGFloat(style.tracking) * scale,
+                    text: item.text, font: item.font, tracking: kern,
                     fillMode: effectiveWordFill, isSung: isSung, isKeyword: item.isKW,
                     fillColor: col, strokeColor: strokeColor,
                     strokeWidth: max(style.strokeWidth, (effectiveWordFill == .hollowOutline || effectiveWordFill == .hollowToSolidKaraoke) ? 3.2 : 0),
                     accentColor: accentColor, glowColor: glowCol, glowRadius: glowRad * Double(scale),
-                    fillTexture: fillTexture, into: ctx, scale: scale
+                    shadowOffset: shadowOffset, project: project, time: time,
+                    fillTexture: fillTexture, cache: cache, into: ctx, scale: scale
                 )
                 ctx.restoreGState()
                 xCursor += item.width + spaceW
@@ -1795,52 +1943,65 @@ enum LyricsVideoFrameRenderer {
         // Optional translation line beneath tokenized block
         if project.showTranslation, let tr = translation?.trimmingCharacters(in: .whitespacesAndNewlines), !tr.isEmpty {
             let tFont = CustomFontManager.resolvedStudioUIFont(choice: project.translationFontChoice, size: max(14, CGFloat(style.fontSize) * scale * 0.50), weight: 500, italic: true)
-            let tLines = layoutCTLines(text: tr, font: tFont, tracking: 0, maxWidth: maxWidth, alignment: effectiveAlign.ctAlignment, color: activeColor.withAlpha(0.80).uiColor)
+            let tLines = layoutCTLines(text: tr, font: tFont, tracking: 0, maxWidth: maxWidth, alignment: effectiveAlign.ctAlignment, color: activeColor.withAlpha(0.80), cache: cache)
             let tlh = tFont.ascender - tFont.descender + 4 * scale
+            let trShadow = project.shadowColor.withAlpha(0.45)
             for (ti, tl) in tLines.enumerated() {
                 let w = CGFloat(CTLineGetTypographicBounds(tl, nil, nil, nil))
                 let x = alignedX(lineWidth: w, boxLeft: boxLeft, maxWidth: maxWidth, alignment: effectiveAlign)
-                drawCTLine(tl, at: CGPoint(x: x, y: yCursor + 12 * scale + CGFloat(ti) * tlh + tFont.ascender), into: ctx, shadow: project.shadowColor.withAlpha(0.45), shadowRadius: 4 * scale)
+                let tKey = "ttr|\(line.id)|\(ti)|\(Int((tFont.pointSize * 2).rounded()))|\(LyricsVideoRenderCache.colorKey(activeColor))"
+                drawCTLine(tl, at: CGPoint(x: x, y: yCursor + 12 * scale + CGFloat(ti) * tlh + tFont.ascender), into: ctx, shadow: trShadow, shadowRadius: 4 * scale, cacheKey: tKey, cache: cache)
             }
         }
         _ = (lineIndex, elapsed, lineProgress)
     }
 
-    private static func wordMotionTransform(motion: LyricsVideoMotionStyle, wordElapsed: Double, scale: CGFloat) -> (dx: CGFloat, dy: CGFloat, sx: CGFloat, sy: CGFloat, alpha: Double) {
+    private static func wordMotionTransform(
+        motion: LyricsVideoMotionStyle,
+        wordElapsed: Double,
+        wordIndex: Int,
+        scale: CGFloat
+    ) -> (dx: CGFloat, dy: CGFloat, sx: CGFloat, sy: CGFloat, rot: CGFloat, alpha: Double) {
         switch motion {
         case .popBounce, .wordBuild:
             let t = min(1.0, wordElapsed / 0.16)
             let over = t < 0.65 ? (0.80 + 0.34 * (t / 0.65)) : (1.14 - 0.14 * ((t - 0.65) / 0.35))
-            return (0, CGFloat(8.0 * (1.0 - t)) * scale, CGFloat(over), CGFloat(over), min(1.0, t * 2.2))
+            return (0, CGFloat(8.0 * (1.0 - t)) * scale, CGFloat(over), CGFloat(over), 0, min(1.0, t * 2.2))
         case .squashStretch:
             let t = min(1.0, wordElapsed / 0.18)
             let ease = 1.0 - pow(1.0 - t, 3.0)
             let sx = 2.15 - 1.15 * ease
             let sy = 0.45 + 0.55 * ease
-            return (0, 0, CGFloat(sx), CGFloat(sy), 1.0)
+            return (0, 0, CGFloat(sx), CGFloat(sy), 0, 1.0)
         case .springDrop:
             let t = min(1.0, wordElapsed / 0.22)
             let spring = 1.0 - exp(-t * 9.0) * cos(t * 14.0)
             let dy = -48.0 * (1.0 - spring)
-            return (0, CGFloat(dy) * scale, 1.0, 1.0, min(1.0, t * 3.0))
+            return (0, CGFloat(dy) * scale, 1.0, 1.0, 0, min(1.0, t * 3.0))
         case .zAxisSnap:
             let t = min(1.0, wordElapsed / 0.14)
             let snap = 1.0 - pow(2.0, -10.0 * t)
             let sc = 2.35 - 1.35 * snap
-            return (0, 0, CGFloat(sc), CGFloat(sc), min(1.0, t * 4.0))
+            return (0, 0, CGFloat(sc), CGFloat(sc), 0, min(1.0, t * 4.0))
         case .blurSmear:
             let t = min(1.0, wordElapsed / 0.26)
             let ease = 1.0 - pow(1.0 - t, 2.5)
-            return (CGFloat(-22.0 * (1.0 - ease)) * scale, 0, CGFloat(1.0 + 0.12 * (1.0 - ease)), 1.0, ease)
+            return (CGFloat(-22.0 * (1.0 - ease)) * scale, 0, CGFloat(1.0 + 0.12 * (1.0 - ease)), 1.0, 0, ease)
         case .oneWordBeat:
             let t = min(1.0, wordElapsed / 0.10)
             let sc = 1.08 - 0.08 * t
-            return (0, 0, CGFloat(sc), CGFloat(sc), 1.0)
+            return (0, 0, CGFloat(sc), CGFloat(sc), 0, 1.0)
         case .cinemaFade:
             let t = min(1.0, wordElapsed / 0.35)
-            return (0, CGFloat(10.0 * (1.0 - t)) * scale, 1.0, 1.0, t)
-        default:
-            return (0, 0, 1.0, 1.0, 1.0)
+            return (0, CGFloat(10.0 * (1.0 - t)) * scale, 1.0, 1.0, 0, t)
+        case .slideUp, .slideLeft, .zoomIn, .flipX, .swingIn, .glitchIn, .elasticPop, .riseFade, .revealMask, .karaokePill:
+            if let extra = LyricsVideoTextEffects.applyExtraWordMotion(style: motion, age: wordElapsed, wordIndex: wordIndex, scale: scale) {
+                return (extra.tx, extra.ty, extra.sx, extra.sy, extra.rot, Double(extra.alpha))
+            }
+            return (0, 0, 1.0, 1.0, 0, 1.0)
+        case .appleGlow, .karaokeSweep, .spotifyFlow, .typewriter, .waveBounce, .editorialSerif,
+             .letterStagger, .typewriterBlock, .typewriterPipe:
+            return (0, 0, 1.0, 1.0, 0, 1.0)
         }
     }
 
@@ -1857,29 +2018,59 @@ enum LyricsVideoFrameRenderer {
         accentColor: LyricsVideoRGBA,
         glowColor: LyricsVideoRGBA,
         glowRadius: Double,
+        shadowOffset: CGSize,
+        project: LyricsVideoProject,
+        time: Double,
         fillTexture: CGImage?,
+        cache: LyricsVideoRenderCache?,
         into ctx: CGContext,
         scale: CGFloat
     ) {
+        let fKey = "\(font.fontName)|\(Int((font.pointSize * 4).rounded()))|\(Int((tracking * 4).rounded()))|\(text.utf8.count):\(text)"
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: fillColor.uiColor,
             .kern: tracking
         ]
-        let baseLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: baseAttrs))
+        let baseLine: CTLine
+        if let cache {
+            baseLine = cache.ctLine(forKey: "bl|\(fKey)|\(LyricsVideoRenderCache.colorKey(fillColor))") {
+                CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: baseAttrs))
+            }.line
+        } else {
+            baseLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: baseAttrs))
+        }
         var asc: CGFloat = 0, desc: CGFloat = 0, lead: CGFloat = 0
         let w = CGFloat(CTLineGetTypographicBounds(baseLine, &asc, &desc, &lead))
         let h = max(4, asc + desc)
 
         switch fillMode {
         case .solid:
-            var attrs = baseAttrs
+            if project.outerStrokeWidth > 0.1 {
+                let outerW = CGFloat(max(strokeWidth, 0) + project.outerStrokeWidth * 2.0)
+                let oKey = "os|\(fKey)|\(Int((outerW * 10).rounded()))|\(LyricsVideoRenderCache.colorKey(project.outerStrokeColor))"
+                let oLine: CTLine = cache?.ctLine(forKey: oKey) {
+                    CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                        .font: font, .strokeColor: project.outerStrokeColor.uiColor, .foregroundColor: UIColor.clear, .strokeWidth: outerW, .kern: tracking
+                    ]))
+                }.line ?? CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                    .font: font, .strokeColor: project.outerStrokeColor.uiColor, .foregroundColor: UIColor.clear, .strokeWidth: outerW, .kern: tracking
+                ]))
+                drawCTLine(oLine, at: .zero, into: ctx, shadow: nil, shadowRadius: 0)
+            }
+            let line: CTLine
             if strokeWidth > 0.05 {
+                var attrs = baseAttrs
                 attrs[.strokeColor] = strokeColor.uiColor
                 attrs[.strokeWidth] = -CGFloat(strokeWidth)
+                let sKey = "sl|\(fKey)|\(LyricsVideoRenderCache.colorKey(fillColor))|\(LyricsVideoRenderCache.colorKey(strokeColor))|\(Int((strokeWidth * 10).rounded()))"
+                line = cache?.ctLine(forKey: sKey) { CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs)) }.line
+                    ?? CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+            } else {
+                line = baseLine
             }
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-            drawCTLine(line, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius))
+            let spKey = "wsp|\(fKey)|\(LyricsVideoRenderCache.colorKey(fillColor))|\(LyricsVideoRenderCache.colorKey(strokeColor))|\(Int((strokeWidth * 10).rounded()))|\(LyricsVideoRenderCache.colorKey(glowColor))|\(Int(glowRadius.rounded()))"
+            drawCTLine(line, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius), shadowOffset: shadowOffset, cacheKey: spKey, cache: cache)
 
         case .hollowOutline:
             let attrs: [NSAttributedString.Key: Any] = [
@@ -1890,7 +2081,7 @@ enum LyricsVideoFrameRenderer {
                 .kern: tracking
             ]
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-            drawCTLine(line, at: .zero, into: ctx, shadow: glowColor.withAlpha(0.35), shadowRadius: CGFloat(glowRadius * 0.4))
+            drawCTLine(line, at: .zero, into: ctx, shadow: glowColor.withAlpha(0.35), shadowRadius: CGFloat(glowRadius * 0.4), shadowOffset: shadowOffset)
 
         case .hollowToSolidKaraoke:
             if isSung {
@@ -1898,7 +2089,7 @@ enum LyricsVideoFrameRenderer {
                 attrs[.strokeColor] = fillColor.uiColor
                 attrs[.strokeWidth] = -CGFloat(max(0.8, strokeWidth * 0.35))
                 let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-                drawCTLine(line, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius))
+                drawCTLine(line, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius), shadowOffset: shadowOffset)
             } else {
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: font,
@@ -1925,48 +2116,43 @@ enum LyricsVideoFrameRenderer {
             drawCTLine(invLine, at: .zero, into: ctx, shadow: nil, shadowRadius: 0)
 
         case .videoInText:
-            let pad = ceil(8 * scale)
-            let mw = max(8, Int(ceil(w + pad * 2)))
-            let mh = max(8, Int(ceil(h + pad * 2)))
-            if let maskCtx = CGContext(data: nil, width: mw, height: mh, bitsPerComponent: 8, bytesPerRow: mw, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) {
-                maskCtx.setFillColor(gray: 0, alpha: 1)
-                maskCtx.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
-                let maskLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+            let maskLine: CTLine = cache?.ctLine(forKey: "wl|\(fKey)") {
+                CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
                     .font: font, .foregroundColor: UIColor.white, .kern: tracking
                 ]))
-                maskCtx.textMatrix = .identity
-                maskCtx.textPosition = CGPoint(x: pad, y: desc + pad)
-                CTLineDraw(maskLine, maskCtx)
-                if let maskCG = maskCtx.makeImage() {
-                    let targetR = CGRect(x: -pad, y: -asc - pad, width: CGFloat(mw), height: CGFloat(mh))
-                    ctx.saveGState()
-                    ctx.translateBy(x: 0, y: targetR.minY + targetR.maxY)
-                    ctx.scaleBy(x: 1, y: -1)
-                    ctx.clip(to: targetR, mask: maskCG)
-                    if let tex = fillTexture {
-                        let tw = CGFloat(max(1, tex.width))
-                        let th = CGFloat(max(1, tex.height))
-                        let sc = max(targetR.width / tw, targetR.height / th)
-                        let dr = CGRect(x: targetR.midX - tw * sc * 0.5, y: targetR.midY - th * sc * 0.5, width: tw * sc, height: th * sc)
-                        ctx.draw(tex, in: dr)
-                    } else {
-                        let cols = [accentColor.cgColor, LyricsVideoRGBA(hex: "#F472B6").cgColor, LyricsVideoRGBA(hex: "#38BDF8").cgColor] as CFArray
-                        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cols, locations: [0, 0.5, 1]) {
-                            ctx.drawLinearGradient(g, start: CGPoint(x: targetR.minX, y: targetR.minY), end: CGPoint(x: targetR.maxX, y: targetR.maxY), options: [])
-                        }
+            }.line ?? CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: UIColor.white, .kern: tracking
+            ]))
+            if let maskCG = LyricsVideoTextEffects.glyphMask(for: maskLine, width: w, ascent: asc, descent: desc, cacheKey: fKey, cache: cache) {
+                let pad: CGFloat = 8
+                let targetR = CGRect(x: -pad, y: -asc - pad, width: CGFloat(maskCG.width), height: CGFloat(maskCG.height))
+                ctx.saveGState()
+                ctx.translateBy(x: 0, y: targetR.minY + targetR.maxY)
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.clip(to: targetR, mask: maskCG)
+                if let tex = fillTexture {
+                    let tw = CGFloat(max(1, tex.width))
+                    let th = CGFloat(max(1, tex.height))
+                    let sc = max(targetR.width / tw, targetR.height / th)
+                    let dr = CGRect(x: targetR.midX - tw * sc * 0.5, y: targetR.midY - th * sc * 0.5, width: tw * sc, height: th * sc)
+                    ctx.draw(tex, in: dr)
+                } else {
+                    let cols = [accentColor.cgColor, LyricsVideoRGBA(hex: "#F472B6").cgColor, LyricsVideoRGBA(hex: "#38BDF8").cgColor] as CFArray
+                    if let g = CGGradient(colorsSpace: LyricsVideoRenderCache.sharedColorSpace, colors: cols, locations: [0, 0.5, 1]) {
+                        ctx.drawLinearGradient(g, start: CGPoint(x: targetR.minX, y: targetR.minY), end: CGPoint(x: targetR.maxX, y: targetR.maxY), options: [])
                     }
-                    ctx.restoreGState()
                 }
+                ctx.restoreGState()
             }
             if strokeWidth > 0.05 {
                 let sLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
                     .font: font, .strokeColor: strokeColor.uiColor, .foregroundColor: UIColor.clear, .strokeWidth: CGFloat(strokeWidth), .kern: tracking
                 ]))
-                drawCTLine(sLine, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius))
+                drawCTLine(sLine, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius), shadowOffset: shadowOffset)
             }
 
         case .slicedBand:
-            drawCTLine(baseLine, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius))
+            drawCTLine(baseLine, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius), shadowOffset: shadowOffset)
             let lowerR = CGRect(x: -12, y: -asc * 0.35, width: w + 24, height: asc * 0.35 + desc + 12)
             ctx.saveGState()
             ctx.clip(to: lowerR)
@@ -1981,7 +2167,17 @@ enum LyricsVideoFrameRenderer {
                 .font: font, .foregroundColor: accentColor.withAlpha(isKeyword ? 0.90 : 0.72).uiColor, .kern: tracking
             ]))
             drawCTLine(echoLine, at: CGPoint(x: 4 * scale, y: 11 * scale), into: ctx, shadow: accentColor.withAlpha(0.5), shadowRadius: 6 * scale)
-            drawCTLine(baseLine, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius))
+            drawCTLine(baseLine, at: .zero, into: ctx, shadow: glowColor, shadowRadius: CGFloat(glowRadius), shadowOffset: shadowOffset)
+
+        case .linearGradient, .verticalGradient, .metallicGold, .chromeSilver, .rainbowGradient,
+             .neonTube, .extrude3D, .doubleOutline, .glitchRGB, .retroShadow, .stickerCutout, .halftone:
+            LyricsVideoTextEffects.drawStyledGlyphWord(
+                text: text, font: font, tracking: tracking, fillMode: fillMode,
+                width: w, ascent: asc, descent: desc,
+                fillColor: fillColor, strokeColor: strokeColor, strokeWidth: strokeWidth,
+                accentColor: accentColor, glowColor: glowColor, glowRadius: glowRadius,
+                project: project, scale: scale, time: time, cache: cache, into: ctx
+            )
         }
     }
 
@@ -2031,34 +2227,42 @@ enum LyricsVideoFrameRenderer {
         tracking: CGFloat,
         maxWidth: CGFloat,
         alignment: CTTextAlignment,
-        color: UIColor,
-        strokeColor: UIColor? = nil,
-        strokeWidth: CGFloat = 0
+        color: LyricsVideoRGBA,
+        strokeColor: LyricsVideoRGBA? = nil,
+        strokeWidth: CGFloat = 0,
+        cache: LyricsVideoRenderCache? = nil
     ) -> [CTLine] {
-        var align = alignment
-        let pSettings = [
-            CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: &align)
-        ]
-        let pStyle = CTParagraphStyleCreate(pSettings, pSettings.count)
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            .kern: tracking,
-            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): pStyle
-        ]
-        if let strokeColor, strokeWidth > 0.05 {
-            attrs[.strokeColor] = strokeColor
-            // Negative strokeWidth draws both stroke and fill in CoreText
-            attrs[.strokeWidth] = -strokeWidth
+        let build: () -> [CTLine] = {
+            var align = alignment
+            let pSettings = [
+                CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: &align)
+            ]
+            let pStyle = CTParagraphStyleCreate(pSettings, pSettings.count)
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color.uiColor,
+                .kern: tracking,
+                NSAttributedString.Key(kCTParagraphStyleAttributeName as String): pStyle
+            ]
+            if let strokeColor, strokeWidth > 0.05 {
+                attrs[.strokeColor] = strokeColor.uiColor
+                // Negative strokeWidth draws both stroke and fill in CoreText
+                attrs[.strokeWidth] = -strokeWidth
+            }
+            let attrStr = NSAttributedString(string: text, attributes: attrs)
+            let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
+            let path = CGPath(rect: CGRect(x: 0, y: 0, width: max(40, maxWidth), height: 4000), transform: nil)
+            let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, nil)
+            return (CTFrameGetLines(frame) as? [CTLine]) ?? []
         }
-        let attrStr = NSAttributedString(string: text, attributes: attrs)
-        let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
-        let path = CGPath(rect: CGRect(x: 0, y: 0, width: max(40, maxWidth), height: 4000), transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, nil)
-        return (CTFrameGetLines(frame) as? [CTLine]) ?? []
+        guard let cache else { return build() }
+        let scKey = strokeColor.map(LyricsVideoRenderCache.colorKey) ?? 0
+        let key = "wrap|\(font.fontName)|\(Int((font.pointSize * 4).rounded()))|\(Int((tracking * 4).rounded()))|\(Int(maxWidth.rounded()))|\(alignment.rawValue)|\(LyricsVideoRenderCache.colorKey(color))|\(scKey)|\(Int((strokeWidth * 10).rounded()))|\(text.utf8.count):\(text)"
+        return cache.wrappedLines(forKey: key, build: build)
     }
 
     private static func drawWrappedCTLines(
+        precomputed: [CTLine]?,
         text: String,
         font: UIFont,
         style: LyricsVideoFontStyle,
@@ -2071,23 +2275,30 @@ enum LyricsVideoFrameRenderer {
         color: LyricsVideoRGBA,
         strokeColor: LyricsVideoRGBA?,
         shadowColor: LyricsVideoRGBA?,
+        shadowOffset: CGSize?,
+        cache: LyricsVideoRenderCache?,
         into ctx: CGContext
     ) {
-        let ctLines = layoutCTLines(
+        let ctLines = precomputed ?? layoutCTLines(
             text: text,
             font: font,
             tracking: CGFloat(style.tracking) * scale,
             maxWidth: maxWidth,
             alignment: alignment.ctAlignment,
-            color: color.uiColor,
-            strokeColor: strokeColor?.uiColor,
-            strokeWidth: CGFloat(style.strokeWidth)
+            color: color,
+            strokeColor: strokeColor,
+            strokeWidth: CGFloat(style.strokeWidth),
+            cache: cache
         )
+        let sr = CGFloat(style.shadowRadius) * scale
+        let baseKey: String? = (cache != nil && sr > 0.5)
+            ? "ln|\(font.fontName)|\(Int((font.pointSize * 4).rounded()))|\(Int((CGFloat(style.tracking) * scale * 4).rounded()))|\(Int(maxWidth.rounded()))|\(LyricsVideoRenderCache.colorKey(color))|\(strokeColor.map(LyricsVideoRenderCache.colorKey) ?? 0)|\(Int((style.strokeWidth * 10).rounded()))|\(shadowColor.map(LyricsVideoRenderCache.colorKey) ?? 0)|\(Int(sr.rounded()))|\(text.utf8.count):\(text)"
+            : nil
         for (i, line) in ctLines.enumerated() {
             let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             let x = alignedX(lineWidth: w, boxLeft: boxLeft, maxWidth: maxWidth, alignment: alignment)
             let baselineY = topY + CGFloat(i) * lineHeight + font.ascender
-            drawCTLine(line, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor, shadowRadius: CGFloat(style.shadowRadius) * scale)
+            drawCTLine(line, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor, shadowRadius: sr, shadowOffset: shadowOffset, cacheKey: baseKey.map { "\($0)#\(i)" }, cache: cache)
         }
     }
 
@@ -2108,17 +2319,21 @@ enum LyricsVideoFrameRenderer {
         litColor: LyricsVideoRGBA,
         strokeColor: LyricsVideoRGBA?,
         shadowColor: LyricsVideoRGBA?,
+        shadowOffset: CGSize?,
+        cache: LyricsVideoRenderCache?,
         into ctx: CGContext
     ) {
+        let baseStroke = strokeColor?.withAlpha(0.55)
         let baseLines = layoutCTLines(
             text: text,
             font: font,
             tracking: CGFloat(style.tracking) * scale,
             maxWidth: maxWidth,
             alignment: alignment.ctAlignment,
-            color: unlitColor.uiColor,
-            strokeColor: strokeColor?.withAlpha(0.55).uiColor,
-            strokeWidth: CGFloat(style.strokeWidth)
+            color: unlitColor,
+            strokeColor: baseStroke,
+            strokeWidth: CGFloat(style.strokeWidth),
+            cache: cache
         )
         let litLines = layoutCTLines(
             text: text,
@@ -2126,10 +2341,19 @@ enum LyricsVideoFrameRenderer {
             tracking: CGFloat(style.tracking) * scale,
             maxWidth: maxWidth,
             alignment: alignment.ctAlignment,
-            color: litColor.uiColor,
-            strokeColor: strokeColor?.uiColor,
-            strokeWidth: CGFloat(style.strokeWidth)
+            color: litColor,
+            strokeColor: strokeColor,
+            strokeWidth: CGFloat(style.strokeWidth),
+            cache: cache
         )
+        let sr = CGFloat(style.shadowRadius) * scale
+        let unlitShadow = shadowColor?.withAlpha(0.35)
+        let trkKey = Int((CGFloat(style.tracking) * scale * 4).rounded())
+        let swKey = Int((style.strokeWidth * 10).rounded())
+        let scKey = strokeColor.map(LyricsVideoRenderCache.colorKey) ?? 0
+        let basePrefix = "swu|\(font.fontName)|\(Int((font.pointSize * 4).rounded()))|\(trkKey)|\(Int(maxWidth.rounded()))|\(LyricsVideoRenderCache.colorKey(unlitColor))|\(scKey)|\(swKey)|\(Int(sr.rounded()))|\(text.utf8.count):\(text)"
+        let litPrefix = "swl|\(font.fontName)|\(Int((font.pointSize * 4).rounded()))|\(trkKey)|\(Int(maxWidth.rounded()))|\(LyricsVideoRenderCache.colorKey(litColor))|\(scKey)|\(swKey)|\(shadowColor.map(LyricsVideoRenderCache.colorKey) ?? 0)|\(Int(sr.rounded()))|\(text.utf8.count):\(text)"
+
         for i in baseLines.indices {
             let base = baseLines[i]
             let lit = i < litLines.count ? litLines[i] : base
@@ -2137,16 +2361,14 @@ enum LyricsVideoFrameRenderer {
             let x = alignedX(lineWidth: w, boxLeft: boxLeft, maxWidth: maxWidth, alignment: alignment)
             let baselineY = topY + CGFloat(i) * lineHeight + font.ascender
 
-            // 1) Draw unlit base line
-            drawCTLine(base, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor?.withAlpha(0.35), shadowRadius: CGFloat(style.shadowRadius) * scale * 0.7)
+            drawCTLine(base, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: unlitShadow, shadowRadius: sr * 0.7, shadowOffset: shadowOffset, cacheKey: cache != nil ? "\(basePrefix)#\(i)" : nil, cache: cache)
 
-            // 2) Draw clipped lit portion for this specific visual line only
             let range = CTLineGetStringRange(base)
             let rStart = Double(range.location)
             let rEnd = Double(range.location + range.length)
             if litUTF16Position <= rStart + 0.001 { continue }
             if litUTF16Position >= rEnd - 0.001 {
-                drawCTLine(lit, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor, shadowRadius: CGFloat(style.shadowRadius) * scale)
+                drawCTLine(lit, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor, shadowRadius: sr, shadowOffset: shadowOffset, cacheKey: cache != nil ? "\(litPrefix)#\(i)" : nil, cache: cache)
             } else {
                 let floorIdx = Int(floor(litUTF16Position))
                 let frac = CGFloat(litUTF16Position - Double(floorIdx))
@@ -2156,16 +2378,55 @@ enum LyricsVideoFrameRenderer {
                 ctx.saveGState()
                 let clipRect = CGRect(x: x - 20, y: topY + CGFloat(i) * lineHeight - font.ascender * 0.6, width: clipW + 20, height: lineHeight * 1.9)
                 ctx.clip(to: clipRect)
-                drawCTLine(lit, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor, shadowRadius: CGFloat(style.shadowRadius) * scale)
+                drawCTLine(lit, at: CGPoint(x: x, y: baselineY), into: ctx, shadow: shadowColor, shadowRadius: sr, shadowOffset: shadowOffset, cacheKey: cache != nil ? "\(litPrefix)#\(i)" : nil, cache: cache)
                 ctx.restoreGState()
             }
         }
     }
 
-    private static func drawCTLine(_ line: CTLine, at origin: CGPoint, into ctx: CGContext, shadow: LyricsVideoRGBA?, shadowRadius: CGFloat) {
+    private static func drawCTLine(
+        _ line: CTLine,
+        at origin: CGPoint,
+        into ctx: CGContext,
+        shadow: LyricsVideoRGBA?,
+        shadowRadius: CGFloat,
+        shadowOffset: CGSize? = nil,
+        cacheKey: String? = nil,
+        cache: LyricsVideoRenderCache? = nil
+    ) {
+        let hasShadow = (shadow != nil && shadowRadius > 0.2 && (shadow?.a ?? 0) > 0.01)
+        let off = shadowOffset ?? CGSize(width: 0, height: max(1, shadowRadius * 0.25))
+
+        if hasShadow, let shadow, let cache, let cacheKey, shadowRadius > 0.5 {
+            var asc: CGFloat = 0, desc: CGFloat = 0
+            let w = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, nil))
+            let pad = ceil(shadowRadius * 2.5 + max(abs(off.width), abs(off.height)) + 4.0)
+            let pw = Int(ceil(w + pad * 2))
+            let ph = Int(ceil(asc + desc + pad * 2))
+            if pw > 0, ph > 0, pw <= 4096, ph <= 1024 {
+                let offKey = "\(cacheKey)|\(Int((off.width * 2).rounded()))|\(Int((off.height * 2).rounded()))"
+                if let box = cache.sprite(forKey: offKey, originOffset: CGPoint(x: -pad, y: -asc - pad), logicalSize: CGSize(width: CGFloat(pw), height: CGFloat(ph)), build: {
+                    guard let offCtx = LyricsVideoRenderCache.makeBitmapContext(width: pw, height: ph) else { return nil }
+                    offCtx.setShadow(offset: off, blur: shadowRadius, color: shadow.cgColor)
+                    offCtx.textMatrix = .identity
+                    offCtx.textPosition = CGPoint(x: pad, y: desc + pad)
+                    CTLineDraw(line, offCtx)
+                    return offCtx.makeImage()
+                }) {
+                    let r = CGRect(x: origin.x + box.originOffset.x, y: origin.y + box.originOffset.y, width: box.logicalSize.width, height: box.logicalSize.height)
+                    ctx.saveGState()
+                    ctx.translateBy(x: 0, y: r.minY + r.maxY)
+                    ctx.scaleBy(x: 1, y: -1)
+                    ctx.draw(box.image, in: r)
+                    ctx.restoreGState()
+                    return
+                }
+            }
+        }
+
         ctx.saveGState()
-        if let shadow, shadowRadius > 0.2, shadow.a > 0.01 {
-            ctx.setShadow(offset: CGSize(width: 0, height: max(1, shadowRadius * 0.25)), blur: shadowRadius, color: shadow.cgColor)
+        if hasShadow, let shadow {
+            ctx.setShadow(offset: off, blur: shadowRadius, color: shadow.cgColor)
         }
         ctx.translateBy(x: origin.x, y: origin.y)
         ctx.scaleBy(x: 1, y: -1)
@@ -2191,7 +2452,7 @@ enum LyricsVideoExportError: LocalizedError {
         case .noAudioSource:
             return "Không tìm thấy nguồn âm thanh của bài hát này để xuất video."
         case .hlsAudioUnsupported:
-            return "Bài hát đang phát dạng HLS (.m3u8) nên chưa thể xuất trực tiếp. Hãy đổi nguồn/chất lượng MP3/M4A hoặc tải tệp nhạc về máy."
+            return "Chưa hỗ trợ xuất trực tiếp luồng HLS (.m3u8). Đổi sang MP3/M4A hoặc tải về trước."
         case .downloadFailed(let msg):
             return "Không tải được tệp nhạc để xuất video: \(msg)"
         case .writerSetupFailed(let msg):
@@ -2199,7 +2460,7 @@ enum LyricsVideoExportError: LocalizedError {
         case .cancelled:
             return "Đã huỷ xuất video."
         case .photoLibraryDenied:
-            return "Chưa được cấp quyền lưu vào Ảnh. Hãy bật quyền Ảnh trong Cài đặt iPhone."
+            return "Chưa có quyền Ảnh. Bật trong Cài đặt."
         }
     }
 }
@@ -2272,6 +2533,7 @@ enum LyricsVideoExporter {
         fallbackBackdropCG: CGImage?,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async throws -> URL {
+        let throttle = ExportProgressThrottle()
         let asset = AVURLAsset(url: audioURL)
         let rawDur = try await asset.load(.duration).seconds
         let trackDuration = rawDur.isFinite && rawDur > 0.5 ? rawDur : max(10.0, (lines.last?.time ?? 0) + 6.0)
@@ -2283,32 +2545,78 @@ enum LyricsVideoExporter {
         let width = Int(size.width)
         let height = Int(size.height)
 
-        onProgress(0.02, "Đang chuẩn bị âm thanh…")
+        throttle.report(progress: 0.02, status: "Đang chuẩn bị âm thanh…", force: true, handler: onProgress)
 
-        // Step 1: Decode audio segment (applying optional SpectralVocalRemover!) and extract per-frame RMS energy
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         guard let audioTrack = audioTracks.first else {
             throw LyricsVideoExportError.noAudioSource
         }
+
+        let srcFormatDescs = (try? await audioTrack.load(.formatDescriptions)) ?? []
+        let srcFormatDesc = srcFormatDescs.first
+        let isSourceAAC: Bool = {
+            guard let fmt = srcFormatDesc else { return false }
+            return CMFormatDescriptionGetMediaSubType(fmt) == kAudioFormatMPEG4AAC
+        }()
+        let needsAudioProcessing = project.vocalRemovalEnabled || project.audioMuffleEnabled || project.useTrim || !isSourceAAC
+        let needsEnergy = project.showVisualizer
+            || project.backgroundMotion == .beatPulse
+            || project.beatZoomBurst > 0.01
+            || project.beatShake > 0.01
+
         let processedAudioURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("meine_lvs_pcm_\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: processedAudioURL) }
 
-        let energyEnvelope = try await renderProcessedAudioAndEnergy(
-            asset: asset,
-            audioTrack: audioTrack,
-            start: range.start,
-            duration: exportDuration,
-            totalFrames: totalFrames,
-            project: project,
-            outputURL: processedAudioURL,
-            onProgress: { p in onProgress(0.02 + p * 0.20, project.vocalRemovalEnabled ? "Đang tách giọng ca sĩ (Karaoke)…" : "Đang xử lý âm thanh…") }
-        )
+        let energyEnvelope: [Double]
+        let audioSourceAsset: AVURLAsset
+        let audioSourceTrack: AVAssetTrack?
+        let isDirectPassthrough: Bool
+
+        if needsAudioProcessing {
+            let statusLabel = project.vocalRemovalEnabled ? "Đang tách giọng ca sĩ…" : "Đang xử lý âm thanh…"
+            energyEnvelope = try await renderProcessedAudioAndEnergy(
+                asset: asset,
+                audioTrack: audioTrack,
+                start: range.start,
+                duration: exportDuration,
+                totalFrames: totalFrames,
+                needsEnergy: needsEnergy,
+                project: project,
+                outputURL: processedAudioURL,
+                onProgress: { p in
+                    throttle.report(progress: 0.02 + p * 0.20, status: statusLabel, force: p >= 1.0, handler: onProgress)
+                }
+            )
+            let procAsset = AVURLAsset(url: processedAudioURL)
+            audioSourceAsset = procAsset
+            audioSourceTrack = try await procAsset.loadTracks(withMediaType: .audio).first
+            isDirectPassthrough = false
+        } else {
+            if needsEnergy {
+                energyEnvelope = try scanAudioEnergyOnly(
+                    asset: asset,
+                    audioTrack: audioTrack,
+                    start: 0,
+                    duration: exportDuration,
+                    totalFrames: totalFrames
+                )
+            } else {
+                energyEnvelope = []
+            }
+            audioSourceAsset = asset
+            audioSourceTrack = audioTrack
+            isDirectPassthrough = true
+        }
 
         if Task.isCancelled { throw LyricsVideoExportError.cancelled }
-        onProgress(0.24, "Đang tải hình nền…")
+        let videoProgressBase: Double = needsAudioProcessing ? 0.24 : 0.08
+        throttle.report(progress: videoProgressBase, status: "Đang tải hình nền…", force: true, handler: onProgress)
 
-        // Step 2: Pre-load & downsample image clips (and blurred artwork fallback)
+        // Register bundled fonts once before launching concurrent render workers
+        CustomFontManager.registerBundledLyricFonts()
+
+        // Step 2: Pre-load & downsample image clips, construct AVAssetReader samplers for videos
         let maxPx = max(width, height)
         let blurredFallback: CGImage? = {
             guard let fb = fallbackBackdropCG ?? artworkCG else { return nil }
@@ -2318,6 +2626,7 @@ enum LyricsVideoExporter {
         }()
         var clipImages: [Int: CGImage] = [:]
         var videoSamplers: [Int: ClipVideoFrameSampler] = [:]
+        var hasVideoClip = false
         if project.backgroundMode == .userMedia {
             for (i, clip) in project.mediaClips.enumerated() {
                 if clip.kind == .image {
@@ -2327,12 +2636,44 @@ enum LyricsVideoExporter {
                             : raw
                     }
                 } else {
-                    videoSamplers[i] = ClipVideoFrameSampler(url: clip.fileURL, naturalDuration: clip.naturalDuration, blurRadius: project.backgroundBlur, targetSize: size)
+                    hasVideoClip = true
+                    videoSamplers[i] = await ClipVideoFrameSampler.make(
+                        url: clip.fileURL,
+                        naturalDuration: clip.naturalDuration,
+                        blurRadius: project.backgroundBlur,
+                        targetSize: size,
+                        fps: fps
+                    )
                 }
             }
         }
 
-        // Step 3: Set up AVAssetWriter (H.264 video + AAC audio passthrough from processedAudioURL)
+        // Pre-bake static background or static overlay once before the parallel export loop
+        let renderCache = LyricsVideoRenderCache()
+        let singleStaticMedia = (project.backgroundMode == .userMedia) ? (!hasVideoClip && project.mediaClips.count <= 1) : true
+        let hasAnimatedBackground = hasVideoClip
+            || !singleStaticMedia
+            || project.backgroundMotion != .none
+            || project.bicolorStrobe != .off
+            || project.beatZoomBurst > 0.001
+            || project.beatShake > 0.001
+            || project.frameMask == .mirrorTile3x3
+
+        if !hasAnimatedBackground {
+            let staticBG: CGImage? = (project.backgroundMode == .userMedia) ? (clipImages[0] ?? blurredFallback) : blurredFallback
+            LyricsVideoFrameRenderer.bakeStaticBackground(size: size, project: project, primaryBackground: staticBG, into: renderCache)
+        } else {
+            let scale = min(size.width, size.height) / 720.0
+            renderCache.bakedStaticOverlay = LyricsVideoEffectsRenderer.bakeStaticOverlay(
+                size: size,
+                scale: scale,
+                vignetteStrength: project.vignetteStrength,
+                contrastVeil: .none,
+                frameMask: project.frameMask
+            )
+        }
+
+        // Step 3: Set up AVAssetWriter (H.264 / HEVC hardware video + AAC passthrough audio)
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("Meine-LyricsVideo-\(Int(Date().timeIntervalSince1970)).mp4")
         try? FileManager.default.removeItem(at: outURL)
@@ -2340,26 +2681,46 @@ enum LyricsVideoExporter {
         let writer: AVAssetWriter
         do {
             writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
+            writer.shouldOptimizeForNetworkUse = false
         } catch {
             throw LyricsVideoExportError.writerSetupFailed(error.localizedDescription)
         }
 
+        let workerCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount - 1))
+        let maxInFlight = workerCount * 2
+
+        let useHEVC = (project.codec == .hevc) && VTIsHardwareEncodeSupported(kCMVideoCodecType_HEVC)
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: useHEVC ? Int(Double(project.resolution.videoBitrate) * 0.72) : project.resolution.videoBitrate,
+            AVVideoMaxKeyFrameIntervalKey: Int(fps) * 2,
+            AVVideoExpectedSourceFrameRateKey: Int(fps),
+            AVVideoAllowFrameReorderingKey: false
+        ]
+        if useHEVC {
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
+        } else {
+            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+        }
+
         let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: useHEVC ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: project.resolution.videoBitrate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoMaxKeyFrameIntervalKey: Int(fps) * 2
-            ]
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ],
+            AVVideoCompressionPropertiesKey: compression
         ]
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = false
+
         let pixelAttrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
         ]
@@ -2369,22 +2730,24 @@ enum LyricsVideoExporter {
         }
         writer.add(videoInput)
 
-        let processedAsset = AVURLAsset(url: processedAudioURL)
-        let procAudioTrack = try await processedAsset.loadTracks(withMediaType: .audio).first
         var audioInput: AVAssetWriterInput? = nil
         var audioReader: AVAssetReader? = nil
         var audioOutput: AVAssetReaderTrackOutput? = nil
-        if let procAudioTrack {
-            let fmt = try await procAudioTrack.load(.formatDescriptions).first
+        if let srcTrack = audioSourceTrack {
+            let fmt = try await srcTrack.load(.formatDescriptions).first
             let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: fmt)
             aIn.expectsMediaDataInRealTime = false
             if writer.canAdd(aIn) {
                 writer.add(aIn)
-                audioInput = aIn
-                let r = try AVAssetReader(asset: processedAsset)
-                let o = AVAssetReaderTrackOutput(track: procAudioTrack, outputSettings: nil)
+                let r = try AVAssetReader(asset: audioSourceAsset)
+                if isDirectPassthrough {
+                    r.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: exportDuration, preferredTimescale: 44_100))
+                }
+                let o = AVAssetReaderTrackOutput(track: srcTrack, outputSettings: nil)
+                o.alwaysCopiesSampleData = false
                 r.add(o)
                 if r.startReading() {
+                    audioInput = aIn
                     audioReader = r
                     audioOutput = o
                 }
@@ -2396,104 +2759,343 @@ enum LyricsVideoExporter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let poolAttrs: [String: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey as String: maxInFlight + 2
+        ]
+        var customPool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, pixelAttrs as CFDictionary, &customPool)
+        guard let pixelPool = customPool ?? adaptor.pixelBufferPool else {
+            writer.cancelWriting()
+            throw LyricsVideoExportError.writerSetupFailed("Không tạo được bộ đệm khung hình.")
+        }
+
+        // Conservative duplicate-frame reuse eligibility (only when strictly deterministic & idle)
+        let canReuseStaticFrames = !hasAnimatedBackground
+            && !project.showVisualizer
+            && project.particleStyle == .none
+            && project.overlays.allSatisfy({ $0.animation == .none })
+            && project.bicolorStrobe == .off
+            && project.beatZoomBurst <= 0.001
+            && project.beatShake <= 0.001
+            && project.lightLeakIntensity <= 0.02
+            && project.filmGrain <= 0.02
+            && project.stickerEmoji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && project.frameMask != .waterReflection
+            && project.trackCardStyle != .vinyl
+            && project.trackCardStyle != .cdDisc
+            && project.trackCardStyle != .cassette
+            && project.trackCardStyle != .polaroid
+            && project.trackCardStyle != .iphoneNowPlaying
+            && project.trackCardStyle != .spotifyCard
+            && project.trackCardStyle != .ipodClassic
+            && project.trackCardStyle != .blurredUIBackdrop
+            && !project.introFlashEnabled
+            && !project.outroEnabled
+            && project.clipTransition != .starWipe
+            && project.exitStyle == .none
+            && !project.stanzaExitEnabled
+            && project.textFillMode != .rainbowGradient
+            && project.textFillMode != .glitchRGB
+            && project.textFillMode != .hollowToSolidKaraoke
+            && project.textFillMode != .invertedHighlightBlock
+
+        let state = ExportPipelineState(totalFrames: totalFrames, maxInFlight: maxInFlight)
+        let muxGroup = DispatchGroup()
+        let workGroup = DispatchGroup()
+        let producerQueue = DispatchQueue(label: "meine.lvs.producer", qos: .userInitiated)
+        let renderQueue = DispatchQueue(label: "meine.lvs.render", qos: .userInitiated, attributes: .concurrent)
+        let writerQueue = DispatchQueue(label: "meine.lvs.writer", qos: .userInitiated)
+        let audioQueue = DispatchQueue(label: "meine.lvs.audio", qos: .userInitiated)
+
+        let writerBox = UncheckedSendableBox(writer)
+        let videoInBox = UncheckedSendableBox(videoInput)
+        let adaptorBox = UncheckedSendableBox(adaptor)
+        let poolBox = UncheckedSendableBox(pixelPool)
+        let audioInBox = UncheckedSendableBox(audioInput)
+        let audioOutBox = UncheckedSendableBox(audioOutput)
+        let audioReaderBox = UncheckedSendableBox(audioReader)
+        let samplersBox = UncheckedSendableBox(videoSamplers)
+        let clipImagesBox = UncheckedSendableBox(clipImages)
+        let fallbackBox = UncheckedSendableBox(blurredFallback)
+        let artBox = UncheckedSendableBox(artworkCG)
+        let muxFlags = MuxChannelState()
+        let renderStartTime = CACurrentMediaTime()
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-        for frameIdx in 0..<totalFrames {
-            if Task.isCancelled {
-                audioReader?.cancelReading()
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outURL)
-                throw LyricsVideoExportError.cancelled
+        let finishVideoOnWriterQueue: @Sendable () -> Void = {
+            guard !muxFlags.videoFinished else { return }
+            muxFlags.videoFinished = true
+            muxFlags.lastAppendedBuffer = nil
+            if writerBox.value.status == .writing {
+                videoInBox.value.markAsFinished()
             }
-            while !videoInput.isReadyForMoreMediaData {
-                if Task.isCancelled {
-                    audioReader?.cancelReading()
-                    writer.cancelWriting()
-                    try? FileManager.default.removeItem(at: outURL)
-                    throw LyricsVideoExportError.cancelled
+            muxGroup.leave()
+        }
+
+        let hasAudioPump = (audioInput != nil && audioOutput != nil)
+        let finishAudioOnAudioQueue: @Sendable () -> Void = {
+            guard hasAudioPump, !muxFlags.audioFinished else { return }
+            muxFlags.audioFinished = true
+            if writerBox.value.status == .writing {
+                audioInBox.value?.markAsFinished()
+            }
+            muxGroup.leave()
+        }
+
+        state.setOnStop {
+            writerQueue.async { finishVideoOnWriterQueue() }
+            audioQueue.async { finishAudioOnAudioQueue() }
+        }
+
+        // Video writer pump (strict monotonic PTS order, zero sleep polling)
+        muxGroup.enter()
+        videoInput.requestMediaDataWhenReady(on: writerQueue) {
+            if muxFlags.videoFinished { return }
+            while videoInBox.value.isReadyForMoreMediaData {
+                switch state.waitForNextFrameOrStop() {
+                case .done, .stopped:
+                    finishVideoOnWriterQueue()
+                    return
+                case .frame(let idx, let ready):
+                    let pts = CMTime(value: CMTimeValue(idx), timescale: fps)
+                    let pb: CVPixelBuffer?
+                    switch ready {
+                    case .buffer(let b):
+                        if canReuseStaticFrames { muxFlags.lastAppendedBuffer = b }
+                        pb = b
+                    case .reusePrevious:
+                        pb = muxFlags.lastAppendedBuffer
+                    }
+                    guard let pb, adaptorBox.value.append(pb, withPresentationTime: pts) else {
+                        let msg = writerBox.value.error?.localizedDescription ?? "Không ghi được khung hình."
+                        state.abort(LyricsVideoExportError.writerSetupFailed(msg))
+                        finishVideoOnWriterQueue()
+                        return
+                    }
+                    let done = idx + 1
+                    let pct = Double(done) / Double(totalFrames)
+                    let prog = videoProgressBase + pct * (0.98 - videoProgressBase)
+                    let dt = max(0.05, CACurrentMediaTime() - renderStartTime)
+                    let curFPS = Double(done) / dt
+                    let status: String
+                    if curFPS > 0.5 && done >= 3 {
+                        let eta = max(1, Int(ceil(Double(totalFrames - done) / curFPS)))
+                        status = "Đang xuất · \(Int(curFPS.rounded())) fps · còn ~\(eta)s"
+                    } else {
+                        status = "Đang xuất · \(done)/\(totalFrames)"
+                    }
+                    throttle.report(progress: prog, status: status, force: done == totalFrames, handler: onProgress)
                 }
-                try await Task.sleep(nanoseconds: 2_000_000)
             }
+        }
 
-            let elapsed = Double(frameIdx) / Double(fps)
-            let songTime = range.start + elapsed
-            let energy = frameIdx < energyEnvelope.count ? energyEnvelope[frameIdx] : 0.25
-
-            var primaryBG: CGImage? = blurredFallback
-            var nextBG: CGImage? = nil
-            var cf: Double = 0
-            let curLineIdx = LyricsVideoFrameRenderer.activeLineIndex(at: songTime + project.lyricTimeOffset, in: lines, syncMode: syncMode)
-            if project.backgroundMode == .userMedia,
-               let info = project.clipIndexAndLocalTime(at: elapsed, lineIndex: curLineIdx >= 0 ? curLineIdx : 0) {
-                primaryBG = clipImages[info.index] ?? videoSamplers[info.index]?.frame(at: info.localTime) ?? blurredFallback
-                let needsNext = (info.crossfade > 0.005) || (project.textFillMode == .videoInText)
-                if let ni = info.nextIndex, needsNext {
-                    nextBG = clipImages[ni] ?? videoSamplers[ni]?.frame(at: 0) ?? blurredFallback
-                    cf = info.crossfade
+        // Concurrent audio passthrough pump
+        if let aIn = audioInput, hasAudioPump {
+            muxGroup.enter()
+            aIn.requestMediaDataWhenReady(on: audioQueue) {
+                if muxFlags.audioFinished { return }
+                guard let aOut = audioOutBox.value else {
+                    finishAudioOnAudioQueue()
+                    return
                 }
-            }
-
-            autoreleasepool {
-                guard let pool = adaptor.pixelBufferPool else { return }
-                var pbOpt: CVPixelBuffer?
-                guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOpt) == kCVReturnSuccess,
-                      let pb = pbOpt else { return }
-                CVPixelBufferLockBaseAddress(pb, [])
-                defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-                if let base = CVPixelBufferGetBaseAddress(pb) {
-                    let bpr = CVPixelBufferGetBytesPerRow(pb)
-                    if let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bpr, space: cs, bitmapInfo: bitmapInfo) {
-                        LyricsVideoFrameRenderer.renderFrame(
-                            into: ctx,
-                            size: size,
-                            time: songTime,
-                            duration: trackDuration,
-                            project: project,
-                            lines: lines,
-                            syncMode: syncMode,
-                            translations: translations,
-                            title: title,
-                            artist: artist,
-                            primaryBackground: primaryBG,
-                            nextBackground: nextBG,
-                            crossfade: cf,
-                            artwork: artworkCG,
-                            audioEnergy: energy,
-                            elapsed: elapsed,
-                            exportDuration: exportDuration
-                        )
+                while aIn.isReadyForMoreMediaData {
+                    if state.isStopped {
+                        finishAudioOnAudioQueue()
+                        return
+                    }
+                    guard let sample = aOut.copyNextSampleBuffer() else {
+                        finishAudioOnAudioQueue()
+                        return
+                    }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                    if pts.isValid && !pts.isIndefinite && CMTimeCompare(pts, .zero) < 0 {
+                        continue
+                    }
+                    if !aIn.append(sample) {
+                        if let err = writerBox.value.error {
+                            state.abort(LyricsVideoExportError.writerSetupFailed(err.localizedDescription))
+                        }
+                        finishAudioOnAudioQueue()
+                        return
                     }
                 }
-                let pts = CMTime(value: CMTimeValue(frameIdx), timescale: fps)
-                adaptor.append(pb, withPresentationTime: pts)
-            }
-
-            if frameIdx % 6 == 0 || frameIdx == totalFrames - 1 {
-                let pct = Double(frameIdx + 1) / Double(totalFrames)
-                onProgress(0.25 + pct * 0.68, "Đang kết xuất khung hình \(frameIdx + 1)/\(totalFrames)…")
             }
         }
-        videoInput.markAsFinished()
 
-        // Step 4: Mux encoded AAC audio samples
-        if let aIn = audioInput, let aOut = audioOutput {
-            onProgress(0.94, "Đang ghép âm thanh…")
-            while let sample = aOut.copyNextSampleBuffer() {
-                if Task.isCancelled {
-                    audioReader?.cancelReading()
-                    writer.cancelWriting()
-                    try? FileManager.default.removeItem(at: outURL)
-                    throw LyricsVideoExportError.cancelled
+        // Single serial producer feeding concurrent render workers
+        let bakedBGData = renderCache.bakedStaticBackgroundBGRA
+        let bakedBGBPR = renderCache.bakedStaticBackgroundBytesPerRow
+        workGroup.enter()
+        producerQueue.async {
+            defer { workGroup.leave() }
+            var prevReuseKey: String? = nil
+
+            for frameIdx in 0..<totalFrames {
+                if state.isStopped { break }
+
+                let elapsed = Double(frameIdx) / Double(fps)
+                let songTime = range.start + elapsed
+                let energy = frameIdx < energyEnvelope.count ? energyEnvelope[frameIdx] : 0.25
+                let lyricTime = songTime + project.lyricTimeOffset
+                let curLineIdx = LyricsVideoFrameRenderer.activeLineIndex(at: lyricTime, in: lines, syncMode: syncMode)
+
+                var primaryBG: CGImage? = fallbackBox.value
+                var nextBG: CGImage? = nil
+                var cf: Double = 0
+                let curLineFill: LyricsVideoTextFillMode = (curLineIdx >= 0 && curLineIdx < lines.count)
+                    ? (project.lineOverrides[lines[curLineIdx].id]?.fillMode ?? project.textFillMode)
+                    : project.textFillMode
+                if project.backgroundMode == .userMedia,
+                   let info = project.clipIndexAndLocalTime(at: elapsed, lineIndex: curLineIdx >= 0 ? curLineIdx : 0) {
+                    primaryBG = clipImagesBox.value[info.index] ?? samplersBox.value[info.index]?.frame(at: info.localTime) ?? fallbackBox.value
+                    let needsNext = (info.crossfade > 0.005) || (project.textFillMode == .videoInText) || (curLineFill == .videoInText)
+                    if let ni = info.nextIndex, needsNext {
+                        nextBG = clipImagesBox.value[ni] ?? samplersBox.value[ni]?.frame(at: 0) ?? fallbackBox.value
+                        cf = info.crossfade
+                    }
                 }
-                while !aIn.isReadyForMoreMediaData {
-                    try await Task.sleep(nanoseconds: 2_000_000)
+
+                // Check conservative duplicate-frame reuse
+                if canReuseStaticFrames && frameIdx > 0 && cf <= 0.005 {
+                    let activeKey: String? = {
+                        guard curLineFill != .rainbowGradient && curLineFill != .glitchRGB && curLineFill != .hollowToSolidKaraoke && curLineFill != .invertedHighlightBlock else { return nil }
+                        let lineID: Int
+                        let lineElapsed: Double
+                        let lineMotion: LyricsVideoMotionStyle
+                        if curLineIdx >= 0 && curLineIdx < lines.count {
+                            let l = lines[curLineIdx]
+                            lineID = l.id
+                            lineElapsed = lyricTime - l.time
+                            lineMotion = project.lineOverrides[l.id]?.motionStyle ?? project.motionStyle
+                        } else {
+                            lineID = -1
+                            lineElapsed = 999
+                            lineMotion = project.motionStyle
+                        }
+                        guard lineElapsed > 0.65 else { return nil }
+                        switch lineMotion {
+                        case .cinemaFade, .spotifyFlow, .editorialSerif, .slideUp, .slideLeft, .zoomIn, .riseFade:
+                            let ovMask = project.overlays.map { item -> Character in
+                                let okS = item.startTime.map { songTime >= $0 } ?? true
+                                let okE = item.endTime.map { songTime <= $0 } ?? true
+                                return (okS && okE) ? "1" : "0"
+                            }
+                            return "\(lineID)|\(String(ovMask))"
+                        default:
+                            return nil
+                        }
+                    }()
+                    if let activeKey, activeKey == prevReuseKey {
+                        state.submitReuse(for: frameIdx)
+                        continue
+                    }
+                    prevReuseKey = activeKey
+                } else {
+                    prevReuseKey = nil
                 }
-                aIn.append(sample)
+
+                guard state.acquireSlot() else { break }
+
+                var pbOpt: CVPixelBuffer?
+                let rc = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, poolBox.value, &pbOpt)
+                guard rc == kCVReturnSuccess, let pb = pbOpt else {
+                    state.abort(LyricsVideoExportError.writerSetupFailed("Không cấp phát được bộ đệm khung hình (\(rc))."))
+                    break
+                }
+
+                let pbBox = UncheckedSendableBox(pb)
+                let pBGBox = UncheckedSendableBox(primaryBG)
+                let nBGBox = UncheckedSendableBox(nextBG)
+                workGroup.enter()
+                renderQueue.async {
+                    defer { workGroup.leave() }
+                    autoreleasepool {
+                        let buf = pbBox.value
+                        CVPixelBufferLockBaseAddress(buf, [])
+                        var didCopyBG = false
+                        if let base = CVPixelBufferGetBaseAddress(buf) {
+                            let dstBPR = CVPixelBufferGetBytesPerRow(buf)
+                            if let bgData = bakedBGData, bakedBGBPR > 0 {
+                                let copyBytes = min(dstBPR, bakedBGBPR)
+                                bgData.withUnsafeBytes { rawSrc in
+                                    guard let srcBase = rawSrc.baseAddress else { return }
+                                    if dstBPR == bakedBGBPR {
+                                        memcpy(base, srcBase, copyBytes * height)
+                                    } else {
+                                        for row in 0..<height {
+                                            memcpy(base.advanced(by: row * dstBPR), srcBase.advanced(by: row * bakedBGBPR), copyBytes)
+                                        }
+                                    }
+                                }
+                                didCopyBG = true
+                            }
+                            if let ctx = CGContext(
+                                data: base,
+                                width: width,
+                                height: height,
+                                bitsPerComponent: 8,
+                                bytesPerRow: dstBPR,
+                                space: LyricsVideoRenderCache.sharedColorSpace,
+                                bitmapInfo: bitmapInfo
+                            ) {
+                                LyricsVideoFrameRenderer.renderFrame(
+                                    into: ctx,
+                                    size: size,
+                                    time: songTime,
+                                    duration: trackDuration,
+                                    project: project,
+                                    lines: lines,
+                                    syncMode: syncMode,
+                                    translations: translations,
+                                    title: title,
+                                    artist: artist,
+                                    primaryBackground: pBGBox.value,
+                                    nextBackground: nBGBox.value,
+                                    crossfade: cf,
+                                    artwork: artBox.value,
+                                    audioEnergy: energy,
+                                    elapsed: elapsed,
+                                    exportDuration: exportDuration,
+                                    skipBackgroundIfBaked: didCopyBG,
+                                    cache: renderCache
+                                )
+                            }
+                        }
+                        // Unlock CVPixelBuffer BEFORE submitting to writer
+                        CVPixelBufferUnlockBaseAddress(buf, [])
+                        state.submitBuffer(buf, for: frameIdx)
+                    }
+                }
             }
-            aIn.markAsFinished()
         }
 
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                muxGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    cont.resume()
+                }
+            }
+        } onCancel: {
+            state.cancel()
+        }
+
+        // Ensure all producer & worker blocks have exited before touching shared resources
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            workGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                cont.resume()
+            }
+        }
+        for sampler in samplersBox.value.values { sampler.invalidate() }
+        renderCache.clear()
+
+        if let err = state.stopError {
+            audioReaderBox.value?.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+            try? FileManager.default.removeItem(at: outURL)
+            throw err
+        }
+
+        throttle.report(progress: 0.99, status: "Đang hoàn tất…", force: true, handler: onProgress)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             writer.finishWriting { cont.resume() }
         }
@@ -2501,8 +3103,97 @@ enum LyricsVideoExporter {
             try? FileManager.default.removeItem(at: outURL)
             throw LyricsVideoExportError.writerSetupFailed(writer.error?.localizedDescription ?? "Kết xuất không hoàn tất")
         }
-        onProgress(1.0, "Hoàn tất!")
+        throttle.report(progress: 1.0, status: "Hoàn tất!", force: true, handler: onProgress)
         return outURL
+    }
+
+    private static func accumulateEnergy(
+        samples: UnsafePointer<Float>,
+        count: Int,
+        startSample: Int64,
+        samplesPerFrame: Double,
+        sum: inout [Double],
+        cnt: inout [Int]
+    ) {
+        let totalFrames = sum.count
+        guard totalFrames > 0, count > 0, samplesPerFrame > 0 else { return }
+        var offset = 0
+        while offset < count {
+            let globalPos = startSample + Int64(offset)
+            let fIdx = min(totalFrames - 1, max(0, Int(Double(globalPos) / samplesPerFrame)))
+            let nextFrameStart = Int64(ceil(Double(fIdx + 1) * samplesPerFrame))
+            let chunk = min(count - offset, max(1, Int(nextFrameStart - globalPos)))
+            var sq: Float = 0
+            vDSP_svesq(samples.advanced(by: offset), 1, &sq, vDSP_Length(chunk))
+            sum[fIdx] += Double(sq)
+            cnt[fIdx] += chunk
+            offset += chunk
+        }
+    }
+
+    private static func scanAudioEnergyOnly(
+        asset: AVURLAsset,
+        audioTrack: AVAssetTrack,
+        start: Double,
+        duration: Double,
+        totalFrames: Int
+    ) throws -> [Double] {
+        let sampleRate: Double = 22_050
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(
+            start: CMTime(seconds: start, preferredTimescale: 44_100),
+            duration: CMTime(seconds: duration, preferredTimescale: 44_100)
+        )
+        let readSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let rOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readSettings)
+        rOut.alwaysCopiesSampleData = false
+        reader.add(rOut)
+        guard reader.startReading() else { return [] }
+
+        let totalSamples = max(1, Int64(duration * sampleRate))
+        let samplesPerFrame = Double(totalSamples) / Double(max(1, totalFrames))
+        var energySum = [Double](repeating: 0, count: totalFrames)
+        var energyCnt = [Int](repeating: 0, count: totalFrames)
+        var readSamples: Int64 = 0
+
+        var ablCapacity = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size
+        var rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawABL.deallocate() }
+
+        while let sb = rOut.copyNextSampleBuffer() {
+            let n = CMSampleBufferGetNumSamples(sb)
+            guard n > 0 else { continue }
+            var ablNeeded = 0
+            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: &ablNeeded, bufferListOut: nil, bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
+            if ablNeeded > ablCapacity {
+                rawABL.deallocate()
+                ablCapacity = ablNeeded
+                rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
+            }
+            var blockBuf: CMBlockBuffer?
+            let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+            let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablCapacity, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &blockBuf)
+            guard st == noErr else { continue }
+            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+            if let ptr = abl.first?.mData?.assumingMemoryBound(to: Float.self) {
+                accumulateEnergy(samples: ptr, count: n, startSample: readSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+            }
+            readSamples += Int64(n)
+            _ = blockBuf
+        }
+
+        return (0..<totalFrames).map { i in
+            guard energyCnt[i] > 0 else { return 0.2 }
+            return min(1.0, sqrt(energySum[i] / Double(energyCnt[i])) * 3.2)
+        }
     }
 
     private static func renderProcessedAudioAndEnergy(
@@ -2511,6 +3202,7 @@ enum LyricsVideoExporter {
         start: Double,
         duration: Double,
         totalFrames: Int,
+        needsEnergy: Bool,
         project: LyricsVideoProject,
         outputURL: URL,
         onProgress: @Sendable (Double) -> Void
@@ -2562,8 +3254,8 @@ enum LyricsVideoExporter {
         let muffleCutoff = max(250.0, min(6000.0, project.audioMuffleCutoffHz))
         let muffleAlpha = Float(1.0 - exp(-2.0 * .pi * muffleCutoff / sampleRate))
         let muffleStartSample = Int64(Double(totalSamples) * min(0.95, max(0.0, project.audioMuffleStartFraction)))
-        var energySum = [Double](repeating: 0, count: totalFrames)
-        var energyCnt = [Int](repeating: 0, count: totalFrames)
+        var energySum = needsEnergy ? [Double](repeating: 0, count: totalFrames) : []
+        var energyCnt = needsEnergy ? [Int](repeating: 0, count: totalFrames) : []
         let samplesPerFrame = Double(totalSamples) / Double(max(1, totalFrames))
 
         var asbd = AudioStreamBasicDescription(
@@ -2583,35 +3275,47 @@ enum LyricsVideoExporter {
             throw LyricsVideoExportError.writerSetupFailed("Lỗi định dạng PCM")
         }
 
+        var ablCapacity = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size * 2
+        var rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawABL.deallocate() }
+        var leftBuf: [Float] = []
+        var rightBuf: [Float] = []
+
         while let sb = rOut.copyNextSampleBuffer() {
             let n = CMSampleBufferGetNumSamples(sb)
             guard n > 0 else { continue }
             var blockBuf: CMBlockBuffer?
             var ablSizeNeeded = 0
             CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: &ablSizeNeeded, bufferListOut: nil, bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
-            let rawABL = UnsafeMutableRawPointer.allocate(byteCount: max(ablSizeNeeded, MemoryLayout<AudioBufferList>.size), alignment: MemoryLayout<AudioBufferList>.alignment)
-            defer { rawABL.deallocate() }
+            if ablSizeNeeded > ablCapacity {
+                rawABL.deallocate()
+                ablCapacity = ablSizeNeeded
+                rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
+            }
             let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
-            let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablSizeNeeded, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &blockBuf)
+            let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablCapacity, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &blockBuf)
             guard status == noErr else { continue }
 
             let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
             guard abl.count >= 2, let lSrc = abl[0].mData?.assumingMemoryBound(to: Float.self), let rSrc = abl[1].mData?.assumingMemoryBound(to: Float.self) else { continue }
 
-            var left = Array(UnsafeBufferPointer(start: lSrc, count: n))
-            var right = Array(UnsafeBufferPointer(start: rSrc, count: n))
-
-            // Measure RMS energy on original stereo mix so visualizer tracks real beat
-            for i in stride(from: 0, to: n, by: 4) {
-                let fIdx = min(totalFrames - 1, max(0, Int(Double(writtenSamples + Int64(i)) / max(1, samplesPerFrame))))
-                let m = 0.5 * (Double(left[i]) + Double(right[i]))
-                energySum[fIdx] += m * m
-                energyCnt[fIdx] += 1
+            if needsEnergy {
+                accumulateEnergy(samples: lSrc, count: n, startSample: writtenSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+                accumulateEnergy(samples: rSrc, count: n, startSample: writtenSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
             }
 
+            if leftBuf.count < n {
+                leftBuf = [Float](repeating: 0, count: n)
+                rightBuf = [Float](repeating: 0, count: n)
+            }
+            let byteCount = n * MemoryLayout<Float>.size
+            leftBuf.withUnsafeMutableBytes { memcpy($0.baseAddress!, lSrc, byteCount) }
+            rightBuf.withUnsafeMutableBytes { memcpy($0.baseAddress!, rSrc, byteCount) }
+            _ = blockBuf
+
             if let remover {
-                left.withUnsafeMutableBufferPointer { lb in
-                    right.withUnsafeMutableBufferPointer { rb in
+                leftBuf.withUnsafeMutableBufferPointer { lb in
+                    rightBuf.withUnsafeMutableBufferPointer { rb in
                         remover.processInPlace(
                             left: lb.baseAddress!,
                             right: rb.baseAddress!,
@@ -2628,12 +3332,12 @@ enum LyricsVideoExporter {
                 let ramp = max(1.0, Float(0.6 * sampleRate))
                 for i in 0..<n {
                     let pos = writtenSamples + Int64(i)
-                    lpStateL += muffleAlpha * (left[i] - lpStateL)
-                    lpStateR += muffleAlpha * (right[i] - lpStateR)
+                    lpStateL += muffleAlpha * (leftBuf[i] - lpStateL)
+                    lpStateR += muffleAlpha * (rightBuf[i] - lpStateR)
                     if pos >= muffleStartSample {
                         let mix = min(1.0, Float(pos - muffleStartSample) / ramp)
-                        left[i] = left[i] * (1 - mix) + lpStateL * mix
-                        right[i] = right[i] * (1 - mix) + lpStateR * mix
+                        leftBuf[i] = leftBuf[i] * (1 - mix) + lpStateL * mix
+                        rightBuf[i] = rightBuf[i] * (1 - mix) + lpStateR * mix
                     }
                 }
             }
@@ -2645,11 +3349,11 @@ enum LyricsVideoExporter {
                     if pos < fadeSamples { g = min(g, Float(pos) / Float(fadeSamples)) }
                     let rem = totalSamples - pos
                     if rem < fadeSamples { g = min(g, max(0, Float(rem) / Float(fadeSamples))) }
-                    if g < 0.999 { left[i] *= g; right[i] *= g }
+                    if g < 0.999 { leftBuf[i] *= g; rightBuf[i] *= g }
                 }
             }
 
-            if let pcmBuf = makeNonInterleavedStereoSampleBuffer(left: left, right: right, pts: CMTime(value: writtenSamples, timescale: 44_100), format: formatDesc) {
+            if let pcmBuf = makeNonInterleavedStereoSampleBuffer(left: leftBuf, right: rightBuf, count: n, pts: CMTime(value: writtenSamples, timescale: 44_100), format: formatDesc) {
                 while !aIn.isReadyForMoreMediaData {
                     if Task.isCancelled {
                         reader.cancelReading()
@@ -2672,6 +3376,7 @@ enum LyricsVideoExporter {
             throw LyricsVideoExportError.writerSetupFailed(aWriter.error?.localizedDescription ?? "Lỗi mã hoá AAC")
         }
 
+        guard needsEnergy else { return [] }
         return (0..<totalFrames).map { i in
             guard energyCnt[i] > 0 else { return 0.2 }
             return min(1.0, sqrt(energySum[i] / Double(energyCnt[i])) * 3.2)
@@ -2681,10 +3386,10 @@ enum LyricsVideoExporter {
     private static func makeNonInterleavedStereoSampleBuffer(
         left: [Float],
         right: [Float],
+        count: Int,
         pts: CMTime,
         format: CMAudioFormatDescription
     ) -> CMSampleBuffer? {
-        let count = left.count
         guard count > 0 else { return nil }
         let planeBytes = count * MemoryLayout<Float>.size
         let totalBytes = planeBytes * 2
@@ -2731,36 +3436,267 @@ enum LyricsVideoExporter {
     }
 }
 
-// MARK: - Sequential Looping Video Background Frame Sampler
+// MARK: - Parallel Export Pipeline Synchronization Helpers
+
+private struct UncheckedSendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
+private final class MuxChannelState: @unchecked Sendable {
+    var videoFinished = false
+    var audioFinished = false
+    var lastAppendedBuffer: CVPixelBuffer? = nil
+}
+
+private final class ExportProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastReport: CFTimeInterval = 0
+
+    func report(progress: Double, status: String, force: Bool, handler: @Sendable (Double, String) -> Void) {
+        let now = CACurrentMediaTime()
+        lock.lock()
+        let shouldSend = force || (now - lastReport >= 0.12)
+        if shouldSend { lastReport = now }
+        lock.unlock()
+        if shouldSend { handler(progress, status) }
+    }
+}
+
+private enum ReadyExportFrame {
+    case buffer(CVPixelBuffer)
+    case reusePrevious
+}
+
+private enum NextFrameAction {
+    case frame(Int, ReadyExportFrame)
+    case done
+    case stopped
+}
+
+private final class ExportPipelineState: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let totalFrames: Int
+    private let maxInFlight: Int
+    private var inFlightCount: Int = 0
+    private var readyBuffers: [Int: ReadyExportFrame] = [:]
+    private var nextWriteFrame: Int = 0
+    private var failedError: Error? = nil
+    private var cancelled: Bool = false
+    private var onStop: (@Sendable () -> Void)? = nil
+
+    init(totalFrames: Int, maxInFlight: Int) {
+        self.totalFrames = totalFrames
+        self.maxInFlight = max(1, maxInFlight)
+    }
+
+    func setOnStop(_ handler: @escaping @Sendable () -> Void) {
+        condition.lock()
+        let alreadyStopped = cancelled || failedError != nil
+        if !alreadyStopped { onStop = handler }
+        condition.unlock()
+        if alreadyStopped { handler() }
+    }
+
+    var isStopped: Bool {
+        condition.lock()
+        let v = cancelled || failedError != nil
+        condition.unlock()
+        return v
+    }
+
+    var stopError: Error? {
+        condition.lock()
+        let e = failedError ?? (cancelled ? LyricsVideoExportError.cancelled : nil)
+        condition.unlock()
+        return e
+    }
+
+    func acquireSlot() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        while inFlightCount >= maxInFlight && !cancelled && failedError == nil {
+            condition.wait()
+        }
+        guard !cancelled && failedError == nil else { return false }
+        inFlightCount += 1
+        return true
+    }
+
+    func submitBuffer(_ pb: CVPixelBuffer, for index: Int) {
+        condition.lock()
+        if cancelled || failedError != nil {
+            inFlightCount = max(0, inFlightCount - 1)
+        } else {
+            readyBuffers[index] = .buffer(pb)
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func submitReuse(for index: Int) {
+        condition.lock()
+        if !cancelled && failedError == nil {
+            readyBuffers[index] = .reusePrevious
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func waitForNextFrameOrStop() -> NextFrameAction {
+        condition.lock()
+        defer { condition.unlock() }
+        while !cancelled && failedError == nil && nextWriteFrame < totalFrames && readyBuffers[nextWriteFrame] == nil {
+            condition.wait()
+        }
+        if cancelled || failedError != nil { return .stopped }
+        if nextWriteFrame >= totalFrames { return .done }
+        guard let item = readyBuffers.removeValue(forKey: nextWriteFrame) else { return .stopped }
+        let idx = nextWriteFrame
+        nextWriteFrame += 1
+        if case .buffer = item {
+            inFlightCount = max(0, inFlightCount - 1)
+        }
+        condition.broadcast()
+        return .frame(idx, item)
+    }
+
+    func abort(_ error: Error) {
+        condition.lock()
+        if failedError == nil { failedError = error }
+        readyBuffers.removeAll()
+        inFlightCount = 0
+        let cb = onStop
+        onStop = nil
+        condition.broadcast()
+        condition.unlock()
+        cb?()
+    }
+
+    func cancel() {
+        condition.lock()
+        cancelled = true
+        readyBuffers.removeAll()
+        inFlightCount = 0
+        let cb = onStop
+        onStop = nil
+        condition.broadcast()
+        condition.unlock()
+        cb?()
+    }
+}
+
+// MARK: - Sequential Looping Video Background Frame Sampler (AVAssetReader)
 
 private final class ClipVideoFrameSampler {
     private let asset: AVURLAsset
-    private let generator: AVAssetImageGenerator
+    private let videoTrack: AVAssetTrack?
+    private let orientation: CGImagePropertyOrientation
     private let naturalDuration: Double
     private let blurRadius: Double
     private let targetSize: CGSize
+    private let fps: Double
+    private let frameStep: Double
+
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var readerFailed = false
+    private var lastPTS: Double = -1
     private var lastKey: Int = -1
     private var lastImage: CGImage?
+    private lazy var fallbackGenerator: AVAssetImageGenerator = {
+        let g = AVAssetImageGenerator(asset: asset)
+        g.appliesPreferredTrackTransform = true
+        g.maximumSize = targetSize
+        g.requestedTimeToleranceBefore = CMTime(seconds: 0.04, preferredTimescale: 600)
+        g.requestedTimeToleranceAfter = CMTime(seconds: 0.04, preferredTimescale: 600)
+        return g
+    }()
 
-    init(url: URL, naturalDuration: Double, blurRadius: Double, targetSize: CGSize) {
-        self.asset = AVURLAsset(url: url)
-        self.generator = AVAssetImageGenerator(asset: asset)
-        self.generator.appliesPreferredTrackTransform = true
-        self.generator.maximumSize = targetSize
-        self.generator.requestedTimeToleranceBefore = CMTime(seconds: 0.04, preferredTimescale: 600)
-        self.generator.requestedTimeToleranceAfter = CMTime(seconds: 0.04, preferredTimescale: 600)
+    static func make(
+        url: URL,
+        naturalDuration: Double,
+        blurRadius: Double,
+        targetSize: CGSize,
+        fps: Int32
+    ) async -> ClipVideoFrameSampler {
+        let asset = AVURLAsset(url: url)
+        let track = (try? await asset.loadTracks(withMediaType: .video))?.first
+        let transform = (try? await track?.load(.preferredTransform)) ?? .identity
+        return ClipVideoFrameSampler(
+            asset: asset,
+            videoTrack: track,
+            orientation: orientation(for: transform),
+            naturalDuration: naturalDuration,
+            blurRadius: blurRadius,
+            targetSize: targetSize,
+            fps: fps
+        )
+    }
+
+    private init(
+        asset: AVURLAsset,
+        videoTrack: AVAssetTrack?,
+        orientation: CGImagePropertyOrientation,
+        naturalDuration: Double,
+        blurRadius: Double,
+        targetSize: CGSize,
+        fps: Int32
+    ) {
+        self.asset = asset
+        self.videoTrack = videoTrack
+        self.orientation = orientation
         self.naturalDuration = max(0.5, naturalDuration)
         self.blurRadius = blurRadius
         self.targetSize = targetSize
+        let safeFPS = Double(max(1, fps))
+        self.fps = safeFPS
+        self.frameStep = 1.0 / safeFPS
+    }
+
+    func invalidate() {
+        reader?.cancelReading()
+        reader = nil
+        output = nil
+        lastImage = nil
     }
 
     func frame(at localTime: Double) -> CGImage? {
         let wrapped = localTime.truncatingRemainder(dividingBy: naturalDuration)
         let t = wrapped < 0 ? wrapped + naturalDuration : wrapped
-        let key = Int(round(t * 30.0))
+        let key = Int(round(t * fps))
         if key == lastKey, let lastImage { return lastImage }
+
+        if !readerFailed, videoTrack != nil {
+            if reader == nil || t < lastPTS - 0.001 {
+                resetReader(from: t)
+            }
+            if !readerFailed, let out = output {
+                var picked: CGImage? = nil
+                while let sb = out.copyNextSampleBuffer() {
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sb).seconds
+                    if pts.isFinite {
+                        lastPTS = pts
+                        if pts + frameStep * 0.5 < t { continue }
+                    }
+                    picked = autoreleasepool { renderSampleBuffer(sb) }
+                    break
+                }
+                if let picked {
+                    lastKey = key
+                    lastImage = picked
+                    return picked
+                }
+                if let lastImage, reader?.status == .completed {
+                    lastKey = key
+                    return lastImage
+                }
+            }
+        }
+
+        // Graceful fallback if AVAssetReader could not decode this asset
         let cm = CMTime(seconds: t, preferredTimescale: 600)
-        guard let raw = try? generator.copyCGImage(at: cm, actualTime: nil) else {
+        guard let raw = try? fallbackGenerator.copyCGImage(at: cm, actualTime: nil) else {
             return lastImage
         }
         let processed = blurRadius > 0.5
@@ -2769,5 +3705,76 @@ private final class ClipVideoFrameSampler {
         lastKey = key
         lastImage = processed
         return processed
+    }
+
+    private func resetReader(from startSeconds: Double) {
+        reader?.cancelReading()
+        reader = nil
+        output = nil
+        guard let track = videoTrack else {
+            readerFailed = true
+            return
+        }
+        do {
+            let r = try AVAssetReader(asset: asset)
+            let startCM = CMTime(seconds: max(0, startSeconds), preferredTimescale: 600)
+            r.timeRange = CMTimeRange(start: startCM, duration: .positiveInfinity)
+            let settings: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ]
+            let o = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            o.alwaysCopiesSampleData = false
+            guard r.canAdd(o) else {
+                readerFailed = true
+                return
+            }
+            r.add(o)
+            guard r.startReading() else {
+                readerFailed = true
+                return
+            }
+            reader = r
+            output = o
+            lastPTS = startSeconds - frameStep
+        } catch {
+            readerFailed = true
+        }
+    }
+
+    private func renderSampleBuffer(_ sb: CMSampleBuffer) -> CGImage? {
+        guard let pb = CMSampleBufferGetImageBuffer(sb) else { return nil }
+        var ci = CIImage(cvPixelBuffer: pb)
+        if orientation != .up {
+            ci = ci.oriented(orientation)
+        }
+        let ext = ci.extent
+        guard ext.width > 0, ext.height > 0 else { return nil }
+        let fitScale = min(1.0, max(targetSize.width / ext.width, targetSize.height / ext.height))
+        if blurRadius > 0.5 {
+            let s = max(0.125, fitScale * 0.5)
+            let down = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+            if let filter = CIFilter(name: "CIGaussianBlur") {
+                filter.setValue(down.clampedToExtent(), forKey: kCIInputImageKey)
+                filter.setValue(blurRadius * Double(s) * 1.4, forKey: kCIInputRadiusKey)
+                if let out = filter.outputImage?.cropped(to: down.extent) {
+                    return LyricsVideoRenderCache.sharedCIContext.createCGImage(out, from: down.extent)
+                }
+            }
+            return LyricsVideoRenderCache.sharedCIContext.createCGImage(down, from: down.extent)
+        }
+        if fitScale < 0.99 {
+            let down = ci.transformed(by: CGAffineTransform(scaleX: fitScale, y: fitScale))
+            return LyricsVideoRenderCache.sharedCIContext.createCGImage(down, from: down.extent)
+        }
+        return LyricsVideoRenderCache.sharedCIContext.createCGImage(ci, from: ext)
+    }
+
+    private static func orientation(for t: CGAffineTransform) -> CGImagePropertyOrientation {
+        if abs(t.a) < 0.1 && t.b > 0.5 && t.c < -0.5 && abs(t.d) < 0.1 { return .right }
+        if abs(t.a) < 0.1 && t.b < -0.5 && t.c > 0.5 && abs(t.d) < 0.1 { return .left }
+        if t.a < -0.5 && abs(t.b) < 0.1 && abs(t.c) < 0.1 && t.d < -0.5 { return .down }
+        if t.a > 0.5 && abs(t.b) < 0.1 && abs(t.c) < 0.1 && t.d < -0.5 { return .downMirrored }
+        if t.a < -0.5 && abs(t.b) < 0.1 && abs(t.c) < 0.1 && t.d > 0.5 { return .upMirrored }
+        return .up
     }
 }

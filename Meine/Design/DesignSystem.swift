@@ -3222,7 +3222,7 @@ struct MeineAppearanceStudioView: View {
     @ViewBuilder
     private func quickRecipesSection(theme: ThemeStore) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Gợi ý tinh chỉnh nhanh")
+            Text("Tinh chỉnh nhanh")
                 .font(.subheadline.weight(.semibold))
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {

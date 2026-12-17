@@ -93,17 +93,17 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var subtitle: String {
         switch self {
-        case .openAI: return "OAuth 1 chạm · GPT & TTS"
+        case .openAI: return "OAuth · GPT & TTS"
         case .anthropic: return "Claude Sonnet / Opus"
         case .gemini: return "Gemini 2.5 & Gemini TTS"
         case .antigravity: return "Gemini & Claude"
-        case .openRouter: return "OAuth 1 chạm · Claude, Grok, Gemini"
+        case .openRouter: return "OAuth · Đa model"
         case .xyris: return "Đa model chuẩn OpenAI"
         case .deepSeek: return "DeepSeek Chat / Reasoner"
         case .groq: return "Llama · Qwen · PlayAI TTS"
         case .xAI: return "Grok 4 / 3 & xAI TTS"
         case .kimiCode: return "Đăng nhập mã / API Key"
-        case .githubCopilot: return "Đăng nhập GitHub 1 chạm"
+        case .githubCopilot: return "Đăng nhập GitHub"
         case .ollamaLocal: return "Mạng LAN · Không cần khóa"
         case .customOpenAI: return "Relay hoặc máy chủ riêng"
         case .elevenLabs: return "Giọng nói đa ngôn ngữ"
@@ -409,19 +409,19 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
     var oauthHonestNote: String? {
         switch self {
         case .openAI:
-            return "Hỗ trợ đăng nhập OAuth trực tiếp trong app, trình duyệt ngoài (Safari/Chrome), hoặc dán URL callback từ máy tính."
+            return "OAuth trong app, trình duyệt ngoài hoặc dán callback."
         case .xAI:
-            return "Hỗ trợ đăng nhập OAuth trực tiếp trên accounts.x.ai (SuperGrok / X), trình duyệt ngoài hoặc mã thiết bị."
+            return "OAuth accounts.x.ai hoặc mã thiết bị."
         case .anthropic:
-            return "Đăng nhập trực tiếp claude.ai trên mọi trình duyệt (trong app, Safari ngoài hoặc web PC) và dán mã xác thực."
+            return "Đăng nhập claude.ai rồi dán mã xác thực."
         case .openRouter:
-            return "Đăng nhập OAuth trực tiếp với OpenRouter trong app hoặc trình duyệt ngoài."
+            return nil
         case .antigravity:
             return "Nhập Google Cloud OAuth Client ID + Secret (thêm Redirect URI http://localhost:8086/oauth2callback) hoặc dán Access Token trực tiếp."
         case .gemini:
             return "Dùng Gemini API Key từ AI Studio (nhanh nhất) hoặc cấu hình Google Cloud OAuth Client ID (http://localhost:8085/oauth2callback)."
         case .githubCopilot:
-            return "Đăng nhập bằng mã thiết bị GitHub (tự động chép mã, mở được trong app, Safari ngoài hoặc trên máy tính)."
+            return "Đăng nhập bằng mã thiết bị GitHub."
         case .kimiCode:
             return "Đăng nhập mã thiết bị với Kimi hoặc dùng Moonshot API Key."
         default:
@@ -1076,7 +1076,7 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
             } catch {
                 if !allowFallbackPort {
                     endBackgroundKeepAlive()
-                    throw AIGatewayError.transport("Cổng OAuth nội bộ (\(preferredPort)) đang bận — vui lòng thử lại sau vài giây.")
+                    throw AIGatewayError.transport("Cổng OAuth (\(preferredPort)) đang bận. Thử lại sau.")
                 }
             }
         }
@@ -1122,7 +1122,7 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
                 }
 
                 queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    self?.failPendingCallback(with: AIGatewayError.transport("Quá thời gian chờ đăng nhập OAuth. Vui lòng thử lại."))
+                    self?.failPendingCallback(with: AIGatewayError.transport("Hết thời gian đăng nhập OAuth."))
                 }
             }
         } onCancel: { [weak self] in
@@ -1310,7 +1310,7 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
                 h2{margin:0 0 8px;font-size:18px;}p{margin:0 0 18px;opacity:.75;font-size:14px;line-height:1.45;}
                 .btn{display:inline-block;background:#6366F1;color:#fff;text-decoration:none;font-weight:600;padding:12px 20px;border-radius:12px;font-size:15px;}</style></head>
                 <body><div class="card"><h2>\(ok ? "Đăng nhập thành công" : "Đăng nhập bị từ chối")</h2>
-                <p>\(ok ? "Meine đã nhận mã xác thực. Bấm nút bên dưới nếu ứng dụng chưa tự mở lại." : "Bạn có thể đóng cửa sổ này và thử lại trong Meine.")</p>
+                <p>\(ok ? "Đã nhận mã xác thực." : "Đóng cửa sổ và thử lại trong Meine.")</p>
                 <a class="btn" href="\(bounceHref)">Quay lại Meine</a></div>
                 <script>setTimeout(function(){window.location.href="\(bounceHref)";},250);</script></body></html>
                 """
@@ -1964,7 +1964,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 throw AIGatewayError.transport("Thiếu Authorize URL hoặc Token URL cho OAuth.")
             }
             guard !cleanClientID.isEmpty else {
-                throw AIGatewayError.transport("Vui lòng nhập OAuth Client ID trước khi đăng nhập OAuth.")
+                throw AIGatewayError.transport("Nhập OAuth Client ID.")
             }
             let isGoogle = authBase.lowercased().contains("accounts.google.com")
             let path = isGoogle ? "/oauth2callback" : "/callback"
@@ -2022,7 +2022,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
 
     func completePreparedSessionWithPastedInput(_ session: PreparedOAuthSession, rawInput: String) async {
         guard let parsed = OAuthCallbackParser.parse(rawInput) else {
-            session.state = .failed("Không nhận diện được mã xác thực hoặc URL callback. Hãy dán nguyên đường dẫn `http://localhost:...` hoặc chuỗi `CODE#STATE`.")
+            session.state = .failed("Mã không hợp lệ. Dán URL callback hoặc CODE#STATE.")
             return
         }
         await completePreparedSession(session, with: parsed, isManualPaste: true)
@@ -2036,7 +2036,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             return
         }
         if let returnedState = cb.state, !returnedState.isEmpty, returnedState != session.expectedState {
-            session.state = .failed("Mã state không khớp với phiên đăng nhập hiện tại. Hãy tạo phiên mới hoặc sao chép lại từ trang đăng nhập mới nhất.")
+            session.state = .failed("Mã state không khớp. Tạo phiên mới.")
             return
         }
         if !isManualPaste && !session.isOpenRouter && (cb.state ?? "").isEmpty {
@@ -2346,7 +2346,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 400 || code == 401 {
-                throw AIGatewayError.httpError(code, "Phiên \(instance.vendor.displayName) đã hết hạn hoặc bị thu hồi — hãy đăng nhập lại.")
+                throw AIGatewayError.httpError(code, "Phiên \(instance.vendor.displayName) đã hết hạn. Đăng nhập lại.")
             }
             guard (200..<300).contains(code),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2694,8 +2694,6 @@ struct ManageProvidersView: View {
                     }
             } header: {
                 Text("Mặc định đang dùng")
-            } footer: {
-                Text("Áp dụng đồng bộ cho dịch truyện, dịch phụ đề phim, dịch lời nhạc và giọng đọc AI/Offline.")
             }
 
             Section {
@@ -2712,8 +2710,6 @@ struct ManageProvidersView: View {
                 .listRowBackground(Color.clear)
             } header: {
                 Text("Kết nối nhanh OAuth")
-            } footer: {
-                Text("Hỗ trợ đăng nhập trực tiếp trong ứng dụng, bằng trình duyệt ngoài (Safari/Chrome), hoặc mở link trên máy tính rồi dán mã xác thực.")
             }
 
             Section("Nhà cung cấp AI") {
@@ -2867,7 +2863,7 @@ struct ManageProvidersView: View {
         case .anthropic: return "Claude OAuth"
         case .xAI: return "xAI / SuperGrok"
         case .githubCopilot: return "GitHub Device"
-        case .openRouter: return "OAuth 1 chạm"
+        case .openRouter: return "OAuth"
         case .antigravity: return "Google OAuth"
         default: return vendor.subtitle
         }
@@ -3377,7 +3373,7 @@ private struct OAuthLoginSheet: View {
                 Text(instance.vendor.displayName)
                     .font(.headline)
                     .foregroundStyle(.primary)
-                Text(instance.vendor.oauthHonestNote ?? "Xác thực OAuth 2.0 PKCE an toàn — hoạt động trên cả trình duyệt trong app, Safari/Chrome ngoài và Web trên PC.")
+                Text(instance.vendor.oauthHonestNote ?? "OAuth 2.0 PKCE")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3441,7 +3437,7 @@ private struct OAuthLoginSheet: View {
 
             Button {
                 HapticTap.light()
-                copiedLinkHint = "Sau khi bấm Cho phép trên trình duyệt ngoài, trang sẽ tự quay lại Meine hoặc bạn có thể sao chép thanh địa chỉ và dán vào Bước 2."
+                copiedLinkHint = "Nếu không tự quay lại, dán URL vào Bước 2."
                 openURL(session.authorizeURL)
             } label: {
                 Label("Mở trình duyệt ngoài (Safari / Chrome)", systemImage: "arrow.up.right.square")
@@ -3451,7 +3447,7 @@ private struct OAuthLoginSheet: View {
             Button {
                 ClipboardAutoImportCoordinator.copyToPasteboard(session.authorizeURL.absoluteString)
                 HapticTap.light()
-                copiedLinkHint = "Đã sao chép liên kết OAuth. Hãy mở trên máy tính/Web App, đăng nhập rồi dán URL kết quả hoặc mã code vào Bước 2."
+                copiedLinkHint = "Đã chép link. Dán URL kết quả vào Bước 2."
             } label: {
                 Label("Sao chép liên kết (Mở trên PC / Web App)", systemImage: "doc.on.doc")
             }
@@ -3502,8 +3498,8 @@ private struct OAuthLoginSheet: View {
                     ProgressView()
                         .controlSize(.small)
                     Text(session.isClaudeCopyCodeFlow
-                         ? "Sau khi chấp thuận trên trang Claude, sao chép mã xác thực rồi bấm Dán nhanh bên dưới."
-                         : "Đang lắng nghe tự động từ trình duyệt — nếu dùng trình duyệt ngoài hoặc máy tính, chỉ cần dán URL callback hoặc mã code bên dưới.")
+                         ? "Chép mã từ Claude rồi dán bên dưới."
+                         : "Hoặc dán URL callback / mã bên dưới.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4409,7 +4405,7 @@ private struct DeviceCodeLoginSheet: View {
             ScrollView {
                 VStack(spacing: 16) {
                     if let auth {
-                        Text("Mã đã tự động sao chép — chọn cách mở trang xác thực bên dưới:")
+                        Text("Đã chép mã:")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

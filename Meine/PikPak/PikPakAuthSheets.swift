@@ -75,7 +75,7 @@ struct PikPakWebAuthSheet: View {
     var onComplete: (Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var statusText = "Đăng nhập hoặc xác minh tài khoản PikPak của bạn"
+    @State private var statusText = "Đăng nhập PikPak"
     @State private var capturedSession = false
     @State private var isLoading = true
 
@@ -90,10 +90,12 @@ struct PikPakWebAuthSheet: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
-                        Text(statusText)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                        if statusText != subtitle {
+                            Text(statusText)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
                     }
                     Spacer()
                     if isLoading {

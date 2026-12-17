@@ -300,7 +300,7 @@ async function fetchZingChartTop100() {
       album: cleanText((s.album && s.album.title) || "BXH #zingchart Top 100"),
       artwork: upgradeZingCover(s.thumbnail || (s.album && s.album.thumbnail) || ""),
       duration: Number(s.duration || 0),
-      _zingLrc: s.lyric || "",
+      _zingLrc: s.lyric || s.lyricLink || "",
       _src: "zing"
     };
   }).filter(function (x) { return x.title; });
@@ -367,7 +367,7 @@ async function fetchSCVietnamPlaylist(query, albumLabel) {
 module.exports = {
   platform: "BXH Nhạc Việt · ZingChart",
   author: "Meine Audio Team",
-  version: "1.0.0",
+  version: "1.0.1",
   supportedSearchType: ["music"],
   cacheControl: "no-cache",
 
@@ -458,6 +458,8 @@ module.exports = {
               album: "ZingMP3 Việt Nam",
               artwork: upgradeZingCover(s.thumb || s.thumbnail || ""),
               duration: Number(s.duration || 0),
+              _zingLrc: s.lyricLink || s.lyric || "",
+              lyricLink: s.lyricLink || undefined,
               _src: "zing"
             });
           }
@@ -580,10 +582,11 @@ module.exports = {
 
   getLyric: async function (musicItem) {
     if (!musicItem) return null;
-    // 1) Official ZingMP3 LRC if embedded from ZingChart
-    if (musicItem._zingLrc && String(musicItem._zingLrc).indexOf("http") === 0) {
+    // 1) Official ZingMP3 LRC if embedded from ZingChart or autocomplete
+    var zLrcUrl = musicItem._zingLrc || musicItem.lyricLink || "";
+    if (zLrcUrl && String(zLrcUrl).indexOf("http") === 0) {
       try {
-        var zr = await axios.get(String(musicItem._zingLrc), { headers: { "User-Agent": UA }, timeout: 5500 });
+        var zr = await axios.get(String(zLrcUrl), { headers: { "User-Agent": UA, "Referer": "https://zingmp3.vn/" }, timeout: 5500 });
         if (zr.data && typeof zr.data === "string" && zr.data.indexOf("[0") >= 0) {
           return { rawLrc: zr.data };
         }
