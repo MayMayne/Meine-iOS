@@ -311,8 +311,8 @@ enum CustomFontManager {
 
     private static let lyricFontRegLock = NSLock()
     private static var lyricFontsRegistered = false
-    private static let curatedLyricFontByKey: [String: CuratedLyricFont] = {
-        var map: [String: CuratedLyricFont] = [:]
+    private static let curatedLyricFontByKey: [String: LyricStudioFontSpec] = {
+        var map: [String: LyricStudioFontSpec] = [:]
         map.reserveCapacity(curatedLyricFonts.count * 2)
         for spec in curatedLyricFonts {
             map[spec.id] = spec
